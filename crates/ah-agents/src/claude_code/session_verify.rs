@@ -47,7 +47,9 @@
 //!   the project settings of the session's working directory (Claude Code
 //!   applies a project's `settings.json` `env` over the process environment;
 //!   `--settings` takes precedence over it). The installed `claude` must list
-//!   at least one of them in `--help`, or verification is refused. `--bare`
+//!   at least one of them in `--help`, or verification is refused -- and a
+//!   `--help` that could not be run at all is refused as that, not as a
+//!   `claude` too old for the flags. `--bare`
 //!   (no hooks, keychain or CLAUDE.md discovery) and `--strict-mcp-config` are
 //!   added when listed.
 //! - Every proxy variable points at a blocking proxy served here (loopback
@@ -63,6 +65,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ah_proc_contain::bounded_output::BoundedOutputError;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -80,7 +83,8 @@ use super::session_store::ClaudeSessionStore;
 /// transcript takes seconds; the endpoint answers at once.
 pub const CLAUDE_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// How long `claude --help` (the hardening-flag probe) may take.
+/// How long `claude --help` (the hardening-flag probe) may take, capped by
+/// the budget the caller gave the whole verification.
 const HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The fixed reply the loopback endpoint gives every request.
@@ -160,6 +164,15 @@ pub enum ClaudeVerifyError {
         .binary.display()
     )]
     Unsupported { binary: PathBuf },
+
+    #[error(
+        "`{} --help` could not be run, so whether it supports --settings or --setting-sources \
+         is unknown ({}); verification refused, nothing was run (retry, or migrate without \
+         --verify)",
+        .binary.display(),
+        .reason
+    )]
+    HelpProbe { binary: PathBuf, reason: String },
 
     #[error(
         "administrator-managed Claude Code settings in {} {}, which could route claude away \
@@ -830,17 +843,41 @@ pub fn verify_args(
     args
 }
 
-async fn hardening_flags(binary: &Path) -> ClaudeHardeningFlags {
-    let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
-    command.arg("--help").env_clear().envs(passed_env());
-    // Bounded; a timed-out probe is killed with its process group.
-    match crate::installed_version::bounded_probe_output(command, HELP_PROBE_TIMEOUT).await {
-        Ok(output) => ClaudeHardeningFlags::from_help(&format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )),
-        _ => ClaudeHardeningFlags::default(),
+/// Attempts at the hardening probe before its failure is the answer.
+///
+/// CAREFUL: a probe that could not be run says nothing about the installed
+/// binary, and must not be read as "it does not support the flags" -- that
+/// refusal names the wrong cause and sends the operator after their Claude
+/// Code version. It took one loaded runner to show it: run 44226093686, job
+/// 134541997841 on m3-agent-harbor-001, 21194 tests on 16 cores, where a
+/// stand-in `/bin/sh` that answers `--help` in a millisecond did not answer
+/// within the probe's budget, and the verification refused with "the
+/// installed `.../truncated/claude` lists neither --settings nor
+/// --setting-sources in its --help". One retry covers that; a second
+/// failure is reported as what it is, by [`ClaudeVerifyError::HelpProbe`].
+const HELP_PROBE_ATTEMPTS: u32 = 2;
+
+async fn hardening_flags(
+    binary: &Path,
+    budget: Duration,
+) -> Result<ClaudeHardeningFlags, BoundedOutputError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
+        command.arg("--help").env_clear().envs(passed_env());
+        // Bounded; a timed-out probe is killed with its process group.
+        match crate::installed_version::bounded_probe_output(command, budget).await {
+            Ok(output) => {
+                return Ok(ClaudeHardeningFlags::from_help(&format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            Err(error) if attempt >= HELP_PROBE_ATTEMPTS => return Err(error),
+            Err(_) => {}
+        }
     }
 }
 
@@ -886,16 +923,31 @@ pub async fn verify_claude_resume_with(
         binary,
         request,
         timeout,
+        HELP_PROBE_TIMEOUT.min(timeout),
         routing_managed_settings_on_this_machine(),
     )
     .await
 }
 
-/// [`verify_claude_resume_with`] with the managed-settings finding explicit.
+/// [`verify_claude_resume_with`] with the managed-settings finding and the
+/// probe's own budget explicit.
+///
+/// The two budgets are separate because they measure different things. A
+/// caller that wants the resume killed after two seconds is not saying that
+/// `claude --help` must answer within two seconds, and a test that picks a
+/// short `timeout` to exercise the resume timeout should not thereby squeeze
+/// the probe: the stand-in answers `--help` in a millisecond, and it has
+/// twice missed a 2 s budget twice in a row on a loaded runner -- run
+/// 44226093686 (which is why [`HELP_PROBE_ATTEMPTS`] exists) and the
+/// aarch64-darwin shard of run 45300517689, where the refusal reached the
+/// assertion instead of the `TimedOut` the test is about. The public entry
+/// points still pass `HELP_PROBE_TIMEOUT.min(timeout)`, because a caller with
+/// a 300 ms budget means it.
 async fn verify_claude_resume_checked(
     binary: &Path,
     request: ClaudeVerifyRequest<'_>,
     timeout: Duration,
+    probe_budget: Duration,
     managed_settings: Option<(PathBuf, String)>,
 ) -> Result<ClaudeVerifyReport, ClaudeVerifyError> {
     let markers = session_markers(request.session_bytes).ok_or(ClaudeVerifyError::NoMessages)?;
@@ -908,7 +960,12 @@ async fn verify_claude_resume_checked(
             reason,
         });
     }
-    let flags = hardening_flags(binary).await;
+    let flags = hardening_flags(binary, probe_budget).await.map_err(|error| {
+        ClaudeVerifyError::HelpProbe {
+            binary: binary.to_path_buf(),
+            reason: error.to_string(),
+        }
+    })?;
     if !flags.settings && !flags.setting_sources {
         return Err(ClaudeVerifyError::Unsupported {
             binary: binary.to_path_buf(),
@@ -1294,6 +1351,13 @@ mod tests {
     const STAND_IN_HELP: &str =
         "  --bare  Minimal mode\n  --setting-sources <sources>  x\n  --settings <file-or-json>  y";
 
+    /// What the probe gets in these tests: the production ceiling, not the
+    /// verification timeout a case happens to pick. A test about the resume
+    /// timeout must not also be a test of how fast this host can run
+    /// `/bin/sh` -- see [`verify_claude_resume_checked`].
+    #[cfg(unix)]
+    const PROBE: Duration = HELP_PROBE_TIMEOUT;
+
     /// A stand-in `claude`: answers `--version` and `--help` like the real
     /// one, and runs `body` for the verification run.
     #[cfg(unix)]
@@ -1344,7 +1408,7 @@ mod tests {
             "not-found",
             "echo 'No conversation found with session ID: x' >&2; exit 1",
         );
-        let err = verify_claude_resume_checked(&not_found, request, timeout, None)
+        let err = verify_claude_resume_checked(&not_found, request, timeout, PROBE, None)
             .await
             .unwrap_err();
         assert!(
@@ -1353,7 +1417,7 @@ mod tests {
         );
 
         let failing = stand_in(dir.path(), "failing", "echo boom >&2; exit 3");
-        let err = verify_claude_resume_checked(&failing, request, timeout, None)
+        let err = verify_claude_resume_checked(&failing, request, timeout, PROBE, None)
             .await
             .unwrap_err();
         assert!(
@@ -1369,7 +1433,9 @@ mod tests {
             &format!("env > '{0}'; pwd >> '{0}'; echo OK", env_file.display()),
         );
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "must-not-leak");
-        let err = verify_claude_resume_checked(&silent, request, timeout, None).await.unwrap_err();
+        let err = verify_claude_resume_checked(&silent, request, timeout, PROBE, None)
+            .await
+            .unwrap_err();
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         assert!(matches!(err, ClaudeVerifyError::NoRequest { .. }), "{err}");
         let env = std::fs::read_to_string(&env_file).unwrap();
@@ -1425,7 +1491,9 @@ mod tests {
             "good",
             r#"{"role":"user","content":"FIRST prompt"},{"role":"assistant","content":[{"type":"text","text":"LAST reply"}]},"#,
         );
-        let report = verify_claude_resume_checked(&good, request, timeout, None).await.unwrap();
+        let report = verify_claude_resume_checked(&good, request, timeout, PROBE, None)
+            .await
+            .unwrap();
         assert!(report.verified);
         assert_eq!(
             report.loaded,
@@ -1442,7 +1510,7 @@ mod tests {
             "truncated",
             r#"{"role":"assistant","content":[{"type":"text","text":"LAST reply"}]},"#,
         );
-        let err = verify_claude_resume_checked(&truncated, request, timeout, None)
+        let err = verify_claude_resume_checked(&truncated, request, timeout, PROBE, None)
             .await
             .unwrap_err();
         assert!(
@@ -1457,7 +1525,7 @@ mod tests {
             ..request
         };
         assert!(matches!(
-            verify_claude_resume_checked(&good, missing_cwd, timeout, None)
+            verify_claude_resume_checked(&good, missing_cwd, timeout, PROBE, None)
                 .await
                 .unwrap_err(),
             ClaudeVerifyError::MissingCwd(_)
@@ -1473,7 +1541,7 @@ mod tests {
             "curl -s -o /dev/null -H 'content-type: application/json' --data '{\"messages\":[]}' \
              http://203.0.113.1/v1/messages; echo OK",
         );
-        let err = verify_claude_resume_checked(&escaping, request, timeout, None)
+        let err = verify_claude_resume_checked(&escaping, request, timeout, PROBE, None)
             .await
             .unwrap_err();
         match &err {
@@ -1492,18 +1560,44 @@ mod tests {
             "  --resume <id>  Resume",
             &format!("touch '{}'; echo OK", ran.display()),
         );
-        let err = verify_claude_resume_checked(&old, request, timeout, None).await.unwrap_err();
+        let err = verify_claude_resume_checked(&old, request, timeout, PROBE, None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, ClaudeVerifyError::Unsupported { .. }),
             "{err}"
         );
         assert!(!ran.exists(), "the verification run did not start");
 
+        // A `--help` that does not answer is a probe that failed, not a
+        // claude that lacks the flags: the two refusals name different
+        // causes, and the one about the installed version would send the
+        // operator after the wrong thing. The 200 ms below is the probe's own
+        // budget, so this case takes milliseconds rather than the 15 s
+        // ceiling -- and it is the one place in these tests where squeezing
+        // the probe is the point.
+        let silent = dir.path().join("silent");
+        std::fs::create_dir_all(&silent).unwrap();
+        let unanswering = silent.join("claude");
+        ah_test_process_tree::write_executable(&unanswering, "#!/bin/sh\nsleep 600\n").unwrap();
+        let err = verify_claude_resume_checked(
+            &unanswering,
+            request,
+            timeout,
+            Duration::from_millis(200),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClaudeVerifyError::HelpProbe { .. }), "{err}");
+        assert!(err.to_string().contains("could not be run"), "{err}");
+
         // Routing managed settings refuse before claude runs at all.
         let err = verify_claude_resume_checked(
             &old,
             request,
             timeout,
+            PROBE,
             Some((
                 PathBuf::from("/managed/managed-settings.json"),
                 "set ANTHROPIC_BASE_URL in env".into(),
@@ -1549,7 +1643,7 @@ mod tests {
         );
         let timeout = Duration::from_secs(2);
         let started = std::time::Instant::now();
-        let err = verify_claude_resume_checked(&hanging, request, timeout, None)
+        let err = verify_claude_resume_checked(&hanging, request, timeout, PROBE, None)
             .await
             .unwrap_err();
         assert!(

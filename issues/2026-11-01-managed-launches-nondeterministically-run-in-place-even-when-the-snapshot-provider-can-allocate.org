@@ -1,0 +1,99 @@
+#+TITLE: Managed launches nondeterministically run in-place even when the snapshot provider CAN allocate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor @ =0d2479ae041= (agents). Launchers: system nix =ah 0.6.16-dev= (channel release, =/nix/store/sqy7kb6wkx7lwq8g1x02ixh6rymvmlhk-agent-harbor-cli-0.6.16/bin/ah=) and pinned =~/ah-bin/ah-fixed-004b4c9f5c7=. Neither carries the refuse-guard =1806e84cdd4=.
+  :area: the local task manager's isolated-workspace allocation on the detached/non-interactive launch path (=crates/ah-cli/src/task.rs= =plan_workspace=, the `ah branch create` prepare-session allocation it defers to, and the fs-snapshots daemon client used to allocate the clone), under concurrency / a racing daemon restart
+  :END:
+
+* Observed
+
+  This extends =issues/2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org=.
+  That issue documents the degrade when the fs-snapshots daemon CANNOT allocate
+  (restricted to test datasets). This one documents a STRONGER, distinct failure:
+  the degrade happens *nondeterministically even when the provider CAN allocate*.
+
+  Host/config at the time of observation (2026-11-01):
+  - =AH_DEV_MODE= unset, so =ah= resolved the machine-wide **system** fs-snapshots
+    daemon (=/run/agentharborfsd/ah-fs-snapshots-daemon=, pid 797136), which is
+    configured with =--allowed-zfs-dataset zfs_root/root/home= and therefore CAN
+    snapshot the operator's =/home=.
+  - The system daemon was demonstrably working: live =zfs list= showed real
+    =zfs_root/root/home-ah_branch_branch-*= clones being created for other sessions.
+
+  Three launches of the SAME command, from the canonical checkout
+  =/home/zahary/ah/dev/agent-harbor=:
+
+  #+begin_example
+  ah claude --no-sandbox --home-isolation host \
+      --working-copy auto --fs-snapshots zfs \
+      --detach --non-interactive --prompt-file <task>
+  #+end_example
+
+  - Session =97339659= (a read-only probe, launched alone): **correctly isolated**.
+    From inside the agent, =df .= reported the working directory =/home= was backed
+    by =zfs_root/root/home-ah_branch_branch-cf847165-...=, i.e. a ZFS clone of
+    =/home= mounted OVER the canonical path inside the session's mount namespace.
+    The host =/home= is the real =zfs_root/root/home=; the clone was namespace-private.
+    This is correct, path-preserving isolation.
+
+  - Sessions =80e7c2a1= and =60792365= (two real tasks, launched ~7 s apart):
+    **both ran genuinely in-place**. Verified from the host via
+    =/proc/<pid>/mountinfo= for EVERY descendant process (the =ah= supervisors, the
+    agent =exe= processes, the =llm-api-proxy= children): =/home= was backed by the
+    real =zfs_root/root/home= — no clone was mounted anywhere in their namespaces.
+    The operator's canonical checkout would have been edited directly; it stayed
+    clean only because both sessions were stopped during their read/explore phase,
+    before any file edit.
+
+  =ah session show= reported =Workspace: /home/zahary/ah/dev/agent-harbor
+  (provider: in_place)= for ALL THREE — it does not distinguish the isolated
+  mount-over-clone case from the true in-place case. See the companion issue
+  =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=.
+
+** Correlation: a racing daemon restart
+
+  The orchestration daemon (=ah_cli::daemon::runtime=, which also runs the
+  account-limits sync worker) received =SIGTERM= and ran its full shutdown
+  sequence at =2026-11-01T21:47:34Z= — four seconds BEFORE the first of the two
+  in-place launches (=21:47:38Z=) and eleven before the second. The box had just
+  completed a =home-switch= cutover that re-provisioned =agent-harbor= and
+  restarted daemons. The two launches that raced the restart failed to obtain a
+  clone and fell back to in-place; the earlier solo probe, launched while the
+  daemon was healthy, isolated correctly. This points at an allocation path that,
+  when the fs-snapshots/orchestration daemon is briefly unavailable or mid-restart,
+  SILENTLY degrades to in-place instead of erroring or retrying.
+
+* Expected
+
+  The =--working-copy= contract (=ah <agent> --help=) states that =auto= /
+  =isolated= / =cow-overlay= / =worktree= **never** fall back to in-place.
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= ("Provider Selection (Auto)")
+  states the fallback target is a **worktree**, accompanied by a **diagnostic**.
+
+  So when an isolated working copy is requested and the snapshot provider cannot
+  allocate a clone — whether because it is restricted (2026-10-30) OR because it
+  is momentarily unavailable / racing a restart (this issue) — the launch must
+  either REFUSE (surfacing the provider error) or fall back to a WORKTREE with a
+  prominent diagnostic. It must NEVER silently run in the operator's canonical
+  checkout. The outcome must also be DETERMINISTIC: the same command under the
+  same configuration must not sometimes isolate and sometimes run in-place.
+
+* Suggested direction
+
+  - The refuse-guard landed as =1806e84cdd4= (=fn
+    isolated_launch_lacks_its_workspace= + the =bail!= in =AgentStartArgs::run=)
+    makes a failed isolation REFUSE loudly instead of running in place. It was not
+    deployed in the binaries observed here; deploying a guard-carrying =ah= is the
+    immediate mitigation.
+  - The deeper fix is the allocation path itself: when the fs-snapshots daemon is
+    unavailable or mid-restart, the isolated-workspace allocation must fail (or
+    retry) rather than return a result the caller treats as "run in place". Trace
+    the daemon-client call in the =ah branch create= / prepare-session allocation
+    and ensure a transient daemon error is not collapsed into an in-place plan.
+
+* Cross-references
+  - =issues/2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org= (the provider-restricted variant)
+  - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org= (the companion reporting defect)

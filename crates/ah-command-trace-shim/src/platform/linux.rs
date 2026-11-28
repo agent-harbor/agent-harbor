@@ -3,7 +3,7 @@
 
 //! Linux implementation using LD_PRELOAD with stackable-hooks
 
-use crate::core::{self, SHIM_STATE, ShimState};
+use crate::core::{self, ShimState};
 use crate::posix;
 use ctor::ctor;
 use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
@@ -122,6 +122,16 @@ mod tests {
 /// gemini-cli's `relaunchAppInChildProcess` to die with `write EPIPE`.
 #[ctor]
 fn initialize_shim() {
+    // Before anything can exec — and while this process is the image the
+    // loader started, since the first exec hook to ask may run in a child
+    // forked from a multithreaded process, which must not initialise anything
+    // (`crate::fork_window`) — latch the veto's configuration and declare
+    // what every child inherits whatever environment its exec is given — the
+    // veto set pinned while armed, the trace endpoint restored when a caller
+    // removed or emptied it (specs/Command-Execution-Tracing.md § 8).
+    crate::exec_veto::latch();
+    stackable_hooks::declare_overridable(&[core::ENV_SOCKET]);
+
     let is_node = current_executable_is_node();
     let state = if is_node {
         // The shim deliberately stays inert (state = Disabled) inside Node
@@ -133,7 +143,7 @@ fn initialize_shim() {
     } else {
         core::initialize_shim_state()
     };
-    let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+    core::install_shim_state(state.clone());
 
     // Always honour auto-propagation, including inside Node processes:
     // every subprocess Node spawns is a non-Node tool (shell, jq, …)
@@ -142,7 +152,10 @@ fn initialize_shim() {
     // `stackable_hooks_disable_auto_propagation` call in llm-api-proxy,
     // which stripped the shim from the entire subtree.
     let decisions = core::compute_init_decisions(&state);
-    if decisions.auto_propagation {
+    // A veto-armed process propagates whatever the wrapper-chain switch
+    // says: a child without the shim would meet no veto
+    // (Command-Execution-Tracing.md § 8).
+    if decisions.auto_propagation || crate::exec_veto::config().is_some() {
         enable_auto_propagation();
     } else {
         disable_auto_propagation();

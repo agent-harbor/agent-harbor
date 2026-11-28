@@ -178,6 +178,62 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: webui-deps-fingerprint
+        name: the WebUI dependency fingerprint matches its pin
+        # nix/webui-csr.nix fails evaluation -- every Nix build of `ah` and of
+        # the flake's consumers -- when a WebUI dependency input (package.json,
+        # yarn.lock, .yarnrc.yml, any workspace member's package.json) moves
+        # without a repin. Only CI's `lint` job evaluated that, after the push:
+        # bd442f4bee reached `agents` with a new electron-app devDependency, no
+        # lockfile entry and no repin, and broke the Nix build of every pin
+        # cut from it. This recomputes the fingerprint without Nix (a dozen
+        # file reads) from the working tree, at commit time, and names
+        # `just repin-webui-deps`. The push is gated by `webui-deps-pin`
+        # below, which has Nix evaluate the commit actually pushed.
+        entry: python3 scripts/hooks/check-webui-deps-fingerprint.py
+        language: system
+        # `always_run`: the platform package.json it hashes moves with a
+        # gitlink change, which the changed-file list does not surface.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, manual]
+
+      - id: webui-deps-pin
+        name: the WebUI dependency fingerprint is repinned
+        # nix/webui-csr.nix asserts its pinned fingerprint against a hash of
+        # every input of the fixed-output Yarn cache, but only when something
+        # builds the WebUI: a manifest or lock change pushed without a repin
+        # broke `nix build .#ah` downstream three times (11ee00dc7/be07ff4a2,
+        # 4179bbe584, bd442f4bee). Evaluating the fingerprint takes seconds
+        # and builds nothing; the failure names `just repin-webui-deps`.
+        # `webui-deps-fingerprint` above says the same at commit time without
+        # Nix; this is the authoritative check, on the pushed commit.
+        entry: python3 scripts/hooks/check-webui-deps-pin.py
+        language: system
+        # `always_run`: the platform input moves through flake.lock and the
+        # gitlink, and a merge brings in manifest changes from the other
+        # parent; a changed-file filter would miss either.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      - id: verify-webui-deps-pin-guard
+        name: verify the WebUI dependency-pin gate
+        entry: python3 -m unittest scripts.test_check_webui_deps_pin
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
+        pass_filenames: false
+
+      - id: webui-csr-deps-contract
+        name: the WebUI dependency oracle agrees with nix/webui-csr.nix
+        # The oracle hard-codes both pins; a repin that moves only the Nix
+        # side turns `lint` red (4179bbe584). Pure Python, no Nix.
+        entry: python3 tests/webui_csr_deps_contract.py
+        language: system
+        files: ^(?:nix/webui-csr\.nix|tests/webui_csr_deps_contract\.py)$
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
       - id: tpwi-ledger-citations
         name: TPWI ledger citations resolve to their parts
         # M14 residual 10 split the campaign ledger into an index plus six
@@ -265,7 +321,7 @@ repos:
         # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
         entry: python3 -m unittest scripts.test_install_git_hooks
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|nix/git-hook-install-checks\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard
@@ -319,12 +375,14 @@ repos:
         # was previously clippy-only, which is how `cargo build -p ah-cli` in the
         # two milestone hooks stayed unlocked: an unlocked resolve rewrites the
         # cross-platform Cargo.lock mid-run, and prek reports that as "files were
-        # modified by this hook".
+        # modified by this hook". The Python scripts a hook runs are scanned
+        # too (the clippy hook's package selector runs `cargo metadata`), so
+        # scripts/hooks/ is in the list.
         entry: >-
           bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/hooks/.*\.py)$
         pass_filenames: false
 
       - id: verify-cache-substitution-check
@@ -339,6 +397,19 @@ repos:
         files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
         pass_filenames: false
 
+      - id: verify-app-icon
+        name: verify the app-icon master and its Dock-size contrast
+        # scripts/app_icon/ is the master every app-icon asset is generated
+        # from, and measures the icon's contrast at Dock size (operator
+        # request R29, milestones/App-Icon-Dock-Legibility.milestones.org).
+        # A change to the renderer, the master, a generated asset or the
+        # palette in the spec (BSG-AREQ1/2) runs its tests, so a hand-edited
+        # icon or a legibility regression is caught when it is made.
+        entry: python3 -m unittest scripts/app_icon/test_app_icon.py
+        language: system
+        files: ^(?:scripts/app_icon/.*|scripts/generate-electron-icons\.sh|specs/Brand-Style-Guide\.md|electron-app/assets/(?:icon\.(?:svg|png|icns|ico)|icons/.*\.png)|assets/(?:icon\.(?:png|icns|ico)|favicon\.ico)|webui/app/public/favicon\.ico|webui/app/src/assets/agent-harbor-icon\.png|apps/(?:agent-harbor\.com|docs\.agent-harbor\.com)/app/favicon\.ico)$
+        pass_filenames: false
+
       - id: verify-macos-app-assembly
         name: verify the Nix macOS app assembly scripts
         # The `agent-harbor-macos-app` flake output (nix/macos-app.nix) runs
@@ -349,6 +420,22 @@ repos:
         entry: python3 -m unittest scripts/test_assemble_macos_app.py
         language: system
         files: ^scripts/(?:assemble-macos-app\.py|bundle-macos-dylib-closure\.sh|lib/macos-binary-utils\.sh|test_assemble_macos_app\.py)$
+        pass_filenames: false
+
+      - id: verify-macos-background-process-check
+        name: verify the macOS Background Process release check
+        # release.yml runs scripts/check-macos-background-process.py after the
+        # final re-sign and on the DMG; it is what turns a build without the
+        # Background Process (or without its audio-input entitlement) into a
+        # failed release. Its tests run on real ad-hoc-signed fixture bundles
+        # on macOS (layout tests only elsewhere) and also pin the release.yml
+        # steps that call it, so either side changing alone is caught here.
+        # The staging test runs stage-darwin-cli-binaries.sh (and the
+        # fix-macos-nix-refs.sh / macos-binary-utils.sh it uses) on compiled
+        # binaries, so an ah-background left pointing into /nix/store fails too.
+        entry: python3 -m unittest scripts/test_check_macos_background_process.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
         pass_filenames: false
 
       - id: verify-drift-watcher-is-passive
@@ -370,6 +457,19 @@ repos:
         entry: python3 -m unittest scripts/test_run_rustfmt.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-rustfmt|test_run_rustfmt)\.py)$
+        pass_filenames: false
+
+      - id: verify-hook-file-batching
+        name: verify the node hook wrappers check every batch
+        # run-eslint.py and run-node-tool.py split prek's file list into
+        # command-line-sized batches for Windows' CreateProcess cap. A batch
+        # boundary is arithmetic over path lengths, not a unit of meaning, so a
+        # run that stops at the first failing batch reports an arbitrary prefix
+        # of the repository and leaves everything behind it unchecked and
+        # unfixed -- under `--all-files` that is one CI round trip per batch.
+        entry: python3 -m unittest scripts/test_hook_file_batching.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-(?:eslint|node-tool)|test_hook_file_batching)\.py)$
         pass_filenames: false
 
       - id: verify-cargo-subcommand-resolution
@@ -409,10 +509,12 @@ repos:
         # A pinned-version change (nix/agent-versions.nix) must come with the
         # probe's measurements of the new versions
         # (`just probe-agent-credential-switch-versions <agent> <ver>`;
-        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md).
+        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md), and the
+        # strategy table (agent-credential-switching/strategy.toml) must cover
+        # every pinned and recorded version with the rows the records select.
         entry: python3 scripts/probe_agent_credential_switch.py check-coverage
         language: system
-        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.jsonl|scripts/probe_agent_credential_switch\.py)$
+        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.(?:jsonl|toml)|scripts/probe_agent_credential_switch\.py)$
         pass_filenames: false
 
       - id: verify-platform-runner
@@ -434,9 +536,21 @@ repos:
       # ========================================================================
       # Rust linting
       # ========================================================================
+      # Two hooks share this entry (YAML anchor `clippy-entry`); its first
+      # argument picks the scope. Pre-commit (`clippy`) lints the packages the
+      # staged paths belong to plus their reverse dependencies in the
+      # workspace, chosen by scripts/hooks/clippy-scope.py, which falls back
+      # to the whole workspace for paths that affect every crate. Pre-push
+      # (`clippy-workspace`) lints the whole workspace, except that a push
+      # changing no file a crate compiles lints nothing, and a retry of a
+      # tree that passed, or of its clean merge with the remote tip, reuses
+      # that pass (scripts/hooks/clippy-push-gate.py). This file and the
+      # scripts this entry runs count as changing every crate. CI lints the
+      # whole workspace.
+      # docs/contributors/how-to-fix-pre-commit-issues.md states the rule.
       - id: clippy
-        name: clippy
-        entry: |
+        name: clippy (touched packages and their dependents)
+        entry: &clippy-entry |
           bash -c '
           # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
           # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
@@ -445,15 +559,65 @@ repos:
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
+          # Stopgap: run this entry, and so every cargo it starts, without the
+          # Agent Harbor command-trace shim preloaded. Under the 0.6.16 shim a
+          # child forked by a multithreaded cargo could block on a shim mutex
+          # before it exec-ed, holding the build directory lock, so every later
+          # clippy waited forever (issues/2026-11-04-a-commit-hook-hangs-on-a-
+          # cargo-chain-orphaned-by-a-killed-hook.org). Remove this block once
+          # the fleet pin carries 6b0c64351b and 27b83fd013.
+          #
+          # Unsetting LD_PRELOAD here is not enough: a shim loaded into this
+          # shell puts itself back into the environment of every execve it
+          # makes (stackable-hooks auto-propagation, which also drops the
+          # other entries). So the entry re-runs itself through `env` with the
+          # shim dropped from LD_PRELOAD (colon- or space-separated) and
+          # DYLD_INSERT_LIBRARIES (colon-separated) and every other library
+          # kept. The `env` process loads the shim once more, and
+          # AH_CMDTRACE_DISABLE_AUTO_PROPAGATION, set before it loads, stops
+          # that copy from carrying itself on into the command: on Linux its
+          # execvp passes through anyway, but on macOS dyld interposes the
+          # execve that execvp makes. The shim is recognised by the file
+          # names it ships under.
+          if [ -z "${AH_CLIPPY_HOOK_SHIM_DROPPED:-}" ]; then
+            UNSET=()
+            SET=()
+            for var in LD_PRELOAD DYLD_INSERT_LIBRARIES; do
+              kept=""
+              dropped=0
+              # ld.so splits LD_PRELOAD on colons and spaces, dyld splits
+              # DYLD_INSERT_LIBRARIES on colons only.
+              separators=":"
+              if [ "$var" = LD_PRELOAD ]; then separators=": "; fi
+              IFS="$separators" read -r -a entries <<< "${!var:-}"
+              for entry in "${entries[@]}"; do
+                case "${entry##*/}" in
+                  libah_command_trace_shim.so|libah_command_trace_shim.dylib|ah_command_trace_shim.so|ah_command_trace_shim.dylib|ah-trace-shim.so|ah-trace-shim.dylib)
+                    dropped=1 ;;
+                  *) kept="${kept:+$kept:}$entry" ;;
+                esac
+              done
+              if [ "$dropped" = 0 ]; then continue; fi
+              if [ -n "$kept" ]; then SET+=("$var=$kept"); else UNSET+=(-u "$var"); fi
+            done
+            if [ "$((${#UNSET[@]} + ${#SET[@]}))" -gt 0 ]; then
+              # `env` takes its options before the assignments.
+              AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 exec env "${UNSET[@]}" "${SET[@]}" AH_CLIPPY_HOOK_SHIM_DROPPED=1 bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+            fi
+          fi
+          MODE="$1"
+          shift
           # Exclude FUSE-dependent packages on macOS when macFUSE is not installed
           # macFUSE is an external dependency that requires manual installation
-          EXCLUDES="--exclude agent-client-protocol"
+          EXCLUDED="agent-client-protocol"
           FEATURES="--all-features"
           if [ "$(uname)" = "Darwin" ] && [ ! -d "/Library/Filesystems/macfuse.fs" ]; then
-            EXCLUDES="$EXCLUDES --exclude agentharborfs-fuse --exclude agentharborfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+            EXCLUDED="$EXCLUDED agentharborfs-fuse agentharborfs-fuse-stress loop-driver-poc ah-fs-snapshots"
             # Skip --all-features on macOS without macFUSE to avoid building FUSE dependencies
             FEATURES=""
           fi
+          EXCLUDES=""
+          for package in $EXCLUDED; do EXCLUDES="$EXCLUDES --exclude $package"; done
           # A lint pass is one-shot: it reads the crate graph, reports, and
           # exits. Incremental compilation caches the intermediate state of
           # that read for a next time this hook never has, and on this
@@ -467,15 +631,142 @@ repos:
           # and a rustup install there once made this hook run clippy 0.1.98
           # against a 1.94 toolchain, reporting lints 1.94 does not have.
           scripts/check-cargo-subcommand-toolchain.sh clippy || exit 1
+          case "$MODE" in
+            workspace)
+              # The pre-push run. scripts/hooks/clippy-push-gate.py skips a
+              # tree that already passed with the same lint inputs, narrows a
+              # clean merge of a passed commit with the remote tip to what the
+              # merge changed, and otherwise lints the whole workspace. It
+              # prints `skip`, or a record token (`-`: do not record) and the
+              # package arguments. It keys passes on this entry text too.
+              PLAN="$(CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" python3 scripts/hooks/clippy-push-gate.py plan "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@")" || PLAN="- --workspace $EXCLUDES"
+              if [ "$PLAN" = skip ]; then exit 0; fi
+              RECORD="${PLAN%% *}"
+              SCOPE="${PLAN#* }"
+              ;;
+            scoped)
+              # `--exclude` is valid only with `--workspace`, so the selector
+              # drops excluded packages from a `-p` list itself. Empty output
+              # means no staged path is a Rust input. `--staged` reads every
+              # staged path from git: the top-level `exclude: ^vendor/` hides
+              # vendored ones from prek, and prek passes no deletions.
+              SCOPE="$(python3 scripts/hooks/clippy-scope.py --staged $EXCLUDES -- "$@")" || exit 1
+              if [ -z "$SCOPE" ]; then
+                echo "clippy: no workspace package touched; nothing to lint." >&2
+                exit 0
+              fi
+              ;;
+            *) echo "clippy hook: unknown scope ${MODE:-<none>}" >&2; exit 2 ;;
+          esac
+          # Refuse to start a build on a nearly full filesystem. Only here,
+          # after the decisions above that nothing needs linting: a run that
+          # starts no cargo must not be refused for want of disk.
+          # scripts/hooks/cargo_disk_guard.py states the floors.
+          python3 scripts/hooks/cargo_disk_guard.py || exit $?
           # The committed lock is cross-platform. Never let a host-specific
           # Clippy run normalize target-only dependency edges in place.
-          exec cargo clippy --locked --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
+          # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
+          # nix/devshell.nix), so these runs share artefacts with each other and
+          # with the clippy runs a developer starts by hand.
+          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings || exit $?
+          # Only a passing pre-push run is recorded.
+          if [ -n "${RECORD:-}" ] && [ "$RECORD" != - ]; then
+            CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" exec python3 scripts/hooks/clippy-push-gate.py record "--token=$RECORD" "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@"
+          fi
           ' --
+        args: [scoped]
         language: system
-        files: \.rs$
-        exclude: (^vendor/|^third_party/)
-        pass_filenames: false
+        # Rust sources, per-crate manifests, the root Cargo.lock (which the
+        # selector narrows by its diff against HEAD), plus the files
+        # clippy-scope.py treats as affecting every crate (its GLOBAL_PATHS).
+        # Nothing is excluded here: a crate outside the workspace (vendor/,
+        # third_party/, PoC/) selects the members that compile against it,
+        # and nothing when no member does. The top-level `exclude: ^vendor/`
+        # still hides vendored paths from every hook, so the hook runs on
+        # every commit and the selector reads the staged paths from git; a
+        # commit with no Rust input costs it one `git diff`, no cargo call.
+        always_run: true
+        files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
+        # The selector needs every staged path in one invocation.
+        require_serial: true
         types: [file]
+
+      # A rebase or pull that moves the `platform` pin leaves the checkout at
+      # the old commit unless submodule.recurse is set (an opt-in; the hook
+      # installer does not set it). clippy-workspace then lints the old
+      # platform sources, lints the whole workspace and records nothing, and
+      # prek shows none of that on a passing push. This hook says so, with
+      # the command that fixes it, and never fails the push: `verbose` is
+      # what makes a passing hook's warning visible. It runs before
+      # clippy-workspace, so the warning comes before the long lint.
+      - id: submodule-checkout-current
+        name: warn when a submodule is not checked out at the commit HEAD pins
+        entry: python3 scripts/hooks/clippy-push-gate.py warn-stale-submodules
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
+
+      - id: clippy-workspace
+        name: clippy (whole workspace)
+        entry: *clippy-entry
+        args: [workspace]
+        language: system
+        # Every push runs the entry, and clippy-push-gate.py decides from the
+        # pushed range whether anything a crate compiles changed. A `files`
+        # pattern cannot: crates also compile non-Rust files (include_str!,
+        # build-script inputs), and prek passes a hook no deleted path.
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push, manual]
+
+      - id: verify-ah-lint-gate
+        name: verify the milestone hooks' docs-only skip and disk floor
+        # A docs-only commit must build no Rust, a code commit must still
+        # build `ah` before linting, and every cargo-starting hook must refuse
+        # below the free-disk floor. The tests run the real hook entries in
+        # synthetic repositories with stub cargo, ah and df.
+        entry: python3 -m unittest scripts/test_ah_lint_gate.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_ah_lint_gate|hook_test_env)\.py|scripts/hooks/(?:ah_lint_gate|cargo_disk_guard)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-scope
+        name: verify the pre-commit clippy package selection
+        # The selection decides which crates a commit is linted in; selecting
+        # too little lets a lint through to the pre-push gate. The tests cover
+        # the selection rules on fixture metadata and run the clippy hook
+        # through prek in a throwaway repository: a lint in a touched crate
+        # blocks the commit, one in an untouched crate does not.
+        entry: python3 -m unittest scripts/test_clippy_scope.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_scope|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-push-gate
+        name: verify the pre-push clippy result cache
+        # A cached pass that is reused wrongly lets a lint reach the branch.
+        # The tests push through the real hook to a local bare remote: a
+        # retry of a passed tree skips, a clean rebase lints only what came
+        # in (and its lints still block), a push of only a file a crate
+        # compiles lints, one of nothing a crate compiles does not, and a
+        # hand-resolved conflict, a changed lint input or a corrupted cache
+        # lints the whole workspace.
+        entry: python3 -m unittest scripts/test_clippy_push_gate.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|hooks/cargo_disk_guard|test_clippy_push_gate|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-hook-preload
+        name: verify the clippy hooks drop the command-trace shim
+        # The stopgap in `clippy-entry`: cargo runs with the command-trace
+        # shim removed from LD_PRELOAD and DYLD_INSERT_LIBRARIES, other
+        # preloaded libraries kept. Remove with that block.
+        entry: python3 -m unittest scripts/test_clippy_hook_preload.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env|hooks/cargo_disk_guard)\.py|scripts/check-cargo-subcommand-toolchain\.sh)$
+        pass_filenames: false
 
       # ========================================================================
       # Commit message linting (commit-msg stage)
@@ -505,7 +796,9 @@ repos:
         entry: cspell --no-must-find-files --no-progress --cache --config .cspell.json --exclude .obsidian/**
         language: system
         files: \.(md)$
-        exclude: ^\.ah/
+        # The pinned branching-policy snapshot is upstream text checked by
+        # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       # ========================================================================
@@ -549,7 +842,9 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --no-globs --
         language: system
         files: \.md$
-        exclude: ^third_party/
+        # The pinned branching-policy snapshot must stay byte-identical to
+        # upstream: SOURCE.toml records a SHA-256 per file.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       - id: markdownlint-fix
@@ -563,7 +858,9 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --fix --no-globs --
         language: system
         files: \.md$
-        exclude: ^third_party/
+        # The pinned branching-policy snapshot must stay byte-identical to
+        # upstream: SOURCE.toml records a SHA-256 per file.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       # ========================================================================
@@ -673,7 +970,7 @@ repos:
         files: \.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|ts|tsx|yml|yaml|toml)$
         # The public integration surface ships under Apache-2.0 (see
         # spdx-addlicense-apache below), so keep the AGPL stamper away from it.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/)
         types: [file]
 
       - id: spdx-addlicense-apache
@@ -683,9 +980,14 @@ repos:
         entry: |
           bash -c '
           set -euo pipefail
-          # Public integration surface (REST client SDK, public-repo CI/config, docs
-          # site harness code) is published under Apache-2.0 so third parties can build
-          # against it. Markdown-only areas are covered by a directory LICENSE, not
+          # Public integration surface (REST client SDK, the TPWI embed SDK and its
+          # protocol package, public-repo CI/config, docs site harness code) is
+          # published under Apache-2.0 so third parties can build
+          # against it. `js-libs/embed*` belong here because they run on, or are
+          # imported by, a third party page: AGPL-3.0 §13 would reach a site that
+          # merely links them, which is the opposite of what an integration surface
+          # is for. See LICENSING.md for the per-package register.
+          # Markdown-only areas are covered by a directory LICENSE, not
           # per-file headers: ah-lib (ah-lib/LICENSE) and docs CONTENT (*.md/*.mdx,
           # CC-BY-4.0 via apps/docs.agent-harbor.com/LICENSE) — those extensions are
           # intentionally absent from the file pattern below.
@@ -701,8 +1003,71 @@ repos:
           fi
           ' --
         language: system
-        files: ^(public-repo/|js-libs/rest-client/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        files: ^(public-repo/|js-libs/rest-client/|js-libs/embed/|js-libs/embed-protocol/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
         exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/)
+        types: [file]
+
+      - id: spdx-apache-surface-is-not-reciprocal
+        name: SPDX headers — no reciprocal licence on the Apache-2.0 surface
+        # `addlicense` ADDS a header to a file that has none; it never CORRECTS
+        # one that is wrong. Measured 2026-10-29 with addlicense 1.2.0: a
+        # headerless file gains `Apache-2.0`, and a file already carrying
+        # `AGPL-3.0-only` is left untouched. So the stamper above cannot see a
+        # MISLICENSED file, only an unlicensed one — and the two hooks together
+        # leave a hole exactly where the surfaces meet, because the AGPL stamper
+        # EXCLUDES this surface while the Apache stamper accepts any header it
+        # finds. `js-libs/embed` and `js-libs/embed-protocol` sat in that hole:
+        # 36 files carried AGPL-3.0-only on the public integration surface and
+        # both stampers passed them. This hook is the half addlicense cannot do.
+        #
+        # Bash rather than python3, deliberately: `check-added-large-files` and
+        # `tpwi-ledger-citations` are already unrunnable on a host without
+        # python3, and a licence gate should not acquire the same dependency.
+        entry: |
+          bash -c '
+          set -uo pipefail
+          bad=()
+          for f in "$@"; do
+            # The FIRST SPDX identifier in the file is the file`s own licence.
+            id=$(grep -m1 -oE "SPDX-License-Identifier: [A-Za-z0-9.+-]+" "$f" 2>/dev/null | sed "s/.*: //")
+            [ -z "$id" ] && continue          # addlicense owns the absent case
+            [ "$id" = "Apache-2.0" ] && continue
+            bad+=("$f ($id)")
+          done
+          if [ ${#bad[@]} -gt 0 ]; then
+            echo
+            echo "These files are on the Apache-2.0 integration surface but declare"
+            echo "a different licence. A reciprocal licence here reaches the third"
+            echo "party that merely links the package, which is what the surface"
+            echo "exists to avoid (see LICENSING.md):"
+            printf "  %s\n" "${bad[@]}"
+            exit 1
+          fi
+          ' --
+        language: system
+        files: ^(public-repo/|js-libs/rest-client/|js-libs/embed/|js-libs/embed-protocol/|ah-lib/|apps/docs\.agent-harbor\.com/).*\.(c|cc|h|hpp|hh|cpp|go|rs|py|sh|bash|zsh|js|jsx|mjs|ts|tsx|yml|yaml|toml)$
+        # `ah-lib/tests/` is RECORDED DEBT, NOT PERMISSION. On this hook's first
+        # run (2026-10-29) it found 12 files there declaring AGPL-3.0-only while
+        # `ah-lib/LICENSE` is Apache-2.0 and `scripts/sync-to-public-repo.sh`
+        # copies the whole directory into the published repository — the same
+        # drift this hook exists to stop, found independently. They are excluded
+        # rather than relicensed because changing the licence of 12 files is a
+        # decision, not a lint fix; it is filed, and `ah-lib/`'s non-test files
+        # were measured clean, so the exclusion is as narrow as the debt.
+        # Removing this line is the fix; widening it is not.
+        # The `^ah-lib/tests/` entry this replaces excluded the whole
+        # DIRECTORY, so the twelve files of recorded licensing debt and any
+        # future file arriving with a reciprocal header were unguarded alike.
+        # The debt is enumerated instead, which is what makes it debt rather
+        # than permission: these twelve are the AGPL-3.0-only files measured
+        # under `ah-lib/tests/` on 2026-10-29 and re-measured unchanged on
+        # 2026-11-05 (12 of the 32 files this hook's `files:` pattern selects
+        # there; the other 20 are already Apache-2.0 and none is headerless).
+        # Relicensing them is a decision, not a lint fix -- see agent-harbor-pm
+        # `issues/2026-10-29-addlicense-never-corrects-a-wrong-header-so-the-apache-surface-drifted-to-agpl.md`.
+        # A thirteenth misliced file under `ah-lib/tests/` now FAILS here
+        # instead of joining a silent hole.
+        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/(design-first-campaign|desktop-automation-skill|fan-out-parentage|refinement-apply-guard|refinement-isolation|refinement-off-topic|refinement-roster|refinement-unreadable-verdict|role-prompt-capabilities|session-completion|speculative-research)\.test\.ts$|^ah-lib/tests/session-double\.ts$)
         types: [file]
 
       # ========================================================================
@@ -742,35 +1107,47 @@ repos:
         # existence checks are both behind `--check-tests`, which the hook does
         # not pass. Rewriting every `pending` in the largest quarantined plans
         # back to `passing` leaves them passing plain `ah lint` unchanged.
-        entry: |
-          bash -c '
-          set -euo pipefail
-          # Resolve the binary through CARGO_TARGET_DIR, and always build it.
-          #
-          # The previous form was `if [ -x target/debug/ah ]` — reuse it, else
-          # build — and it was wrong twice over on any checkout that redirects
-          # its target directory (this repo does, via the Nix dev shell):
-          #   1. `cargo build` writes to $CARGO_TARGET_DIR while AH_BIN pointed
-          #      at ./target, so the else-branch resolved the wrong path.
-          #   2. Reusing an existing binary at all is unsound: a stale
-          #      `target/debug/ah` satisfies the -x test forever, so the gate
-          #      silently lints with whatever binary happens to sit there.
-          #      Observed running a 17-day-old `ah` that predated the rules it
-          #      was meant to enforce, and that exited 1 on a file the current
-          #      binary accepts.
-          # A no-op incremental build costs ~2s, which is the right price for a
-          # gate that is otherwise not gating.
-          #
-          # `--locked` for the same reason the clippy hook carries it: the
-          # committed lock is cross-platform, and a hook that resolves the graph
-          # without it is free to normalize target-only edges into Cargo.lock
-          # mid-run. prek compares the worktree against the pre-run index after
-          # every hook, so such a write is reported as "files were modified by
-          # this hook" on a checkout the developer never touched.
-          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          cargo build --locked -p ah-cli --bin ah >/dev/null
-          exec "$AH_BIN" lint "$@"
-          ' --
+        # scripts/hooks/ah_lint_gate.py runs it. A commit that stages code builds
+        # `ah` first, always, and lints with that fresh binary; a commit that
+        # stages only docs builds nothing (it lints with an `ah` newer than the
+        # last code change, or defers the lint to CI). Why each half:
+        #
+        # Always build, for a commit that stages code, and through
+        # CARGO_TARGET_DIR. The previous form was `if [ -x target/debug/ah ]`
+        # -- reuse it, else build -- and it was wrong twice over on any
+        # checkout that redirects its target directory (this repo does, via
+        # the Nix dev shell):
+        #   1. `cargo build` writes to $CARGO_TARGET_DIR while AH_BIN pointed
+        #      at ./target, so the else-branch resolved the wrong path.
+        #   2. Reusing an existing binary at all is unsound: a stale
+        #      `target/debug/ah` satisfies the -x test forever, so the gate
+        #      silently lints with whatever binary happens to sit there.
+        #      Observed running a 17-day-old `ah` that predated the rules it
+        #      was meant to enforce, and that exited 1 on a file the current
+        #      binary accepts.
+        # A no-op incremental build costs ~2s, which is the right price for a
+        # gate that is otherwise not gating.
+        #
+        # Never build for a docs-only commit. A cold build of the ah-cli graph
+        # wrote ~10 GiB on a fleet manager's Mac for a spec-only commit and
+        # took it from 11G to 1.2G free
+        # (issues/2026-11-08-the-milestone-hooks-build-ah-for-a-docs-only-
+        # commit-and-no-hook-checks-free-disk-before-cargo.org). The binary a
+        # docs-only commit may lint with is held to the soundness rule above:
+        # it must be newer than every tracked file that is not docs (file times,
+        # so a pull or a branch switch makes it stale).
+        #
+        # `--locked` for the same reason the clippy hook carries it: the
+        # committed lock is cross-platform, and a hook that resolves the graph
+        # without it is free to normalize target-only edges into Cargo.lock
+        # mid-run. prek compares the worktree against the pre-run index after
+        # every hook, so such a write is reported as "files were modified by
+        # this hook" on a checkout the developer never touched.
+        #
+        # Before any build, the free space of the target directory's
+        # filesystem is checked against a floor (scripts/hooks/
+        # cargo_disk_guard.py; AH_HOOK_MIN_FREE_DISK_GB moves it).
+        entry: python3 scripts/hooks/ah_lint_gate.py lint
         language: system
         files: \.(milestones|plan)\.org$
         exclude: >-
@@ -792,18 +1169,11 @@ repos:
         # Other initiative milestone files carry pre-existing pending-test debt;
         # run `just lint-milestone-status-gate` to gate the whole tree once that
         # debt is cleared, then widen this hook to `specs`.
-        entry: |
-          bash -c '
-          set -euo pipefail
-          # Same resolution as the milestone-lint hook above, and for the same
-          # reason: a stale ./target/debug/ah shadowed the real binary under
-          # $CARGO_TARGET_DIR, so this gate ran code that predated its own rules.
-          # `--locked` for the same reason too: no gate may rewrite the
-          # cross-platform Cargo.lock as a side effect of resolving the graph.
-          AH_BIN="${CARGO_TARGET_DIR:-target}/debug/ah"
-          cargo build --locked -p ah-cli --bin ah >/dev/null
-          exec "$AH_BIN" lint --status-gate milestones/Durable-Execution-State-and-HA.milestones.org
-          ' --
+        # Same gate as the milestone-lint hook above, and for the same reasons:
+        # builds `ah` for a commit that stages code (locked, through
+        # CARGO_TARGET_DIR, after the free-disk check), builds nothing for a
+        # docs-only commit.
+        entry: python3 scripts/hooks/ah_lint_gate.py status-gate milestones/Durable-Execution-State-and-HA.milestones.org
         language: system
         files: ^milestones/Durable-Execution-State-and-HA\.milestones\.org$
         pass_filenames: false

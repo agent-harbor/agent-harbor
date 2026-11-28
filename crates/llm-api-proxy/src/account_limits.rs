@@ -68,7 +68,6 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,6 +104,26 @@ pub trait AccountLimitSink: Send + Sync + fmt::Debug {
         let _ = account_id;
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// The sink's buffer counters, for the admin surface
+    /// (`crate::remote::observability`). Only a buffering sink
+    /// ([`IngestBufferSink`]) has them.
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        None
+    }
+}
+
+/// The counters of an [`IngestBufferSink`] at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct IngestSnapshot {
+    /// Observations waiting for the receiver.
+    pub buffered: usize,
+    /// The most observations the buffer holds.
+    pub capacity: usize,
+    /// Observations dropped because the buffer was full.
+    pub dropped: u64,
+    /// Observations the receiver refused for good.
+    pub rejected: u64,
 }
 
 /// Sink (a): a direct write to the daemon database the session binding
@@ -409,6 +428,16 @@ impl IngestBufferSink {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The buffer's counters now ([`IngestSnapshot`]).
+    pub fn snapshot(&self) -> IngestSnapshot {
+        IngestSnapshot {
+            buffered: self.pending(),
+            capacity: self.capacity,
+            dropped: self.dropped(),
+            rejected: self.rejected(),
+        }
+    }
+
     /// How many observations wait for the receiver.
     pub fn pending(&self) -> usize {
         self.buffer.lock().map(|buffer| buffer.entries.len()).unwrap_or(0)
@@ -515,6 +544,11 @@ impl IngestBufferSink {
                     .collect(),
                 // These sinks keep no latest rows, so they refresh none (AL16).
                 refreshed: Vec::new(),
+                // A proxy reports windows only (milestone AL39): the hub refuses
+                // a proxy's batch carrying facts, a roster or a device status.
+                facts: Vec::new(),
+                roster: None,
+                device_status: None,
             };
             match self.poster.post(&body).await? {
                 IngestAnswer::Acked(ack) => {
@@ -593,6 +627,10 @@ impl AccountLimitSink for IngestBufferSink {
             self.push(observations)?;
             self.flush().await
         })
+    }
+
+    fn ingest_snapshot(&self) -> Option<IngestSnapshot> {
+        Some(self.snapshot())
     }
 }
 
@@ -1048,58 +1086,16 @@ impl AccountLimitWindows {
 /// without limit in the proxy's memory.
 pub const MAX_USAGE_BODY_BYTES: usize = 1024 * 1024;
 
-/// The largest zstd window a usage body may declare (2^23 = 8 MiB), the
-/// limit RFC 8878 sets for the HTTP `zstd` content coding
-/// (<https://www.rfc-editor.org/rfc/rfc8878#section-3.1.1.1.2>). A frame
-/// declaring a larger window is refused before libzstd allocates it, so a
-/// hostile frame header cannot make the proxy reserve its default 128 MiB.
-///
-/// The other codings bound their own working memory: gzip and deflate use a
-/// 32 KiB window, and brotli at most 16 MiB (`brotli-decompressor` reads the
-/// standard format; its large-window extension is off unless a caller asks
-/// for it).
-const ZSTD_WINDOW_LOG_MAX: u32 = 23;
-
-/// `body` decoded from its `Content-Encoding`
-/// (<https://www.rfc-editor.org/rfc/rfc9110#section-8.4.1>): identity (no
-/// header), `gzip`, `deflate` (zlib-wrapped, or raw deflate as some servers
-/// send it), `br` (<https://www.rfc-editor.org/rfc/rfc7932>) or `zstd`
-/// (<https://www.rfc-editor.org/rfc/rfc8878>). `None` for any other or stacked
+/// `body` decoded from its `Content-Encoding` through
+/// [`crate::content_coding::decode_content_coding`] (identity, `gzip`,
+/// `deflate`, `br`, `zstd`, or a stacked list of them). `None` for any other
 /// coding, a corrupt body, or one larger than [`MAX_USAGE_BODY_BYTES`]
 /// decoded.
 pub fn decode_usage_body<'a>(
     content_encoding: Option<&str>,
     body: &'a [u8],
 ) -> Option<Cow<'a, [u8]>> {
-    let coding = content_encoding.map(str::trim).unwrap_or("").to_ascii_lowercase();
-    let decoded = match coding.as_str() {
-        "" | "identity" => {
-            return (body.len() <= MAX_USAGE_BODY_BYTES).then_some(Cow::Borrowed(body));
-        }
-        "gzip" | "x-gzip" => read_bounded(flate2::read::GzDecoder::new(body)),
-        "deflate" => read_bounded(flate2::read::ZlibDecoder::new(body))
-            .or_else(|| read_bounded(flate2::read::DeflateDecoder::new(body))),
-        "br" => read_bounded(brotli_decompressor::Decompressor::new(body, 4096)),
-        "zstd" => zstd::stream::read::Decoder::new(body)
-            .and_then(|mut decoder| {
-                decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
-                Ok(decoder)
-            })
-            .ok()
-            .and_then(read_bounded),
-        _ => None,
-    }?;
-    Some(Cow::Owned(decoded))
-}
-
-/// Everything `reader` yields, unless reading fails or it yields more than
-/// [`MAX_USAGE_BODY_BYTES`]. The bound is enforced while decoding: `take`
-/// stops the decoder one byte past it, so a body that expands without limit
-/// costs at most that much output memory and is never decoded to the end.
-fn read_bounded(reader: impl std::io::Read) -> Option<Vec<u8>> {
-    let mut decoded = Vec::new();
-    reader.take(MAX_USAGE_BODY_BYTES as u64 + 1).read_to_end(&mut decoded).ok()?;
-    (decoded.len() <= MAX_USAGE_BODY_BYTES).then_some(decoded)
+    crate::content_coding::decode_content_coding(content_encoding, body, MAX_USAGE_BODY_BYTES)
 }
 
 fn unix_now_ms() -> i64 {
@@ -1257,12 +1253,15 @@ mod tests {
     #[test]
     fn al20_usage_bodies_are_unattributable_and_record_nothing() {
         use ah_cred_test_server::usage::{
-            deepseek_balance_body, moonshot_balance_body, zai_quota_limit_body,
+            deepseek_balance_body, minimax_remains_body, moonshot_balance_body,
+            zai_quota_limit_body,
         };
+        // Milestone AL29 adds MiniMax's remains call under the same rule.
         let bodies = [
             (UsageEndpoint::DeepSeekBalance, deepseek_balance_body()),
             (UsageEndpoint::MoonshotBalance, moonshot_balance_body()),
             (UsageEndpoint::ZaiQuotaLimit, zai_quota_limit_body()),
+            (UsageEndpoint::MinimaxRemains, minimax_remains_body()),
         ];
         for (endpoint, body) in &bodies {
             // Vacuity guard: the body is one the endpoint's parser reads.
@@ -1393,7 +1392,8 @@ mod tests {
                 "{coding:?}"
             );
         }
-        // Unknown and stacked codings, and a corrupt body, are not guessed at.
+        // Unknown codings, a stacked list whose outer layer is missing, and
+        // a corrupt body are not guessed at.
         assert_eq!(decode_usage_body(Some("compress"), &gzip), None);
         assert_eq!(decode_usage_body(Some("gzip, br"), &gzip), None);
         assert_eq!(decode_usage_body(Some("gzip"), b"not gzip"), None);
@@ -1434,7 +1434,10 @@ mod tests {
     /// ends is cut off one byte past the bound.
     #[test]
     fn the_decoded_bound_is_enforced_incrementally() {
-        assert_eq!(read_bounded(std::io::repeat(b'{')), None);
+        assert_eq!(
+            crate::content_coding::read_bounded(std::io::repeat(b'{'), MAX_USAGE_BODY_BYTES),
+            None
+        );
         // A reader that counts what is drawn from it: the decoder stops long
         // before the end of a 64 MiB bomb.
         struct Counting<'a> {
@@ -1464,7 +1467,10 @@ mod tests {
             inner: &bomb,
             drawn: &drawn,
         });
-        assert_eq!(read_bounded(reader), None);
+        assert_eq!(
+            crate::content_coding::read_bounded(reader, MAX_USAGE_BODY_BYTES),
+            None
+        );
         assert!(
             drawn.get() < bomb.len() / 4,
             "read {} of {} compressed bytes ({expanded} decoded)",
@@ -1517,7 +1523,7 @@ mod tests {
         let narrow_window = {
             let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("zstd");
             encoder.include_contentsize(false).expect("zstd");
-            encoder.window_log(ZSTD_WINDOW_LOG_MAX).expect("zstd");
+            encoder.window_log(crate::content_coding::ZSTD_WINDOW_LOG_MAX).expect("zstd");
             encoder.write_all(&body).expect("zstd");
             encoder.finish().expect("zstd")
         };
@@ -1790,6 +1796,7 @@ mod ingest_buffer_tests {
                             .last()
                             .map_or(0, |upload| upload.local_seq),
                         clock_skew_ms: 0,
+                        accepted: Vec::new(),
                     },
                 ))
             })

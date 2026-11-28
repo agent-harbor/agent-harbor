@@ -11,13 +11,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, GetInitialTasksResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
-    LaunchTaskResponse, MintSessionCapabilityRequest, MintSessionCapabilityResponse,
-    MintUiCredentialRequest, MintUiCredentialResponse, OpenSessionSocketTunnelResponse,
-    PrepareSessionResponse, PrepareWorkspaceResponse, ReconcileFleetResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
-    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
+    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest,
+    DesktopRequestGrantRequest, DesktopRequestGrantResponse, DesktopResponse,
+    GetFleetEnrollmentsResponse, GetFleetTargetsResponse, GetInitialTasksResponse,
+    GetRemoteSessionsResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
+    LaunchTaskResponse, MintDesktopCapabilityRequest, MintDesktopCapabilityResponse,
+    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
+    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
+    PrepareWorkspaceResponse, QueueWriteWireResponse, ReconcileFleetResponse,
+    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse, SessionRouteResponse,
+    SessionStreamFramePush, SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
+    SubscribeSessionEventsRequest, SubscribeSessionEventsResponse, TaskEventPush,
     UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    UnsubscribeSessionEventsResponse,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -31,7 +37,10 @@ use ah_domain_types::AgentChoice;
 use ah_ipc::{BoxedIpcStream, IpcStream};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 
-use crate::server_pool::{ServerConnectionPool, ServerConnectionStatus};
+use crate::adaptive_stream::ElevatedFrame;
+use crate::server_pool::ServerConnectionStatus;
+use crate::session_router::{SessionOperation, SessionRequest, SessionRouteReply};
+use crate::upstream::{RemoteSessionsSnapshot, UpstreamBroker};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -125,6 +134,47 @@ pub type FleetReconciler = Arc<
 /// tell "this daemon reconciled and there was nothing to do" from "this daemon
 /// does not do fleet reconciliation at all".
 pub const FLEET_RECONCILER_UNCONFIGURED: &str = "fleet reconciler not configured in this daemon";
+
+/// Login-First-Onboarding M6: the daemon-side callable that answers the
+/// `GetFleetEnrollments` control RPC with this daemon's own fleet enrollments.
+///
+/// Injected for the same reason as [`FleetReconciler`]: the enrollment pool and
+/// its status row type live in `ah-cli`. The `Ok` payload is the JSON array of
+/// rows `ah login status` renders
+/// (`ah_cli::enroll::control_protocol::EnrollmentStatus`). It is a pure read:
+/// rows carry names, addresses, states and certificate validity, never a
+/// credential (specs/Fleet-Observability.md FOBS-AREQ4).
+pub type FleetStatusReporter = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no fleet status reporter wired in answers
+/// `GetFleetEnrollments` with: an error, so a caller can tell "this daemon runs
+/// no enrollments" (an empty list) from "this daemon cannot say".
+pub const FLEET_STATUS_UNCONFIGURED: &str = "fleet enrollment status not configured in this daemon";
+
+/// Daemon-as-single-writer: the daemon-side callable that performs the viewer
+/// queue write a `QueueWrite` control request carries
+/// (`specs/Agent-Notification-Channel.md` § "The daemon is the single writer").
+///
+/// Injected for the same reason as [`FleetStatusReporter`]: the daemon's queue,
+/// its allowlist and the workspace feed live in `ah-cli` and below, none of
+/// which this crate depends on. The argument is the request's JSON payload and
+/// the `Ok` value the JSON reply; both are defined by
+/// `ah_notification_routing::queue_forward`.
+pub type QueueWriter = Arc<
+    dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no queue writer wired in answers `QueueWrite` with. The
+/// viewer reads it as "write the file yourself".
+pub const QUEUE_WRITER_UNCONFIGURED: &str = "queue writer not configured in this daemon";
 
 /// What a daemon with no upstream connection pool answers to
 /// `GetServerConnections` (an error, not an empty list, for the same reason as
@@ -548,8 +598,23 @@ impl Drop for ConnectionBoundCredentials {
 /// refusal.
 pub struct ControlPeer {
     peer: ah_ipc::PeerProcess,
+    /// Whether the caller read the connection's kernel peer credentials at
+    /// all. `false` for [`Self::anonymous`], the entry point that serves a
+    /// connection without looking at who is on it; see
+    /// [`authorize_session_steering`].
+    attested: bool,
     ui_minter: Option<UiCredentialMinter>,
     session_minter: Option<SessionCapabilityMinter>,
+    /// The desktop input service (GA7, DMI-AREQ1). `None` on a daemon with no
+    /// desktop backend, which answers desktop requests `backend-unavailable`.
+    desktop: Option<Arc<crate::desktop_input::DesktopService>>,
+    /// Answers `GetFleetEnrollments` (Login-First-Onboarding M6). `None` on a
+    /// daemon with no fleet enrollment pool, which answers it with
+    /// [`FLEET_STATUS_UNCONFIGURED`].
+    fleet_status: Option<FleetStatusReporter>,
+    /// Performs `QueueWrite` requests. `None` on a daemon with no notification
+    /// queue, which answers them with [`QUEUE_WRITER_UNCONFIGURED`].
+    queue_writer: Option<QueueWriter>,
 }
 
 impl ControlPeer {
@@ -557,8 +622,12 @@ impl ControlPeer {
     pub fn anonymous() -> Self {
         Self {
             peer: ah_ipc::PeerProcess::unknown(),
+            attested: false,
             ui_minter: None,
             session_minter: None,
+            desktop: None,
+            fleet_status: None,
+            queue_writer: None,
         }
     }
 
@@ -567,8 +636,36 @@ impl ControlPeer {
     pub fn new(peer: ah_ipc::PeerProcess, ui_minter: Option<UiCredentialMinter>) -> Self {
         Self {
             peer,
+            attested: true,
             ui_minter,
             session_minter: None,
+            desktop: None,
+            fleet_status: None,
+            queue_writer: None,
+        }
+    }
+
+    /// Whether this connection may act on a session that already exists.
+    ///
+    /// `steering_request` holds the closed set and the reason each request
+    /// is in or out of it; it is wider than typing into a session (it also
+    /// covers the socket tunnel, the routed operations and the three
+    /// session-id-keyed lifecycle requests). See
+    /// [`authorize_session_steering`] for the attestation itself.
+    ///
+    /// # Errors
+    ///
+    /// Carries why, for the refusal the client is sent.
+    pub fn may_steer_sessions(&self) -> Result<(), String> {
+        match self.attested {
+            true => authorize_session_steering(&self.peer),
+            // A connection served without reading its peer credentials.
+            // Only the embedder and test entry points
+            // ([`serve_control_socket`] and friends) make one; the daemon
+            // builds every peer with [`Self::new`]. Refusing here would
+            // refuse every such caller without refusing a single sandboxed
+            // one, because nothing sandboxed reaches those listeners.
+            false => Ok(()),
         }
     }
 
@@ -581,6 +678,84 @@ impl ControlPeer {
     ) -> Self {
         self.session_minter = minter;
         self
+    }
+
+    /// Serve GA7's desktop requests (`ControlRequest::Desktop`,
+    /// `DesktopGrants`, `MintDesktopCapability`) from `desktop`. A connection
+    /// without one answers them `backend-unavailable`.
+    pub fn with_desktop_service(
+        mut self,
+        desktop: Option<Arc<crate::desktop_input::DesktopService>>,
+    ) -> Self {
+        self.desktop = desktop;
+        self
+    }
+
+    /// Answer `GetFleetEnrollments` from `reporter` (Login-First-Onboarding
+    /// M6, `ah login status`). A connection without one answers it with
+    /// [`FLEET_STATUS_UNCONFIGURED`].
+    ///
+    /// Carried on the connection rather than threaded through the dispatcher
+    /// beside [`FleetReconciler`] because the request is answered in the
+    /// connection loop, as the other per-daemon reads that need an injected
+    /// service (the desktop requests) are.
+    pub fn with_fleet_status(mut self, reporter: Option<FleetStatusReporter>) -> Self {
+        self.fleet_status = reporter;
+        self
+    }
+
+    /// Perform `QueueWrite` requests with `writer` (daemon-as-single-writer).
+    /// A connection without one answers them [`QUEUE_WRITER_UNCONFIGURED`].
+    pub fn with_queue_writer(mut self, writer: Option<QueueWriter>) -> Self {
+        self.queue_writer = writer;
+        self
+    }
+}
+
+/// Perform a viewer's queue write and wrap the answer. The reply's
+/// `result_json` is a JSON `Result<serde_json::Value, String>`: the writer's
+/// JSON reply on `Ok`, and on `Err` why the daemon could not even attempt it.
+async fn answer_queue_write(
+    request: &ah_core::control_plane_wire::QueueWriteWireRequest,
+    control_peer: &ControlPeer,
+) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.queue_writer.as_ref() {
+        Some(write) => write(request.payload_json.clone()).await.and_then(|raw| {
+            serde_json::from_slice(&raw).map_err(|e| format!("decode the queue write reply: {e}"))
+        }),
+        None => Err(QUEUE_WRITER_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => ControlResponse::QueueWrite(QueueWriteWireResponse {
+            request_id: request.request_id,
+            result_json,
+        }),
+        Err(e) => ControlResponse::internal(
+            request.request_id,
+            &format!("encode QueueWrite result: {e}"),
+        ),
+    }
+}
+
+/// Answer `GetFleetEnrollments` with the reporter's rows, or with an `Err`
+/// naming why there are none to give. The reply's `result_json` is a JSON
+/// `Result<serde_json::Value, String>` whose `Ok` is the reporter's array.
+async fn answer_fleet_enrollments(request_id: u64, control_peer: &ControlPeer) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.fleet_status.as_ref() {
+        Some(report) => report().await.and_then(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("decode fleet enrollment rows: {e}"))
+        }),
+        None => Err(FLEET_STATUS_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id,
+            result_json,
+        }),
+        Err(e) => ControlResponse::internal(
+            request_id,
+            &format!("encode GetFleetEnrollments result: {e}"),
+        ),
     }
 }
 
@@ -623,9 +798,270 @@ pub fn authorize_ui_credential_peer(peer: &ah_ipc::PeerProcess) -> Result<(), St
     }
 }
 
+/// Whether `peer` may **steer** a session over the control socket:
+/// `StopTask`, `ClearTask` and `SendPrompt`.
+///
+/// The same rule, and the same kernel attestation, as the recorder's own
+/// steering socket (`ah_core::recorder_control::authorize_steering`) and the
+/// UI-credential mint above: a process the kernel places inside a sandbox is
+/// refused, whatever it names and whatever it presents.
+///
+/// # Why these three
+///
+/// Sandboxed agents can reach the control socket — they are handed its path
+/// so they can report their own events and subscribe to prompts — and these
+/// three are the operations that act on a session rather than describing
+/// one. `SendPrompt` types into it, `StopTask` ends its run and `ClearTask`
+/// discards it. Listing sessions, reading drafts and fetching an execution
+/// are reads, and an agent that may see them is not thereby able to change
+/// anything.
+///
+/// Without this, "the investigator … cannot send input to the stalled
+/// session, resume it or end it"
+/// (`specs/Halt-Discovery.md` § "Investigation of silent sessions") was true
+/// of the recorder's follower socket and false of the daemon's control
+/// plane, which is the route a sandboxed agent actually has. The investigating
+/// session Halt-Discovery H4 launches is the first Agent Harbor process that
+/// runs as this user and must *not* hold the user's own authority, so the
+/// rule that was adequate while every peer was the user is no longer.
+///
+/// Windows cannot attest a named-pipe peer
+/// (`issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`);
+/// there the pipe's owner-only access is the boundary, exactly as it is for
+/// [`authorize_ui_credential_peer`].
+/// `Unknown` is refused, which is deliberate and bounded: the supported
+/// platform set is Linux, macOS and Windows. Linux attests through the PID
+/// namespace and macOS through `LOCAL_PEERPID`, and Windows is exempt below.
+/// On any other Unix `sandbox_attestation` returns `Unknown` and every
+/// steering call is refused — failing closed on a platform Agent Harbor does
+/// not ship rather than failing open on one it does.
+pub fn authorize_session_steering(peer: &ah_ipc::PeerProcess) -> Result<(), String> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match peer.sandbox_attestation() {
+        ah_ipc::SandboxAttestation::Unsandboxed => Ok(()),
+        ah_ipc::SandboxAttestation::Sandboxed(reason) => Err(format!(
+            "a sandboxed process cannot steer a session: {reason}"
+        )),
+        ah_ipc::SandboxAttestation::Unknown(reason) => Err(format!(
+            "the connecting process could not be attested to run outside every sandbox, so it \
+             cannot steer a session: {reason}"
+        )),
+    }
+}
+
 /// The most accounts one `MintSessionCapability` may name: a session's
 /// launch account and its permitted alternates, never a registry dump.
 const MAX_SESSION_CAPABILITY_ACCOUNTS: usize = 64;
+
+/// GA7 / DMI-AREQ1: answer one desktop request for `control_peer`.
+async fn answer_desktop(request: &DesktopRequest, control_peer: &ControlPeer) -> DesktopResponse {
+    let refused = |request_id: u64, code: &str, grant: Vec<u8>, message: String| DesktopResponse {
+        request_id,
+        ok: false,
+        code: code.as_bytes().to_vec(),
+        grant,
+        message: message.into_bytes(),
+        result_json: Vec::new(),
+    };
+    let Some(service) = control_peer.desktop.as_ref() else {
+        let refusal = crate::desktop_input::backend_unavailable();
+        return refused(
+            request.request_id,
+            refusal.code,
+            Vec::new(),
+            refusal.message,
+        );
+    };
+    let decoded = (|| -> Result<(String, String, ah_core::desktop_input::DesktopOp), String> {
+        let session = std::str::from_utf8(&request.session_id)
+            .map_err(|_| "the session id is not UTF-8".to_string())?;
+        let capability = std::str::from_utf8(&request.capability)
+            .map_err(|_| "the capability is not UTF-8".to_string())?;
+        let op = ah_core::desktop_input::DesktopOp::from_json(&request.op_json)
+            .map_err(|error| format!("the desktop operation does not decode: {error}"))?;
+        Ok((session.to_string(), capability.to_string(), op))
+    })();
+    let (session, capability, op) = match decoded {
+        Ok(decoded) => decoded,
+        Err(reason) => {
+            let refusal = crate::desktop_input::bad_request(reason);
+            return refused(
+                request.request_id,
+                refusal.code,
+                Vec::new(),
+                refusal.message,
+            );
+        }
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match service.handle(&facts, &session, &capability, op).await {
+        Ok(output) => DesktopResponse {
+            request_id: request.request_id,
+            ok: true,
+            code: Vec::new(),
+            grant: Vec::new(),
+            message: output.message.into_bytes(),
+            // The data of a read travels as JSON in its own field. An encoding
+            // failure of a value that was decoded from JSON cannot happen, and
+            // an empty field is what a verb without data sends anyway.
+            result_json: output
+                .data
+                .map(|data| serde_json::to_vec(&data).unwrap_or_default())
+                .unwrap_or_default(),
+        },
+        Err(refusal) => {
+            let grant = refusal
+                .grant
+                .map(|grant| grant.as_str().as_bytes().to_vec())
+                .unwrap_or_default();
+            refused(request.request_id, refusal.code, grant, refusal.message)
+        }
+    }
+}
+
+/// GA7 / DMI-AREQ1: the grant status, for the user's own client only.
+fn answer_desktop_grants(
+    request: &DesktopGrantsRequest,
+    control_peer: &ControlPeer,
+) -> DesktopGrantsResponse {
+    let refuse = |error: String| DesktopGrantsResponse {
+        request_id: request.request_id,
+        ok: false,
+        grants_json: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            return refuse("the grant status is for the user's own client".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    match serde_json::to_vec(&service.grants()) {
+        Ok(grants_json) => DesktopGrantsResponse {
+            request_id: request.request_id,
+            ok: true,
+            grants_json,
+            error: Vec::new(),
+        },
+        Err(error) => refuse(format!("the grant status does not encode: {error}")),
+    }
+}
+
+/// GA8 / DMI-AREQ1: raise the OS prompt for one grant, for the user's own
+/// client only. The daemon makes the request, so the OS attributes the grant to
+/// the daemon's identity whatever process asked.
+fn answer_desktop_request_grant(
+    request: &DesktopRequestGrantRequest,
+    control_peer: &ControlPeer,
+) -> DesktopRequestGrantResponse {
+    let refuse = |error: String| DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: false,
+        outcome: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            return refuse("the grant prompt is for the user's own client".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(grant) = std::str::from_utf8(&request.grant)
+        .ok()
+        .and_then(ah_core::desktop_input::Grant::parse)
+    else {
+        return refuse("the grant is not one of accessibility or screen-recording".to_string());
+    };
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    let outcome = service.request_grant(grant);
+    tracing::info!(
+        grant = grant.as_str(),
+        outcome = outcome.as_str(),
+        "desktop grant prompt requested by the user's client"
+    );
+    DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: true,
+        outcome: outcome.as_str().as_bytes().to_vec(),
+        error: Vec::new(),
+    }
+}
+
+/// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, for the
+/// user's own client only (the `MintSessionCapability` pattern).
+fn mint_desktop_capability(
+    request: &MintDesktopCapabilityRequest,
+    control_peer: &ControlPeer,
+) -> MintDesktopCapabilityResponse {
+    let refuse = |error: String| MintDesktopCapabilityResponse {
+        request_id: request.request_id,
+        ok: false,
+        token: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            warn!(
+                target: "ah_audit",
+                event = "desktop_capability_refused",
+                "refused a desktop capability to a sandboxed caller"
+            );
+            return refuse("a sandboxed caller cannot mint a desktop capability".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    let text = |bytes: &[u8], what: &str| {
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|_| format!("{what} is not UTF-8"))
+    };
+    let spec = (|| -> Result<crate::desktop_input::CapabilitySpec, String> {
+        Ok(crate::desktop_input::CapabilitySpec {
+            session_id: text(&request.session_id, "the session id")?,
+            agent: text(&request.agent, "the agent label")?,
+            verbs: request
+                .verbs
+                .iter()
+                .map(|verb| text(verb, "a capability verb"))
+                .collect::<Result<_, _>>()?,
+            apps: request
+                .apps
+                .iter()
+                .map(|app| text(app, "an application name"))
+                .collect::<Result<_, _>>()?,
+            ttl: std::time::Duration::from_secs(request.ttl_secs),
+        })
+    })();
+    let spec = match spec {
+        Ok(spec) => spec,
+        Err(error) => return refuse(error),
+    };
+    match service.mint_capability(spec) {
+        Ok(token) => MintDesktopCapabilityResponse {
+            request_id: request.request_id,
+            ok: true,
+            token: token.into_bytes(),
+            error: Vec::new(),
+        },
+        Err(error) => refuse(error),
+    }
+}
 
 /// Answer a `MintSessionCapability` for `control_peer` (Account Limits
 /// Dashboard AL2c). The peer must attest unsandboxed, exactly as for a UI
@@ -772,7 +1208,10 @@ fn mint_ui_credential(
 /// The production daemon's control-socket surface: everything
 /// [`serve_control_socket_with_remote_tunnel_and_fleet`] serves, plus SDS5's
 /// `MintUiCredential` for the attested `control_peer`, plus
-/// Federated-Remote-Daemon M1's `GetServerConnections` from `server_pool`.
+/// Federated-Remote-Daemon M1's `GetServerConnections`, M2's
+/// `SubscribeSessionEvents` / `UnsubscribeSessionEvents` / `GetRemoteSessions`
+/// and M3's routed `GetSession` / `StopSession` / `SendSessionPrompt` /
+/// `GetSessionDiff` / `GetSessionTimeline` from `upstream`.
 pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: impl IpcStream + 'static,
@@ -780,7 +1219,7 @@ pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     resolver: Option<SessionSocketResolver>,
     fleet_reconciler: Option<FleetReconciler>,
     control_peer: ControlPeer,
-    server_pool: Option<ServerConnectionPool>,
+    upstream: Option<UpstreamBroker>,
 ) -> Result<()> {
     serve_control_socket_inner(
         task_manager,
@@ -789,7 +1228,7 @@ pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
         remote_workspace,
         fleet_reconciler,
         control_peer,
-        server_pool,
+        upstream,
     )
     .await
 }
@@ -801,7 +1240,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
     control_peer: ControlPeer,
-    server_pool: Option<ServerConnectionPool>,
+    upstream: Option<UpstreamBroker>,
 ) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
@@ -812,6 +1251,12 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         control_peer.ui_minter.clone(),
         control_peer.session_minter.clone(),
     );
+    // Federated-Remote-Daemon M2: this connection's elevated session
+    // subscriptions. Dropped with this frame however the loop ends, which
+    // aborts their forwarding tasks and so releases every elevation lease
+    // the peer held: a peer that crashes counts down like one that
+    // unsubscribes.
+    let mut session_subscriptions = SessionSubscriptions::default();
 
     loop {
         let req = match read_request(&mut reader).await {
@@ -826,6 +1271,26 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             }
         };
 
+        // The steering gate, first in the loop and therefore before every
+        // handler: a request that can reach a running session (`StopTask`,
+        // `ClearTask`, `SendPrompt`, the session-socket tunnel, the routed
+        // attach and M3's routed stop and prompt) is refused to a peer that
+        // does not attest unsandboxed ([`authorize_session_steering`]).
+        //
+        // Its position is load-bearing, not tidiness. The handlers below
+        // `continue` or hijack the stream, so a gate placed after any of
+        // them does not run for that request: the session-socket tunnel used
+        // to be handled above the gate and was reachable by a sandboxed
+        // peer, which is how the investigating agent could have typed into
+        // the session it was investigating. Keep this block first.
+        //
+        // Refused in the shape the client already decodes, so it reads the
+        // reason rather than a timeout.
+        if let Some(response) = refuse_steering(&req, &control_peer) {
+            send(&writer, response).await;
+            continue;
+        }
+
         // SDS5: a UI credential is minted here, where the peer is known, and
         // only for a peer `authorize_ui_credential_peer` accepts.
         if let ControlRequest::MintUiCredential(r) = &req {
@@ -833,11 +1298,74 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             send(&writer, ControlResponse::MintUiCredential(response)).await;
             continue;
         }
+        // GA7 / DMI-AREQ1: desktop input is answered here, where the peer's
+        // kernel facts are known. The service classifies the caller and
+        // applies the capability, consent, kill switch and rate limit.
+        if let ControlRequest::Desktop(r) = &req {
+            let response = answer_desktop(r, &control_peer).await;
+            send(&writer, ControlResponse::Desktop(response)).await;
+            continue;
+        }
+        if let ControlRequest::DesktopGrants(r) = &req {
+            let response = answer_desktop_grants(r, &control_peer);
+            send(&writer, ControlResponse::DesktopGrants(response)).await;
+            continue;
+        }
+        if let ControlRequest::DesktopRequestGrant(r) = &req {
+            let response = answer_desktop_request_grant(r, &control_peer);
+            send(&writer, ControlResponse::DesktopRequestGrant(response)).await;
+            continue;
+        }
+        if let ControlRequest::MintDesktopCapability(r) = &req {
+            let response = mint_desktop_capability(r, &control_peer);
+            send(&writer, ControlResponse::MintDesktopCapability(response)).await;
+            continue;
+        }
+        // Login-First-Onboarding M6: this daemon's own fleet enrollments, from
+        // the reporter the connection carries.
+        if let ControlRequest::GetFleetEnrollments(r) = &req {
+            let response = answer_fleet_enrollments(r.request_id, &control_peer).await;
+            send(&writer, response).await;
+            continue;
+        }
+        // Daemon-as-single-writer: a viewer's queue write, performed by the
+        // writer the connection carries. Past the steering gate above, which
+        // refuses it to a peer that is not attested unsandboxed.
+        if let ControlRequest::QueueWrite(r) = &req {
+            let response = answer_queue_write(r, &control_peer).await;
+            send(&writer, response).await;
+            continue;
+        }
         // Account Limits AL2c: likewise for a capture wrapper's limit-ingest
         // capability, which only an attested unsandboxed launcher obtains.
         if let ControlRequest::MintSessionCapability(r) = &req {
             let response = mint_session_capability(r, &control_peer, &mut bound_credentials);
             send(&writer, ControlResponse::MintSessionCapability(response)).await;
+            continue;
+        }
+        // Federated-Remote-Daemon M2: elevated subscriptions belong to this
+        // connection, so they are handled here, next to its state.
+        if let ControlRequest::SubscribeSessionEvents(r) = &req {
+            let response = subscribe_session_events(
+                r,
+                upstream.as_ref(),
+                &writer,
+                &next_subscription_id,
+                &mut session_subscriptions,
+            );
+            send(&writer, ControlResponse::SubscribeSessionEvents(response)).await;
+            continue;
+        }
+        if let ControlRequest::UnsubscribeSessionEvents(r) = &req {
+            let ok = session_subscriptions.remove(r.subscription_id);
+            send(
+                &writer,
+                ControlResponse::UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse {
+                    request_id: r.request_id,
+                    ok,
+                }),
+            )
+            .await;
             continue;
         }
 
@@ -889,40 +1417,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
                     )
                     .await;
 
-                    // Drop the Arc<Mutex<_>> wrapping the writer so we can
-                    // unwrap to the raw write half and reunite with the
-                    // reader. There are no outstanding clones of `writer`
-                    // because `OpenSessionSocketTunnel` is dispatched inline
-                    // (no spawned subscription tasks share the writer at
-                    // this point in the loop).
-                    let writer = match Arc::try_unwrap(writer) {
-                        Ok(mu) => mu.into_inner(),
-                        Err(_arc) => {
-                            warn!(
-                                "session-socket tunnel: writer Arc has outstanding clones; aborting tunnel handoff"
-                            );
-                            return Ok(());
-                        }
-                    };
-                    let control_stream: BoxedIpcStream = reader.unsplit(writer);
-
-                    // Bridge bytes between the follower (control stream) and
-                    // the resolved executor session socket — a local UDS or a
-                    // remote QUIC bidi stream, transparently. Either direction
-                    // closing tears down the tunnel.
-                    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
-                    let (mut exec_r, mut exec_w) = tokio::io::split(target);
-
-                    let c_to_e = async move {
-                        let _ = tokio::io::copy(&mut ctrl_r, &mut exec_w).await;
-                        let _ = exec_w.shutdown().await;
-                    };
-                    let e_to_c = async move {
-                        let _ = tokio::io::copy(&mut exec_r, &mut ctrl_w).await;
-                        let _ = ctrl_w.shutdown().await;
-                    };
-
-                    tokio::join!(c_to_e, e_to_c);
+                    bridge_control_stream(reader, writer, target, "session-socket tunnel").await;
                     return Ok(());
                 }
                 Err(err) => {
@@ -941,6 +1436,38 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             }
         }
 
+        // Self-Hosted-Fleet M13: a routed terminal attach. On a `remote`
+        // reply the connection becomes the attached terminal, exactly like a
+        // session-socket tunnel; any other reply keeps it in request mode.
+        if let ControlRequest::AttachSessionTerminal(r) = &req {
+            let request_id = r.request_id;
+            // The tunnel takes the connection's writer for itself, which it
+            // cannot while an elevated subscription's forwarder shares it.
+            let (result, target) = if Arc::strong_count(&writer) > 1 {
+                (
+                    Err("attach on a control connection of its own (this one has \
+                         subscriptions)"
+                        .to_string()),
+                    None,
+                )
+            } else {
+                attach_session_terminal(r, upstream.as_ref()).await
+            };
+            send(
+                &writer,
+                ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+                    request_id,
+                    result_json: encode_route_result(result),
+                }),
+            )
+            .await;
+            if let Some(target) = target {
+                bridge_control_stream(reader, writer, target, "remote terminal attach").await;
+                return Ok(());
+            }
+            continue;
+        }
+
         dispatch(
             req,
             task_manager.clone(),
@@ -948,9 +1475,104 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             next_subscription_id.clone(),
             remote_workspace.clone(),
             fleet_reconciler.clone(),
-            server_pool.as_ref(),
+            upstream.as_ref(),
         )
         .await;
+    }
+}
+
+/// Hand the control connection over to a raw byte tunnel to `target`: once
+/// the reply that announced it is written, every byte the peer sends goes to
+/// `target` and every byte `target` produces goes to the peer, until either
+/// side closes. Shared by `OpenSessionSocketTunnel` (a local or executor
+/// session socket) and Self-Hosted-Fleet M13's `AttachSessionTerminal` (a
+/// remote session's terminal on its server).
+async fn bridge_control_stream(
+    reader: tokio::io::ReadHalf<BoxedIpcStream>,
+    writer: Arc<Mutex<ControlWriter>>,
+    target: BoxedIpcStream,
+    what: &str,
+) {
+    // Unwrap the shared writer to reunite it with the reader. Both callers
+    // run inline in the connection loop and check that no subscription
+    // forwarder holds a clone, so this succeeds; if it ever did not, the
+    // tunnel is abandoned rather than interleaved with pushes.
+    let writer = match Arc::try_unwrap(writer) {
+        Ok(mu) => mu.into_inner(),
+        Err(_arc) => {
+            warn!("{what}: the connection's writer is shared; aborting the handoff");
+            return;
+        }
+    };
+    let control_stream: BoxedIpcStream = reader.unsplit(writer);
+
+    // Either direction closing tears the tunnel down.
+    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
+    let (mut target_r, mut target_w) = tokio::io::split(target);
+    let peer_to_target = async move {
+        let _ = tokio::io::copy(&mut ctrl_r, &mut target_w).await;
+        let _ = target_w.shutdown().await;
+    };
+    let target_to_peer = async move {
+        let _ = tokio::io::copy(&mut target_r, &mut ctrl_w).await;
+        let _ = ctrl_w.shutdown().await;
+    };
+    tokio::join!(peer_to_target, target_to_peer);
+    debug!("{what} ended");
+}
+
+/// Self-Hosted-Fleet M13: resolve and open the terminal an
+/// `AttachSessionTerminal` asks for. The stream is `Some` exactly when the
+/// reply is `remote`.
+async fn attach_session_terminal(
+    request: &ah_core::control_plane_wire::AttachSessionTerminalRequest,
+    upstream: Option<&UpstreamBroker>,
+) -> (Result<SessionRouteReply, String>, Option<BoxedIpcStream>) {
+    let Some(upstream) = upstream else {
+        return (Err(SERVER_POOL_UNCONFIGURED.to_string()), None);
+    };
+    let options: crate::upstream::TerminalAttachOptions =
+        match serde_json::from_slice(&request.options_json) {
+            Ok(options) => options,
+            Err(error) => return (Err(format!("decode the attach options: {error}")), None),
+        };
+    let session_id = String::from_utf8_lossy(&request.session_id).to_string();
+    let server = String::from_utf8_lossy(&request.server).to_string();
+    let server = (!server.is_empty()).then_some(server);
+    match upstream.open_terminal(&session_id, server.as_deref(), options).await {
+        Ok((reply, stream)) => (Ok(reply), stream),
+        Err(error) => (Err(error), None),
+    }
+}
+
+/// Create a launch whose Fleet choice names a connected server on that
+/// server (Self-Hosted-Fleet M14): the request a REST launch would send
+/// ([`ah_core::rest_task_manager::create_task_request_for_launch`]), with the
+/// target's executor placement label, over the daemon's pooled connection.
+async fn launch_on_fleet(
+    upstream: Option<&UpstreamBroker>,
+    target: &ah_core::fleet_target::FleetTarget,
+    params: &TaskLaunchParams,
+) -> TaskLaunchResult {
+    let Some(upstream) = upstream else {
+        return TaskLaunchResult::Failure {
+            error: format!(
+                "the launch names the connected server '{}', but this daemon keeps no \
+                 connections to servers",
+                target.server
+            ),
+        };
+    };
+    let mut request = ah_core::rest_task_manager::create_task_request_for_launch(params);
+    target.apply_placement_labels(&mut request.labels);
+    match upstream.create_fleet_task(&target.server, &request).await {
+        Ok(response) => TaskLaunchResult::Success {
+            session_ids: response.session_ids,
+            working_dirs: Vec::new(),
+        },
+        Err(error) => TaskLaunchResult::Failure {
+            error: ah_rest_server::error::ServerError::from(error).to_string(),
+        },
     }
 }
 
@@ -961,6 +1583,448 @@ where
     ControlRequest::read_from(reader).await
 }
 
+/// The refusal a steering request from a sandboxed peer gets, or `None`
+/// when the request is not steering or the peer may steer.
+///
+/// The refusal is encoded as the request's **own** response type, carrying
+/// the failure the client already knows how to read, rather than a generic
+/// error: a client that asked to stop a session and is refused should see
+/// why, and so should its log.
+///
+/// See [`SteeringKind::refusal`] for the shapes, one per request.
+fn refuse_steering(req: &ControlRequest, control_peer: &ControlPeer) -> Option<ControlResponse> {
+    let (request_id, kind) = steering_request(req)?;
+    let Err(reason) = control_peer.may_steer_sessions() else {
+        return None;
+    };
+    tracing::warn!(
+        target: "ah_audit",
+        event = "session_steering_refused",
+        peer_pid = ?control_peer.peer.pid(),
+        request = kind.name(),
+        reason = %reason,
+        "refusing a session-steering request from a peer that is not attested unsandboxed"
+    );
+    Some(kind.refusal(request_id, reason))
+}
+
+/// Which request this is, when it can reach a running session, and the
+/// request id its refusal must echo.
+///
+/// The match is **exhaustive over every `ControlRequest` variant** rather
+/// than ending in a wildcard. That is the whole protection: a request type
+/// added upstream that can reach a session does not silently default to
+/// ungated — it fails to compile here until someone classifies it. The
+/// review that produced this shape found two such variants
+/// (`OpenSessionSocketTunnel`, and M3's `StopSession`/`SendSessionPrompt`)
+/// that a wildcard had swallowed.
+fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
+    match req {
+        ControlRequest::StopTask(r) => Some((r.request_id, SteeringKind::Stop)),
+        ControlRequest::ClearTask(r) => Some((r.request_id, SteeringKind::Clear)),
+        ControlRequest::SendPrompt(r) => Some((r.request_id, SteeringKind::Prompt)),
+        // M13e2's session-socket tunnel is the most powerful of the lot: the
+        // *daemon* connects to the stalled session's recorder follower
+        // socket and bridges raw bytes, so the recorder attests the daemon
+        // and not the caller. Whoever holds the tunnel can write a
+        // `TaskManagerMessage::InjectInput` down it and has typed into the
+        // session — through a path that also survives the sandbox's remapped
+        // `XDG_RUNTIME_DIR`, because the daemon resolves the socket with its
+        // own environment. Gated here, before the handler that hijacks the
+        // stream.
+        ControlRequest::OpenSessionSocketTunnel(r) => Some((r.request_id, SteeringKind::Tunnel)),
+        // Self-Hosted-Fleet M13's routed attach hands the caller the
+        // session's terminal, which is a way to type into the session and so
+        // is steering by any reading of it. It is gated here rather than in
+        // its own handler so one predicate owns the whole boundary.
+        ControlRequest::AttachSessionTerminal(r) => Some((r.request_id, SteeringKind::Attach)),
+        // Federated-Remote-Daemon M3's routed siblings of that attach, which
+        // mean "end it" and "type into it" by exactly the reading applied to
+        // the attach. Only reachable with an upstream configured, but the
+        // gate's contract is that one predicate owns the boundary.
+        ControlRequest::StopSession(r) => Some((r.request_id, SteeringKind::RoutedStop)),
+        ControlRequest::SendSessionPrompt(r) => Some((r.request_id, SteeringKind::RoutedPrompt)),
+        // Three requests that are keyed by a **caller-chosen session id**
+        // and mutate state belonging to a session that already exists. They
+        // do not type into it, which is why a first reading put them with
+        // the launches; what they do instead is worse in two of the three
+        // cases:
+        //
+        // - `CleanupArenaWorkspace` looks the id up in `arena_workspaces`
+        //   and runs the real `ah agent workspace cleanup` against it, then
+        //   drops the map entry. Against a running session that is its ZFS
+        //   clone, overlay or worktree torn down underneath the agent, and
+        //   the cleanup record lost so the genuine teardown never happens.
+        // - `PrepareSession` inserts into `arena_workspaces` under
+        //   `params.task_id()`, overwriting a live session's entry.
+        // - `RegisterExternalSession` overwrites the victim's record with a
+        //   caller-chosen `agent_pid`/`pane_ref` and then publishes
+        //   `SessionEvent::Status { Running }` on that session's own event
+        //   channel — a forged status to every subscriber, including the
+        //   readers silence detection and the incident view consume.
+        //
+        // Gated rather than authorized per session, because there is no
+        // legitimate sandboxed caller to preserve. In this tree all three
+        // are sent only by `RpcTaskManager`, whose production callers are
+        // `ah_tui_multiplexer::session_launcher` and the CLI/TUI — the
+        // processes that *create* sandboxes and so cannot be inside one.
+        // The recorder already states the intended invariant: the agent
+        // shares this socket "but cannot register on it: the task manager
+        // only accepts a process the kernel attests runs outside every
+        // sandbox" (`ah-tui/src/record.rs`). Keying authorization to the
+        // peer's own session would be the alternative, and it is a redesign
+        // rather than a gate: `ControlPeer` is not threaded into `dispatch`,
+        // and nothing tells the daemon which session a peer belongs to.
+        ControlRequest::RegisterExternalSession(r) => {
+            Some((r.request_id, SteeringKind::RegisterExternal))
+        }
+        ControlRequest::PrepareSession(r) => Some((r.request_id, SteeringKind::Prepare)),
+        ControlRequest::CleanupArenaWorkspace(r) => {
+            Some((r.request_id, SteeringKind::CleanupArena))
+        }
+        // `CleanupWorkspace` performs the same teardown as
+        // `CleanupArenaWorkspace` and reaches it through a different key, so
+        // gating one and not the other gated nothing.
+        //
+        // Its key is a `cleanup_token`, and the token is neither verified
+        // nor private. `cleanup_workspace_local`
+        // (`ah-core/src/workspace_prep.rs`) checks only `is_empty()` and
+        // then shells out `ah agent workspace cleanup --cleanup-token
+        // <caller bytes> --exec-path <caller bytes>`; there is no minted-token
+        // registry to look it up in. And a ZFS token is *derivable*: it is a
+        // deterministic function of the base dataset and the branch id
+        // (`ah-fs-snapshots/src/zfs_tokens.rs`,
+        // `resource_provider/zfs_identity.rs`), both of which a sandboxed
+        // peer can read off this same socket — the branch from
+        // `GetInitialTasks`, the dataset from `SubscribeTaskEvents`'
+        // `WorkspacePrepared`. The git leg's token is enumerable rather than
+        // derivable, which is a smaller window onto the same destruction
+        // (`git worktree remove --force` plus `remove_dir_all`).
+        //
+        // The damage does not need the destroy to succeed:
+        // `store.mark_terminating` runs *before* `cleanup()`
+        // (`ah-fs-snapshots/src/lib.rs`), and `terminating` is read elsewhere
+        // as "deletion already requested, a later worker must finish it", so
+        // a live session's workspace is condemned even when the unmount
+        // fails on a busy mount.
+        //
+        // No sandboxed caller needs it: the one production client caller is
+        // the dashboard TUI rolling back a workspace it prepared itself
+        // (`ah-tui/src/view_model/agents_selector_model.rs`), which is the
+        // process that launches sandboxes.
+        ControlRequest::CleanupWorkspace(r) => Some((r.request_id, SteeringKind::CleanupWorkspace)),
+        // Daemon-as-single-writer: a queue write names a session and an
+        // organization and appends to, supersedes or retracts that session's
+        // queue, which an agent reads as instructions from Agent Harbor. A
+        // sandboxed peer that could send it could put text in another session's
+        // input, or retract a stall notice the supervisor needs. The legitimate
+        // callers are the viewers (`ah` launchers, recorders, reviewers), which
+        // create sandboxes and so are not inside one; a viewer that is inside
+        // one is refused, and falls back to the direct write the sandbox then
+        // denies, as it did before this request existed.
+        ControlRequest::QueueWrite(r) => Some((r.request_id, SteeringKind::QueueWrite)),
+        // ── Outside the gate, one stated verdict each ───────────────────
+        //
+        // Every variant below carries its own reason, not a position in a
+        // list. Three review rounds each found one misclassification here,
+        // and all three were made the same way: by reading the request's
+        // *name* instead of following its handler into the `TaskManager`
+        // implementation and asking what it does with a caller-chosen key.
+        // The exhaustive match guarantees each variant is classified; only
+        // these sentences make a classification checkable. A variant whose
+        // verdict is not written here has not been audited, whatever the
+        // compiler says.
+
+        // Starts work rather than touching existing work: the separate
+        // boundary recorded in
+        // `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+        // `LocalTaskManager::launch_task` is in fact a hard failure today
+        // ("launch_task moved to ah-tui-multiplexer's SessionLauncher"), so
+        // on this socket it starts nothing at all.
+        ControlRequest::LaunchTask(_) => None,
+        // Pure function: `TaskManager::launch_commands` computes the argv a
+        // launch would use from the caller's own params and mutates nothing.
+        ControlRequest::LaunchCommands(_) => None,
+        // Daemon-wide, and genuinely a poisoning primitive for every FUTURE
+        // launch (`ah_core::agent_executor`) — but it carries no session id
+        // and touches no existing session, so it belongs to the launch
+        // boundary above rather than to this one. Named in that issue.
+        ControlRequest::SetMcpConfigPath(_) => None,
+        // Resource creation at a caller-chosen path, which is the same
+        // launch boundary. Its payload carries a caller-chosen `task_id`
+        // that becomes `ah branch create --task-id`, so it is not keyed by
+        // the repository path alone; what makes it safe is that a name
+        // collision fails at allocation rather than overwriting, and the
+        // rollback path (`cleanup_workspace_exact`) verifies the caller's
+        // own branch and lease ids rather than accepting a key.
+        ControlRequest::PrepareWorkspace(_) => None,
+        // Upserts a draft — a dashboard composition nobody has launched — under a
+        // caller-chosen `draft_id` (`LocalTaskManager::save_draft_task` →
+        // `db_manager.save_draft`). A collision defaces someone's unsent
+        // draft, which is persisted state and so is recorded in the launch
+        // boundary issue; it reaches no session, spawns nothing and destroys
+        // no workspace, so it is not this gate's.
+        ControlRequest::SaveDraftTask(_) => None,
+        // Takes no caller-chosen field at all (`ReconcileFleetRequest` is a
+        // bare `request_id`) and runs an injected closure with no arguments
+        // that enrols *this* host. There is no key with which to name
+        // anything else.
+        ControlRequest::ReconcileFleet(_) => None,
+        // Their own, stricter check: both arms call
+        // `authorize_ui_credential_peer` on the same peer credentials and
+        // refuse anything that does not attest unsandboxed, so passing this
+        // gate would gain a sandboxed peer nothing.
+        ControlRequest::MintUiCredential(_) | ControlRequest::MintSessionCapability(_) => None,
+        // GA7: desktop requests are gated by `crate::desktop_input`, not by the
+        // session-steering rule; the three are answered before the dispatcher.
+        ControlRequest::Desktop(_)
+        | ControlRequest::DesktopGrants(_)
+        | ControlRequest::DesktopRequestGrant(_)
+        | ControlRequest::MintDesktopCapability(_) => None,
+        // Per-connection state: the subscription ids live in this
+        // connection's own `SessionSubscriptions`, so a peer can only cancel
+        // a subscription it holds, and dropping the connection releases
+        // them.
+        ControlRequest::UnsubscribeSessionEvents(_) => None,
+        // A **read**, but not a keyless one — and the verdict that used to
+        // sit here described only its `Unsubscribe` sibling, which is the
+        // same name-not-handler mistake that produced three earlier
+        // misclassifications. So what it does is written out.
+        //
+        // Both its fields are caller-chosen. `subscribe_session_events`
+        // passes them to `AdaptiveStreamManager::subscribe_on`, which
+        // inserts into the process-wide `elevations` map and spawns
+        // `run_elevation`; that splices the session id into the configured
+        // event and PTY paths (`events_path.replace("{id}", …)`) and opens
+        // them with `RestClient::open_event_stream`, which joins without
+        // `confined_url`. A non-empty `server` also skips the index lookup
+        // entirely. So the peer can read an unrelated session's event and
+        // PTY frames, and a malformed id would retarget a credentialed GET
+        // on an upstream origin in a retry loop that reports status and
+        // problem detail back as `ElevatedFrame::Interrupted`.
+        //
+        // It stays outside the gate because it is a read: it sends no input,
+        // resumes nothing and ends nothing, so the promise this gate
+        // enforces (`specs/Halt-Discovery.md`: "cannot send input to the
+        // stalled session, resume it or end it") still holds — and every
+        // sandboxed agent needs this request for its own prompt
+        // subscription, so refusing it would break what the socket is for.
+        //
+        // The id's *shape* is no longer left to chance:
+        // `subscribe_session_events` runs the same
+        // `session_router::validate_session_id` the routed reads use, ahead
+        // of the pool lookup, so an id cannot leave its URL segment. The
+        // residue — the unbounded retry, the cross-session frames, and
+        // `open_event_stream`'s missing `confined_url` — is filed as
+        // `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`.
+        ControlRequest::SubscribeSessionEvents(_) => None,
+        // Reads, deliberately answered: every agent is handed this socket
+        // for its own events and its prompt subscription, and the
+        // investigating session of `specs/Halt-Discovery.md` is *supposed*
+        // to read a stalled session's state.
+        //
+        // `Ping`, `GetInitialTasks`, `GetServerConnections` and
+        // `GetRemoteSessions` carry no caller-chosen field at all beyond the
+        // correlation id, so they have no hostile-value surface: they
+        // `SELECT` or clone an in-memory snapshot and serialise it.
+        //
+        // `SubscribeTaskEvents` takes a caller-chosen `task_id` and so is a
+        // **cross-session** read — it attaches a receiver to another
+        // session's broadcast. That is disclosure, not mutation, and it is
+        // the disclosure this socket exists to provide; it is also how the
+        // `CleanupWorkspace` token above was derivable, which is an argument
+        // for gating the write rather than for blinding the read.
+        //
+        // `GetFleetTargets` (Self-Hosted-Fleet M14) also carries only the
+        // correlation id. It is not a pure snapshot: it asks each connected
+        // server for its executor list over the daemon's pooled connection.
+        // But it names no session, writes nothing, and answers server names,
+        // states, URLs and executor ids, never a credential.
+        ControlRequest::Ping(_)
+        | ControlRequest::SubscribeTaskEvents(_)
+        | ControlRequest::GetInitialTasks(_)
+        | ControlRequest::GetServerConnections(_)
+        | ControlRequest::GetRemoteSessions(_)
+        | ControlRequest::GetFleetTargets(_) => None,
+        // Login-First-Onboarding M6: a snapshot of this daemon's own fleet
+        // enrollments. It carries only the correlation id, names no session,
+        // writes nothing, and answers names, addresses, states and certificate
+        // validity, never a credential.
+        ControlRequest::GetFleetEnrollments(_) => None,
+        // The three routed reads are **not** pure reads, and saying so is the
+        // point of this comment. With `server` empty they go through
+        // `SessionRoutingTable::resolve`, which on an index miss fans an
+        // authenticated `get_session` out to every online upstream, and on a
+        // hit writes the discovered entry into the shared
+        // `RemoteSessionIndex` and publishes an `IndexChange`; the local
+        // lookup in front of it can refresh the REST session cache and
+        // advance the lifecycle journal.
+        //
+        // They stay outside this gate anyway, deliberately. What they change
+        // is *discovery and cache* state, not a session's own state: the
+        // wire method is GET throughout, `insert_discovered` keeps an entry
+        // the index already holds ("the feed is the authority"), so it fills
+        // a gap rather than overwriting, and the lifecycle publish reports a
+        // drift the durable row already had rather than fabricating one —
+        // which is exactly what separates these from
+        // `RegisterExternalSession`, whose forged `Status { Running }` is
+        // why that one is gated. Refusing them would blind the reader this
+        // socket exists to serve and would fix none of it.
+        //
+        // What is worth fixing lives below these handlers, not in this gate,
+        // and is filed as
+        // `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`:
+        // the per-miss fan-out is unbounded and repeatable, and
+        // `GetSessionDiff`'s caller-chosen `path` reaches
+        // `ah_rest_client::encode_file_path`, which leaves `/` and `.`
+        // unescaped, so `../`-laden input retargets the daemon's credentialed
+        // GET at another endpoint on the upstream's origin.
+        ControlRequest::GetSession(_)
+        | ControlRequest::GetSessionDiff(_)
+        | ControlRequest::GetSessionTimeline(_) => None,
+    }
+}
+
+/// Which steering request is being refused, and therefore which response
+/// shape the caller is already decoding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SteeringKind {
+    Stop,
+    Clear,
+    Prompt,
+    Tunnel,
+    Attach,
+    RoutedStop,
+    RoutedPrompt,
+    RegisterExternal,
+    Prepare,
+    CleanupArena,
+    CleanupWorkspace,
+    QueueWrite,
+}
+
+impl SteeringKind {
+    /// The request's wire name, for the audit record.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "StopTask",
+            Self::Clear => "ClearTask",
+            Self::Prompt => "SendPrompt",
+            Self::Tunnel => "OpenSessionSocketTunnel",
+            Self::Attach => "AttachSessionTerminal",
+            Self::RoutedStop => "StopSession",
+            Self::RoutedPrompt => "SendSessionPrompt",
+            Self::RegisterExternal => "RegisterExternalSession",
+            Self::Prepare => "PrepareSession",
+            Self::CleanupArena => "CleanupArenaWorkspace",
+            Self::CleanupWorkspace => "CleanupWorkspace",
+            Self::QueueWrite => "QueueWrite",
+        }
+    }
+
+    /// The refusal, in the response shape this request's caller already
+    /// decodes, so it reads the reason rather than waiting for a timeout —
+    /// or, for the tunnel, rather than being handed the stream.
+    ///
+    /// Serializing cannot fail for these shapes (a unit-ish enum and a
+    /// `Result<(), String>`); an encoder error is reported as the refusal's
+    /// own message, which still refuses.
+    fn refusal(self, request_id: u64, reason: String) -> ControlResponse {
+        match self {
+            Self::Prompt => {
+                let result: Result<(), String> = Err(reason);
+                ControlResponse::SendPrompt(SendPromptResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            // `ok: false` with the reason in `error` is exactly what the
+            // tunnel handler sends when it cannot reach the session, so the
+            // follower's existing error path reports the refusal.
+            Self::Tunnel => {
+                ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                    request_id,
+                    ok: false,
+                    error: reason.into_bytes(),
+                })
+            }
+            // The routed replies carry a route result, the same shape their
+            // own handlers send.
+            Self::Attach => ControlResponse::AttachSessionTerminal(SessionRouteResponse {
+                request_id,
+                result_json: encode_route_result(Err(reason)),
+            }),
+            Self::RoutedStop => ControlResponse::StopSession(SessionRouteResponse {
+                request_id,
+                result_json: encode_route_result(Err(reason)),
+            }),
+            Self::RoutedPrompt => ControlResponse::SendSessionPrompt(SessionRouteResponse {
+                request_id,
+                result_json: encode_route_result(Err(reason)),
+            }),
+            // `RegisterExternalSession` reports failure as the error bytes
+            // of its own response, which is what its client decodes.
+            Self::RegisterExternal => {
+                ControlResponse::RegisterExternalSession(RegisterExternalSessionResponse {
+                    request_id,
+                    error: reason.into_bytes(),
+                })
+            }
+            // Both lifecycle replies carry a JSON `Result`, the same shape
+            // their handlers send; only the `Ok` type differs, and neither
+            // is constructed on this path.
+            Self::Prepare => {
+                let result: Result<PreparedSession, String> = Err(reason);
+                ControlResponse::PrepareSession(PrepareSessionResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            Self::CleanupArena => {
+                let result: Result<(), String> = Err(reason);
+                ControlResponse::CleanupArenaWorkspace(CleanupArenaWorkspaceResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            Self::QueueWrite => {
+                let result: Result<serde_json::Value, String> = Err(reason);
+                ControlResponse::QueueWrite(QueueWriteWireResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            Self::CleanupWorkspace => {
+                let result: Result<(), String> = Err(reason);
+                ControlResponse::CleanupWorkspace(CleanupWorkspaceResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            Self::Stop | Self::Clear => {
+                let result = TaskStopResult::Failure { error: reason };
+                let result_json = serde_json::to_vec(&result)
+                    .unwrap_or_else(|error| error.to_string().into_bytes());
+                match self {
+                    Self::Clear => ControlResponse::ClearTask(ClearTaskResponse {
+                        request_id,
+                        result_json,
+                    }),
+                    _ => ControlResponse::StopTask(StopTaskResponse {
+                        request_id,
+                        result_json,
+                    }),
+                }
+            }
+        }
+    }
+}
+
 async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     req: ControlRequest,
     tm: Arc<TM>,
@@ -968,7 +2032,7 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     next_subscription_id: Arc<AtomicU64>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
-    server_pool: Option<&ServerConnectionPool>,
+    upstream: Option<&UpstreamBroker>,
 ) {
     match req {
         ControlRequest::Ping(id) => {
@@ -987,7 +2051,15 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     return;
                 }
             };
-            let result: TaskLaunchResult = tm.launch_task(params).await;
+            // Self-Hosted-Fleet M14: a launch whose Fleet choice names a
+            // connected server is created there, through the daemon's pooled
+            // connection, and placed by that server; every other launch runs
+            // here as before.
+            let result: TaskLaunchResult =
+                match params.fleet().and_then(ah_core::fleet_target::FleetTarget::parse) {
+                    Some(target) => launch_on_fleet(upstream, &target, &params).await,
+                    None => tm.launch_task(params).await,
+                };
             let result_json = match serde_json::to_vec(&result) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1476,6 +2548,57 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             )
             .await;
         }
+        ControlRequest::Desktop(r) => {
+            // Answered by the connection loop, which knows the peer.
+            send(
+                &writer,
+                ControlResponse::Desktop(DesktopResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    code: ah_core::desktop_input::CODE_BACKEND_UNAVAILABLE.as_bytes().to_vec(),
+                    grant: Vec::new(),
+                    message: b"desktop requests are answered by the connection loop".to_vec(),
+                    result_json: Vec::new(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::DesktopGrants(r) => {
+            send(
+                &writer,
+                ControlResponse::DesktopGrants(DesktopGrantsResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    grants_json: Vec::new(),
+                    error: b"the grant status is answered by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::DesktopRequestGrant(r) => {
+            send(
+                &writer,
+                ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    outcome: Vec::new(),
+                    error: b"grant prompts are raised by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
+        ControlRequest::MintDesktopCapability(r) => {
+            send(
+                &writer,
+                ControlResponse::MintDesktopCapability(MintDesktopCapabilityResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    token: Vec::new(),
+                    error: b"desktop capabilities are minted by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
         ControlRequest::MintSessionCapability(r) => {
             // Answered by the connection loop, which knows the peer.
             send(
@@ -1487,6 +2610,28 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     session_url: Vec::new(),
                     error: b"session capabilities are minted only by the connection loop".to_vec(),
                 }),
+            )
+            .await;
+        }
+        ControlRequest::QueueWrite(r) => {
+            // Answered by the connection loop, which carries the writer.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "queue writes are answered only by the connection loop",
+                ),
+            )
+            .await;
+        }
+        ControlRequest::GetFleetEnrollments(r) => {
+            // Answered by the connection loop, which carries the reporter.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "fleet enrollments are answered only by the connection loop",
+                ),
             )
             .await;
         }
@@ -1527,8 +2672,8 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             // Federated-Remote-Daemon M1: the pool's rows carry no credential
             // (`ServerConnectionStatus`), so any local peer may read them.
             let id = r.request_id;
-            let result: Result<Vec<ServerConnectionStatus>, String> = match server_pool {
-                Some(pool) => Ok(pool.status()),
+            let result: Result<Vec<ServerConnectionStatus>, String> = match upstream {
+                Some(upstream) => Ok(upstream.pool().status()),
                 None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
             };
             match serde_json::to_vec(&result) {
@@ -1554,6 +2699,352 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 }
             }
         }
+        ControlRequest::GetFleetTargets(r) => {
+            // Self-Hosted-Fleet M14: server names, states, URLs and executor
+            // ids only; never a credential.
+            let id = r.request_id;
+            let result: Result<Vec<crate::fleet_tasks::FleetTargetServer>, String> = match upstream
+            {
+                Some(upstream) => Ok(upstream.fleet_targets().await),
+                None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+            };
+            match serde_json::to_vec(&result) {
+                Ok(result_json) => {
+                    send(
+                        &writer,
+                        ControlResponse::GetFleetTargets(GetFleetTargetsResponse {
+                            request_id: id,
+                            result_json,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode GetFleetTargets result: {e}"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        ControlRequest::GetRemoteSessions(r) => {
+            // Federated-Remote-Daemon M2: the index carries session ids,
+            // statuses, agents and credential-free repository URLs only.
+            let id = r.request_id;
+            let result: Result<RemoteSessionsSnapshot, String> = match upstream {
+                Some(upstream) => Ok(upstream.snapshot()),
+                None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+            };
+            match serde_json::to_vec(&result) {
+                Ok(result_json) => {
+                    send(
+                        &writer,
+                        ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+                            request_id: id,
+                            result_json,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode GetRemoteSessions result: {e}"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        // Federated-Remote-Daemon M3: routed session operations.
+        ControlRequest::GetSession(r) => {
+            let id = r.request_id;
+            let request = routed_request(&r.session_id, &r.server, Ok(SessionOperation::Get));
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::GetSession(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::StopSession(r) => {
+            let id = r.request_id;
+            let reason = String::from_utf8_lossy(&r.reason).to_string();
+            let operation = SessionOperation::Stop {
+                reason: (!reason.is_empty()).then_some(reason),
+            };
+            let request = routed_request(&r.session_id, &r.server, Ok(operation));
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::StopSession(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::SendSessionPrompt(r) => {
+            let id = r.request_id;
+            let operation = serde_json::from_slice(&r.prompt_json)
+                .map(SessionOperation::Prompt)
+                .map_err(|e| format!("decode the SessionPromptRequest: {e}"));
+            let request = routed_request(&r.session_id, &r.server, operation);
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::SendSessionPrompt(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::GetSessionDiff(r) => {
+            let id = r.request_id;
+            let path = String::from_utf8_lossy(&r.path).to_string();
+            let query = if r.query_json.is_empty() {
+                Ok(Default::default())
+            } else {
+                serde_json::from_slice(&r.query_json)
+                    .map_err(|e| format!("decode the SessionFileDiffQuery: {e}"))
+            };
+            let operation = query.map(|query| SessionOperation::Diff {
+                path: (!path.is_empty()).then_some(path),
+                query,
+            });
+            let request = routed_request(&r.session_id, &r.server, operation);
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::GetSessionDiff(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::GetSessionTimeline(r) => {
+            let id = r.request_id;
+            let request = routed_request(&r.session_id, &r.server, Ok(SessionOperation::Timeline));
+            let result_json = route_session(upstream, request).await;
+            send(
+                &writer,
+                ControlResponse::GetSessionTimeline(SessionRouteResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        // Answered by the connection loop, which holds the state they need;
+        // they never reach here.
+        ControlRequest::AttachSessionTerminal(r) => {
+            send(
+                &writer,
+                ControlResponse::internal(r.request_id, "AttachSessionTerminal is per connection"),
+            )
+            .await;
+        }
+        ControlRequest::SubscribeSessionEvents(r) => {
+            send(
+                &writer,
+                ControlResponse::internal(r.request_id, "SubscribeSessionEvents is per connection"),
+            )
+            .await;
+        }
+        ControlRequest::UnsubscribeSessionEvents(r) => {
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "UnsubscribeSessionEvents is per connection",
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+/// A [`SessionRequest`] from a routed request's wire fields; `Err` when the
+/// operation's payload did not decode.
+fn routed_request(
+    session_id: &[u8],
+    server: &[u8],
+    operation: Result<SessionOperation, String>,
+) -> Result<SessionRequest, String> {
+    let server = String::from_utf8_lossy(server).to_string();
+    Ok(SessionRequest {
+        session_id: String::from_utf8_lossy(session_id).to_string(),
+        server: (!server.is_empty()).then_some(server),
+        operation: operation?,
+    })
+}
+
+/// Federated-Remote-Daemon M3: run `request` through the routing table and
+/// encode the `Result<SessionRouteReply, String>` the reply carries. A daemon
+/// without an upstream broker answers `Err`, so the caller keeps its local
+/// path.
+async fn route_session(
+    upstream: Option<&UpstreamBroker>,
+    request: Result<SessionRequest, String>,
+) -> Vec<u8> {
+    let result: Result<SessionRouteReply, String> = match (upstream, request) {
+        (None, _) => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+        (Some(_), Err(error)) => Err(error),
+        (Some(upstream), Ok(request)) => upstream.router().route(&request).await,
+    };
+    encode_route_result(result)
+}
+
+/// The `result_json` of a [`SessionRouteResponse`].
+fn encode_route_result(result: Result<SessionRouteReply, String>) -> Vec<u8> {
+    serde_json::to_vec(&result).unwrap_or_else(|e| {
+        // A reply is plain data; this cannot fail, but never leave the
+        // caller without an answer.
+        serde_json::to_vec(&Err::<SessionRouteReply, String>(format!(
+            "encode the routed session reply: {e}"
+        )))
+        .unwrap_or_default()
+    })
+}
+
+/// One connection's elevated session subscriptions, by subscription id. Each
+/// forwarding task owns its [`crate::adaptive_stream::ElevatedSubscription`];
+/// aborting the task drops it, which counts the elevation down.
+#[derive(Default)]
+struct SessionSubscriptions {
+    tasks: std::collections::HashMap<u64, tokio::task::JoinHandle<()>>,
+}
+
+impl SessionSubscriptions {
+    fn insert(&mut self, subscription_id: u64, task: tokio::task::JoinHandle<()>) {
+        // Forget tasks that ended on their own (their peer stopped reading).
+        self.tasks.retain(|_, task| !task.is_finished());
+        self.tasks.insert(subscription_id, task);
+    }
+
+    /// End subscription `subscription_id`; `false` when this connection does
+    /// not hold it.
+    fn remove(&mut self, subscription_id: u64) -> bool {
+        match self.tasks.remove(&subscription_id) {
+            Some(task) => {
+                task.abort();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for SessionSubscriptions {
+    fn drop(&mut self) {
+        for (_, task) in self.tasks.drain() {
+            task.abort();
+        }
+    }
+}
+
+/// Answer a `SubscribeSessionEvents`: elevate the session and forward its
+/// frames to this connection until it unsubscribes or closes.
+fn subscribe_session_events(
+    request: &SubscribeSessionEventsRequest,
+    upstream: Option<&UpstreamBroker>,
+    writer: &Arc<Mutex<ControlWriter>>,
+    next_subscription_id: &AtomicU64,
+    subscriptions: &mut SessionSubscriptions,
+) -> SubscribeSessionEventsResponse {
+    let refuse = |error: String| SubscribeSessionEventsResponse {
+        request_id: request.request_id,
+        ok: false,
+        subscription_id: 0,
+        server: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let session_id = String::from_utf8_lossy(&request.session_id).to_string();
+    let server = String::from_utf8_lossy(&request.server).to_string();
+    // The id is spliced raw into the elevation's event and PTY URL paths
+    // (`AdaptiveStreamManager::subscribe_on` → `config.events_path.replace("{id}",
+    // …)` → `RestClient::open_event_stream`, which joins without
+    // `confined_url`), so it is held to the same shape the routed reads hold
+    // it to. `validate_session_id` rejects anything outside
+    // `[A-Za-z0-9-_.:~]`, plus `.`, `..` and the empty string, which is what
+    // keeps `../`-laden input from leaving its path segment.
+    //
+    // Checked **before** the upstream lookup on purpose: a malformed request
+    // is malformed whether or not this daemon is federated, and answering
+    // "no server pool" to a hostile id would hide the refusal on exactly the
+    // deployments where the path is unreachable anyway.
+    if let Err(error) = crate::session_router::validate_session_id(&session_id) {
+        return refuse(error);
+    }
+    let Some(upstream) = upstream else {
+        return refuse(SERVER_POOL_UNCONFIGURED.to_string());
+    };
+    let subscribed = if server.is_empty() {
+        upstream.streams().subscribe(&session_id)
+    } else {
+        upstream.streams().subscribe_on(&server, &session_id)
+    };
+    let mut subscription = match subscribed {
+        Ok(subscription) => subscription,
+        Err(error) => return refuse(error.to_string()),
+    };
+    let subscription_id = next_subscription_id.fetch_add(1, Ordering::SeqCst);
+    let server = subscription.server().to_string();
+    let writer = Arc::clone(writer);
+    let task = tokio::spawn(async move {
+        loop {
+            let frame = match subscription.recv().await {
+                Ok(frame) => frame,
+                Err(RecvError::Lagged(_)) => {
+                    if !try_send(&writer, ControlResponse::lagged(subscription_id)).await {
+                        return;
+                    }
+                    continue;
+                }
+                Err(RecvError::Closed) => return,
+            };
+            let ended = matches!(frame, ElevatedFrame::Ended { .. });
+            let frame_json = match serde_json::to_vec(&frame) {
+                Ok(json) => json,
+                Err(error) => {
+                    warn!(?error, "encode an elevated session frame failed");
+                    continue;
+                }
+            };
+            if !try_send(
+                &writer,
+                ControlResponse::SessionStreamFrame(SessionStreamFramePush {
+                    subscription_id,
+                    frame_json,
+                }),
+            )
+            .await
+                || ended
+            {
+                // The peer stopped reading, or the session's streams are
+                // over: dropping the subscription counts the elevation down.
+                return;
+            }
+        }
+    });
+    subscriptions.insert(subscription_id, task);
+    SubscribeSessionEventsResponse {
+        request_id: request.request_id,
+        ok: true,
+        subscription_id,
+        server: server.into_bytes(),
+        error: Vec::new(),
     }
 }
 
@@ -1830,63 +3321,7 @@ mod ui_credential_tests {
     /// The task manager of the connection-binding tests. A `MintUiCredential`
     /// is answered by the connection loop and never reaches it.
     #[cfg(target_os = "linux")]
-    pub(super) struct NoTaskManager;
-
-    #[async_trait::async_trait]
-    #[cfg(target_os = "linux")]
-    impl TaskManager for NoTaskManager {
-        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
-        fn description(&self) -> &str {
-            "none (test)"
-        }
-        async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
-            TaskLaunchResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn save_draft_task(
-            &self,
-            _draft_id: &str,
-            _description: &str,
-            _repository: &str,
-            _branch: &str,
-            _models: &[AgentChoice],
-        ) -> SaveDraftResult {
-            SaveDraftResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
-            TaskStopResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn clear_task(&self, _task_id: &str) -> TaskStopResult {
-            TaskStopResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn get_initial_tasks(
-            &self,
-        ) -> (
-            Vec<ah_domain_types::TaskInfo>,
-            Vec<ah_domain_types::TaskExecution>,
-        ) {
-            (Vec::new(), Vec::new())
-        }
-        fn task_events_receiver(
-            &self,
-            _task_id: &str,
-        ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
-            tokio::sync::broadcast::channel(1).1
-        }
-        fn launch_commands(
-            &self,
-            _params: &TaskLaunchParams,
-        ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
-            Vec::new()
-        }
-    }
+    pub(super) use crate::test_support::NullTaskManager as NoTaskManager;
 }
 
 #[cfg(all(test, unix))]
@@ -2082,5 +3517,93 @@ mod session_capability_tests {
             lifetime <= ah_rest_server::sdk_auth::LIMIT_INGEST_DETACHED_TTL_SECS,
             "a detached token expires within a day: {lifetime} s"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_subscription_tests {
+    //! `SubscribeSessionEvents` holds its caller-chosen session id to the
+    //! same shape the routed reads hold it to.
+    //!
+    //! The id is not merely a lookup key on this path: it is spliced into the
+    //! elevation's event and PTY URL paths, and the client joins those
+    //! without the dot-segment guard, so an id that leaves its segment
+    //! retargets a credentialed GET on an upstream origin. These cells need
+    //! no upstream, because the validation runs ahead of the pool lookup —
+    //! which is itself the behaviour being pinned, since a malformed request
+    //! is malformed whether or not this daemon is federated.
+
+    use super::*;
+    use ah_core::control_plane_wire::SubscribeSessionEventsRequest;
+
+    /// Answer one `SubscribeSessionEvents` with no upstream configured.
+    ///
+    /// The writer is the real `ControlWriter` type — a split half of a boxed
+    /// IPC stream — because that is what the production signature takes. The
+    /// stream is an in-memory duplex pipe rather than a Unix socket pair, so
+    /// these cells also run on Windows, where the daemon's control channel is
+    /// a named pipe behind the same `BoxedIpcStream`. Nothing is ever written
+    /// to it here: both cells end in a refusal, and only the success path
+    /// spawns the task that owns it.
+    fn subscribe(session_id: &str) -> SubscribeSessionEventsResponse {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let boxed: BoxedIpcStream = Box::new(stream);
+        let (_reader, writer) = tokio::io::split(boxed);
+        let writer = Arc::new(Mutex::new(writer));
+        let request = SubscribeSessionEventsRequest {
+            request_id: 1,
+            session_id: session_id.as_bytes().to_vec(),
+            server: Vec::new(),
+        };
+        let next = AtomicU64::new(1);
+        let mut subscriptions = SessionSubscriptions::default();
+        subscribe_session_events(&request, None, &writer, &next, &mut subscriptions)
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_session_id_that_would_leave_its_url_segment_is_refused() {
+        for hostile in [
+            "../../api/v1/admin",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "a%2Fb",
+            "a?b",
+            "a#b",
+            "a b",
+        ] {
+            let response = subscribe(hostile);
+            assert!(!response.ok, "{hostile:?} must not subscribe");
+            let error = String::from_utf8_lossy(&response.error).to_string();
+            assert!(
+                error.contains("is not a session id the daemon routes"),
+                "{hostile:?} must be refused on its shape, got {error:?}"
+            );
+        }
+    }
+
+    /// The control that keeps the cell above from passing for the wrong
+    /// reason: a well-formed id gets *past* the shape check and is refused
+    /// only because this daemon has no upstream. Without the guard both
+    /// halves report this same message, and the cell above fails.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_well_formed_session_id_reaches_the_upstream_lookup() {
+        for good in [
+            "0b6f5f8e-3d0e-4a8e-9c55-1f2b3c4d5e6f",
+            "0b6f5f8e-3d0e-4a8e-9c55-1f2b3c4d5e6f.2",
+            "d-0193f0c21b7a",
+            "ses-victim",
+        ] {
+            let response = subscribe(good);
+            assert!(!response.ok, "there is no upstream to subscribe on");
+            let error = String::from_utf8_lossy(&response.error).to_string();
+            assert_eq!(
+                error, SERVER_POOL_UNCONFIGURED,
+                "{good:?} is a session id and must pass the shape check"
+            );
+        }
     }
 }

@@ -2314,6 +2314,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -3655,6 +3656,133 @@ fn import_body(
     body
 }
 
+/// The `AppState` of a multi-tenant server whose database is the fixture's
+/// request login, with the session index on upload, `.ahr` recordings under
+/// `recordings` and the fixed history key ([`FixedIndexKeys`]).
+/// `MockServerDependencies` only supplies the unrelated services.
+async fn hosted_index_state(
+    fixture: &ExecutorPolicyFixture,
+    recordings: &std::path::Path,
+) -> AppState {
+    use ah_core::EventStoragePolicy;
+    use ah_rest_server::ahr_events::AhrEventWriterRegistry;
+
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        recordings_dir: Some(recordings.to_path_buf()),
+        index_recordings_on_upload: true,
+        ..ServerConfig::default()
+    };
+    let mut state = MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies")
+        .into_state();
+    let request_db = Arc::new(fixture.request_db.clone());
+    state.db = Arc::clone(&request_db);
+    let writers = Arc::new(AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        EventStoragePolicy::AhrOnly,
+    ));
+    state.ahr_event_writers = Some(Arc::clone(&writers));
+    state.session_store = Arc::new(DatabaseSessionStore::with_ahr_writers_request(
+        request_db, writers,
+    ));
+    state.chat_history_keys = Arc::new(FixedIndexKeys);
+    state
+}
+
+/// Import one synthetic session into `org` through the production
+/// registration route, as `executor` holding a `session_import` token for
+/// `alice`, and upload one log event whose text is `text` through the
+/// production recording routes (append, then finalize), which index it.
+/// Returns the session id.
+async fn hosted_recorded_session(
+    state: &AppState,
+    org: &str,
+    executor: &str,
+    native_session_id: &str,
+    text: &str,
+) -> String {
+    use ah_recorder::format::{RecAgentEvent, Record};
+    use ah_rest_api_contract::{RECORDING_GENERATION_HEADER, RecordingFinalizeRequest};
+    use ah_rest_server::handlers::recording::{append_recording, finalize_recording};
+    use ah_rest_server::recording_upload_auth::RecordingUploadAuthorization;
+
+    let tenant = TenantContext::new(TenantId::new(org.to_string()).expect("org"));
+    let (status, created) = hosted_session_import(
+        state,
+        org,
+        executor,
+        "alice",
+        import_body(native_session_id, 1, 10, &"e".repeat(64), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let session = created["session_id"].as_str().expect("session id").to_string();
+    let generation = created["recording_generation"].as_u64().expect("generation");
+    let event = SessionEvent::log(
+        ah_rest_api_contract::SessionLogLevel::Info,
+        text.to_string(),
+        None,
+        1_760_000_000_000,
+    );
+    let record = Record::AgentEvent(RecAgentEvent::new(
+        1_760_000_000_000_000_000,
+        1,
+        ah_recorder::format::session_event_kind_tag(&event),
+        serde_json::to_vec(&event).expect("payload"),
+    ));
+    let mut bytes = Vec::new();
+    record.write_to(&mut bytes).expect("encode");
+    let mut body = (bytes.len() as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(&bytes);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "content-type",
+        "application/vnd.ah.ahr-frames".parse().expect("header"),
+    );
+    headers.insert("x-ah-last-event-seq", "1".parse().expect("header"));
+    headers.insert("x-ah-frame-count", "1".parse().expect("header"));
+    headers.insert(
+        RECORDING_GENERATION_HEADER,
+        generation.to_string().parse().expect("header"),
+    );
+    let upload = || {
+        Some(Extension(RecordingUploadAuthorization(
+            session_import_claims(org, executor, "alice"),
+        )))
+    };
+    let appended = append_recording(
+        Extension(tenant.clone()),
+        State(state.clone()),
+        Path(session.clone()),
+        upload(),
+        headers.clone(),
+        body.into(),
+    )
+    .await;
+    assert!(
+        appended.is_ok(),
+        "append: {:?}",
+        appended.err().map(|r| r.status())
+    );
+    let finalized = finalize_recording(
+        Extension(tenant.clone()),
+        State(state.clone()),
+        Path(session.clone()),
+        upload(),
+        headers,
+        Json(RecordingFinalizeRequest { final_event_seq: 1 }),
+    )
+    .await;
+    assert!(
+        finalized.is_ok(),
+        "finalize: {:?}",
+        finalized.err().map(|r| r.status())
+    );
+    session
+}
+
 /// Fleet-Session-Archive FSA4 on the hosted request login: the import
 /// registration route writes and reads `imported_sessions`, `sessions`,
 /// `task_launch_params` and `recordings_index` through the actual non-owner
@@ -3964,22 +4092,24 @@ async fn hosted_session_import_uses_signed_request_role_transactions() {
 }
 
 /// Fleet-Session-Archive §3 "Sub-agents and forks" on the hosted platform's
-/// background store: no sub-agent's events are projected into an imported
-/// session's recording, also when the projection is made by the store that
-/// connects as the worker login.
+/// background store: no sub-agent's events are projected into a recording its
+/// origin uploads under recording generations (an imported session's), also
+/// when the projection is made by the store that connects as the worker
+/// login.
 ///
 /// That store (`with_shared_runtime_state_background` over the delivery
 /// worker login, exactly as `real_hosted` dependency construction builds it)
 /// has no tenant transaction context and no grant on the request-signed
-/// `imported_sessions`, which the test first proves. Before the
-/// `sessions.imported` marker it therefore saw every parent as live, and a
-/// live child of an imported parent wrote `SubAgent` frames into the
+/// `imported_sessions`, which the test first proves. Before a property on
+/// `sessions` (the FSA4 `imported` marker, replaced in FSA10 by
+/// `sessions.recording_generation`) it therefore saw every parent as live,
+/// and a live child of an imported parent wrote `SubAgent` frames into the
 /// imported recording.
 ///
 /// * The parent is registered through the production import route on the
-///   request login, which sets its marker in the registration's signed
-///   transaction; the worker reads the marker through its policy on
-///   `sessions`.
+///   request login, which puts it under recording generation 1 in the
+///   registration's signed transaction; the worker reads the generation
+///   through its policy on `sessions`.
 /// * A live child registered under the imported parent pushes an event
 ///   through the background store: the parent's `events.ahr` stays
 ///   byte-identical and its high-water mark is unchanged.
@@ -4075,14 +4205,14 @@ async fn hosted_worker_projection_skips_an_imported_parent() {
         .expect("index")
         .map(|row| row.acknowledged_seq);
 
-    // The marker, as each principal reads it.
-    let markers: Vec<(String, i64)> =
-        sqlx::query_as("SELECT id, imported FROM sessions WHERE id = $1")
+    // The property, as the worker reads it.
+    let generations: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT id, recording_generation FROM sessions WHERE id = $1")
             .bind(&imported_parent)
             .fetch_all(worker_db.pool())
             .await
-            .expect("the worker reads the marker through its sessions policy");
-    assert_eq!(markers, vec![(imported_parent.clone(), 1)]);
+            .expect("the worker reads the generation through its sessions policy");
+    assert_eq!(generations, vec![(imported_parent.clone(), Some(1))]);
 
     // A live child of the imported parent and a live child of a live parent.
     let workspace = tempfile::tempdir().expect("session workspace");
@@ -4110,12 +4240,16 @@ async fn hosted_worker_projection_skips_an_imported_parent() {
         .register_parent_session(&live_parent_child, &live_parent)
         .await
         .expect("register the live parent");
-    let live_marker: i64 = sqlx::query_scalar("SELECT imported FROM sessions WHERE id = $1")
-        .bind(&live_child)
-        .fetch_one(worker_db.pool())
-        .await
-        .expect("a live session's marker");
-    assert_eq!(live_marker, 0, "a live session is not marked");
+    let live_generation: Option<i64> =
+        sqlx::query_scalar("SELECT recording_generation FROM sessions WHERE id = $1")
+            .bind(&live_child)
+            .fetch_one(worker_db.pool())
+            .await
+            .expect("a live session's generation");
+    assert_eq!(
+        live_generation, None,
+        "a live session is not under recording generations"
+    );
 
     // Projected through the background store on the worker login.
     let pushed = background.add_session_event(&live_child, event(2)).await;
@@ -4162,6 +4296,487 @@ async fn hosted_worker_projection_skips_an_imported_parent() {
     drop(request_store);
     drop(state);
     worker_db.pool().close().await;
+    drop(request_db);
+    fixture.release().await;
+}
+
+/// The chat history master key of the session-index test: fixed, so the test
+/// neither reads nor provisions a key in an OS credential store (the loader
+/// has its own tests in `ah_local_db::chat_history_keys`).
+#[derive(Debug)]
+struct FixedIndexKeys;
+
+impl ah_local_db::ChatHistoryKeySource for FixedIndexKeys {
+    fn load_master_key(&self) -> ah_local_db::ChatHistoryResult<ah_local_db::SymmetricKey> {
+        Ok(ah_local_db::SymmetricKey::from_bytes([0x3c; 32]))
+    }
+}
+
+/// Fleet-Session-Archive FSA5 on the hosted request login: the session index
+/// (`chat_sessions`, `chat_blind_index`) is written, searched and reset
+/// through the actual non-owner request login, in the organization's signed
+/// tenant transaction, under forced row-level security.
+///
+/// * An imported session's upload, finalized through the production
+///   recording routes, is indexed (the finalize rebuilds its entry), and the
+///   production search route finds it for its own organization only: the
+///   other organization's search for the same text finds nothing.
+/// * Both tables are ENABLE+FORCE RLS: an unsigned request transaction sees
+///   no entry and no token and cannot insert one.
+/// * A re-import deletes the entry in the re-import's signed transaction (the
+///   request role's DELETE), so the truncated recording's text is gone.
+///
+/// No mocks on the path under test but the fixed history key
+/// ([`FixedIndexKeys`]): the real request login, the real migrated catalog,
+/// the production handlers and a request-role session store.
+/// `MockServerDependencies` only supplies the unrelated `AppState` services.
+#[tokio::test]
+async fn hosted_session_index_is_tenant_scoped_under_the_request_role() {
+    use ah_local_db::TeamContext;
+    use ah_rest_server::handlers::session_search::{SessionSearchParams, search_sessions};
+    use axum::extract::Query;
+    use axum::response::IntoResponse;
+
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-session-index-request-role",
+    );
+    let fixture = executor_policy_fixture("session_index").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let recordings = tempfile::tempdir().expect("recordings directory");
+    let state = hosted_index_state(&fixture, recordings.path()).await;
+    let request_db = Arc::clone(&state.db);
+    let tenant = |org: &str| TenantContext::new(TenantId::new(org.to_string()).expect("org"));
+    let sha = "e".repeat(64);
+
+    // One imported session per organization, each with one marker.
+    let mut sessions = Vec::new();
+    for (org, executor, marker) in [
+        (&org_a, "exec-a", "HOSTED-INDEX-MARKER-ORCA"),
+        (&org_b, "exec-b", "HOSTED-INDEX-MARKER-LYNX"),
+    ] {
+        let session = hosted_recorded_session(
+            &state,
+            org,
+            executor,
+            &format!("index-{executor}"),
+            &format!("the agent mentioned {marker} here"),
+        )
+        .await;
+        sessions.push((org.clone(), executor, session, marker));
+    }
+
+    // The search route, as each organization.
+    let search = |org: String, query: &'static str| {
+        let state = state.clone();
+        async move {
+            let response = search_sessions(
+                Extension(tenant(&org)),
+                Extension(TeamContext::new(tenant(&org), None)),
+                State(state),
+                // What the data-auth layer inserts on a multi-tenant server,
+                // and the user the tenant middleware authenticated.
+                Some(Extension(
+                    ah_rest_server::data_auth::DataPrincipal::RestCredential,
+                )),
+                Some(Extension(AuthenticatedTenantPrincipal {
+                    user_id: Some("alice".to_string()),
+                    role: Some("owner".to_string()),
+                })),
+                HeaderMap::new(),
+                Query(SessionSearchParams {
+                    q: Some(query.to_string()),
+                    ..SessionSearchParams::default()
+                }),
+            )
+            .await
+            .map(IntoResponse::into_response)
+            .unwrap_or_else(IntoResponse::into_response);
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("search body");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        }
+    };
+    let ids = |body: &serde_json::Value| -> Vec<String> {
+        body["hits"]
+            .as_array()
+            .map(|hits| {
+                hits.iter()
+                    .map(|hit| hit["session_id"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (session_a, session_b) = (sessions[0].2.clone(), sessions[1].2.clone());
+    let (status, own) = search(org_a.clone(), "HOSTED-INDEX-MARKER-ORCA").await;
+    log.record(format_args!("org A, its marker: {status} {own}"));
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(ids(&own), vec![session_a.clone()], "{own}");
+    assert!(own["hits"][0].get("imported").is_none(), "{own}");
+    assert_eq!(own["hits"][0]["has_filesystem_snapshots"], false, "{own}");
+    assert_eq!(own["hits"][0]["origin_node"], "exec-a");
+    let (status, foreign) = search(org_b.clone(), "HOSTED-INDEX-MARKER-ORCA").await;
+    log.record(format_args!("org B, org A's marker: {status} {foreign}"));
+    assert_eq!(status, StatusCode::OK, "{foreign}");
+    assert!(
+        ids(&foreign).is_empty(),
+        "org B finds org A's session: {foreign}"
+    );
+    let (_, b_own) = search(org_b.clone(), "HOSTED-INDEX-MARKER-LYNX").await;
+    assert_eq!(ids(&b_own), vec![session_b.clone()], "{b_own}");
+
+    // Forced RLS on both tables; an unsigned request transaction sees and
+    // inserts nothing.
+    for table in ["chat_sessions", "chat_blind_index"] {
+        let (enabled, forced): (bool, bool) = sqlx::query_as(&format!(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+             WHERE oid = 'public.{table}'::regclass"
+        ))
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("inspect RLS posture");
+        assert!(enabled && forced, "{table} must be ENABLE+FORCE RLS");
+        let unsigned: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(request_db.pool())
+            .await
+            .expect("unsigned count");
+        assert_eq!(unsigned, 0, "an unsigned request reads {table}");
+    }
+    let unsigned_insert = sqlx::query(
+        "INSERT INTO chat_blind_index (token_hmac, token_kind, session_id, org_id) \
+         VALUES ($1, 1, $2, $3)",
+    )
+    .bind(vec![0u8; 16])
+    .bind(&session_a)
+    .bind(&org_a)
+    .execute(request_db.pool())
+    .await;
+    let insert_error = unsigned_insert.expect_err("an unsigned insert is refused").to_string();
+    assert!(
+        insert_error.contains("row-level security"),
+        "refused by the tenant policy: {insert_error}"
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_sessions")
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("entries through the migration identity");
+    assert_eq!(stored, 2, "one entry per imported session");
+
+    // A re-import (converter bump) deletes org A's entry with its recording.
+    let (status, reimported) = hosted_session_import(
+        &state,
+        &org_a,
+        "exec-a",
+        "alice",
+        import_body("index-exec-a", 2, 10, &sha, None),
+    )
+    .await;
+    assert_eq!(
+        (status, reimported["action"].clone()),
+        (StatusCode::OK, serde_json::json!("reimport")),
+        "{reimported}"
+    );
+    let (kept, tokens): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM chat_sessions WHERE session_id = $1), \
+                (SELECT COUNT(*) FROM chat_blind_index WHERE session_id = $1)",
+    )
+    .bind(&session_a)
+    .fetch_one(&fixture.owner)
+    .await
+    .expect("org A's entry after the re-import");
+    assert_eq!((kept, tokens), (0, 0), "the re-import deletes the entry");
+    let (_, after) = search(org_a.clone(), "HOSTED-INDEX-MARKER-ORCA").await;
+    log.record(format_args!("org A after the re-import: {after}"));
+    assert!(
+        ids(&after).is_empty(),
+        "the truncated recording's text: {after}"
+    );
+
+    drop(state);
+    drop(request_db);
+    fixture.release().await;
+}
+
+/// A synthetic GitHub token the masking detectors recognise, and its
+/// placeholder (`crate::data_access::masking`).
+const HOSTED_FIXTURE_SECRET: &str = "ghp_F5a5Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4";
+const HOSTED_MASKED_SECRET: &str = "[masked: github-token …L5k4]";
+
+/// Fleet-Session-Archive FSA11 on the hosted request login: a multi-tenant
+/// server's session search and excerpt get the Sensitive-Data-Sources
+/// defenses (`specs/Sensitive-Data-Sources.md` § "Read budgets on a
+/// multi-tenant server").
+///
+/// * A hit and an excerpt are masked: hosted has no step-up, so a REST
+///   caller is always masked.
+/// * Each read appends a `data-source.read` record to the caller's
+///   organization's `policy_decision_log` chain, through the request login in
+///   the organization's signed transaction, under the user's tenant-scoped
+///   actor pseudonym; the other organization's chain gains only its own
+///   caller's record, both chains verify, and no record names the user, the
+///   query or the secret.
+/// * The budget is per (organization, user): with one transcript per hour,
+///   alice's second excerpt in org A is `429 read-budget-exhausted` (and
+///   audited as a refusal), while bob in org A, alice in org B and org A's
+///   unattributed (SDK-token) callers each still read.
+///
+/// * The budget alert the refusal raises names org A and alice, so it is
+///   written to the server log and never reaches the alert sink, which
+///   addresses tenant zero's owners.
+///
+/// No mocks on the path under test but the fixed history key and the alert
+/// sink, which records what reaches it so the test can see that nothing
+/// does (production publishes it to tenant zero's notification route): the
+/// real request login, the real migrated catalog and the production handlers
+/// and data-access layer. The user each request carries is what the tenant
+/// middleware attaches after validating a JWT (`AuthenticatedTenantPrincipal`
+/// with the token's `sub`), inserted directly as the other hosted handler
+/// tests here do, since the middleware's JWT path has its own tests.
+#[tokio::test]
+async fn hosted_session_search_is_masked_audited_and_budgeted_per_user() {
+    use ah_config_types::data_sources::{
+        DataAccessPolicy, HumanAccess, ReadBudget, SESSION_HISTORY_SOURCE, SourceAccessPolicy,
+    };
+    use ah_local_db::TeamContext;
+    use ah_rest_server::data_access::{
+        DataAccess, DataAccessAlert, DataAccessAlerts, step_up::StepUpFactorStore,
+    };
+    use ah_rest_server::data_auth::DataPrincipal;
+    use ah_rest_server::handlers::session_search::{
+        SessionExcerptParams, SessionSearchParams, search_sessions, session_excerpt,
+    };
+    use axum::extract::Query;
+    use axum::response::IntoResponse;
+
+    const MARKER: &str = "HOSTED-SDS-MARKER-KOALA";
+    /// The alerts that reach the deployment's alert sink.
+    #[derive(Debug, Default)]
+    struct SinkAlerts(std::sync::Mutex<Vec<DataAccessAlert>>);
+    #[async_trait]
+    impl DataAccessAlerts for SinkAlerts {
+        async fn alert(&self, alert: DataAccessAlert) {
+            self.0.lock().expect("alerts").push(alert);
+        }
+    }
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-session-search-sds-defenses",
+    );
+    let fixture = executor_policy_fixture("session_search_sds").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let recordings = tempfile::tempdir().expect("recordings directory");
+    let mut state = hosted_index_state(&fixture, recordings.path()).await;
+    // `session-history` masked, with a budget of one transcript per hour.
+    let policy = DataAccessPolicy::default().with_source(
+        SESSION_HISTORY_SOURCE,
+        SourceAccessPolicy {
+            human_access: HumanAccess::Open,
+            masking: true,
+            read_budget: ReadBudget {
+                sessions_per_hour: 1,
+                snippets_per_hour: 100,
+                bytes_per_hour: 16 * 1024 * 1024,
+            },
+        },
+    );
+    let alerts = Arc::new(SinkAlerts::default());
+    state.data_access = Arc::new(DataAccess::new(
+        policy,
+        StepUpFactorStore::in_memory(),
+        ah_user_presence::SystemUserPresence::shared(),
+        alerts.clone(),
+    ));
+    let request_db = Arc::clone(&state.db);
+    let tenant = |org: &str| TenantContext::new(TenantId::new(org.to_string()).expect("org"));
+    let caller = |user: Option<&str>| {
+        Some(Extension(AuthenticatedTenantPrincipal {
+            user_id: user.map(str::to_string),
+            role: Some("owner".to_string()),
+        }))
+    };
+    let text = format!("the agent mentioned {MARKER} with the token {HOSTED_FIXTURE_SECRET}");
+    let session_a = hosted_recorded_session(&state, &org_a, "exec-a", "sds-a", &text).await;
+    let session_b = hosted_recorded_session(&state, &org_b, "exec-b", "sds-b", &text).await;
+
+    let body_of = |response: axum::response::Response| async move {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let search = |org: String, user: Option<&'static str>| {
+        let state = state.clone();
+        async move {
+            let response = search_sessions(
+                Extension(tenant(&org)),
+                Extension(TeamContext::new(tenant(&org), None)),
+                State(state),
+                Some(Extension(DataPrincipal::RestCredential)),
+                caller(user),
+                HeaderMap::new(),
+                Query(SessionSearchParams {
+                    q: Some(MARKER.to_string()),
+                    ..SessionSearchParams::default()
+                }),
+            )
+            .await
+            .map(IntoResponse::into_response)
+            .unwrap_or_else(IntoResponse::into_response);
+            body_of(response).await
+        }
+    };
+    let excerpt = |org: String, user: Option<&'static str>, session: String| {
+        let state = state.clone();
+        async move {
+            let response = session_excerpt(
+                Extension(tenant(&org)),
+                State(state),
+                Some(Extension(DataPrincipal::RestCredential)),
+                caller(user),
+                Path(session),
+                Query(SessionExcerptParams {
+                    around: Some(MARKER.to_string()),
+                    context: Some(1),
+                    max: None,
+                }),
+            )
+            .await
+            .map(IntoResponse::into_response)
+            .unwrap_or_else(IntoResponse::into_response);
+            body_of(response).await
+        }
+    };
+    let assert_masked = |label: &str, (status, text): &(StatusCode, String)| {
+        assert_eq!(*status, StatusCode::OK, "{label}: {text}");
+        assert!(text.contains(MARKER), "{label} found the session: {text}");
+        assert!(
+            !text.contains(HOSTED_FIXTURE_SECRET),
+            "{label} leaked: {text}"
+        );
+        assert!(
+            text.contains(HOSTED_MASKED_SECRET),
+            "{label} masked: {text}"
+        );
+    };
+
+    // Masked hits and excerpts.
+    let hits = search(org_a.clone(), Some("alice")).await;
+    log.record(format_args!("alice in A, search: {}", hits.0));
+    assert_masked("alice's search in A", &hits);
+    assert!(hits.1.contains(&session_a), "{}", hits.1);
+    let first = excerpt(org_a.clone(), Some("alice"), session_a.clone()).await;
+    log.record(format_args!("alice in A, excerpt: {}", first.0));
+    assert_masked("alice's excerpt in A", &first);
+
+    // Per-(org, user) budget: alice's second transcript in A is refused.
+    let (status, refused) = excerpt(org_a.clone(), Some("alice"), session_a.clone()).await;
+    log.record(format_args!("alice in A, second excerpt: {status}"));
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    assert!(refused.contains("read-budget-exhausted"), "{refused}");
+    assert!(
+        !refused.contains(MARKER),
+        "a refusal serves nothing: {refused}"
+    );
+    for (label, org, user, session) in [
+        ("bob in A", &org_a, Some("bob"), &session_a),
+        ("alice in B", &org_b, Some("alice"), &session_b),
+        ("A's unattributed caller", &org_a, None, &session_a),
+    ] {
+        let read = excerpt(org.clone(), user, session.clone()).await;
+        log.record(format_args!("{label}, excerpt: {}", read.0));
+        assert_masked(label, &read);
+    }
+
+    // alice's refusal raised the exhaustion alert; the reads since then gave
+    // a spawned publication ample turns to run, and none reached the sink.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        *alerts.0.lock().expect("alerts"),
+        Vec::<DataAccessAlert>::new(),
+        "a tenant caller's alert never reaches tenant zero's alert sink"
+    );
+
+    // The audit records, read back through the request login in each
+    // organization's signed transaction.
+    let decisions = PolicyDecisionLogStore::new(&request_db);
+    let reads = |rows: Vec<ah_local_db::PolicyDecisionRow>| -> Vec<_> {
+        rows.into_iter().filter(|row| row.verb == "data-source.read").collect()
+    };
+    let in_a = reads(decisions.list_for_tenant(&org_a).await.expect("org A's chain"));
+    let in_b = reads(decisions.list_for_tenant(&org_b).await.expect("org B's chain"));
+    log.record(format_args!("records: A {}, B {}", in_a.len(), in_b.len()));
+    let actor = |org: &str, user: Option<&str>| match user {
+        Some(user) => hash_actor(org, &format!("rest-credential:user:{user}")),
+        None => hash_actor(org, "rest-credential"),
+    };
+    let summary = |rows: &[ah_local_db::PolicyDecisionRow]| -> Vec<(String, String, String)> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row.actor_id_hash.clone(),
+                    format!("{:?}", row.decision),
+                    row.reason_code.clone(),
+                )
+            })
+            .collect()
+    };
+    let allow = format!("{:?}", PolicyDecisionOutcome::Allow);
+    let deny = format!("{:?}", PolicyDecisionOutcome::Deny);
+    let (alice_a, bob_a, nobody_a) = (
+        actor(&org_a, Some("alice")),
+        actor(&org_a, Some("bob")),
+        actor(&org_a, None),
+    );
+    assert_eq!(
+        summary(&in_a),
+        vec![
+            (alice_a.clone(), allow.clone(), "within-budget".to_string()),
+            (alice_a.clone(), allow.clone(), "within-budget".to_string()),
+            (alice_a.clone(), deny, "read-budget-exhausted".to_string()),
+            (bob_a, allow.clone(), "within-budget".to_string()),
+            (nobody_a, allow.clone(), "within-budget".to_string()),
+        ],
+        "org A's chain holds exactly its callers' reads"
+    );
+    assert_eq!(
+        summary(&in_b),
+        vec![(
+            actor(&org_b, Some("alice")),
+            allow,
+            "within-budget".to_string()
+        )],
+        "org B's chain holds only its own caller's read"
+    );
+    assert_ne!(
+        alice_a,
+        actor(&org_b, Some("alice")),
+        "the pseudonym is tenant-scoped"
+    );
+    for row in in_a.iter().chain(&in_b) {
+        let detail = row.detail.as_deref().unwrap_or_default();
+        for absent in ["alice", "bob", MARKER, HOSTED_FIXTURE_SECRET] {
+            assert!(
+                !detail.contains(absent),
+                "a record names {absent}: {detail}"
+            );
+        }
+        assert!(detail.contains("\"kind\":\"rest-credential\""), "{detail}");
+    }
+    assert!(in_a[0].detail.as_deref().unwrap_or_default().contains("\"search\":true"));
+    for org in [&org_a, &org_b] {
+        decisions
+            .verify_chain(org)
+            .await
+            .expect("verify the chain")
+            .expect("the organization's chain is intact");
+    }
+
+    drop(state);
     drop(request_db);
     fixture.release().await;
 }

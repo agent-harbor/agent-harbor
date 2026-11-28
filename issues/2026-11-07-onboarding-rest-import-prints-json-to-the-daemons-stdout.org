@@ -1,0 +1,39 @@
+#+TITLE: Onboarding's REST import and re-auth print the CLI's JSON report to the server's stdout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ ff9b07291ca, found while reviewing Login-First Onboarding M3
+  :area: crates/ah-cli/src/credentials/commands.rs (=import_for_onboarding=, =reauth_for_onboarding=)
+  :END:
+
+* Observed
+
+  =import_for_onboarding= calls =import_account(.., json_output: true)= and
+  =reauth_for_onboarding= calls =reauth_account= with =ReauthOptions { json: true }=.
+  With =json_output= set, =import_account= ends with
+  =println!("{}", serde_json::to_string_pretty(&payload)?)=, so every
+  =POST /api/onboard/import-credentials= writes a JSON document to the stdout
+  of the process serving the REST API (the daemon, or a foreground =ah=
+  server), where nothing reads it. The comment on =import_for_onboarding=
+  says JSON was chosen to keep the text rendering off stdout; it still
+  reaches stdout, in another form.
+
+  Inferred from the code, not measured on a running daemon.
+
+* Expected
+
+  Not specified. Proposed: an import or re-auth run on behalf of a REST
+  request reports only through the response body
+  ([[file:../specs/User-Onboarding.md][User-Onboarding.md]] § REST API) and
+  through =tracing=, and writes nothing to the server's stdout. A daemon's
+  stdout may be a log file or a terminal the user is using for something else.
+
+* Suggested direction
+
+  Split =import_account= / =reauth_account= into a core that returns the
+  report and a CLI wrapper that prints it (text or JSON). The onboarding
+  backend calls the core and puts the useful parts (=imported_from=, the
+  vault note) in the response; see
+  =2026-11-07-onboard-import-credentials-never-reports-imported-from.org=.

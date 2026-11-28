@@ -11,11 +11,18 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The `[plugin-host]` table's single declaration (`Knob`, `PluginHostPolicyConfig`)
+# lives with the other configuration sections, so `config-core`'s `SchemaRoot`
+# and the checked-in schema are generated from it.
+ah-config-types = { workspace = true }
 ah-proc-contain = { workspace = true }
 # Executable and plan digests. Blake3 is the digest the Extensions / Active
 # Proxy package manifests already pin executables with
 # (`specs/Extensions.md` §"Concrete Active Proxy package schema").
 blake3 = { workspace = true }
+# `config::effective_policy` reads the owner's resolved layered configuration
+# (`Resolved`, its provenance and its unloaded layers, and `Scope::trust_tier`).
+config-core = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -34,6 +41,9 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# `tests/layered_config.rs` generates the runtime `SchemaRoot` schema with the
+# build script's settings, to compare it with the checked-in snapshot.
+schemars = { version = "0.8", features = ["preserve_order"] }
 # Parent-PID inspection proves no intermediate host service process exists.
 sysinfo = { workspace = true }
 tempfile = { workspace = true }

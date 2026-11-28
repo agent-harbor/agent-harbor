@@ -32,12 +32,15 @@
 //!
 //! No view type has a field a token, cookie value or seed could travel in.
 //!
-//! **Read-only.** Verify, refresh, delete, factor enrollment, browser-session
-//! capture and reset answer `400` ([`ProviderError::Unsupported`]) naming the
-//! `ah credentials` command that does it: those actions log in or change the
-//! vault, which the CLI does on this device today, and the REST equivalents
-//! over the real vault are not specified yet (Credential-Automation M12's
-//! deferred file-vault-backed provider).
+//! **Read-only, but for key onboarding.** Verify, refresh, delete, factor
+//! enrollment, browser-session capture and reset answer `400`
+//! ([`ProviderError::Unsupported`]) naming the `ah credentials` command that
+//! does it: those actions log in or change the vault, which the CLI does on
+//! this device today, and the REST equivalents over the real vault are not
+//! specified yet (Credential-Automation M12's deferred file-vault-backed
+//! provider). The one write is `POST /api/v1/accounts`
+//! (`specs/Account-Onboarding.md` OB5): a pasted coding-plan key, checked with
+//! its provider and stored through the same library as `ah accounts add`.
 //!
 //! **Owner scoping.** The registry belongs to the single user of the daemon
 //! that holds it, so every principal of the default organization (the only
@@ -98,6 +101,9 @@ pub struct RegistryCredentialsProvider {
     registry: CredentialsConfig,
     database: Arc<Database>,
     org_id: String,
+    /// The check a submitted key gets before it is stored (OB5); the
+    /// providers' collectors, or a loopback fixture in tests.
+    key_probe: Arc<dyn ah_credentials::onboarding::KeyProbe>,
 }
 
 impl RegistryCredentialsProvider {
@@ -108,7 +114,14 @@ impl RegistryCredentialsProvider {
             registry,
             database,
             org_id: TenantContext::default().org_id().as_str().to_string(),
+            key_probe: Arc::new(ah_credentials::onboarding::CollectorProbe::new()),
         }
+    }
+
+    /// The same provider, checking submitted keys with `probe` (a test fixture).
+    pub fn with_key_probe(mut self, probe: Arc<dyn ah_credentials::onboarding::KeyProbe>) -> Self {
+        self.key_probe = probe;
+        self
     }
 
     fn owns(&self, owner: &CredentialOwner) -> bool {
@@ -298,6 +311,44 @@ pub fn worst_window(windows: &[AccountLimitWindow]) -> Option<&AccountLimitWindo
 
 #[async_trait]
 impl CredentialsProvider for RegistryCredentialsProvider {
+    async fn add_key_account(
+        &self,
+        owner: &CredentialOwner,
+        submission: ah_credentials::onboarding::KeySubmission,
+    ) -> Result<
+        ah_credentials::onboarding::OnboardOutcome,
+        crate::credentials_provider::AddAccountError,
+    > {
+        if !self.owns(owner) {
+            return Err(crate::credentials_provider::AddAccountError::Forbidden(
+                "accounts can only be added to this device's own credential store".to_string(),
+            ));
+        }
+        Ok(ah_credentials::onboarding::onboard_key(
+            &self.registry,
+            &submission,
+            self.key_probe.as_ref(),
+            Utc::now().timestamp_millis(),
+        )
+        .await?)
+    }
+
+    async fn add_setup_token_account(
+        &self,
+        owner: &CredentialOwner,
+        submission: ah_credentials::onboarding::SetupTokenSubmission,
+    ) -> Result<
+        ah_credentials::onboarding::OnboardOutcome,
+        crate::credentials_provider::AddAccountError,
+    > {
+        if !self.owns(owner) {
+            return Err(crate::credentials_provider::AddAccountError::Forbidden(
+                "accounts can only be added to this device's own credential store".to_string(),
+            ));
+        }
+        Ok(ah_credentials::onboarding::onboard_setup_token(&self.registry, &submission).await?)
+    }
+
     async fn list(&self, owner: &CredentialOwner) -> Vec<CredentialHealthView> {
         if !self.owns(owner) {
             return Vec::new();
@@ -511,5 +562,171 @@ mod tests {
             worst_window(&[limited_late, unknown_reset.clone()]),
             Some(&unknown_reset)
         );
+    }
+
+    // ------------------------------------------------------------------
+    // OB5: POST /api/v1/accounts through the registry provider
+    // ------------------------------------------------------------------
+
+    struct OnboardFixture {
+        provider: RegistryCredentialsProvider,
+        registry: CredentialsConfig,
+        state: ah_cred_test_server::AppState,
+        task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for OnboardFixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn onboard_fixture() -> OnboardFixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state =
+            ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+        let (addr, task) = ah_cred_test_server::serve(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            state.clone(),
+        )
+        .await
+        .expect("serve the fixture provider");
+        let database = Arc::new(
+            Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("database"),
+        );
+        let registry = CredentialsConfig {
+            ah_home_override: Some(dir.path().join("ah-home")),
+            ..CredentialsConfig::default()
+        };
+        let provider =
+            RegistryCredentialsProvider::new(registry.clone(), database).with_key_probe(Arc::new(
+                ah_credentials::onboarding::CollectorProbe::with_base_url(format!("http://{addr}")),
+            ));
+        OnboardFixture {
+            provider,
+            registry,
+            state,
+            task,
+            _dir: dir,
+        }
+    }
+
+    fn local_owner() -> CredentialOwner {
+        CredentialOwner {
+            tenant: TenantContext::default().org_id().as_str().to_string(),
+            user_id: "operator".to_string(),
+        }
+    }
+
+    fn submission(
+        caps_provider: &str,
+        fields: &[(&str, &str)],
+    ) -> ah_credentials::onboarding::KeySubmission {
+        crate::handlers::login::key_submission(
+            &crate::handlers::login::login_capabilities_for(caps_provider),
+            None,
+            None,
+            fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            true,
+            false,
+        )
+        .expect("a submission")
+    }
+
+    /// OB5: a MiniMax key and group submitted through the provider is checked
+    /// once and stored in the daemon's registry, where `GET /credentials`
+    /// then lists it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_submitted_key_is_checked_then_listed() {
+        let fixture = onboard_fixture().await;
+        let outcome = fixture
+            .provider
+            .add_key_account(
+                &local_owner(),
+                submission(
+                    "minimax",
+                    &[("api_key", "OB5MARKER-key"), ("group_id", "g-1")],
+                ),
+            )
+            .await
+            .expect("stored");
+        assert!(outcome.changed);
+        assert_eq!(outcome.account_id, "opencode:minimax");
+        assert_eq!(
+            fixture.state.usage_calls().get("minimax").copied(),
+            Some(1),
+            "one provider check"
+        );
+        let listed = fixture.provider.list(&local_owner()).await;
+        assert!(
+            listed.iter().any(|view| view.id == "opencode:minimax"),
+            "{listed:?}"
+        );
+        let text = format!("{listed:?}");
+        assert!(
+            !text.contains("OB5MARKER"),
+            "no view carries the key: {text}"
+        );
+        let registry = ah_credentials::registry::AccountRegistry::new(fixture.registry.clone());
+        registry.load().await.expect("registry");
+        assert_eq!(registry.all_accounts().await.len(), 1);
+    }
+
+    /// A refused key is not stored, and another organization may not add
+    /// accounts to this device's store.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_refused_key_or_a_foreign_owner_stores_nothing() {
+        use crate::credentials_provider::AddAccountError;
+        use ah_credentials::onboarding::OnboardError;
+        let fixture = onboard_fixture().await;
+        fixture
+            .state
+            .set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+                ah_cred_test_server::usage::UsageFixture::Zai,
+                ah_cred_test_server::usage::UsageReply {
+                    status: 401,
+                    ..ah_cred_test_server::usage::UsageReply::json(serde_json::json!({}))
+                },
+            ));
+        let refused = fixture
+            .provider
+            .add_key_account(
+                &local_owner(),
+                submission("glm", &[("api_key", "OB5MARKER-key")]),
+            )
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(
+                refused,
+                AddAccountError::Onboard(OnboardError::KeyRefused { .. })
+            ),
+            "{refused:?}"
+        );
+        let foreign = CredentialOwner {
+            tenant: "another-org".to_string(),
+            user_id: "u".to_string(),
+        };
+        let forbidden = fixture
+            .provider
+            .add_key_account(
+                &foreign,
+                submission("kimi", &[("api_key", "OB5MARKER-key")]),
+            )
+            .await
+            .expect_err("foreign");
+        assert!(
+            matches!(forbidden, AddAccountError::Forbidden(_)),
+            "{forbidden:?}"
+        );
+        assert!(fixture.provider.list(&local_owner()).await.is_empty());
     }
 }

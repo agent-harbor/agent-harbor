@@ -379,6 +379,19 @@ async fn serve_remote_refuses_unrouted_connect_without_dialing() {
         "the refused CONNECTs never dialed the decoy",
     );
     log.check(provider.accepted() == 0, "nor the provider");
+    // Decision Q104: each refusal is logged with its target and code.
+    let output = proxy.output();
+    let logged = |target: &str| {
+        output.lines().any(|line| {
+            line.contains("refused CONNECT to an unrouted host")
+                && line.contains(target)
+                && line.contains("remote_proxy_connect_unrouted")
+        })
+    };
+    log.check(
+        logged("www.example.com:443") && logged(&decoy.addr.to_string()),
+        "the proxy logs each refused CONNECT with its target and code",
+    );
 
     // Negative control: a routed host is tunnelled and intercepted.
     let (status, _, tunnel) = connect_tunnel(

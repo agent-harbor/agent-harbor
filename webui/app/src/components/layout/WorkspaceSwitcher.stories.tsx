@@ -12,10 +12,12 @@
  * - Default: single workspace (no dropdown needed)
  * - MultipleWorkspaces: 3 workspaces with one current
  * - CreateNew: with create workspace option visible
+ * - WithTemplatePicker: "Create Workspace" opens the template picker modal
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { Workspace } from '@agent-harbor/rest-client';
+import { templateCatalog } from '~/test/fixtures/org-chart';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 
 // =============================================================================
@@ -143,4 +145,23 @@ export const DropdownOpen: Story = {
       return <Story />;
     },
   ],
+};
+
+/**
+ * With the Workspace Template Picker wired in: "Create Workspace" opens the
+ * New Workspace modal (Department-Owner and Zero-Human template cards, a
+ * Dry-run preview tab) instead of calling `onCreate`.
+ */
+export const WithTemplatePicker: Story = {
+  args: {
+    workspaces: [agentHarbor, clientProjects],
+    currentWorkspace: agentHarbor,
+    templatePicker: {
+      loadTemplates: async () => templateCatalog(),
+      onSubmit: async request => ({
+        workspaceId: 'ws_01JNEW',
+        notice: `Workspace "${request.name}" was created.`,
+      }),
+    },
+  },
 };

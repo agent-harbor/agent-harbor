@@ -920,6 +920,24 @@ def _object_name(qualified: str) -> str:
     return last.lower()
 
 
+def _strip_parens(text: str) -> str:
+    """Drop every parenthesised span, so a column-level test cannot read the
+    inside of a CHECK expression (or a type's precision, or a DEFAULT's
+    expression) as if it were part of the column's own definition."""
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth:
+                depth -= 1
+                continue
+        if depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
 def _top_level_split(text: str, separator: str = ",") -> list[str]:
     parts: list[str] = []
     depth = 0
@@ -988,9 +1006,12 @@ class AllowList:
                 if not c or re.match(r"(CONSTRAINT|PRIMARY|UNIQUE|CHECK|FOREIGN|EXCLUDE)\b", c.group(3)):
                     return f"ALTER TABLE {name}: only ADD COLUMN is allowed on an existing table"
                 definition = c.group(3)
-                if re.search(r"\bNOT\s+NULL\b", definition) and not re.search(r"\bDEFAULT\b", definition):
+                # Column-level only: `CHECK (... IS NOT NULL)` is a constraint
+                # on another column's value, not this column's nullability.
+                bare = _strip_parens(definition)
+                if re.search(r"\bNOT\s+NULL\b", bare) and not re.search(r"\bDEFAULT\b", bare):
                     return f"ALTER TABLE {name}: an added column must be nullable or have a default"
-                if re.search(r"\b(PRIMARY\s+KEY|UNIQUE)\b", definition):
+                if re.search(r"\b(PRIMARY\s+KEY|UNIQUE)\b", bare):
                     return f"ALTER TABLE {name}: an added column must not be PRIMARY KEY or UNIQUE"
             return None
 

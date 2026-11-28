@@ -770,6 +770,23 @@ async fn recording_finalize_updates_index_row_and_blocks_further_appends() {
 
     // Capture file state for the post-finalize append check.
     let events_path = events_ahr_path(&harness.recordings_dir, "s-final");
+
+    // Auto-Daemonization.md § "Event writer lifetime": the finalize
+    // closes the session's cached events writer. The server runs in this
+    // process, so its descriptors are this process's.
+    #[cfg(target_os = "linux")]
+    {
+        let target = events_path.canonicalize().expect("canonicalize events.ahr");
+        let open = std::fs::read_dir("/proc/self/fd")
+            .expect("list /proc/self/fd")
+            .flatten()
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+            .count();
+        assert_eq!(
+            open, 0,
+            "a finalized recording keeps no events.ahr descriptor open"
+        );
+    }
     let pre_size = std::fs::metadata(&events_path).unwrap().len();
     let pre_seqs = read_agent_event_indices(&events_path);
 
@@ -930,6 +947,144 @@ async fn recording_finalize_unknown_session_returns_404() {
 
     let resp = post_finalize(&client, &harness, "never-existed", 0).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    harness.shutdown().await;
+}
+
+/// LLM-Traffic-Sources M3, the hub's half (`specs/LLM-Traffic-Sources.md`
+/// § "To the hub"): a hub whose only copy of a remote-relay session is the
+/// daemon's upload reports the session's proxy-served requests as `metadata`,
+/// not `unknown`, from that upload alone (no event in its store, no proxy
+/// file). The upload carries what the recorder sends its daemon: its
+/// monitoring record — which claims request capture, because the relay bound
+/// the notification socket — the relay's declaration and its records, and the
+/// session's end. The events are built with the contract's own encoder.
+///
+/// @tag llm-traffic
+/// @spec specs/LLM-Traffic-Sources.md#sources
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_traffic_reports_a_relay_session_from_the_daemons_upload() {
+    use ah_rest_api_contract::llm_traffic_sources::{
+        CAPTURE_REMOTE_RELAY, ProxyCaptureSource, ProxyRequestRecord, ProxyRequestsBatch,
+        RelayTunnelRecord, RelayTunnelsBatch, RelayTunnelsSource, SourcesDeclaration,
+        TrafficSourceEvent,
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let harness = spawn_server(DeploymentMode::SingleUser, tmp.path()).await;
+    let client = harness.client();
+    let session_id = "relay-session-upload";
+    register_session(&harness, session_id).await;
+
+    let record = |seq: u64| ProxyRequestRecord {
+        seq,
+        at: "2026-11-06T10:00:01.000Z".to_string(),
+        method: "POST".to_string(),
+        host: "api.anthropic.com".to_string(),
+        path: "/v1/messages".to_string(),
+        status: 200,
+        request_bytes: 10,
+        response_bytes: 20,
+        latency_ms: 300,
+        account: "work".to_string(),
+    };
+    let sources = [
+        TrafficSourceEvent::Monitoring(serde_json::json!({
+            "enabled": true, "llm_request_capture": true, "notification_socket": true,
+        })),
+        TrafficSourceEvent::Sources(SourcesDeclaration {
+            proxy_capture: Some(ProxyCaptureSource {
+                origin: "https://proxy.test:8443".to_string(),
+                capture_session_id: "cs-upload".to_string(),
+            }),
+            relay_tunnels: Some(RelayTunnelsSource { declared: true }),
+            ..SourcesDeclaration::own_capture(CAPTURE_REMOTE_RELAY, false)
+        }),
+        TrafficSourceEvent::ProxyRequests(ProxyRequestsBatch {
+            capture_session_id: "cs-upload".to_string(),
+            records: vec![record(1), record(2)],
+            is_final: true,
+        }),
+        TrafficSourceEvent::RelayTunnels(RelayTunnelsBatch {
+            capture_session_id: "cs-upload".to_string(),
+            records: vec![RelayTunnelRecord {
+                seq: 1,
+                target: "api.anthropic.com:443".to_string(),
+                outcome: "tunnelled".to_string(),
+                status: 200,
+                ..RelayTunnelRecord::default()
+            }],
+            is_final: true,
+        }),
+    ];
+    let mut events: Vec<SessionEvent> = sources
+        .iter()
+        .map(|source| source.to_event(Some(session_id), 1_762_423_200_000))
+        .collect();
+    events.push(SessionEvent::status(
+        SessionStatus::Completed,
+        1_762_423_300_000,
+    ));
+    let records: Vec<Record> = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            agent_record(
+                u32::try_from(index).expect("small") + 1,
+                &serde_json::to_vec(event).expect("an event serializes"),
+            )
+        })
+        .collect();
+    let resp = post_append(&client, &harness, session_id, &records).await;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let log = write_test_log(
+        "llm_traffic_reports_a_relay_session_from_the_daemons_upload",
+        &format!("append: {status} {body}\n"),
+    );
+    assert!(
+        status.is_success(),
+        "the upload is accepted: {status} {body}; {}",
+        log_failure_hint(&log)
+    );
+
+    let base = format!(
+        "{}/api/v1/sessions/{session_id}/llm-traffic",
+        harness.base_url
+    );
+    let get = |url: String| {
+        let client = client.clone();
+        async move {
+            let response = client
+                .get(url)
+                .bearer_auth(create_jwt_token(DEFAULT_TENANT_ID))
+                .send()
+                .await
+                .expect("GET");
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            (status, text)
+        }
+    };
+    let (availability_status, availability) = get(format!("{base}/availability")).await;
+    let (list_status, list) = get(format!("{base}?inference=false")).await;
+    let log = write_test_log(
+        "llm_traffic_reports_a_relay_session_from_the_daemons_upload",
+        &format!(
+            "append: {status} {body}\navailability: {availability_status} {availability}\n\
+             list: {list_status} {list}\n"
+        ),
+    );
+    let hint = log_failure_hint(&log);
+    let availability: Value = serde_json::from_str(&availability).expect("availability JSON");
+    assert_eq!(availability["state"], "metadata", "{hint}");
+    assert_eq!(availability["reason"], "proxy_metadata_only", "{hint}");
+    let list: Value = serde_json::from_str(&list).expect("list JSON");
+    let ids: Vec<&str> = list["exchanges"]
+        .as_array()
+        .map(|exchanges| exchanges.iter().filter_map(|e| e["id"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(ids, ["proxy-cs-upload-1", "proxy-cs-upload-2"], "{hint}");
+    assert_eq!(list["tunnels"].as_array().map(Vec::len), Some(1), "{hint}");
 
     harness.shutdown().await;
 }

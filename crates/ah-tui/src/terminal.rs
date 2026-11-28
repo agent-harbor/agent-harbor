@@ -35,7 +35,15 @@ static RAW_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ALTERNATE_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KB_FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether this TUI selected a cursor shape (DECSCUSR): [`setup_terminal`] does,
+/// and the live viewer mirrors the agent's (`specs/ah-agent-record.md` §6.0.6).
+/// Cleanup restores the terminal's default shape then.
+static CURSOR_SHAPE_SET: AtomicBool = AtomicBool::new(false);
 static BRACKETED_PASTE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// The DEC private mouse modes the live recorder enabled on the terminal to
+/// mirror its agent's tracking ([`write_mouse_mirror`]); `cleanup_terminal`
+/// disables each one still listed.
+static MIRRORED_MOUSE_MODES: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 
 /// Terminal setup configuration
 #[derive(Debug, Clone)]
@@ -229,6 +237,7 @@ pub fn setup_terminal(config: TerminalConfig) -> Result<(), Box<dyn std::error::
 
     // Set initial cursor style to bar (for insert mode)
     stdout.execute(crossterm::cursor::SetCursorStyle::SteadyBar)?;
+    CURSOR_SHAPE_SET.store(true, Ordering::SeqCst);
 
     if config.keyboard_enhancement {
         // Setup enhanced keyboard support for better input handling
@@ -303,6 +312,12 @@ pub fn cleanup_terminal() {
         MOUSE_CAPTURE_ENABLED.store(false, Ordering::SeqCst);
     }
 
+    if CURSOR_SHAPE_SET.swap(false, Ordering::SeqCst) {
+        let _ = stdout.execute(crossterm::cursor::SetCursorStyle::DefaultUserShape);
+    }
+
+    release_mirrored_mouse_modes();
+
     // Disable raw mode next
     if RAW_MODE_ENABLED.load(Ordering::SeqCst) {
         let _ = crossterm::terminal::disable_raw_mode();
@@ -329,6 +344,33 @@ pub fn preserve_alternate_screen_on_cleanup() {
     ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
 }
 
+/// Handle the outer terminal's resize event (`Event::Resize`): adopt the
+/// terminal's current size, clear the screen and make the next frame draw
+/// every cell, whatever the size is now.
+///
+/// `Terminal::autoresize` alone is not enough. It clears only when the size
+/// differs from the one the last frame was drawn at, and the frame after it
+/// is a diff that writes only the cells ratatui believes changed. A
+/// multiplexer changes the pane's contents on a resize, even one that ends at
+/// the size it started from: tmux 3.6 deletes the rows below the cursor when
+/// a pane on the primary screen gets shorter and adds blank ones when it
+/// grows back, and on the alternate screen it moves the remaining rows up. A
+/// pane that bounces A -> B -> A before the loop reads the event (or while it
+/// is stalled) therefore reports size A, the size ratatui already has, over a
+/// screen that no longer shows ratatui's last frame. One clear per resize
+/// event costs a full redraw, never more (`specs/ah-agent-record.md` §6,
+/// "Every resize repaints the whole screen").
+///
+/// For a fullscreen viewport (every caller's): [`ratatui::Terminal::resize`]
+/// sets the size and clears unconditionally, so a changed size is cleared
+/// once, not twice.
+pub fn redraw_in_full_after_resize<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+) -> io::Result<()> {
+    let size = terminal.size()?;
+    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+}
+
 /// Quick setup for minimal terminal configuration (raw mode + alternate screen)
 pub fn setup_terminal_minimal() -> Result<(), Box<dyn std::error::Error>> {
     setup_terminal(TerminalConfig::minimal())
@@ -344,13 +386,21 @@ pub fn cleanup_terminal_now() {
 /// This is primarily used to temporarily relinquish mouse events back to tmux so users can
 /// scroll/enter copy-mode and select text without the dashboard intercepting mouse input.
 pub fn set_mouse_capture_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout();
+    set_mouse_capture_enabled_on(&mut io::stdout(), enabled)
+}
 
+/// [`set_mouse_capture_enabled`], writing the mode change to `out` instead of
+/// stdout: the live recorder's queued terminal output (`crate::live_relay`),
+/// so the change stays in order with the frames around it.
+pub fn set_mouse_capture_enabled_on(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if enabled {
-        stdout.execute(EnableMouseCapture)?;
+        out.execute(EnableMouseCapture)?;
         MOUSE_CAPTURE_ENABLED.store(true, Ordering::SeqCst);
     } else {
-        stdout.execute(DisableMouseCapture)?;
+        out.execute(DisableMouseCapture)?;
         MOUSE_CAPTURE_ENABLED.store(false, Ordering::SeqCst);
     }
 
@@ -367,12 +417,20 @@ pub fn mouse_capture_enabled() -> bool {
 /// (Session-Viewer-UI-Extensions M2) when the two UIs need different
 /// `TerminalConfig` alternate-screen settings.
 pub fn set_alternate_screen_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout();
+    set_alternate_screen_enabled_on(&mut io::stdout(), enabled)
+}
+
+/// [`set_alternate_screen_enabled`], writing the mode change to `out` (see
+/// [`set_mouse_capture_enabled_on`]).
+pub fn set_alternate_screen_enabled_on(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if enabled {
-        stdout.execute(EnterAlternateScreen)?;
+        out.execute(EnterAlternateScreen)?;
         ALTERNATE_SCREEN_ACTIVE.store(true, Ordering::SeqCst);
     } else {
-        stdout.execute(LeaveAlternateScreen)?;
+        out.execute(LeaveAlternateScreen)?;
         ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
     }
     Ok(())
@@ -385,12 +443,20 @@ pub fn alternate_screen_active() -> bool {
 /// Enable or disable bracketed paste at runtime, keeping the global bookkeeping
 /// (`BRACKETED_PASTE_ENABLED`) in sync for clean teardown (M2 runtime switch).
 pub fn set_bracketed_paste_enabled(enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdout = io::stdout();
+    set_bracketed_paste_enabled_on(&mut io::stdout(), enabled)
+}
+
+/// [`set_bracketed_paste_enabled`], writing the mode change to `out` (see
+/// [`set_mouse_capture_enabled_on`]).
+pub fn set_bracketed_paste_enabled_on(
+    out: &mut impl io::Write,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if enabled {
-        stdout.execute(EnableBracketedPaste)?;
+        out.execute(EnableBracketedPaste)?;
         BRACKETED_PASTE_ENABLED.store(true, Ordering::SeqCst);
     } else {
-        stdout.execute(DisableBracketedPaste)?;
+        out.execute(DisableBracketedPaste)?;
         BRACKETED_PASTE_ENABLED.store(false, Ordering::SeqCst);
     }
     Ok(())
@@ -398,6 +464,68 @@ pub fn set_bracketed_paste_enabled(enabled: bool) -> Result<(), Box<dyn std::err
 
 pub fn bracketed_paste_enabled() -> bool {
     BRACKETED_PASTE_ENABLED.load(Ordering::SeqCst)
+}
+
+/// Write the mode changes of a [`crate::live_mouse::MouseMirror`] to the
+/// terminal and record `now_enabled` (its `enabled_modes()` after the change),
+/// so [`cleanup_terminal`] and [`release_mirrored_mouse_modes`] disable
+/// whatever is still on, on every exit path
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+pub fn write_mouse_mirror(bytes: &[u8], now_enabled: &[u16]) -> io::Result<()> {
+    write_mouse_mirror_on(&mut io::stdout(), bytes, now_enabled)?;
+    // stdout wrote synchronously: the terminal has exactly `now_enabled`.
+    set_mirrored_mouse_modes(|modes| *modes = now_enabled.to_vec());
+    Ok(())
+}
+
+/// [`write_mouse_mirror`] into `out`, which may only queue the bytes (the
+/// live relay's terminal output while the live viewer runs). A queue can be
+/// abandoned at exit with a disable still in it, so until cleanup every mode
+/// enabled through `out` may still be on: this only ever adds to the
+/// bookkeeping, and cleanup disables them all (disabling a mode that is
+/// already off changes nothing).
+pub fn write_mouse_mirror_on(
+    out: &mut impl io::Write,
+    bytes: &[u8],
+    now_enabled: &[u16],
+) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    // Until the write is known to have landed, both the old and the new modes
+    // may be on: cleanup must disable all of them.
+    set_mirrored_mouse_modes(|modes| {
+        for mode in now_enabled {
+            if !modes.contains(mode) {
+                modes.push(*mode);
+            }
+        }
+    });
+    out.write_all(bytes)?;
+    out.flush()
+}
+
+/// Update the mirrored-mode bookkeeping, recovering it if a panic poisoned it
+/// (cleanup must still run then).
+fn set_mirrored_mouse_modes(update: impl FnOnce(&mut Vec<u16>)) {
+    let mut modes = MIRRORED_MOUSE_MODES.lock().unwrap_or_else(|p| p.into_inner());
+    update(&mut modes);
+}
+
+/// Disable every mouse mode [`write_mouse_mirror`] left enabled. Idempotent;
+/// errors are ignored (stdout may already be gone when a pane is killed).
+pub fn release_mirrored_mouse_modes() {
+    use std::io::Write as _;
+    let mut modes = Vec::new();
+    set_mirrored_mouse_modes(|recorded| modes = std::mem::take(recorded));
+    if modes.is_empty() {
+        return;
+    }
+    let mut stdout = io::stdout();
+    for mode in modes {
+        let _ = write!(stdout, "\x1b[?{mode}l");
+    }
+    let _ = stdout.flush();
 }
 
 pub fn key_event_to_bytes(key: &crossterm::event::KeyEvent) -> Option<Vec<u8>> {
@@ -452,6 +580,18 @@ pub fn key_event_to_bytes_with_features(
             '^' => Some(30),  // RS
             '_' => Some(31),  // US
             '?' => Some(127), // DEL
+            // The VT220/xterm digit aliases of the C0 controls above
+            // (`Ctrl+2` = NUL ... `Ctrl+8` = DEL). crossterm decodes
+            // 0x1C..=0x1F as `Ctrl+4`..`Ctrl+7`, so a key read as `Ctrl+6`
+            // (0x1E, the live recorder's default leader, `specs/ah-agent-record.md`
+            // §6.0.5 LRK-AREQ3) is written back as the same byte.
+            '2' => Some(0),
+            '3' => Some(27),
+            '4' => Some(28),
+            '5' => Some(29),
+            '6' => Some(30),
+            '7' => Some(31),
+            '8' => Some(127),
             _ => None,
         }
     }
@@ -670,6 +810,49 @@ mod tests {
             key_event_to_bytes_with_features(&ctrl_right, false),
             Some(b"\x1b[1;5C".to_vec()),
             "Ctrl+Right must be ESC [ 1 ; 5 C"
+        );
+    }
+
+    /// `Ctrl+<digit>` keys are the VT220/xterm aliases of C0 controls, the form
+    /// crossterm reads them back as (0x1C..=0x1F are `Ctrl+4`..`Ctrl+7`). The
+    /// live recorder writes its leader (`Ctrl+^`, read as `Ctrl+6`) to the
+    /// agent this way when it is pressed twice (`specs/ah-agent-record.md`
+    /// §6.0.5 LRK-AREQ3); before, `Ctrl+6` was written as a plain `6`.
+    #[test]
+    fn ctrl_digits_emit_their_c0_control_bytes() {
+        let _log = create_test_log("ctrl_digit_bytes");
+        let cases = [
+            ('2', 0x00_u8),
+            ('3', 0x1b),
+            ('4', 0x1c),
+            ('5', 0x1d),
+            ('6', 0x1e),
+            ('7', 0x1f),
+            ('8', 0x7f),
+        ];
+        for (digit, byte) in cases {
+            let key = KeyEvent::new(KeyCode::Char(digit), KeyModifiers::CONTROL);
+            assert_eq!(
+                key_event_to_bytes_with_features(&key, false),
+                Some(vec![byte]),
+                "Ctrl+{digit} must be 0x{byte:02x}"
+            );
+        }
+        // Ctrl+^ itself, and digits without a C0 alias, are unchanged.
+        let caret = KeyEvent::new(KeyCode::Char('^'), KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&caret, false),
+            Some(vec![0x1e])
+        );
+        let one = KeyEvent::new(KeyCode::Char('1'), KeyModifiers::CONTROL);
+        assert_eq!(
+            key_event_to_bytes_with_features(&one, false),
+            Some(b"1".to_vec())
+        );
+        let six = KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE);
+        assert_eq!(
+            key_event_to_bytes_with_features(&six, false),
+            Some(b"6".to_vec())
         );
     }
 
@@ -971,6 +1154,28 @@ mod tests {
         assert!(
             !term_has_terminfo(""),
             "Empty terminal name must not have a terminfo entry"
+        );
+    }
+
+    /// A mode change written through a queue (the live relay) may never land:
+    /// the queue can be abandoned at exit with a disable still in it. So a
+    /// queued disable must leave the mode recorded, and the release at
+    /// teardown must still turn it off on the terminal.
+    #[test]
+    fn a_queued_mouse_mirror_disable_keeps_the_mode_for_cleanup() {
+        let mut log = create_test_log("queued_mouse_mirror_disable");
+        let mut queued = Vec::new();
+        write_mouse_mirror_on(&mut queued, b"\x1b[?1002h\x1b[?1006h", &[1002, 1006])
+            .expect("queue the enable");
+        write_mouse_mirror_on(&mut queued, b"\x1b[?1002l\x1b[?1006l", &[])
+            .expect("queue the disable");
+        let recorded = MIRRORED_MOUSE_MODES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        use std::io::Write as _;
+        let _ = writeln!(log, "queued={queued:?} recorded={recorded:?}");
+        assert_eq!(
+            recorded,
+            vec![1002, 1006],
+            "a disable that was only queued must not drop the modes cleanup turns off"
         );
     }
 }

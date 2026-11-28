@@ -334,6 +334,18 @@ pub fn resolve_launch_enablement(
                 .unwrap_or_else(|_| entry.clone())
         })
         .collect();
+    // 3b. Expand a requested SaaS connector or department preset into its
+    //     transitive `depends_on` set (`specs/Department-SaaS-Connectors.md`
+    //     "CLI"), failing closed on an unknown name before any vault access.
+    //     The expansion feeds the same resolver, final step and origin
+    //     descriptions as a `--with` per dependency would.
+    let with_refs =
+        crate::extras_resolve::expand_with_references(&with_refs, store).map_err(|error| {
+            anyhow!(
+                "refusing to launch: {error} (fail-closed, nothing materialized, no credentials \
+             injected)"
+            )
+        })?;
 
     // 4. Classify an Extra by loading its manifest from the store (an
     //    unresolvable name is treated conservatively as session-affecting with no
@@ -572,9 +584,14 @@ pub fn materialize_and_apply_with_options(
         .map(|item| extras_translate::ExtraSource::new(&item.extra, &item.dir))
         .collect();
 
+    // The launch takes the MCP servers through `config` (`apply_to_launch_config`
+    // below); for an agent whose launcher writes them into a session-owned file
+    // (Claude Code's `--mcp-config`), no MCP file is written into `root`, the
+    // workspace (`extras_translate::launch_mcp_delivery`).
     let outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
-            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?;
+            .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?
+            .for_launch();
 
     // CONFINEMENT (EX7): assert nothing about to be materialized / injected
     // exceeds the resolved Extras' DECLARED manifest capabilities. This runs
@@ -2093,8 +2110,13 @@ mod tests {
         )
         .unwrap();
         assert!(
-            root.join(".mcp.json").is_file(),
-            "the entitled paid Extra materialized its MCP artifact"
+            config.mcp_servers.iter().any(|server| server.name.starts_with("figma")),
+            "the entitled paid Extra's MCP server reached the launch configuration: {:?}",
+            config.mcp_servers
+        );
+        assert!(
+            !root.join(".mcp.json").exists(),
+            "Claude takes it through the session's own --mcp-config, not the workspace"
         );
         assert!(
             config
@@ -2225,6 +2247,11 @@ mod tests {
 
         let root = temp.path().join("workdir");
         std::fs::create_dir_all(&root).unwrap();
+        // The repository tracks a `.mcp.json` of its own
+        // (issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org).
+        let tracked =
+            "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";
+        std::fs::write(root.join(".mcp.json"), tracked).unwrap();
         let mut config = AgentLaunchConfig::new(&root);
 
         let materialized = materialize_and_apply(
@@ -2236,9 +2263,23 @@ mod tests {
         )
         .unwrap();
 
-        // The MCP config was materialized on disk (Claude → .mcp.json at root).
-        assert!(root.join(".mcp.json").is_file(), "MCP config materialized");
-        assert!(!materialized.artifacts.is_empty());
+        // Claude takes the Extra's MCP server through the launch configuration
+        // (the session's own --mcp-config); the workspace file is not touched.
+        assert_eq!(
+            config.mcp_servers.iter().map(|server| server.name.as_str()).collect::<Vec<_>>(),
+            vec!["figma-wireframing-mcp"],
+            "the Extra's MCP server is in the launch configuration"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            tracked,
+            "the repository's .mcp.json is not rewritten"
+        );
+        assert!(
+            materialized.artifacts.is_empty(),
+            "nothing was written into the workspace: {:?}",
+            materialized.artifacts
+        );
 
         // The credential env placeholder folded into the launch config.
         let placeholder = config
@@ -2270,13 +2311,15 @@ mod tests {
             "provenance carries no secret material"
         );
 
-        // Teardown removes exactly the materialized artifacts.
+        // Teardown removes exactly what was materialized: here nothing, so the
+        // repository's own file survives it.
         {
             let _guard = ExtrasTeardownGuard::new(&materialized);
         }
-        assert!(
-            !root.join(".mcp.json").exists(),
-            "teardown removed the MCP config"
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            tracked,
+            "teardown did not delete the repository's .mcp.json"
         );
     }
 
@@ -2288,6 +2331,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_explicit_teardown_before_exec_leaves_clean_tree() {
+        // Cursor, whose Extension MCP servers are a native file under the work
+        // root, so there is an artifact to tear down. Claude takes them through
+        // the session's own --mcp-config and writes none
+        // (`extras_translate::launch_mcp_delivery`).
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
@@ -2306,14 +2353,14 @@ mod tests {
 
         let materialized = materialize_and_apply(
             &resolved,
-            AgentSoftware::Claude,
-            "Claude Code 2.1.137",
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
             &root,
             &mut config,
         )
         .unwrap();
         assert!(
-            root.join(".mcp.json").is_file(),
+            root.join(".cursor").join("mcp.json").is_file(),
             "MCP config materialized before teardown"
         );
 
@@ -2322,13 +2369,17 @@ mod tests {
         // rather than relying on a `Drop` the exec/exit would bypass.
         guard.teardown_now();
         assert!(
-            !root.join(".mcp.json").exists(),
+            !root.join(".cursor").join("mcp.json").exists(),
             "explicit teardown removed the MCP config"
         );
 
         // Re-create the artifact so we can prove the second teardown does NOT
         // touch it: a torn-down guard must not remove files a later launch owns.
-        std::fs::write(root.join(".mcp.json"), "{\"resurrected\":true}").unwrap();
+        std::fs::write(
+            root.join(".cursor").join("mcp.json"),
+            "{\"resurrected\":true}",
+        )
+        .unwrap();
 
         // A repeat explicit call is a no-op (idempotent)...
         guard.teardown_now();
@@ -2336,7 +2387,7 @@ mod tests {
         // no double removal, no panic.
         drop(guard);
         assert_eq!(
-            std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            std::fs::read_to_string(root.join(".cursor").join("mcp.json")).unwrap(),
             "{\"resurrected\":true}",
             "Drop-after-explicit-teardown is a no-op: it did not re-remove the artifact"
         );
@@ -2351,6 +2402,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_injection_failure_tears_down_materialized_artifacts() {
+        // Cursor, whose Extension MCP servers are a native file under the work
+        // root, so there is an artifact to tear down. Claude takes them through
+        // the session's own --mcp-config and writes none
+        // (`extras_translate::launch_mcp_delivery`).
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().join("extras"));
         std::fs::create_dir_all(temp.path().join("extras")).unwrap();
@@ -2372,8 +2427,8 @@ mod tests {
         // torn it down before returning the error.
         let err = materialize_apply_and_inject(
             &resolved,
-            AgentSoftware::Claude,
-            "Claude Code 2.1.137",
+            AgentSoftware::CursorCli,
+            "Cursor Agent 2026.04.08-a41fba1",
             &root,
             &mut config,
             |config| {
@@ -2385,7 +2440,7 @@ mod tests {
                     "credential placeholder folded into config before injection"
                 );
                 assert!(
-                    root.join(".mcp.json").is_file(),
+                    root.join(".cursor").join("mcp.json").is_file(),
                     "artifacts materialized before the injection step runs"
                 );
                 bail!("Extra credential 'figma-wireframing-pat' is not present in the vault")
@@ -2399,7 +2454,7 @@ mod tests {
 
         // The just-materialized artifacts were torn down on the failure path.
         assert!(
-            !root.join(".mcp.json").exists(),
+            !root.join(".cursor").join("mcp.json").exists(),
             "injection failure left materialized artifacts behind"
         );
     }

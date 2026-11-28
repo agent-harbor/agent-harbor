@@ -17,6 +17,17 @@
 //!   (`test_runtime_switch_preserves_both_models_hydrated`,
 //!   `test_toggle_keyboard_and_footer_click_switch_active_ui`,
 //!   `e2e_runtime_switch_mid_session_keeps_views_correct`).
+//! - **Live recorder** — the session the live `ah agent record` viewer builds
+//!   (`SwitchableSession::for_live_recording`) offers the switch (a click
+//!   target; its key follows the leader, whose caption the status row shows,
+//!   `specs/ah-agent-record.md` §6.0.5), names the recorded agent, stays
+//!   hydrated while hidden and never changes the live terminal modes
+//!   (`live_record_session_offers_switch_and_keeps_live_terminal_modes`,
+//!   `live_record_session_honours_toggle_key_override`,
+//!   `live_record_session_status_row_names_the_leader`; the leader key itself
+//!   is in `live_recorder_leader_key.rs`). The real binary in a
+//!   real terminal is covered by `ah-cli`'s
+//!   `recorder_live_view_switches_to_agent_activity_and_back`.
 //!
 //! The `e2e_*` test drives the **real** `SwitchableSession` render/input/toggle
 //! machinery — the exact code the production `run_session_viewer` loop runs —
@@ -39,15 +50,13 @@ use ah_recorder::{InMemoryLineIndex, TerminalState};
 use ah_tui::settings::Settings;
 use ah_tui::switchable::{
     ActiveUi, SwitchKeyOutcome, SwitchMouseOutcome, SwitchableSession, TerminalModeSwitch,
-    TerminalModes, initial_active_ui, reconfigure_terminal,
+    TerminalModes, WriterModeSwitch, initial_active_ui, reconfigure_terminal,
 };
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
-use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerViewModel,
-};
+use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ah_tui::view_model::task_execution::AgentActivityRow;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -126,7 +135,6 @@ fn make_native(width: u16, height: u16) -> SessionViewerViewModel {
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         width,
         height,
         autocomplete_deps,
@@ -357,6 +365,34 @@ fn test_runtime_switch_is_idempotent_and_terminal_safe() {
 // ---------------------------------------------------------------------------
 // test_runtime_switch_preserves_both_models_hydrated
 // ---------------------------------------------------------------------------
+
+/// The live recorder's switch (`WriterModeSwitch`) writes the mode changes to
+/// the writer it is given — the live relay's queued terminal output — rather
+/// than to stdout, so they stay in order with the frames and never wait for a
+/// terminal that stops draining (`specs/ah-agent-record.md` § "Relay
+/// guarantees").
+#[test]
+fn writer_mode_switch_writes_the_mode_changes_to_its_writer() {
+    let native = TerminalModes::from_config(&native_config());
+    let activity = TerminalModes::from_config(&activity_config());
+    let mut output = Vec::new();
+    let mut current = native;
+    reconfigure_terminal(&mut WriterModeSwitch(&mut output), &mut current, &activity).unwrap();
+    assert_eq!(current, activity);
+    let written = String::from_utf8(output).expect("escape sequences");
+    assert!(
+        written.contains("\x1b[?1049l"),
+        "leaves the alternate screen: {written:?}"
+    );
+    assert!(
+        written.contains("\x1b[?1000l"),
+        "releases the mouse: {written:?}"
+    );
+    assert!(
+        !written.contains("2004"),
+        "bracketed paste is unchanged: {written:?}"
+    );
+}
 
 #[test]
 fn test_runtime_switch_preserves_both_models_hydrated() {
@@ -691,10 +727,10 @@ fn render_footer_row(session: &mut SwitchableSession, width: u16, height: u16) -
 /// are concatenated into one labeled combined golden so the switch affordances
 /// are visually pinned and reviewable side by side:
 ///
-/// 1. Native view (seeded session)  → interactive ` F4 Switch to AH TUI `.
-/// 2. Activity, known agent (Codex) → interactive ` F4 Switch to Codex TUI `.
-/// 3. Activity, unrecognized agent  → interactive ` F4 Switch to Native TUI `.
-/// 4. ACP session (no native view)  → passive ` Codex (ACP) ` label.
+/// 1. Native view (seeded session)  → interactive `F4 Switch to AH TUI`.
+/// 2. Activity, known agent (Codex) → interactive `F4 Switch to Codex TUI`.
+/// 3. Activity, unrecognized agent  → interactive `F4 Switch to Native TUI`.
+/// 4. ACP session (no native view)  → passive `Codex (ACP)` label.
 ///
 /// Generate/refresh with `UPDATE_GOLDENS=1`; a plain run compares byte-for-byte
 /// against the committed `__goldens__/footer_states/all_four.golden`.
@@ -848,4 +884,250 @@ fn test_with_native_view_shows_switch_affordance_and_toggles() {
 
     // The switcher still offers both primary views.
     assert_eq!(session.switcher().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Live `ah agent record` viewer — the same runtime switch while recording.
+// ---------------------------------------------------------------------------
+
+/// The terminal configuration of the live recorder's viewer: it stays on the
+/// primary screen and leaves the mouse to the terminal / multiplexer
+/// (`record.rs`), in both views.
+fn live_record_config() -> TerminalConfig {
+    TerminalConfig {
+        alternate_screen: false,
+        mouse_capture: false,
+        bracketed_paste: true,
+        ..TerminalConfig::minimal()
+    }
+}
+
+fn live_record_session(settings: Settings) -> SwitchableSession {
+    // The live recorder no longer sets `close_session_hint`: its status row
+    // names the leader instead (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5),
+    // which the live session draws itself.
+    let native = make_native(100, 30);
+    let activity = AgentSessionViewModel::new(
+        "live-record",
+        Vec::new(),
+        20,
+        settings.clone(),
+        None,
+        Theme::default(),
+    );
+    SwitchableSession::for_live_recording(
+        native,
+        activity,
+        live_record_config(),
+        settings,
+        Theme::default(),
+        Some("Claude".to_string()),
+    )
+}
+
+/// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
+/// `ah agent record` / `ah claude` session could not switch and F4 did
+/// nothing). The session the live viewer builds shows the leader caption
+/// "Ctrl+^ to execute AH commands" on the native view (§6.0.5 LRK-AREQ5; the
+/// bare-key "F10 Close session" hint is gone, since the key is a follower of
+/// the leader there) and no switch affordance
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4: the leader and the
+/// palette reach the switch), F4 flips to the Agent Activity
+/// view whose footer names the recorded agent, both models stay hydrated while
+/// hidden (PTY bytes and `SessionEvent`s fed meanwhile are shown after the
+/// flip), and the flips never touch the live terminal modes: the recorder
+/// stays on the primary screen without mouse capture in both views.
+#[test]
+fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
+    // 120 columns: wide enough for the full caption and affordance (LRK-AREQ5;
+    // narrower rows shorten them, see
+    // `live_record_session_status_row_names_the_leader`).
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut session = live_record_session(Settings::default());
+    let mut sw = RecordingSwitch::default();
+
+    assert!(
+        session.active().is_native(),
+        "the live recorder starts on the agent's terminal"
+    );
+    assert!(session.has_native_view());
+    session.feed_pty_bytes(b"LIVE-MARKER before the switch\r\n");
+    session.render(&mut terminal).unwrap();
+    let native = buffer_string(&terminal);
+    assert!(
+        !native.contains("Switch to AH TUI") && !native.contains("AH TUI"),
+        "the live native row shows no switch affordance (SVSB-AREQ4):\n{native}"
+    );
+    assert!(
+        native.contains("Ctrl+^ to execute AH commands") && !native.contains("F10 Close session"),
+        "the live native footer names the leader instead of the close key (LRK-AREQ5):\n{native}"
+    );
+    assert!(
+        native.contains("LIVE-MARKER"),
+        "native view shows the PTY:\n{native}"
+    );
+
+    assert!(matches!(
+        session.handle_key(f4(), &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    assert!(session.active().is_activity());
+    // The structured stream arrives as the recorder's contract events.
+    session.feed_contract_session_event(ah_rest_api_contract::SessionEvent::thought(
+        "catching up from the recording".to_string(),
+        None,
+        0,
+    ));
+    session.feed_pty_bytes(b"HIDDEN-OUTPUT while the Activity view is shown\r\n");
+    session.render(&mut terminal).unwrap();
+    let activity = buffer_string(&terminal);
+    assert!(
+        activity.contains("F4 Switch to Claude TUI"),
+        "the Activity footer names the recorded agent:\n{activity}"
+    );
+    assert!(
+        rows_contain(session.activity_rows(), "catching up from the recording"),
+        "the Activity model ingests the recorder's session events"
+    );
+
+    assert!(matches!(
+        session.handle_key(f4(), &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    assert!(session.active().is_native());
+    session.render(&mut terminal).unwrap();
+    let back = buffer_string(&terminal);
+    assert!(
+        back.contains("LIVE-MARKER"),
+        "native content survives the round trip:\n{back}"
+    );
+    assert!(
+        back.contains("HIDDEN-OUTPUT"),
+        "PTY output produced while hidden is shown after flipping back:\n{back}"
+    );
+    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+^ to execute AH commands"));
+
+    // Neither flip reconfigured the terminal: the live recorder never enters the
+    // alternate screen or captures the mouse.
+    assert!(
+        sw.ops.is_empty(),
+        "no terminal mode changes, got {:?}",
+        sw.ops
+    );
+    assert_eq!(
+        session.modes(),
+        TerminalModes::from_config(&live_record_config())
+    );
+    assert!(!session.modes().alternate_screen && !session.modes().mouse_capture);
+}
+
+/// The live affordance and toggle honour a user override of
+/// `keys:toggle-agent-activity-ui`.
+#[test]
+fn live_record_session_honours_toggle_key_override() {
+    use ah_tui::settings::{KeyBinding, KeymapConfig};
+    let keymap = KeymapConfig {
+        toggle_agent_activity_ui: Some(vec![
+            KeyBinding::from_string("F7").unwrap().to_matcher().unwrap(),
+        ]),
+        ..KeymapConfig::default()
+    };
+    let settings = Settings {
+        keymap: Some(keymap),
+        ..Settings::default()
+    };
+    // 120 columns: wide enough for the full caption and affordance (LRK-AREQ5;
+    // narrower rows shorten them, see
+    // `live_record_session_status_row_names_the_leader`).
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut session = live_record_session(settings);
+    let mut sw = RecordingSwitch::default();
+
+    session.render(&mut terminal).unwrap();
+    let native = buffer_string(&terminal);
+    // The native view's switch is a follower of the leader (LRK-AREQ5/6) and
+    // its row shows no affordance (SVSB-AREQ4); the overridden key shows in
+    // the leader-mode row
+    // (`live_recorder_leader_key::lrk_status_row_follows_a_leader_override`).
+    assert!(
+        !native.contains("Switch to AH TUI"),
+        "the native row shows no switch affordance:\n{native}"
+    );
+    assert!(
+        !session.key_resolves_toggle(f4()),
+        "F4 is no longer the toggle"
+    );
+    let f7 = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    assert!(session.key_resolves_toggle(f7));
+    assert!(matches!(
+        session.handle_key(f7, &mut sw).unwrap(),
+        SwitchKeyOutcome::Toggled
+    ));
+    session.render(&mut terminal).unwrap();
+    assert!(buffer_string(&terminal).contains("F7 Switch to Claude TUI"));
+}
+
+/// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
+/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 100
+/// columns and wider, and shows no bare-key hint of before and no switch
+/// affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact
+/// rows and the narrowing are pinned by `status_row_layout.rs`.
+#[test]
+fn live_record_session_status_row_names_the_leader() {
+    for width in [100_u16, 120, 160] {
+        let mut session = live_record_session(Settings::default());
+        let row = render_footer_row(&mut session, width, 30);
+        assert!(
+            row.ends_with("Ctrl+^ to execute AH commands") && row.contains("Context: "),
+            "width {width}: the status row ends with the leader caption: {row:?}"
+        );
+        for gone in ["Switch to AH TUI", "AH TUI ", "F10 Close session"] {
+            assert!(
+                !row.contains(gone),
+                "width {width}: `{gone}` is gone: {row:?}"
+            );
+        }
+    }
+}
+
+/// LRC-AREQ1: the live view takes the recorder's usage records into its
+/// usage ledger (what the status row's cost and context figures read), each
+/// provider request once however many times the feed repeats it, and keeps
+/// them off the Activity timeline.
+#[test]
+fn live_view_counts_each_usage_record_once() {
+    use ah_llm_usage::{RequestRole, UsageSource};
+    let mut session = make_session(ActiveUi::Native);
+    let record = |id: &str, role: RequestRole| {
+        ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+            request_id: id.as_bytes().to_vec(),
+            role: role.as_str().as_bytes().to_vec(),
+            source: UsageSource::RemoteProxy.as_str().as_bytes().to_vec(),
+            ..Default::default()
+        })
+    };
+    let rows_before = session.activity_rows().len();
+    assert!(session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    assert!(session.feed_contract_session_event(record("req_2", RequestRole::Subagent)));
+    // A replay of a request already counted changes nothing.
+    assert!(!session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    let ledger = session.usage_ledger();
+    let counted: Vec<(&str, RequestRole)> = ledger
+        .records()
+        .iter()
+        .map(|record| (record.request_id.as_str(), record.role))
+        .collect();
+    assert_eq!(
+        counted,
+        vec![
+            ("req_1", RequestRole::Main),
+            ("req_2", RequestRole::Subagent)
+        ]
+    );
+    assert!(!ledger.figures_partial());
+    assert_eq!(
+        session.activity_rows().len(),
+        rows_before,
+        "no timeline row for a usage record"
+    );
 }

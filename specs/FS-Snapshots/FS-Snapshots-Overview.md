@@ -105,6 +105,116 @@ Why `cleanup_token`?
 
 Providers expose the same operations via the trait; the Workspace Manager and Agent Time‑Travel are provider‑agnostic.
 
+## Build-Cache Warmth in Isolated Branches
+
+A core objective (above) is that an isolated branch builds **as warm as the host
+would** — a one-line source change recompiles only what changed, not the world —
+_without_ the branch's build writes touching the host or any sibling branch.
+This section states that objective as requirements and the mechanism that
+satisfies them. It applies to every CoW provider (ZFS clone, Btrfs snapshot,
+AgentHarborFS branch); Git-worktree isolation cannot meet it and is the cold
+fallback.
+
+### Requirements
+
+- **FSS-AREQ-WARM1 (inherit, don't copy).** Preparing a branch MUST make the
+  base workspace's build cache available to the branch at **zero copy cost**, by
+  CoW inheritance of the backing filesystem — never by copying the target
+  directory.
+- **FSS-AREQ-WARM2 (inherited artifacts are actually reused).** The inherited
+  cache MUST be _valid_ for the branch, not merely present: the build tool's
+  cache keys MUST resolve identically in the branch and on the host. Cargo keys
+  its fingerprints on absolute paths (the workspace root, `CARGO_TARGET_DIR`, the
+  `rustc`/wrapper path) and on toolchain identity; if any differ, every crate is
+  rebuilt despite the artifacts being present. Meeting this is the purpose of
+  **path preservation**: the branch is mounted at the base's canonical path so
+  those keys match.
+- **FSS-AREQ-WARM3 (writes are branch-private and reclaimed).** A branch's build
+  writes — new object files, test binaries, and the incremental graph — MUST
+  diverge into that branch's own CoW storage, MUST NOT mutate the base cache or
+  any sibling branch's cache, and MUST be reclaimed when the branch is torn down.
+  **There is no shared, writable cache directory across branches.** Branches use
+  the _same path_ (FSS-AREQ-WARM2), which can look like one shared directory, but
+  each is a distinct CoW view: the only sharing is read-only inheritance of the
+  base's blocks, so concurrent branches never contend and never accumulate in a
+  common location.
+- **FSS-AREQ-WARM4 (incremental stays on and effective).** Isolation MUST NOT
+  force a cold or non-incremental build. The branch inherits the base's
+  incremental compilation state (via FSS-AREQ-WARM1) and continues from it.
+  (Batch/CI runs may still disable incremental for disk reasons — an independent
+  policy set at the invocation layer, e.g. the Justfile test recipes'
+  `CARGO_INCREMENTAL=0` default with a per-run opt-out — orthogonal to this
+  requirement.)
+- **FSS-AREQ-WARM5 (the session's build environment is PRESERVED from the
+  launcher, not re-derived).** The environment inside the branch MUST resolve the
+  same build-cache locations and toolchain as a host build — `CARGO_TARGET_DIR`,
+  `CARGO_HOME`, `XDG_CACHE_HOME`, and the pinned compiler/toolchain on `PATH`.
+  These are owned by the **dev shell**, which keys `CARGO_TARGET_DIR` on
+  `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<first 16 hex of the SHA-256 of
+the canonical repo path>` (mirroring `ah_core::workspace::workspace_id`), so a
+  launcher running inside the dev shell already has them set and valid for the
+  canonical path. The launch MUST **preserve** them into the session unchanged:
+  it MUST NOT re-derive them (the dev shell is the single source of truth;
+  re-deriving risks drift) and MUST NOT scrub or drop them. The two exec paths
+  differ in how preservation is achieved and MUST both honor it:
+  - a raw (no-sandbox) exec inherits the launcher's environment, and
+    `CARGO_TARGET_DIR` is **not** an internal/scrubbed variable, so it is
+    preserved as-is;
+  - a sandboxed exec passes only an allowlisted bounded environment, which today
+    admits `XDG_CACHE_HOME`/`CARGO_HOME`/`RUSTUP_HOME`/`GOPATH`
+    (`sandbox-fs` `DEFAULT_TOOL_CACHE_DIRS`) but **not `CARGO_TARGET_DIR`**; the
+    allowlist MUST be extended to carry `CARGO_TARGET_DIR` or sandboxed branch
+    builds go cold.
+
+  A launch whose launcher does **not** have these set — `ah` started outside the
+  dev shell — has nothing to preserve and builds cold into a per-directory
+  default (`./target`); establishing the dev environment for the launcher is
+  therefore part of the contract. (The current non-conformance for launchers that
+  trust a foreign `IN_NIX_SHELL` is tracked in
+  [the dev-shell launcher issue](../../issues/2026-10-29-dev-shell-launchers-trust-any-in-nix-shell-so-a-host-home-launch-from-a-foreign-nix-shell-builds-cold.org).)
+
+### Mechanism
+
+1. **Cache inside the snapshotted subtree.** The build cache lives under a
+   directory the provider snapshots — for the ZFS/Btrfs home-clone path, the
+   shared cache root under `~/.cache` (`CARGO_TARGET_DIR` and `CARGO_HOME` default
+   beneath `${XDG_CACHE_HOME:-$HOME/.cache}/ah/`), which is inside the cloned
+   dataset. The clone therefore contains the warm cache as a CoW copy of the
+   base's blocks at its usual path ("the whole dataset — sibling repositories,
+   caches — is the clone's copy at its usual paths"). (FSS-AREQ-WARM1)
+2. **Path preservation validates the inheritance.** The branch is mounted at the
+   base's canonical path (Linux: mount namespace + bind/mount-over of the clone;
+   macOS/Windows: AgentHarborFS path-preserving mount), so `CARGO_TARGET_DIR`
+   (keyed on the canonical path) resolves to the same id and every absolute path
+   cargo fingerprints is identical to the host's; inherited artifacts validate
+   instead of rebuilding. (FSS-AREQ-WARM2)
+3. **Writes diverge into the branch.** CoW semantics send the branch's new blocks
+   (fresh artifacts, incremental data) to the branch's own storage; the base and
+   siblings are untouched. Teardown destroys the branch's dataset/subvolume/branch
+   and reclaims exactly those divergent blocks (the `cleanup_token` path).
+   (FSS-AREQ-WARM3)
+4. **Environment preservation, not re-derivation.** The dev shell computes the
+   build-cache environment once, keyed on the canonical path, when the launcher
+   enters it. The launch carries that environment through to the agent unchanged:
+   on a raw exec by inheritance (the scrub list excludes the tool-cache and
+   target variables), and on a sandboxed exec by the bounded-environment
+   allowlist (which MUST list `CARGO_TARGET_DIR` alongside the other tool-cache
+   variables). Because path preservation makes those exact paths valid inside the
+   branch, the preserved `CARGO_TARGET_DIR` points at the CoW-inherited warm
+   cache, so both `just`-mediated and bare `cargo` builds are warm. `ah`
+   deliberately does **not** recompute these paths itself — the dev shell is their
+   single source of truth, and preserving them keeps the two in agreement without
+   duplicating the derivation. (FSS-AREQ-WARM4, FSS-AREQ-WARM5)
+
+### Why Git-worktree isolation cannot be warm
+
+A Git worktree is a separate directory at a **different** absolute path, not a
+CoW view at the canonical path. It therefore fails FSS-AREQ-WARM2 (cargo
+fingerprints differ → full rebuild) and has no CoW inheritance for
+FSS-AREQ-WARM1. Git isolation is the correctness fallback where no CoW provider
+or path-preserving mount is available; it is cold by construction, and callers
+that need warmth MUST use a CoW provider with path preservation.
+
 ## Configuration
 
 Two top‑level options select snapshotting and working‑copy strategies. Both default to `auto`.
@@ -120,11 +230,89 @@ Mapping:
 
 Rationale: Users may prefer a Git worktree–based flow even when a more efficient CoW setup is available, or enforce `worktree` mounting to avoid per‑process mounts.
 
+### Continuous snapshots are opt-in
+
+`fs-snapshots` answers two questions, and only the first one has a default:
+
+1. **Which provider prepares an isolated working copy** (a CoW overlay, a
+   worktree). `auto`, the default, selects one as described below; isolated
+   working copies keep working with no flag at all.
+2. **Whether the session takes continuous snapshots** — a snapshot after every
+   file-changing tool call, taken by the agent's snapshot hook
+   (`ah agent fs snapshot`), and the REST server's automatic per-event
+   snapshots of a session's workspace. These are **off by default on every
+   launch path**: `ah agent start` and the direct launchers (`ah claude`, …),
+   `ah task`, sessions the TUI and the REST server create, and sandboxed
+   launches.
+
+Continuous snapshots are on only when the user opts in, by **naming a
+provider**: `--fs-snapshots zfs|btrfs|git|agentharborfs…` on the launch, or —
+when the flag is absent or `auto` — the `fs-snapshots` configuration key (or
+`AH_FS_SNAPSHOTS`) naming one. `auto` selects a provider for workspace
+preparation but does not opt in, so an orchestrator that forwards the default
+`auto` (the TUI, `ah review`, the task executor) never turns snapshots on
+behind the user's back. `disable` always means no snapshot of any kind. A
+REST session opts in by naming a provider in its workspace's
+`snapshot_provider`; a working-copy mode or no value there means off, and the
+REST executor tells an agent it launches `--continuous-snapshots off` when it
+names a provider only to prepare an overlay (`--continuous-snapshots on|off`
+is a hidden orchestrator override on `ah agent start`).
+
+What an opted-out launch does, and does not do:
+
+- It installs **no per-tool-call snapshot hook**. The turn-boundary hooks
+  (`ah agent fs snapshot --activity awaiting-input|resumed`) only notify the
+  session recorder and stay installed.
+- It exports `AH_CONTINUOUS_SNAPSHOTS=off` to the agent (`on` when opted in).
+- An opted-in launch's hook names its provider
+  (`ah agent fs snapshot --fs-snapshots <provider>`), so it needs no other
+  signal.
+
+`ah agent fs snapshot` itself takes a snapshot only when asked to, decided
+before any provider is consulted: `--fs-snapshots` on its own command line
+(`disable` skips, any other value takes); otherwise
+`AH_CONTINUOUS_SNAPSHOTS` from the launch (`off` skips even when the
+configuration names a provider, so a snapshot hook an older build left in a
+settings file takes nothing under a launch with `--fs-snapshots disable`);
+otherwise an explicit provider context — a sandbox context, a branch's
+`AH_SNAPSHOT_PROVIDER`, or a configured provider. With none of these it takes
+nothing, says why on stderr, and exits 0 (a hook must not fail the agent's
+tool call).
+
+Rationale: per-tool-call snapshots multiply with the agent's activity, and on
+a CoW filesystem each one pins the data it captures. Taken by default, they
+filled a fleet host: an `ah claude --fs-snapshots disable` launch still
+installed the hook, which auto-detected ZFS and took a retained snapshot of
+the user's whole home dataset after every Bash or Edit call — 6,685 snapshots,
+2.9 TB
+([milestone HSL1](../../milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org)).
+
+### What a retained ZFS snapshot may capture
+
+A ZFS snapshot always captures a whole dataset, and a retained one pins every
+block of it for as long as it exists. A retained snapshot is therefore taken
+only of a dataset the session **owns**:
+
+- the working directory **is** the dataset's mount point, or
+- the dataset is an Agent Harbor workspace of this deployment — its
+  `ah:owner` is this deployment and it carries an `ah:lifecycle`, both set
+  locally (inherited values never count): a session clone or a branch.
+
+A working directory that is only a subdirectory of a larger dataset — a
+repository in the user's home — is refused before anything is asked of the
+snapshots daemon, with an error that names the dataset and its mount point and
+offers the ways out: an isolated working copy (`--working-copy auto`), a
+dataset of the workspace's own, or `--fs-snapshots git`. The check is part of
+the ZFS provider's retained-snapshot planning, so every caller (snapshot hooks,
+`ah agent fs snapshot`, the REST server's automatic snapshots) is bound by it.
+Workspace preparation is unaffected: a CoW clone of the enclosing dataset is a
+new dataset the session owns.
+
 ## Provider Selection (Auto)
 
 Auto detection evaluates all available providers and picks the highest‑scoring capability for the host repo and requested working‑copy mode:
 
-0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled
+0. Disabled (explicit): bypass snapshotting entirely; Time‑Travel FsSnapshots disabled. No snapshot hook is installed and `ah agent fs snapshot` takes nothing under such a launch (§"Continuous snapshots are opt-in")
 1. ZFS (dataset or ancestor dataset writable): cow‑overlay supported on Linux via clone + bind
 2. Btrfs subvolume: cow‑overlay supported on Linux via subvolume snapshot + bind
 3. AgentHarborFS (macOS/Windows best‑effort; Linux optional): cow‑overlay supported via FSKit/WinFsp/FUSE
@@ -142,7 +330,7 @@ Diagnostics surface detection notes and the final decision in `ah doctor` and ve
    - ZFS/Btrfs: create snapshot + clone/subvolume snapshot
    - AgentHarborFS: create branch from base snapshot and bind process
    - Git: create a dedicated worktree/branch at a snapshot commit
-   - In‑Place: no workspace preparation; run on the original working copy; provider may still capture snapshots in place (Git, ZFS/Btrfs)
+   - In‑Place: no workspace preparation; run on the original working copy; when continuous snapshots are opted into, the provider may still capture snapshots in place (Git; ZFS/Btrfs only of a dataset or subvolume the session owns, §"What a retained ZFS snapshot may capture")
 
 2. Working copy mode:
    - Cow‑overlay: mount/bind so the agent sees the workspace at the original repo path with CoW isolation
@@ -203,6 +391,10 @@ set and excludes persistent `-ah_branch_` clone datasets unless
 `--include-branch-clones` is set. Session snapshots and branch clone datasets
 may be legitimate persistent/reused anchors, so automated reapers must consult
 the session/snapshot metadata store before deleting them.
+After an `--apply` run, the command also sweeps the temporary mount root for
+empty mount-point directories whose clone dataset no longer exists and removes
+them with `rmdir`; directories that are non-empty, younger than a few minutes,
+or belong to a dataset that still exists are never touched.
 
 ## Git‑Based Snapshots (Summary)
 
@@ -327,11 +519,71 @@ During development, different git worktrees may contain incompatible modificatio
 - Workspace ID format: `{dirname}-{hash}` (e.g., `release-management-583df8bb`)
 - Linux socket: `/run/user/{uid}/agentharborfsd/{workspace-id}/ah-fs-snapshots-daemon`
 - Linux mount: `/run/user/{uid}/agentharborfs-{workspace-id}`
-- macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
+- macOS socket: `~/Library/Caches/agent-harbor/run/{workspace-id}/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
 This ensures tests and CLI commands only interact with their worktree's daemon. Dev
 mode never resolves to the Linux system socket.
+
+A `release` build resolves these paths as if `AH_DEV_MODE` were unset
+([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):
+no workspace identifier, and the production socket above. `AH_DEV_MODE` still
+sets the daemon's `--unrestricted` default in both channels, but only for a
+daemon serving a per-user socket: on the Linux or macOS system-wide socket it
+opens nothing, and only an explicit `--unrestricted` does.
+
+#### Tests never reach a real dataset
+
+A test that launches an agent through `ah`, or drives a session whose hooks
+take snapshots, mutates ZFS from a child process it does not inspect, and a
+child that resolves the machine-wide socket reaches a daemon whose allowlist
+holds the host's real datasets. So a process **under the test harness** — one
+whose environment carries cargo-nextest's `NEXTEST` (inherited by every child
+of a test) or the explicit marker `AH_TEST_HARNESS`, which
+`scripts/run-test-suite.sh` exports for every test run — may mutate ZFS
+(snapshot, clone, create, destroy, unmount, renew) only:
+
+- on a dataset of the ZFS test pool: a dataset path with an `AH_test_zfs`
+  component, or the dataset `AH_ZFS_TEST_DATASET` names and its descendants
+  and `-ah_…` siblings ([Test-Filesystem.md](../Test-Filesystem.md)); and
+- never through a machine-wide socket — Linux's `/run/agentharborfsd/…` or the
+  macOS LaunchDaemon's `/var/run/agent-harbor/…` — whatever the dataset, and
+  on every platform. Each is recognised under the spelling a well-known
+  symlink also gives it (`/var/run/agentharborfsd/…`,
+  `/private/var/run/agent-harbor/…`); the check compares path components and
+  never resolves a path.
+
+Anything else fails loudly with a message naming the dataset or socket and the
+rule, decided **before** a request is sent or a `zfs` command runs: in the
+snapshots daemon client, which every ZFS mutation crosses, and in the direct
+`zfs destroy` fallback of `ah gc zfs-snapshots`. Tests that drive real ZFS pin
+this checkout's socket into every child (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`,
+validated by `ah_domain_types::test_harness::isolated_snapshots_socket`), and
+tests that only need snapshots to exist name `--fs-snapshots git`. A test that
+clears its child's environment clears the markers too, and must pin the socket
+and dataset itself.
+
+Reads that sweep the whole host are restricted too. The `ah` daemon runs two
+**host-wide periodic ZFS passes**: the leak GC's ZFS half (a `zfs get -s local`
+and a `zfs list` over every dataset and snapshot, every
+`AH_LEAK_GC_INTERVAL_SECS`, default 10 minutes; also run opportunistically after
+a retained-snapshot allocation) and the local resource reconciler's ZFS full
+inventory (a `zfs list -t filesystem,snapshot` over the host plus two `zfs get`
+per Agent Harbor object, every `AH_FS_RECONCILE_INTERVAL_SECS`, default 5
+minutes). Under the test harness each runs only when the test turned its switch
+on **explicitly** — `AH_LEAK_GC_ENABLED=1`, `AH_FS_RECONCILE_ENABLED=1` — and
+an unset switch means off
+(`ah_domain_types::test_harness::host_wide_zfs_pass_allowed`). The reconciler's
+ledger-scoped startup passes, which ask only about the substrate names the
+ledger records, still run, so a test's own ZFS intents are still re-established
+and reconciled at startup. Outside the harness both passes keep their default
+(on). The rule exists because leaked test daemons each ran both passes for as
+long as they lived: on 2026-11-05 133 of them on one host left 601 `zfs`
+processes in uninterruptible sleep (load ~11 700) until the OOM killer took the
+user's session
+(`issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org`;
+the daemons' own lifetime is bound to their test run, see
+[Auto-Daemonization.md § Test-run binding](../Auto-Daemonization.md#test-run-binding)).
 
 #### Mount Visibility
 
@@ -354,6 +606,13 @@ units.
 #### Environment Variable Overrides
 
 - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override daemon socket path
+  - When it is unset (or empty), the macOS interpose sandbox sets it for the
+    sandboxed process and its children to the socket the client and the daemon
+    resolve for the running build — the production socket above, or in dev mode
+    the per-workspace one — so the child does not resolve a socket of its own.
+    A value `socket_path` would ignore (empty, or not UTF-8) is replaced the
+    same way. With `HOME` unset or empty it pins nothing, since the dev-mode
+    socket lives under `HOME`, and the child resolves the socket itself.
 - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override FUSE mount point
 - `AGENTHARBORFS_INTERPOSE_SOCKET`: Override interpose socket path (macOS)
 
@@ -369,7 +628,7 @@ This enables Agent Harbor to work correctly on NixOS and other systems that use 
 
 ## Operational Notes
 
-- Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks.
+- Cleanup is explicit via `cleanup(token)`; the CLI ensures cleanup on normal exit and on SIGINT via shutdown hooks. A stop signal (`SIGTERM`, `SIGINT`, `SIGHUP`) that a launch handles itself and that arrives **before its agent is spawned** removes the launch's Git worktree too, before the launch ends by that signal; the Linux delegated-scope supervisor waits for the relaunched `ah`'s exit before it kills the scope, so that this teardown can run ([Task-Resource-Management.md § Processes](../Task-Resource-Management.md)). `ah sandbox` removes a launch-owned Git worktree on **every exit of the command**: after the sandboxed command succeeded or failed, after a launch that failed between the preparation and the sandbox's build, and on the macOS launcher path, which waits for the sandboxed command as its stand-in instead of replacing the owning process with it.
 - Providers must be concurrency‑safe; multiple sessions for the same repo are allowed.
 - Providers should emit human‑actionable errors (missing tools, insufficient privileges) and hints.
 

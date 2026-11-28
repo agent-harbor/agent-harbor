@@ -1,0 +1,71 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# TPWI M29 unit C1 — the POSITIVE arm of
+# `tests/e2e-tests/acp-client-runs-scenario/tests/scenario_task_only_llm_mocked_m29.rs`.
+#
+# Two `writeFile` tool uses, so "the scenario's expected artifacts appear" is a
+# claim about more than one file and about a nested path the client has to
+# create a parent directory for.
+#
+# NOTE ON THE ARGUMENT KEY, because the pre-existing fixture next door gets it
+# wrong. `mock-agent` reads the destination from `args.path`
+# (`crates/mock-agent/src/executor.rs:1721`: `tool.args.get("path")`), and
+# falls back to the EMPTY string when that key is absent. `tool_execution_file_write.yaml`
+# spells it `file_path`, so its write is dispatched with an empty path, fails
+# inside the ACP client, and is only `warn!`-logged
+# (`crates/mock-agent/src/executor.rs:2646`) rather than failing the run — which
+# is why the M4 test that consumes it guards its artifact assertion with
+# `if expected_file_path.exists()`. Spell the key `path`.
+#
+# Keep this file and `m29_c1_scenario_task_withholds_artifacts.yaml` identical
+# except for the two `agentToolUse` steps. The control arm's whole value is
+# that the ONLY difference between a run whose artifacts appear and a run whose
+# artifacts do not is the presence of the steps that produce them.
+
+name: M29 C1 Scenario Task Writes Artifacts
+description: >-
+  TPWI M29 C1 positive arm: an AcpScenarioPlaybackAgent scenario whose two real
+  `writeFile` tool calls must land on a real filesystem, driven through the REST
+  server against real PostgreSQL.
+tags: [e2e, tool_execution, file_write, tpwi-m29, c1]
+acp:
+  capabilities:
+    loadSession: true
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Write the two C1 artifacts'
+        expectedResponse:
+          sessionId: 'm29-c1-artifacts'
+          stopReason: end_turn
+
+  - sessionStart:
+      sessionId: 'm29-c1-artifacts'
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: m29-c1-write-first
+      args:
+        path: 'c1-artifact-one.txt'
+        content: 'c1 artifact one'
+      result: 'File written successfully'
+      status: ok
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: m29-c1-write-second
+      args:
+        path: 'nested/c1-artifact-two.txt'
+        content: 'c1 artifact two'
+      result: 'File written successfully'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I wrote c1-artifact-one.txt and nested/c1-artifact-two.txt'
+
+expect:
+  stopReason: end_turn

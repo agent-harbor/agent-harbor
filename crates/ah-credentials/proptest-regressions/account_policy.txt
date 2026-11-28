@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc dd2c0275cd8c6d2ac95642b14fe894f96cae1e3099bcac1ed7224d2e45361835 # shrinks to classes = Some([]), subject = RepoMatchSubject { repo_id: "a", remote_url: None, path: None, classification: None, organization: None, tags: [] }

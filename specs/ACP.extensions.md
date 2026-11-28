@@ -476,7 +476,7 @@ These ride on the regular `session/update` SSE/WebSocket stream with `update.typ
 | `harbor/pipeline_detected`     | `{ "sessionId", "executionId", "pipelineId", "steps": ["pipe-…:1", …] }`       | Notifies clients that a new pipeline (and its steps) has been recorded so they can populate UI menus immediately.                        |
 | `harbor/pipeline_step_updated` | `{ "sessionId", "executionId", "pipelineId", "step": {…} }`                    | Sends incremental updates (bytes, status, timestamps) for a step so IDEs can update progress bars and completion state.                  |
 
-Clients use these notifications to render gutter markers, time-travel scrubbers, and branch trees without polling.
+Clients use these notifications to render moment timelines, time-travel scrubbers, and branch trees without polling. Navigating to a moment shows the agent's screen as it was at that moment, ready to fork from there ([`ah-agent-record.md` §6.0.1](ah-agent-record.md#601-navigating-to-a-moment)).
 
 ### Harness Notifications (Coding/Delegating/Manager Harnesses)
 

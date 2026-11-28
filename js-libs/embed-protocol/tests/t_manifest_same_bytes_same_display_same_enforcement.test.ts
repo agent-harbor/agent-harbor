@@ -1,6 +1,6 @@
 /**
  * Copyright 2026 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  *
  * TPWI **M14** verification:
  * `t_manifest_same_bytes_same_display_same_enforcement` — the site-side half.

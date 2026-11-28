@@ -2776,12 +2776,23 @@ mod tests {
         env::remove_var("WINDOW");
         stop_session(&sty);
 
-        // Verify cleanup
-        thread::sleep(Duration::from_millis(200));
-        let mut command = screen_command();
-        command.arg("-ls");
-        let output = screen_output(command, "list sessions after cleanup").unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Verify cleanup. `stop_session` asks screen to quit; the session
+        // leaves the listing when screen's own teardown finishes, which a
+        // flat 200 ms did not cover on the x86_64-linux shard of 18a942fc43
+        // (run 44844931917, job 136662967469). The assertion is unchanged --
+        // this only stops reading the listing before screen has acted on a
+        // host where the whole suite is running beside it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let stdout = loop {
+            let mut command = screen_command();
+            command.arg("-ls");
+            let output = screen_output(command, "list sessions after cleanup").unwrap();
+            let listing = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !listing.contains(&sty) || std::time::Instant::now() >= deadline {
+                break listing;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
         assert!(!stdout.contains(&sty));
     }
 

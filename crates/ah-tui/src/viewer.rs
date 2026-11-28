@@ -17,14 +17,14 @@ use crate::view::HitTestRegistry;
 use crate::view::session_viewer::render_session_viewer;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
-    GutterConfig, GutterPosition, SESSION_VIEWER_MODE, SessionViewerMode, SessionViewerMouseAction,
-    SessionViewerMsg, SessionViewerViewModel,
+    SESSION_VIEWER_MODE, SessionViewerMode, SessionViewerMouseAction, SessionViewerMsg,
+    SessionViewerViewModel,
 };
 use ah_core::TaskManager;
 use ah_domain_types::AgentSoftware;
 use ah_recorder::TerminalState;
 use ah_repo;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, MouseButton, MouseEvent};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, MouseEvent};
 use ratatui::{Frame, Terminal, backend::CrosstermBackend};
 use std::cell::RefCell;
 use std::io;
@@ -41,8 +41,6 @@ pub struct ViewerConfig {
     pub terminal_rows: u16,
     /// Scrollback buffer size (lines)
     pub scrollback: usize,
-    /// Gutter display configuration
-    pub gutter: GutterConfig,
     /// Whether this viewer is in replay mode (vs live recording)
     pub is_replay_mode: bool,
 }
@@ -84,7 +82,6 @@ pub(crate) fn build_session_viewer_view_model(
     let mut view_model = SessionViewerViewModel::new(
         task_entry,
         recording_terminal_state,
-        config.gutter,
         config.terminal_cols,
         config.terminal_rows,
         deps,
@@ -209,47 +206,6 @@ pub(crate) fn render_view_frame(
     let mut hit_registry = HitTestRegistry::<SessionViewerMouseAction>::new();
 
     render_session_viewer(frame, view_model, &mut hit_registry, theme);
-}
-
-pub(crate) fn handle_mouse_click_for_view(
-    view_model: &mut SessionViewerViewModel,
-    config: &ViewerConfig,
-    col: u16,
-    row: u16,
-) {
-    let gutter_width = view_model.gutter_config.width();
-    let recorded_cols = view_model.display_cols() as usize;
-    let available_width: usize = view_model.terminal_cols as usize;
-    let viewport_cols =
-        recorded_cols.min(available_width.saturating_sub(gutter_width).saturating_sub(2));
-
-    let total_width = viewport_cols as u16 + 2 + gutter_width as u16;
-    let x_offset = (view_model.terminal_cols.saturating_sub(total_width)) / 2;
-
-    let is_in_gutter = match config.gutter.position {
-        GutterPosition::Left => col >= x_offset && col < x_offset + gutter_width as u16,
-        GutterPosition::Right => {
-            col >= x_offset + viewport_cols as u16 + 2
-                && col < x_offset + viewport_cols as u16 + 2 + gutter_width as u16
-        }
-        GutterPosition::None => false,
-    };
-
-    let visible_start = view_model.scroll_offset.as_usize();
-    let clicked_row = visible_start + row as usize;
-
-    if clicked_row < view_model.total_rows() && is_in_gutter {
-        // Clicking the gutter near a snapshot opens the instruction overlay
-        // for branching/continuing from that snapshot point.
-        // Clicking on the terminal content area does NOT open the overlay —
-        // this prevents accidental modal popups from single/double clicks
-        // in agent panes (e.g. Codex, Claude Code). The overlay is accessible
-        // via keyboard (Up arrow) or gutter snapshot clicks.
-        if let Some(snapshot) = view_model.find_nearest_snapshot(clicked_row) {
-            tracing::debug!("Clicked gutter snapshot marker: {}", snapshot.anchor_byte);
-            view_model.start_instruction_overlay(&clicked_row.to_string(), None);
-        }
-    }
 }
 
 // TODO(M6): Replace `ah agent start --agent <type>` with the direct launcher
@@ -596,17 +552,9 @@ impl ViewerEventLoop {
         Ok(false)
     }
 
-    /// Handle mouse input (clicks and scroll wheel)
+    /// Handle mouse input (the scroll wheel)
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
-            event::MouseEventKind::Down(MouseButton::Left) => {
-                handle_mouse_click_for_view(
-                    &mut self.view_model,
-                    &self.config,
-                    mouse.column,
-                    mouse.row,
-                );
-            }
             event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollLeft => {
                 // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical wheel as
                 // SGR buttons 6/7 (horizontal) instead of 4/5 (vertical).

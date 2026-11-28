@@ -235,7 +235,20 @@ pub enum TaskManagerMessage {
     /// another identity that held the session may since have gone. Appended
     /// last to keep every prior SSZ union selector stable.
     RecorderControlVerdict(u8),
+    /// Follower → recorder: the first frame a viewer sends when it wants the
+    /// session's screen snapshot rather than the retained backlog frames
+    /// (Live-Upgrades LU-M3, `specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
+    /// The value is a version byte; [`SCREEN_BACKLOG_REQUEST_CURRENT`] is the
+    /// only value defined today. A recorder that predates this frame fails to
+    /// decode it and logs it as an unknown payload, so a viewer may send it
+    /// unconditionally. Appended last to keep every prior SSZ union selector
+    /// stable.
+    ScreenBacklogRequest(u8),
 }
+
+/// The version byte of [`TaskManagerMessage::ScreenBacklogRequest`] this build
+/// sends and understands.
+pub const SCREEN_BACKLOG_REQUEST_CURRENT: u8 = 1;
 
 /// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
 /// authorised and the connection is the session's recorder control route.
@@ -369,9 +382,27 @@ impl SessionEventSeqPayload {
     }
 
     /// Decode the inner `SessionEvent`. Returns an SSZ decode error on
-    /// failure.
+    /// failure. A frame from a build that carried the awaiting-input kind in the
+    /// park is not read here: use [`Self::decode_events`].
     pub fn decode_event(&self) -> Result<SessionEvent, ssz::DecodeError> {
         <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes)
+    }
+
+    /// Decode the events the frame carries, in order. A frame from a build that
+    /// encoded the awaiting-input kind as a third field of the park (commit
+    /// d1cc792b and the builds of its window) decodes into the park and its
+    /// kind, so a mixed fleet keeps the park it would otherwise drop. Likewise
+    /// a commit attribution of build 9825f3f6, which carried the patch id
+    /// inside the commit event, decodes into the commit and its patch id
+    /// (`specs/Live-Upgrades.md` LU-AREQ7; `specs/Session-Events.md` § Wire
+    /// compatibility).
+    pub fn decode_events(&self) -> Result<Vec<SessionEvent>, ssz::DecodeError> {
+        match <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes) {
+            Ok(event) => Ok(vec![event]),
+            Err(error) => legacy_awaiting_input(&self.event_bytes)
+                .or_else(|| legacy_commit_with_patch_id(&self.event_bytes))
+                .ok_or(error),
+        }
     }
 }
 
@@ -502,6 +533,64 @@ pub fn socket_dir() -> std::path::PathBuf {
     ensure_socket_dir(&base_dir);
 
     base_dir
+}
+
+/// The directory runners write their manifests to by default
+/// (`specs/Daemon-Hot-Upgrades.md` § Session Runner Manifest:
+/// `${XDG_RUNTIME_DIR}/ah/runners`, `AH_SOCKET_DIR` overriding the base),
+/// without creating it.
+pub fn runner_manifests_dir() -> std::path::PathBuf {
+    configured_socket_dir().join("runners")
+}
+
+/// The file name of `session_id`'s runner manifest in
+/// [`runner_manifests_dir`]: the id with every byte outside
+/// `[A-Za-z0-9_-]` written `%XX`: an id with a `/` stays one file, no id
+/// names a hidden file or a parent, and with every `.` encoded no manifest
+/// name (`<id>.json`) is another session's agent file (`<id>.agent.json`).
+pub fn runner_manifest_file_name(session_id: &str) -> String {
+    let mut name = String::with_capacity(session_id.len() + 5);
+    for byte in session_id.bytes() {
+        let plain = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        if plain {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    name.push_str(".json");
+    name
+}
+
+/// The file name of the manifest of `session_id`'s runner of `generation`
+/// (`{id}.{generation}.json`, the id encoded as in
+/// [`runner_manifest_file_name`]). A numeric part cannot be `agent`, so no
+/// generation's manifest is the session's agent file.
+pub fn runner_generation_manifest_file_name(session_id: &str, generation: u64) -> String {
+    let first = runner_manifest_file_name(session_id);
+    let stem = first.strip_suffix(".json").unwrap_or(&first);
+    format!("{stem}.{generation}.json")
+}
+
+/// `session_id`'s agent file: `{session_id}.agent.json` in
+/// [`runner_manifests_dir`], wherever its manifest is, so a daemon finds it
+/// by the session id alone (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade).
+pub fn runner_agent_file(session_id: &str) -> std::path::PathBuf {
+    runner_agent_file_for_manifest(
+        &runner_manifests_dir().join(runner_manifest_file_name(session_id)),
+    )
+}
+
+/// The agent file beside the runner manifest at `manifest`
+/// (`{session_id}.agent.json`, `specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade).
+pub fn runner_agent_file_for_manifest(manifest: &std::path::Path) -> std::path::PathBuf {
+    let stem = manifest
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    manifest.with_file_name(format!("{stem}.agent.json"))
 }
 
 /// Resolve the configured socket directory without creating or modifying it.
@@ -1388,6 +1477,23 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A session id is one file name in the runners directory whatever it
+    /// holds, and the agent file sits beside its manifest.
+    #[test]
+    fn runner_manifest_names_are_one_file_per_session() {
+        assert_eq!(runner_manifest_file_name("01JZABC"), "01JZABC.json");
+        assert_eq!(
+            runner_manifest_file_name("demo-repo/feature"),
+            "demo-repo%2Ffeature.json"
+        );
+        assert_eq!(runner_manifest_file_name("../x"), "%2E%2E%2Fx.json");
+        assert_eq!(runner_manifest_file_name("x.agent"), "x%2Eagent.json");
+        assert_eq!(
+            runner_agent_file_for_manifest(std::path::Path::new("/run/ah/runners/s1.json")),
+            std::path::Path::new("/run/ah/runners/s1.agent.json")
+        );
+    }
     #[cfg(unix)]
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     #[cfg(unix)]
@@ -3324,4 +3430,107 @@ mod tests {
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
         assert_eq!(path.to_string_lossy(), r"\\.\pipe\ah-custom-pipe");
     }
+}
+
+/// The awaiting-input event as the builds of commit d1cc792b encoded it: the
+/// request, the timestamp and the kind, three fields. The current event has
+/// two; its kind travels in its own union variant.
+#[derive(SszDecode)]
+struct LegacyAwaitingInputEvent {
+    request: Vec<u8>,
+    timestamp: u64,
+    kind: ah_rest_api_contract::AwaitingInputKind,
+}
+
+/// The events of a legacy awaiting-input frame: the park, then its kind. `None`
+/// when the bytes are not that frame, so the caller reports the original error.
+fn legacy_awaiting_input(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
+    let awaiting_selector = SessionEvent::session_awaiting_input("", 0).as_ssz_bytes()[0];
+    if bytes.first().copied() != Some(awaiting_selector) {
+        return None;
+    }
+    let legacy = LegacyAwaitingInputEvent::from_ssz_bytes(&bytes[1..]).ok()?;
+    let timestamp = legacy.timestamp;
+    let kind = legacy.kind;
+    let request = legacy.request;
+    Some(vec![
+        SessionEvent::SessionAwaitingInput(ah_rest_api_contract::SessionAwaitingInputEvent {
+            request: request.clone(),
+            timestamp,
+        }),
+        SessionEvent::SessionAwaitingInputKind(
+            ah_rest_api_contract::SessionAwaitingInputKindEvent {
+                request,
+                timestamp,
+                kind,
+            },
+        ),
+    ])
+}
+
+/// The commit attribution as build 9825f3f6 (the first pin-12 candidate)
+/// encoded it: the patch id inserted between the commit id and the parents.
+/// Every other build carries the patch id in its own union variant, after the
+/// commit event, so that the commit event keeps one layout across pins.
+#[derive(SszDecode)]
+struct LegacyCommitAttributedWithPatchIdEvent {
+    session_id: Vec<u8>,
+    repo_fingerprint: Vec<u8>,
+    project_fingerprint: Vec<u8>,
+    commit_sha: Vec<u8>,
+    patch_id_sha256: Vec<u8>,
+    parent_shas: Vec<Vec<u8>>,
+    authored_at: Vec<u8>,
+    lines_added: u64,
+    lines_removed: u64,
+    /// The `i64` as its two's-complement `u64` (`ssz_i64`).
+    doc_lines_delta: u64,
+    timestamp: u64,
+}
+
+/// The events of a 9825f3f6 commit attribution frame: the commit, then its
+/// patch id when it had one. `None` when the bytes are not that frame, so the
+/// caller reports the original error.
+fn legacy_commit_with_patch_id(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
+    use ah_rest_api_contract::{SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent};
+    let commit_selector =
+        SessionEvent::SessionGitCommitAttributed(SessionGitCommitAttributedEvent {
+            session_id: Vec::new(),
+            repo_fingerprint: Vec::new(),
+            project_fingerprint: Vec::new(),
+            commit_sha: Vec::new(),
+            parent_shas: Vec::new(),
+            authored_at: Vec::new(),
+            lines_added: 0,
+            lines_removed: 0,
+            doc_lines_delta: 0,
+            timestamp: 0,
+        })
+        .as_ssz_bytes()[0];
+    if bytes.first().copied() != Some(commit_selector) {
+        return None;
+    }
+    let legacy = LegacyCommitAttributedWithPatchIdEvent::from_ssz_bytes(&bytes[1..]).ok()?;
+    let patch_id = (!legacy.patch_id_sha256.is_empty()).then(|| {
+        SessionEvent::SessionGitCommitPatchId(SessionGitCommitPatchIdEvent {
+            session_id: legacy.session_id.clone(),
+            repo_fingerprint: legacy.repo_fingerprint.clone(),
+            commit_sha: legacy.commit_sha.clone(),
+            patch_id_sha256: legacy.patch_id_sha256,
+            timestamp: legacy.timestamp,
+        })
+    });
+    let commit = SessionEvent::SessionGitCommitAttributed(SessionGitCommitAttributedEvent {
+        session_id: legacy.session_id,
+        repo_fingerprint: legacy.repo_fingerprint,
+        project_fingerprint: legacy.project_fingerprint,
+        commit_sha: legacy.commit_sha,
+        parent_shas: legacy.parent_shas,
+        authored_at: legacy.authored_at,
+        lines_added: legacy.lines_added,
+        lines_removed: legacy.lines_removed,
+        doc_lines_delta: legacy.doc_lines_delta as i64,
+        timestamp: legacy.timestamp,
+    });
+    Some(std::iter::once(commit).chain(patch_id).collect())
 }

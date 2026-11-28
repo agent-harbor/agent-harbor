@@ -64,7 +64,7 @@ const SUITE: &str = "fleet-connect-m3-e2e";
 /// 5. The laptop wakes: the daemon comes back, exactly as `ensure_daemon_running`
 ///    starts it.
 /// 6. It must rejoin **as the same executor**, with a **different** SVID, having
-///    minted exactly once more and having run no `ah enroll` anywhere.
+///    minted exactly once more and having enrolled nothing by hand.
 ///
 /// Step 6's two halves are what make the test falsifiable in both directions. A
 /// daemon that did not re-mint would never reconnect (its SVID is refused

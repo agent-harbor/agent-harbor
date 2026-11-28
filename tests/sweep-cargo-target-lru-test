@@ -1,0 +1,865 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Regression tests for scripts/sweep-cargo-target-lru.sh, the size-capped LRU
+# eviction of whole per-workspace directories under the shared cargo-target
+# root (docs/contributors/Cargo-Target-Disk-Policy.md § 6).
+#
+# The property that matters most is asymmetric: evicting an idle directory costs
+# a rebuild, evicting one a live build or test run is using breaks that run. So
+# most cases below are about what must STAY:
+#
+#   * a directory some live process holds -- through its cwd, an open fd, a
+#     mapped file, its executable, its argv, its CARGO_TARGET_DIR, or a flock on
+#     `.cargo-lock` -- stays at any age, even below the free-space floor;
+#   * the current dev shell's own directory stays;
+#   * above the floor, a directory younger than --min-idle-hours stays;
+#   * a directory that becomes held between planning and deletion stays.
+#
+# and the rest are about the sweep doing its job at all: least-recently-used
+# goes first, until the cap and the floor both hold, and no further.
+#
+# Everything runs against a fixture root via --root, with the free space
+# injected through --assume-free-gb. No Cargo, no real target directory.
+# Linux only, but for case 0, which checks that the sweep refuses every other
+# host: the held test reads /proc, and the sweep refuses to evict without it.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+sweeper="$repo_root/scripts/sweep-cargo-target-lru.sh"
+
+log_dir="${AH_TEST_LOG_DIR:-$repo_root/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$log_dir/sweep-cargo-target-lru-$$-$(date +%Y%m%d%H%M%S).log"
+: >"$log_file"
+
+failures=0
+case_count=0
+log() { printf '%s\n' "$*" >>"$log_file"; }
+
+check() {
+  local name="$1" ok="$2" detail="$3"
+  case_count=$((case_count + 1))
+  if [[ "$ok" == "yes" ]]; then
+    log "PASS $name"
+  else
+    log "FAIL $name: $detail"
+    failures=$((failures + 1))
+  fi
+}
+
+# ── Case 0 (every host): off Linux the sweep refuses, and says so ─────────
+# The sweep is Linux only by design (specs/Cargo-Target-Lifetime.md, "Out of
+# scope": without /proc nothing can be proved unheld). What this pins is that
+# it refuses LOUDLY and touches nothing: exit 78 with the reason and the macOS
+# alternatives on stderr, no state dir and no detached worker, and every
+# target dir still there, in each of its modes. A `uname` on PATH that answers
+# Darwin runs the same case on Linux; on macOS the real one already does.
+off_linux_case() {
+  local scratch bin fixture_root mode out status ok=yes detail=""
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test-host.XXXXXX")" || {
+    check "off_linux_the_sweep_refuses_and_writes_nothing" no "could not create a work directory"
+    return
+  }
+  bin="$scratch/bin"
+  # Named `cargo-target`, so a sweep that got past the refusal would accept it.
+  fixture_root="$scratch/cargo-target"
+  mkdir -p "$bin" "$fixture_root/0000000000000000/debug"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  for mode in sweep dry-run background; do
+    # --cap=1K and no free space: on a host that could sweep, this evicts.
+    local args=("--root=$fixture_root" --cap=1K --assume-free-gb=0 --min-idle-hours=0)
+    case "$mode" in
+    dry-run) args+=(--dry-run) ;;
+    background) args+=(--background) ;;
+    esac
+    out="$(PATH="$bin:$PATH" "$sweeper" "${args[@]}" 2>&1 >/dev/null)"
+    status=$?
+    if ((status != 78)); then
+      ok=no
+      detail+="; $mode: exit $status, not 78"
+    fi
+    if [[ "$out" != *"Linux only"* || "$out" != *"just sweep-cargo-target"* ]]; then
+      ok=no
+      detail+="; $mode: stderr does not give the reason and the alternatives: $out"
+    fi
+    if [[ -e "$fixture_root/.lru-sweep" || ! -d "$fixture_root/0000000000000000/debug" ]]; then
+      ok=no
+      detail+="; $mode: the root changed: $(find "$fixture_root" -mindepth 1 -maxdepth 2 | tr '\n' ' ')"
+    fi
+  done
+  rm -rf "$scratch"
+  check "off_linux_the_sweep_refuses_and_writes_nothing" "$ok" "${detail#; }"
+}
+off_linux_case
+
+if [[ "$(uname -s)" != Linux ]]; then
+  if ((failures == 0)); then
+    echo "sweep-cargo-target-lru-test: ${case_count} case(s) passed; the rest skipped (Linux only: the held test reads /proc)"
+    exit 0
+  fi
+  echo "sweep-cargo-target-lru-test: ${failures} of ${case_count} case(s) FAILED" >&2
+  grep '^FAIL ' "$log_file" >&2
+  exit 1
+fi
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test.XXXXXX")" || {
+  echo "sweep-cargo-target-lru-test: could not create a work directory" >&2
+  exit 1
+}
+# The fixture root must be named `cargo-target`: the sweep refuses any other.
+root="$workdir/cargo-target"
+
+holders=()
+kill_holders() {
+  local pid
+  for pid in "${holders[@]:-}"; do
+    [[ -n "$pid" ]] || continue
+    # Children first: a holder that forked (flock(1) runs its command as a
+    # child) would otherwise leave it running, holding the caller's stdout.
+    pkill -P "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+  done
+  holders=()
+}
+trap 'kill_holders; rm -rf "$workdir"' EXIT
+
+# ── Fixture helpers ───────────────────────────────────────────────────────
+# A fake target dir shaped like Cargo's: `debug/deps`, `debug/.fingerprint`,
+# a `debug/.cargo-lock`, and $2 MiB of incompressible bytes, so `du` sees the
+# same size on a compressing filesystem (ZFS /tmp) as anywhere else.
+make_dir() {
+  local id="$1" mib="${2:-1}"
+  local d="$root/$id"
+  mkdir -p "$d/debug/deps" "$d/debug/.fingerprint" "$d/debug/incremental"
+  : >"$d/debug/.cargo-lock"
+  printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$d/CACHEDIR.TAG"
+  head -c "$((mib * 1024 * 1024))" /dev/urandom >"$d/debug/deps/libblob.rlib"
+}
+
+# Make every path Cargo would have written on its last build -- everything at
+# depth <= 2, which is what the sweep reads recency from -- $2 hours old.
+age_dir() {
+  local id="$1" hours="$2"
+  local stamp
+  stamp="$(($(date +%s) - hours * 3600))"
+  find "$root/$id" -maxdepth 2 -exec touch -h -d "@$stamp" {} +
+}
+
+new_root() {
+  kill_holders
+  rm -rf "$root"
+  mkdir -p "$root"
+}
+
+exists() { [[ -d "$root/$1" ]]; }
+
+run_sweep() {
+  "$sweeper" --root="$root" "$@" >"$workdir/out" 2>&1
+  printf '%s\n' "$?"
+}
+
+# Wait up to $1 seconds for the condition $2 (a string, evaluated each time) to
+# hold, so a case never races the process it is meant to be protected by.
+wait_for() {
+  local tries=$(($1 * 10))
+  while ((tries-- > 0)); do
+    if eval "$2"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# ZFS reports a new file's allocated size only after its transaction group
+# commits (about 5 s; `sync` does not hurry it), and the sweep sizes dirs with
+# `du`. A case that depends on exact sizes waits for them to show.
+settle_sizes() {
+  local want_kib="$1" tries=100
+  while ((tries-- > 0)); do
+    (($(du -sk "$root" | cut -f1) >= want_kib)) && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# Common knobs: far above a 1 GiB floor, or far below a 100 GiB one.
+ABOVE_FLOOR=(--free-floor-gb=1 --assume-free-gb=1000000)
+BELOW_FLOOR=(--free-floor-gb=100 --assume-free-gb=10)
+
+# ── Case 1: least-recently-used goes first, and only until the cap holds ──
+# Five 1 MiB dirs, a 3.5 MiB cap: the two oldest must go and nothing else.
+# `toponly` has an ancient directory mtime but was built 5h ago -- recency is
+# what Cargo writes, not the directory's own mtime (target_dir_is_idle), so it
+# must rank as recent and stay.
+new_root
+make_dir aaaa000000000001
+make_dir aaaa000000000002
+make_dir aaaa000000000003
+make_dir aaaa000000000004-g17
+make_dir toponly
+age_dir aaaa000000000001 100
+age_dir aaaa000000000002 80
+age_dir aaaa000000000003 60
+age_dir aaaa000000000004-g17 40
+age_dir toponly 5
+touch -d "@$(($(date +%s) - 500 * 3600))" "$root/toponly"
+settle_sizes 5120 || log "fixture sizes never settled: $(du -sk "$root")"
+status="$(run_sweep --cap=3500K --min-idle-hours=1 "${ABOVE_FLOOR[@]}")"
+log "--- case 1 (lru order) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+! exists aaaa000000000001 || {
+  ok="no"
+  detail="$detail; the least-recently-used dir survived"
+}
+! exists aaaa000000000002 || {
+  ok="no"
+  detail="$detail; the second least-recently-used dir survived"
+}
+exists aaaa000000000003 || {
+  ok="no"
+  detail="$detail; evicted past the cap (aaaa000000000003)"
+}
+exists aaaa000000000004-g17 || {
+  ok="no"
+  detail="$detail; evicted a suffixed dir past the cap"
+}
+exists toponly || {
+  ok="no"
+  detail="$detail; ranked a dir by its own mtime instead of its last build"
+}
+check "lru_dirs_go_first_until_the_cap_holds" "$ok" "$detail"
+
+# ── Case 2: held dirs stay, at any age, even below the floor ──────────────
+# Cap 0 and below the floor: the idle gate is off and every unheld dir must
+# go, so the only thing that can keep a dir is a live holder.
+new_root
+for id in held-cwd held-fd held-mmap held-exe held-env held-argv held-flock unheld; do
+  make_dir "$id"
+done
+
+# cwd inside the dir.
+(cd "$root/held-cwd/debug" && exec sleep 300) &
+holders+=("$!")
+# An open fd and nothing else: cwd elsewhere.
+(cd / && exec 7<"$root/held-fd/debug/deps/libblob.rlib" && exec sleep 300) &
+holders+=("$!")
+# A mapped file whose fd has been closed: only /proc/<pid>/maps shows it.
+# Python's mmap module keeps a dup of the fd, so call mmap(2) directly.
+python3 -c '
+import ctypes, os, sys, time
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+os.chdir("/")
+fd = os.open(sys.argv[1], os.O_RDONLY)
+addr = libc.mmap(None, 4096, 1, 2, fd, 0)   # PROT_READ, MAP_PRIVATE
+os.close(fd)
+assert addr not in (None, ctypes.c_void_p(-1).value)
+open(sys.argv[2], "w").close()
+time.sleep(300)
+' "$root/held-mmap/debug/deps/libblob.rlib" "$workdir/mmap-ready" &
+holders+=("$!")
+# An executable run from the dir, as `cargo test` runs a test binary.
+cp "$(readlink -f "$(command -v sleep)")" "$root/held-exe/debug/sleep"
+(cd / && exec -a sleep "$root/held-exe/debug/sleep" 300) &
+holders+=("$!")
+# CARGO_TARGET_DIR naming the dir, cwd elsewhere: a shell between builds.
+(cd / && CARGO_TARGET_DIR="$root/held-env" exec sleep 300) &
+holders+=("$!")
+# The dir named only in argv.
+(cd / && exec python3 -c 'import time; time.sleep(300)' "$root/held-argv/debug/deps") &
+holders+=("$!")
+# A flock on `.cargo-lock`, the way a running cargo holds its build dir. One
+# process, so killing it releases everything.
+(cd / && exec python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$root/held-flock/debug/.cargo-lock") &
+holders+=("$!")
+
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for 5 '[[ -e "$workdir/mmap-ready" ]]' || log "mmap holder never became ready"
+sleep 0.3
+for id in held-cwd held-fd held-mmap held-exe held-env held-argv held-flock unheld; do age_dir "$id" 200; done
+
+status="$(run_sweep --cap=0 --min-idle-hours=6 "${BELOW_FLOOR[@]}")"
+log "--- case 2 (held, all probes) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+for id in held-cwd held-fd held-mmap held-exe held-env held-argv held-flock; do
+  exists "$id" || {
+    ok="no"
+    detail="$detail; evicted $id"
+  }
+done
+# Each holder must be found by the probe meant for it, or a probe can be dead
+# while another one happens to cover for it. (The exe is also mapped, and the
+# flock holder also has the lock file open; the flock probe is isolated below.)
+for pair in held-cwd:cwd held-fd:fd held-mmap:mmap held-exe:exe held-env:env held-argv:argv; do
+  grep -Eq "^keep +${pair%%:*} .*held: pid [0-9]+ \(.*\) ${pair#*:}\$" "$workdir/out" || {
+    ok="no"
+    detail="$detail; ${pair%%:*} was not attributed to its ${pair#*:} probe"
+  }
+done
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived, so nothing was being evicted"
+}
+check "held_dirs_stay_below_the_floor_at_any_age" "$ok" "$detail"
+
+# The flock holder also has the lock file open as an fd, so case 2 alone does
+# not show that the flock probe works. Prove each probe on its own.
+make_dir unheld
+age_dir unheld 200
+status="$(AH_CARGO_TARGET_LRU_PROBES=flock run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 2b (flock probe only) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists held-flock || {
+  ok="no"
+  detail="the flock probe alone did not protect a flock-held dir"
+}
+! exists held-cwd || {
+  ok="no"
+  detail="$detail; with only the flock probe a cwd-held dir should have gone (probe selection broken)"
+}
+check "flock_probe_alone_protects_a_locked_build_dir" "$ok" "$detail"
+
+kill_holders
+
+# ── Case 3: a process whose /proc cannot be read is judged by its argv ────
+# A non-dumpable process (setcap'd, setuid, or prctl'd -- the case of
+# agentharborfs-fuse-host on the host this was written on) hides cwd, fds,
+# maps and environ even from its own uid. Its argv stays readable and names
+# the binary it was run from.
+new_root
+make_dir held-nondumpable
+make_dir unheld
+python3 -c '
+import ctypes, os, sys, time
+ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE = 0
+os.chdir("/")
+open(sys.argv[2], "w").close()
+time.sleep(300)
+' "$root/held-nondumpable/debug/deps" "$workdir/nd-ready" &
+holders+=("$!")
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for 5 '[[ -e "$workdir/nd-ready" ]]' || log "non-dumpable holder never became ready"
+nd_pid="${holders[-1]}"
+age_dir held-nondumpable 200
+age_dir unheld 200
+status="$(run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 3 (non-dumpable holder) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+# The premise: this user cannot read the holder's environ (nor cwd, fds, maps).
+[[ ! -r "/proc/$nd_pid/environ" ]] || {
+  ok="no"
+  detail="the holder's /proc is readable, so this case proves nothing"
+}
+exists held-nondumpable || {
+  ok="no"
+  detail="$detail; evicted a dir named in a non-dumpable process's argv"
+}
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived"
+}
+check "unreadable_process_holds_the_dir_its_argv_names" "$ok" "$detail"
+kill_holders
+
+# ── Case 4: the current dev shell's dir is never evicted ──────────────────
+# Both forms: CARGO_TARGET_DIR pointing into the root (with a suffix, as agent
+# sessions set it), and AH_DEV_SHELL_ROOT, whose hashed id must be kept even
+# when CARGO_TARGET_DIR was overridden to something else.
+new_root
+fake_checkout="$workdir/checkout"
+mkdir -p "$fake_checkout"
+shell_id="$(printf '%s' "$(cd "$fake_checkout" && pwd -P)" | sha256sum | cut -c1-16)"
+make_dir "$shell_id"
+make_dir bbbb000000000001-g2
+make_dir unheld
+age_dir "$shell_id" 300
+age_dir bbbb000000000001-g2 300
+age_dir unheld 300
+status="$(CARGO_TARGET_DIR="$root/bbbb000000000001-g2" AH_DEV_SHELL_ROOT="$fake_checkout" \
+  run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 4 (current workspace) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists bbbb000000000001-g2 || {
+  ok="no"
+  detail="evicted the dir CARGO_TARGET_DIR names"
+}
+exists "$shell_id" || {
+  ok="no"
+  detail="$detail; evicted the dir of the dev shell's checkout (AH_DEV_SHELL_ROOT)"
+}
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived"
+}
+grep -q "current" "$workdir/out" || {
+  ok="no"
+  detail="$detail; the keep was not reported as the current workspace"
+}
+check "current_workspace_dir_is_never_evicted" "$ok" "$detail"
+
+# ── Case 5: the minimum idle age applies above the floor, not below it ────
+new_root
+make_dir young
+make_dir old
+age_dir young 2
+age_dir old 10
+status="$(run_sweep --cap=0 --min-idle-hours=6 "${ABOVE_FLOOR[@]}")"
+log "--- case 5a (above floor) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists young || {
+  ok="no"
+  detail="a dir younger than --min-idle-hours was evicted above the floor"
+}
+! exists old || {
+  ok="no"
+  detail="$detail; a dir past --min-idle-hours survived a zero cap"
+}
+check "young_dir_stays_above_the_floor" "$ok" "$detail"
+
+status="$(run_sweep --cap=0 --min-idle-hours=6 "${BELOW_FLOOR[@]}")"
+log "--- case 5b (below floor) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+! exists young || {
+  ok="no"
+  detail="below the floor, a young unheld dir survived"
+}
+check "young_dir_goes_below_the_floor" "$ok" "$detail"
+
+# ── Case 6: --dry-run deletes nothing ─────────────────────────────────────
+new_root
+make_dir dry1
+make_dir dry2
+age_dir dry1 300
+age_dir dry2 300
+status="$(run_sweep --dry-run --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 6 (dry run) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+if ! exists dry1 || ! exists dry2; then
+  ok="no"
+  detail="$detail; --dry-run deleted a dir"
+fi
+grep -q "would evict" "$workdir/out" || {
+  ok="no"
+  detail="$detail; --dry-run reported no candidates"
+}
+[[ ! -e "$root/.lru-sweep" ]] || {
+  ok="no"
+  detail="$detail; --dry-run wrote state under the root"
+}
+check "dry_run_deletes_nothing" "$ok" "$detail"
+
+# ── Case 7: the lock keeps a second sweep out ─────────────────────────────
+mkdir -p "$root/.lru-sweep"
+: >>"$root/.lru-sweep/lock"
+(cd / && exec python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$root/.lru-sweep/lock") &
+holders+=("$!")
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for 5 '! flock -n -x "$root/.lru-sweep/lock" true' || log "lock holder never took the lock"
+status="$(run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 7 (lock) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="expected exit 0 (skip), got $status"
+}
+if ! exists dry1 || ! exists dry2; then
+  ok="no"
+  detail="$detail; a sweep ran while another held the lock"
+fi
+grep -q "another sweep" "$workdir/out" || {
+  ok="no"
+  detail="$detail; the skip was not reported"
+}
+check "lock_prevents_concurrent_sweeps" "$ok" "$detail"
+kill_holders
+
+# ── Case 8: the rate limit skips a run within the interval ────────────────
+new_root
+make_dir rate1
+age_dir rate1 300
+status="$(run_sweep --min-interval-minutes=60 --cap=0 "${ABOVE_FLOOR[@]}")"
+log "--- case 8a (first run) exit=$status"
+log "$(cat "$workdir/out")"
+make_dir rate2
+age_dir rate2 300
+status="$(run_sweep --min-interval-minutes=60 --cap=0 "${ABOVE_FLOOR[@]}")"
+log "--- case 8b (second run, within the interval) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+! exists rate1 || {
+  ok="no"
+  detail="the first run did not evict"
+}
+exists rate2 || {
+  ok="no"
+  detail="$detail; a second run inside the interval evicted"
+}
+grep -q "rate limit" "$workdir/out" || {
+  ok="no"
+  detail="$detail; the skip was not reported"
+}
+check "rate_limit_skips_a_run_within_the_interval" "$ok" "$detail"
+
+# Below the floor the hourly limit gives way to a short one: a host filling at
+# 70 GB per 20 minutes cannot wait an hour. Backdate the stamp past it.
+touch -d "@$(($(date +%s) - 10 * 60))" "$root/.lru-sweep/last-run"
+status="$(run_sweep --min-interval-minutes=60 --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 8c (below floor, 10 min after the last run) exit=$status"
+log "$(cat "$workdir/out")"
+if ! exists rate2; then
+  check "below_the_floor_the_rate_limit_shortens" "yes" ""
+else
+  check "below_the_floor_the_rate_limit_shortens" "no" "a sweep 10 min after the last one was skipped below the floor"
+fi
+
+# ── Case 9: a dir that becomes held after planning is not evicted ────────
+new_root
+make_dir late-held
+make_dir unheld
+age_dir late-held 300
+age_dir unheld 300
+status="$(AH_CARGO_TARGET_LRU_TEST_AFTER_PLAN="cd '$root/late-held/debug' && { setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \$! >'$workdir/late.pid'; }" \
+  run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+[[ -s "$workdir/late.pid" ]] && holders+=("$(cat "$workdir/late.pid")")
+log "--- case 9 (held at deletion time) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists late-held || {
+  ok="no"
+  detail="a dir held after planning was evicted: no second held-check at deletion"
+}
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived"
+}
+check "second_held_check_at_deletion_time" "$ok" "$detail"
+kill_holders
+
+# ── Case 10: dev-shell entry launches it detached and returns at once ─────
+# The exact command line nix/devshell.nix runs, against the fixture root. The
+# worker is held for 4 s after taking the lock, so a launcher that waited for
+# it -- or that left the worker attached to the caller's stdout, which hangs a
+# `$(...)` capture -- takes at least that long.
+new_root
+make_dir bg1
+age_dir bg1 300
+devshell_line="$(grep -F 'scripts/sweep-cargo-target-lru.sh' "$repo_root/nix/devshell.nix" | head -1)"
+start="$(date +%s%N)"
+captured="$(AH_CARGO_TARGET_LRU_TEST_HOLD_SECONDS=4 timeout 20 \
+  "$sweeper" --background --root="$root" --cap=0 "${BELOW_FLOOR[@]}" 2>&1)"
+bg_status=$?
+elapsed_ms=$((($(date +%s%N) - start) / 1000000))
+log "--- case 10 (background) exit=$bg_status elapsed=${elapsed_ms}ms out=[$captured]"
+log "devshell line: $devshell_line"
+ok="yes"
+detail=""
+[[ "$bg_status" == "0" ]] || {
+  ok="no"
+  detail="expected exit 0, got $bg_status"
+}
+((elapsed_ms < 2000)) || {
+  ok="no"
+  detail="$detail; --background took ${elapsed_ms}ms to return"
+}
+[[ "$devshell_line" == *"--background"* ]] || {
+  ok="no"
+  detail="$detail; nix/devshell.nix does not launch the sweep with --background"
+}
+# The launch must not be gated on CI: the dev shell itself exports CI=1 (a
+# package setup hook), so such a gate disables the sweep on every host.
+devshell_guard="$(grep -B1 -F 'scripts/sweep-cargo-target-lru.sh' "$repo_root/nix/devshell.nix" | head -1)"
+[[ "$devshell_guard" != *'{CI:-}'* ]] || {
+  ok="no"
+  detail="$detail; nix/devshell.nix gates the launch on CI, which the dev shell always sets"
+}
+exists bg1 || {
+  ok="no"
+  detail="$detail; the eviction happened before --background returned"
+}
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for 20 '! [[ -d "$root/bg1" ]]' || true
+# The dir leaves its name at the rename; the log line follows the removal.
+# shellcheck disable=SC2016 # evaluated later by wait_for
+wait_for 20 'grep -q "^sweep-cargo-target-lru: evicted" "$root/.lru-sweep/sweep.log" 2>/dev/null' || true
+! exists bg1 || {
+  ok="no"
+  detail="$detail; the detached sweep never evicted"
+}
+grep -q "evicted" "$root/.lru-sweep/sweep.log" 2>/dev/null || {
+  ok="no"
+  detail="$detail; the detached sweep did not log to the root"
+}
+log "$(cat "$root/.lru-sweep/sweep.log" 2>/dev/null)"
+check "dev_shell_entry_runs_the_sweep_detached" "$ok" "$detail"
+
+# ── Case 11: argument and root validation ─────────────────────────────────
+status="$(run_sweep --cap=lots)"
+if [[ "$status" == "2" ]]; then
+  check "bad_cap_is_rejected" "yes" ""
+else
+  check "bad_cap_is_rejected" "no" "expected exit 2, got $status"
+fi
+mkdir -p "$workdir/not-a-target-root"
+"$sweeper" --root="$workdir/not-a-target-root" --cap=0 >"$workdir/out" 2>&1
+status=$?
+if [[ "$status" == "2" ]]; then
+  check "a_root_not_named_cargo_target_is_refused" "yes" ""
+else
+  check "a_root_not_named_cargo_target_is_refused" "no" "expected exit 2, got $status"
+fi
+
+# ── Case 12: a dir name with a space is matched whole ─────────────────────
+# Hand-set CARGO_TARGET_DIRs are free-form. A holder of "sp ace" must not be
+# read as a holder of "sp".
+new_root
+make_dir "sp ace"
+make_dir unheld
+(cd "$root/sp ace/debug" && exec sleep 300) &
+holders+=("$!")
+sleep 0.3
+age_dir "sp ace" 200
+age_dir unheld 200
+status="$(run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+log "--- case 12 (space in the dir name) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists "sp ace" || {
+  ok="no"
+  detail="evicted a held dir whose name contains a space"
+}
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived"
+}
+check "held_dir_with_a_space_in_its_name_stays" "$ok" "$detail"
+kill_holders
+
+# ── Case 13: a build that starts while the dir is being renamed ───────────
+# The holder appears after the pre-deletion scan and before the rename, the
+# window the pre-deletion scan alone cannot close. The dir must come back
+# under its own name, with the holder's cwd still inside it.
+new_root
+make_dir race
+make_dir unheld
+age_dir race 300
+age_dir unheld 300
+status="$(AH_CARGO_TARGET_LRU_TEST_BEFORE_RENAME="if [[ \$AH_CARGO_TARGET_LRU_TEST_ID == race ]]; then cd '$root/race/debug' && { setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \$! >'$workdir/race.pid'; }; fi" \
+  run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+[[ -s "$workdir/race.pid" ]] && holders+=("$(cat "$workdir/race.pid")")
+log "--- case 13 (held during the rename) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists race || {
+  ok="no"
+  detail="a dir that became held between the last scan and the rename was deleted"
+}
+if [[ -s "$workdir/race.pid" ]]; then
+  [[ "$(readlink "/proc/$(cat "$workdir/race.pid")/cwd")" == "$root/race/debug" ]] || {
+    ok="no"
+    detail="$detail; the holder's cwd is not back under the dir's own name: $(readlink "/proc/$(cat "$workdir/race.pid")/cwd")"
+  }
+else
+  ok="no"
+  detail="$detail; the rename hook never ran"
+fi
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived"
+}
+check "dir_held_during_the_rename_is_restored" "$ok" "$detail"
+kill_holders
+
+# ── Case 14: interrupted evictions are removed only when unheld ───────────
+new_root
+make_dir keepme
+mkdir -p "$root/.evicting-gone-1/debug" "$root/.evicting-busy-2/debug"
+(cd "$root/.evicting-busy-2/debug" && exec sleep 300) &
+holders+=("$!")
+sleep 0.3
+age_dir keepme 1
+status="$(run_sweep --cap=1T "${ABOVE_FLOOR[@]}")"
+log "--- case 14 (interrupted evictions) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+[[ ! -e "$root/.evicting-gone-1" ]] || {
+  ok="no"
+  detail="an unheld interrupted eviction was left behind"
+}
+[[ -d "$root/.evicting-busy-2" ]] || {
+  ok="no"
+  detail="$detail; an interrupted eviction a live process is inside was deleted"
+}
+exists keepme || {
+  ok="no"
+  detail="$detail; evicted a dir under the cap"
+}
+check "interrupted_evictions_are_removed_only_when_unheld" "$ok" "$detail"
+kill_holders
+
+# ── Case 15: below the floor, evicting stops when it frees nothing ────────
+# On ZFS under retained snapshots, deleting frees no space. The first run below
+# the floor evicts, the next one sees free space unchanged and must not keep
+# evicting young dirs every few minutes for nothing. When free space did come
+# back, the floor is pursued again.
+new_root
+make_dir old1
+make_dir young1
+age_dir old1 300
+age_dir young1 1
+status="$(run_sweep --cap=1T --min-idle-hours=6 "${BELOW_FLOOR[@]}")"
+log "--- case 15a (first below-floor run) exit=$status"
+log "$(cat "$workdir/out")"
+make_dir young2
+age_dir young2 1
+status="$(run_sweep --cap=1T --min-idle-hours=6 "${BELOW_FLOOR[@]}")"
+log "--- case 15b (no space came back) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+if exists old1 || exists young1; then
+  ok="no"
+  detail="the first below-floor run did not evict"
+fi
+exists young2 || {
+  ok="no"
+  detail="$detail; kept evicting young dirs below the floor although the last eviction freed nothing"
+}
+grep -q "not freeing space" "$workdir/out" || {
+  ok="no"
+  detail="$detail; the fallback was not reported"
+}
+check "below_floor_eviction_stops_when_it_frees_nothing" "$ok" "$detail"
+status="$(run_sweep --cap=1T --min-idle-hours=6 --free-floor-gb=100 --assume-free-gb=11)"
+log "--- case 15c (space came back) exit=$status"
+log "$(cat "$workdir/out")"
+if ! exists young2; then
+  check "below_floor_eviction_resumes_when_space_comes_back" "yes" ""
+else
+  check "below_floor_eviction_resumes_when_space_comes_back" "no" "free space rose by more than was evicted, yet the floor was not pursued"
+fi
+
+# ── Case 16: a relative --root is the same root, not one under `/` ────────
+new_root
+make_dir rel
+age_dir rel 300
+status="$(cd "$workdir" && "$sweeper" --root=cargo-target --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1; echo $?)"
+log "--- case 16 (relative root) exit=$status"
+log "$(cat "$workdir/out")"
+if ! exists rel && [[ "$status" == 0 ]]; then
+  check "relative_root_is_resolved_before_leaving_the_cwd" "yes" ""
+else
+  check "relative_root_is_resolved_before_leaving_the_cwd" "no" "exit $status; dir rel $(exists rel && echo survived)"
+fi
+
+# ── Cases 17-18 need unprivileged user namespaces ─────────────────────────
+if unshare -rm true 2>/dev/null; then
+  # Case 17: a mount below a dir. Removing the dir would recurse into the
+  # mounted tree and delete what it exposes -- here a dir outside the root.
+  new_root
+  make_dir mounted
+  make_dir unheld
+  age_dir mounted 300
+  age_dir unheld 300
+  precious="$workdir/precious"
+  mkdir -p "$precious" "$root/mounted/debug/mnt"
+  echo keep >"$precious/file"
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  unshare -rm bash -c 'mount --bind "$1" "$2" && "$3" --root="$4" --cap=0 --free-floor-gb=100 --assume-free-gb=10' _ \
+    "$precious" "$root/mounted/debug/mnt" "$sweeper" "$root" >"$workdir/out" 2>&1
+  status=$?
+  log "--- case 17 (mount below a dir) exit=$status"
+  log "$(cat "$workdir/out")"
+  ok="yes"
+  detail=""
+  [[ -f "$precious/file" ]] || {
+    ok="no"
+    detail="deleted a file outside the root through a mount below a target dir"
+  }
+  exists mounted || {
+    ok="no"
+    detail="$detail; evicted a dir with a mount below it"
+  }
+  ! exists unheld || {
+    ok="no"
+    detail="$detail; the unheld control dir survived"
+  }
+  check "dir_with_a_mount_below_it_is_not_removed" "$ok" "$detail"
+
+  # Case 18: inside a PID namespace /proc shows none of the host's processes,
+  # so a build outside it looks unheld. The sweep must refuse to run there.
+  if unshare -rpf --mount-proc true 2>/dev/null; then
+    new_root
+    make_dir held-outside
+    age_dir held-outside 300
+    (cd "$root/held-outside/debug" && exec sleep 300) &
+    holders+=("$!")
+    sleep 0.3
+    unshare -rpf --mount-proc "$sweeper" --root="$root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
+    status=$?
+    log "--- case 18 (pid namespace) exit=$status"
+    log "$(cat "$workdir/out")"
+    if exists held-outside && grep -q "PID namespace" "$workdir/out"; then
+      check "sweep_refuses_inside_a_pid_namespace" "yes" ""
+    else
+      check "sweep_refuses_inside_a_pid_namespace" "no" "a dir held by a process outside the sweep's PID namespace was $(exists held-outside && echo kept without the refusal || echo evicted)"
+    fi
+    kill_holders
+  else
+    log "case 18 skipped: unshare -p unavailable"
+  fi
+else
+  log "cases 17-18 skipped: unprivileged user namespaces unavailable"
+fi
+
+# ── Result ────────────────────────────────────────────────────────────────
+if ((failures == 0)); then
+  echo "sweep-cargo-target-lru-test: ${case_count} case(s) passed"
+  exit 0
+fi
+
+echo "sweep-cargo-target-lru-test: ${failures} of ${case_count} case(s) FAILED" >&2
+echo "  full output: $log_file ($(wc -c <"$log_file" | tr -d ' ') bytes)" >&2
+grep '^FAIL ' "$log_file" >&2
+exit 1

@@ -930,6 +930,8 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
                 agent: None,
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
+                description: None,
+                name: None,
             })
             .await;
         let row = crate::session_priority::AdoptedRowLocation::for_tests(&session_id, &path);
@@ -1273,4 +1275,195 @@ async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
         .expect("a record in time")
         .expect("the listener runs");
     assert_eq!(received.signal, libc::SIGTERM, "the taker has the signal");
+}
+
+/// The slot the stop path drains ([`LaunchWorktreeSlot`]), with the removal
+/// injected: nothing is removed when nothing is registered, a worktree with
+/// another token is left to its own guard, the registered one is removed
+/// exactly once and with its own token, and the other path then finds the
+/// slot empty.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn the_launch_worktree_slot_removes_a_registered_worktree_once() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("worktree");
+    std::fs::create_dir(&path).expect("worktree dir");
+    let worktree = LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session:main".to_string(),
+        path,
+    };
+    let slot = LaunchWorktreeSlot::new();
+    let never = |_: &LaunchOwnedWorktree| -> Result<(), String> {
+        panic!("nothing to remove, so the removal must not run")
+    };
+    assert_eq!(
+        slot.remove_registered_with(None, "with nothing registered", never),
+        WorktreeRemoval::Nothing
+    );
+
+    slot.register(worktree.clone());
+    assert_eq!(
+        slot.remove_registered_with(
+            Some("git:worktree:another:main"),
+            "for another token",
+            never
+        ),
+        WorktreeRemoval::Nothing,
+        "a guard armed for another worktree leaves the registered one alone"
+    );
+
+    let removed = std::cell::RefCell::new(Vec::new());
+    assert_eq!(
+        slot.remove_registered_with(Some(&worktree.cleanup_token), "once", |worktree| {
+            removed.borrow_mut().push(worktree.clone());
+            Ok(())
+        }),
+        WorktreeRemoval::Removed
+    );
+    assert_eq!(removed.into_inner(), vec![worktree]);
+    assert_eq!(
+        slot.remove_registered_with(None, "a second time", never),
+        WorktreeRemoval::Nothing,
+        "the path that comes second has nothing to remove"
+    );
+}
+
+/// A registered worktree whose directory is already gone is not removed
+/// again, and a removal that fails is not retried by the next path: either
+/// way the slot is empty afterwards.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn a_worktree_already_gone_or_failed_to_remove_is_not_removed_again() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let never =
+        |_: &LaunchOwnedWorktree| -> Result<(), String> { panic!("the removal must not run") };
+    let slot = LaunchWorktreeSlot::new();
+
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:gone:main".to_string(),
+        path: scratch.path().join("gone"),
+    });
+    assert_eq!(
+        slot.remove_registered_with(None, "already gone", never),
+        WorktreeRemoval::AlreadyGone
+    );
+    assert_eq!(
+        slot.remove_registered_with(None, "after already gone", never),
+        WorktreeRemoval::Nothing
+    );
+
+    let path = scratch.path().join("stuck");
+    std::fs::create_dir(&path).expect("worktree dir");
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:stuck:main".to_string(),
+        path,
+    });
+    assert_eq!(
+        slot.remove_registered_with(None, "failing", |_| Err("git refused".to_string())),
+        WorktreeRemoval::Failed("git refused".to_string())
+    );
+    assert_eq!(
+        slot.remove_registered_with(None, "after a failure", never),
+        WorktreeRemoval::Nothing
+    );
+}
+
+/// A path that removed the worktree by other means forgets it, by its token
+/// only: the stop path then has nothing to do.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn a_forgotten_worktree_is_not_removed_by_the_stop_path() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("worktree");
+    std::fs::create_dir(&path).expect("worktree dir");
+    let slot = LaunchWorktreeSlot::new();
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session:main".to_string(),
+        path,
+    });
+    slot.forget("git:worktree:another:main");
+    let removed = std::cell::Cell::new(0);
+    assert_eq!(
+        slot.remove_registered_with(None, "still registered", |_| {
+            removed.set(removed.get() + 1);
+            Ok(())
+        }),
+        WorktreeRemoval::Removed,
+        "forgetting another token changes nothing"
+    );
+    assert_eq!(removed.get(), 1);
+
+    let path = scratch.path().join("worktree-2");
+    std::fs::create_dir(&path).expect("worktree dir");
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session-2:main".to_string(),
+        path,
+    });
+    slot.forget("git:worktree:session-2:main");
+    assert_eq!(
+        slot.remove_registered_with(None, "forgotten", |_| {
+            panic!("a forgotten worktree is not removed")
+        }),
+        WorktreeRemoval::Nothing
+    );
+}
+
+/// The removal runs under the slot's lock: a path that races with it waits,
+/// and returns — with nothing to do — only once the removal is complete, so
+/// the process never ends in the middle of a `git worktree remove`.
+///
+/// @tag fs-snapshots
+/// @tag unit
+/// @spec specs/FS-Snapshots/Git-Based-Snapshots.md#cleanup
+#[test]
+fn a_racing_path_waits_for_the_removal_in_progress() {
+    use std::sync::atomic::AtomicBool;
+
+    let scratch = tempfile::tempdir().expect("scratch");
+    let path = scratch.path().join("worktree");
+    std::fs::create_dir(&path).expect("worktree dir");
+    let slot: &'static LaunchWorktreeSlot = Box::leak(Box::new(LaunchWorktreeSlot::new()));
+    slot.register(LaunchOwnedWorktree {
+        cleanup_token: "git:worktree:session:main".to_string(),
+        path,
+    });
+    let (in_removal, removal_started) = std::sync::mpsc::channel();
+    let (let_finish, may_finish) = std::sync::mpsc::channel::<()>();
+    let finished: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+
+    let remover = std::thread::spawn(move || {
+        slot.remove_registered_with(None, "slowly", |_| {
+            in_removal.send(()).expect("the test waits for this");
+            may_finish.recv().expect("the test lets the removal finish");
+            finished.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    });
+    removal_started.recv().expect("the removal starts");
+    let racer = std::thread::spawn(move || {
+        let outcome = slot.remove_registered_with(None, "racing", |_| {
+            panic!("the worktree is being removed by the other path")
+        });
+        (outcome, finished.load(Ordering::SeqCst))
+    });
+    // Widens the window in which the racer is blocked on the lock; the
+    // assertions below hold however the threads interleave.
+    std::thread::sleep(Duration::from_millis(50));
+    let_finish.send(()).expect("the remover waits for this");
+    assert_eq!(remover.join().expect("remover"), WorktreeRemoval::Removed);
+    let (outcome, removal_was_complete) = racer.join().expect("racer");
+    assert_eq!(outcome, WorktreeRemoval::Nothing);
+    assert!(
+        removal_was_complete,
+        "the racing path returned before the removal in progress was complete"
+    );
 }

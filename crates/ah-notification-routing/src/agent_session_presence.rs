@@ -46,7 +46,8 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::agent_event::EventId;
-use crate::agent_event_queue::QueueError;
+use crate::agent_event_queue::{QueueError, forwarded, unexpected_reply};
+use crate::queue_forward::{QueueWrite, QueueWriteForwarder, QueueWriteReply};
 
 /// The reader name a session's own `ah agent monitor` records its presence
 /// under in `agent_session_reader_cursors`.
@@ -72,13 +73,34 @@ pub const MONITOR_PRESENCE_TTL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct MonitorPresence {
     pool: SqlitePool,
+    /// When set, the three writes go to the daemon that owns the file
+    /// ([`crate::queue_forward`]).
+    forwarder: Option<std::sync::Arc<dyn QueueWriteForwarder>>,
 }
 
 impl MonitorPresence {
     /// Presence in the daemon database behind `pool`. The pool needs the
     /// notification schema through migration 0004.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            forwarder: None,
+        }
+    }
+
+    /// Hand [`Self::heartbeat`], [`Self::record_delivery_above`] and
+    /// [`Self::withdraw`] to the daemon that owns the database, writing directly
+    /// only when it is unavailable ([`crate::queue_forward`]).
+    #[must_use]
+    pub fn with_forwarder(mut self, forwarder: std::sync::Arc<dyn QueueWriteForwarder>) -> Self {
+        self.forwarder = Some(forwarder);
+        self
+    }
+
+    /// Whether this presence hands its writes to the daemon
+    /// ([`Self::with_forwarder`]); asserted by the call sites' tests.
+    pub fn has_forwarder(&self) -> bool {
+        self.forwarder.is_some()
     }
 
     /// Presence in the daemon database at `database`, opened **read-only**
@@ -93,7 +115,10 @@ impl MonitorPresence {
             .create_if_missing(false)
             .busy_timeout(Duration::from_secs(2));
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            forwarder: None,
+        })
     }
 
     /// Record that the session's own monitor is alive at `now`, having
@@ -101,6 +126,26 @@ impl MonitorPresence {
     /// two monitors of one session (one restarted with `--since`, say) leave
     /// the furthest of the two.
     pub async fn heartbeat(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        position: EventId,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let write = QueueWrite::Heartbeat {
+            org_id: org_id.to_string(),
+            session_id: session_id.to_string(),
+            position,
+            now,
+        };
+        if self.forward_recorded(write, "heartbeat").await? {
+            return Ok(());
+        }
+        self.heartbeat_directly(org_id, session_id, position, now).await
+    }
+
+    /// [`Self::heartbeat`] in this process, whatever the forwarder.
+    pub async fn heartbeat_directly(
         &self,
         org_id: &str,
         session_id: &str,
@@ -176,6 +221,34 @@ impl MonitorPresence {
         through: EventId,
         now: DateTime<Utc>,
     ) -> Result<EventId, QueueError> {
+        if let Some(forwarder) = &self.forwarder {
+            let write = QueueWrite::RecordDelivery {
+                org_id: org_id.to_string(),
+                session_id: session_id.to_string(),
+                readers: readers.iter().map(|reader| (*reader).to_string()).collect(),
+                through,
+                now,
+            };
+            if let Some(reply) = forwarded(forwarder.as_ref(), write, None).await? {
+                return match reply {
+                    QueueWriteReply::Delivered { furthest } => Ok(furthest),
+                    other => Err(unexpected_reply("record_delivery", &other)),
+                };
+            }
+        }
+        self.record_delivery_above_directly(org_id, session_id, readers, through, now)
+            .await
+    }
+
+    /// [`Self::record_delivery_above`] in this process, whatever the forwarder.
+    pub async fn record_delivery_above_directly(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        readers: &[&str],
+        through: EventId,
+        now: DateTime<Utc>,
+    ) -> Result<EventId, QueueError> {
         let through = i64::try_from(through).unwrap_or(i64::MAX);
         let stamp = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
@@ -217,6 +290,39 @@ impl MonitorPresence {
     /// second monitor of the same session is still running, its next
     /// heartbeat restores the row.
     pub async fn withdraw(&self, org_id: &str, session_id: &str) -> Result<(), QueueError> {
+        let write = QueueWrite::Withdraw {
+            org_id: org_id.to_string(),
+            session_id: session_id.to_string(),
+        };
+        if self.forward_recorded(write, "withdraw").await? {
+            return Ok(());
+        }
+        self.withdraw_directly(org_id, session_id).await
+    }
+
+    /// Whether the daemon performed `write` (a write answered by
+    /// [`QueueWriteReply::Recorded`]); `false` means write it directly.
+    async fn forward_recorded(
+        &self,
+        write: QueueWrite,
+        operation: &str,
+    ) -> Result<bool, QueueError> {
+        let Some(forwarder) = &self.forwarder else {
+            return Ok(false);
+        };
+        match forwarded(forwarder.as_ref(), write, None).await? {
+            None => Ok(false),
+            Some(QueueWriteReply::Recorded) => Ok(true),
+            Some(other) => Err(unexpected_reply(operation, &other)),
+        }
+    }
+
+    /// [`Self::withdraw`] in this process, whatever the forwarder.
+    pub async fn withdraw_directly(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> Result<(), QueueError> {
         sqlx::query(
             "DELETE FROM agent_session_reader_cursors \
              WHERE org_id = ? AND session_id = ? AND reader = ?",

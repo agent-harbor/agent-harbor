@@ -29,6 +29,9 @@
 //! *premise* is genuinely POSIX — a leftover regular file sitting at the
 //! socket path, which only blocks a `bind()` on Unix — and nowhere else.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,19 +163,43 @@ fn make_daemon_closure(
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    database: None,
                     build: None,
+                    commit: None,
+                    log_file: None,
                 },
             )?;
             log.record("PID file published");
 
             while let Ok(stream) = listener.accept().await {
                 log.record("control connection accepted");
-                drop(stream);
+                hold_until_client_closes(stream);
             }
             log.record("control accept loop ended");
             Ok(())
         })
     }
+}
+
+/// Keep an accepted control connection open until the client closes it, the
+/// way the real daemon serves a connection.
+///
+/// Dropping the stream on accept is NOT protocol-faithful, and it made the
+/// warm-path tests flaky on macOS: `ah_ipc::connect_trusted` reads the
+/// listener's kernel credentials right after `connect()` returns, and Darwin
+/// answers `LOCAL_PEERPID` with `ENOTCONN` once the server end is closed
+/// (`LOCAL_PEERCRED` still succeeds). Whenever this peer's drop won the race,
+/// the client saw "the connection carries no kernel peer credentials" and
+/// refused a listener that was in fact trustworthy. Linux keeps `SO_PEERCRED`
+/// after the peer closes, which is why the race only showed on macOS. The
+/// `LOCAL_PEERPID` handling is in XNU's `uipc_ctloutput`:
+/// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c
+fn hold_until_client_closes(mut stream: ah_ipc::BoxedIpcStream) {
+    tokio::spawn(async move {
+        let mut sink = tokio::io::sink();
+        // EOF (the client dropped its end) or an error both end the hold.
+        let _ = tokio::io::copy(&mut stream, &mut sink).await;
+    });
 }
 
 /// Whether a control-socket endpoint is currently bound by *someone*.
@@ -231,7 +258,7 @@ async fn wait_for_pid(path: &Path, expected: u32, timeout: Duration) -> bool {
 /// C1: PID file does not exist → helper spawns the daemon, returns a
 /// connected stream promptly, and the PID file ends up on disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn cold_spawns_daemon_and_returns_stream() {
     let env = TestEnv::new("cold-spawns-daemon-and-returns-stream");
     let counter = Arc::new(AtomicUsize::new(0));
@@ -287,7 +314,7 @@ async fn cold_spawns_daemon_and_returns_stream() {
 /// C2: a daemon is already running with a live PID file and a connectable
 /// socket → helper returns a stream WITHOUT invoking the spawn closure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn warm_returns_stream_without_spawning() {
     let env = TestEnv::new("warm-returns-stream-without-spawning");
     let counter = Arc::new(AtomicUsize::new(0));
@@ -335,7 +362,7 @@ async fn warm_returns_stream_without_spawning() {
 /// C3: PID file points at a guaranteed-dead PID → helper unlinks it and
 /// spawns a new daemon (counter increments to 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn stale_pid_replaces_file_and_spawns() {
     let env = TestEnv::new("stale-pid-replaces-file-and-spawns");
     let counter = Arc::new(AtomicUsize::new(0));
@@ -351,7 +378,10 @@ async fn stale_pid_replaces_file_and_spawns() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 
@@ -400,7 +430,7 @@ async fn stale_pid_replaces_file_and_spawns() {
 /// that path can ever block the bind and there is nothing here to reproduce.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn stale_socket_respawns_with_fresh_state() {
     let env = TestEnv::new("stale-socket-respawns-with-fresh-state");
     let counter = Arc::new(AtomicUsize::new(0));
@@ -419,7 +449,10 @@ async fn stale_socket_respawns_with_fresh_state() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
     std::fs::write(&env.control_sock, b"leftover-socket-stub").expect("seed leftover socket file");
@@ -468,7 +501,7 @@ async fn stale_socket_respawns_with_fresh_state() {
 /// assertion would be vacuously true and would stop testing anything.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn live_pid_missing_socket_triggers_respawn() {
     let env = TestEnv::new("live-pid-missing-socket-triggers-respawn");
     let counter = Arc::new(AtomicUsize::new(0));
@@ -489,7 +522,10 @@ async fn live_pid_missing_socket_triggers_respawn() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &live_but_orphan).expect("seed live-but-orphan PID");
 
@@ -514,7 +550,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
                 log.record("replacement control endpoint bound");
                 tokio::spawn(async move {
                     while let Ok(stream) = listener.accept().await {
-                        drop(stream);
+                        hold_until_client_closes(stream);
                     }
                 });
                 write_pid_file_atomic(
@@ -528,7 +564,10 @@ async fn live_pid_missing_socket_triggers_respawn() {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 log.record("replacement PID file published");
@@ -572,8 +611,9 @@ async fn live_pid_missing_socket_triggers_respawn() {
 /// `AH_DAEMON_INPROC=1` is set. This guards against tests accidentally
 /// fork-spawning the real `ah daemon serve`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn production_entry_refuses_when_inproc_env_set() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new("production-entry-refuses-when-inproc-env-set");
     let prev = std::env::var(INPROC_ENV_VAR).ok();
     std::env::set_var(INPROC_ENV_VAR, "1");

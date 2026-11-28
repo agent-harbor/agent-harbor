@@ -47,7 +47,7 @@ const CREDENTIAL_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// still race to exchange the same rotating refresh token. `fs2` exposes
 /// [`fs2::lock_contended_error`] for exactly this comparison; it is the only
 /// portable way to recognize the condition.
-fn is_lock_contention(error: &std::io::Error) -> bool {
+pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
     if error.kind() == std::io::ErrorKind::WouldBlock {
         return true;
     }

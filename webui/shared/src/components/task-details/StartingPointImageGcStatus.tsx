@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { Present } from '../common/Present';
 import { For, Show, type JSX } from 'solid-js';
 
 import type { TaskDetailsStartingPointImageGcVM } from '../../viewmodel/task-details-starting-point-image-gc-vm.js';
@@ -47,7 +48,7 @@ export function StartingPointImageGcStatus(props: StartingPointImageGcStatusProp
   };
 
   return (
-    <Show when={props.status}>
+    <Present when={props.status}>
       {status => (
         <div
           class={`
@@ -99,7 +100,7 @@ export function StartingPointImageGcStatus(props: StartingPointImageGcStatusProp
               </code>
             )}
           </For>
-          <Show when={status().message}>
+          <Present when={status().message}>
             {message => (
               <span
                 class="max-w-48 truncate text-muted"
@@ -108,10 +109,10 @@ export function StartingPointImageGcStatus(props: StartingPointImageGcStatusProp
                 {message()}
               </span>
             )}
-          </Show>
+          </Present>
         </div>
       )}
-    </Show>
+    </Present>
   );
 }
 

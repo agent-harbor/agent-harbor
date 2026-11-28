@@ -123,6 +123,11 @@ impl TreeProgress {
         self.samples += 1;
     }
 
+    /// How long ago the first sample was taken, or `None` before it.
+    pub(crate) fn observed_for(&self) -> Option<std::time::Duration> {
+        self.first.map(|(at, _, _)| at.elapsed())
+    }
+
     /// The timeout decision the samples so far support.
     pub(crate) fn decision(&self) -> TimeoutDecision {
         should_timeout(&self.window)

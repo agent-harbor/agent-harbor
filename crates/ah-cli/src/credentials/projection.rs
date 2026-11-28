@@ -214,7 +214,7 @@ impl VaultProjectionOpener {
             ));
         }
         match vault_unlock::try_unlock_vault(&mut vault, None, PromptPolicy::Never) {
-            Ok(Some(UnlockedHow::Passphrase(_))) => {}
+            Ok(Some(UnlockedHow::Passphrase(_) | UnlockedHow::SystemdCredential(_))) => {}
             Ok(Some(UnlockedHow::OsKeychain)) => {
                 return Err(fail(
                     "the executor's vault was unlocked through the OS keystore, which cannot \

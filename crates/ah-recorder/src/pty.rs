@@ -8,6 +8,7 @@
 use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 use crate::format::{EVENT_TAG_LINK_SPANS, RecAgentEvent, RecData, RecResize, RecSnapshot, Record};
 use crate::link_resolver::TerminalLinkScanner;
+use crate::queued_writer::{QueuedWriter, QueuedWriterStatus, WritableWait};
 use crate::writer::{AhrWriter, now_ns};
 use ah_domain_types::redact_cli_args_for_diagnostics;
 use anyhow::{Context, Result};
@@ -50,6 +51,12 @@ pub struct PtyRecorderConfig {
     pub capture_input: bool,
     /// Environment variables to set for the spawned process
     pub env_vars: Vec<(String, String)>,
+    /// Variables the spawned process must NOT inherit from this one, unless
+    /// `env_vars` sets them explicitly. For values that belong to whoever
+    /// launched the recorder rather than to the recorded session, e.g. the
+    /// per-session variables of the session a daemon was started from (see
+    /// the executor launches in `ah-cli`'s `in_vm_local_services`).
+    pub env_remove: Vec<String>,
     /// Working directory for the spawned child. When `None`, the child inherits
     /// the launching process's current directory. Setting this per-spawn avoids
     /// mutating the process-global cwd, which is essential for concurrent
@@ -141,13 +148,15 @@ pub(crate) fn withhold_vault_secret_env(
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
+    withheld: &[String],
 ) -> bool {
     let Some(key) = key.to_str() else {
         return true;
     };
 
     !(ambient_command_trace_env_keys().contains(&key)
-        || ambient_vault_secret_env_keys().contains(&key))
+        || ambient_vault_secret_env_keys().contains(&key)
+        || withheld.iter().any(|name| name.eq_ignore_ascii_case(key)))
         || has_env_var(explicit_env, key)
 }
 
@@ -187,6 +196,7 @@ impl Default for PtyRecorderConfig {
             read_buffer_size: 8192,
             capture_input: false,
             env_vars: Vec::new(),
+            env_remove: Vec::new(),
             cwd: None,
             non_interactive: false,
         }
@@ -216,6 +226,62 @@ pub enum PtyEvent {
 /// a descendant inherited the slave descriptor and keeps it open.
 const PTY_EXIT_DRAIN_QUIET_PERIOD: Duration = Duration::from_millis(100);
 const PTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// How long the reader waits for output before it checks whether the child
+/// exited (the PTY need not report EOF while a descendant holds the slave).
+const PTY_READ_WAIT: Duration = Duration::from_millis(10);
+/// How often the top of the capture loop refreshes the residual process group
+/// while the child runs. Members only matter once the child exits, and the exit
+/// path refreshes before the leader is reaped, so this only bounds how stale the
+/// set is meanwhile. (Off Linux, `try_wait_after_process_refresh` still
+/// refreshes before each wait check, since it cannot observe an exit without
+/// reaping; there the refresh lists the session's own process group, which is
+/// cheap.)
+#[cfg(unix)]
+const RESIDUAL_GROUP_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The most input held for an agent that is not reading it. Far more than
+/// anyone types; a write that would exceed it is refused whole.
+pub const PTY_INPUT_QUEUE_LIMIT: usize = 1024 * 1024;
+
+/// How the PTY input queue waits for room: `poll(2)` on a duplicate of the
+/// master's descriptor (the slave's input queue is the master's write side).
+/// Without one it retries after a short sleep.
+fn pty_writable_wait(master: &dyn MasterPty) -> WritableWait {
+    #[cfg(unix)]
+    if let Some(fd) = master.as_raw_fd() {
+        // SAFETY: `fd` is the master's open descriptor; F_DUPFD_CLOEXEC returns
+        // a new descriptor that this function then owns.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate >= 0 {
+            use std::os::fd::FromRawFd;
+            // SAFETY: `duplicate` was just returned by fcntl and is owned once.
+            return WritableWait::Poll(unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) });
+        }
+        warn!(error = %std::io::Error::last_os_error(), "could not duplicate the PTY master");
+    }
+    #[cfg(not(unix))]
+    let _ = master;
+    WritableWait::Retry
+}
+
+/// Wait up to `timeout` for the PTY master `fd` to have output to read.
+/// Returns early on output, hang-up or error alike; the next read tells which.
+#[cfg(unix)]
+fn wait_readable(fd: std::os::fd::RawFd, timeout: Duration) {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pollfd` is a valid array of one entry that outlives the call.
+    // https://man7.org/linux/man-pages/man2/poll.2.html
+    let ready = unsafe { libc::poll(&mut pollfd, 1, timeout.as_millis() as libc::c_int) };
+    // A hang-up without output makes poll return at once while reads keep
+    // reporting EAGAIN: wait out the period instead of spinning.
+    if ready < 0 || (ready > 0 && pollfd.revents & libc::POLLIN == 0) {
+        thread::sleep(timeout);
+    }
+}
 
 #[cfg(unix)]
 fn is_closed_pty_error(error: &std::io::Error) -> bool {
@@ -289,8 +355,11 @@ pub struct PtyRecorder {
     config: PtyRecorderConfig,
     /// Event sender
     tx: mpsc::UnboundedSender<PtyEvent>,
-    /// Writer for sending input to the PTY
+    /// Writer for sending input to the PTY: a [`QueuedWriter`], so input the
+    /// agent is not reading yet is held in order instead of failing.
     writer: Option<Box<dyn std::io::Write + Send>>,
+    /// The input queue's status, kept after the writer is taken.
+    input_status: Option<QueuedWriterStatus>,
     /// Members captured while the original PTY leader proves group continuity.
     #[cfg(unix)]
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
@@ -328,6 +397,49 @@ impl PtyController {
         }
 
         let _ = self.tx.send(PtyEvent::Resize { cols, rows });
+        Ok(())
+    }
+
+    /// A resizer that holds the event channel only weakly, for a holder that
+    /// outlives the capture thread (`RecordingSession`): a strong sender kept
+    /// there would stop the channel from ever closing, so a capture thread that
+    /// ends without an `Exit` event would leave the recorder waiting forever.
+    pub(crate) fn downgrade(&self) -> PtyResizer {
+        PtyResizer {
+            master: std::sync::Arc::clone(&self.master),
+            tx: self.tx.downgrade(),
+        }
+    }
+}
+
+/// [`PtyController`]'s resize, holding the event channel weakly (see
+/// [`PtyController::downgrade`]).
+pub(crate) struct PtyResizer {
+    master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    tx: mpsc::WeakUnboundedSender<PtyEvent>,
+}
+
+impl PtyResizer {
+    /// Resize the PTY to non-zero dimensions, and record the resize while the
+    /// event channel is still open.
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        {
+            let master = self
+                .master
+                .lock()
+                .map_err(|_| anyhow::anyhow!("failed to lock PTY for resize"))?;
+            master.resize(size).context("Failed to resize PTY")?;
+        }
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx.send(PtyEvent::Resize { cols, rows });
+        }
         Ok(())
     }
 }
@@ -431,7 +543,13 @@ impl PtyRecorder {
         // Agent Harbor's own tracing controls unless this recording explicitly
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
-        for key in ambient_command_trace_env_keys().iter().chain(ambient_vault_secret_env_keys()) {
+        // So are the variables this spawn's caller withholds (`env_remove`).
+        for key in ambient_command_trace_env_keys()
+            .iter()
+            .chain(ambient_vault_secret_env_keys())
+            .copied()
+            .chain(config.env_remove.iter().map(String::as_str))
+        {
             if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
             }
@@ -455,7 +573,7 @@ impl PtyRecorder {
         // no-op semantically on Unix (the values match `vars_os`) and fixes
         // the lost-`PATH` bug on Windows.
         for (key, value) in std::env::vars_os() {
-            if should_inherit_ambient_env_var(&key, &env_vars) {
+            if should_inherit_ambient_env_var(&key, &env_vars, &config.env_remove) {
                 cmd_builder.env(key, value);
             }
         }
@@ -488,7 +606,8 @@ impl PtyRecorder {
     /// Spawn a command under a PTY with the given configuration
     ///
     /// Returns a receiver for PTY events and the recorder instance.
-    /// Input is written directly via write_input() method.
+    /// Input is written via [`Self::write_input`] or the writer
+    /// [`Self::take_writer`] hands out; both queue it ([`PTY_INPUT_QUEUE_LIMIT`]).
     pub fn spawn(
         cmd: &str,
         args: &[String],
@@ -525,9 +644,21 @@ impl PtyRecorder {
 
         let (tx, rx) = mpsc::unbounded_channel();
 
-        // Take the PTY writer once - we'll write to it directly from the main thread
-        let writer = pair.master.take_writer().ok();
+        // Take the PTY writer once and put it behind a queue with a delivery
+        // thread of its own: `start_capture` makes the master non-blocking, so
+        // a direct write fails with EAGAIN whenever the agent leaves its input
+        // unread (`specs/ah-agent-record.md` § "Relay guarantees").
+        let writer = pair.master.take_writer().ok().map(|writer| {
+            QueuedWriter::spawn(
+                "ah-pty-input",
+                writer,
+                pty_writable_wait(pair.master.as_ref()),
+                PTY_INPUT_QUEUE_LIMIT,
+            )
+        });
         debug!("Took PTY writer: {}", writer.is_some());
+        let input_status = writer.as_ref().map(QueuedWriter::status);
+        let writer = writer.map(|writer| Box::new(writer) as Box<dyn std::io::Write + Send>);
 
         let master = std::sync::Arc::new(std::sync::Mutex::new(pair.master));
 
@@ -548,6 +679,7 @@ impl PtyRecorder {
             config,
             tx,
             writer,
+            input_status,
             #[cfg(unix)]
             residual_process_group,
         };
@@ -599,6 +731,10 @@ impl PtyRecorder {
                         }
                     }
                 };
+                // The descriptor the reader waits on for output. The master
+                // lives as long as `self`, which this thread owns.
+                #[cfg(unix)]
+                let readable_fd = self.master.lock().ok().and_then(|master| master.as_raw_fd());
                 let mut buf = vec![0u8; self.config.read_buffer_size];
                 let mut observed_exit_code = None;
                 let mut exit_drain_deadline = None;
@@ -609,6 +745,8 @@ impl PtyRecorder {
                 }
 
                 debug!("PTY recorder thread started, entering main loop");
+                #[cfg(unix)]
+                let mut last_group_refresh = Instant::now();
 
                 // Check initial child status
                 match self.try_wait_after_process_refresh() {
@@ -630,8 +768,11 @@ impl PtyRecorder {
 
                 loop {
                     #[cfg(unix)]
-                    if let Some(process_group) = &self.residual_process_group {
-                        process_group.refresh();
+                    if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                        if let Some(process_group) = &self.residual_process_group {
+                            process_group.refresh();
+                        }
+                        last_group_refresh = Instant::now();
                     }
 
                     // Try to read from PTY with timeout
@@ -705,14 +846,20 @@ impl PtyRecorder {
                                     continue;
                                 }
                                 Ok(None) => {
-                                    // Child still running, sleep briefly and continue
-                                    thread::sleep(Duration::from_millis(10));
+                                    // Child still running: wait for output,
+                                    // re-checking the child now and then.
+                                    #[cfg(unix)]
+                                    if let Some(fd) = readable_fd {
+                                        wait_readable(fd, PTY_READ_WAIT);
+                                        continue;
+                                    }
+                                    thread::sleep(PTY_READ_WAIT);
                                     continue;
                                 }
                                 Err(e) => {
                                     debug!("Failed to check child status: {}", e);
                                     // On error, sleep and continue
-                                    thread::sleep(Duration::from_millis(10));
+                                    thread::sleep(PTY_READ_WAIT);
                                     continue;
                                 }
                             }
@@ -878,9 +1025,16 @@ impl PtyRecorder {
         (handle, child_killer, controller)
     }
 
-    /// Extract the PTY writer for direct use
+    /// Extract the PTY writer for direct use. Each `write` is queued whole
+    /// and returns at once; it fails only when the queue is full or the PTY
+    /// has closed.
     pub fn take_writer(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
         self.writer.take()
+    }
+
+    /// The PTY input queue: how much input waits for the agent to read it.
+    pub fn input_status(&self) -> Option<QueuedWriterStatus> {
+        self.input_status.clone()
     }
 
     /// Write input to the PTY
@@ -929,6 +1083,9 @@ pub struct RecordingSession {
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
+    /// Resizes the local PTY (`None` when the PTY is not local: a remote
+    /// session, a piped Windows child, or a test session).
+    pty_control: Option<PtyResizer>,
     /// AHR file writer (None when no output file is specified)
     writer: Option<Arc<Mutex<AhrWriter>>>,
     /// Terminal state tracker (unified with display state)
@@ -937,6 +1094,9 @@ pub struct RecordingSession {
     /// When present, snapshot notifications are routed through the buffer
     /// for correlation with session watcher events before being written.
     fusion_buffer: Option<EventFusionBuffer>,
+    /// The session's OpenTelemetry span bridge, when attached
+    /// ([`Self::attach_telemetry`]).
+    telemetry: Option<crate::telemetry::RecorderTelemetry>,
     /// Executor-side eager file-link scanner (M4). When present, PTY output is
     /// scanned for path tokens and resolved link spans are appended to the AHR
     /// alongside the `RecData` (as `RecAgentEvent` link-span records), so replay
@@ -985,9 +1145,11 @@ impl RecordingSession {
             #[cfg(unix)]
             residual_process_group: None,
             rx,
+            pty_control: None,
             writer: writer_arc,
             recording_terminal_state,
             fusion_buffer: None,
+            telemetry: None,
             link_scanner: None,
             link_event_idx: 0,
         };
@@ -996,6 +1158,22 @@ impl RecordingSession {
             session.pty_writer.lock().unwrap().is_some()
         );
         session
+    }
+
+    /// Keep the handle that resizes this session's local PTY.
+    #[cfg(not(windows))]
+    pub(crate) fn set_pty_control(&mut self, control: &PtyController) {
+        self.pty_control = Some(control.downgrade());
+    }
+
+    /// Resize this session's PTY to `cols` x `rows`, which sends the agent
+    /// `SIGWINCH` (TSIZE-AREQ5, `specs/WebUI-Terminal-Size.md`). `Ok(false)`
+    /// when the PTY is not local, so there is nothing here to resize.
+    pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<bool> {
+        match &self.pty_control {
+            Some(control) => control.resize(cols, rows).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// Retain identity-pinned PTY members for deterministic post-exit cleanup.
@@ -1060,7 +1238,28 @@ impl RecordingSession {
     /// records that link snapshots to the agent events that triggered them.
     pub fn enable_fusion_buffer(&mut self, config: FusionConfig) {
         debug!("Enabling event fusion buffer");
-        self.fusion_buffer = Some(EventFusionBuffer::new(config));
+        let mut buffer = EventFusionBuffer::new(config);
+        if let Some(telemetry) = &self.telemetry {
+            buffer.attach_telemetry(telemetry.clone());
+        }
+        self.fusion_buffer = Some(buffer);
+    }
+
+    /// Attach the session's OpenTelemetry span bridge
+    /// (`specs/OpenTelemetry-Observability-Export.md`): the fusion buffer
+    /// (now or once enabled) reports every registered snapshot to it, and
+    /// [`Self::telemetry`] hands it to the code that records session and
+    /// command-trace events.
+    pub fn attach_telemetry(&mut self, telemetry: crate::telemetry::RecorderTelemetry) {
+        if let Some(buffer) = self.fusion_buffer.as_mut() {
+            buffer.attach_telemetry(telemetry.clone());
+        }
+        self.telemetry = Some(telemetry);
+    }
+
+    /// The session's span bridge, when attached.
+    pub fn telemetry(&self) -> Option<&crate::telemetry::RecorderTelemetry> {
+        self.telemetry.as_ref()
     }
 
     /// Feed a session event into the fusion buffer from an external source
@@ -1103,6 +1302,9 @@ impl RecordingSession {
         if let Some(ref mut buf) = self.fusion_buffer {
             let output = buf.flush_timed_out();
             self.write_fusion_output(output)?;
+        } else if let Some(telemetry) = &self.telemetry {
+            // The fusion buffer expires commands with its own timeout.
+            telemetry.expire_commands(FusionConfig::default().correlation_timeout);
         }
         Ok(())
     }
@@ -1184,7 +1386,10 @@ impl RecordingSession {
         }
     }
 
-    /// Write input data directly to the PTY (for interactive use during recording)
+    /// Write input to the PTY (for interactive use during recording). With the
+    /// writer [`PtyRecorder::take_writer`] hands out, `data` is queued whole,
+    /// in order, and delivered once the agent reads; this fails only when the
+    /// queue is full or the PTY has closed, and never blocks.
     pub fn write_input(&mut self, data: &[u8]) -> Result<()> {
         if let Ok(mut writer_opt) = self.pty_writer.lock() {
             if let Some(ref mut writer) = *writer_opt {
@@ -1239,6 +1444,16 @@ impl RecordingSession {
     /// Write formatted string directly to the PTY writer
     pub fn write_fmt(&self, s: &str) {
         self.write_bytes(s.as_bytes());
+    }
+
+    /// The text the terminal shows now, without formatting or scrollback; empty
+    /// when the recording keeps no terminal model. The activity record reads the
+    /// idle prompt from it (Live-Upgrades.md § Generic signals).
+    pub fn visible_text(&self) -> String {
+        self.recording_terminal_state
+            .as_ref()
+            .map(|state| state.borrow().visible_text())
+            .unwrap_or_default()
     }
 
     /// Get current terminal features for input encoding
@@ -1395,6 +1610,15 @@ impl RecordingSession {
                 "Recorded snapshot through event fusion buffer"
             );
             return Ok(());
+        }
+
+        // Without a fusion buffer (whose registration does it otherwise),
+        // the snapshot still brackets the traced commands' spans. Id 0 is a
+        // pending snapshot whose id is not known yet.
+        if snapshot_id != 0 {
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.snapshot_registered(snapshot_id);
+            }
         }
 
         // Write snapshot record to AHR file with event correlation
@@ -1765,6 +1989,43 @@ mod tests {
     #[cfg(unix)]
     const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
 
+    /// A quiet child costs the capture loop a few group refreshes a second,
+    /// not one per turn of the loop: refreshing on every 10 ms wait held
+    /// recorders at one to two cores. Linux only, where the exit path
+    /// refreshes only once the child has exited, so the count is the loop's
+    /// alone; on macOS the CPU-budget integration test
+    /// (`crates/ah-cli/tests/quiet_session_cpu_budget.rs`) covers it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quiet_childs_process_group_is_refreshed_a_few_times_a_second() {
+        let (recorder, _events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "sleep 5".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn a quiet PTY child");
+        let group = recorder.residual_process_group().expect("the child leads its process group");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        let quiet = Duration::from_millis(1500);
+        let before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        thread::sleep(quiet);
+        let refreshes = group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - before;
+        killer.kill().expect("terminate the quiet child");
+        capture
+            .join()
+            .expect("PTY capture thread must not panic")
+            .expect("PTY capture must finish after the child is killed");
+        // 1.5 s at one refresh per 250 ms is 6; the slack absorbs a loaded host.
+        assert!(
+            refreshes <= 10,
+            "the capture loop refreshed the process group {refreshes} times in {quiet:?}"
+        );
+        assert!(
+            refreshes >= 1,
+            "the capture loop still refreshes the process group"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn pty_child_killer_terminates_background_process_group_members() {
@@ -1978,17 +2239,42 @@ mod tests {
         for key in ambient_vault_secret_env_keys() {
             assert!(!should_inherit_ambient_env_var(
                 std::ffi::OsStr::new(key),
+                &[],
                 &[]
             ));
             let explicit = vec![((*key).to_string(), "named-by-the-caller".to_string())];
             assert!(should_inherit_ambient_env_var(
                 std::ffi::OsStr::new(key),
-                &explicit
+                &explicit,
+                &[]
             ));
         }
         assert!(should_inherit_ambient_env_var(
             std::ffi::OsStr::new("HOME"),
+            &[],
             &[]
+        ));
+    }
+
+    /// A key the spawn withholds (`env_remove`) is not inherited, unless the
+    /// spawn also sets it explicitly; other keys are unaffected.
+    #[test]
+    fn a_withheld_variable_is_not_inherited_unless_set_explicitly() {
+        let withheld = vec!["AH_SESSION_ID".to_string()];
+        assert!(!should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("AH_SESSION_ID"),
+            &[],
+            &withheld
+        ));
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("AH_SESSION_ID"),
+            &[("AH_SESSION_ID".to_string(), "mine".to_string())],
+            &withheld
+        ));
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("HOME"),
+            &[],
+            &withheld
         ));
     }
 
@@ -2000,7 +2286,7 @@ mod tests {
 
         for key in ambient_command_trace_env_keys() {
             let should_inherit =
-                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env);
+                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env, &[]);
             log.push_str(&format!("{key}: {should_inherit}\n"));
             assert!(
                 !should_inherit,
@@ -2014,7 +2300,7 @@ mod tests {
         }
 
         assert!(
-            should_inherit_ambient_env_var(std::ffi::OsStr::new("PATH"), &explicit_env),
+            should_inherit_ambient_env_var(std::ffi::OsStr::new("PATH"), &explicit_env, &[]),
             "ordinary parent env vars should continue to be inherited; log={}",
             write_test_log(
                 "ambient-command-trace-env-is-not-inherited-without-explicit-request",
@@ -2039,7 +2325,7 @@ mod tests {
 
         for key in ambient_command_trace_env_keys() {
             let should_inherit =
-                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env);
+                should_inherit_ambient_env_var(std::ffi::OsStr::new(key), &explicit_env, &[]);
             log.push_str(&format!("{key}: {should_inherit}\n"));
             assert!(
                 should_inherit,

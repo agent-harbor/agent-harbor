@@ -1,0 +1,283 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The per-agent live-upgrade declarations (Live-Upgrades.md § Per-agent
+//! declarations, LU-AREQ10). One declaration per agent, in one place, with the
+//! fields the spec lists. Anything no test has measured is `Unmeasured`, never
+//! `false`: a conservative reader must not take an absence for a fact.
+
+use crate::screen::PromptFrame;
+use crate::tracker::Observability;
+
+/// A fact about an agent that a lab run measured, or that nothing has measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measured<T> {
+    Measured(T),
+    Unmeasured,
+}
+
+/// What an agent does by itself after a resume, measured per agent and version
+/// (`resume_behavior` and `rearm` of the declaration, OD-17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeBehavior {
+    /// It starts a turn by itself after a stop at a checkpoint.
+    pub turn_after_checkpoint: bool,
+    /// It starts a turn by itself after a stop in the middle of a turn.
+    pub turn_after_midturn: bool,
+    /// It re-arms the background processes it started before the stop.
+    pub rearms_background: bool,
+}
+
+/// Where a restart capture can read the agent's unsent input from (the
+/// declaration's `draft` field, Live-Upgrades.md § Safe checkpoint, "Capture").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftSource {
+    /// The input row of the screen shows a one-row draft whole.
+    Screen,
+    /// The agent keeps its draft only in memory and draws no edge that shows
+    /// where its composer ends (codex), so the screen cannot show a draft
+    /// whole: an empty composer is readable, anything else is not. The
+    /// placeholder is the text the agent draws in an empty composer, which the
+    /// terminal model gives like typed text.
+    EmptyOnly { placeholder: &'static str },
+}
+
+/// One agent's live-upgrade declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveUpgradeDeclaration {
+    pub agent: &'static str,
+    /// The resume argv, with `{id}` for the native session id.
+    pub resume_argv: &'static str,
+    /// The screen pattern of the idle input prompt; empty when nothing has measured it.
+    pub idle_prompt: &'static str,
+    /// How the agent frames that input line (measured with the prompt).
+    pub prompt_frame: PromptFrame,
+    /// Where its unsent input can be read from.
+    pub draft: DraftSource,
+    /// The agent's own turn-finished signal, if it has one.
+    pub turn_end_report: Option<&'static str>,
+    /// How the agent reports sub-agents, if it does at all.
+    pub sub_agent_report: Option<&'static str>,
+    /// Where the agent keeps background tasks, monitors and schedules.
+    pub background_store: &'static str,
+    /// How its watchers appear in the process tree.
+    pub watcher_classes: &'static str,
+    /// Which activity classes the runner can observe for this agent.
+    pub observability: Observability,
+    pub resume_behavior: Measured<ResumeBehavior>,
+    /// The versions the declaration was verified on, by which test.
+    pub tested_versions: &'static [&'static str],
+    /// Anything else, with the versions it was seen on.
+    pub quirks: &'static str,
+}
+
+impl LiveUpgradeDeclaration {
+    /// Whether `version` is one the declaration was verified on.
+    pub fn is_tested(&self, version: &str) -> bool {
+        self.tested_versions.contains(&version)
+    }
+}
+
+/// The declarations of the agents the spec names, with the resume behaviour the
+/// lab measured (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`).
+pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
+    LiveUpgradeDeclaration {
+        agent: "claude-code",
+        resume_argv: "claude --resume {id}",
+        idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Ruled,
+        draft: DraftSource::Screen,
+        turn_end_report: Some("Stop hook"),
+        sub_agent_report: Some(
+            "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
+        ),
+        background_store: "background shells are relay keepers reparented to the supervisor; tasks, Monitors and wakeups are in the transcripts (the task ledger, Session-Activity-States.md T1-T9)",
+        watcher_classes: "a non-relayed child shell of claude is a Monitor",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: true,
+            watchers: true,
+            background: true,
+            // Wakeups are read from the transcripts by the task ledger; until
+            // the recorder runs it (NI-M3) they stay unobservable.
+            schedules: false,
+            queued_input: true,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["2.1.312"],
+        quirks: "the harness blocks a standalone `sleep` in tool calls. The Agent tool runs in the background: its PreToolUse hook fires at the call and SubagentStop after the sub-agent finishes (measured on 2.1.312, probe-subagent.sh, where the sub-agent finished before the main Stop). A sub-agent that outlives the turn finishes after the main Stop, which then fires with it running (most background sub-agents of the recorded sessions in Session-Activity-States.md § Evidence). The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
+    },
+    LiveUpgradeDeclaration {
+        agent: "codex",
+        resume_argv: "codex resume {id}",
+        idle_prompt: "› ",
+        prompt_frame: PromptFrame::Bare,
+        draft: DraftSource::EmptyOnly {
+            placeholder: "Ask Codex to do anything",
+        },
+        turn_end_report: Some("notify agent-turn-complete"),
+        sub_agent_report: None,
+        background_store: "unknown beyond the process tree (app-server daemon outlives the TUI)",
+        watcher_classes: "unobserved: the app-server daemon's children are not classified",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["0.165.0"],
+        quirks: "the app-server daemon survives every TUI exit, including /exit",
+    },
+    LiveUpgradeDeclaration {
+        agent: "grok",
+        resume_argv: "grok --resume {id}",
+        idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Boxed,
+        draft: DraftSource::Screen,
+        turn_end_report: Some("Stop hook"),
+        sub_agent_report: None,
+        background_store: "none beyond the process tree",
+        watcher_classes: "unobserved",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.0.70"],
+        quirks: "a resumed interrupted turn is shown as failed, with committed tool results kept",
+    },
+    LiveUpgradeDeclaration {
+        agent: "opencode",
+        resume_argv: "opencode --session {id}",
+        idle_prompt: "┃",
+        prompt_frame: PromptFrame::BarBlock,
+        draft: DraftSource::Screen,
+        turn_end_report: Some("root session.status idle (AH plugin)"),
+        sub_agent_report: None,
+        background_store: "none beyond the process tree",
+        watcher_classes: "unobserved",
+        observability: Observability {
+            tool_executions: true,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.19.4"],
+        quirks: "the resumed TUI shows the stale tool part with a spinner",
+    },
+    LiveUpgradeDeclaration {
+        agent: "agy",
+        resume_argv: "agy --conversation={id}",
+        idle_prompt: "> ",
+        prompt_frame: PromptFrame::Ruled,
+        draft: DraftSource::Screen,
+        turn_end_report: Some("Stop hook"),
+        sub_agent_report: None,
+        background_store: "none beyond the process tree",
+        watcher_classes: "unobserved",
+        observability: Observability {
+            tool_executions: false,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        // Measured on 1.3.5 on 2026-11-08 (specs/evidence/live-upgrades-lu-m5):
+        // the resume shows the conversation and waits; a mid-turn stop leaves
+        // "Interrupted" and the killed command does not survive, and is not
+        // started again. Tool calls are direct, non-relayed children of agy (no
+        // takeover harness, and a Go binary the shim does not see), so tool
+        // executions stay unobservable.
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.3.5"],
+        quirks: "the conversation store is <id>.db (1.3.5; earlier builds wrote a .pb trajectory). The title request precedes every first turn. run_command requires WaitMsBeforeAsync, toolSummary and toolAction (1.3.5). The SQLite 'disk I/O error: bad address' seen on 2026-11-03 under one lab host's shim did not reproduce on 2026-11-08 (nixos-ci-bare-002, tmpfs, shim 0.6.16).",
+    },
+    LiveUpgradeDeclaration {
+        agent: "amp",
+        resume_argv: "amp threads continue {id}",
+        idle_prompt: "",
+        prompt_frame: PromptFrame::Bare,
+        draft: DraftSource::Screen,
+        turn_end_report: None,
+        sub_agent_report: None,
+        background_store: "unknown",
+        watcher_classes: "unknown",
+        observability: Observability {
+            tool_executions: false,
+            sub_agents: false,
+            watchers: false,
+            background: false,
+            schedules: false,
+            queued_input: false,
+        },
+        resume_behavior: Measured::Unmeasured,
+        tested_versions: &[],
+        quirks: "no turn-finished signal; measurement blocked: the lab mock does not serve amp's thread wire",
+    },
+];
+
+/// The declaration of `agent`, if the spec names it.
+pub fn declaration_for(agent: &str) -> Option<&'static LiveUpgradeDeclaration> {
+    DECLARATIONS.iter().find(|declaration| declaration.agent == agent)
+}
+
+/// The declaration of the agent a launch names with `--agent-software` (the
+/// software name the launcher passes, which is not always the declaration's
+/// name). `None` when the spec names no such agent.
+pub fn declaration_for_software(software: &str) -> Option<&'static LiveUpgradeDeclaration> {
+    let name = match software.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude code" => "claude-code",
+        "codex" => "codex",
+        "grok" => "grok",
+        "opencode" | "open-code" => "opencode",
+        "agy" | "antigravity" | "anti-gravity" => "agy",
+        "amp" => "amp",
+        _ => return None,
+    };
+    declaration_for(name)
+}
+
+impl LiveUpgradeDeclaration {
+    /// The classes a capture may read for this agent: a class the declaration
+    /// does not observe is captured as unobservable.
+    pub fn capture_sources(&self) -> crate::CaptureSources {
+        crate::CaptureSources {
+            background: self.observability.background,
+            watchers: self.observability.watchers,
+            schedules: self.observability.schedules,
+            ui: true,
+            queued_input: self.observability.queued_input,
+        }
+    }
+}

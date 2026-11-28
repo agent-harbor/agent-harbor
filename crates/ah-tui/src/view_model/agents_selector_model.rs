@@ -57,6 +57,7 @@
 use crate::Settings;
 use crate::settings::{KeyboardOperation, KeyboardShortcut};
 use crate::view_model::autocomplete::{AutocompleteAcceptance, InlineAutocomplete};
+use crate::view_model::dashboard_inbox::{CardInboxView, DashboardInbox, InboxSource};
 use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
     CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult, SubmissionState,
@@ -2130,7 +2131,57 @@ impl ViewModel {
                 let task_id_for_sessions = task_id.clone();
                 let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
+                // Self-Hosted-Fleet M14: a Fleet choice naming a connected
+                // server is created on that server by the daemon
+                // (`LaunchTask`), with no local workspace or multiplexer
+                // pane: the session runs on the fleet.
+                let launches_on_fleet =
+                    params.fleet().and_then(ah_core::fleet_target::FleetTarget::parse).is_some();
+
                 tokio::spawn(async move {
+                    if launches_on_fleet {
+                        let launch_result = task_manager_for_events.launch_task(params).await;
+                        match &launch_result {
+                            ah_core::task_manager::TaskLaunchResult::Success {
+                                session_ids,
+                                ..
+                            } => {
+                                debug!("Task launched on the fleet: {:?}", session_ids);
+                                if let Ok(mut task_card) = task_card_for_events.lock() {
+                                    task_card.set_arena_session_ids(session_ids);
+                                    for sid in session_ids {
+                                        task_card.process_task_event_for_session(
+                                            sid,
+                                            SessionEvent::Status {
+                                                status: TaskState::Running,
+                                                ts: chrono::Utc::now(),
+                                            },
+                                            &settings_for_events,
+                                        );
+                                    }
+                                }
+                                let _ = ui_tx.send(Msg::TaskSessionsUpdated {
+                                    task_id: task_id_for_sessions.clone(),
+                                    session_ids: session_ids.clone(),
+                                });
+                            }
+                            ah_core::task_manager::TaskLaunchResult::Failure { error } => {
+                                tracing::warn!(%error, "the fleet launch failed");
+                                if let Ok(mut task_card) = task_card_for_events.lock() {
+                                    task_card.process_task_event_for_session(
+                                        &task_id_for_sessions,
+                                        SessionEvent::Status {
+                                            status: TaskState::Failed,
+                                            ts: chrono::Utc::now(),
+                                        },
+                                        &settings_for_events,
+                                    );
+                                }
+                            }
+                        }
+                        broadcast_dirty_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
                     // M13d (N4d): drive the daemon's `PrepareWorkspace`
                     // RPC ahead of the launcher so the daemon owns the
                     // workspace contract. The returned `cleanup_token`
@@ -4079,6 +4130,237 @@ impl ViewModel {
     }
 }
 
+/// How long the dashboard waits before reading an inbox it could not read,
+/// when nothing on the dashboard changes in the meantime.
+const INBOX_RETRY_AFTER_ERROR: Duration = Duration::from_secs(30);
+
+/// The shortest wait before reading the inbox again at its `nextChangeAt`.
+const INBOX_MIN_REFETCH_DELAY: Duration = Duration::from_secs(1);
+
+/// The server's inbox on the dashboard (`specs/Inbox-Prioritization.md`
+/// § "TUI dashboard", milestone M7). The chips, the live explanation and the
+/// order are in [`crate::view_model::dashboard_inbox`]; this is where the
+/// dashboard reads the inbox, reorders its cards and handles the keys.
+impl ViewModel {
+    /// Read the inbox from `source` for the dashboard's order and chips,
+    /// starting on the next tick.
+    pub fn set_inbox_source(&mut self, source: InboxSource) {
+        self.inbox_source = Some(source);
+        self.inbox_refetch_at = Some(self.inbox_clock.now());
+    }
+
+    /// The clock the inbox's countdowns run on: tests install a manual one
+    /// so a countdown renders the same on every run.
+    pub fn set_inbox_clock(&mut self, clock: Arc<dyn crate::clock::Clock>) {
+        self.inbox_clock = clock;
+    }
+
+    /// Take a fresh inbox from the server: the waiting sessions' cards lead
+    /// in its order, and it is read again at its `nextChangeAt`.
+    pub fn apply_inbox(&mut self, response: ah_rest_api_contract::InboxResponse) {
+        let now = self.inbox_clock.now();
+        let inbox = DashboardInbox::new(response, now);
+        // A `nextChangeAt` already past (a connected server whose clock runs
+        // behind, merged by the daemon) waits a moment rather than reading
+        // back to back.
+        self.inbox_refetch_at =
+            inbox.next_change_in(now).map(|wait| now + wait.max(INBOX_MIN_REFETCH_DELAY));
+        if std::mem::take(&mut self.inbox_stale_in_flight) {
+            self.inbox_refetch_at = Some(now);
+        }
+        self.inbox = Some(inbox);
+        // The card states stay those recorded when the read started: a card
+        // that changed while it was under way is read for again.
+        self.task_list_follow_focus = true;
+        self.rebuild_task_search_filter();
+    }
+
+    /// What `card` shows of its inbox item, when it has one.
+    pub fn card_inbox_view(&self, card: &TaskExecutionViewModel) -> Option<CardInboxView> {
+        let inbox = self.inbox.as_ref()?;
+        let sessions = self.card_session_ids(card);
+        let sessions: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        inbox.card_view(&sessions, self.inbox_clock.now())
+    }
+
+    /// The sessions a card shows: those its launch reported, else the card's
+    /// own id (a card loaded from the server is its session).
+    fn card_session_ids(&self, card: &TaskExecutionViewModel) -> Vec<String> {
+        match self.task_session_ids.get(&card.id) {
+            Some(sessions) if !sessions.is_empty() => sessions.clone(),
+            _ => vec![card.id.clone()],
+        }
+    }
+
+    /// The position of the inbox item of the card at `idx`, if it has one.
+    fn card_inbox_position(&self, idx: usize) -> Option<u32> {
+        let inbox = self.inbox.as_ref()?;
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        let sessions = self.card_session_ids(&card);
+        let sessions: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        inbox.item_for(&sessions).map(|item| item.position)
+    }
+
+    /// The index of the card showing `session_id`.
+    fn card_index_for_session(&self, session_id: &str) -> Option<usize> {
+        self.task_cards.iter().position(|card| {
+            card.lock()
+                .ok()
+                .is_some_and(|card| self.card_session_ids(&card).iter().any(|id| id == session_id))
+        })
+    }
+
+    /// Every card's id and state, to notice a session entering or leaving
+    /// the inbox.
+    fn card_states(&self) -> Vec<(String, TaskState)> {
+        self.task_cards
+            .iter()
+            .filter_map(|card| card.lock().ok().map(|card| (card.id.clone(), card.task.state)))
+            .collect()
+    }
+
+    /// Read the inbox when it is due (at once, after a priority change, at
+    /// `nextChangeAt`) or when a card's state changed. One read at a time.
+    fn pump_inbox(&mut self) {
+        let Some(source) = self.inbox_source.clone() else {
+            return;
+        };
+        if self.inbox_fetch_in_flight {
+            return;
+        }
+        let now = self.inbox_clock.now();
+        let due = self.inbox_refetch_at.is_some_and(|at| at <= now);
+        let states = self.card_states();
+        if !due && states == self.inbox_card_states {
+            return;
+        }
+        // Without a runtime (synchronous test harnesses) nothing is read.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.inbox_fetch_in_flight = true;
+        // Read again after a failure even if nothing changes; a success
+        // replaces this with the response's `nextChangeAt`.
+        self.inbox_refetch_at = Some(now + INBOX_RETRY_AFTER_ERROR);
+        self.inbox_card_states = states;
+        let tx = self.ui_tx.clone();
+        handle.spawn(async move {
+            let _ = tx.send(Msg::InboxLoaded(source.inbox().await));
+        });
+    }
+
+    /// Whether the countdowns on the cards moved to another second since
+    /// they were last drawn, while any is shown: an idle dashboard is
+    /// otherwise not redrawn, and "warm 12m" or "4:40 left" would stand still.
+    fn inbox_countdown_ticked(&mut self) -> bool {
+        let Some(inbox) = self.inbox.as_ref() else {
+            return false;
+        };
+        if !inbox.has_countdown() {
+            return false;
+        }
+        let second = inbox.server_now(self.inbox_clock.now()).timestamp();
+        self.inbox_drawn_second.replace(second) != Some(second)
+    }
+
+    /// The focused card's index and id, when a task card is focused.
+    fn focused_task_card(&self) -> Option<(usize, String)> {
+        let DashboardFocusState::ExistingTask(idx) = self.focus_element else {
+            return None;
+        };
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        Some((idx, card.id.clone()))
+    }
+
+    /// Next: focus the card of the top item of the server's order, excluding
+    /// the focused card's (`specs/Inbox-Prioritization.md` § "Stability"), so
+    /// an item visited before is offered again when it is on top. `false`
+    /// without an inbox.
+    fn inbox_next(&mut self) -> bool {
+        let Some(inbox) = self.inbox.as_ref() else {
+            return false;
+        };
+        let focused = self.focused_task_card();
+        // Only a card the dashboard shows: a search can hide waiting ones.
+        let target = inbox
+            .items()
+            .iter()
+            .filter(|item| item.server.is_none())
+            .filter_map(|item| self.card_index_for_session(&item.session.id))
+            .filter(|idx| self.task_search_filtered_indices.contains(idx))
+            .find(|idx| focused.as_ref().is_none_or(|(focused, _)| focused != idx));
+        match target {
+            Some(idx) => {
+                if let Some((_, id)) = focused {
+                    self.inbox_visited.push(id);
+                }
+                self.change_focus(DashboardFocusState::ExistingTask(idx));
+            }
+            None => self.set_status_message("Nothing else waits for you.".to_string()),
+        }
+        true
+    }
+
+    /// Prev: focus the card Next last moved away from, skipping cards that
+    /// are gone. `false` without an inbox.
+    fn inbox_prev(&mut self) -> bool {
+        if self.inbox.is_none() {
+            return false;
+        }
+        while let Some(id) = self.inbox_visited.pop() {
+            let idx = self
+                .task_cards
+                .iter()
+                .position(|card| card.lock().ok().is_some_and(|card| card.id == id));
+            if let Some(idx) = idx {
+                self.change_focus(DashboardFocusState::ExistingTask(idx));
+                return true;
+            }
+        }
+        self.set_status_message("No earlier item.".to_string());
+        true
+    }
+
+    /// Set the focused card's priority (`PATCH /api/v1/sessions/{id}`): the
+    /// session of its inbox item, else its first session. The order changes
+    /// when the server's does, read once the change is made.
+    fn set_focused_priority(&mut self, level: ah_domain_types::SessionPriority) -> bool {
+        let Some(source) = self.inbox_source.clone() else {
+            return false;
+        };
+        let Some(session_id) = self.focused_priority_target() else {
+            return false;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        self.set_status_message(format!("Setting the priority to {}...", level.as_str()));
+        let tx = self.ui_tx.clone();
+        handle.spawn(async move {
+            let result = source.set_priority(&session_id, level).await;
+            let _ = tx.send(Msg::SessionPriorityChanged {
+                session_id,
+                priority: level,
+                result,
+            });
+        });
+        true
+    }
+
+    /// The session a priority key changes on the focused card.
+    fn focused_priority_target(&self) -> Option<String> {
+        let (idx, _) = self.focused_task_card()?;
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        let sessions = self.card_session_ids(&card);
+        let borrowed: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        self.inbox
+            .as_ref()
+            .and_then(|inbox| inbox.item_for(&borrowed))
+            .map(|item| item.session.id.clone())
+            .or_else(|| sessions.into_iter().next())
+    }
+}
+
 /// Mouse action types for interactive areas
 #[derive(Debug, Clone, PartialEq)]
 pub enum MouseAction {
@@ -4105,6 +4387,8 @@ pub enum MouseAction {
     ArenaKeepLeft(usize),
     ArenaKeepRight(usize),
     OpenSettings,
+    /// The "Limits" header button: open the account limits page (AL43).
+    OpenAccountLimits,
     EditFilter(FilterControl),
     Footer(FooterAction),
     AutocompleteSelect(usize),
@@ -4266,6 +4550,15 @@ pub enum Msg {
     /// of individual key events. This allows efficient bulk text insertion and
     /// avoids paste-induced command execution in the textarea.
     Paste(String),
+    /// The server's inbox, read for the dashboard's order and chips
+    /// (`specs/Inbox-Prioritization.md` § "TUI dashboard").
+    InboxLoaded(Result<ah_rest_api_contract::InboxResponse, String>),
+    /// A priority key's `PATCH /api/v1/sessions/{id}` completed.
+    SessionPriorityChanged {
+        session_id: String,
+        priority: ah_domain_types::SessionPriority,
+        result: Result<(), String>,
+    },
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
@@ -4717,6 +5010,11 @@ pub struct ViewModel {
     /// from the broadcast channel would not trigger a redraw until the next
     /// user interaction.
     broadcast_events_dirty: Arc<AtomicBool>,
+    /// The launch options' Fleet choices (Self-Hosted-Fleet M14,
+    /// `ah_core::fleet_target`): `default` (this machine), then each
+    /// connected server of the daemon and each of its executors. Read from the
+    /// task manager when the dashboard loads.
+    pub fleet_choices: Vec<String>,
 
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
@@ -4729,6 +5027,44 @@ pub struct ViewModel {
     /// dashboard header action or the SessionViewer
     /// `OpenAnalyticsForSession` deep-link, and dismissed with `Esc`.
     pub analytics_screen: Option<crate::view_model::AnalyticsViewModel>,
+
+    /// Where the account limits page reads (milestone AL43): set by the
+    /// dashboard's caller when the device has a limits source (`ah tui`
+    /// always has one: the hub, or the local copy with no hub configured).
+    /// `None` shows no "Limits" button and leaves `keys:open-account-limits`
+    /// unbound.
+    pub account_limits_source: Option<crate::account_limits::page::AccountLimitsSource>,
+
+    /// Where the dashboard reads the server's inbox and changes a session's
+    /// priority (Inbox-Prioritization M7). `None` keeps the dashboard's own
+    /// order and shows no inbox chips.
+    pub inbox_source: Option<crate::view_model::dashboard_inbox::InboxSource>,
+    /// The last inbox the server sent.
+    pub inbox: Option<crate::view_model::dashboard_inbox::DashboardInbox>,
+    /// The clock the inbox's countdowns run on (a manual one in tests).
+    inbox_clock: Arc<dyn crate::clock::Clock>,
+    /// A read of the inbox is under way.
+    inbox_fetch_in_flight: bool,
+    /// When to read the inbox again: at once, after a priority change, or at
+    /// the response's `nextChangeAt`.
+    inbox_refetch_at: Option<Instant>,
+    /// The cards' states at the last read. A card whose state changed may
+    /// have entered or left the inbox, so the dashboard reads it again then
+    /// instead of polling.
+    inbox_card_states: Vec<(String, TaskState)>,
+    /// The sessions Next moved away from, most recent last, for Prev.
+    inbox_visited: Vec<String>,
+    /// The order may have changed after the read under way was answered (a
+    /// priority change landed meanwhile): read again as soon as it returns.
+    inbox_stale_in_flight: bool,
+    /// The server second the countdowns were last drawn at, to redraw them
+    /// once a second while one is shown.
+    inbox_drawn_second: Option<i64>,
+
+    /// The account limits page, when open: rendered full-screen over the
+    /// dashboard by `crate::view::render`, closed with
+    /// `keys:dismiss-overlay`.
+    pub account_limits_page: Option<crate::account_limits::AccountLimitsPage>,
 }
 
 impl ViewModel {
@@ -4792,6 +5128,72 @@ impl ViewModel {
             }
             _ => true, // swallow other keys while the screen is captured
         }
+    }
+
+    // ---------------------------------------------------------------
+    // Account limits page (milestone AL43; `specs/Account-Limits-Dashboard.md`
+    // § "TUI limits page"): the "Limits" header button and
+    // `keys:open-account-limits` open it, `keys:dismiss-overlay` closes it.
+    // ---------------------------------------------------------------
+
+    /// Give the dashboard its account limits source, which shows the
+    /// "Limits" header button and binds `keys:open-account-limits`.
+    pub fn set_account_limits_source(
+        &mut self,
+        source: crate::account_limits::page::AccountLimitsSource,
+    ) {
+        self.account_limits_source = Some(source);
+        self.needs_redraw = true;
+    }
+
+    /// Whether the dashboard can open the limits page (it has a source).
+    pub fn account_limits_available(&self) -> bool {
+        self.account_limits_source.is_some()
+    }
+
+    /// Open the limits page full-screen over the dashboard; it starts
+    /// reading at once. `false` when the dashboard has no source.
+    pub fn open_account_limits(&mut self) -> bool {
+        let Some(source) = self.account_limits_source.as_ref() else {
+            return false;
+        };
+        self.account_limits_page = Some(source.open());
+        self.exit_confirmation_armed = false;
+        self.needs_redraw = true;
+        self.needs_full_clear = true;
+        true
+    }
+
+    /// Close the limits page (its feed stops) and return to the task feed.
+    pub fn close_account_limits(&mut self) {
+        if self.account_limits_page.take().is_some() {
+            self.needs_redraw = true;
+            self.needs_full_clear = true;
+        }
+    }
+
+    /// Whether the limits page is open.
+    pub fn account_limits_open(&self) -> bool {
+        self.account_limits_page.is_some()
+    }
+
+    /// Handle `key` while the limits page is open: the page captures every
+    /// key, and `keys:dismiss-overlay` closes it. `false` when it is closed.
+    pub fn handle_account_limits_key(&mut self, key: &KeyEvent) -> bool {
+        let Some(page) = self.account_limits_page.as_mut() else {
+            return false;
+        };
+        match page.handle_key(key, &self.settings) {
+            crate::account_limits::page::PageKey::Close => self.close_account_limits(),
+            crate::account_limits::page::PageKey::Handled => self.needs_redraw = true,
+        }
+        true
+    }
+
+    /// Apply what the open page's feed sent and follow the clock (the
+    /// dashboard's tick calls it). `true` when the page must be redrawn.
+    pub fn pump_account_limits(&mut self) -> bool {
+        self.account_limits_page.as_mut().is_some_and(|page| page.pump())
     }
 
     /// Consume a [`crate::view_model::session_viewer_model::SessionViewerNavIntent`]
@@ -5324,10 +5726,22 @@ impl ViewModel {
             needs_full_clear: false,
             task_events_dirty: false,
             broadcast_events_dirty: Arc::new(AtomicBool::new(false)),
+            fleet_choices: vec![ah_core::fleet_target::LOCAL_FLEET_CHOICE.to_string()],
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
             analytics_screen: None,
+            account_limits_source: None,
+            account_limits_page: None,
+            inbox_source: None,
+            inbox: None,
+            inbox_clock: Arc::new(crate::clock::SystemClock),
+            inbox_fetch_in_flight: false,
+            inbox_refetch_at: None,
+            inbox_card_states: Vec::new(),
+            inbox_visited: Vec::new(),
+            inbox_stale_in_flight: false,
+            inbox_drawn_second: None,
         };
 
         for card in &mut viewmodel.draft_cards {
@@ -5572,11 +5986,47 @@ impl ViewModel {
                 // Handle periodic updates (activity simulation, etc.)
                 let had_activity_changes = self.update_active_task_activities();
                 let autocomplete_changed = self.autocomplete.tick();
+                // AL43: the limits page's feed and its one-second clock.
+                let account_limits_changed = self.pump_account_limits();
+                self.pump_inbox();
+                let inbox_countdown_changed = self.inbox_countdown_ticked();
 
-                if had_activity_changes || autocomplete_changed {
+                if had_activity_changes
+                    || autocomplete_changed
+                    || account_limits_changed
+                    || inbox_countdown_changed
+                {
                     self.needs_redraw = true;
                 }
             }
+            Msg::InboxLoaded(result) => {
+                self.inbox_fetch_in_flight = false;
+                match result {
+                    Ok(response) => self.apply_inbox(response),
+                    // The dashboard keeps the last order it had, and reads
+                    // again on the next change or after
+                    // `INBOX_RETRY_AFTER_ERROR`.
+                    Err(error) => tracing::debug!(%error, "the inbox could not be read"),
+                }
+            }
+            Msg::SessionPriorityChanged {
+                session_id,
+                priority,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.set_status_message(format!("Priority set to {}", priority.as_str()));
+                    // A read already under way may predate the change.
+                    if self.inbox_fetch_in_flight {
+                        self.inbox_stale_in_flight = true;
+                    }
+                    self.inbox_refetch_at = Some(self.inbox_clock.now());
+                }
+                Err(error) => self.set_error_message(format!(
+                    "The priority of session {session_id} could not be set to {}: {error}",
+                    priority.as_str()
+                )),
+            },
             Msg::Quit => {
                 // Application is quitting, no state changes needed
             }
@@ -6312,11 +6762,19 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    // Index 27 is "Fleet"
+                                    // Index 27 is "Fleet": this machine, or a
+                                    // connected server (and one of its
+                                    // executors) the daemon creates the task
+                                    // on (Self-Hosted-Fleet M14).
                                     27 => {
+                                        let options = self.fleet_choices.clone();
+                                        let selected_index = options
+                                            .iter()
+                                            .position(|choice| *choice == view_model.config.fleet)
+                                            .unwrap_or(0);
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
-                                            options: vec!["default".to_string()], // TODO: add actual fleet options
-                                            selected_index: 0,
+                                            options,
+                                            selected_index,
                                             option_index: view_model.selected_option_index,
                                         });
                                         self.exit_confirmation_armed = false;
@@ -6768,6 +7226,17 @@ impl ViewModel {
 
         trace!("handle_key_event: received key event: {:?}", key);
 
+        // AL43: the open limits page captures every key; `keys:open-account-limits`
+        // opens it from any focus (its default, F7, types nothing in a draft).
+        if self.handle_account_limits_key(&key) {
+            return true;
+        }
+        if self.account_limits_available()
+            && self.settings.keymap().matches(KeyboardOperation::OpenAccountLimits, &key)
+        {
+            return self.open_account_limits();
+        }
+
         // NOTE: Ctrl+J → Shift+Enter normalization is handled centrally by
         // InputState::preprocess_key_event() in the dashboard event loop,
         // so `key` already has the correct code/modifiers by the time it arrives here.
@@ -6861,6 +7330,26 @@ impl ViewModel {
         {
             if let DashboardFocusState::ExistingTask(task_index) = self.focus_element {
                 if self.open_task_info_for_index(task_index) {
+                    return true;
+                }
+            }
+        }
+
+        // The inbox keys (`specs/Inbox-Prioritization.md` § "TUI dashboard"):
+        // `]` Next and `[` Prev when no text field has focus, and `1`–`4` set
+        // the focused card's priority, `urgent` to `low`.
+        if self.modal_state == ModalState::None
+            && key.modifiers.is_empty()
+            && !self.is_draft_textarea_focused()
+        {
+            if let KeyCode::Char(ch) = key.code {
+                let handled = match ch {
+                    ']' => self.inbox_next(),
+                    '[' => self.inbox_prev(),
+                    _ => crate::view_model::dashboard_inbox::priority_for_key(ch)
+                        .is_some_and(|level| self.set_focused_priority(level)),
+                };
+                if handled {
                     return true;
                 }
             }
@@ -7037,6 +7526,13 @@ impl ViewModel {
 
                                     settings_state.has_unsaved_changes = false;
 
+                                    // Values a pin kept out of the file: keep the
+                                    // dialog open on its notice naming each pin.
+                                    if !settings_state.unsaved_pinned.is_empty() {
+                                        self.needs_redraw = true;
+                                        return true;
+                                    }
+
                                     // Close modal and restore focus to draft description
                                     self.close_modal(false);
                                     if !self.draft_cards.is_empty() {
@@ -7130,6 +7626,13 @@ impl ViewModel {
                         }
 
                         settings_state.has_unsaved_changes = false;
+
+                        // Values a pin kept out of the file: keep the dialog
+                        // open on its notice naming each pin.
+                        if !settings_state.unsaved_pinned.is_empty() {
+                            self.needs_redraw = true;
+                            return true;
+                        }
 
                         // Close modal and restore focus to draft description
                         self.close_modal(false);
@@ -10328,6 +10831,9 @@ impl ViewModel {
                 self.open_modal(ModalState::Settings);
                 self.needs_redraw = true;
             }
+            MouseAction::OpenAccountLimits => {
+                self.open_account_limits();
+            }
             MouseAction::OpenTaskInfo(task_index) => {
                 // Ensure focus reflects the clicked task, then open the
                 // read-only Task Info modal for that card. The open helper
@@ -10594,11 +11100,14 @@ impl ViewModel {
                 }
             }
             MouseAction::SettingsSave => {
-                if let Some(settings_dialog) = &self.settings_dialog {
+                if let Some(settings_dialog) = self.settings_dialog.as_mut() {
                     // TODO: Actually save the settings
                     let _result = settings_dialog.save_to_scope(&self.settings);
-                    // Close the settings dialog
-                    let _ = self.handle_dismiss_overlay();
+                    // Close the settings dialog, unless a pin kept values out of
+                    // the file: then it stays open on its notice naming each pin.
+                    if settings_dialog.unsaved_pinned.is_empty() {
+                        let _ = self.handle_dismiss_overlay();
+                    }
                 }
             }
             MouseAction::SettingsCancel => {
@@ -10757,6 +11266,17 @@ impl ViewModel {
                     }
                 })
                 .collect();
+        }
+        // The waiting sessions lead, in the server's order. Only the shown
+        // order changes: the cards and the focus keep their indices, so the
+        // card being read stays focused wherever it moves.
+        if self.inbox.is_some() {
+            let positions: Vec<Option<u32>> =
+                (0..self.task_cards.len()).map(|idx| self.card_inbox_position(idx)).collect();
+            crate::view_model::dashboard_inbox::inbox_order(
+                &mut self.task_search_filtered_indices,
+                |idx| positions.get(idx).copied().flatten(),
+            );
         }
 
         let focus_index = match self.focus_element {
@@ -11625,6 +12145,14 @@ impl ViewModel {
 
     /// Load initial tasks from the TaskManager
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
+        // Self-Hosted-Fleet M14: the Fleet choices the launch options offer.
+        let mut fleet_choices = self.task_manager.fleet_target_choices().await;
+        if fleet_choices.first().map(String::as_str)
+            != Some(ah_core::fleet_target::LOCAL_FLEET_CHOICE)
+        {
+            fleet_choices.insert(0, ah_core::fleet_target::LOCAL_FLEET_CHOICE.to_string());
+        }
+        self.fleet_choices = fleet_choices;
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;
 
         // Get set of known repository IDs from catalog for missing repo detection
@@ -11657,7 +12185,7 @@ impl ViewModel {
                                 software: AgentSoftware::Claude,
                                 version: "latest".to_string(),
                             },
-                            // Resolve native configuration before the shared policy at launch.
+                            // "default": the agent chooses its own model (specs/Model-Selection.md).
                             model: "default".to_string(),
                             count: 1,
                             settings: std::collections::HashMap::new(),

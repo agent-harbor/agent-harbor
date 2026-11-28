@@ -15,7 +15,10 @@
 //! parser with the narrowing rules from the spec.  The top-level
 //! [`next_fire`] / [`preview_fires`] functions dispatch on
 //! [`ah_domain_types::scheduled_task::ScheduleTrigger`] and convert
-//! between the configured IANA timezone and UTC.
+//! between the configured IANA timezone and UTC. A scheduled task's own
+//! fires — anchored at its creation and jittered per task — come from
+//! [`next_fire_for_task`] / [`scheduled_next_fire_at`], which every
+//! `next_fire_at` write uses.
 //!
 //! # Crate-dep choices (see milestone S.3 §Deliverables)
 //!
@@ -42,4 +45,9 @@ pub mod rrule;
 pub use error::{ParseError, ScheduleError};
 pub use jitter::apply_jitter;
 pub use natural::parse_natural;
-pub use next_fire::{next_fire, preview_fires, preview_fires_until, preview_fires_until_cap};
+pub use next_fire::{
+    DEFAULT_JITTER_CAP_SECS, FireOwner, base_next_fire, check_jitter, next_fire,
+    next_fire_for_owner, next_fire_for_task, preview_fires, preview_fires_for_task,
+    preview_fires_for_task_until, preview_fires_until, preview_fires_until_cap,
+    scheduled_next_fire_at,
+};

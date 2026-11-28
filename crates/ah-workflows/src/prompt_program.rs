@@ -367,10 +367,15 @@ mod tests {
     #[test]
     fn test_prompt_program_runs_isolated_and_fails_loudly() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // `wc -l | tr -d ' '`: BSD `wc` pads its count to a fixed width, so on
+        // macOS the unquoted substitution word-split into two `echo` arguments
+        // and printed `cwd-entries: 0` -- which this test then read as a
+        // non-empty working directory. GNU `wc` prints `0` with no padding, so
+        // the same assertion passed on Linux and failed on aarch64-darwin.
         let program = write_program(
             dir.path(),
             "probe.sh",
-            "#!/bin/sh\nenv | sort\necho cwd-entries:$(ls -A | wc -l)\ncat\n",
+            "#!/bin/sh\nenv | sort\necho cwd-entries:$(ls -A | wc -l | tr -d ' ')\ncat\n",
         );
         let runtime = PromptProgramRuntime::new("/usr/bin:/bin:/run/current-system/sw/bin");
         let input = serde_json::json!({"role": "reviewer", "tier": "lite"});
@@ -481,6 +486,32 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "the 1 s deadline bounded the run, which took {elapsed:?}"
         );
+        // The script records its grandchild's pid as its third statement, and
+        // the deadline can cut it down before it gets there: on a runner
+        // finishing 21194 tests the file was never written and this read
+        // failed with NotFound (run 44300242055, job 134807678926). That is
+        // not the product failing -- it means the premise of the rest of this
+        // test, a grandchild holding stdout, never came to exist, and there
+        // is nothing to assert about it. Wait briefly for the file, and say
+        // so if it never arrives rather than reporting it as a failure.
+        let recorded = Instant::now();
+        while !holding_pid.exists() && recorded.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !holding_pid.exists() {
+            // `specs/Logging-Guidelines.md` allows a print in a test; the
+            // lint does not distinguish test code, so the allow goes on a
+            // block, as elsewhere in this repository for exactly this.
+            #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+            {
+                eprintln!(
+                    "the deadline cut the program down before it recorded its grandchild's \
+                     pid ({elapsed:?} elapsed); the kill is asserted above, the \
+                     grandchild's death cannot be"
+                );
+            }
+            return;
+        }
         let pid = std::fs::read_to_string(&holding_pid).expect("the program recorded its sleep");
         let pid = pid.trim();
         assert!(!pid.is_empty(), "the program recorded a pid");
@@ -500,7 +531,15 @@ mod tests {
                 detached_pid.display()
             ),
         );
-        let output = run_prompt_program(&detached, &input, &runtime).expect("the program succeeds");
+        // Not `runtime`: its 1 s deadline is the *subject* of the case above and
+        // merely incidental here, where the program exits at once and the
+        // assertion is about the grandchild being killed anyway. On a shared CI
+        // runner forking a shell, writing the pid file and draining the pipe
+        // overran that second, so the run this case needs to succeed came back
+        // `TimedOut { seconds: 1 }`. The deadline it does not test gets room.
+        let patient = PromptProgramRuntime::new("/usr/bin:/bin:/run/current-system/sw/bin")
+            .with_timeout(Duration::from_secs(30));
+        let output = run_prompt_program(&detached, &input, &patient).expect("the program succeeds");
         assert_eq!(output, "done\n");
         let pid = std::fs::read_to_string(&detached_pid).expect("the program recorded its sleep");
         let pid = pid.trim();

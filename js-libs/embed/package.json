@@ -29,7 +29,7 @@
     "sdk"
   ],
   "author": "Schelling Point Labs Inc",
-  "license": "AGPL-3.0-only",
+  "license": "Apache-2.0",
   "dependencies": {
     "@agent-harbor/embed-protocol": "workspace:*"
   },

@@ -35,7 +35,8 @@ impl GeminiAgent {
         // matrix pins a specific installed build this way, exactly like
         // claude/codex/opencode/goose/grok). Only when nothing is resolved do we
         // fall back to a plain `gemini` PATH lookup.
-        let resolved = binary_resolver::resolve_preferred_binary("gemini", "AH_GEMINI_BINARY");
+        let resolved =
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Gemini);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("gemini")
                 .ok()

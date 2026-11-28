@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from typing import Callable
@@ -28,9 +29,9 @@ OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "291e140e266009d3ece3acca52dc28b31d1ca2ba"
-PLATFORM_NAR = "sha256-iMdNhW2i8KgGmnk2c7QucBG/YraLM/PMDx5P5vGRbns="
-PLATFORM_LAST_MODIFIED = 1793010992
+PLATFORM_REV = "14112e585887fcb08c76d128ace1bcee12a15de2"
+PLATFORM_NAR = "sha256-oGbMI1vOJBLNeGAaMdGwxfJJsc/7OoQEj5Qedd0tQrQ="
+PLATFORM_LAST_MODIFIED = 1794149598
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
@@ -631,11 +632,28 @@ def validate_source_identity() -> None:
         1,
         "platform Cargo.lock",
     )
-    require_count(
+    # The hash lives in `gitDeps`, beside the revision it was computed for,
+    # and `gitDepHashes` projects it out after checking that revision against
+    # Cargo.lock (nix/packages.nix). Reading the pair together is the point: a
+    # fixed-output derivation is named by its hash, so a stale hash left behind
+    # by a lock bump builds the previous source wherever that path is already
+    # in a store or a binary cache, and reports nothing.
+    sqlx_entry = re.search(
+        r'"sqlx-core-0\.8\.0" = \{\s*rev = "(?P<rev>[0-9a-f]{40})";'
+        r'\s*hash = "(?P<hash>[^"]+)";\s*\};',
         PACKAGES_NIX.read_text(encoding="utf-8"),
-        f'"sqlx-core-0.8.0" = "{SQLX_FOD}";',
-        1,
-        "Nix SQLx fixed-output hash",
+    )
+    require(
+        sqlx_entry is not None,
+        "Nix SQLx git dependency must declare a revision beside its output hash",
+    )
+    require(
+        sqlx_entry.group("rev") == SQLX_REV,
+        "Nix SQLx git dependency revision does not match the locked revision",
+    )
+    require(
+        sqlx_entry.group("hash") == SQLX_FOD,
+        "Nix SQLx fixed-output hash changed",
     )
 
 

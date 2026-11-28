@@ -104,11 +104,17 @@ fn spawn(exec: &Exec) -> Result<(Reaper, Started, [OwnedFd; 3]), String> {
 /// specs/Plugin-Framework.md makes a `hidepid` `/proc` decisive: the listing
 /// is always partial, "and a partial walk proves nothing, so ... behind a
 /// restricted `/proc`, a kill is never confirmed and a retirement is reported
-/// clean only by the subreaper's 'no child left' proof". The Linux CI runners
-/// mount `/proc` with `hidepid=invisible`, so the confirmed answers below are
+/// clean only by the subreaper's 'no child left' proof". Some Linux CI
+/// runners mount `/proc` that way, so the confirmed answers below are
 /// unreachable there and the degraded ones are the contract. Assert whichever
 /// the host can give, the way the containment tests branch on
 /// `TreeContainment` rather than assuming one platform.
+///
+/// The x86_64-linux pool is mixed, not uniform: `nixos-ci-bare-001`
+/// restricts `/proc`, while the bare-metal `gpu-server-001` runners prove a
+/// tree dead (`a provable /proc: true` in their own logs). Both answers are
+/// therefore reachable under one label set, and this branch is what makes the
+/// assertions portable rather than a concession to one host.
 fn provable() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -304,21 +310,26 @@ fn kill_is_acknowledged_kills_the_tree_and_reports_the_root_exit() {
             );
             // A killed process that is still an unreaped zombie of the reaper
             // (the root) has exited: the acknowledgement does not wait out
-            // the reaper's 2 s settle bound for it. (Generous for a loaded
-            // machine: `sh` and `sleep` exit within milliseconds.)
+            // the reaper's settle bound for it. `SETTLE` is therefore the
+            // bound, and the assertion says exactly what the shortcut claims
+            // -- the confirmation beat the deadline it would otherwise have
+            // run to. It is not a claim about how fast this host is: the
+            // walk's own confirmation measured 1.988 s on a 24-core Linux
+            // runner carrying the whole suite, against a flat 1.5 s bound
+            // that had nothing to do with the behaviour under test.
             //
             // That shortcut is the provable host's. Behind a restricted
             // `/proc` there is none: `kill_and_confirm` loops until its
             // deadline because `verify_dead` can never succeed there --
             // "the walk's listing is never complete, so the answer is always
             // 'unconfirmed', even when every member is in fact killed" -- so
-            // the acknowledgement necessarily costs the whole settle bound.
-            // Measured on the Linux runners at 2.004 s against a 1.5 s bound.
-            // Budget that case from SETTLE itself rather than dropping the
-            // assertion, so a reaper that hangs, or that settles more than
-            // once, still fails here.
+            // the acknowledgement necessarily costs the whole settle bound
+            // (measured at 2.004 s when SETTLE was 1.5 s). Budget that case
+            // from SETTLE plus slack rather than dropping the assertion, so a
+            // reaper that hangs, or that settles more than once, still fails
+            // here.
             let bound = if provable() {
-                Duration::from_millis(1500)
+                SETTLE
             } else {
                 SETTLE + Duration::from_millis(1500)
             };
@@ -749,8 +760,11 @@ fn an_abandoned_reaper_that_exits_late_is_still_reaped() {
     logged(
         "an_abandoned_reaper_that_exits_late_is_still_reaped",
         |log| {
+            // Ten seconds, not one: the assertion below distinguishes "the
+            // bounded wait gave up" from "it waited the child out", and both
+            // sides of that distinction need slack on a loaded host.
             let slow = std::process::Command::new("/bin/sh")
-                .args(["-c", "sleep 1"])
+                .args(["-c", "sleep 10"])
                 .spawn()
                 .map_err(|e| e.to_string())?;
             let pid = libc::pid_t::try_from(slow.id()).map_err(|e| e.to_string())?;
@@ -767,7 +781,7 @@ fn an_abandoned_reaper_that_exits_late_is_still_reaped() {
             ));
             ensure!(
                 log,
-                pending && gave_up_after < Duration::from_millis(900),
+                pending && gave_up_after < Duration::from_secs(5),
                 "the bounded wait did not give up on a reaper still running"
             );
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -1012,9 +1026,25 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
     logged(
         "exited_adopted_orphans_are_reaped_while_the_tree_lives",
         |log| {
-            // Five double-forked, short-lived orphans, then a long-lived root.
-            let script = "for i in 1 2 3 4 5; do (sleep 0.3 &); done; exec sleep 600";
-            let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", script])?;
+            // Five double-forked orphans, then a long-lived root. The orphans
+            // wait for a file this test creates rather than for a fixed
+            // 0.3 s, because the first wait below has to SEE them alive: with
+            // `(sleep 0.3 &)` they were gone before the first pass on the
+            // x86_64-linux shard of 18a942fc43 and the test died at its own
+            // 60 s on `the orphans were adopted` with nothing to observe
+            // (run 44844931917, job 136662967469). A longer wait cannot help
+            // a fixture that has already exited, so the release is ordered
+            // instead: adoption is observed first, then `release` appears,
+            // then they exit and the reaper gets its work.
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let release = scratch.path().join("release");
+            let script = format!(
+                "for i in 1 2 3 4 5; do \
+                   ( while [ ! -e {release} ]; do sleep 0.01; done & ); \
+                 done; exec sleep 600",
+                release = release.display()
+            );
+            let (_image, exec) = exec_of(Path::new("/bin/sh"), &["-c", &script])?;
             let (reaper, started, _owner) = spawn(&exec)?;
             ensure!(
                 log,
@@ -1033,7 +1063,9 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
             wait_until("the orphans were adopted", log, || {
                 walker.descendants(parent).len() > 1
             })?;
-            // ...then they have come and gone: only the root is left.
+            // ...then they are released, and have come and gone: only the
+            // root is left.
+            std::fs::write(&release, b"go").map_err(|e| e.to_string())?;
             let mut children = Vec::new();
             wait_until("only the root is left below the reaper", log, || {
                 children = walker
@@ -1047,7 +1079,9 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
             })?;
             log.line(format!("children of the reaper: {children:?}"));
             // An exited orphan is a zombie until reaped; the reaper reaps every
-            // 20 ms, so allow a few seconds and require none to be left.
+            // 20 ms. The wait is for "did it reap at all", not for how soon, so
+            // it is generous: a host carrying the whole suite can leave a
+            // 20 ms ticker unscheduled for seconds at a time.
             let zombie_children = || -> usize {
                 std::fs::read_dir("/proc")
                     .map(|entries| {
@@ -1062,7 +1096,7 @@ fn exited_adopted_orphans_are_reaped_while_the_tree_lives() {
                     })
                     .unwrap_or(usize::MAX)
             };
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut zombies = zombie_children();
             while zombies != 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
@@ -1560,7 +1594,9 @@ fn a_killed_reaper_takes_the_root_with_it() {
 /// exited — not merely the root: here a grandchild holding 1.5 GiB takes a
 /// while to exit after `SIGKILL` (the kernel frees every page), while the
 /// root (`sleep`) is gone at once. Right at the confirmation neither may
-/// still run.
+/// still run. A kill the reaper could not prove dead inside
+/// [`serve::SETTLE`] answers `Unconfirmed` instead, which is a report and not
+/// a leak -- retirement leaves nothing of the tree either way.
 #[test]
 fn a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone() {
     logged(
@@ -1601,15 +1637,41 @@ fn a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone() {
             reap(&reaper, log)?;
             ensure!(
                 log,
-                (killed == KillAck::Confirmed) == provable(),
-                "the kill answered {killed:?} on a host whose /proc is provable: {}",
-                provable()
+                killed != KillAck::NoAnswer,
+                "the reaper did not answer the kill"
             );
+            // The direction that matters, and the one a defect would break:
+            // the reaper may call a kill confirmed only once nothing it
+            // signalled is alive.
+            if killed == KillAck::Confirmed {
+                ensure!(
+                    log,
+                    running.is_empty(),
+                    "{running:?} still ran when the kill was acknowledged"
+                );
+            }
             ensure!(
                 log,
-                running.is_empty(),
-                "{running:?} still ran when the kill was acknowledged"
+                provable() || killed == KillAck::Unconfirmed,
+                "the kill answered {killed:?} where /proc cannot prove a tree dead"
             );
+            // CAREFUL: the other direction -- that a provable host always
+            // answers `Confirmed` here -- is NOT asserted, and that is not an
+            // oversight. `serve::SETTLE` gives the reaper 2s to prove the tree
+            // dead, deliberately well under the owner's 5s command timeout,
+            // while this fixture's grandchild holds 1.5 GiB that the kernel
+            // must free before the process disappears. How long that takes is
+            // the host's business, not the reaper's: on 2026-11-17's
+            // `Rust tests | x86_64-linux` (run 44090513974, job 134106945951,
+            // gpu-server-002 carrying the whole 22147-test suite) it ran past
+            // the settle window and the reaper answered `Unconfirmed` while
+            // pid 3060551 was still exiting -- the honest answer, and the test
+            // failed on `(killed == Confirmed) == provable()`. An unconfirmed
+            // kill is a report, not a leak, so what the test owes the reader
+            // is that the tree is gone afterwards either way.
+            wait_until("every member of the tree is gone", log, || {
+                !tree.iter().any(|(pid, start)| same_alive(*pid, *start))
+            })?;
             Ok(())
         },
     );
@@ -1930,6 +1992,12 @@ fn a_reaper_hanging_up_mid_plan_never_kills_the_owner_with_sigpipe() {
             status.is_some_and(|status| status.success()),
             "the owner process failed: {status:?}"
         );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
+        );
         Ok(())
     });
 }
@@ -2060,6 +2128,12 @@ fn a_kill_is_confirmed_only_when_the_tree_is_proven_dead() {
             log,
             status.is_some_and(|status| status.success()),
             "the reaper stand-in failed: {status:?}"
+        );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
         );
         Ok(())
     });
@@ -2383,6 +2457,12 @@ fn a_retirement_is_reported_clean_only_when_the_tree_is_proven_dead() {
             log,
             status.is_some_and(|status| status.success()),
             "the reaper stand-in failed: {status:?}"
+        );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
         );
         Ok(())
     });

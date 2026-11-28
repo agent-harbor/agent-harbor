@@ -307,6 +307,7 @@ async fn admission_control_sheds_before_db_exhaustion() {
             shard_id: Some(sid.clone()),
             region: None,
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();

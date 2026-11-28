@@ -1,0 +1,51 @@
+#+TITLE: The passthrough Claude Code recorder does not exit within 15 s of its agent in the stop-hook test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor =needs-input-classifier= (97b95eaa3 and the NI-M3 commits on top), Linux x86_64 (NixOS), a host under heavy load (load average about 120); the test's private stand-in daemon
+  :area: crates/ah-tui/src/record.rs (the passthrough recorder's shutdown), crates/ah-cli/tests/direct_session_activity.rs
+  :related: [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M3 hand-off (2026-11-08)]]
+  :END:
+
+* Observed
+
+  =direct_session_activity::passthrough_claude_stop_hook_projects_awaiting_input_into_session_show=
+  passes its =awaiting_input= checks (both the park and the release reach
+  =ah session show --json=), then tells the stand-in agent to exit and waits
+  15 s for the =ah agent record= passthrough recorder to exit. The wait
+  elapses (=Elapsed(())= at the =child.wait()= timeout) in every run on this
+  branch: the test fails after 25 to 29 s.
+
+  Run once with the recorder's exit-state publish (the =Signal::AgentExited=
+  block added in 97b95eaa3, "exit activity state") disabled, it fails the
+  same way, so that publish does not cause it.
+
+  On =origin/agents= (780aed560) the test fails earlier: the stand-in reads
+  its hooks only from =--settings=, which no longer carries them, so
+  =awaiting_input= never turns true and the exit wait is never reached.
+  97b95eaa3 fixed the stand-in, which exposed the exit wait. Whether the
+  recorder exited within 15 s before the hooks moved out of =--settings= was
+  not checked.
+
+* Expected
+
+  The test expects the recorder to exit within 15 s of its agent. The
+  passthrough recorder's shutdown already waits up to 10 s + 12 s + 5 s + 5 s
+  for its bridge, its session-file watcher and its forwarders, so the bound
+  the test sets and the bound the recorder allows itself disagree; one of
+  them is wrong.
+
+* Not verified
+
+  - Which of the shutdown waits takes the time (the test log does not carry
+    the recorder's own log).
+  - Whether the host's load alone explains it.
+
+* Possible directions
+
+  - Give the test the recorder's log (=AH_LOG_FILE= beside the test log, as
+    the NI-M3 scenario test does) and time each shutdown wait.
+  - Decide the recorder's bound on exit after its agent and make the test
+    and the recorder agree on it.

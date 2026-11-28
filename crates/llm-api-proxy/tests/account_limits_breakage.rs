@@ -453,6 +453,7 @@ async fn test_al26_a_prepared_session_reports_breakage_over_the_outbox_route() {
                         base_url: "http://127.0.0.1:9".into(),
                         headers: std::collections::HashMap::new(),
                         auth_mode: Default::default(),
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: vec![],
@@ -560,6 +561,7 @@ async fn test_al26_a_prepared_session_reports_nothing_once_the_launch_token_is_r
                         base_url: "http://127.0.0.1:9".into(),
                         headers: std::collections::HashMap::new(),
                         auth_mode: Default::default(),
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: vec![],
@@ -646,8 +648,8 @@ async fn test_al27_a_reshaped_reset_member_reports_its_own_drift_and_keeps_the_w
         .expect("the limits still read");
     assert_eq!(
         observations.len(),
-        2,
-        "the two windows, no banked-reset row"
+        3,
+        "the two windows and the 5-hour-limit marker (AL48), no banked-reset row"
     );
     recorder.record_usage_body("work-a", UsageEndpoint::AnthropicOauthUsage, None, &body);
     posted(&reporter, 1).await;

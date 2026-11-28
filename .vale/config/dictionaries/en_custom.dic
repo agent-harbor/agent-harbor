@@ -1,4 +1,4 @@
-3545
+3717
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -7,6 +7,7 @@ ACCESSDENIED
 ACPI
 ACPs
 ADDFD
+AFID
 AHBD
 AHPH
 AHRC
@@ -24,12 +25,15 @@ APFSX
 APISID
 APIs
 APKINDEX
+APPDIR
+APPIMAGELAUNCHER
 ASAN
 ASKPASS
 ASVS
 AUMID
 AUTOCONFIRM
 AUTOINCREMENT
+AUTOUPDATER
 AVCOL
 AVHW
 AXUI
@@ -83,6 +87,7 @@ Bmin
 Bnewer
 Bootability
 Bosa
+Botfarm
 Bowser
 Brauner
 Breakpoint
@@ -93,6 +98,7 @@ Btrfs
 Buildroot
 Busyloop
 Bxxxx
+Byobu
 CAPBSET
 CBOR
 CCPA
@@ -158,6 +164,9 @@ DCOM
 DDTHHMMSS
 DEBUGTEST
 DECCKM
+DECSCUSR
+DECSTR
+DECTCEM
 DEEPSEARCH
 DEVNULL
 DGRAM
@@ -169,9 +178,12 @@ DPAIA
 DPAPI
 DPIA
 DQEBAQU
+DQUOTE
+DTSTART
 DUPFD
 DWORD
 DYLD
+DYLDLINK
 Daemonless
 Darchetype
 Dartifact
@@ -205,6 +217,8 @@ ECONNREFUSED
 EDQUOT
 EEXIST
 EFGH
+EHOSTDOWN
+EHOSTUNREACH
 EINTR
 EINVAL
 EISDIR
@@ -267,6 +281,7 @@ FICLONE
 FILEOP
 FIPS
 FIRSTHDR
+FMON
 FOWNER
 FREAD
 FROMIP
@@ -275,6 +290,7 @@ FSCTLs
 FULLFSYNC
 FWRITE
 Fastmail
+Feistel
 Fira
 Firestore
 Firewalling
@@ -295,6 +311,7 @@ GETLK
 GETPATH
 GFIBH
 GHES
+GHJK
 GLOBALROOT
 GOARCH
 GOCACHE
@@ -307,6 +324,7 @@ GSSAPI
 GSSENC
 GUIs
 Gbps
+Geary
 Genspark
 Georgi
 Getattr
@@ -382,6 +400,7 @@ Jogas
 Junie
 Justfile
 KAUTH
+KBWE
 KEXT
 Kakao
 Kandji
@@ -399,10 +418,12 @@ Kilian
 Kiro
 Kojima
 Kokoro
+Kokoros
 Kolla
 Kubeconfig
 Kubecost
 Kyutai
+LECHO
 LIBVA
 LLDB
 LMDB
@@ -439,8 +460,10 @@ MVVM
 MaZiqc
 Macchiato
 Madaan
+Magnus
 Maildir
 Mailpit
+Mailspring
 Manji
 Mastodon
 Matroska
@@ -458,13 +481,16 @@ Mindo
 Minimisers
 Mintlify
 Miri
+Misordering
 Mitaka
 Moam
+Mochi
 Mockall
 Modelcontextprotocol
 Monospace
 Moshi
 Multimodal
+NECP
 NEDNS
 NEWIPC
 NEWNET
@@ -499,6 +525,7 @@ NTSTATUS
 NVRAM
 NXDOMAIN
 NXTHDR
+Nagle
 NetBSD
 NetBird
 Netavark
@@ -563,6 +590,7 @@ PIDTHREADID
 PIDUNIQIDENTIFIERINFO
 PITR
 PKCE
+PMON
 PREEMPTIBLE
 PRIVMSG
 PRIVMSGs
@@ -585,6 +613,7 @@ Passthrough
 Pava
 Pavel
 Penryn
+Perror
 Petar
 Petclinic
 Phind
@@ -659,6 +688,7 @@ SCIM
 SCMP
 SCREENCAP
 SCREENDIR
+SDDL
 SDKROOT
 SDKs
 SECBIT
@@ -668,6 +698,7 @@ SETFL
 SETLK
 SETMASK
 SETPCAP
+SETPW
 SHASUMS
 SHORTBSDINFO
 SHOWNORMAL
@@ -697,6 +728,7 @@ SPIFFE
 SPKI
 SPSC
 SQLWAL
+SRTT
 SRUN
 SSHFS
 SSLEEP
@@ -710,6 +742,7 @@ STONITH
 SUIDSGID
 SVID
 SVIDs
+SVSB
 SWAYSOCK
 SZOMB
 Sandboxed
@@ -740,7 +773,9 @@ Slint
 Snapshotless
 Solarized
 Sonoma
+Sottile
 Sourcegraph
+Speaches
 Spiffe
 Stakpak
 Starlark
@@ -755,9 +790,11 @@ Suda
 Supabase
 Syncable
 Synthesise
+Systran
 TCGETS
 TCPROW
 TEAMID
+TEMPFAIL
 TERMCAP
 TIMESTAMPTZ
 TIOCFLUSH
@@ -766,6 +803,7 @@ TIOCLINUX
 TIOCSCTTY
 TIOCSTI
 TIOCSWINSZ
+TLINK
 TOCTOU
 TOIP
 TOTP
@@ -775,6 +813,7 @@ TRACEEXEC
 TRACEME
 TRUNC
 TSAN
+TSIZE
 TSVECTOR
 TTFB
 TTFP
@@ -831,6 +870,7 @@ Upstreaming
 Userlist
 Userspace
 VAAPI
+VCHAR
 VCPUS
 VCROOT
 VDOM
@@ -840,6 +880,7 @@ VFORK
 VHDX
 VIMTEST
 VKMS
+VWXY
 Valgrind
 Valkhof
 Vcpu
@@ -849,6 +890,7 @@ Vimscript
 Virt
 Viterbi
 Vivafolio
+Vixie
 Vnic
 Volkalex
 Vtpm
@@ -858,6 +900,7 @@ WCAG
 WCAP
 WCTP
 WDAG
+WDASH
 WEBAUTH
 WEXITED
 WEXITSTATUS
@@ -871,6 +914,8 @@ WNOWAIT
 WRONLY
 WSAEACCES
 WSAEPROVIDERFAILEDINIT
+WSID
+WSIGN
 WSIM
 WTERMSIG
 WUNTRACED
@@ -889,6 +934,7 @@ Workstreams
 Worktrees
 XFAIL
 XOAUTH
+XOFF
 XPOST
 XTIMES
 Xcodegen
@@ -900,10 +946,13 @@ YXNXRXTGP
 YYYYMMDDTHHMMSSZ
 Yyqf
 ZDOTDIR
+Zahari
+Zahiri
 Zameer
 Zaqar
 Zulip
 Zuzu
+abduco
 abuf
 accctrl
 accelerants
@@ -922,6 +971,7 @@ adkim
 adrienverge
 advapi
 affordances
+afid
 agenix
 agentapi
 agentclientprotocol
@@ -954,6 +1004,7 @@ aiohttp
 aiohttps
 aiplatform
 aiserver
+ajix
 alertmanager
 alertname
 aligninig
@@ -982,6 +1033,7 @@ apimoonshotai
 apiserver
 appcontainer
 appex
+appindicator
 appleid
 applesmc
 applicationcredential
@@ -1012,6 +1064,7 @@ astropy
 asuser
 asyncio
 atexit
+atfork
 attrset
 auditd
 authapi
@@ -1062,7 +1115,9 @@ backpressured
 backstore
 backstores
 backtab
+bannabe
 baprs
+bartram
 basebackup
 basedir
 baselined
@@ -1087,6 +1142,7 @@ bikeshed
 bikeshedding
 binarycookies
 bindir
+binfmt
 binutils
 binwrite
 birthtime
@@ -1117,6 +1173,7 @@ botfather
 boto
 bpftrace
 branchable
+brancher
 branchfs
 browsable
 bsdinfo
@@ -1134,8 +1191,10 @@ bunx
 bursty
 businessaicode
 busyloop
+buttram
 bwrap
 byteorder
+bytesread
 bytestreams
 cacache
 cachix
@@ -1143,12 +1202,14 @@ calcsize
 callchain
 callsite
 callsites
+calster
 camelCase
 campplus
 cand
 canmount
 canonicalised
 canonicalises
+canopylabs
 capamb
 capbnd
 capget
@@ -1166,6 +1227,7 @@ cdrkit
 cdrom
 cdylib
 cdylibs
+celine
 centralised
 cestef
 cfdkim
@@ -1205,6 +1267,7 @@ chowning
 chowns
 chromedriver
 chromeless
+chromewebdata
 chrono
 chrooted
 chrooting
@@ -1223,6 +1286,7 @@ clonable
 cloneable
 clonefile
 closedir
+closefrom
 cloudbase
 cloudbilling
 cloudcoding
@@ -1255,6 +1319,7 @@ collab
 colorschemes
 colorspace
 colour
+colours
 combinatorially
 commentstring
 commoditized
@@ -1316,6 +1381,7 @@ csharp
 csince
 csources
 csrutil
+cssm
 cstr
 ctest
 ctrlkey
@@ -1358,6 +1424,7 @@ decrc
 dedup
 dedupe
 dedups
+deepdml
 deepgram
 deeplink
 deeplinks
@@ -1377,7 +1444,9 @@ delaycompress
 delegatable
 deletability
 demuxed
+denib
 dentry
+denub
 depfile
 descheduled
 deserialize
@@ -1415,9 +1484,11 @@ disambiguators
 discardable
 diskarbitrationd
 diskimage
+diskio
 diskutil
 dispatchable
 dispay
+distil
 distributables
 distro
 distroless
@@ -1450,6 +1521,8 @@ dogpile
 dogtail
 domainkey
 domcontentloaded
+dont
+dontAsk
 doserrno
 dotdirs
 dpai
@@ -1464,8 +1537,10 @@ drwxrwxr
 dryrun
 dscl
 dspeaker
+dtach
 dtolnay
 dtruss
+dualui
 duckdns
 dumpable
 dupclose
@@ -1531,6 +1606,9 @@ ewma
 exampleagentrules
 execdir
 execing
+execl
+execle
+execlp
 execpolicy
 executeautomation
 execv
@@ -1559,6 +1637,7 @@ fangjun
 fanotify
 fanout
 fantine
+fastapi
 fastcore
 fastembed
 fastmail
@@ -1583,8 +1662,11 @@ fdinfo
 fdopendir
 fdtype
 fediverse
+femi
 fenix
+fetchgit
 fetchurl
+fexecve
 fflags
 ffprobe
 fgcolor
@@ -1608,18 +1690,22 @@ findstr
 findutils
 firejail
 firewalled
+fixpoint
+flac
 flate
 fleetctl
 flexbox
 flistxattr
 floatingips
 flox
+fmon
 fmorroni
 fmts
 fname
 fnid
 fobjc
 followerd
+fontconfig
 fontification
 fontified
 foodev
@@ -1713,6 +1799,7 @@ getppid
 getpwuid
 getrandom
 getrusage
+getsectiondata
 getsid
 getsize
 getsockopt
@@ -1721,6 +1808,7 @@ getuid
 getxattr
 gguf
 ghapi
+ghjk
 giacomodebidda
 gigaspeech
 gitattributes
@@ -1731,6 +1819,7 @@ gitlink
 gitmodules
 gitpython
 gitsigns
+glab
 gldqv
 glitchier
 globset
@@ -1781,6 +1870,7 @@ healthz
 heartbeated
 heartbeating
 hermeticity
+hexdig
 hexdigest
 hexdigit
 hexdump
@@ -1800,11 +1890,14 @@ hostpath
 hostssl
 hotspots
 hrann
+hrefs
+hseq
 htons
 httpmock
 httponly
 httpreplay
 httptest
+httpx
 hudochenkov
 hugepages
 hworld
@@ -1818,6 +1911,7 @@ icotool
 idempotently
 idents
 idiomorph
+idlist
 idmap
 idmapped
 idtype
@@ -1828,6 +1922,7 @@ imagekey
 imds
 implemetning
 impls
+importmap
 incovenient
 incrementality
 incusbr
@@ -1858,6 +1953,7 @@ interprocess
 intptr
 intr
 ints
+inventivehq
 invokable
 invtsc
 ioctl
@@ -1889,6 +1985,7 @@ jefzda
 jetbox
 jetski
 jiggler
+jobserver
 johal
 joshka
 journalctl
@@ -1902,6 +1999,8 @@ jziw
 kakaotalk
 karabiner
 kata
+kbwe
+kdialog
 kdkgi
 kebab
 keepalive
@@ -1966,6 +2065,7 @@ learnprompting
 leijun
 lgetxattr
 lgwin
+lhex
 libadwaita
 libagentharborfs
 libah
@@ -1980,9 +2080,11 @@ libera
 libexec
 libfuse
 libgcc
+libglvnd
 libgmp
 libguestfs
 libiconv
+libmalloc
 libmyfs
 libp
 libpq
@@ -2008,6 +2110,7 @@ libwayland
 libx
 libxcb
 libxkbcommon
+libz
 licence
 lifecycles
 limactl
@@ -2043,6 +2146,7 @@ lmdb
 lmstudio
 loadSession
 localds
+localise
 localised
 localpart
 localparts
@@ -2050,23 +2154,28 @@ localstack
 localstripe
 lockdown
 lockfiles
+lockie
+locky
 loginwindow
 lookback
 losetup
 lowerdir
 lowio
+lowkey
 lremovexattr
 lrodata
 lscp
 lseek
 lsetxattr
 lsign
+lstart
 luaeval
 luarocks
 lume
 lxdbr
 lynchpin
 lzap
+macbook
 macfuse
 magick
 magit
@@ -2075,6 +2184,8 @@ mailserver
 maint
 makecache
 malloc
+maltimer
+managername
 mangen
 manpages
 manylinux
@@ -2130,10 +2241,15 @@ minisign
 mintty
 misaki
 misattributed
+misattributes
 misconfig
 misframing
+misorder
+mispredicted
 misroute
 missingok
+mizzah
+mizzor
 mkcp
 mkdirat
 mkfifo
@@ -2160,6 +2276,7 @@ modelcontextprotocol
 modeline
 modsecurity
 monospace
+moonshotai
 morphdom
 morphism
 mortems
@@ -2190,6 +2307,7 @@ multimodal
 multiplexer
 multiprocess
 multiprocessing
+multiset
 multitenant
 multitool
 multus
@@ -2297,6 +2415,7 @@ noout
 norestart
 normalisation
 normalised
+normalises
 normalising
 northeurope
 nosandbox
@@ -2320,6 +2439,7 @@ nsenter
 nsfile
 nsid
 nsjail
+nsncd
 nspanel
 nspawn
 nspid
@@ -2348,6 +2468,7 @@ ocid
 ocpus
 octocrab
 ofid
+ofius
 oftc
 ogsr
 ogue
@@ -2373,6 +2494,7 @@ opendkim
 opengl
 opengraph
 openhands
+openplatform
 openprocess
 openpt
 openpty
@@ -2415,6 +2537,7 @@ ovhcloud
 ovsx
 packument
 pacman
+pageperf
 pandoc
 parallelizable
 parameterised
@@ -2438,6 +2561,7 @@ pathing
 pathlib
 pathspec
 pathspecs
+paunov
 pbzx
 pcrs
 pdpe
@@ -2598,6 +2722,7 @@ pylint
 pymupdf
 pypi
 pyproject
+pyrepl
 pyte
 pytesseract
 pytest
@@ -2606,6 +2731,7 @@ qdrant
 qgroup
 qgroups
 qjbav
+qkind
 quarkus
 quasarflux
 quic
@@ -2619,6 +2745,7 @@ quiescing
 quotactl
 qwen
 ramdisk
+ramfs
 randread
 rasterizes
 ratatui
@@ -2627,6 +2754,7 @@ rawvideo
 rcapture
 rcfgijxcjgaa
 rcgen
+rchar
 rclone
 rcodesign
 rdbg
@@ -2696,11 +2824,16 @@ relname
 reloadable
 remarshals
 remediations
+remint
+remints
 remoteexec
 removexattr
+remsky
 renameat
 renameatx
 renamex
+renderable
+reowned
 reparent
 reparented
 reparenting
@@ -2749,6 +2882,7 @@ revset
 rfer
 rfind
 rgba
+rhai
 rhysd
 ricott
 riscv
@@ -2833,6 +2967,7 @@ securebits
 securityd
 seedable
 selftest
+selina
 semop
 semtimedop
 semwait
@@ -2948,6 +3083,8 @@ splittable
 sqlalchemy
 sqlx
 squashfs
+squashfuse
+sres
 srwxr
 srwxrwx
 sshconfig
@@ -2956,8 +3093,10 @@ sshpass
 ssize
 sslmode
 ssse
+stabilisation
 stabilised
 stabilises
+stabilising
 stackable
 stackwalk
 standardised
@@ -3061,6 +3200,7 @@ syscall
 syscalls
 sysctls
 sysex
+sysexits
 sysfs
 sysinfo
 sysnative
@@ -3076,6 +3216,8 @@ tabnew
 tagid
 tagname
 tagxref
+taicho
+taichou
 tailnet
 tailscale
 tailscaled
@@ -3085,6 +3227,7 @@ targetter
 tarpc
 taskkill
 tasklist
+taskpage
 taskq
 taurishell
 tbfrequency
@@ -3098,7 +3241,9 @@ tdir
 teardown
 teardowns
 telco
+telos
 teloxide
+tempfail
 tempfile
 tengu
 termio
@@ -3126,6 +3271,7 @@ threadactor
 threadgroup
 threading
 threadpool
+thresholding
 tickbox
 tightenings
 tiktoken
@@ -3139,11 +3285,14 @@ tini
 tinyirc
 titanet
 titlebar
+tlink
 tlnp
 tlsv
+tmpa
 tmpfiles
 tmpfs
 tmuxinator
+toggleable
 tokeninfo
 tokenisation
 tokenise
@@ -3164,6 +3313,7 @@ tpmdev
 tpmrm
 tpmstate
 tqdm
+tracecheck
 tracee
 tracefs
 tracepoint
@@ -3177,9 +3327,12 @@ treesit
 triager
 triggerability
 triggerable
+trustd
+truststore
 tsclient
 tsvector
 ttfb
+ttft
 ttyflush
 ttylclose
 ttyrec
@@ -3228,6 +3381,7 @@ undercount
 undercounts
 underspecified
 undock
+undrained
 unentitled
 unfinalized
 unflushed
@@ -3248,6 +3402,7 @@ unixepoch
 unixio
 unkeyed
 unkillable
+unlabel
 unleased
 unlimiteds
 unlinkat
@@ -3255,6 +3410,7 @@ unlistable
 unloadable
 unlogged
 unmapping
+unmaps
 unmigrated
 unmodeled
 unopenable
@@ -3266,6 +3422,7 @@ unprovisioned
 unproxied
 unreapable
 unreaped
+unreplayed
 unrepresentable
 unresponded
 unreviewable
@@ -3276,6 +3433,7 @@ unsanitized
 unscannable
 unscanned
 unsealer
+unsetenv
 unsets
 unshareable
 unshares
@@ -3303,6 +3461,7 @@ upperization
 upperize
 upperized
 upsell
+upserts
 upstreamed
 upvote
 upvotes
@@ -3348,9 +3507,11 @@ vcruntime
 vdev
 vendored
 venv
+venvs
 verdana
 veth
 vfork
+vforked
 vhdx
 vhostqemu
 viewmodel
@@ -3408,6 +3569,7 @@ vsplit
 vterm
 vterms
 vtpm
+vwxy
 vxlan
 waagent
 wabai
@@ -3424,6 +3586,7 @@ wavs
 wayvnc
 wcap
 wchan
+wchar
 wchmod
 wcifs
 wdio
@@ -3469,7 +3632,10 @@ wkhwhzsxsa
 wmctrl
 wmedia
 wmkdir
+wokey
+woolba
 wopen
+wordexp
 workdirs
 worklist
 worktree
@@ -3477,11 +3643,13 @@ worktrees
 wrename
 writability
 writeback
+writeln
 writepage
 writeups
 writev
 wrmdir
 wsav
+wsid
 wslconfig
 wsopen
 wstat
@@ -3504,6 +3672,7 @@ xdfe
 xdpyinfo
 xfail
 xhci
+xkbcommon
 xlarge
 xmglsl
 xoffset
@@ -3511,6 +3680,7 @@ xorg
 xorgserver
 xorriso
 xoxb
+xoxp
 xpixel
 xprop
 xsave
@@ -3530,6 +3700,7 @@ zahary
 zameermanji
 zbus
 zellij
+zenity
 zeroization
 zeroize
 zfsprops
@@ -3537,6 +3708,7 @@ zfsutils
 zhao
 zhipu
 zipformer
+ziphyr
 zmouse
 zombifying
 zram

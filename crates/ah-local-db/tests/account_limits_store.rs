@@ -833,6 +833,112 @@ async fn exercise_banked_resets(log: &mut TestLog, db: &Database) {
     assert_eq!(history.len(), 1, "a falling balance does not flood history");
 }
 
+/// A 5-hour-limit marker of a Claude account (milestone AL48): an `other`
+/// window scoped `five_hour_limit/api` whose `label` is the verdict.
+fn five_hour_marker(verdict: &str, observed_at_ms: i64) -> WindowObservation {
+    let mut reading = observation(
+        "claude:work-a",
+        WindowKind::Other,
+        WindowStatus::Ok,
+        None,
+        None,
+        observed_at_ms,
+    );
+    reading.values.scope = ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE.into();
+    reading.values.label = Some(verdict.into());
+    reading.values.used_percent = None;
+    reading.values.window_seconds = None;
+    reading.values.source = LimitSource::ProviderApi;
+    reading.values.source_detail = Some("/api/oauth/usage".into());
+    reading
+}
+
+async fn exercise_five_hour_markers(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al48");
+    let key = WindowKey {
+        account_id: "claude:work-a",
+        window_kind: WindowKind::Other,
+        scope: ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE,
+    };
+    // A 5-hour reading, then the usage API's verdicts: present twice, then
+    // absent (the account was verified). No migration: the existing
+    // `window_kind` CHECK takes the row.
+    let five_hour = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(40.0),
+        Some(NOW + HOUR_MS),
+        NOW,
+    );
+    store
+        .record_observation(&org, &five_hour, None, NOW)
+        .await
+        .expect("the 5-hour window is stored");
+    for (verdict, at) in [
+        ("present", NOW),
+        ("present", NOW + MINUTE_MS),
+        ("absent", NOW + 2 * MINUTE_MS),
+    ] {
+        store
+            .record_observation(&org, &five_hour_marker(verdict, at), None, at)
+            .await
+            .expect("the marker is stored");
+    }
+    // A later partial reading with no 5-hour window (a weekly window alone)
+    // leaves both the marker and the 5-hour row as they are.
+    let weekly = observation(
+        "claude:work-a",
+        WindowKind::Weekly,
+        WindowStatus::Ok,
+        Some(10.0),
+        Some(NOW + 3 * 24 * HOUR_MS),
+        NOW + 3 * MINUTE_MS,
+    );
+    store
+        .record_observation(&org, &weekly, None, NOW + 3 * MINUTE_MS)
+        .await
+        .expect("the weekly window is stored");
+    let latest = store.latest_windows(&org, Some("claude:work-a")).await.expect("latest");
+    let marker = latest
+        .iter()
+        .find(|row| row.values.scope == ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE)
+        .expect("the marker row");
+    assert_eq!(marker.values.label.as_deref(), Some("absent"));
+    assert_eq!(marker.values.observed_at_ms, NOW + 2 * MINUTE_MS);
+    let five = latest
+        .iter()
+        .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+        .expect("the 5-hour row is kept in the store");
+    assert_eq!(five.values.used_percent, Some(40.0));
+    assert_eq!(latest.len(), 3, "{latest:#?}");
+    let history = store.history(&org, key, None, 100).await.expect("history");
+    let verdicts: Vec<Option<String>> =
+        history.iter().map(|row| row.observation.values.label.clone()).collect();
+    log.record(format!("5-hour-limit marker history: {verdicts:?}"));
+    // The repeated `present` is deduplicated; the flip to `absent`, within
+    // the ten-minute period, is a history row of its own, so the sync worker
+    // pushes it at once.
+    assert_eq!(history.len(), 2, "{verdicts:?}");
+    assert!(verdicts.contains(&Some("absent".into())), "{verdicts:?}");
+}
+
+/// AL48: the 5-hour-limit marker row is stored by the existing schema on
+/// both backends; the newest verdict is the latest row; a flip is a history
+/// row even within the deduplication period (`same_window_values` compares a
+/// marker's `label`); and a reading without a 5-hour window changes neither
+/// the marker nor the stored 5-hour row.
+#[tokio::test]
+async fn test_al48_a_five_hour_limit_marker_flip_reaches_history_on_both_backends() {
+    let mut log = TestLog::new("account-limits-five-hour-markers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_five_hour_markers(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_five_hour_markers(&mut log, &postgres).await;
+}
+
 /// AL27: the banked-reset row is stored by the existing schema on both
 /// backends, and a changed count is a new history row even within the
 /// ten-minute deduplication period (`same_window_values` compares
@@ -3138,5 +3244,796 @@ async fn test_history_pages_never_skip_rows_sharing_a_millisecond_on_both_backen
             db.backend()
         );
         log.record(format!("{:?}: {} rows paged", db.backend(), served.len()));
+    }
+}
+
+/// The AL29 migration that widens both tables' `limit_provider` with
+/// `minimax` (specs/Account-Limits-Dashboard.md, milestone AL29).
+const MINIMAX_VERSION: i64 = 20261030000100;
+
+/// Insert one window row and one observation row of `provider` for
+/// `account`, returning whether each was accepted.
+async fn insert_provider_rows(
+    pool: &sqlx::AnyPool,
+    account: &'static str,
+    provider: &'static str,
+    seed: i64,
+) -> (bool, bool) {
+    let window = sqlx::query(
+        "INSERT INTO account_limit_windows (org_id, account_id, agent, limit_provider, \
+         window_kind, scope, status, observed_at_ms, source, device_id, observation_id, \
+         updated_at_ms) VALUES ('org', $1, 'opencode', $2, 'rolling_5h', '', 'unknown', 1, \
+         'provider_api', 'dev-a', $3, 1)",
+    )
+    .bind(account)
+    .bind(provider)
+    .bind(ObservationId::generate(seed).as_str().to_string())
+    .execute(pool)
+    .await;
+    let observation = sqlx::query(
+        "INSERT INTO account_limit_observations (org_id, observation_id, account_id, agent, \
+         limit_provider, window_kind, scope, status, observed_at_ms, observed_at_raw_ms, \
+         reset_basis, source, device_id, local_seq, received_at_ms) VALUES ('org', $1, $2, \
+         'opencode', $3, 'rolling_5h', '', 'unknown', 1, 1, 'absolute', 'provider_api', 'dev-a', \
+         $4, 1)",
+    )
+    .bind(ObservationId::generate(seed + 1).as_str().to_string())
+    .bind(account)
+    .bind(provider)
+    .bind(seed)
+    .execute(pool)
+    .await;
+    (window.is_ok(), observation.is_ok())
+}
+
+/// How many rows of `provider` each table holds.
+async fn provider_rows(pool: &sqlx::AnyPool, provider: &str) -> (i64, i64) {
+    let mut counts = [0i64; 2];
+    for (index, table) in ["account_limit_windows", "account_limit_observations"].iter().enumerate()
+    {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS n FROM {table} WHERE limit_provider = $1"
+        ))
+        .bind(provider)
+        .fetch_one(pool)
+        .await
+        .expect("count rows");
+        counts[index] = row.try_get::<i64, _>("n").expect("a count");
+    }
+    (counts[0], counts[1])
+}
+
+async fn exercise_minimax_migration(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Backend) {
+    let migrator = match backend {
+        Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
+        Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
+    };
+    apply_below(pool, migrator, MINIMAX_VERSION).await;
+    // Negative control: the previous head refuses the spelling; an existing
+    // provider's rows are the ones the rebuild must keep.
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 10).await,
+        (false, false),
+        "{backend:?}: the AL1 CHECK refuses minimax"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-k", "moonshot", 20).await,
+        (true, true),
+        "{backend:?}"
+    );
+
+    apply_version(pool, migrator, MINIMAX_VERSION, false).await;
+    assert_eq!(
+        provider_rows(pool, "moonshot").await,
+        (1, 1),
+        "{backend:?}: every existing row is copied"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 30).await,
+        (true, true),
+        "{backend:?}: AL29 accepts minimax"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-x", "not-a-provider", 40).await,
+        (false, false),
+        "{backend:?}: the widened CHECK still refuses an unknown provider"
+    );
+    log.record(format!("{backend:?}: minimax accepted after AL29"));
+
+    // Down: MiniMax rows are removed, the others kept, and the AL1 list is back.
+    apply_version(pool, migrator, MINIMAX_VERSION, true).await;
+    assert_eq!(provider_rows(pool, "minimax").await, (0, 0), "{backend:?}");
+    assert_eq!(provider_rows(pool, "moonshot").await, (1, 1), "{backend:?}");
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 50).await,
+        (false, false),
+        "{backend:?}: rolled back"
+    );
+    // And forward again: the down migration left nothing that blocks it.
+    apply_version(pool, migrator, MINIMAX_VERSION, false).await;
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 60).await,
+        (true, true),
+        "{backend:?}: re-applied"
+    );
+}
+
+/// AL29: the `limit_provider` CHECK of both tables takes `minimax` after the
+/// migration, keeps every existing row through SQLite's table rebuild,
+/// still refuses an unknown provider, and rolls back cleanly, on both
+/// backends.
+#[tokio::test]
+async fn test_al29_minimax_migration_widens_the_provider_check_on_both_backends() {
+    let mut log = TestLog::new("account-limits-minimax-migration");
+    sqlx::any::install_default_drivers();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("previous-head.db")).await;
+    exercise_minimax_migration(&mut log, &sqlite, Backend::Sqlite).await;
+    sqlite.close().await;
+
+    let postgres = FreshPostgres::create().await;
+    exercise_minimax_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
+}
+
+/// The AL32 migration that widens both tables' `limit_provider` with
+/// `kimi-code`, the Kimi Code membership (specs/Account-Limits-Dashboard.md,
+/// milestone AL32).
+const KIMI_CODE_VERSION: i64 = 20261030000200;
+
+async fn exercise_kimi_code_migration(log: &mut TestLog, pool: &sqlx::AnyPool, backend: Backend) {
+    let migrator = match backend {
+        Backend::Sqlite => &ah_local_db::migrations::SQLITE_MIGRATOR,
+        Backend::Postgres => &ah_local_db::migrations::POSTGRES_MIGRATOR,
+    };
+    apply_below(pool, migrator, KIMI_CODE_VERSION).await;
+    // Negative control: the AL29 head refuses the spelling. The two
+    // providers whose rows the rebuild must keep are the ones this milestone
+    // sits between: MiniMax, added by AL29, and the Kimi API Platform, which
+    // `kimi-code` must never be confused with.
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 110).await,
+        (false, false),
+        "{backend:?}: the AL29 CHECK refuses kimi-code"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m", "minimax", 120).await,
+        (true, true),
+        "{backend:?}"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-k", "moonshot", 130).await,
+        (true, true),
+        "{backend:?}"
+    );
+
+    apply_version(pool, migrator, KIMI_CODE_VERSION, false).await;
+    for provider in ["minimax", "moonshot"] {
+        assert_eq!(
+            provider_rows(pool, provider).await,
+            (1, 1),
+            "{backend:?}: every existing {provider} row is copied"
+        );
+    }
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 140).await,
+        (true, true),
+        "{backend:?}: AL32 accepts kimi-code"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-x", "kimi", 150).await,
+        (false, false),
+        "{backend:?}: the widened CHECK refuses `kimi`, which is not a stored spelling"
+    );
+    log.record(format!("{backend:?}: kimi-code accepted after AL32"));
+
+    // Down: Kimi Code rows are removed, the others kept, and the AL29 list
+    // is back — including `minimax`, which this rollback must not drop.
+    apply_version(pool, migrator, KIMI_CODE_VERSION, true).await;
+    assert_eq!(
+        provider_rows(pool, "kimi-code").await,
+        (0, 0),
+        "{backend:?}"
+    );
+    assert_eq!(provider_rows(pool, "moonshot").await, (1, 1), "{backend:?}");
+    assert_eq!(provider_rows(pool, "minimax").await, (1, 1), "{backend:?}");
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:work-m2", "minimax", 160).await,
+        (true, true),
+        "{backend:?}: the rollback kept AL29's own widening"
+    );
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 170).await,
+        (false, false),
+        "{backend:?}: rolled back"
+    );
+    // And forward again: the down migration left nothing that blocks it.
+    apply_version(pool, migrator, KIMI_CODE_VERSION, false).await;
+    assert_eq!(
+        insert_provider_rows(pool, "opencode:kimi", "kimi-code", 180).await,
+        (true, true),
+        "{backend:?}: re-applied"
+    );
+}
+
+/// AL32: the `limit_provider` CHECK of both tables takes `kimi-code` after
+/// the migration, keeps every existing row (MiniMax's and the Kimi API
+/// Platform's) through SQLite's table rebuild, still refuses a spelling that
+/// is not a stored one, and rolls back to the AL29 list — not past it — on
+/// both backends.
+#[tokio::test]
+async fn test_al32_kimi_code_migration_widens_the_provider_check_on_both_backends() {
+    let mut log = TestLog::new("account-limits-kimi-code-migration");
+    sqlx::any::install_default_drivers();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = fresh_sqlite_pool(&dir.path().join("previous-head.db")).await;
+    exercise_kimi_code_migration(&mut log, &sqlite, Backend::Sqlite).await;
+    sqlite.close().await;
+
+    let postgres = FreshPostgres::create().await;
+    exercise_kimi_code_migration(&mut log, &postgres.pool, Backend::Postgres).await;
+    postgres.drop_database().await;
+}
+
+// ---------------------------------------------------------------------------
+// Hub view (milestone AL39)
+// ---------------------------------------------------------------------------
+
+/// A roster account with invented names.
+fn roster_account(
+    account_id: &str,
+    created_at_ms: Option<i64>,
+) -> ah_local_db::DeviceRosterAccount {
+    let (agent, name) = account_id.split_once(':').expect("<agent>:<name>");
+    ah_local_db::DeviceRosterAccount {
+        account_id: account_id.to_string(),
+        agent: agent.to_string(),
+        name: name.to_string(),
+        created_at_ms,
+    }
+}
+
+/// Credential facts of `account_id` on `device`, observed at `observed_at_ms`.
+fn pushed_facts(
+    account_id: &str,
+    device: &str,
+    observed_at_ms: i64,
+    expiry: i64,
+    seed: &str,
+) -> CredentialFacts {
+    CredentialFacts {
+        account_id: account_id.to_string(),
+        device_id: device.to_string(),
+        signed_in: SignedInState::SignedIn,
+        credential_kind: Some(ah_account_limits::CredentialKindFact::LongLivedIssuedToken),
+        access_expires_at_ms: None,
+        refresh_expires_at_ms: None,
+        issued_token_expires_at_ms: Some(expiry),
+        session_expires_at_ms: None,
+        plan_tier: Some("max".to_string()),
+        last_verified_at_ms: None,
+        last_verify_result: None,
+        refresh_urgency: None,
+        factors: Vec::new(),
+        observed_at_ms,
+        source: LimitSource::CredentialMetadata,
+        observation_id: ObservationId::derived(observed_at_ms, seed.as_bytes()),
+    }
+}
+
+/// A device status whose lists are `collectors` and `refreshing` (JSON).
+fn pushed_status(device: &str, collectors: &str, refreshing: &str) -> ah_local_db::DeviceStatusRow {
+    ah_local_db::DeviceStatusRow {
+        device_id: device.to_string(),
+        collectors_json: collectors.to_string(),
+        refreshing_json: refreshing.to_string(),
+        last_refresh_json: "[]".to_string(),
+        received_at_ms: 0,
+    }
+}
+
+/// Store `members` of `device` alone (no window), at `now`.
+async fn push_members(
+    store: &AccountLimitStore<'_>,
+    org: &str,
+    device: &str,
+    facts: &[CredentialFacts],
+    roster: Option<&[ah_local_db::DeviceRosterAccount]>,
+    status: Option<&ah_local_db::DeviceStatusRow>,
+    now: i64,
+) -> ah_local_db::Result<Vec<RecordOutcome>> {
+    store
+        .record_batch_with(
+            org,
+            &[],
+            None,
+            ah_local_db::BatchMembers {
+                facts,
+                roster,
+                device_status: status,
+                device_id: device,
+            },
+            now,
+        )
+        .await
+}
+
+async fn exercise_hub_view_members(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al39");
+    let (device_a, device_b) = (fresh("dev-a"), fresh("dev-b"));
+
+    // No roster yet: the hub lists every account it holds rows for.
+    assert_eq!(store.roster_union(&org).await.expect("rosters"), None);
+    let mut row = observation(
+        "claude:rows-only",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(5.0),
+        Some(NOW + HOUR_MS),
+        NOW,
+    );
+    row.values.device_id = device_a.clone();
+    store.record_observation(&org, &row, Some(1), NOW).await.expect("a row");
+    assert_eq!(store.roster_union(&org).await.expect("rosters"), None);
+
+    // Two rosters: the union, each account once, with the earliest creation.
+    let roster_a = [
+        roster_account("claude:work-a", Some(NOW - 10 * HOUR_MS)),
+        roster_account("claude:fresh-b", Some(NOW - HOUR_MS)),
+    ];
+    let roster_b = [
+        roster_account("claude:work-a", Some(NOW - 20 * HOUR_MS)),
+        roster_account("codex:only-b", None),
+    ];
+    push_members(&store, &org, &device_a, &[], Some(&roster_a), None, NOW)
+        .await
+        .expect("A");
+    push_members(&store, &org, &device_b, &[], Some(&roster_b), None, NOW)
+        .await
+        .expect("B");
+    let union = store.roster_union(&org).await.expect("rosters").expect("a union");
+    log.record(format!("union: {union:?}"));
+    assert_eq!(
+        union,
+        vec![
+            roster_account("claude:fresh-b", Some(NOW - HOUR_MS)),
+            roster_account("claude:work-a", Some(NOW - 20 * HOUR_MS)),
+            roster_account("codex:only-b", None),
+        ],
+        "the union of the rosters, ordered, the earliest creation time"
+    );
+
+    // A new roster replaces the device's previous one whole.
+    let roster_a2 = [roster_account("claude:solo-c", Some(NOW))];
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        &[],
+        Some(&roster_a2),
+        None,
+        NOW + 1,
+    )
+    .await
+    .expect("A2");
+    assert_eq!(
+        store.device_roster(&org, &device_a).await.expect("A's roster"),
+        Some(roster_a2.to_vec())
+    );
+    let union = store.roster_union(&org).await.expect("rosters").expect("a union");
+    assert_eq!(
+        union.iter().map(|account| account.account_id.as_str()).collect::<Vec<_>>(),
+        ["claude:solo-c", "claude:work-a", "codex:only-b"],
+        "fresh-b left with A's previous roster"
+    );
+    assert_eq!(
+        union[1].created_at_ms,
+        Some(NOW - 20 * HOUR_MS),
+        "work-a keeps B's creation time"
+    );
+    // An empty roster is a device with no accounts, still a roster.
+    push_members(&store, &org, &device_a, &[], Some(&[]), None, NOW + 2)
+        .await
+        .expect("empty");
+    assert_eq!(
+        store.device_roster(&org, &device_a).await.expect("A"),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        store.roster_union(&org).await.expect("rosters").expect("a union").len(),
+        2
+    );
+    // Another organization sees none of it.
+    assert_eq!(
+        store.roster_union(&fresh("org-other")).await.expect("other"),
+        None
+    );
+
+    // Facts: stored under their device; a replay is stored once, and older
+    // facts never replace newer ones.
+    let expiry = NOW + 355 * 24 * HOUR_MS;
+    let newer = pushed_facts("claude:work-a", &device_a, NOW + 10, expiry, "facts-newer");
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        std::slice::from_ref(&newer),
+        None,
+        None,
+        NOW,
+    )
+    .await
+    .expect("facts");
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        std::slice::from_ref(&newer),
+        None,
+        None,
+        NOW + 5,
+    )
+    .await
+    .expect("a replay");
+    let older = pushed_facts(
+        "claude:work-a",
+        &device_a,
+        NOW,
+        expiry - HOUR_MS,
+        "facts-older",
+    );
+    push_members(&store, &org, &device_a, &[older], None, None, NOW + 6)
+        .await
+        .expect("older");
+    let stored = store.credential_facts(&org, Some("claude:work-a")).await.expect("facts");
+    log.record(format!("facts: {stored:?}"));
+    assert_eq!(stored, vec![newer.clone()], "one row, the newer facts");
+    let newest = pushed_facts(
+        "claude:work-a",
+        &device_a,
+        NOW + 20,
+        expiry + HOUR_MS,
+        "facts-newest",
+    );
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        std::slice::from_ref(&newest),
+        None,
+        None,
+        NOW + 7,
+    )
+    .await
+    .expect("newest");
+    // Each device's facts are its own.
+    let b_facts = pushed_facts("claude:work-a", &device_b, NOW + 1, expiry, "facts-b");
+    push_members(
+        &store,
+        &org,
+        &device_b,
+        std::slice::from_ref(&b_facts),
+        None,
+        None,
+        NOW + 7,
+    )
+    .await
+    .expect("B's facts");
+    let mut stored = store.credential_facts(&org, Some("claude:work-a")).await.expect("facts");
+    stored.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut expected = vec![newest, b_facts];
+    expected.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    assert_eq!(stored, expected);
+
+    // Device status: replaced whole; an in-flight refresh older than two
+    // minutes is not served, the rest is.
+    let collectors_1 = r#"[{"account_id":"claude:work-a","collector":"anthropic.oauth_usage"}]"#;
+    let refreshing = r#"[{"account_id":"claude:work-a","started_at_ms":1,"trigger":"stale"}]"#;
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        &[],
+        None,
+        Some(&pushed_status(&device_a, collectors_1, refreshing)),
+        NOW,
+    )
+    .await
+    .expect("status 1");
+    let collectors_2 = r#"[{"account_id":"claude:work-a","collector":"browser_page"}]"#;
+    push_members(
+        &store,
+        &org,
+        &device_a,
+        &[],
+        None,
+        Some(&pushed_status(&device_a, collectors_2, refreshing)),
+        NOW + 1_000,
+    )
+    .await
+    .expect("status 2");
+    let statuses = store.device_statuses(&org, NOW + 2_000).await.expect("statuses");
+    log.record(format!("statuses: {statuses:?}"));
+    assert_eq!(statuses.len(), 1, "the latest status of the device only");
+    assert_eq!(statuses[0].device_id, device_a);
+    assert_eq!(statuses[0].collectors_json, collectors_2, "replaced whole");
+    assert_eq!(statuses[0].refreshing_json, refreshing, "restated just now");
+    assert_eq!(statuses[0].received_at_ms, NOW + 1_000);
+    let at_the_bound = store
+        .device_statuses(&org, NOW + 1_000 + ah_local_db::REFRESHING_RESTATE_MS)
+        .await
+        .expect("statuses");
+    assert_eq!(
+        at_the_bound[0].refreshing_json, refreshing,
+        "two minutes is still served"
+    );
+    let later = store
+        .device_statuses(&org, NOW + 1_000 + ah_local_db::REFRESHING_RESTATE_MS + 1)
+        .await
+        .expect("statuses");
+    assert_eq!(
+        later[0].refreshing_json, "[]",
+        "not restated for two minutes"
+    );
+    assert_eq!(
+        later[0].collectors_json, collectors_2,
+        "the collectors stay"
+    );
+
+    // A status whose column is not a list is refused, and nothing of its
+    // batch is stored (the roster beside it neither).
+    let refused = push_members(
+        &store,
+        &org,
+        &device_b,
+        &[],
+        Some(&[roster_account("claude:never", None)]),
+        Some(&pushed_status(&device_b, "{}", "[]")),
+        NOW + 3_000,
+    )
+    .await;
+    assert!(refused.is_err());
+    assert_eq!(
+        store.device_roster(&org, &device_b).await.expect("B"),
+        Some(roster_b.to_vec()),
+        "B's roster is unchanged"
+    );
+    assert_eq!(
+        store.device_statuses(&org, NOW).await.expect("statuses").len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_al39_rosters_device_status_and_pushed_facts_on_both_backends() {
+    let mut log = TestLog::new("account-limits-al39-hub-view");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_hub_view_members(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_hub_view_members(&mut log, &postgres).await;
+}
+
+/// AL39: a reader that never migrates (the CLI's offline reading of a daemon
+/// database) may open a database an older daemon last migrated, which has no
+/// hub-view tables. It reads no roster and no device status there, rather
+/// than failing the whole list on a missing table.
+#[tokio::test]
+async fn test_al39_a_database_before_the_hub_view_tables_has_no_roster_or_status() {
+    sqlx::any::install_default_drivers();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = fresh_sqlite_pool(&dir.path().join("older.sqlite")).await;
+    apply_below(
+        &pool,
+        &ah_local_db::migrations::SQLITE_MIGRATOR,
+        20261031000100,
+    )
+    .await;
+    let store = AccountLimitStore::new(&pool);
+    assert_eq!(
+        store.roster_union("org-al39-older").await.expect("no table, no roster"),
+        None
+    );
+    assert!(
+        store
+            .device_statuses("org-al39-older", NOW)
+            .await
+            .expect("no table, no status")
+            .is_empty()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Counting the setup-token probe's calls
+// ---------------------------------------------------------------------------
+
+/// The counting queries the spec documents (`specs/Account-Limits-Dashboard.md`
+/// § "Counting probe calls"), one per dialect. A probe stamps every window it
+/// reads with the one `observed_at_raw_ms` of the call, so a call is a
+/// distinct `(device_id, observed_at_raw_ms)`.
+const PROBE_CALLS_SQLITE: &str = "SELECT account_id, date(observed_at_ms / 1000, 'unixepoch') AS day, \
+COUNT(DISTINCT device_id || ':' || observed_at_raw_ms) AS probe_calls \
+FROM account_limit_observations WHERE source_detail = 'setup-token-probe' \
+GROUP BY account_id, day ORDER BY account_id, day";
+const PROBE_CALLS_POSTGRES: &str = "SELECT account_id, to_char(to_timestamp(observed_at_ms / 1000) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, \
+COUNT(DISTINCT device_id || ':' || observed_at_raw_ms) AS probe_calls \
+FROM account_limit_observations WHERE source_detail = 'setup-token-probe' \
+GROUP BY account_id, day ORDER BY account_id, day";
+
+/// A reading of `kind` made by the probe (`proxy_header`, tagged
+/// `setup-token-probe`), with the values of [`observation`].
+fn probe_reading(
+    account_id: &str,
+    kind: WindowKind,
+    used_percent: f64,
+    reset_at_ms: i64,
+    observed_at_ms: i64,
+) -> WindowObservation {
+    let mut reading = observation(
+        account_id,
+        kind,
+        WindowStatus::Ok,
+        Some(used_percent),
+        Some(reset_at_ms),
+        observed_at_ms,
+    );
+    reading.values.source_detail = Some(ah_account_limits::SETUP_TOKEN_PROBE_SOURCE_DETAIL.into());
+    reading
+}
+
+async fn probe_calls(db: &Database, org_account_prefix: &str) -> Vec<(String, String, i64)> {
+    let sql = match db.backend() {
+        ah_local_db::DatabaseBackend::Sqlite => PROBE_CALLS_SQLITE,
+        ah_local_db::DatabaseBackend::Postgres => PROBE_CALLS_POSTGRES,
+    };
+    sqlx::query(sql)
+        .fetch_all(db.pool())
+        .await
+        .expect("the documented counting query runs")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<String, _>("account_id").expect("account"),
+                row.try_get::<String, _>("day").expect("day"),
+                row.try_get::<i64, _>("probe_calls").expect("count"),
+            )
+        })
+        .filter(|(account, _, _)| account.starts_with(org_account_prefix))
+        .collect()
+}
+
+async fn exercise_probe_counting(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org");
+    // Accounts unique to this run: the PostgreSQL cluster is shared.
+    let prefix = fresh("claude:probe-count");
+    let probed = format!("{prefix}-probed");
+    let proxied = format!("{prefix}-proxied");
+    let reset = NOW + 3 * HOUR_MS;
+    let weekly_reset = NOW + 4 * 24 * HOUR_MS;
+
+    // The proxy sees the probed account's traffic, then a probe reads the
+    // very same values 5 minutes later: inside the deduplication period, yet
+    // a probe call must reach history or it cannot be counted.
+    let proxy_reading = observation(
+        &probed,
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(41.0),
+        Some(reset),
+        NOW,
+    );
+    store.record_observation(&org, &proxy_reading, None, NOW).await.expect("proxy");
+    for (call, at) in [NOW + 5 * MINUTE_MS, NOW + 20 * MINUTE_MS].into_iter().enumerate() {
+        // Each call reads two windows, stamped with the call's one time.
+        for (kind, used, window_reset) in [
+            (WindowKind::Rolling5h, 41.0, reset),
+            (WindowKind::Weekly, 10.0, weekly_reset),
+        ] {
+            let reading = probe_reading(&probed, kind, used, window_reset, at);
+            let outcome = store.record_observation(&org, &reading, None, at).await.expect("probe");
+            assert!(
+                matches!(
+                    outcome,
+                    RecordOutcome::Recorded {
+                        appended_local_seq: Some(_),
+                        ..
+                    }
+                ),
+                "probe call {call} ({kind:?}) reaches history: {outcome:?}"
+            );
+        }
+    }
+    // The other direction: the proxy reads the very values the last probe
+    // recorded, a minute later. It is not a duplicate either, so the history
+    // says who read what; and it is never counted as a probe call.
+    let after_probe = observation(
+        &probed,
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(41.0),
+        Some(reset),
+        NOW + 21 * MINUTE_MS,
+    );
+    let outcome = store
+        .record_observation(&org, &after_probe, None, NOW + 21 * MINUTE_MS)
+        .await
+        .expect("proxy after probe");
+    assert!(
+        matches!(
+            outcome,
+            RecordOutcome::Recorded {
+                appended_local_seq: Some(_),
+                ..
+            }
+        ),
+        "a proxy reading after a probe reaches history: {outcome:?}"
+    );
+
+    // The proxy's own traffic on another account, many readings: never counted.
+    for index in 0..5i64 {
+        let at = NOW + index * 11 * MINUTE_MS;
+        let reading = observation(
+            &proxied,
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(index as f64),
+            Some(reset),
+            at,
+        );
+        store.record_observation(&org, &reading, None, at).await.expect("proxy traffic");
+    }
+
+    let counted = probe_calls(db, &prefix).await;
+    log.record(format!("probe calls per account per day: {counted:?}"));
+    assert_eq!(
+        counted.len(),
+        1,
+        "only the probed account has probe rows: {counted:?}"
+    );
+    assert_eq!(counted[0].0, probed);
+    assert_eq!(counted[0].1, "2027-01-15", "the UTC day of NOW");
+    assert_eq!(counted[0].2, 2, "two probe calls, each of two windows");
+
+    // The proxy rows are still there, under their own tag.
+    let proxy_rows: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) AS n FROM account_limit_observations \
+         WHERE account_id = '{proxied}' AND source_detail = 'anthropic-ratelimit-unified'"
+    ))
+    .fetch_one(db.pool())
+    .await
+    .expect("proxy rows")
+    .try_get("n")
+    .expect("n");
+    assert_eq!(proxy_rows, 5);
+}
+
+#[tokio::test]
+async fn test_probe_calls_are_countable_per_account_per_day_on_both_backends() {
+    let mut log = TestLog::new("account-limits-probe-count");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_probe_counting(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_probe_counting(&mut log, &postgres).await;
+}
+
+/// The queries the operator reads are the ones tested: both spellings appear
+/// verbatim (whitespace-normalised) in the spec.
+#[test]
+fn test_the_spec_documents_the_tested_counting_queries() {
+    let spec = include_str!("../../../specs/Account-Limits-Dashboard.md");
+    let normalise = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let spec = normalise(spec);
+    for query in [PROBE_CALLS_SQLITE, PROBE_CALLS_POSTGRES] {
+        // The spec spells the query without the trailing ORDER BY terms'
+        // line breaks only; compare the normalised text.
+        assert!(
+            spec.contains(&normalise(query)),
+            "the spec does not contain the tested query: {query}"
+        );
     }
 }

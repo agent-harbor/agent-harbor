@@ -1,0 +1,128 @@
+#+TITLE: WebUI Predictive Local Echo Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Run the M1 predictor tests through =just webui-test-unit=, then wire the predictor into =TerminalPanel= (M2)
+  :current_milestone: M1
+  :last_updated: 2026-11-06
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Over a slow link, draw typed printable characters in the WebUI live terminal before the agent echoes them, adopting VS Code's terminal typeahead model (LECHO-AREQ1..7 in [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]).
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Configuration.md][Configuration.md]]
+  :END:
+
+  Operator decision, 2026-11-06: "I've been using mosh with the agent's TUIs and it's
+  mostly fine. Let's adopt the VS Code solution. We can make it a toggle in the
+  configuration (on by default)."
+
+  Ownership: the terminal bridge and sizing (=TerminalPanel= socket, grid and resize
+  handling) belong to the webui-term session. This initiative adds a predictor beside
+  the panel and a hook at the two points where the panel writes server bytes and
+  keystrokes. It does not change the bridge or the sizing code. Latency measurements
+  come from the webui-qa session.
+
+  Two tiers, as the spec requires. (1) Lowest layer: the pure predictor, unit-tested with a
+  fake clock and a screen model (=webui/shared/src/lib/terminal-local-echo.test.ts=). (2)
+  Highest layer: the real panel driven in a browser with injected latency, and real Claude
+  Code and Codex output fixtures (M3).
+
+* Milestones
+
+** M1: Predictor core (pure, unit-tested)
+  :PROPERTIES:
+  :status: in_progress
+  :END:
+
+*** Deliverables
+  - =webui/shared/src/lib/terminal-local-echo.ts= — =LocalEchoPredictor=: =input=,
+    =output=, =expire=, =setEnabled=, =reset=, =isShowing=, =medianRttMs=. Derived from
+    VS Code's MIT typeahead, with its copyright notice kept in the file header.
+  - Adaptive enablement by median round trip: on at >= 30 ms, off below 15 ms, after more
+    than five confirmed samples at accuracy above 0.3 (the VS Code thresholds, cited in
+    the spec as design values, open question 2).
+  - Dim drawing (SGR 2), rollback on mismatch, expiry, backoff after three consecutive
+    misses for 30 s, alternate-screen suspension, and no prediction past the last column.
+
+  Verification (test titles in =terminal-local-echo.test.ts=):
+  - =predicts-at-keystroke-time= → "writes predicted glyphs at keystroke time once the link is measured slow"
+  - =no-prediction-under-threshold= → "makes no prediction when the measured echo RTT is under the threshold"
+  - =enables-over-threshold= → "turns predictions on once the median echo RTT reaches the threshold"
+  - =rolls-back-on-mismatch= → "rolls a mispredicted character back when the server output disagrees"
+  - =grid-equals-echo= → "keeps the grid equal to the server echo for every injected latency"
+  - =dim-style= → "draws a predicted character dim, before the server echo arrives"
+  - hysteresis → "keeps predictions on while the median stays above half the threshold"
+  - backoff and resume → "backs off after consecutive misses and resumes after the backoff"
+  - alternate screen → "never predicts on the alternate screen"
+  - disabled views → "predicts nothing when disabled, as in read-only, recorded or ended views"
+  - multi-character tail → "keeps the unconfirmed tail of a multi-character prediction on screen"
+  - expiry → "expires a prediction the server never echoes and rolls it back"
+  - non-printable key → "removes displayed predictions when a non-printable key is typed"
+  - wrap guard → "never predicts past the last column"
+
+  Adversarial review (a separate reviewer, five findings) is applied: expiry floor raised to
+  2 s so slow links still measure; predictions never drawn mid-line (=atLineEnd=); only
+  timed-out keystrokes count as misses; alternate-screen detection survives split and
+  multi-parameter sequences; turning off below half the threshold no longer waits on accuracy.
+  Each finding has a regression test.
+
+  Status of the verification: 20 passing, 1 todo (the M3 fixtures), run under vitest 3.2.4
+  outside the repo's installed dependencies, and type-checked under strict settings.
+  Revert-and-watch-fail: each fix was undone in a scratch copy of the module, and its
+  regression test failed (expiry floor, mid-line guard, timed-out-only misses, split
+  alt-screen sequence, multi-parameter DECSET, off-switch ungated by accuracy). The
+  expiry-floor test first passed under its mutation because it never fired the expiry
+  timer; it now does, and fails under the mutation.
+*** Verification
+  - =webui/shared/src/lib/terminal-local-echo.test.ts= — the predictor with a fake clock
+    and a screen model. Not yet run through =just webui-test-unit= (the repo dev
+    environment does not provision on the agent host at the time of writing).
+
+  Key source files:
+  - =webui/shared/src/lib/terminal-local-echo.ts=
+  - =webui/shared/src/lib/terminal-local-echo.test.ts=
+
+** M2: Panel wiring, configuration and per-viewer toggle
+  :PROPERTIES:
+  :status: planned
+  :END:
+
+*** Deliverables
+  - =TerminalPanel= creates a predictor only for a live, writable viewer (not read-only,
+    not =recordingUrl=). Keystrokes go through =input= before the =input= frame is sent;
+    every server =pty= chunk goes through =output= and is written as =prefix + chunk + suffix=.
+  - Per-viewer toggle in the panel header, stored in the browser only, not sent to the
+    agent or other viewers.
+  - =terminal-local-echo= read from the served settings (open question 1 in the spec). The
+    default is on when the key is absent.
+
+*** Verification
+  - =config-default-on= — with no value supplied, the panel predicts (component test).
+  - =viewer-toggle-off= — with the toggle off, the panel writes no prediction and the
+    screen equals the server output (component test).
+  - =read-only-never-predicts= — the observer view writes no prediction.
+
+  Blocked on: the served-settings path (spec open question 1), and coordination with the
+  webui-term session on the two hook points.
+
+** M3: Real-agent fixtures and the latency harness
+  :PROPERTIES:
+  :status: planned
+  :END:
+
+*** Deliverables
+  - Fixtures of real Claude Code and Codex output: the raw PTY bytes of an input box being
+    typed into, captured under the production recorder or a PTY capture, not hand-written.
+    Stored with their capture command and date.
+  - An injected-latency harness that replays each fixture through the real panel with a
+    fake socket, at 0, 30, 120 and 400 ms echo latency.
+
+*** Verification
+  - =agent-fixture-claude-code= and =agent-fixture-codex= — the grid after each fixture
+    equals the server output, and predictions back off on the agent's own redraws
+    (LECHO-AREQ6).
+  - =mismatch-rollback-real-output= — a fixture where the agent's redraw disagrees with
+    the prediction rolls it back.
+
+  Note: the unit-level =it.todo= in the test file is this milestone's placeholder.

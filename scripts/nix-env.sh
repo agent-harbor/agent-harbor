@@ -6,7 +6,9 @@ set -euo pipefail
 
 # Make every recipe (and the scripts it invokes) point the `platform` flake
 # input at the exact checked-out Git revision/NAR for nix build/bundle/eval/
-# derivation show. M0d's
+# derivation show. Release calls evaluate an unchanged reference lock that
+# names that same authenticated local source, preserving the committed-source
+# release guard without a remote fetch. M0d's
 # ah-rest-server -> ah-platform-api path dep lives in the platform submodule,
 # which the flake source excludes; see scripts/nix-override-shim.sh. BASH_ENV is
 # sourced by every non-interactive bash, so the `nix` wrapper applies to recipes

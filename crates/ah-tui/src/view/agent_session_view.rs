@@ -809,6 +809,11 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
     ContentLine::with_spans(spans)
 }
 
+/// Control-box time shown for a card whose row carries no event time
+/// (AFID-AREQ7: a value the view cannot know is shown as unknown, never as a
+/// plausible clock reading).
+const UNKNOWN_TIME: &str = "--:--";
+
 fn format_activity_row(
     row: &AgentActivityRow,
     theme: &Theme,
@@ -827,7 +832,7 @@ fn format_activity_row(
                     label: "THOUGHT".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -863,7 +868,7 @@ fn format_activity_row(
                     label: "EDITED".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -881,7 +886,7 @@ fn format_activity_row(
                     label: "READ".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -902,7 +907,7 @@ fn format_activity_row(
                     label: "DELETED".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -927,7 +932,7 @@ fn format_activity_row(
                 format!("{} {}", author.to_ascii_uppercase(), verb)
             };
 
-            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), "14:22".into()];
+            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()];
 
             // Place spinner inside the card body (lower-right) instead of control box.
             // For unconfirmed input, show a spinner indicator to reflect optimistic UI state.
@@ -1083,7 +1088,7 @@ fn format_activity_row(
                     label: title_label.into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:30".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -1185,7 +1190,7 @@ fn format_agent_question_card(
             label: "AGENT QUESTION".into(),
         }),
         control_box: ControlBox {
-            segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+            segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
             focused_segment: None,
         },
         content_area: ContentArea { lines },
@@ -1822,40 +1827,72 @@ pub fn render_agent_session(
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
-        // The unified footer spine (shared with the native SessionViewer): the
-        // health indicators on the left, `Context: N%` + the switch-affordance
-        // slot on the right. The right-side slot has two mutually-exclusive
-        // occupants:
+        // The status row shared with the native views, in the Agent Activity
+        // view's default template (`specs/Session-Viewer-Status-Bar.md`
+        // § Layout): `{halts} {changes} {spacer} {context} {switch} {acp}`,
+        // with the default gutter (§ Gutters). The view has no inbox source
+        // yet, and the cost, spending-rate, runway and shared widgets are not
+        // built yet. The switch affordance and the ACP label are mutually
+        // exclusive:
         //  (a) the interactive runtime UI-switch affordance
-        //      (Session-Viewer-UI-Extensions M2) — a clickable
-        //      "<key> Switch to <Agent> TUI" segment drawn WITH a `SwitchUi` hit
-        //      zone (record/replay sessions that have a native view); or
-        //  (b) a passive ` <Agent> (ACP) ` label naming the bridged ACP agent,
+        //      (Session-Viewer-UI-Extensions M2), a clickable
+        //      "<key> Switch to <Agent> TUI" with a `SwitchUi` hit zone
+        //      (record/replay sessions that have a native view); or
+        //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
-        let (slot_label, slot_clickable): (&str, bool) = if vm.show_switch_affordance() {
-            (vm.switch_affordance_label(), true)
-        } else if !vm.acp_info_label().is_empty() {
-            (vm.acp_info_label(), false)
-        } else {
-            ("", false)
+        use crate::view::status_bar::{
+            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusWidget, render_relay_notice,
+            render_status_row,
         };
 
+        // The row spans the whole screen width: its gutter is counted from the
+        // screen's edges, not from the view's content margin, so it is the
+        // default inset of 1 (§ Gutters), like a native view of an agent with
+        // that inset.
+        let footer_area = Rect {
+            x: area.x,
+            width: area.width,
+            ..footer_area
+        };
+        // The live recorder's relay notice, while its relay is degraded,
+        // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
+        let footer_area = match vm.relay_notice() {
+            Some(notice) => {
+                render_relay_notice(frame, footer_area, notice, theme, DEFAULT_STATUS_ROW_INSET)
+            }
+            None => footer_area,
+        };
         let indicators = vm.footer_indicators();
-        let slot_rect = crate::view::status_bar::render_unified_status_bar(
-            frame,
-            footer_area,
-            theme,
-            &indicators,
-            vm.context_percent_opt(),
-            slot_label,
-            slot_clickable,
+        let switch = vm
+            .show_switch_affordance()
+            .then(|| {
+                StatusWidget::switch(
+                    vm.switch_affordance_label(),
+                    vm.switch_affordance_short(),
+                    theme,
+                    AgentSessionMouseAction::SwitchUi,
+                )
+            })
+            .flatten();
+        let acp = (!vm.show_switch_affordance())
+            .then(|| StatusWidget::acp(vm.acp_info_label(), theme))
+            .flatten();
+        let row = StatusRow::new(
+            DEFAULT_STATUS_ROW_INSET,
+            [
+                Some(StatusWidget::halts(&indicators, theme)),
+                StatusWidget::changes(&indicators, theme),
+            ],
+            [
+                vm.context_percent_opt().map(|percent| StatusWidget::context(percent, theme)),
+                switch,
+                acp,
+            ],
         );
-
-        // Only the interactive switch affordance registers a hit zone; the passive
-        // ACP label is never clickable (the renderer returns `None` for it).
-        if let Some(rect) = slot_rect {
-            if let Some(h) = hits.as_deref_mut() {
-                h.register(rect, AgentSessionMouseAction::SwitchUi);
+        let hits_drawn = render_status_row(frame, footer_area, theme, &row);
+        if let Some(h) = hits.as_deref_mut() {
+            for (action, rect) in hits_drawn {
+                h.register(rect, action);
             }
         }
     }
@@ -1953,7 +1990,60 @@ pub fn render_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::task_execution::PipelineSegment;
+    use crate::view_model::task_execution::{InputType, PipelineSegment};
+
+    /// AF-M5 / AFID-AREQ7 (specs/Activity-View-Fidelity.md): a card whose row
+    /// carries no event time must show the time as unknown. The views used to
+    /// print a fixed `14:22` on every thought, edit, read, delete and user
+    /// prompt, which reads as a real timestamp and is wrong for every session.
+    #[test]
+    fn rows_without_event_time_show_unknown_not_a_fabricated_clock() {
+        let theme = Theme::default();
+        let rows = [
+            AgentActivityRow::AgentThought {
+                thought: "reasoning".into(),
+            },
+            AgentActivityRow::AgentEdit {
+                file_path: "src/lib.rs".into(),
+                lines_added: 1,
+                lines_removed: 0,
+                description: None,
+            },
+            AgentActivityRow::AgentRead {
+                file_path: "src/lib.rs".into(),
+                range: None,
+            },
+            AgentActivityRow::AgentDeleted {
+                file_path: "src/old.rs".into(),
+                lines_removed: 3,
+            },
+            AgentActivityRow::UserInput {
+                author: "you".into(),
+                content: "hello".into(),
+                input_type: InputType::Text,
+                confirmed: true,
+                timestamp: std::time::Instant::now(),
+            },
+            AgentActivityRow::Plan {
+                entries: Vec::new(),
+                is_update: false,
+                timestamp: None,
+            },
+        ];
+        for row in &rows {
+            let card = format_activity_row(row, &theme, false, None);
+            let segments: Vec<&str> =
+                card.control_box.segments.iter().map(|s| s.content.as_str()).collect();
+            assert!(
+                !segments.contains(&"14:22"),
+                "{row:?} shows the fixed clock 14:22: {segments:?}"
+            );
+            assert!(
+                segments.contains(&UNKNOWN_TIME),
+                "{row:?} must mark its time as unknown: {segments:?}"
+            );
+        }
+    }
 
     /// Verifies pipeline commands are colored based on their execution status.
     #[test]

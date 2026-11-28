@@ -115,6 +115,7 @@ impl ServersArgs {
                     api_key.is_some() || api_key_file.is_some(),
                 )?;
                 let entry = ServerEntry {
+                    fallback_urls: Vec::new(),
                     url,
                     auth_mode,
                     api_key,
@@ -122,6 +123,7 @@ impl ServersArgs {
                     user_id: user,
                     enabled: !disabled,
                 };
+                refuse_pinned_server_write(&config.provenance, &name, "add")?;
                 let reload = daemon_reload_base_url(config);
                 let outcome = run_add(&config_path, &name, entry, reload.as_deref()).await?;
                 if let Some(key_file) = &outcome.stored_key_file {
@@ -158,6 +160,7 @@ impl ServersArgs {
                 Ok(())
             }
             ServersCommand::Remove { name } => {
+                refuse_pinned_server_write(&config.provenance, &name, "remove")?;
                 let reload = daemon_reload_base_url(config);
                 run_remove(&config_path, &name, reload.as_deref()).await?;
                 println!("Removed server '{name}' from {}", config_path.display());
@@ -173,14 +176,8 @@ impl ServersArgs {
 /// spawns one: a status query must not bring up the thing it reports on.
 async fn running_daemon_server_connections()
 -> Result<Option<Vec<ah_server::server_pool::ServerConnectionStatus>>> {
-    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
-        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
-        _ => return Ok(None),
-    };
-    let mut stream: ah_ipc::BoxedIpcStream = match ah_ipc::connect(&control_sock).await {
-        Ok(stream) => Box::new(stream),
-        Err(_) => return Ok(None),
+    let Some(mut stream) = crate::session_broker::running_daemon_control_stream().await else {
+        return Ok(None);
     };
     let rows = ah_server::rpc::client::server_connections_on_stream(&mut stream)
         .await
@@ -264,6 +261,19 @@ pub fn format_server_connections_table(
         line([&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]]);
     }
     out
+}
+
+/// Refuse adding or removing `[servers.<name>]` in the user scope when a pin
+/// bound below it covers that entry (`enforced = ["servers"]` in the system
+/// file, say): the merge would discard the change, so reporting it done would
+/// be the failure `specs/Configuration.md` §"Admin-enforced values" forbids.
+fn refuse_pinned_server_write(
+    provenance: &config_core::provenance::Provenance,
+    name: &str,
+    verb: &'static str,
+) -> Result<()> {
+    provenance.refuse_pinned_write(verb, &format!("servers.{name}"), config_core::Scope::User)?;
+    Ok(())
 }
 
 /// The user-scope config file the catalog is written to.
@@ -666,6 +676,7 @@ mod tests {
                 probe_rtt_ms: None,
                 consecutive_failures: failures,
                 next_retry_ms: None,
+                address_index: 0,
                 connects: 0,
                 last_failure: None,
                 last_error: error.map(str::to_string),
@@ -726,6 +737,7 @@ mod tests {
             probe_rtt_ms: Some(3),
             consecutive_failures: 0,
             next_retry_ms: None,
+            address_index: 0,
             connects: 1,
             last_failure: None,
             last_error: None,
@@ -739,6 +751,36 @@ mod tests {
             serde_json::to_value(&row).unwrap(),
             "rows are the control socket's rows, unchanged"
         );
+    }
+
+    /// `ah servers add|remove` refuse an entry a pin below the user scope
+    /// covers — a pin on the whole `servers` table or on the entry — naming
+    /// the pin, and let any other entry through. Before, they wrote the user
+    /// file and reported success for an entry the merge discarded.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn servers_add_and_remove_refuse_an_entry_a_lower_pin_covers() {
+        let mut pins = config_core::provenance::Provenance::default();
+        pins.pinned_by.insert("servers".to_owned(), config_core::Scope::System);
+        let error = refuse_pinned_server_write(&pins, "corp", "add").expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            "Cannot add 'servers.corp' in user scope: it is enforced by the system scope's pin \
+             on 'servers', which a user value cannot override"
+        );
+
+        let mut pins = config_core::provenance::Provenance::default();
+        pins.pinned_by.insert("servers.corp".to_owned(), config_core::Scope::DbOrg);
+        let error = refuse_pinned_server_write(&pins, "corp", "remove").expect_err("refused");
+        assert!(
+            error.to_string().starts_with("Cannot remove 'servers.corp' in user scope"),
+            "{error}"
+        );
+        refuse_pinned_server_write(&pins, "other", "add").expect("an unpinned entry is writable");
+        // A pin the user scope itself bound does not refuse the user's write.
+        let mut pins = config_core::provenance::Provenance::default();
+        pins.pinned_by.insert("servers".to_owned(), config_core::Scope::User);
+        refuse_pinned_server_write(&pins, "corp", "add").expect("a user pin binds only above");
     }
 
     #[test]
@@ -811,6 +853,7 @@ mod tests {
 
     fn api_key_entry(url: &str, key: &str) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: Some(key.to_string()),
@@ -998,6 +1041,7 @@ mod tests {
             &path,
             "home-lab",
             ServerEntry {
+                fallback_urls: Vec::new(),
                 url: "http://192.168.1.100:4000".to_string(),
                 auth_mode: ServerAuthMode::Header,
                 api_key: None,
@@ -1118,6 +1162,7 @@ mod tests {
 
     fn key_file_entry(url: &str, key_file: &Path) -> ServerEntry {
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: url.to_string(),
             auth_mode: ServerAuthMode::ApiKey,
             api_key: None,
@@ -1322,6 +1367,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let header = ServerEntry {
+            fallback_urls: Vec::new(),
             url: "https://h.example".into(),
             auth_mode: ServerAuthMode::Header,
             api_key: None,

@@ -1,0 +1,111 @@
+#+TITLE: The live recorder takes the mouse wheel, a typed `?` and F4 from the agent
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-02, 8bf17afa3)
+  :recorded: 2026-11-01
+  :observed_in: fleet build 0.6.16 (agent-harbor 4ee2688b), interactive `ai --ah-lite claude` in tmux 3.6a with `mouse on`
+  :area: crates/ah-tui/src/record.rs (live viewer loop), crates/ah-tui/src/view_model/session_viewer_model.rs (resolves_key), crates/ah-tui/src/switchable.rs
+  :END:
+
+* Observed
+
+  In an interactive `ai --ah-lite claude` session (the recorder's live
+  viewer, `ah claude --no-sandbox --working-copy in-place --fs-snapshots
+  disable --home-isolation host -- ...`) in a tmux pane:
+
+  1. The mouse wheel started tmux's own scrolling (copy mode). Claude Code
+     scrolls its own UI on wheel events, which never reached it.
+  2. A `?` typed in the middle of a prompt opened Agent Harbor's keyboard
+     shortcuts screen instead of typing `?`.
+  3. F4 (the native ⇄ Agent Activity switch) did nothing.
+
+* Expected
+
+  The third-party agent owns the keyboard and the mouse of its own terminal;
+  Agent Harbor's commands are reached through a leader key. The operator's
+  decisions (2026-11-01) are `specs/ah-agent-record.md` §6.0.5, LRK-AREQ1..8.
+
+* Cause
+
+  1. The live viewer never enables mouse tracking on its terminal, so tmux
+     (`mouse on`) treats the pane as not tracking the mouse and acts on the
+     wheel itself. The agent's own `CSI ? 1000 h` reaches only the recorder's
+     vt100 model.
+  2. `SessionViewerViewModel::handle_key_event` opens the shortcut help on a
+     bare `?` (hard-coded, not a keymap operation) in every viewer mode. The
+     live loop also writes the `?` to the agent, and the open help then takes
+     the next key to close itself before that key, too, is written.
+  3. In 0.6.16 `SessionViewerViewModel::resolves_key` claimed F4 as
+     `keys:toggle-agent-activity-ui`, and the live loop had no handler for
+     it: the key was neither written to the agent nor acted on. 6075d0b5a2
+     (on `agents` since 2026-11-01) made bare F4 toggle; the operator's
+     decision moves the toggle behind the leader.
+
+* Resolution
+
+  Specified by 37fa8f64e (`specs/ah-agent-record.md` §6.0.5, LRK-AREQ1..8;
+  `specs/TUI-Keyboard-Shortcuts.md`; `specs/Agent-Activity-TUI-PRD.md`) and
+  fixed by 8bf17afa3 ("feat(ah-tui): leader key, command palette and mouse
+  mirroring in the live recorder"):
+
+  1. The live recorder mirrors the agent's mouse-tracking modes (9, 1000,
+     1002, 1003, with 1006 for itself) onto its terminal and writes each
+     event over the agent's area to the agent in the agent's encoding, at
+     agent-relative coordinates. With `mouse on`, tmux now passes the wheel
+     to the pane and does not enter copy mode. An agent that tracks no mouse
+     leaves the wheel to the outer terminal, as before.
+  2. In the native view every key is the agent's unless it follows the
+     leader `keys:ah-leader` (default `Ctrl+^`, chosen from a survey of the
+     agents' and multiplexers' bindings). A bare `?` reaches the agent;
+     leader `?` opens a command palette that lists every Agent Harbor
+     command and runs the selected one.
+  3. The native ⇄ Agent Activity switch is leader `F4`; a bare `F4` is the
+     agent's. The status row always names the leader
+     (`Ctrl+^ to execute AH commands`) and lists the followers in leader
+     mode. Inbox next/prev (`Alt+]`/`Alt+[`) need no leader and show as
+     clickable `‹ N ›` while an inbox source is attached; nothing attaches
+     one until `ah inbox` ships (`specs/CLI/inbox.md`, Proposed).
+
+  Regression tests: `recorder_question_mark_mid_prompt_reaches_the_agent`,
+  `recorder_leader_palette_switches_views_and_bare_f4_is_the_agents`,
+  `recorder_forwards_wheel_to_a_mouse_tracking_agent` and the control
+  `recorder_leaves_wheel_to_tmux_when_the_agent_tracks_no_mouse` in
+  `crates/ah-cli/tests/recorder_terminal_input_e2e.rs` (a private tmux
+  server with `mouse on`, and real wheel events typed into an attached
+  client), plus `lrk_*` in `crates/ah-tui/tests/live_recorder_leader_key.rs`
+  and `crates/ah-tui/tests/live_recorder_mouse.rs`. Each failed on the
+  unfixed code for the reason above.
+
+  Inside an Agent Harbor session the e2e target must run outside the
+  session's command-trace preload: a freshly built `ah` loads a second
+  shim and the stand-in agent overflows its stack. That defect is recorded
+  in `2026-11-02-a-second-command-trace-shim-preloaded-under-an-agent-harbor-session-overflows-the-stack-so-mitm-tests-run-from-a-session-fail.org`.
+
+* Scope boundaries (checked 2026-11-02)
+
+  None of the following is left open by this issue; each is either the
+  specified behaviour or a separate, already recorded defect that fails the
+  same way on the commit before this work (1993de682):
+
+  - Inbox next/prev act without the leader and show `‹ N ›` while an inbox
+    source is attached (LRK-AREQ7). The source is the server's inbox order,
+    `ah inbox` (FM-AREQ16/17, `specs/CLI/inbox.md`, Proposed); the viewer
+    side is implemented and tested against a stand-in source.
+  - At 120 columns the leader caption takes its short form only while the
+    scroll indicator is shown, the order LRK-AREQ5 and the PRD Footer
+    section specify; no indicator is dropped before it.
+  - `snapshot_indicator_gutter_line_correspondence` failed 6/10 before and
+    7/10 after this work: the test compared the live screen's marks with
+    the final replay, after later output had moved a mark. Fixed by
+    0aa6cce65 (the marks are checked against the replay at the captured
+    screen; regression test
+    `gutter_marks_are_checked_against_the_replay_at_the_screen`).
+  - The model and arena default tests in `ah-tui`:
+    `2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org`.
+  - The `snapshot_indicator_*_transparent_request_capture` and
+    `snapshot_indicator_goose` tests:
+    `2026-10-31-claude-code-first-run-fails-tls-to-platform-claude-com-under-request-capture.org`,
+    `2026-10-08-cursor-transparent-capture-produces-no-tool-events.md` and
+    `2026-10-10-transparent-capture-tests-resolve-the-real-provider-hosts-through-public-dns.md`.
+  - The second command-trace shim under a session (above).

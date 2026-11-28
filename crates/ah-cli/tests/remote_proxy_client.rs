@@ -40,6 +40,18 @@
 //!   refuses any CA that fails `require_name_constrained`, so a proxy that
 //!   serves one is by definition not the real one. The stand-in models exactly that
 //!   attacker; the server report it is checked against is real.
+//! - **Late forwarder** (`LateForwarder`), in the decision Q103 tests: a
+//!   loopback TCP port that refuses connections for a set time and then
+//!   forwards each connection's bytes, unchanged both ways, to the real
+//!   server or the real proxy. It models a server or proxy being restarted,
+//!   which the real binaries cannot be made to do on cue without losing
+//!   their state; it never answers on its own.
+//! - **Untrusted TLS listener**, only in
+//!   `remote_proxy_launch_does_not_retry_tls_failures_or_answers`: a loopback
+//!   listener presenting a `localhost` leaf of a throwaway CA, so the
+//!   device's handshake fails certificate verification. The real proxy only
+//!   presents leaves of its own CA, which the device trusts, so a listener
+//!   the device must refuse is by definition not the real proxy.
 //!
 //! Each test logs to its own file and prints the path only on failure.
 
@@ -49,6 +61,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ah_cli::connect_retry::{self, ConnectRetry};
 use ah_cli::llm_proxy_client::{
     CA_CACHE_FILE, CaptureSessionParams, DeviceTokenStore, RemoteProxyClient,
     RemoteProxyClientError, ReplacedToken, TOKEN_CACHE_FILE, TokenRefusal,
@@ -1714,4 +1727,386 @@ async fn remote_proxy_token_store_registers_once_and_renews_expired() {
     let (again, issued) = store.usable_or_register().await.expect("reuse");
     assert!(!issued);
     assert_eq!(again.token_id, renewed.token_id);
+}
+
+// ---------------------------------------------------------------------------
+// Transient connection failures (decision Q103)
+// ---------------------------------------------------------------------------
+
+/// Every `tracing` event of this test binary, formatted, so a test can see
+/// the client's retry log. Installed once; tests tell their own events apart
+/// by the loopback ports they use.
+fn captured_log() -> String {
+    static BUFFER: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    let buffer = BUFFER.get_or_init(|| {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let sink = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || CapturedWriter(sink.clone()))
+            .finish();
+        // Another test installing a subscriber first only loses the log.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        buffer
+    });
+    String::from_utf8_lossy(&buffer.lock().expect("log buffer")).into_owned()
+}
+
+struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A loopback port nothing listens on (bound once and released, so the
+/// kernel refuses connections to it).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("addr")
+        .port()
+}
+
+/// A transparent TCP forwarder to `upstream` that starts listening on `port`
+/// only after `delay`: until then a connection to it is refused, as one to a
+/// server or proxy that is being restarted is. It counts the connections it
+/// accepts and forwards their bytes unchanged both ways (TLS passes through
+/// it end to end); it never answers on its own.
+struct LateForwarder {
+    port: u16,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LateForwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl LateForwarder {
+    fn start(upstream: std::net::SocketAddr, delay: Duration) -> Self {
+        let port = free_port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        let task = tokio::spawn(async move {
+            sleep(delay).await;
+            let listener =
+                TcpListener::bind(("127.0.0.1", port)).await.expect("bind the late forwarder");
+            while let Ok((mut client, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok(mut server) = TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            accepted,
+            task,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A `[servers.home]` catalog naming the server at `url`, with `server`'s
+/// owner key (or `api_key`), in `dir`.
+fn catalog_for(dir: &Path, url: &str, api_key: &str) -> ServerAccessContext {
+    let key_file = dir.join("server.apikey");
+    std::fs::write(&key_file, api_key).expect("key file");
+    let catalog = dir.join("config.toml");
+    std::fs::write(
+        &catalog,
+        format!(
+            "[servers.home]\nurl = \"{url}\"\nauth_mode = \"api_key\"\napi_key_file = \"{}\"\nenabled = true\n",
+            key_file.display()
+        ),
+    )
+    .expect("catalog");
+    ServerAccessContext {
+        user_config_path: catalog,
+        credentials_dir: None,
+    }
+}
+
+/// A client reaching the server at `server_url` through `access`, for the
+/// proxy at `proxy_url`, drawing retries from `retry`.
+fn client_via(
+    access: &ServerAccessContext,
+    server_url: &str,
+    proxy_url: &str,
+    device: &str,
+    state_dir: &Path,
+    retry: &ConnectRetry,
+) -> RemoteProxyClient {
+    let target = RestTargetArgs::default()
+        .client_for_server_in("home", access)
+        .expect("resolve the server through the catalog");
+    RemoteProxyClient::new(
+        RemoteLlmProxy {
+            url: LlmProxyUrl::parse(proxy_url).expect("proxy url"),
+            server: Some("home".to_string()),
+            ca_sha256: None,
+        },
+        server_url.to_string(),
+        target,
+        device.to_string(),
+        state_dir,
+    )
+    .with_connect_retry(retry.clone())
+}
+
+/// Decision Q103: a server and a proxy that refuse connections for a moment
+/// (each comes up while the launch's budget lasts) do not fail the launch;
+/// each retry is logged with the endpoint it was for, and the budget the
+/// launch's calls share is drawn down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_launch_rides_out_a_briefly_unreachable_server_and_proxy() {
+    let mut log =
+        TestLog::new("remote_proxy_launch_rides_out_a_briefly_unreachable_server_and_proxy");
+    let _ = captured_log();
+    let server = Server::start().await;
+    let proxy = Proxy::start(&server, &mut log).await;
+    let server_addr: std::net::SocketAddr = server
+        .url()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .expect("server addr");
+    // The server comes up 600 ms after the first attempt (two retries:
+    // 250 ms, 500 ms); the proxy 1.5 s after it, so the CA fetch, made at
+    // about 0.75 s, is refused once and served after the 1 s delay.
+    let server_late = LateForwarder::start(server_addr, Duration::from_millis(600));
+    let proxy_late = LateForwarder::start(proxy.addr, Duration::from_millis(1500));
+    let server_url = format!("http://127.0.0.1:{}", server_late.port);
+    let proxy_url = format!("https://{PUBLIC_NAME}:{}", proxy_late.port);
+    let dir = tempfile::tempdir().expect("catalog dir");
+    let access = catalog_for(dir.path(), &server_url, &server.owner_key);
+    let state = tempfile::tempdir().expect("state");
+    let retry = ConnectRetry::new();
+    let started = std::time::Instant::now();
+
+    let prepared = client_via(
+        &access,
+        &server_url,
+        &proxy_url,
+        &device_id(),
+        state.path(),
+        &retry,
+    )
+    .prepare(&params())
+    .await
+    .expect("the launch is prepared once the server and the proxy are up");
+    let elapsed = started.elapsed();
+    log.line(format!(
+        "prepared in {elapsed:?}: {}",
+        prepared.capture_session.capture_session_id
+    ));
+    assert!(server_late.accepted() >= 1 && proxy_late.accepted() >= 1);
+    let spent = connect_retry::DEFAULT_SCHEDULE.len() - retry.remaining().len();
+    assert!(
+        spent >= 3,
+        "the server's and the proxy's retries share the budget ({spent} spent)"
+    );
+    assert!(elapsed < Duration::from_secs(10), "bounded: {elapsed:?}");
+
+    let captured = captured_log();
+    let retries_of = |port: u16| {
+        captured
+            .lines()
+            .filter(|line| line.contains("transient connection failure; retrying"))
+            .filter(|line| line.contains(&format!(":{port}/")))
+            .count()
+    };
+    assert!(
+        retries_of(server_late.port) >= 1,
+        "the server's retries are logged:\n{captured}"
+    );
+    assert!(
+        retries_of(proxy_late.port) >= 1,
+        "the proxy's retries are logged:\n{captured}"
+    );
+}
+
+/// Decision Q103: a server that stays down fails the launch with the clear
+/// "unreachable" diagnostic, saying it retried, once the budget is spent —
+/// within a bounded time — and a proxy that stays down (refused, or a name
+/// that does not resolve) does the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_launch_refuses_a_server_or_proxy_that_stays_down() {
+    let mut log = TestLog::new("remote_proxy_launch_refuses_a_server_or_proxy_that_stays_down");
+    let budget: Duration = connect_retry::DEFAULT_SCHEDULE.iter().sum();
+
+    // The server is down.
+    let dir = tempfile::tempdir().expect("catalog dir");
+    let down = format!("http://127.0.0.1:{}", free_port());
+    let access = catalog_for(dir.path(), &down, "owner-key-unused");
+    let state = tempfile::tempdir().expect("state");
+    let started = std::time::Instant::now();
+    let error = client_via(
+        &access,
+        &down,
+        "https://localhost:9",
+        &device_id(),
+        state.path(),
+        &ConnectRetry::new(),
+    )
+    .prepare(&params())
+    .await
+    .expect_err("the server is down");
+    let elapsed = started.elapsed();
+    log.line(format!("server down after {elapsed:?}: {error}"));
+    assert!(
+        matches!(error, RemoteProxyClientError::ServerUnreachable { .. }),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("is unreachable"), "{message}");
+    assert!(message.contains("retried 4 times over 3.75 s"), "{message}");
+    assert!(elapsed >= budget, "the whole budget is used: {elapsed:?}");
+    assert!(
+        elapsed < budget + Duration::from_secs(3),
+        "bounded: {elapsed:?}"
+    );
+
+    // The server is up and vouches for a proxy, which is down or whose
+    // name does not resolve.
+    let server = Server::start().await;
+    let _proxy = Proxy::start(&server, &mut log).await;
+    for proxy_url in [
+        format!("https://{PUBLIC_NAME}:{}", free_port()),
+        // RFC 6761 § 6.4: `.invalid` never resolves.
+        "https://agent-harbor-retry-test.invalid:443".to_string(),
+    ] {
+        let state = tempfile::tempdir().expect("state");
+        let started = std::time::Instant::now();
+        let error = client(&server, &proxy_url, None, &device_id(), state.path())
+            .with_connect_retry(ConnectRetry::new())
+            .prepare(&params())
+            .await
+            .expect_err("the proxy is down");
+        let elapsed = started.elapsed();
+        log.line(format!("proxy {proxy_url} down after {elapsed:?}: {error}"));
+        assert!(
+            matches!(error, RemoteProxyClientError::ProxyUnreachable { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("retried 4 times"), "{error}");
+        assert!(elapsed >= budget, "{proxy_url}: {elapsed:?}");
+        assert!(
+            elapsed < budget + Duration::from_secs(5),
+            "{proxy_url}: {elapsed:?}"
+        );
+    }
+}
+
+/// Decision Q103: failures a retry cannot fix are not retried. A proxy
+/// listener whose certificate does not chain to the verified CA (a TLS
+/// failure at connect) is refused after one connection, and a server that
+/// answers `401` (a wrong key) is refused at once; neither draws on the
+/// budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_proxy_launch_does_not_retry_tls_failures_or_answers() {
+    let mut log = TestLog::new("remote_proxy_launch_does_not_retry_tls_failures_or_answers");
+    let server = Server::start().await;
+    let proxy = Proxy::start(&server, &mut log).await;
+    let device = device_id();
+    let state = tempfile::tempdir().expect("state");
+    // A first launch caches the verified CA, so the next one goes straight
+    // to the capture session over TLS that trusts only that CA.
+    client(&server, &proxy.url(), None, &device, state.path())
+        .prepare(&params())
+        .await
+        .expect("first launch");
+
+    // A TLS listener on `localhost` presenting a leaf of another CA: the
+    // stand-in for a listener the device must not trust (module header).
+    let other = generate_ca("agent-harbor-test-retry-mismatch").expect("CA");
+    let acceptor = acceptor(&other.cert_pem, &other.key_pem, &other.cert_der);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acceptor.accept(stream).await;
+            });
+        }
+    });
+    let retry = ConnectRetry::new();
+    let started = std::time::Instant::now();
+    let error = client(
+        &server,
+        &format!("https://{PUBLIC_NAME}:{port}"),
+        None,
+        &device,
+        state.path(),
+    )
+    .with_connect_retry(retry.clone())
+    .prepare(&params())
+    .await
+    .expect_err("the certificate is not trusted");
+    let elapsed = started.elapsed();
+    task.abort();
+    log.line(format!("TLS mismatch after {elapsed:?}: {error}"));
+    assert!(
+        matches!(error, RemoteProxyClientError::ProxyUnreachable { .. }),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("retried"), "{error}");
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one connection"
+    );
+    assert_eq!(
+        retry.remaining().len(),
+        connect_retry::DEFAULT_SCHEDULE.len()
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "refused at once: {elapsed:?}"
+    );
+
+    // The server answers 401 to a wrong key.
+    let dir = tempfile::tempdir().expect("catalog dir");
+    let access = catalog_for(dir.path(), &server.url(), "not-the-owner-key");
+    let retry = ConnectRetry::new();
+    let error = client_via(
+        &access,
+        &server.url(),
+        &proxy.url(),
+        &device,
+        state.path(),
+        &retry,
+    )
+    .prepare(&params())
+    .await
+    .expect_err("the key is wrong");
+    log.line(format!("wrong key: {error}"));
+    assert!(
+        matches!(error, RemoteProxyClientError::ServerRefused { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        retry.remaining().len(),
+        connect_retry::DEFAULT_SCHEDULE.len()
+    );
 }

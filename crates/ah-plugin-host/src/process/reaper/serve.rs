@@ -34,8 +34,23 @@ const POLL_MS: libc::c_int = 20;
 pub(super) const RETIRE_ROUNDS: u32 = 1000;
 /// How long the reaper keeps trying, after a kill, to prove the tree dead
 /// before it answers the kill as unconfirmed (it must stay well below the
-/// owner's command timeout, 5 s).
-pub(super) const SETTLE: Duration = Duration::from_secs(2);
+/// owner's [`super::COMMAND_TIMEOUT`]).
+///
+/// CAREFUL: this is the safety valve on a *synchronous* guarantee, so it is
+/// deliberately generous. `PluginHost`'s drop promises that every tree is
+/// dead when it returns, and keeps that promise by waiting here; when this
+/// bound expires the kill is answered `Unconfirmed`, drop returns anyway,
+/// and processes outlive their owner. Two seconds was not enough on a
+/// runner finishing 21194 tests: the drop returned with `[15137, 15138]`
+/// still running and the companion test saw `unconfirmed` true on a host
+/// whose `/proc` is provable (run 44410708418, job 135556058920 -- one
+/// event, two failures). Ten seconds, which is still well below the owner's
+/// bound, and in the same spirit as `HELLO_TIMEOUT`'s 30 s and
+/// `START_TIMEOUT`'s 120 s, both already generous for exactly this reason.
+/// The cost is a drop that can block longer on a thrashing host, which is
+/// what "synchronous" means; the alternative is a guarantee that quietly
+/// does not hold when the machine is busy.
+pub(super) const SETTLE: Duration = Duration::from_secs(10);
 /// Processes the reaper's walk has room for before its buffers grow.
 const WALK_CAPACITY: usize = 32 * 1024;
 /// Exit status of an executable started with the reaper argument by anyone

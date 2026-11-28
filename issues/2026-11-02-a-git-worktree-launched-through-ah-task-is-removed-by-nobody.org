@@ -1,0 +1,62 @@
+#+TITLE: A Git worktree launched through =ah task= is removed by nobody: the in-process task manager exits with the CLI, and the daemon must not reap what it cannot see
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs a product decision)
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 9a26e095330 (agents), by reading the code during the HL16 WTLEAK fix
+  :area: crates/ah-cli/src/task.rs (create_task_manager_no_recording), crates/ah-tui-multiplexer/src/task_manager_init.rs (TaskManagerConfig::outlives_sessions), crates/ah-core/src/session_workspace_cleanup.rs
+  :milestone: milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16 (WTLEAK), Outstanding Tasks
+  :END:
+
+  Split out of the closed issue
+  =2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree=
+  (fixed in =ce46b73f50a= and =9a26e095330=): that fix removes a task
+  session's Git worktree when the session ends and records the obligation
+  durably so a daemon restart can finish it, but only for a task manager
+  that outlives the sessions it prepares. =ah task= is not one.
+
+* Expected
+
+  A worktree prepared for an =ah task --working-copy worktree= launch with
+  the Git provider is removed when that session ends
+  (=specs/FS-Snapshots/Git-Based-Snapshots.md= § Cleanup, "Task session
+  worktrees").
+
+* Observed
+
+  =ah task= (=crates/ah-cli/src/task.rs=) launches through an in-process
+  task manager (=create_task_manager_no_recording=) whose recorder socket is
+  unique to that process, and the CLI exits right after the launch. That
+  task manager never sees the session end. The daemon's startup
+  reconciliation cannot stand in for it: its live-session view is the daemon
+  recording aggregator's, which never saw that session's recorder, so a
+  durable record from this path would have made the next daemon start remove
+  the worktree after the grace period, possibly underneath a still-running
+  agent. The fix therefore keeps this path's obligation in memory only
+  (=TaskManagerConfig::outlives_sessions = false=; unit test
+  =a_task_manager_that_exits_with_its_launcher_leaves_no_obligation_for_the_daemon_to_reap=),
+  which means the worktree is removed by nobody: the pre-existing leak
+  remains for =ah task= launches.
+
+* Decision needed
+
+  Either
+  - have =ah task= launch through the daemon-hosted task manager (as the
+    dashboard and =ah tui= do over the control-socket RPC), so the daemon
+    observes the session's end and owns the obligation; or
+  - give a Git worktree an owner-liveness wrapper like ZFS's
+    =ah agent workspace run-owned=, so the process that owns the worktree
+    removes it when the agent exits regardless of which task manager
+    prepared it.
+
+  Whichever is chosen, the =local_task_manager.rs= unit test above pins the
+  invariant that must survive: no daemon start removes a worktree whose
+  session it cannot see.
+
+* Related
+
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org, HL16
+    (WTLEAK), Outstanding Tasks (first item).
+  - specs/FS-Snapshots/Git-Based-Snapshots.md § Cleanup, "Task session
+    worktrees".

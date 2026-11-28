@@ -188,7 +188,18 @@ where
 pub struct SimResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    /// The body's bytes as sent: a compressed body (with its
+    /// `content-encoding` among `headers`) is sent as it is.
+    pub body: Vec<u8>,
+}
+
+/// Whether a request's `Accept-Encoding` values offer `coding` (a list
+/// member, ignoring quality values; RFC 9110 § 12.5.3).
+pub fn offers_coding(accept_encoding: &[String], coding: &str) -> bool {
+    accept_encoding
+        .iter()
+        .flat_map(|value| value.split(','))
+        .any(|member| member.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(coding))
 }
 
 impl SimResponse {
@@ -197,7 +208,7 @@ impl SimResponse {
         Self {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: PROVIDER_BODY.to_string(),
+            body: PROVIDER_BODY.into(),
         }
     }
 }
@@ -361,13 +372,14 @@ impl ProviderSim {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        let response = format!(
-            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{}",
+        let mut response = format!(
+            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
             answer.status,
             answer.body.len(),
-            answer.body
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
+        )
+        .into_bytes();
+        response.extend_from_slice(&answer.body);
+        let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;
     }
 
@@ -473,6 +485,9 @@ pub struct ProxySetup {
     /// so a test never sees the credentials of a unit the test runner itself
     /// may run in.
     pub credentials_directory: Option<PathBuf>,
+    /// Further environment variables of the proxy process (for example the
+    /// account-health test clock, decision Q95).
+    pub extra_env: Vec<(String, std::ffi::OsString)>,
 }
 
 impl ProxySetup {
@@ -525,6 +540,7 @@ impl ProxySetup {
             token_verifier_args: None,
             config_extra: String::new(),
             credentials_directory: None,
+            extra_env: Vec::new(),
         };
         setup.write_config();
         setup
@@ -577,6 +593,50 @@ impl ProxySetup {
         ah_credentials::storage::write_account_credentials(&config, &account, &payload, None, None)
             .await
             .expect("write account credentials");
+    }
+
+    /// Remove an account from the proxy host's registry the way `ah
+    /// credentials remove` does for an account the vault does not hold
+    /// (`remove_account` in `crates/ah-cli/src/credentials/commands.rs`):
+    /// the registry entry, saved, then its key files. The running proxy
+    /// reads the registry again for every account it resolves.
+    pub async fn remove_account(&self, agent: ah_credentials::AgentSoftware, name: &str) {
+        let config = self.credentials_config();
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("load registry");
+        registry
+            .remove_account_by_name_and_agent(name, &agent)
+            .await
+            .expect("remove account")
+            .expect("the account is in the registry");
+        registry.save().await.expect("save registry");
+        for encrypted in [true, false] {
+            let path =
+                ah_credentials::storage::credential_file_path(&config, name, &agent, encrypted)
+                    .expect("credential path");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Set an account's registry status (for example
+    /// `AccountStatus::Inactive`), as the registry records it when the
+    /// account is disabled, retired or its login expired, and save it.
+    pub async fn set_account_status(
+        &self,
+        agent: ah_credentials::AgentSoftware,
+        name: &str,
+        status: ah_credentials::AccountStatus,
+    ) {
+        let registry = ah_credentials::AccountRegistry::new(self.credentials_config());
+        registry.load().await.expect("load registry");
+        let mut account = registry
+            .remove_account_by_name_and_agent(name, &agent)
+            .await
+            .expect("take the account")
+            .expect("the account is in the registry");
+        account.status = status;
+        registry.add_account(account).await.expect("put the account back");
+        registry.save().await.expect("save registry");
     }
 
     /// Set (or replace) the proxy host's default account for `agent` and
@@ -648,6 +708,7 @@ impl ProxySetup {
             command.arg("--upstream-ca-cert").arg(ca);
         }
         command.args(&self.extra_args);
+        command.envs(self.extra_env.iter().map(|(name, value)| (name, value)));
         match &self.credentials_directory {
             Some(dir) => {
                 command.env(ah_proxy_ca_custody::CREDENTIALS_DIRECTORY_ENV, dir);

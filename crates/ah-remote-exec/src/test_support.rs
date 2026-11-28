@@ -121,6 +121,20 @@ impl LocalSshd {
     /// unavailable or the server fails to come up — callers in environments
     /// without an sshd should surface that reason rather than silently passing.
     pub fn start() -> Result<Self, String> {
+        Self::start_with_session_env(&[])
+    }
+
+    /// Like [`start`](Self::start), but every session this server starts gets
+    /// `session_env` set in its environment, overriding what the login would
+    /// set (`HOME` included). This is the sshd_config `SetEnv` keyword
+    /// (<https://man.openbsd.org/sshd_config#SetEnv>), which sshd applies after
+    /// the variables it derives from the account, so the remote side of a test
+    /// session can be given a throwaway home instead of the developer's.
+    ///
+    /// Fails, rather than starting a server without the variables, when the
+    /// resolved `sshd` does not accept `SetEnv` (an older OpenSSH) or a value
+    /// cannot be written into sshd_config (a `"`, `\` or control character).
+    pub fn start_with_session_env(session_env: &[(String, String)]) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| format!("create tempdir: {e}"))?;
         let root = dir.path();
 
@@ -178,6 +192,32 @@ impl LocalSshd {
             hardening.push_str(penalties);
         }
 
+        // The session environment, one `SetEnv` line with each assignment
+        // double-quoted (sshd_config splits arguments on whitespace and honours
+        // double quotes; it has no escape for a quote inside one).
+        let mut set_env = String::new();
+        if !session_env.is_empty() {
+            let mut line = String::from("SetEnv");
+            for (key, value) in session_env {
+                let valid_key =
+                    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid_key || value.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
+                    return Err(format!(
+                        "session env {key}={value:?} cannot be written as an sshd_config SetEnv"
+                    ));
+                }
+                line.push_str(&format!(" \"{key}={value}\""));
+            }
+            line.push('\n');
+            if !sshd_accepts_config(&sshd_binary(), &host_key, &line) {
+                return Err(format!(
+                    "{} does not accept SetEnv; cannot give the test sessions their environment",
+                    sshd_binary().display()
+                ));
+            }
+            set_env = line;
+        }
+
         // A minimal, hermetic sshd config: loopback only, key auth only,
         // our own host key and authorized_keys, no system-wide files.
         let config = format!(
@@ -197,7 +237,8 @@ impl LocalSshd {
              AllowStreamLocalForwarding yes\n\
              AllowTcpForwarding yes\n\
              Subsystem sftp internal-sftp\n\
-             {hardening}",
+             {hardening}\
+             {set_env}",
             host_key = host_key.display(),
             pid_file = pid_file.display(),
             authorized_keys = authorized_keys.display(),

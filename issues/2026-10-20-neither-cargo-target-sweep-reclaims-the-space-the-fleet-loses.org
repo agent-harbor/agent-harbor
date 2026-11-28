@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- needs a decision, with numbers now attached
+  :status: resolved
   :recorded: 2026-10-20
+  :resolved: 2026-11-08
   :area: ~/.cache/ah/cargo-target on every host that runs these suites
   :END:
 
@@ -66,3 +67,65 @@
   Also measured while looking: =nix= ran an auto-GC for ~91 GiB during this investigation, so
   the Nix store is under the same pressure on this host, and a cargo-only remedy will not
   settle it.
+
+* Decision (operator, 2026-11-05)
+
+  None of the four options above. Add an automatic, size-capped LRU sweep of
+  whole per-workspace directories under the shared root. It skips any
+  directory held by a running cargo, rustc or test process, and runs at
+  dev-shell entry or from a timer.
+
+  This answers the finding above. That finding was that the space is live
+  duplication, not age, so no age-gated sweep reclaims it. An LRU sweep
+  removes whole duplicate directories in order of last build, regardless of
+  how fresh their artifacts are. It keeps only what a running process holds,
+  what the current shell uses, and above the floor what was built in the last
+  6 h.
+
+  The trigger was the 2026-11-05 incident on nixos-ci-bare-002: 2.5 TB in 74
+  directories, cleared by hand
+  ([[file:2026-10-17-nothing-bounds-the-shared-cargo-target-root-on-dev-hosts.org][2026-10-17]],
+  "Recurrence").
+
+  Implemented as =scripts/sweep-cargo-target-lru.sh= (=just
+  sweep-cargo-target-lru=), launched detached from =nix/devshell.nix=, and
+  tested by =tests/sweep-cargo-target-lru-test= (=just
+  test-sweep-cargo-target=). =docs/contributors/Cargo-Target-Disk-Policy.md=
+  § 6 has the rule and the measured reasons for each default: cap 40 % of the
+  volume, 100 GiB floor, 6 h minimum idle above the floor, hourly (5 min below
+  the floor). A host-level timer belongs in infra and is not done.
+
+* Resolution (2026-11-08, CTL-M2)
+
+  The decision above bounds the root by whole directories, and that holds:
+  =scripts/sweep-cargo-target-lru.sh= (CTL-M1) evicts least recently built
+  directories under the cap. It cannot reach the other half of the finding,
+  the live duplication /inside/ one directory: on 2026-11-05 a directory four
+  sessions shared grew 142 → 296 GB in 12 h, one set of test binaries per
+  revision, and was never idle long enough to evict.
+
+  Decision: a per-profile cap inside each target directory, enforced by
+  pruning whole Cargo units (every file sharing a unit hash), least recently
+  used first. "Used" is not age, which reclaims nothing here, and not atime,
+  which this =noatime= volume does not keep: it is the newest write of the
+  unit's fingerprints and dep-info, the last suite that recorded the unit as
+  used, and the last use of any unit that depends on it, through Cargo's own
+  dependency fingerprints. That last rule is what keeps the shared dependency
+  crates, built once and never rewritten, out of reach while any revision
+  links them. Never pruned: a unit used within the hour, a unit of a suite
+  still running, a unit with a held file; a running cargo defers the profile.
+
+  Of the four options listed above, this is closest to 1 (a shorter window),
+  without its cost: the window is a use window, not a creation-age cutoff, so
+  it never removes the artifacts of a revision that is still being built and
+  tested.
+
+  Implemented as =scripts/prune-cargo-target-units.sh= (=just
+  prune-cargo-target-units=), run by =scripts/run-test-suite.sh= before and
+  after every suite and by the dev shell hourly, sharing CTL-M1's held
+  detector (=scripts/lib/cargo-target-holders.sh=). Tested by
+  =tests/prune-cargo-target-units-test=, a scenario on a real fixture
+  workspace that two revisions build into, which fails without the pruning (its
+  target grows every round past the cap). The cap and the measurements behind
+  it are in =docs/contributors/Cargo-Target-Disk-Policy.md= § 7, the plan in
+  =milestones/Cargo-Target-Lifetime.milestones.org= (CTL-M2).

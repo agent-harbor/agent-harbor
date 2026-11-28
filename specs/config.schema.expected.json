@@ -722,6 +722,64 @@
       },
       "type": "array"
     },
+    "fleet_manager": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "Server-started fleet Manager and the workspaces it oversees.",
+      "properties": {
+        "agent": {
+          "default": "claude",
+          "type": "string"
+        },
+        "context-token-budget": {
+          "default": 200000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "conversation-stickiness-secs": {
+          "default": 1800,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "manager-journal-dir": {
+          "default": null,
+          "description": "Absent means use `manager_agent.context.manager-journal-dir`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "manager-journal-window-tokens": {
+          "default": 40000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "default": "opus",
+          "type": "string"
+        },
+        "workspaces": {
+          "default": [
+            "*"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "history": {
       "additionalProperties": false,
       "description": "Minimal history section for schema generation (mirrors `ah_config_types::history::HistoryConfig`).",
@@ -872,6 +930,65 @@
           }
         },
         "type": "object"
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "import": {
+      "additionalProperties": false,
+      "description": "Minimal import section for schema generation (mirrors `ah_config_types::import::ImportConfig`).",
+      "properties": {
+        "concurrency": {
+          "description": "Sessions converted and uploaded at once, 1 to 16 (default 2).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exclude": {
+          "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "low-priority": {
+          "description": "Run at the idle IO priority and a lowered CPU priority (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max-upload-bytes-per-second": {
+          "description": "Upload rate limit in bytes per second (default 4194304; 0 is unlimited).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "server": {
+          "description": "The server to import into: a [servers.<name>] name or an http(s) URL (default: the default enrollment's server).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload": {
+          "description": "Whether this host uploads its native sessions with `ah session import --upload` (default true; false uploads nothing).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
       },
       "type": [
         "object",
@@ -1152,6 +1269,354 @@
     "log-level": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "manager_agent": {
+      "default": null,
+      "description": "`[manager_agent]` as far as this crate types it.\n\nContext, autonomy, campaign, distillation and `llm-policy` are typed. Other keys (`enabled`, `heartbeat_interval_secs`, `[manager_agent.heartbeat]`, …) belong to the Manager Agent loop driver (`specs/Manager-Agent.md` §\"Configuration\"), so the table deliberately does **not** deny unknown fields.",
+      "properties": {
+        "autonomy": {
+          "additionalProperties": false,
+          "default": {
+            "autonomy-doc-path": ".ah/autonomy.md",
+            "track-concurrent-sessions": true,
+            "track-operator-response-latency": true
+          },
+          "description": "Operator autonomy document and tracking signals.",
+          "properties": {
+            "autonomy-doc-path": {
+              "default": ".ah/autonomy.md",
+              "type": "string"
+            },
+            "track-concurrent-sessions": {
+              "default": true,
+              "type": "boolean"
+            },
+            "track-operator-response-latency": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "campaign": {
+          "additionalProperties": false,
+          "default": {
+            "context-token-budget": 150000,
+            "conversation-stickiness-secs": 1800,
+            "manager-journal-window-tokens": 30000
+          },
+          "description": "Persistent campaign Manager session settings.",
+          "properties": {
+            "context-token-budget": {
+              "default": 150000,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "conversation-stickiness-secs": {
+              "default": 1800,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "manager-journal-window-tokens": {
+              "default": 30000,
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "context": {
+          "additionalProperties": false,
+          "default": {
+            "manager-behavior-paths": [
+              "AGENTS.md",
+              ".ah/manager"
+            ],
+            "manager-journal-dir": ".ah/manager-journal",
+            "workspace-index-path": ".ah/workspace-index.md"
+          },
+          "description": "Three-part Manager context paths.",
+          "properties": {
+            "manager-behavior-paths": {
+              "default": [
+                "AGENTS.md",
+                ".ah/manager"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "manager-journal-dir": {
+              "default": ".ah/manager-journal",
+              "type": "string"
+            },
+            "workspace-index-path": {
+              "default": ".ah/workspace-index.md",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "distillation": {
+          "additionalProperties": false,
+          "default": {
+            "approval": "post-hoc-review",
+            "mode": "both"
+          },
+          "description": "Operator-message distillation policy.",
+          "properties": {
+            "approval": {
+              "default": "post-hoc-review",
+              "description": "Whether distilled edits are reviewed before or after application.",
+              "enum": [
+                "post-hoc-review",
+                "require-approval"
+              ],
+              "type": "string"
+            },
+            "mode": {
+              "default": "both",
+              "description": "How operator statements are distilled into durable workspace knowledge.",
+              "enum": [
+                "fork",
+                "inline",
+                "both",
+                "off"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "llm-policy": {
+          "additionalProperties": false,
+          "description": "`[manager_agent.llm-policy]`.",
+          "properties": {
+            "allowed-accounts": {
+              "description": "Accounts the Manager may use while triaging from the manifest.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "allowed-providers": {
+              "description": "Providers the Manager may use while triaging from the manifest.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "triage-mode": {
+              "anyOf": [
+                {
+                  "description": "`[manager_agent.llm-policy] triage-mode`.",
+                  "oneOf": [
+                    {
+                      "description": "The Manager uses the full workspace's intersection like any session.",
+                      "enum": [
+                        "intersection"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "When the full workspace's intersection is empty the Manager triages from the manifest only, with member worktrees parked, under this section's own provider/account policy (`RAR-AREQ5`).",
+                      "enum": [
+                        "manifest-only"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`intersection` (default) or `manifest-only`."
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "plugin-host": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "Trusted plugin-host policy (Plugin Framework X10): restart, crash-window, circuit, deadline, I/O and resource limits for every plugin child an owner supervises. Settable only from trusted scopes (system, user, database, environment, --config, flags); a repository's .agents/config.toml or .agents/config.user.toml may not set it. Every key is optional and takes its default.",
+      "properties": {
+        "abandon-grace-ms": {
+          "default": 5000,
+          "description": "How long a written request that its owner abandoned (deadline, owner cancellation or a dropped request future) may stay unanswered after the adapter's cancel notification. The abandoned request keeps its in-flight slot meanwhile (the child's declared concurrency is never exceeded); a child still sitting on it when the grace ends is killed as unresponsive.",
+          "format": "uint64",
+          "maximum": 300000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "crash-window-ms": {
+          "default": 60000,
+          "description": "Sliding window in which crashes are counted toward `max-crashes`.",
+          "format": "uint64",
+          "maximum": 86400000.0,
+          "minimum": 100.0,
+          "type": "integer"
+        },
+        "deadline-misses-before-kill": {
+          "default": 3,
+          "description": "Consecutive deadline misses after which the child is treated as hung, killed and counted as a crash.",
+          "format": "uint64",
+          "maximum": 1000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "handshake-timeout-ms": {
+          "default": 10000,
+          "description": "Bound on spawn-to-handshake-accepted.",
+          "format": "uint64",
+          "maximum": 300000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "inbound-queue-capacity": {
+          "default": 1024,
+          "description": "Child-originated notifications/requests buffered for the owner; an owner that subscribed but stops draining trips only that child.",
+          "format": "uint64",
+          "maximum": 65536.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-crashes": {
+          "default": 5,
+          "description": "Crashes within `crash-window-ms` that open the circuit and emit the persistent crash-loop transition.",
+          "format": "uint64",
+          "maximum": 1000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-in-flight": {
+          "default": 8,
+          "description": "Requests written to the child but not yet answered. The handshake may negotiate it lower, never higher.",
+          "format": "uint64",
+          "maximum": 4096.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "max-json-depth": {
+          "default": 64,
+          "description": "Maximum JSON array/object nesting of an inbound message.",
+          "format": "uint64",
+          "maximum": 128.0,
+          "minimum": 2.0,
+          "type": "integer"
+        },
+        "max-line-bytes": {
+          "default": 1048576,
+          "description": "Maximum NDJSON line in either direction.",
+          "format": "uint64",
+          "maximum": 67108864.0,
+          "minimum": 1024.0,
+          "type": "integer"
+        },
+        "memory-max-bytes": {
+          "default": 1073741824,
+          "description": "Memory ceiling for the child (Windows: Job committed memory for the whole tree; Linux: `RLIMIT_DATA` per process; macOS: not kernel-enforced).",
+          "format": "uint64",
+          "maximum": 68719476736.0,
+          "minimum": 16777216.0,
+          "type": "integer"
+        },
+        "queue-capacity": {
+          "default": 64,
+          "description": "Requests admitted per child (queued plus in flight); more fail fast.",
+          "format": "uint64",
+          "maximum": 65536.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "request-deadline-ms": {
+          "default": 30000,
+          "description": "Default and maximum per-request deadline (queueing included).",
+          "format": "uint64",
+          "maximum": 3600000.0,
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        "restart-budget": {
+          "default": 20,
+          "description": "Restarts allowed in one crash episode; exhaustion halts the child until an explicit reset.",
+          "format": "uint64",
+          "maximum": 10000.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "restart-initial-delay-ms": {
+          "default": 250,
+          "description": "First restart delay after a crash; doubles per consecutive restart.",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "restart-jitter-percent": {
+          "default": 20,
+          "description": "Downward jitter applied to every delay, as a percentage of it.",
+          "format": "uint64",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "restart-max-delay-ms": {
+          "default": 30000,
+          "description": "Cap on the exponential restart delay; also the open-circuit cool-down before a half-open probe child is started.",
+          "format": "uint64",
+          "maximum": 3600000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "shutdown-grace-ms": {
+          "default": 2000,
+          "description": "Graceful shutdown window before the process tree is force-killed.",
+          "format": "uint64",
+          "maximum": 60000.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "stable-recovery-ms": {
+          "default": 60000,
+          "description": "Continuous ready time that ends a crash episode and clears a persistent condition.",
+          "format": "uint64",
+          "maximum": 86400000.0,
+          "minimum": 10.0,
+          "type": "integer"
+        },
+        "stderr-max-bytes": {
+          "default": 65536,
+          "description": "Bytes of stderr tail retained per child (older bytes are counted and discarded; stderr is always drained so a child never blocks on it).",
+          "format": "uint64",
+          "maximum": 16777216.0,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": [
+        "object",
         "null"
       ]
     },

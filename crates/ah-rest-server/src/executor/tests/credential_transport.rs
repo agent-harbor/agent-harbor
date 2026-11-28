@@ -1,0 +1,191 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! REST provider credential transport: which agents take their key from the
+//! environment and which still get it in argv, and the per-agent provider
+//! environment of Grok and Muse. Split out of `executor.rs`'s test module to
+//! keep that file under the repository's 1 MiB file limit.
+
+use super::*;
+
+#[test]
+#[serial_test::parallel(env)]
+fn every_agent_software_has_an_explicit_credential_transport_category() {
+    let complete: HashSet<_> = AgentSoftware::all()
+        .iter()
+        .copied()
+        .filter(|agent| {
+            rest_provider_credential_transport(agent)
+                == RestProviderCredentialTransport::EnvironmentComplete
+        })
+        .collect();
+    assert_eq!(
+        complete,
+        HashSet::from([
+            AgentSoftware::Claude,
+            AgentSoftware::Codex,
+            AgentSoftware::Copilot,
+            AgentSoftware::Gemini,
+            AgentSoftware::Amp,
+            AgentSoftware::Opencode,
+            AgentSoftware::Goose,
+            AgentSoftware::Qwen,
+            AgentSoftware::Grok,
+            AgentSoftware::Muse,
+        ])
+    );
+    let compatibility: HashSet<_> = AgentSoftware::all()
+        .iter()
+        .copied()
+        .filter(|agent| {
+            rest_provider_credential_transport(agent)
+                == RestProviderCredentialTransport::CompatibilityArgv
+        })
+        .collect();
+    assert_eq!(
+        compatibility,
+        HashSet::from([
+            AgentSoftware::CursorCli,
+            AgentSoftware::Cursor,
+            AgentSoftware::AntiGravity,
+            AgentSoftware::Antigravity,
+            AgentSoftware::Acp,
+            AgentSoftware::CloudCodex,
+            AgentSoftware::CloudCopilot,
+            AgentSoftware::CloudCursor,
+            AgentSoftware::CloudJules,
+        ])
+    );
+    assert_eq!(
+        complete.len() + compatibility.len(),
+        AgentSoftware::all().len()
+    );
+
+    let provider = test_llm_provider(Some("transport-model"));
+    for agent in AgentSoftware::all() {
+        let mut args = vec!["--existing".to_string(), "value".to_string()];
+        append_rest_provider_cli_args(agent, &provider, &mut args);
+
+        assert_eq!(
+            &args[..4],
+            [
+                "--existing",
+                "value",
+                "--llm-api",
+                provider.base_url.as_str()
+            ]
+        );
+        let key_positions: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| (arg == "--llm-api-key").then_some(index))
+            .collect();
+        match rest_provider_credential_transport(agent) {
+            RestProviderCredentialTransport::EnvironmentComplete => {
+                assert!(
+                    key_positions.is_empty(),
+                    "complete {agent:?} transport must keep its credential out of argv: {args:?}"
+                );
+                assert_eq!(args.len(), 4);
+            }
+            RestProviderCredentialTransport::CompatibilityArgv => {
+                assert_eq!(
+                    key_positions,
+                    vec![4],
+                    "compatibility {agent:?} transport must append one scoped credential flag: {args:?}"
+                );
+                assert_eq!(args.get(5), Some(&provider.api_key));
+                assert_eq!(args.len(), 6);
+            }
+        }
+    }
+}
+
+#[test]
+#[serial_test::parallel(env)]
+fn grok_llm_provider_env_uses_grok_proxy_vars() {
+    let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
+    let mut env_vars = Vec::new();
+
+    configure_llm_provider_env_vars(&AgentSoftware::Grok, &provider, &mut env_vars)
+        .expect("configure Grok provider environment");
+
+    let env: HashMap<_, _> = env_vars.into_iter().collect();
+    assert_eq!(
+        env.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
+        Some(provider.base_url.as_str()),
+        "Grok headless launches must use the CLI-chat proxy env route"
+    );
+    assert_eq!(
+        env.get("GROK_API_BASE_URL").map(String::as_str),
+        Some(provider.base_url.as_str()),
+        "Grok headless launches must route Responses API calls through the local proxy"
+    );
+    assert_eq!(
+        env.get("GROK_MODELS_BASE_URL").map(String::as_str),
+        Some(provider.base_url.as_str()),
+        "Grok headless launches must use the documented model endpoint override"
+    );
+    assert_eq!(env.get("XAI_API_KEY").map(String::as_str), Some("test-key"));
+    assert!(
+        !env.contains_key("OPENAI_BASE_URL"),
+        "plain Grok launches should not rely on the generic OpenAI base URL fallback"
+    );
+}
+
+/// Muse campaign M4: a REST launch hands Muse its key as `META_API_KEY`
+/// and never in argv; the endpoint is the launcher's `--llm-api` (Muse
+/// has no endpoint variable), and no generic OpenAI name is published. A
+/// placeholder defers to the operator's own exported key.
+#[test]
+#[serial_test::parallel(env)]
+fn muse_llm_provider_env_uses_meta_api_key_and_keeps_it_out_of_argv() {
+    let provider = test_llm_provider(Some("muse-scenario-model"));
+    let mut env_vars = Vec::new();
+    let released = configure_llm_provider_env_vars(&AgentSoftware::Muse, &provider, &mut env_vars)
+        .expect("configure Muse provider environment");
+    assert!(released, "a configured key is a released credential");
+    let env: HashMap<_, _> = env_vars.into_iter().collect();
+    assert_eq!(
+        env.get("META_API_KEY").map(String::as_str),
+        Some("test-key")
+    );
+    for name in ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_API_BASE"] {
+        assert!(
+            !env.contains_key(name),
+            "Muse reads no OpenAI variable; {name} must not be published: {env:?}"
+        );
+    }
+
+    let mut args = Vec::new();
+    append_rest_provider_cli_args(&AgentSoftware::Muse, &provider, &mut args);
+    assert_eq!(args, ["--llm-api", provider.base_url.as_str()]);
+    assert!(
+        !args.iter().any(|arg| arg.contains("test-key")),
+        "the Muse key must never reach argv: {args:?}"
+    );
+
+    // A placeholder never displaces the operator's own exported key.
+    let placeholder = test_placeholder_provider(None);
+    let mut env_vars = vec![(
+        "META_API_KEY".to_string(),
+        "operator-invented-meta-key".to_string(),
+    )];
+    let released =
+        configure_llm_provider_env_vars(&AgentSoftware::Muse, &placeholder, &mut env_vars)
+            .expect("configure Muse placeholder environment");
+    assert!(
+        released,
+        "the operator's own key is released to the session"
+    );
+    let resolved: Vec<_> = env_vars
+        .iter()
+        .filter(|(key, _)| key == "META_API_KEY")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(
+        resolved.last().copied(),
+        Some("operator-invented-meta-key"),
+        "a placeholder must defer to the operator's META_API_KEY: {resolved:?}"
+    );
+}

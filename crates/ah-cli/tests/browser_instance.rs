@@ -1057,6 +1057,10 @@ fn e2e_browser_dom_missing_text_preserves_typed_timeout_error() {
     ah_test_process_tree::write_executable(
         &fake_electron,
         r#"#!/bin/sh
+# Start the reply clock at launch, not at the eval request: see the comment
+# at the `wait` below.
+sleep 5.25 &
+reply_timer=$!
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
 
 IFS= read -r open_request || exit 10
@@ -1090,7 +1094,14 @@ test -n "$eval_id" || exit 18
 
 # Return just beyond the script deadline. The CLI's transport must remain open
 # during its existing grace period to receive Electron's typed wait error.
-sleep 5.25
+#
+# The CLI's overall deadline (timeout + grace) runs from when it launched this
+# host, so the reply is timed from launch too. Timing it from the eval request
+# instead let the CLI's start-up latency (ready, sessionOpen, process spawn)
+# eat into the 2 s grace: on a loaded host that took more than 1.75 s, the
+# typed error arrived after the CLI had given up and the test read the
+# untyped TIMEOUT instead.
+wait "$reply_timer"
 printf '{"jsonrpc":"2.0","id":%s,"result":{"result":null,"artifacts":[],"events":[],"error":{"code":"SELECTOR_NOT_FOUND","message":"text not found before timeout: Missing Tasks Target"}}}\n' "$eval_id"
 IFS= read -r _shutdown_request || true
 "#,

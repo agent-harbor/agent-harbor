@@ -3,14 +3,17 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { A, useLocation } from '@solidjs/router';
+import { useLocation } from '@solidjs/router';
 import { Show, type JSX } from 'solid-js';
 
-import agentHarborLogo from '../../assets/agent-harbor-logo.svg';
 import { Breadcrumbs } from './Breadcrumbs';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import type { Workspace } from '@agent-harbor/rest-client';
 import { ExecutorSummary } from './ExecutorSummary';
+import { usePlatform } from '../../contexts/PlatformContext';
+import { getAppMenuSections } from '../../lib/nav-registry';
+import { HamburgerMenu } from './HamburgerMenu';
+import type { WorkspaceSwitcherProps } from './WorkspaceSwitcher';
 
 /** Default workspace shown when no workspace data is loaded yet. */
 const defaultWorkspace: Workspace = {
@@ -33,6 +36,8 @@ export interface NavbarProps {
   onSwitchWorkspace?: (workspace: Workspace) => void;
   /** Called when the user clicks "Create Workspace". */
   onCreateWorkspace?: () => void;
+  /** The New Workspace template picker; see `WorkspaceSwitcherProps.templatePicker`. */
+  templatePicker?: WorkspaceSwitcherProps['templatePicker'];
   /** Number of unread notifications (0 hides badge). */
   unreadNotificationCount?: number;
   /** Called when the notification bell is clicked. */
@@ -43,33 +48,37 @@ export const Navbar = (props: NavbarProps) => {
   const location = useLocation();
 
   const isActive = (path: string) => location.pathname === path;
+  const platform = usePlatform();
+  // A browser signed in to a hub that requires sign-in can end its session
+  // from the menu (WSIGN-AREQ3).
+  const menuSections = () =>
+    getAppMenuSections(platform.capabilities(), {
+      signedInToHub: platform.webSession() !== null,
+    });
 
   const workspaces = () => props.workspaces ?? [defaultWorkspace];
   const current = () => props.currentWorkspace ?? defaultWorkspace;
   const shouldShowWorkspaceSwitcher = () =>
-    workspaces().length > 1 || Boolean(props.onCreateWorkspace) || !current().isDefault;
+    workspaces().length > 1 ||
+    Boolean(props.onCreateWorkspace) ||
+    Boolean(props.templatePicker) ||
+    !current().isDefault;
 
   return (
-    <header class="border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4">
+    // `relative z-30`: the backdrop blur makes the header a stacking context,
+    // and without a z-index the page content after it paints over its
+    // dropdowns (the Portal pages menu, the workspace switcher).
+    <header class="relative z-30 border-b border-bdr-subtle bg-surface-page/80 px-3 py-3 backdrop-blur-md sm:px-6 sm:py-4">
       <div class="flex flex-wrap items-center gap-2">
-        <div class="flex min-w-0 items-center gap-3">
-          <img
-            src={agentHarborLogo}
-            alt="Agent Harbor Logo"
-            class="h-8 w-8 drop-shadow-[0_0_8px_rgba(0,255,247,0.4)]"
-            width="32"
-            height="32"
-          />
-          <h1 class="truncate font-mono text-base font-bold tracking-tight text-heading sm:text-lg">
-            Agent Harbor
-          </h1>
-        </div>
+        {/* The brand label is the hamburger menu (TDP-AREQ8). */}
+        <HamburgerMenu sections={menuSections()} isActive={isActive} />
         <Show when={shouldShowWorkspaceSwitcher()}>
           <WorkspaceSwitcher
             workspaces={workspaces()}
             currentWorkspace={current()}
             {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
             {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
+            {...(props.templatePicker ? { templatePicker: props.templatePicker } : {})}
           />
         </Show>
         <Breadcrumbs />
@@ -118,42 +127,12 @@ export const Navbar = (props: NavbarProps) => {
             reached through the LOGIN REQUIRED blocked-bucket card, not a global
             nav destination.
           */}
-          <A
-            href="/analytics"
-            class={`
-              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
-              transition-all duration-200 sm:px-4
-              focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
-            `}
-            classList={{
-              'bg-surface-hover text-heading': isActive('/analytics'),
-              'text-secondary hover:text-heading hover:bg-surface-hover/50':
-                !isActive('/analytics'),
-            }}
-            aria-current={location.pathname === '/analytics' ? 'page' : undefined}
-            data-testid="nav-analytics"
-          >
-            <span aria-hidden="true">📊</span>
-            <span class="hidden md:inline">Analytics</span>
-          </A>
-          <A
-            href="/settings"
-            class={`
-              inline-flex items-center gap-1 rounded-lg px-2 py-2 font-mono text-sm font-medium
-              transition-all duration-200 sm:px-4
-              focus-visible:ring-2 focus-visible:ring-cyan-400
-              focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
-            `}
-            classList={{
-              'bg-surface-hover text-heading': isActive('/settings'),
-              'text-secondary hover:text-heading hover:bg-surface-hover/50': !isActive('/settings'),
-            }}
-            aria-current={location.pathname === '/settings' ? 'page' : undefined}
-          >
-            <span aria-hidden="true">⚙️</span>
-            <span class="hidden md:inline">Settings</span>
-          </A>
+          {/*
+            Portal, Account limits, Analytics, Org & Heartbeat and Settings are
+            entries of the hamburger menu at the left of the bar, not controls
+            here (specs/WebUI-Task-Details-Page.md, TDP-AREQ6 and TDP-AREQ8): the
+            bar keeps only what is relevant to the current work.
+          */}
         </nav>
       </div>
     </header>

@@ -14,6 +14,26 @@ command = ['bash', 'scripts/check-test-resource-guard.sh']
 filter = 'all()'
 setup = 'resource-guard'
 
+# ── OS-assigned REST port for every test daemon ──────────────────────────
+# With neither `--rest-port` nor `AH_REST_PORT`, a daemon probes 3001..=3100,
+# the range every daemon on the host shares, and fails once all of it is
+# held. Leaked test daemons have held all hundred ports of a shared host
+# (issues/2026-11-03-test-daemons-share-the-default-rest-port-range-with-every-daemon-on-the-host.org).
+# So port 0 is the runner's default, not something each test has to
+# remember: every test process inherits `AH_REST_PORT=0`, and so does every
+# `ah` it starts without clearing its environment. A test about the default
+# probe removes the variable. A test that names a port with `--rest-port`
+# removes it too, because `AH_REST_PORT` outranks the flag. Guarded by
+# `crates/ah-cli/tests/daemon_rest_port_under_the_test_runner.rs`. nextest
+# merges `profile.default.scripts` into `--profile single` (verified on
+# nextest 0.9.143).
+[scripts.setup.isolate-rest-port]
+command = ['bash', '-c', 'echo AH_REST_PORT=0 >>"$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+filter = 'all()'
+setup = 'isolate-rest-port'
+
 # ── Loop-driver bundle ────────────────────────────────────────────────────
 # The editor/orchestrator e2e tests run the AgentHarbor loop driver via
 # `lib/loop-driver/cli.js` -> `packages/loop-driver/dist/cli.js`. That `dist/`
@@ -118,7 +138,10 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # helper's mount plan.
 # M-S4's layered scenario test is the same harness with all seven layers, so
 # it needs the same helper.
-filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered)'
+#
+# H1's `shim_propagation_cannot_be_escaped` launches every exec entry point
+# through that same proven sandbox, so it needs the helper (and the shim, below).
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-sbx-helper'
 
 # ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
@@ -139,8 +162,134 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # `ah-safety-harness` itself now needs the shim: layer 3 of
 # specs/Agent-Safety-Prompts.md § Testing is the exec-time veto refusing the
 # session's enforcement canary, which only the real `LD_PRELOAD` artifact can
-# do. So does M-S4's layered scenario test, which establishes all seven layers.
-filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
+# do. So do M-S4's layered scenario test, which establishes all seven layers,
+# the shim's descriptor-ownership, fork-exec-window, fork-exec-environment and
+# signal-context tests, which run a program under it, the ssh regression in
+# ah-command-trace-e2e-tests, which runs ssh under it, and ah-cli's
+# recorded-session tests, whose agents run under it.
+# So does the shim's child-preload test, which checks what a child started
+# under it gets.
+# H1's propagation matrix preloads the real artifact too, and the macOS test
+# of two shim copies in one process inserts it (and a copy of it).
+filter = 'binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+setup = 'build-cmdtrace-shim'
+
+# ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
+# `ah-cli`'s parity tests run `ah-fleetctl`, `ah-followerd` and
+# `ah-access-pointd` next to `ah` and compare their help. Those binaries
+# belong to sibling packages, so `cargo nextest run -p ah-cli` neither builds
+# them nor sets their `CARGO_BIN_EXE_*`. Built here, once per run, in the
+# setup phase and outside the per-test timeout, and only when one of these
+# binaries is selected; the script exports each path as
+# `CARGO_BIN_EXE_<name>` (`-` spelled `_`, as nextest's environment file
+# requires), which the tests' locator
+# (`crates/ah-cli/tests/common/workspace_bin.rs`) prefers over its own
+# fallback build. Same rationale as `build-sbx-helper` above.
+[scripts.setup.build-standalone-cli-binaries]
+command = ['bash', 'scripts/build-standalone-cli-binaries-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-cli) & (binary(=standalone_binary_parity_test) | binary(=agent_followers_parity_test) | binary(=agent_enroll_parity_test))'
+setup = 'build-standalone-cli-binaries'
+
+# ── nested-cargo catalog targets (cargo-test-catalog e2e_* checks) ───────
+# Four `cargo-test-catalog` checks resolve nextest groups against real test
+# binaries through a nested `cargo nextest list` / `show-config`, which first
+# builds whatever of those binaries is stale. A full `just test-rust` has built
+# them already; `cargo nextest run -p cargo-test-catalog` has not, and the
+# cold `ah-cli` test build then ran inside one test's budget (two were killed
+# at 600s on 2026-10-27, load ~140). Built here instead, by running the same
+# invocations once in the setup phase. A cold build of these targets is real
+# work: 46 minutes at load ~120, over an hour at load ~190; warm, about two
+# minutes of fingerprint checks. nextest cancels the whole run when a setup
+# script fails or is killed, so nextest does not kill this one: the script
+# bounds itself (6h) and exits 0 on failure, leaving the four checks to build
+# for themselves.
+[scripts.setup.prebuild-nested-cargo-catalog-targets]
+command = ['bash', 'scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh']
+slow-timeout = { period = "300s" }
+
+[[profile.default.scripts]]
+filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
+setup = 'prebuild-nested-cargo-catalog-targets'
+
+# ── the `ah` binary of other packages' account limits fleet tests ────────
+# Account Limits AL43: the `ah tui` limits page's hub test
+# (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real
+# workstation daemons, each an `ah` process, through `ah-cli`'s fleet harness.
+# `cargo nextest run -p ah-tui` does not build `ah`; built here with
+# `account-limits-test-support`, as `ah-cli`'s own fleet tests run it, and
+# handed over as `AH_TEST_AH_BINARY`. Same rationale as
+# `build-standalone-cli-binaries` above.
+[scripts.setup.build-ah-for-account-limits-tests]
+command = ['bash', 'scripts/build-ah-for-account-limits-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
+setup = 'build-ah-for-account-limits-tests'
+
+# ── other packages' binaries run by the command-trace e2e tests ─────────
+# `ah-command-trace-e2e-tests` runs `llm-api-proxy`, `ah` and `fake_agent_cli`
+# as the code under test, yet depends on their packages as libraries at most,
+# so `cargo nextest run -p ah-command-trace-e2e-tests` (and `just
+# test-rust-package-focused`) neither builds nor REBUILDS them: a test that
+# looked them up in the target directory ran whatever an earlier build left
+# there and judged old code (a reviewer's run of
+# `launcher_reuses_loaded_shim` did exactly that). Building one inside the
+# test with `cargo build -p llm-api-proxy` was no fix either: that package
+# alone resolves other features than the workspace build, recompiles most of
+# the graph, and outlived the test's timeout.
+#
+# Each binary has its own setup script, so a test pays only for what it runs
+# (an `ah` relink is far dearer than a proxy one). The script builds with
+# `just build-rust-test-binaries`' package selection, so it reuses that
+# build's artifacts (about 2s when nothing changed), and exports the path as
+# `AH_TEST_WORKSPACE_BIN_<name>`. The tests take the binary only from there
+# (`ah_test_paths::require_workspace_binary`), so a test binary missing from
+# these filters fails, naming the fix, instead of running a stale build.
+[scripts.setup.build-workspace-bin-llm-api-proxy]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'llm-api-proxy',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[scripts.setup.build-workspace-bin-ah]
+command = ['bash', 'scripts/build-workspace-binaries-for-tests.sh', 'ah']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[scripts.setup.build-workspace-bin-fake-agent-cli]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'fake_agent_cli',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=llm_traffic_capture_ahr) | binary(=passthrough_follow_mode) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
+setup = 'build-workspace-bin-ah'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=host_home_credential_capture) | binary(=transparent_capture_ahr))'
+setup = 'build-workspace-bin-fake-agent-cli'
+
+# The command-trace shim is another package's artifact too, and nearly every
+# test of this package loads it, so the whole package gets the
+# `build-cmdtrace-shim` script; `ah_command_trace_e2e_tests::find_shim_path`
+# prefers the `AH_CMDTRACE_SHIM` it exports. Unix only: the script picks the
+# artifact out of Cargo's JSON by a Unix path, and the Windows tests keep
+# their target-directory search.
+[[profile.default.scripts]]
+platform = 'cfg(unix)'
+filter = 'package(=ah-command-trace-e2e-tests)'
 setup = 'build-cmdtrace-shim'
 
 [profile.default]
@@ -255,7 +404,11 @@ host-interactive-e2e = { max-threads = 2 }
 # pipelines but do NOT allocate host PTY devices. Each test isolates ports,
 # socket paths, and AH_HOME, so several can run concurrently without colliding
 # - we just cap parallelism so the host is not flooded with proxy/agent forks
-# during the full-workspace run.
+# during the full-workspace run. A few real-agent binaries here DO drive a PTY
+# (the claude_safety_* catalogues, the launcher's tmux checks); they stay here
+# because they run for up to 80 minutes, and this group's one slot bounds the
+# PTY load they add beside host-interactive-e2e's two
+# (`PTY_SOURCES_IN_SERIALIZED_GROUPS` in nextest_resource_config_tests.rs).
 acp-spawn-heavy = { max-threads = 1 }
 # `ah review` conformance runs: each test already fans out to several
 # concurrent review runs of its own (see the override below).
@@ -374,11 +527,69 @@ hang-diagnosis-fixtures = { max-threads = 1 }
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
 
+# ── ah-source-snapshot's real-Git recursive fixture ──────────────────────
+# `builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files`
+# builds three real repositories and wires submodules between them before it
+# snapshots anything: 5 `init_test_repository`, 9 `commit_all` and 34 bare
+# `run_git` calls in a 697-line body, so fifty-odd `git` processes, each one
+# spawned. That is the work, not a spin.
+#
+# The default budget is `period = "30s", terminate-after = 2` -- killed at 60s
+# -- and this test sits just under it: `SLOW [> 30.000s]` on a healthy
+# aarch64-darwin run (41362274436), then `TIMEOUT [ 60.022s]` on a loaded one
+# (41826591051), 22 ms past the line. Process spawn costs more on macOS than
+# on Linux, which is why darwin is where it crossed.
+#
+# 120s x 2 gives four times the room it needs on a quiet runner without
+# removing the bound: a genuine hang still ends, at 240s. The selector is a
+# name pattern rather than the one test that failed, so a sibling
+# recursive-fixture test inherits the budget instead of rediscovering it.
+# Verified with `cargo nextest list -p ah-source-snapshot`: this is currently
+# the only test in the package whose name carries `recursive` (the other
+# `recursive_*` identifiers there are helpers, not tests).
+# Placed after the production WebUI reservation above, which must stay the
+# first `default` override (nextest applies the first match).
 [[profile.default.overrides]]
-# See the `hang-diagnosis-fixtures` group: every test that classifies a real
-# stuck fixture process. `profile.single` falls through to this entry.
-filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
-test-group = 'hang-diagnosis-fixtures'
+filter = 'package(=ah-source-snapshot) & test(/recursive/)'
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
+
+# ── the shim's fork-exec-window test ─────────────────────────────────────
+# `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
+# program that forks 3600 children under the shim. It tells a hang by no
+# child finishing for 10s, and bounds the whole run itself at 300s so its
+# report (the program's process tree, whether a child still holds the
+# program's lock) is what a failure shows. Healthy runs took 3-5s on the idle
+# aarch64-linux builder VM and up to 150s when that VM's host was busy too,
+# far past the default 60s kill. 60s x 6 keeps nextest's kill (360s) beyond
+# the test's own bound. `--profile single` resolves this default override
+# too, which tightens its 600s.
+[[profile.default.overrides]]
+filter = 'package(=ah-command-trace-shim) & binary(=fork_exec_window)'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+# ── the one-source-of-truth walk over every source file ──────────────────
+# `ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth`
+# parses the whole tree -- 4946 `.rs` files, 145 MB -- with `syn` to prove no
+# model id is declared outside the module. That is the work: the test already
+# reads each file exactly once (the comment in `model_defaults.rs` records the
+# 2026-10-30 run where a two-pass version went out at 60s, and the single pass
+# that fixed it), so there is nothing left to make it cheaper.
+#
+# It passes inside the default budget only on a quiet host, and not by much.
+# Measured on the x86_64-linux leg of two consecutive draws of this branch:
+#
+#   * run 43884234831, job on gpu-server-002-agent-harbor-002, 02:38Z --
+#     `SLOW [ 39.729s]` and passed: already past the 30s slow mark, with 20s
+#     left to the 60s kill.
+#   * run 44090513974, job 134106945951 on gpu-server-002-agent-harbor-001,
+#     the host carrying the whole 22147-test suite -- `TIMEOUT [ 60.055s]`.
+#
+# A 50% slower host is all it takes, and a shared runner is routinely that.
+# 120s x 2 puts the slow mark at three times the measured passing time and
+# still bounds a genuine hang, at 240s.
+[[profile.default.overrides]]
+filter = 'package(=ah-domain-types) & test(/^model_defaults::tests::default_model_ids_have_one_source_of_truth$/)'
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
@@ -395,13 +606,43 @@ test-group = 'hang-diagnosis-fixtures'
 # `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS` in
 # crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs, which is the
 # same treatment `ah-migrate-hosted` already has and for the same reason.
+#
+# `acp-client-runs-scenario::scenario_task_only_llm_mocked_m29` is TPWI M29 C1,
+# the first e2e target in the list: it serves the production REST server from a
+# real PostgreSQL database the designated migrator prepared with
+# `platform_names`, so it installs the same layer and takes the same slot.
+# `scenario_session_through_the_real_relay_m29` is TPWI M29 C2 and prepares its
+# database the same way, so it joins for the same reason.
 filter = '''
-  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
+  package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)
+  | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
+  | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
-  | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
+  | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
+
+[[profile.default.overrides]]
+# See the `hang-diagnosis-fixtures` group: every test that classifies a real
+# stuck fixture process. `profile.single` falls through to this entry. It
+# follows the shared-pgcrypto authority override, which must be the first to
+# set a test-group (the packages do not overlap, so the order changes nothing
+# for these tests).
+filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
+test-group = 'hang-diagnosis-fixtures'
+# On macOS L2 is `sample(1)`: one second of sampling plus symbolication, and
+# on a Mac carrying 14 CI runners the symbolication is the unbounded part.
+# These tests therefore give the ladder a 30s L2 budget and a 45s whole-
+# diagnosis budget (`engine::tests_macos`'s `TEST_L2_BUDGET`, which records
+# the run that bought the number), where production allows 3s. The default
+# budget here kills at 60s (`period = 30s`, `terminate-after = 2`), which a
+# single degraded diagnosis plus its fixture spawn can reach on its own.
+# 120s x 2 leaves the whole-diagnosis budget nearly three times the room it
+# can use and still ends a genuine hang, at 240s. The Linux legs are
+# unaffected: there L2 is a `/proc` read that either works or is refused at
+# once.
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Fleet-Connect M13's two-machine walk. It signs in on two real machines over
@@ -618,6 +859,35 @@ filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) &
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# `a_crafted_lmdb_file_never_panics_the_reader`, which is a fuzzer wearing a
+# unit test's clothes. It flips EVERY byte of the fixture store one at a time,
+# and for each one writes the crafted file to disk and reads it back, then does
+# the same for a cut at every 61st byte and at every page boundary. The
+# assertions are trivial; the cost is one write-plus-read per iteration, so its
+# wall time is set by how contended the disk is and not by anything in the
+# code under test.
+#
+# Which is why it has been three different tests depending on where it ran. On
+# run 41006370744 it was TERMINATED at 60.109s on x86_64-linux by the default
+# budget (30s x 2) and did not even register as slow on aarch64-darwin in the
+# same run; on 40975859051 darwin reported it `SLOW [> 30.000s]` and passed it.
+# So the observed range is under 30s to over 60s on the same commit.
+#
+# 60s x 3 is about three times the highest reading, which is the honest shape
+# of a budget for something this variable -- and deliberately not derived as
+# "the failure was 60s, so make it 120s". What would actually settle it is
+# making the loop stop paying for the disk (a tmpfs, or crafting in memory),
+# and that is a change to the test rather than to its budget. Until someone
+# does that, this keeps a genuinely wedged reader terminating while not
+# failing the gate over I/O contention.
+#
+# Per the caution on the entry above: this is one run's evidence, so if it
+# times out again at 180s do not simply raise this -- the per-iteration disk
+# write is the thing to remove.
+filter = 'package(=ah-agents) & test(=zed_session::tests::a_crafted_lmdb_file_never_panics_the_reader)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
 #
 # These read as pure hashing/carrier-contract unit tests, but each cache-key or
@@ -684,9 +954,26 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 # `carrier_classifies_core_symlinks_false_entries_as_symlinks`,
 # `schema::tests::test_recipe_ir_separates_layer3_and_layer4_stages`, …) which
 # finish in milliseconds and gain nothing from the longer wall except a later
-# hang report. 16 tests match today; verify with
+# hang report. Verify the current match with
 # `cargo nextest list -p ah-vm-recipe --lib -E '<this filter>'`.
-filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization)/)'
+#
+# `dependency_` was added to the alternation on 2026-11-21, because the pattern
+# did not do what the paragraph above says it does. The table of measurements
+# in this very block ends with
+# `dependency_boundary_separates_source_and_warmup_invalidation  58.61s (5)`
+# and calls it one of "the two with the most captures" -- yet its name carries
+# none of the four alternatives, so it was the one member of this family that
+# never inherited the budget. It was killed at `TIMEOUT [ 60.032s]` on the
+# aarch64-darwin shard of 18a942fc43 (run 44844931917, job 136662967465),
+# while `frozen_source_plan_cache_key_ignores_live_mutation_and_fails_closed`
+# -- 51.82s in the same table, and matching -- went past 60 s on that host and
+# survived, which is the whole difference between them. The naming covers the
+# siblings on the dependency-first side of the same fixture family
+# (`cloud_plan_preserves_dependency_first_source_boundary`,
+# `dependency_first_schema_validates_boundary_and_portable_paths`,
+# `dependency_first_vm_driver_*`, …) rather than one test, so the next one
+# authored there does not have to be rediscovered by a kill either.
+filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization|dependency_)/)'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -773,6 +1060,17 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 # while clients read and wait on the recovering operations. Every wait inside
 # each carries its own bounded deadline, so a genuine hang still fails.
 filter = 'package(=ah-rest-server) & binary(=gw_script_action_wait) & (test(=e2e_gw_script_action_and_wait_recovery) | test(=e2e_gw_operation_progress_without_polling) | test(=e2e_gw_progress_driver_races_reads_during_recovery))'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Graph-Workflows GW4's verification and its two supporting scenarios run real
+# server and executor replicas over one database, real scripts and registered
+# commands, and real restarts: replicas are started fresh after each stop, and
+# the nested-path test creates graphDepth + 1 tasks with runs. About 15 s on an
+# idle host; under the full `just test-rust` load the replica start-ups stretch
+# it past the 60 s default wall. Every wait inside carries its own bounded
+# deadline, so a genuine hang still fails.
+filter = 'package(=ah-rest-server) & binary(=gw_structured_execution)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -1146,6 +1444,21 @@ test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The O(1) creation check (agentharborfs-e2e-tests, interpose_persistence.rs)
+# writes a 20 000-file tree through a FUSE branch view before it times the
+# creations, one FUSE create per file. That set-up, not the creation being
+# measured, is what the wall clock pays for: 66-84s run alone on a host at
+# load ~100, and 135s under nextest at load ~140 (2026-10-27), past the
+# default 60s kill. The assertion itself is relative (the fastest creation
+# at 2 000 and 20 000 files against the fastest at 20, plus exact metadata row
+# counts), so the host's speed does not decide pass or fail; only this budget
+# did. The 2 000-file point adds about a tenth to the set-up. 60s x 5 =
+# 300s gives ~2x headroom over the slowest observed run and still kills a
+# wedged mount well before the suite stalls.
+filter = 'package(=agentharborfs-e2e-tests) & test(=interpose_persistence::interpose_persistent_store_snapshot_and_branch_creation_is_o1)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The native-TUI matrix drives all nine generic smoke agents sequentially with
 # a 100s per-agent cap, so the worst case is 100s x 9 + 30s = 930s. Nextest's
 # 60s periods round that up to 960s. This override must grow in lockstep with
@@ -1258,6 +1571,74 @@ filter = 'package(ah-cli) & binary(complete_rest_m18_cli)'
 test-group = 'unified-e2e-orchestrator'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# Self-Hosted-Fleet M20: each test starts one or two real `ah server start`
+# hubs (migrating a fresh database), a launching daemon and a fake agent, and
+# restarts hubs and daemons mid-session. They take 50-60 s on a quiet host,
+# right at the default profile's 60 s termination, and wait on bounded polls
+# (180 s each) of their own.
+#
+# Each launch also runs `ah claude --detach` on a real pseudo-terminal
+# (`native_pty_system`), so the binary shares the PTY pool.
+filter = 'package(ah-cli) & binary(direct_sessions_reach_hub_m20)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The modified-migration launch reproductions run `ah` on a pseudo-terminal of
+# their own (`run_in_pty`, `openpty`), so they share the PTY pool.
+filter = 'package(ah-cli) & binary(modified_migration_launch)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The recorder relay e2e runs the recorder on a real pseudo-terminal
+# (`native_pty_system`), so it shares the PTY pool.
+filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The one cell of that binary whose assertion is a latency: `ah session view`
+# must show a running session's terminal within a second (TMUX-AREQ2), and the
+# note below is right that the budget is the specification and must not be
+# relaxed -- so the host it runs on has to be able to meet it. Two slots in
+# `host-interactive-e2e` keep its siblings off it; they do not keep the other
+# 70-odd cells of this suite off the CPU. On the x86_64-linux shard of
+# b00a8bb331 the view took 4.836747043 s against the 1 s bound, where this
+# test's author measured 232 ms on an idle debug build: a factor of twenty-one,
+# which is contention, not the viewer.
+#
+# So reserve the scheduler for it, the way the production WebUI build above
+# does. This exact selector stays first so the binary-wide override below
+# cannot preempt the reservation; the group and the timeout still come from it,
+# because nextest resolves each setting from the first override that names it.
+filter = '''
+package(ah-cli)
+& binary(recorder_daemon_channel)
+& test(tmux_areq2_view_first_content_under_1s_private_tmux)
+'''
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# Each of these launches a whole `ah` session of its own -- daemon, recorder,
+# agent, and for the tmux cells a private tmux server -- and then waits up to
+# 120s for the agent to report a session id. They were in no group at all, so
+# they ran against the whole 22,000-test suite, and on the Linux shard of
+# e184414df9 three `recorder_daemon_channel` cells expired within 100ms of each
+# other with "the fake agent never started". That is not three faults; it is one
+# host that could not get three sessions started at once. They have exactly the
+# shape this group was sized for ("multiplexer processes, daemon trees"), so
+# they share its two slots instead of competing with it.
+#
+# No assertion changes, which matters for one of them in particular:
+# `tmux_areq2_view_first_content_under_1s_private_tmux` measures the AREQ2
+# requirement itself, so its budget is the specification and must not be
+# relaxed -- it can only be measured on a host that is not starved.
+filter = '''
+package(ah-cli) & binary(recorder_daemon_channel)
+| package(ah-cli) & binary(unsandboxed_stop_reaps_agent_tree)
+'''
+test-group = 'host-interactive-e2e'
+
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
@@ -1275,7 +1656,7 @@ slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 # Everything that drives the single shared AgentHarborFS mount. `sandbox_path_classes`
 # belongs here for the same reason as its per-OS siblings: on Windows it runs
-# `ah agent sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
+# `ah sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
 # same per-user WinFsp mount the `sandbox_workspace_agentharborfs_*` binaries assert
 # on. It was previously left ungrouped, so it ran fully parallel against them —
 # an `ah.exe` from this binary would spawn the shared host, and its exit tore
@@ -1302,6 +1683,22 @@ package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provi
 '''
 test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# Real Codex TUIs in private tmux panes (FC4 UXFIX 5, HL18 of
+# milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org). Each
+# launch waits up to 60s per screen in the test itself, and the held-login
+# test drives two interactive launches through a real REST server and remote
+# proxy, so the default 60-second budget would kill them before their own
+# diagnostics. The real agy and Claude TUIs on proxy logins run in private
+# tmux servers too, so they share the pool and the budget.
+filter = '''
+package(ah-cli) & binary(codex_hook_trust_e2e)
+| package(ah-cli) & binary(codex_host_home_account_e2e)
+| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(/^(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review|e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner|e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session)$/)
+'''
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
@@ -1401,7 +1798,7 @@ slow-timeout = { period = "60s", terminate-after = 9, grace-period = "10s" }
 [[profile.default.overrides]]
 # Command trace shim E2E tests are process-heavy and can exceed the default
 # 60-second timeout under workspace-wide contention.
-filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder) & not binary(host_home_credential_capture)'
 test-group = 'command-trace-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -1480,6 +1877,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 [[profile.default.overrides]]
 # Nested Cargo invocations can block on shared workspace locks during the full
 # workspace run; serialize and extend timeout to avoid false negatives.
+#
+# They also run last (`priority`, higher runs sooner). A nested cargo that has
+# to compile runs dozens of rustc processes, and the short checks running beside
+# it lost their CPU share: on hms at load ~250-350 (2026-11-02, the prebuild had
+# hit its bound, so the e2e_* checks compiled for themselves), five
+# cargo-test-catalog checks with a 60s budget timed out next to them, among
+# them three run_test_suite_* checks and both PTY source scans.
 filter = '''
 package(mock-agent) & test(run_smoke_via_just)
 | package(tui-testing) & test(test_cli_client_help)
@@ -1488,7 +1892,22 @@ package(mock-agent) & test(run_smoke_via_just)
 | package(cargo-test-catalog) & binary(cargo_lock_contract)
 '''
 test-group = 'nested-cargo'
+priority = -100
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The two PTY source guards read every Rust source in the repository (~5 300
+# files, 160 MB). Alone they take 1.8-1.9s (hms, load ~80, 2026-11-04); in a
+# full run of nextest_resource_config_tests at da5e88814d, load ~80, both ran
+# out of 60s beside the e2e_* checks, whose nested cargo walks the target
+# directory at the same time. They run with the whole scheduler instead.
+filter = '''
+package(cargo-test-catalog) & binary(nextest_resource_config_tests) & (
+  test(=detected_pty_test_sources_are_accounted_for_by_resource_group)
+  | test(=terminal_command_executor_create_terminal_usage_is_detected_as_pty_backed)
+)
+'''
+threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
 # The X9a PTY test drives the REAL run_dashboard loop under a pseudo-terminal
@@ -1541,6 +1960,19 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'all()'
 setup = 'resource-guard'
 
+[[profile.single.scripts]]
+filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
+setup = 'prebuild-nested-cargo-catalog-targets'
+
+# Account Limits AL43: `just test-rust-package-focused ah-tui <filter>` runs
+# this profile and builds no helper binary, so without the setup script the
+# limits page's hub test would fall back to whatever `target/debug/ah` holds
+# (stale, or built without `account-limits-test-support`, whose collectors
+# then call a real provider with the test's invented credentials).
+[[profile.single.scripts]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
+setup = 'build-ah-for-account-limits-tests'
+
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
 # is shared across all profiles.
 
@@ -1570,10 +2002,12 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = '''
-  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
+  package(acp-client-runs-scenario) & binary(scenario_session_through_the_real_relay_m29)
+  | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
+  | package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
-  | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
+  | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
 
@@ -1670,7 +2104,7 @@ test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.single.overrides]]
-filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder) & not binary(host_home_credential_capture)'
 test-group = 'command-trace-e2e'
 
 [[profile.single.overrides]]
@@ -1782,6 +2216,7 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
 | package(ah-recorder) & binary(link_spans_persist)
 | package(ah-recorder) & binary(m13_service_token_guard)
+| package(ah-recorder) & binary(passthrough_resize_reaches_pty)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
@@ -1795,6 +2230,8 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)
 | package(ah-fs-snapshots-daemon) & binary(run_elevated)
@@ -1803,7 +2240,10 @@ package(ah-mux) & (
   | test(/terminal_interceptor::tests::/)
   | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
+  | test(/command_trace_bridge::live_anti_halting::tests::test_a_takeover_on_a_terminal_/)
 )
+| package(ah-background-proc) & test(/^manager::tests::test_takeover_terminal_/)
+| package(sandbox-seccomp) & binary(deny_risky_filter_enforcement)
 | package(ah-remote-session)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
@@ -1817,6 +2257,7 @@ package(ah-mux) & (
 | package(ah-server) & binary(session_socket_tunnel_cross_machine)
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+| package(ah-command-trace-e2e-tests) & binary(host_home_credential_capture)
 '''
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -2007,6 +2448,11 @@ slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 # concurrency-capped `daemon-spawn-heavy` group (a later override than the
 # acp-spawn-heavy one above, so the shared binaries — daemon_rest etc. — move
 # to the tighter cap).
+#
+# `direct_session_activity` is here for the same reason: each case cold-starts
+# a private daemon from an empty home before its first detached launch.
+# Measured at 0dac57104 at load 70-115, that start alone took 23-46 s, so the
+# default 60 s kill ended the ACP model-error case before its assertions ran.
 [[profile.default.overrides]]
 # This real-agent case first migrates two independent OpenCode SQLite homes,
 # then starts both agents behind an access point and probes their merged model
@@ -2020,10 +2466,56 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync)$/)
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_hot_upgrade_handover|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|daemon_idle_timeout_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync|account_limits_hub_view|direct_session_activity|private_daemon_owner_death|daemon_reconcilers_without_substrates|daemon_rest_port_under_the_test_runner|daemon_test_run_binding)$/)
 '''
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Account Limits AL43: the `ah tui` limits page's hub test starts a real hub
+# and two real workstation daemons (`ah` processes), as the `ah-cli` fleet
+# binaries above do, so it shares their cap and timeout.
+[[profile.default.overrides]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Fleet-Session-Archive FSA5: the one session-search case that runs `ah`
+# against a real daemon it starts (the rest of the binary drives in-process
+# servers), so it shares the daemon-spawn cap and timeout above.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_reads_the_local_daemons_session_search_with_a_ui_token)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
+# hub — one a real `ah server start` process with a daemon-enrolled executor
+# (migrations, enrollment, QUIC lease, a placed session) — so it shares the
+# daemon-spawn cap; its own deadlines (240 s for a placed session) fit within
+# the 600 s below.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=workstation_daemon_fleet_m13)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "15s" }
+
+# Self-Hosted-Fleet M14: each test starts a real `ah server start` hub, one or
+# two `ah server enrollment-agent` executors and (two tests) an in-process
+# workstation daemon, and waits for placed sessions to run (240 s deadlines)
+# and attaches to repaint (120 s); serialised by `#[serial]` and capped with the
+# other daemon-spawning suites.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=fleet_launch_m14)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "180s", terminate-after = 6, grace-period = "15s" }
+
+# Self-Hosted-Fleet M15: each test starts a real `ah server start` hub, an
+# `ah server enrollment-agent` executor and an in-process workstation daemon,
+# waits for a placed session to run (240 s), for the daemon to see it and for
+# a terminal to paint (120 s each); serialised by `#[serial]` and capped with
+# the other daemon-spawning suites.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=fleet_webui_m15)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "180s", terminate-after = 6, grace-period = "15s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
 # Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.
@@ -2223,6 +2715,7 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
 | package(ah-recorder) & binary(link_spans_persist)
 | package(ah-recorder) & binary(m13_service_token_guard)
+| package(ah-recorder) & binary(passthrough_resize_reaches_pty)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
@@ -2236,6 +2729,8 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)
 | package(ah-fs-snapshots-daemon) & binary(run_elevated)
@@ -2244,7 +2739,10 @@ package(ah-mux) & (
   | test(/terminal_interceptor::tests::/)
   | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
+  | test(/command_trace_bridge::live_anti_halting::tests::test_a_takeover_on_a_terminal_/)
 )
+| package(ah-background-proc) & test(/^manager::tests::test_takeover_terminal_/)
+| package(sandbox-seccomp) & binary(deny_risky_filter_enforcement)
 | package(ah-remote-session)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
@@ -2258,6 +2756,7 @@ package(ah-mux) & (
 | package(ah-server) & binary(session_socket_tunnel_cross_machine)
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+| package(ah-command-trace-e2e-tests) & binary(host_home_credential_capture)
 '''
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -2371,3 +2870,141 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 # pipelines would remove the coverage the test exists for.
 filter = 'package(=ah-screen-capture-bench) & binary(=bench_smoke)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# NI-M3's session-state scenarios end to end
+# (`crates/ah-cli/tests/session_state_scenarios_e2e.rs`). Each of the two
+# scenario tests plays every scenario of `tests/scenarios/session-state` (19,
+# 17 without the two that draw a question screen) under the real recorder, launcher,
+# aggregator and REST server, six sessions at a time. A step that must not
+# park holds past the 5 s quiet period (6.5 s), and a step that parks waits
+# for it, so one scenario takes tens of seconds and the test minutes; the
+# default 60 s kill (30 s x 2) terminated both at about 67 s. This allows
+# 600 s (60 s x 10). Shortening the holds below the quiet period would stop
+# catching a park that should never come, which is what the test is for.
+# It runs six recorded sessions at once, so it reserves six threads.
+filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_ni_m3_session_state_scenarios_end_to_end/)'
+threads-required = 6
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-platform-api`'s LIB tests run here, under this profile, and that was not
+# intended by either config.
+#
+# `platform/` is a separate Cargo workspace, which is why the Justfile used to
+# say `--workspace` from the parent "never runs its tests". It does. Several
+# parent members (`ah-cli`, `ah-rest-server`, `ah-m0-hosted-cell-check`,
+# `ah-m16-redteam-check`) depend on `platform/crates/*` by relative path, those
+# paths are inside this workspace's directory, and `workspace.exclude` is only
+# `["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]` — so
+# Cargo adopts them as members automatically. `just test-rust-unit-shard`
+# therefore runs `cargo nextest run --workspace --lib` over `ah-platform-api`
+# too, with no `--manifest-path` and no `--config-file`.
+#
+# The consequence is a config-coverage gap rather than a wrong budget. The
+# measured budget for this package exists already: `.config/nextest-platform.toml`
+# gives `package(ah-platform-api)` `period = "300s", terminate-after = 2`, with
+# its two numbers justified there against a transcript. But `--config-file`
+# REPLACES nextest's config discovery, so that file is read only by the
+# `test-platform*` recipes that name it. The unit shard reads this file, where
+# the package matched nothing and fell to `[profile.default]`'s 30 s x 2.
+#
+# What that killed, and why the bound was the thing that moved:
+#
+#   third_party::bridge::transport::tests::
+#     the_sha1_ceiling_is_asserted_at_the_bound_and_one_past_it
+#
+#   PASS    [ 35.659s]  run 43714181191, job 132820056346
+#   TIMEOUT [  60.124s] run 43884234831, job 133393318396  (attempt 1)
+#   TIMEOUT [  60.124s] run 43884234831, job 133704755256  (attempt 2)
+#
+# The test's positive control is `sha1(&oversized[..MAX_SHA1_MESSAGE_BYTES - 1])`,
+# so it hashes 512 MiB minus one byte through this crate's own scalar SHA-1,
+# after `sha1`'s `to_vec()` copies the same half gigabyte. By inspection of the
+# whole body — which is short enough for that to be exhaustive — every other
+# step is constant work: three calls to a `const fn`, one multiplication, one
+# `sha1` on an oversized slice that returns `Err` BEFORE the `to_vec()`, and a
+# `vec![0u8; _]` of untouched zero pages. So the hash is where the time goes.
+# It is a real cost rather than a hang, and 35.659 s against a 60 s kill means
+# the bound sits inside the test's spread instead of above it:
+# the identical 60.124 s on both timeouts is the bound being hit, not a duration
+# being measured.
+#
+# This override therefore invents no number. It applies the budget this package
+# already has to the invocation that cannot see the file carrying it, scoped to
+# `kind(lib)` because that is all `--lib` runs and because the platform config
+# lists the integration binaries' exceptions separately.
+#
+# One property worth knowing before worrying about it: nextest HARD-ERRORS on an
+# override whose `package(...)` matches nothing ("operator didn't match any
+# packages"), at config-parse time, failing the whole run. So naming a submodule
+# package here looks like it could break a checkout without `platform/`. It
+# cannot make that worse: measured against nextest 0.9.133 in a throwaway
+# workspace, the existing `package(ah-platform-api) & binary(/^(..._pg)$/)`
+# overrides above fail identically, so this file already requires the submodule
+# for ANY nextest run in this repository. This override adds no new dependency.
+#
+# The residual is in the test, not here: its own doc comment says exercising
+# `max - 1` through `sha1` is "a cost this crate declined to pay", and then the
+# positive control pays it, for coverage the free sweep over
+# `sha1_length_refusal` and the FIPS vectors in the same module already have.
+# That belongs in the submodule. It is not a regression of this promotion —
+# platform `3357e19`, which added the line, is already an ancestor of `dev`'s
+# submodule pointer `291e140`.
+filter = 'package(=ah-platform-api) & kind(lib)'
+slow-timeout = { period = "300s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-rest-server`'s session-delivery lib tests drive the delivery store
+# against the suite's ephemeral PostgreSQL: they register subscribers, write
+# durable operations, drain inboxes and read watermarks back, so each one is
+# a sequence of round trips rather than a computation. The default 60 s kill
+# (30 s x 2) terminated two of them at 60.179 s and 60.263 s on a runner
+# finishing 22142 tests beside them, with no indication of a hang -- they
+# were still making progress (run 44375024563, job 135062900914:
+# `nonhuman_delivery_retains_log_and_participant_role_precedence` and
+# `delivery_routes_stable_persisted_statuses_once_for_controller_owner`).
+#
+# 300 s (60 s x 5) is the allowance. It is a bound on a wedged connection,
+# not a latency claim: these tests assert what was delivered and what was
+# not, and every one of those assertions is unchanged.
+filter = 'package(=ah-rest-server) & kind(lib) & test(/^session_delivery::/)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-cli`'s VM-recipe tests build and compare layered cache keys over a real
+# temporary tree: each one stages a starting point, warms layers, perturbs an
+# input and re-derives, so it is a sequence of filesystem work rather than a
+# computation. Two were killed by the default 60 s (30 s x 2) at 60.078 s and
+# 60.064 s on a runner finishing 22142 tests, both still making progress (run
+# 44567353349, job 135738908316:
+# `run_vm_starting_point_exact_clean_hit_rejects_changed_base_image_digest`
+# and `run_vm_starting_point_same_commit_stale_layer4_key_rebuilds`).
+#
+# 300 s (60 s x 5), as for `ah-rest-server`'s session-delivery module above.
+# It is a bound on a wedged test, not a latency claim: what these assert is
+# which layers were reused and which were rebuilt, and those assertions are
+# unchanged.
+filter = 'package(=ah-cli) & kind(lib) & test(/^vm::recipe::/)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# `ah-rest-server`'s account-limit scheduler test builds six schedulers, each
+# with its own database and temporary directory, and ticks each one: five
+# readings through the first, three through five more for the jitter draws. It
+# is a sequence of round trips and file work, not a computation, and it does
+# not sleep.
+#
+# It sits just under the default 60 s kill (30 s x 2) and crossed it on the
+# x86_64-linux shard of 0e65b8fd1b: `SLOW [ 41.252s]` on gpu-server-001 in
+# draw c9b042188a, under 30 s on gpu-server-002 in draw b00a8bb331, then
+# `TIMEOUT [ 60.400s]` on gpu-server-001 again (run 44775167107, job
+# 136423632537) -- identical silicon (i9-12900K, 16C/24T), and that runner
+# finished the same 22142 tests in 1373 s where the quiet one takes 678 s.
+#
+# 300 s (60 s x 5), as for the session-delivery module above. It is a bound on
+# a wedged connection, not a latency claim: what this test asserts is the
+# interval each reading earns and the reset it targets, and every one of those
+# assertions is unchanged.
+filter = 'package(=ah-rest-server) & kind(lib) & test(=account_limits::scheduler::tests::test_scheduler_shortens_interval_near_limit_and_targets_reset)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }

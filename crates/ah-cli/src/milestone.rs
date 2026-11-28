@@ -606,7 +606,7 @@ pub async fn announce_milestone(
         Some(recipient) => println!("Announced milestone {id} to session {recipient}."),
         None => println!(
             "Milestone {id} is completed; no session to notify (neither \
-             AH_SUPERVISOR_SESSION_ID nor AH_SESSION_ID names one, or its database is \
+             AH_NOTIFY_SESSION_ID (alias AH_SUPERVISOR_SESSION_ID) nor AH_SESSION_ID names one, or its database is \
              unavailable)."
         ),
     }

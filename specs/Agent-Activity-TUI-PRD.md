@@ -24,6 +24,38 @@ The PTY passthrough mode is simpler but provides the native terminal experience 
 
 **Fork support**: The `agent_session_model.rs` includes fork point tracking and instructions card positioning infrastructure, but full fork-and-replay functionality (creating a new session branch from a historical point) is not yet connected to the backend. The UI elements (fork tooltips, instructions card positioning) are implemented.
 
+## Fidelity Requirements
+
+Authoritative requirements, operator request R19 (2026-11-05), `[status:proposed]`
+until a human confirms the wording. The full text, the per-state design tables
+and the checklist format are in [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
+They bind this view as follows:
+
+- **AFID-AREQ1 (preservation).** At every moment, the Agent Activity view carries
+  every fact the agent's native TUI shows at that moment: header (model, plan,
+  cwd), user prompt, thinking, status line (elapsed, tokens), tool calls,
+  outputs, diffs, sub-agents, questions, permission prompts, errors, compaction,
+  plan, todos, cost/context, idle.
+- **AFID-AREQ2 (power-user posture).** Full tool arguments for every tool, full
+  output behind the card's expand control and the Output Inspection Modal, exact
+  durations and token counts. Compact first, complete one gesture away.
+- **AFID-AREQ3 (no silent drops).** Cards that do not fit the viewport show an
+  "N more above/below" marker; the Instructions Card must not displace the
+  timeline until nothing is left to show. Truncated lines wrap or carry an
+  expand marker.
+- **AFID-AREQ4 (order and attribution).** Native order; user prompts stay in the
+  timeline; the final reply is an assistant reply, not a THOUGHT; sub-agent
+  events appear under their sub-agent; a tool result sits in its call's card.
+- **AFID-AREQ5 (goldens assert preservation).** Every golden under
+  `crates/ah-tui/tests/__goldens__/` and `agent_session/` that corresponds to a
+  native state is paired with a checklist; matching the last accepted output is
+  not a pass; missing goldens fail in CI.
+- **AFID-AREQ6 (coverage).** Each native state has a scenario for each supported
+  agent or a dated waiver in the coverage table.
+- **AFID-AREQ7 (truthful indicators).** Card timestamps come from event times;
+  unknown context or cost is shown as unknown; a finished command is not
+  `RUNNING`.
+
 ## Timeline Activity Layout
 
 The Agent Activity interface moves beyond a simple log stream to a structured **Timeline View**. This design uses a vertical line metaphor to connect related events, providing a clear visual narrative of the agent's execution path.
@@ -193,63 +225,20 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
 
 ### Footer
 
-- **Position**: Fixed at the very bottom of the screen, spanning the full width.
-- **Unified across views**: The footer is now **identical** in the native
-  SessionViewer view and the Agent Activity view, so it stays stable across a
-  runtime UI switch. Both views render the same spine through a single shared
-  renderer:
+The footer is the session viewer's status bar, the same row in this view and
+in the native view:
+[Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) specifies its
+segments, labels, colors, drop order, the overlays that replace it (the
+incremental-search footer, the fork tooltip) and the popups its segments open.
 
-  ```text
-   ⛨ N halts prevented • ◳ N changes recorded · S MB          Context: N%   <switch>
-  ```
+### Context Sidebar
 
-- **Content**:
-  - **Left (always visible)**: The session-health indicators.
-    - **Halts Prevented**: The running count of prevented halts for the session
-      (e.g. `⛨ 3 halts prevented`) — every time Agent Harbor kept the session
-      progressing via anti-halting, the LLM proxy's silent recovery, a
-      loop-driver restart, or a Manager reply. Definition and counting in
-      [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md); this indicator
-      replaces the former raw snapshot count. Activating it opens the
-      [Session Analytics](Session-Analytics.md) session view.
-    - **Changes Recorded**: The session's recorded-change count (filesystem
-      snapshots, one per top-level tool execution) and the disk space they
-      consume (e.g. `◳ 5 changes recorded · 412 MB`), per
-      [`Session-Analytics.md`](Session-Analytics.md) §Snapshots & disk
-      footprint. Activating it opens the
-      [recorded-changes management modal](#snapshot-management-modal).
-  - **Right**: **Context Usage** — the percentage of the agent's context window
-    consumed (e.g. `Context: 45%`), followed by the runtime view-switch
-    affordance slot (the `Switch to <Agent> TUI` label, the passive
-    `<Agent> (ACP)` label, or nothing). Context Usage is sourced from **live
-    token usage**: it is `round(100 × tokens_used / context_window)` where
-    `tokens_used` accumulates the per-turn input/output token counts reported by
-    `SessionEvent::TurnComplete`, and `context_window` is the model's context
-    limit (default 200K). When no token source is attached, `Context: N%` is
-    hidden rather than showing a fabricated number.
-- **Removed from the bar**:
-  - The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator** — deleted.
-  - The **inline shortcut chips** (`F1 Dashboard  F2 Context  Alt+↑↓ Select
-Ctrl+↑↓ Fork`) — moved into the `?` help modal (see
-    [Keyboard Shortcuts](#keyboard-shortcuts)).
-  - The `Target: main` branch label — no longer shown in the bar.
-- **Overlays that replace the base bar** (unchanged behavior): the native
-  exit-confirmation prompt, the incremental-search footer, and the fork tooltip.
-- **Style**:
-  - **Status Info**: Uses `color:muted` for labels and `color:text` for values.
-    High context usage (≥80%) is highlighted in `color:warning`, ≥95% in
-    `color:error`.
-  - **Halts Prevented**: Count in `color:success` (it represents recoveries that
-    kept the session alive); zero is rendered in `color:muted`.
-  - **Changes Recorded**: Uses `color:muted` for the label/icon and `color:text`
-    for values.
-  - **Switch affordance**: The interactive `Switch to <Agent> TUI` label uses
-    `color:accent`; the passive ACP label uses `color:muted`.
-  - **Scroll indicator**: When the timeline shows a scroll-position indicator, it
-    is docked just left of `Context: N%` and is shown only while scrolling is
-    possible, so it never shifts the health indicators.
-  - **Background**: Matches the app surface. Uses a one-column gutter on each
-    edge.
+`keys:toggle-context-sidebar` (`F2`) toggles a sidebar on the right listing the
+files loaded into the agent's context, grouped by why they were loaded
+(`agents_md`, `referenced_guide`, `requested`), and,
+(2026-11-04), the context breakdown of
+[LLM-Request-Capture.md § LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4): the same
+content as the status bar's `N% ctx` popup.
 
 ### Real-Time Behavior
 
@@ -259,6 +248,13 @@ Ctrl+↑↓ Fork`) — moved into the `?` help modal (see
 - "Hero Status" (current action) can stick to the bottom of the view if the user scrolls up to review history.
 
 ### Inline Blocking-Question Card
+
+> **Fidelity (AFID-AREQ1, AFID-AREQ4):** the card must carry everything the native
+> question screen shows: question text, every option with its description and
+> preview, the recommended option, single/multi-select, and the free-text
+> field. Permission prompts get the same treatment (action, command or path,
+> choices, and the recorded decision). See
+> [Activity-View-Fidelity.md](Activity-View-Fidelity.md#native-states).
 
 A synchronous, blocking `agentQuestion` (the third-party agent asked the user a question through
 its own mechanism and **blocked its own turn** until answered — see
@@ -369,7 +365,7 @@ This modal reuses the standard **`tui-textarea`** component **in read-only mode*
 ### Snapshot Management Modal
 
 A modal for inspecting and reclaiming the disk space consumed by a session's filesystem
-snapshots, triggered by activating the **Snapshots & Disk** footer indicator (or via the
+snapshots, triggered by activating the status bar's changes segment (or via the
 session viewer's `Ctrl+Shift+S`, see [`ah-agent-record.md`](ah-agent-record.md)).
 
 ```
@@ -427,10 +423,64 @@ popup mirrors the [WebUI Share menu](Session-Sharing.md#the-share-control-webui-
   **Revoke**, and the live **participant roster** (viewing / suggesting / driving)
   with per-participant **Remove** and **Downgrade to suggest / view**.
 
-While any share is active, the footer shows a small **shared** badge with the
-current external-viewer count, matching the WebUI badge. The popup drives the same
+While any share is active, the status bar shows the **shared** badge with the
+current external-viewer count, matching the WebUI badge
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)). The popup drives the same
 [REST surface](Session-Sharing.md#rest-surface) and origin resolution as the
 [`ah session share`](CLI.md#ah-session-share) CLI command.
+
+## Inbox and Progress in the Status Line
+
+☐ Proposed (2026-10-23). The window that follows a session is the terminal's
+equivalent of the WebUI task-details page, and offers the same means to decide
+(FM-AREQ17 in [Manager-Agent.md](Manager-Agent.md#fm-areq17-the-session-window-is-the-task-details-page-of-the-terminal)):
+
+- **Inbox controls.** A status-bar segment (placed per
+  [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)):
+  `‹ N ›` — the count of inbox items waiting for the
+  operator, between Prev and Next. They walk the server's inbox order with the user's
+  default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
+  the count takes the blocked accent while any item's agent is stopped. Keys:
+  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `‹` and `›` are
+  click targets doing what the keys do, and in the live recorder's native view
+  these two keys are the only Agent Harbor keys that need no leader; the
+  segment, its keys and its buttons are present only while inbox navigation is
+  available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
+  LRK-AREQ7).
+- **Progress trackers.** For a session working on a plan, `M4/9` with the current
+  milestone's deliverables done/total, as the WebUI breadcrumb's progress bar.
+  Activating it opens the **progress popup** — an `ah-mux-ah` overlay with the
+  Milestones and Sessions views of the WebUI's Task Progress Viewer — and, from a
+  milestone, its review record (Spec Changes, Tests, Implementation Details;
+  [Milestones-Files.md → Review Record](Milestones-Files.md#review-record)). All of
+  it is parsed from the plan, never generated
+  ([WebUI-PRD.md → No LLM-generated screens](WebUI-PRD.md#no-llm-generated-screens)).
+- **The item on arrival.** When Next brings a waiting session to this window, its
+  question card is shown above the Instructions Card, with the manager's draft when
+  there is one, and the session's executive summary leads when the operator is
+  unfamiliar with it, exactly as on the task-details page
+  ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+
+**What Next does to the screen.** It brings the target session to the front through
+Agent Harbor's multiplexer abstraction (FM-AREQ18), in this order:
+
+1. If a window or pane of the enclosing multiplexer already shows that session — it
+   carries the session's pane marker (`@ah_attach_session` on tmux; the backend's
+   marker or window title elsewhere) — focus it.
+2. Otherwise this window switches to following the target session itself: the
+   session TUI renders any session's live terminal and activity from the server's
+   recorded stream, as the WebUI task page does, so it needs no local process, no
+   workspace and no SSH. `Alt+[` returns to the previous one.
+3. With `inbox.navigation = "open"`, step 2 instead opens a new window or pane for
+   the target per the launch split mode.
+
+The tree of live work and the inbox groups that navigation walks are provided per the
+multiplexer's tier
+([TUI-Multiplexers-Overview.md → the three navigation tiers](Terminal-Multiplexers/TUI-Multiplexers-Overview.md#optional-capabilities-and-the-three-navigation-tiers)).
+
+This works for every session the server knows — including agents started outside a
+task with the direct `ah <agent>` launchers, which register their sessions and
+stream their recordings like any other.
 
 ## Keyboard Shortcuts
 
@@ -446,7 +496,11 @@ runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), `F6`
 sourced from the live keymap so user overrides are reflected. `?` opens the
 modal from the timeline/control focus (while the Instructions input is focused,
 `?` is a literal character); any key dismisses it. The same `?` help modal is
-available in both the native SessionViewer view and the Agent Activity view.
+available in both the native SessionViewer view and the Agent Activity view,
+except in the **live recorder's native view**, where a bare `?` is the agent's
+and leader `?` opens the command palette instead
+([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder),
+LRK-AREQ1 and LRK-AREQ4).
 
 ### Context-Specific Bindings
 
@@ -567,8 +621,8 @@ same conventions as `MODAL_NAVIGATION_MODE`.
 
 ## Footer Shortcuts (`?` help modal)
 
-The shortcut hints are **not** shown inline in the footer bar (the bar carries
-the session-health metrics and `Context: N%` only — see [Footer](#footer)).
+The shortcut hints are **not** shown inline in the status bar (see
+[Footer](#footer)).
 Pressing `?` opens the keyboard-shortcut help modal, which lists the
 context-sensitive shortcuts with key labels sourced from the live keymap:
 
@@ -612,15 +666,9 @@ The Agent Activity TUI is a full alternative to the standard SessionViewer UI (d
 native-terminal SessionViewer are two views of the **same running session**, and
 the user flips between them at run time — via a keyboard shortcut
 (`keys:toggle-agent-activity-ui`) or by clicking the switch affordance in the
-footer — without restarting the session. The footer affordance names its
-**destination** and is prefixed with the resolved key hint (the key currently
-bound to `keys:toggle-agent-activity-ui`, honoring user overrides): the native
-SessionViewer shows "`<key> Switch to AH TUI`" (e.g. `F4 Switch to AH TUI`), and
-the Agent Activity TUI shows "`<key> Switch to <agent> TUI`" naming the recorded
-third-party agent (e.g. `F4 Switch to Codex TUI`, `F4 Switch to Claude TUI`;
-the agent name uses a concise form so the label and the trailing footer status
-both fit), falling back to "`Switch to Native TUI`" when the agent identity is
-unknown. Both views stay consistent while the
+status bar, which names its destination
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)) —
+without restarting the session. Both views stay consistent while the
 other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 `TerminalState`, and the Agent Activity TUI keeps ingesting the structured
 `SessionEvent` stream.
@@ -629,24 +677,18 @@ other is hidden: the SessionViewer keeps ingesting PTY bytes into its vt100
 session has a native SessionViewer to flip to when it carries a recorded
 third-party-agent terminal — the record/replay path (`ah agent record`, `.ahr`
 replay), which seeds the vt100 `TerminalState` from the recorded terminal (this
-includes recordings of an unrecognized agent, whose Activity footer then shows
-the generic "`Switch to Native TUI`"). **Structured-only sessions have no native
+includes recordings of an unrecognized agent, whose affordance names the
+generic `Native` destination). **Structured-only sessions have no native
 view** — most notably the ACP interactive path, which produces only a structured
 `SessionEvent` stream and never feeds a PTY into the native `TerminalState`, so
-that view would be permanently empty. For those sessions the footer switch
+that view would be permanently empty. For those sessions the switch
 affordance is **not drawn on either view**, the `keys:toggle-agent-activity-ui`
-toggle and the footer-click switch are **inert** (the user cannot land on the
+toggle and the affordance's click are **inert** (the user cannot land on the
 empty native view), and the status-bar view switcher **omits the native entry**
 so its cycle can never reach it. The Agent Activity UI is simply the whole UI in
-that case. In a structured-only **ACP** session the footer's right-side slot —
-where the switch affordance would otherwise sit — instead shows a **passive,
-non-interactive** label naming the bridged ACP agent, formatted `<agent> (ACP)`
-(e.g. `Codex (ACP)`, `Claude (ACP)`). It is informational only (no hit zone;
-clicking it does nothing) and identifies which underlying agent the ACP client is
-bridging. Because `ah acp client` models every agent generically, the name is
-derived from the launch-command **binary** (its file stem, mapped to the known
-agent when recognized — e.g. `codex-acp` → Codex, `claude-code-acp` → Claude,
-`opencode-local` → OpenCode — else shown verbatim, e.g. `mock-agent`).
+that case. A structured-only **ACP** session shows the passive `<agent> (ACP)`
+label in the affordance's place
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)).
 
 When the Agent Activity view is opened for a session that
 has already been running (or for a recorded `.ahr`), it **catches up from the

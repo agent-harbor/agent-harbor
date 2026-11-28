@@ -46,6 +46,9 @@ struct MockState {
     /// while `GET` and `PUT` of them work as usual
     /// ([`MockVaultRelay::hide_from_listing`]).
     hidden_from_listing: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// How many more `PUT`s are stored before every further one is answered
+    /// `503` ([`MockVaultRelay::fail_puts_after`]); `None`: never.
+    puts_before_failure: Arc<Mutex<Option<usize>>>,
 }
 
 /// A running relay; [`MockVaultRelay::stop`] shuts it down.
@@ -60,12 +63,22 @@ pub struct MockVaultRelay {
 impl MockVaultRelay {
     /// Bind an ephemeral loopback port and serve the relay on it.
     pub async fn start() -> Self {
+        Self::start_with_routes(Router::new()).await
+    }
+
+    /// [`Self::start`], also serving `extra` on the same address.
+    ///
+    /// A platform serves its vault relay beside its other endpoints, so a
+    /// suite that signs in through the device grant before syncing mounts its
+    /// stand-in grant routes here and points one server URL at both.
+    pub async fn start_with_routes(extra: Router) -> Self {
         let state = MockState::default();
         let app = Router::new()
             .route("/api/v1/vault/objects", get(list_objects))
             .route("/api/v1/vault/objects/:id", put(put_object).get(get_object))
             .route("/api/v1/llm-proxy/registration", get(get_registration))
-            .with_state(state.clone());
+            .with_state(state.clone())
+            .merge(extra);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock vault relay");
         let base_url = format!("http://{}", listener.local_addr().expect("relay addr"));
@@ -144,6 +157,20 @@ impl MockVaultRelay {
         self.state.hidden_from_listing.lock().expect("lock").remove(id);
     }
 
+    /// Store the next `stored` `PUT`s, then answer every further `PUT` with
+    /// `503` until [`Self::stop_failing_puts`]: a command interrupted between
+    /// two of its uploads, as a crash or a lost connection leaves it.
+    #[allow(dead_code)]
+    pub fn fail_puts_after(&self, stored: usize) {
+        *self.state.puts_before_failure.lock().expect("lock") = Some(stored);
+    }
+
+    /// Store every `PUT` again ([`Self::fail_puts_after`]).
+    #[allow(dead_code)]
+    pub fn stop_failing_puts(&self) {
+        *self.state.puts_before_failure.lock().expect("lock") = None;
+    }
+
     /// Stop serving.
     #[allow(dead_code)]
     pub async fn stop(self) {
@@ -182,6 +209,17 @@ async fn put_object(
         return (StatusCode::BAD_REQUEST, "bad request").into_response();
     }
 
+    {
+        let mut budget = state.puts_before_failure.lock().expect("lock");
+        match budget.as_mut() {
+            Some(0) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "interrupted by the test")
+                    .into_response();
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+    }
     let mut objects = state.objects.lock().expect("lock");
     let stored = objects.get(&object_id).map(|o| o.version).unwrap_or(0);
     let expected_next = stored + 1;

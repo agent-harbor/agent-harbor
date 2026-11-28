@@ -13,8 +13,9 @@ The server starts agent work on its own in two ways, both owned by an
 - a **practice-owned schedule** periodically runs an idempotent workflow — the
   [agents-to-dev promotion](#agents-to-dev-promotion) is the first;
 - a **persistent agent** is a durable session the server keeps alive and wakes
-  when it has unread events — the [Coordinator](Coordinator-Agent.md) is the
-  first.
+  when it has unread events — the [fleet manager](Manager-Agent.md#the-fleet-manager)
+  is the first (it supersedes the [Coordinator](Coordinator-Agent.md), which was
+  specified here as the first and is not built).
 
 Both are materialized and retired by owned-resource reconciliation
 ([Enabled Practices → Practice-owned server resources](Enabled-Practices.md#practice-owned-server-resources)).
@@ -130,7 +131,14 @@ follows the Metacraft
    required checks and approvals; repair failures and reverify. Merge only with a
    merge commit on an up-to-date branch. A pull request closed without merging
    does not discharge the promotion: it is reported, and neither reopened nor
-   deleted without direction.
+   deleted without direction. Waiting means waiting on checks that belong to the
+   current tip: `cancel-in-progress` cancels runs that are _in progress_, so two
+   pushes in quick succession to a saturated self-hosted pool can leave the
+   superseded push's run still queued, holding the concurrency group while the
+   new tip's run sits pending behind it indefinitely. Required contexts that
+   stay absent while a run for an older head is queued are that state, not a
+   slow gate, and the superseded run is cancelled explicitly before the new
+   one can start.
 5. Confirm the merge on the remote, merge `dev` back into the current `agents`
    (preserving features landed since the cut), verify containment, and delete the
    landed promotion branch.
@@ -181,7 +189,7 @@ apply to every turn and fork it runs.
 
 **Prerequisite:** a workspace-wide event feed with durable per-subscriber
 consumption checkpoints, for accumulating agents. The producer and log are
-specified in [Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed).
+specified in [Workspace Feed → What the feed carries](Workspace-Feed.md#what-the-feed-carries).
 EP17 delivered the log, the checkpoints, the session producer and the commit
 producer, and the server runs the commit sweep from its start over the branches
 each enrolled workspace's membership tracks
@@ -236,5 +244,5 @@ operations. The Coordinator keeps its messaging-only authority.
 - [Scheduled Tasks](Scheduled-Tasks.md)
 - [Manager invocations](Manager-Agent-Invocations.md)
 - [Persistent Agents](Persistent-Agents.md)
-- [Coordinator](Coordinator-Agent.md)
+- [Fleet manager](Manager-Agent.md#the-fleet-manager) (supersedes the [Coordinator](Coordinator-Agent.md))
 - [Implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org)

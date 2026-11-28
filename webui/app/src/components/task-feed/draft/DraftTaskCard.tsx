@@ -108,6 +108,7 @@ const DraftTaskCardContent = (props: {
       agentSelections: state.AgentSelections(),
       canSubmit: state.canSubmit(),
       isSubmitting: state.isSubmitting(),
+      interaction: state.interaction(),
       onPromptInput: state.schedulePromptSave,
       onPromptKeyDown: state.onPromptKeyDown,
       onPromptFocus: state.onPromptFocus,
@@ -122,6 +123,7 @@ const DraftTaskCardContent = (props: {
         void state.removeDraft();
       },
       launchExtras: state.launchExtras(),
+      ...(state.launchFleet() !== undefined ? { launchFleet: state.launchFleet()! } : {}),
       onApplyLaunchOptions: state.applyLaunchOptions,
       specSuggestions: state.specSuggestionsProps(),
     });

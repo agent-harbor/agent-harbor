@@ -337,6 +337,51 @@ pub async fn connect_within(
     Ok(follower_side)
 }
 
+/// How long the daemon keeps retrying the first connection of an attach it
+/// brokers (see [`daemon_terminal_opener`]). Shorter than the CLI's default:
+/// the server is already known to be online (the routing table hands out its
+/// pooled client only then), and the CLI waits for this answer.
+const DAEMON_FIRST_CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Self-Hosted-Fleet M13: the resident daemon's
+/// [`ah_server::upstream::TerminalOpener`].
+///
+/// `ah session attach <ID>` of a session on a connected server, with no
+/// `--server`, asks the daemon (`AttachSessionTerminal` on the control
+/// socket); the daemon resolves the session through its routing table and
+/// calls this with the server's pooled client. The attach is then exactly the
+/// one `ah session attach --server <name>` makes — this module's terminal
+/// WebSocket, its framing, its reconnect, the client's credential on the
+/// upgrade and its renewal on a `401` — only it runs in the daemon, which
+/// holds the credential, and the CLI reads the resulting session-socket
+/// stream over its control connection.
+///
+/// The WebSocket is a connection of its own from the daemon to the server
+/// for as long as the attach lasts: a WebSocket upgrade is an HTTP/1.1
+/// exchange (RFC 6455 §4.1) and cannot ride the pool's HTTP/2 connection
+/// without RFC 8441, which neither side's HTTP stack serves. The CLI itself
+/// still opens no connection to the server.
+pub fn daemon_terminal_opener() -> ah_server::upstream::TerminalOpener {
+    std::sync::Arc::new(|session_id, client, options| {
+        Box::pin(async move {
+            let request = AttachRequest {
+                server: client.base_url().as_str().trim_end_matches('/').to_string(),
+                session_id,
+                read_only: options.read_only,
+                backlog: options.backlog,
+                cols: options.cols.max(1),
+                rows: options.rows.max(1),
+                client: Some(client),
+            };
+            let mut backoff = FirstConnectBackoff::new(DAEMON_FIRST_CONNECT_DEADLINE);
+            connect_within(request, &mut backoff)
+                .await
+                .map(|stream| Box::new(stream) as ah_ipc::BoxedIpcStream)
+                .map_err(|error| format!("{error:#}"))
+        })
+    })
+}
+
 /// [`open`], bounded by [`CONNECT_ATTEMPT_TIMEOUT`]; running out of time is
 /// reported as a `TimedOut` I/O error, which is transient.
 async fn open_bounded(
@@ -469,8 +514,20 @@ async fn pump(
         // was interrupted. Reattaching replays the backlog, which repaints the
         // screen over whatever the drop left behind.
         loop {
+            // A follower that left while the transport was down (the user
+            // detached, or the control connection a daemon-brokered attach
+            // rides closed) ends the attachment here: nothing reads it any
+            // more, and in the resident daemon (Self-Hosted-Fleet M13) a
+            // reconnect loop nobody reads would outlive the attach for as
+            // long as the server stays unreachable or refuses the session.
+            if outbound_rx.is_closed() {
+                break 'attached;
+            }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+            if outbound_rx.is_closed() {
+                break 'attached;
+            }
             match open_bounded(&url, client.as_ref()).await {
                 Ok(reconnected) => {
                     socket = reconnected;
@@ -762,12 +819,42 @@ mod tests {
         Status(u16),
         /// Accept the WebSocket upgrade and hold the connection open.
         Upgrade,
+        /// Accept the WebSocket upgrade, then close it at once (the
+        /// transport dropping under a live attachment).
+        UpgradeThenClose,
     }
 
     /// A loopback port with nothing listening on it (yet).
+    /// Ports this process has already handed out, so two tests running at the
+    /// same time cannot be given the same one.
+    ///
+    /// CAREFUL: `bind(0)` promises only that the port is free *now*. The
+    /// listener below is dropped before the caller's mock server binds it, so
+    /// two concurrent callers can be handed the identical number -- and these
+    /// tests run concurrently (`serial_test::parallel`). That is not a
+    /// hypothetical: in run 44300242055, job 134807678854, the
+    /// "connects after the 503s" test failed with `HTTP error: 403
+    /// Forbidden`, a status only the *refusal* test's mock serves, and the
+    /// refusal test in the same shard saw its server answer twice. One port,
+    /// two tests, two failures that look like unrelated flakes.
+    ///
+    /// A process-local record of what has been handed out closes it, and
+    /// keeps every test's semantics -- including the ones that need a
+    /// connection *refused* until their server starts, which reserving the
+    /// port by holding the listener open would have quietly broken.
+    static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+
     async fn unused_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        listener.local_addr().expect("local addr").port()
+        for _ in 0..64 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            if HANDED_OUT.lock().expect("the port record").insert(port) {
+                return port;
+            }
+        }
+        panic!("no unused port after 64 tries");
     }
 
     /// Read one HTTP request head off `stream`.
@@ -801,6 +888,11 @@ mod tests {
                         Reply::Upgrade => {
                             if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
                                 while let Some(Ok(_)) = socket.next().await {}
+                            }
+                        }
+                        Reply::UpgradeThenClose => {
+                            if let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await {
+                                let _ = socket.close(None).await;
                             }
                         }
                         Reply::Status(status) => {
@@ -846,6 +938,61 @@ mod tests {
             "the attach must connect once the server listens: {stream:?}"
         );
         assert_eq!(answered.load(Ordering::SeqCst), 1);
+    }
+
+    /// Regression (Self-Hosted-Fleet M13 review): a follower that leaves
+    /// while the transport is down ends the pump. The resident daemon runs
+    /// this pump for every attach it brokers; before the fix, a detach during
+    /// a reconnect left it retrying, unread, for as long as the server kept
+    /// refusing (here `404`, as for a session that ended), backing off to
+    /// [`MAX_RECONNECT_DELAY`] and never noticing the follower was gone.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_follower_that_leaves_during_a_reconnect_ends_the_pump() {
+        let port = unused_port().await;
+        let answered = serve_later(
+            port,
+            Duration::ZERO,
+            vec![Reply::UpgradeThenClose, Reply::Status(404)],
+        );
+        let url = format!("ws://127.0.0.1:{port}/attach");
+        // The listener binds in a spawned task: wait for the first upgrade.
+        let deadline = tokio::time::Instant::now() + AT_ONCE;
+        let socket = loop {
+            match tokio_tungstenite::connect_async(url.as_str()).await {
+                Ok((socket, _)) => break socket,
+                Err(error) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the fake server never accepted: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let (follower, pump_side) = tokio::io::duplex(DUPLEX_BUFFER);
+        let pump = tokio::spawn(pump(socket, pump_side, url, None));
+
+        // The server closed the attachment; wait until the pump is retrying
+        // (a refused reconnect has been answered).
+        let deadline = tokio::time::Instant::now() + AT_ONCE;
+        while answered.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pump never tried to reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The follower leaves: the pump must end within a reconnect delay or
+        // two, not keep retrying (its delays grow towards 30 s).
+        drop(follower);
+        let ended = tokio::time::timeout(AT_ONCE, pump).await;
+        assert!(
+            ended.is_ok(),
+            "the pump kept reconnecting after its follower left ({} connections)",
+            answered.load(Ordering::SeqCst)
+        );
     }
 
     /// A server that is starting (`503`) is asked again until it accepts.

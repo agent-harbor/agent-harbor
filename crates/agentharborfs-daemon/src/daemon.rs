@@ -801,6 +801,35 @@ fn string_error_to_win32_errno(msg: &str) -> u32 {
     }
 }
 
+/// The Fix-3.5 test hook `AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH`: with
+/// a non-empty value that is part of the Stat request's `path`, the handler
+/// panics (`test_daemon_dispatcher_catches_handler_panic_and_serves_next_request`
+/// in `tests/windows_fd_open.rs`). Compiled only into a build with debug
+/// assertions (development and test builds): the release build that ships
+/// has neither the hook nor its variable.
+#[cfg(debug_assertions)]
+fn stat_test_hook(path: &str) {
+    if let Some(pattern) = stat_panic_pattern(|name| std::env::var(name).ok()) {
+        if path.contains(&pattern) {
+            panic!(
+                "synthetic Stat panic injected by \
+                 AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH={pattern} (path={path})"
+            );
+        }
+    }
+}
+
+/// A build without debug assertions has no test hooks.
+#[cfg(not(debug_assertions))]
+fn stat_test_hook(_path: &str) {}
+
+/// The pattern of [`stat_test_hook`], as `var` reads the environment; an
+/// empty value is none.
+#[cfg(debug_assertions)]
+fn stat_panic_pattern(var: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    var("AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH").filter(|pattern| !pattern.is_empty())
+}
+
 fn decode_string(bytes: &[u8]) -> Result<String, String> {
     std::str::from_utf8(bytes)
         .map(|s| s.to_string())
@@ -4766,27 +4795,7 @@ pub fn handle_client_connection_with_options(
                             // Metadata operations
                             Request::Stat((_version, stat_req)) => {
                                 let path = String::from_utf8_lossy(&stat_req.path).to_string();
-                                // Fix-3.5 test hook: when the env var
-                                // `AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH` is set and
-                                // its value is a substring of the requested path,
-                                // panic inside the Stat handler.  Exclusively a
-                                // test-side injection point exercised by
-                                // `test_daemon_dispatcher_catches_handler_panic_and_serves_next_request`
-                                // — production runs never set this env var and the
-                                // check is a single string comparison, so the cost on
-                                // the happy path is negligible.
-                                if let Ok(pattern) =
-                                    std::env::var("AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH")
-                                {
-                                    if !pattern.is_empty() && path.contains(&pattern) {
-                                        panic!(
-                                            "synthetic Stat panic injected by \
-                                     AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH={} \
-                                     (path={})",
-                                            pattern, path
-                                        );
-                                    }
-                                }
+                                stat_test_hook(&path);
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let result = {
                                     let daemon_guard = daemon.lock().unwrap();
@@ -7889,5 +7898,25 @@ mod path_not_found_tests {
             );
         }
         assert!(spare.is_file(), "the host keeps its file");
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod test_hook_tests {
+    use super::stat_panic_pattern;
+
+    /// The Stat panic trigger is a test hook of a build with debug
+    /// assertions, which tests are: it follows a non-empty
+    /// `AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH`. A build without them
+    /// does not compile it in.
+    #[test]
+    fn the_stat_panic_trigger_follows_its_variable() {
+        let pattern = stat_panic_pattern(|name| {
+            assert_eq!(name, "AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH");
+            Some("PANIC_TRIGGER".to_string())
+        });
+        assert_eq!(pattern.as_deref(), Some("PANIC_TRIGGER"));
+        assert_eq!(stat_panic_pattern(|_| Some(String::new())), None);
+        assert_eq!(stat_panic_pattern(|_| None), None);
     }
 }

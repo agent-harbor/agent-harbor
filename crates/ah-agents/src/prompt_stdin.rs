@@ -119,14 +119,29 @@ pub fn inherit_prompt_stdin_redirect<'a>(
 /// agent is actually gone, then propagates the agent's real termination status.
 /// The prompt file is removed on the EXIT trap, which still fires after a
 /// signal-driven exit, so cleanup is unchanged.
+///
+/// The `kill -0` liveness check alone did not deliver the paragraph above,
+/// which is why there is one retry past it. When the forwarded signal is
+/// handled quickly, the agent can be gone by the time the check runs: `wait`
+/// has returned 143 because the trap interrupted it, the agent has exited 42
+/// from its own handler, and `kill -0` then fails -- so the wrapper broke out
+/// and exited 143, reporting the signal instead of the status the agent chose.
+/// That is what `ah session stop` would have reported, and it is what the
+/// x86_64-linux shard of 18a942fc43 caught: `left: Some(143), right: Some(42)`
+/// after 0.242 s (run 44844931917, job 136662967469). An interrupted `wait`
+/// does not collect the job's status, so the shell still holds it and one more
+/// `wait` returns it; `retried` allows exactly one such attempt, so an agent
+/// that really is gone cannot spin here.
 pub const PROMPT_STDIN_WRAPPER_SCRIPT: &str = concat!(
-    r#"prompt_file=$1; shift; agent_pid=; "#,
+    r#"prompt_file=$1; shift; agent_pid=; retried=; "#,
     r#"forward() { if [ -n "$agent_pid" ]; then kill -"$1" "$agent_pid" 2>/dev/null; fi; }; "#,
     r#"trap 'rm -f -- "$prompt_file"' EXIT; "#,
     r#"trap 'forward HUP' HUP; trap 'forward INT' INT; trap 'forward TERM' TERM; "#,
     r#"AH_AGENT_LAUNCHED_BY=$$ "$@" < "$prompt_file" & agent_pid=$!; "#,
     r#"while :; do wait "$agent_pid"; status=$?; "#,
-    r#"if [ "$status" -gt 128 ] && kill -0 "$agent_pid" 2>/dev/null; then continue; fi; "#,
+    r#"if [ "$status" -gt 128 ]; then "#,
+    r#"if kill -0 "$agent_pid" 2>/dev/null; then continue; fi; "#,
+    r#"if [ -z "$retried" ]; then retried=1; continue; fi; fi; "#,
     r#"break; done; exit "$status""#
 );
 

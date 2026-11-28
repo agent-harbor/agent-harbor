@@ -43,7 +43,58 @@ const path = module.require('node:path');
 const fs = module.require('node:fs');
 const os = module.require('node:os');
 
+const { electronBinaryPath, flipHardenedFuses, hardenedFuseWire } =
+  module.require('./flip-fuses.cjs');
+
+/** The shell dispatcher installed in place of the Linux Electron executable. */
+const LINUX_DISPATCHER = path.join(__dirname, 'linux-dispatcher.sh');
+
 exports.default = async function afterPack(context) {
+  // SDS21 deliverable 4: flip the hardened Electron fuses (RunAsNode off, Node
+  // inspector off, asar integrity on) on EVERY platform — the Linux GUI build
+  // included — before the platform-specific signing below, so the flipped
+  // fuses are covered by the final signature. See flip-fuses.cjs.
+  const linuxExecutable =
+    context.electronPlatformName === 'linux' ? electronBinaryPath(context) : null;
+  const dispatcherInstalled = linuxExecutable !== null && isDispatcherInstalled(linuxExecutable);
+  const fusedBinary = await flipHardenedFuses(
+    context,
+    dispatcherInstalled ? `${linuxExecutable}.bin` : electronBinaryPath(context),
+  );
+  console.log(`  Flipped hardened Electron fuses on ${fusedBinary}`);
+
+  if (linuxExecutable !== null) {
+    // After the fuse flip, so the renamed file is the fused one.
+    if (!dispatcherInstalled) installLinuxDispatcher(linuxExecutable);
+    console.log(`  Installed the AppImage dispatcher as ${linuxExecutable}`);
+    // extraResources silently skips absent sources. Verify the assembled
+    // helper and its full ELF runtime before producing any installer format.
+    const architecture = { 1: 'x64', 3: 'arm64' }[context.arch];
+    if (!architecture) throw new Error(`unsupported Linux architecture: ${context.arch}`);
+    execFileSync(
+      'python3',
+      [
+        path.resolve(context.packager.projectDir, '../scripts/linux-background-package.py'),
+        'verify',
+        '--package',
+        path.join(context.appOutDir, 'resources'),
+        '--launcher-directory',
+        'cli',
+        '--arch',
+        architecture,
+        '--app-directory',
+        context.appOutDir,
+        '--executable',
+        path.basename(linuxExecutable),
+        '--dispatcher',
+        LINUX_DISPATCHER,
+        '--electron-fuses',
+        JSON.stringify(hardenedFuseWire()),
+      ],
+      { stdio: 'inherit' },
+    );
+  }
+
   if (context.electronPlatformName !== 'darwin') return;
 
   const appName = context.packager.appInfo.productFilename;
@@ -160,6 +211,37 @@ exports.default = async function afterPack(context) {
   });
   console.log('  FSKit extension signed and verified');
 };
+
+/**
+ * Install the AppImage dispatcher (specs/Agent-Harbor-GUI.md § "Background
+ * Process Login Start From an AppImage", Option 1).
+ *
+ * electron-builder's AppRun `exec`s `$APPDIR/<executable>` and offers no way
+ * to replace AppRun itself, so the file it runs becomes
+ * build-resources/linux-dispatcher.sh and Electron moves to
+ * `<executable>.bin`. The .deb and .rpm are built from the same tree and get
+ * the dispatcher too; it hands every start without `--background-process`
+ * first to Electron unchanged. Linux packages are not signed, and this runs
+ * before any installer is built, so the AppImage's blockmap and
+ * latest-linux.yml describe the final file.
+ */
+function installLinuxDispatcher(executable) {
+  const electron = `${executable}.bin`;
+  fs.renameSync(executable, electron);
+  fs.copyFileSync(LINUX_DISPATCHER, executable);
+  fs.chmodSync(executable, 0o755);
+}
+
+/**
+ * Whether `executable` already is the dispatcher with Electron beside it,
+ * which only a second run of this hook on the same tree finds.
+ */
+function isDispatcherInstalled(executable) {
+  return (
+    fs.existsSync(`${executable}.bin`) &&
+    fs.readFileSync(executable).equals(fs.readFileSync(LINUX_DISPATCHER))
+  );
+}
 
 /**
  * Discover the codesigning identity (env override first, else auto-discover an

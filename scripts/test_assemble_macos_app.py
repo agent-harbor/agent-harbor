@@ -644,6 +644,18 @@ class BundleDylibClosureTests(TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("conflicting libraries named libfoo.dylib", result.stderr)
 
+    def test_system_only_binary_leaves_no_lib_directory(self) -> None:
+        # `ah-background` links only system libraries and frameworks; its
+        # bundle must not carry an empty lib/ directory.
+        self.macho(
+            self.cli / "ah-background",
+            deps=["/usr/lib/libSystem.B.dylib", "/System/Library/Frameworks/AppKit.framework/AppKit"],
+        )
+        result = self.run_closure()
+        self.assertEqual(result.returncode, 0, f"log: {self.log_path}")
+        self.assertIn("Bundled 0 dylibs", result.stdout)
+        self.assertFalse((self.cli / "lib").exists())
+
     def test_directory_without_binaries_fails(self) -> None:
         (self.cli / "README").write_text("text")
         result = self.run_closure()

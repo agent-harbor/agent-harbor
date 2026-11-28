@@ -13,6 +13,23 @@ use std::{env, path::Path};
 #[path = "src/schema_gate.rs"]
 mod schema_gate;
 
+// The `[plugin-host]` table (Plugin Framework X10) is included from its one
+// declaration rather than transcribed below: the knob table generates its
+// keys, defaults, bounds and descriptions, so a transcription would be a second
+// table that could drift. The file is self-contained for exactly this use (it
+// needs only `std`, `serde` and `schemars`, all
+// `[build-dependencies]`). `dead_code`: the build script uses only the schema,
+// not the accessors the runtime crates use.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/plugin_host.rs"]
+mod plugin_host;
+
+// Share the complete Manager types, including LLM policy, so build-time and
+// runtime validation have the same defaults and closed nested tables.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/manager.rs"]
+mod manager;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -454,6 +471,29 @@ mod schema {
         File,
     }
 
+    /// Minimal import section for schema generation
+    /// (mirrors `ah_config_types::import::ImportConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Import {
+        /// Whether this host uploads its native sessions with `ah session
+        /// import --upload` (default true; false uploads nothing).
+        pub upload: Option<bool>,
+        /// The server to import into: a [servers.<name>] name or an http(s)
+        /// URL (default: the default enrollment's server).
+        pub server: Option<String>,
+        /// Native session paths never imported: a path (and everything under
+        /// it) or a glob pattern; a leading ~/ is the home directory.
+        pub exclude: Option<Vec<String>>,
+        /// Sessions converted and uploaded at once, 1 to 16 (default 2).
+        pub concurrency: Option<u32>,
+        /// Upload rate limit in bytes per second (default 4194304; 0 is
+        /// unlimited).
+        pub max_upload_bytes_per_second: Option<u64>,
+        /// Run at the idle IO priority and a lowered CPU priority (default true).
+        pub low_priority: Option<bool>,
+    }
+
     /// Minimal history section for schema generation
     /// (mirrors `ah_config_types::history::HistoryConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -784,12 +824,17 @@ mod schema {
 
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-    #[serde(rename_all = "kebab-case")]
-    #[serde(deny_unknown_fields)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
     pub struct SchemaRoot {
         #[serde(flatten)]
         pub ui: UiRoot,
         pub repo: Option<RepoSection>,
+        #[serde(default, rename = "manager_agent")]
+        #[schemars(schema_with = "super::manager::optional_manager_agent_schema")]
+        pub manager_agent: Option<super::manager::ManagerAgentConfig>,
+        #[serde(default, rename = "fleet_manager")]
+        #[schemars(schema_with = "super::manager::optional_fleet_manager_schema")]
+        pub fleet_manager: Option<super::manager::FleetManagerConfig>,
         #[serde(default)]
         pub server: Vec<Server>,
         #[serde(default)]
@@ -805,6 +850,7 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        pub import: Option<Import>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
         #[serde(rename = "history-accounts")]
@@ -819,6 +865,12 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
+        // `ah-plugin-host`'s `tests/layered_config.rs`
+        // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
+        // generated snapshot's table with the runtime `SchemaRoot`'s.
+        #[serde(default, rename = "plugin-host")]
+        pub plugin_host: Option<super::plugin_host::PluginHostPolicyConfig>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
@@ -873,6 +925,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/schema.rs");
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

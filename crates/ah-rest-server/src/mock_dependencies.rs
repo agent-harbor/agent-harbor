@@ -303,6 +303,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials,
             session_store: session_store.clone(),
@@ -339,6 +340,8 @@ impl MockServerDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
+            daemon_channels: Default::default(),
+            session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -346,6 +349,10 @@ impl MockServerDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            proxy_usage: Default::default(),
+            reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
+            inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -520,6 +527,9 @@ impl MockServerDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: tests that exercise the `/vm-sessions/launch`
             // handler inject a `StubVmSessionLauncher` via post-build
@@ -839,6 +849,8 @@ impl SessionStore for ScenarioSessionStore {
                             .unwrap_or_else(|| "/tmp/workspace".to_string()),
                         host: None,
                         devcontainer_details: None,
+
+                        bound_clone: None,
                     },
                     vcs: VcsInfo {
                         repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
@@ -861,15 +873,23 @@ impl SessionStore for ScenarioSessionStore {
                     starting_point_fallback_reason: None,
                     head_snapshot: None,
                     activity: Default::default(),
+                    description: None,
+                    handle: None,
+                    withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
                     priority: request.priority.unwrap_or_default(),
+                    allowed_tools: request.allowed_tools.clone(),
                 };
 
                 let internal_session = InternalSession {
+                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
+                        request.extras.as_ref(),
+                    ),
+                    provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
                     events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
@@ -2174,6 +2194,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),
@@ -2210,6 +2231,8 @@ impl RealAgentDependencies {
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
+            daemon_channels: Default::default(),
+            session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -2217,6 +2240,10 @@ impl RealAgentDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            proxy_usage: Default::default(),
+            reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
+            inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -2375,6 +2402,9 @@ impl RealAgentDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.

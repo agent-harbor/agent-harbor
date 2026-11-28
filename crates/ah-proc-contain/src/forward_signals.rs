@@ -60,9 +60,12 @@
 //! not — is kept for it ([`termination_signal_received_while_forwarding`]):
 //! a launcher that reports how its session ended needs to know that it was
 //! told to stop, and the command's status alone does not say so (an agent
-//! that traps `SIGTERM` exits with a code of its own).
+//! that traps `SIGTERM` exits with a code of its own). So is the set of every
+//! one it received ([`termination_signals_received_while_forwarding`]): a
+//! later stop can matter more than the first, as a session stop's `SIGTERM`
+//! after a Ctrl-C the command survived.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use nix::libc;
 use std::os::unix::process::ExitStatusExt as _;
@@ -77,6 +80,12 @@ static PENDING: AtomicI32 = AtomicI32::new(0);
 /// The first forwarded signal the launcher received since the latest
 /// [`Forwarding::install`]; `0` for none. Kept after the guard is dropped.
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
+/// Every forwarded signal the launcher received since the latest
+/// [`Forwarding::install`], as the bit `1 << signal` (each of [`FORWARDED`]
+/// is below 32); `0` for none. Kept after the guard is dropped. 32 bits, not
+/// 64: an `AtomicU32` is lock-free, and so async-signal-safe, on every
+/// target this runs on.
+static RECEIVED_ALL: AtomicU32 = AtomicU32::new(0);
 /// The launcher that installed the handlers.
 static LAUNCHER: AtomicI32 = AtomicI32::new(0);
 /// Whether that launcher leads its session (`getsid(0) == getpid()`), decided
@@ -98,6 +107,7 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
             return;
         }
         let _ = RECEIVED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        RECEIVED_ALL.fetch_or(signal_bit(signal), Ordering::SeqCst);
         let target = TARGET.load(Ordering::SeqCst);
         if target <= 0 {
             // Still launching: hand it to the command as soon as it exists.
@@ -171,6 +181,24 @@ pub fn termination_signal_received_while_forwarding() -> Option<libc::c_int> {
     }
 }
 
+/// Every `SIGHUP`, `SIGINT` and `SIGTERM` this process received while its
+/// latest [`Forwarding`] was installed, in the order of [`FORWARDED`], each
+/// once however often it arrived; empty when none arrived. Kept like
+/// [`termination_signal_received_while_forwarding`], which names the first.
+pub fn termination_signals_received_while_forwarding() -> Vec<libc::c_int> {
+    let received = RECEIVED_ALL.load(Ordering::SeqCst);
+    FORWARDED
+        .into_iter()
+        .filter(|&signal| received & signal_bit(signal) != 0)
+        .collect()
+}
+
+/// The bit of [`RECEIVED_ALL`] that stands for `signal`, one of
+/// [`FORWARDED`]. Async-signal-safe.
+const fn signal_bit(signal: libc::c_int) -> u32 {
+    1 << (signal as u32 & 31)
+}
+
 /// Re-sends [`FORWARDED`] signals to the command while alive; restores the
 /// previous dispositions when dropped.
 pub struct Forwarding {
@@ -185,6 +213,7 @@ impl Forwarding {
         TARGET.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         RECEIVED.store(0, Ordering::SeqCst);
+        RECEIVED_ALL.store(0, Ordering::SeqCst);
         LAUNCHER.store(std::process::id() as i32, Ordering::SeqCst);
         // SAFETY: plain syscalls with no arguments that can fail here.
         SESSION_LEADER.store(
@@ -351,8 +380,32 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_default().lines().count()
     }
 
+    /// Waits until the counting shell has recorded `count` forwards.
+    ///
+    /// The bound is on "did the trap run at all", not on how fast it ran: a
+    /// forward is a `kill(2)` from a signal handler, then `sh` waking from
+    /// `sleep 0.02`, taking the signal and appending a line. 300 ms of flat
+    /// settling was enough on a quiet host and read 0 forwards instead of 1
+    /// on the x86_64-linux shard of 0e65b8fd1b, a runner that finished the
+    /// same 22142 tests in 1373 s where a quiet one takes 678 s. The exact
+    /// count is still asserted by the caller, from the file, after this
+    /// returns.
+    fn settle_until(path: &std::path::Path, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while received(path) < count && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Flat settling, for an assertion that nothing was forwarded.
+    ///
+    /// A poll cannot serve those: it cannot tell "not forwarded" from "not
+    /// yet". So this has to outlast the slowest run of the trap above on a
+    /// host running the rest of the suite beside it -- the same latency
+    /// `settle_until` waits out, for which 300 ms was measured to be too
+    /// short.
     fn settle() {
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_secs(3));
     }
 
     /// A child, killed and reaped when dropped (also when an assertion
@@ -443,7 +496,7 @@ mod tests {
         // kill(2): addressed to this launcher, as far as anybody can tell.
         // SAFETY: plain syscall to this process; the handler is installed.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        settle();
+        settle_until(&same, 1);
         assert_eq!(received(&same), 1, "a kill(2) is forwarded");
 
         // The terminal's: the command, in this group, received it too.
@@ -466,13 +519,13 @@ mod tests {
 
         // Any other queued signal is forwarded.
         queue_to_self(libc::SIGTERM, libc::SI_QUEUE, 7);
-        settle();
+        settle_until(&same, 2);
         assert_eq!(received(&same), 2, "an unmarked queued signal is forwarded");
 
         // A command outside this group did not receive the terminal's.
         forwarding.target(elsewhere.0.id() as libc::pid_t);
         queue_to_self(libc::SIGTERM, libc::SI_KERNEL, 0);
-        settle();
+        settle_until(&other, 1);
         assert_eq!(
             received(&other),
             1,
@@ -485,7 +538,8 @@ mod tests {
     /// The first signal the launcher receives while forwarding is kept for it
     /// — one the command received itself (and so was not passed on) as much
     /// as one that was passed on — after the forwarding is removed, and
-    /// forgotten when the next forwarding is installed. A launcher that
+    /// forgotten when the next forwarding is installed; so is the set of
+    /// every signal it received. A launcher that
     /// settles its session's row reads `stopped` from it, because the
     /// command's own status does not say it was told to stop.
     ///
@@ -518,12 +572,17 @@ mod tests {
         );
         // SAFETY: plain syscall to this process; the handler is installed.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-        settle();
+        settle_until(&count, 1);
         assert_eq!(received(&count), 1, "the kill(2) was passed on");
         assert_eq!(
             termination_signal_received_while_forwarding(),
             Some(libc::SIGINT),
             "the first one is kept"
+        );
+        assert_eq!(
+            termination_signals_received_while_forwarding(),
+            vec![libc::SIGINT, libc::SIGTERM],
+            "and every one received"
         );
 
         drop(forwarding);
@@ -536,6 +595,10 @@ mod tests {
         assert_eq!(
             termination_signal_received_while_forwarding(),
             None,
+            "a new forwarding starts with nothing received"
+        );
+        assert!(
+            termination_signals_received_while_forwarding().is_empty(),
             "a new forwarding starts with nothing received"
         );
         drop(next);
@@ -579,7 +642,7 @@ mod tests {
         SESSION_LEADER.store(true, Ordering::SeqCst);
         forwarding.target(child.0.id() as libc::pid_t);
         queue_to_self(libc::SIGHUP, libc::SI_KERNEL, 0);
-        settle();
+        settle_until(&log, 2);
         let seen = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(
             seen.lines().collect::<Vec<_>>(),

@@ -135,6 +135,8 @@ mod session_effect_namespaces;
 mod task_operations_signed_request;
 #[path = "support/task_wait_events_signed_request.rs"]
 mod task_wait_events_signed_request;
+#[path = "support/workflow_runs_signed_request.rs"]
+mod workflow_runs_signed_request;
 
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
@@ -374,6 +376,7 @@ fn hosted_config(
             self_enroll_mints_per_minute: None,
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
+            max_session_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -1847,6 +1850,187 @@ async fn hosted_server_refuses_drifted_task_wait_events() {
     fixture.release().await;
 }
 
+/// `workflow_runs` (Graph-Workflows GW4) is converged by ah-migrate alone:
+/// request SELECT/INSERT/UPDATE in signed org transactions (a run is inserted
+/// exclusively and each controller step commits by compare-and-swap), and on
+/// the product background login only the progress driver's run scan — one
+/// SELECT-only policy over runs that are running or blocked and a
+/// column-level SELECT of the scan columns. Independent drifts, one at a
+/// time, each reverted exactly: RLS no longer FORCED; a request DELETE; the
+/// scan widened to every run; the scan policy dropped; a background-login
+/// write policy; a background-login column UPDATE; a table-wide background
+/// SELECT (the definition, assets and document of every organization's
+/// runs); a background column SELECT of the document; a scan column taken
+/// away; and a platform-worker SELECT. Each must refuse the real hosted boot
+/// naming `workflow_runs`; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_workflow_runs() {
+    let mut log = FailureLog::new("workflow-runs-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_workflow_runs_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let request = &names.request;
+    let policy = ah_local_db::HOSTED_RUN_PROGRESS_POLICY;
+    let predicate = ah_local_db::HOSTED_RUN_PROGRESS_POLICY_PREDICATE;
+    let columns = ah_local_db::HOSTED_BACKGROUND_RUN_COLUMNS.join(", ");
+    let drifts = [
+        (
+            "ALTER TABLE public.workflow_runs NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.workflow_runs FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE public.workflow_runs TO {request}"),
+            format!("REVOKE DELETE ON TABLE public.workflow_runs FROM {request}"),
+        ),
+        (
+            format!("ALTER POLICY {policy} ON public.workflow_runs USING (true)"),
+            format!("ALTER POLICY {policy} ON public.workflow_runs USING ({predicate})"),
+        ),
+        (
+            format!("DROP POLICY {policy} ON public.workflow_runs"),
+            format!(
+                "CREATE POLICY {policy} ON public.workflow_runs \
+                   FOR SELECT TO {delivery_worker} USING ({predicate})"
+            ),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workflow_run_progress_advance ON public.workflow_runs \
+                   FOR UPDATE TO {delivery_worker} USING ({predicate}) WITH CHECK (true)"
+            ),
+            "DROP POLICY ah_workflow_run_progress_advance ON public.workflow_runs".to_string(),
+        ),
+        (
+            format!("GRANT UPDATE (status) ON TABLE public.workflow_runs TO {delivery_worker}"),
+            format!("REVOKE UPDATE (status) ON TABLE public.workflow_runs FROM {delivery_worker}"),
+        ),
+        (
+            // Table-wide: REVOKE of the table privilege also drops the column
+            // grants, so the revert restores them.
+            format!("GRANT SELECT ON TABLE public.workflow_runs TO {delivery_worker}"),
+            format!(
+                "REVOKE SELECT ON TABLE public.workflow_runs FROM {delivery_worker}; \
+                 GRANT SELECT ({columns}) ON TABLE public.workflow_runs TO {delivery_worker}"
+            ),
+        ),
+        (
+            format!("GRANT SELECT (document) ON TABLE public.workflow_runs TO {delivery_worker}"),
+            format!(
+                "REVOKE SELECT (document) ON TABLE public.workflow_runs FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!("REVOKE SELECT (status) ON TABLE public.workflow_runs FROM {delivery_worker}"),
+            format!("GRANT SELECT (status) ON TABLE public.workflow_runs TO {delivery_worker}"),
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.workflow_runs TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.workflow_runs FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    assert_hosted_boot_refuses_drifts(
+        &mut log,
+        &db_url,
+        || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+        "workflow_runs",
+        &drifts,
+    )
+    .await;
+    fixture.release().await;
+}
+
+/// `workflow_node_instances` (GW4) is converged by ah-migrate alone: request
+/// SELECT/INSERT/UPDATE in signed org transactions (instances are written
+/// only with their run's committed step), and nothing for either worker.
+/// Independent drifts, one at a time, each reverted exactly: RLS no longer
+/// FORCED; a request DELETE; the request's UPDATE taken away (a step could
+/// not advance an instance); a cross-org read for the background login (a
+/// SELECT policy and its grant: every organization's inputs and results); a
+/// background-login write policy alone; a background-login column UPDATE;
+/// and a platform-worker SELECT. Each must refuse the real hosted boot naming
+/// `workflow_node_instances`; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_workflow_node_instances() {
+    let mut log = FailureLog::new("workflow-node-instances-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_node_instances_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let request = &names.request;
+    let table = "public.workflow_node_instances";
+    let drifts = [
+        (
+            format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"),
+            format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE {table} TO {request}"),
+            format!("REVOKE DELETE ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("REVOKE UPDATE ON TABLE {table} FROM {request}"),
+            format!("GRANT UPDATE ON TABLE {table} TO {request}"),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workflow_run_progress_worker ON {table} \
+                   FOR SELECT TO {delivery_worker} USING (true); \
+                 GRANT SELECT ON TABLE {table} TO {delivery_worker}"
+            ),
+            format!(
+                "DROP POLICY ah_workflow_run_progress_worker ON {table}; \
+                 REVOKE SELECT ON TABLE {table} FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_workflow_run_progress_advance ON {table} \
+                   FOR UPDATE TO {delivery_worker} USING (true) WITH CHECK (true)"
+            ),
+            format!("DROP POLICY ah_workflow_run_progress_advance ON {table}"),
+        ),
+        (
+            format!("GRANT UPDATE (status) ON TABLE {table} TO {delivery_worker}"),
+            format!("REVOKE UPDATE (status) ON TABLE {table} FROM {delivery_worker}"),
+        ),
+        (
+            format!("GRANT SELECT ON TABLE {table} TO {}", names.worker),
+            format!("REVOKE SELECT ON TABLE {table} FROM {}", names.worker),
+        ),
+    ];
+    assert_hosted_boot_refuses_drifts(
+        &mut log,
+        &db_url,
+        || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+        "workflow_node_instances",
+        &drifts,
+    )
+    .await;
+    fixture.release().await;
+}
+
 /// `workspace_feed_events` (the workspace event log, EP17) is converged by
 /// ah-migrate alone: request SELECT/INSERT in signed org transactions, and the
 /// product background login's SELECT/INSERT through the named
@@ -2986,6 +3170,256 @@ async fn hosted_server_refuses_drifted_vault_relations() {
     );
 }
 
+/// The public telemetry badge relations (`specs/Hosted-Tenant-Isolation.md`
+/// class B, `specs/Public-Telemetry-Badges.md` § "Badge Scope Across
+/// Organizations") on the real `full-current` catalog:
+///
+/// * the request login, which every other request path runs on, holds
+///   nothing on any of the five relations: each read is refused with
+///   "permission denied", whatever it would have matched;
+/// * the badge service path (`ah_local_db::connect_badge_service_pool`, the
+///   request login assuming the badge role) records and reads one user's
+///   ledger across two organizations, another user's apart, the settings,
+///   the organization opt-out (which drops every materialized rollup) and
+///   the materialized rollup;
+/// * the real hosted boot accepts that posture, and refuses, naming the
+///   relation or the role, each drift that would open the relations to
+///   ordinary request statements or widen the service: a request SELECT, a
+///   PUBLIC SELECT, the badge membership made inheritable, the service
+///   policy widened to every role, RLS no longer forced, a worker grant.
+///   The reverted catalog boots again.
+#[tokio::test]
+async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_role() {
+    use ah_domain_types::telemetry_badge::{
+        BadgeCommitObservation, BadgeOrgExclusions, TelemetryBadgeConfig,
+    };
+    use ah_local_db::{
+        BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeUserRollupStore,
+        CommitLedgerOutcome, MaterializedBadgeRollup, TelemetryBadgeConfigStore,
+    };
+
+    let mut log = FailureLog::new("badge-service-isolation");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive badge role");
+
+    // ── an ordinary request statement reaches nothing ──
+    ensure_drivers();
+    let request_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let mut request_refusals = Vec::new();
+    for relation in ah_local_db::HOSTED_BADGE_RELATIONS {
+        let refused = sqlx::query(&format!("SELECT * FROM public.{} LIMIT 1", relation.table))
+            .fetch_optional(&request_pool)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        log.record(format!("request read of {}: {refused:?}", relation.table));
+        request_refusals.push((relation.table, refused));
+    }
+    request_pool.close().await;
+
+    // ── the badge service path: one user's ledger across organizations ──
+    let badge_pool = ah_local_db::connect_badge_service_pool(&serving_url, &badge_role, 2)
+        .await
+        .expect("badge service pool");
+    let current_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&badge_pool)
+        .await
+        .expect("current role");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let none = BadgeOrgExclusions::default();
+    let commit = |id: char, at: u64| BadgeCommitObservation {
+        session_id: format!("s-{id}"),
+        repo_fingerprint: "a".repeat(64),
+        project_fingerprint: "f".repeat(64),
+        commit_sha: std::iter::repeat_n(id, 40).collect(),
+        patch_id_sha256: Some(std::iter::repeat_n(id, 64).collect()),
+        lines_added: 3,
+        lines_removed: 1,
+        doc_lines_delta: 0,
+        observed_at: at,
+    };
+    let mut outcomes = Vec::new();
+    for (user, org, id) in [
+        ("alice", &org_a, '1'),
+        ("alice", &org_b, '2'),
+        ("bob", &org_a, '3'),
+    ] {
+        let observer = BadgeObserver {
+            user_id: user,
+            org_id: org,
+            exclusions: &none,
+        };
+        outcomes.push(ledger.record_commit(&observer, &commit(id, 100)).await.expect("record"));
+    }
+    let alices = ledger.commits("alice").await.expect("alice's ledger");
+    let bobs = ledger.commits("bob").await.expect("bob's ledger");
+    log.record(format!("alice={alices:?} bob={bobs:?}"));
+    let configs = TelemetryBadgeConfigStore::new(&badge_pool);
+    let revision = configs
+        .save(
+            "alice",
+            &TelemetryBadgeConfig {
+                enabled: true,
+                handle: Some("alice-badge".into()),
+                hidden_org_ids: vec![org_b.clone()],
+                ..TelemetryBadgeConfig::default()
+            },
+        )
+        .await
+        .expect("save settings");
+    let handle_owner = configs.user_for_handle("alice-badge").await.expect("handle");
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    rollups
+        .put(
+            "alice",
+            &MaterializedBadgeRollup {
+                bucket_start: 300,
+                config_revision: revision,
+                rollup: "{}".into(),
+            },
+        )
+        .await
+        .expect("materialize");
+    let orgs = BadgeOrgSettingsStore::new(&badge_pool);
+    orgs.save(&org_a, true).await.expect("opt out");
+    let opted_out = orgs.opted_out_org_ids().await.expect("opted out");
+    let after_opt_out = rollups.get("alice").await.expect("rollup");
+    badge_pool.close().await;
+
+    // ── the real hosted boot: accepts the posture, refuses each drift ──
+    let request = &names.request;
+    let worker = &names.worker;
+    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let clean = Server::new(config()).await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    log.record(format!("clean boot: {clean_error:?}"));
+    // (what the refusal names, drift, exact revert)
+    let drifts = [
+        (
+            "badge relation `badge_attributed_commits`".to_string(),
+            format!("GRANT SELECT ON TABLE public.badge_attributed_commits TO {request}"),
+            format!("REVOKE SELECT ON TABLE public.badge_attributed_commits FROM {request}"),
+        ),
+        (
+            "badge relation `user_telemetry_badge_configs`".to_string(),
+            "GRANT SELECT ON TABLE public.user_telemetry_badge_configs TO PUBLIC".to_string(),
+            "REVOKE SELECT ON TABLE public.user_telemetry_badge_configs FROM PUBLIC".to_string(),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!("GRANT {badge_role} TO {request} WITH INHERIT TRUE"),
+            format!("GRANT {badge_role} TO {request} WITH INHERIT FALSE"),
+        ),
+        (
+            "badge relation `badge_user_rollups`".to_string(),
+            "DROP POLICY ah_badge_service ON public.badge_user_rollups; \
+             CREATE POLICY ah_badge_service ON public.badge_user_rollups \
+               USING (true) WITH CHECK (true)"
+                .to_string(),
+            format!(
+                "DROP POLICY ah_badge_service ON public.badge_user_rollups; \
+                 CREATE POLICY ah_badge_service ON public.badge_user_rollups TO {badge_role} \
+                   USING (true) WITH CHECK (true)"
+            ),
+        ),
+        (
+            "badge relation `org_telemetry_badge_settings`".to_string(),
+            "ALTER TABLE public.org_telemetry_badge_settings NO FORCE ROW LEVEL SECURITY"
+                .to_string(),
+            "ALTER TABLE public.org_telemetry_badge_settings FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "badge relation `badge_attributed_prs`".to_string(),
+            format!("GRANT SELECT ON TABLE public.badge_attributed_prs TO {worker}"),
+            format!("REVOKE SELECT ON TABLE public.badge_attributed_prs FROM {worker}"),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (named, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(config()).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((named.clone(), drift.clone(), error));
+    }
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored boot: {restored_error:?}"));
+    // The release drops the badge role with the fixture's other
+    // cluster-global roles (`test_support::hosted_fixture_role_names`).
+    fixture.release().await;
+
+    for (table, refused) in &request_refusals {
+        let refused = refused
+            .as_deref()
+            .unwrap_or_else(|| panic!("the request login must not read {table}"));
+        assert!(refused.contains("permission denied"), "{table}: {refused}");
+    }
+    assert_eq!(
+        current_role, badge_role,
+        "the service pool runs as the badge role"
+    );
+    assert_eq!(
+        outcomes,
+        vec![CommitLedgerOutcome::Counted; 3],
+        "the badge path writes the ledger"
+    );
+    let org_of = |rows: &[ah_domain_types::telemetry_badge::BadgeLedgerCommit]| {
+        rows.iter().map(|row| row.org_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(alices.len(), 2, "alice's ledger spans both organizations");
+    let mut alice_orgs = org_of(&alices);
+    alice_orgs.sort();
+    let mut expected = vec![Some(org_a.clone()), Some(org_b.clone())];
+    expected.sort();
+    assert_eq!(alice_orgs, expected);
+    assert_eq!(org_of(&bobs), vec![Some(org_a.clone())], "bob's is apart");
+    assert_eq!(handle_owner.as_deref(), Some("alice"));
+    assert!(opted_out.contains(&org_a));
+    assert_eq!(
+        after_opt_out, None,
+        "the opt-out dropped the materialized rollup"
+    );
+    assert_eq!(clean_error, None, "the converged badge posture must boot");
+    for (named, drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&named) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name {named}: {error}"
+        );
+    }
+    assert_eq!(restored_error, None, "the reverted catalog must boot");
+}
+
 /// `executor_features` (the executor capability inventory) is forced-RLS by
 /// ah-migrate convergence only, keyed by `org_id` (the org of each executor's
 /// issued SVID), with request SELECT alone, and a cross-org write policy plus
@@ -3191,7 +3625,8 @@ async fn hosted_server_refuses_drifted_executor_features_relation() {
 
 /// The hosted executor-gateway control plane (the gateway login,
 /// `server_nodes`, `executor_gateways`, `issued_svids`, the gateway's slice of
-/// `commands` and the presence resolver) is converged by ah-migrate only, so
+/// `commands`, the presence resolver and the gateway's session-placement
+/// predicate) is converged by ah-migrate only, so
 /// the product boot posture check is the only thing that notices drift.
 /// Independent drifts, one at a time, each reverted exactly; each must refuse
 /// the real hosted boot naming what drifted, and the reverted catalog must
@@ -3231,6 +3666,11 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
     let presence = format!(
         "public.{}()",
         ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
+    );
+    let placement = format!(
+        "public.{}({})",
+        ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+        ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES
     );
     let tenant_predicate = format!("tenant = {}.current_org_id()", names.sec_schema);
     let lease_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
@@ -3437,6 +3877,21 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
             "executor_gateway_presence",
             format!("GRANT EXECUTE ON FUNCTION {presence} TO {gateway}"),
             format!("REVOKE EXECUTE ON FUNCTION {presence} FROM {gateway}"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM PUBLIC"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO {request}"),
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {request}"),
+        ),
+        (
+            "executor_session_placement_is_live",
+            format!("REVOKE EXECUTE ON FUNCTION {placement} FROM {gateway}"),
+            format!("GRANT EXECUTE ON FUNCTION {placement} TO {gateway}"),
         ),
     ];
     let mut refusals = Vec::new();
@@ -4098,7 +4553,7 @@ async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor()
     assert!(
         recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
             && aborted_roles.iter().all(|role| line.contains(role))),
-        "the doomed fixture must really have created all seven cluster-global roles; \
+        "the doomed fixture must really have created every cluster-global role; \
          evidence={recorded:?}; log={}",
         log.path.display()
     );

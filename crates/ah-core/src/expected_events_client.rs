@@ -40,7 +40,7 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
 /// Error type for expected events client operations.
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +114,43 @@ pub enum ExpectedEventRequest {
     /// `ProxyRateLimitAbsorbed` session event. Appended last so the SSZ union
     /// indices of the earlier variants are unchanged.
     RateLimitAbsorbed(RateLimitAbsorbedData),
+    /// One chunk of the full LLM traffic the proxy captured for the AHR
+    /// file, or the notice that the capture reached its size cap
+    /// (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Appended
+    /// last so the SSZ union indices of the earlier variants are unchanged.
+    LlmTraffic(LlmTrafficData),
+    /// A session-silence incident the proxy raised or closed
+    /// (`specs/Halt-Discovery.md` § "Session silence detection", HD-AREQ2):
+    /// the session has sent no LLM request for the configured threshold, or
+    /// new traffic has closed the incident that said so. Appended last so the
+    /// SSZ union indices of the earlier variants are unchanged.
+    ProxySilence(ProxySilenceData),
+    /// A record of one of the session's LLM traffic sources from the device
+    /// relay of a remote-relay launch (`specs/LLM-Traffic-Sources.md`): its
+    /// sources declaration, a batch of the remote proxy's request records,
+    /// a batch of its own tunnel records, or a source's status. The recorder
+    /// writes it as a `SessionEvent::Orchestration` of the same `kind`.
+    /// Appended last so the SSZ union indices of the earlier variants are
+    /// unchanged.
+    TrafficSourceRecords(TrafficSourceRecordsData),
+}
+
+/// One traffic-source record ([`ExpectedEventRequest::TrafficSourceRecords`]).
+///
+/// The payload is the JSON of
+/// `ah_rest_api_contract::llm_traffic_sources` for `kind`, versioned there,
+/// so this wire type does not change when the payloads gain fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct TrafficSourceRecordsData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The Orchestration `kind` (UTF-8): `llm_traffic_sources`,
+    /// `llm_proxy_requests`, `relay_tunnels` or `llm_traffic_source_status`.
+    pub kind: Vec<u8>,
+    /// The payload JSON (UTF-8).
+    pub payload: Vec<u8>,
+    /// When the relay sent it (ns since the Unix epoch).
+    pub sent_at_ns: u64,
 }
 
 /// One request's absorbed-overload episode
@@ -132,6 +169,139 @@ pub struct RateLimitAbsorbedData {
     pub cumulative_wait_ms: u64,
     /// When the episode ended (ns since the Unix epoch).
     pub received_at_ns: u64,
+}
+
+/// One notification of the proxy's LLM traffic capture
+/// ([`ExpectedEventRequest::LlmTraffic`], `specs/Halt-Discovery.md` § "LLM
+/// traffic capture in AHR"): a chunk of the request or response of one
+/// exchange, or the notice that the session's capture reached its size cap.
+///
+/// Bodies travel in chunks so that no notification exceeds the socket's frame
+/// limit; the recorder writes each chunk as one AHR `LlmTraffic` event. Every
+/// byte here was redacted by the proxy before it was sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmTrafficData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The exchange (UTF-8); the `exchange_id` of the linked `LlmApiCall`.
+    /// For [`llm_traffic_kinds::CAP_REACHED`], the first exchange dropped.
+    pub exchange_id: Vec<u8>,
+    /// One of [`llm_traffic_kinds`].
+    pub kind: u8,
+    /// This chunk's position in its part, from 0.
+    pub chunk_index: u32,
+    /// How many chunks the part has.
+    pub chunk_count: u32,
+    /// On chunk 0, the part's head as JSON
+    /// (`ah_rest_api_contract::LlmTrafficHead`); empty otherwise.
+    pub head_json: Vec<u8>,
+    /// This chunk of the redacted body (UTF-8).
+    pub body: Vec<u8>,
+    /// [`llm_traffic_kinds::CAP_REACHED`]: bytes captured before the cap.
+    pub captured_bytes: u64,
+    /// The session cap (`monitoring.llm-traffic-max-bytes`), on every
+    /// notification: the recorder holds the cap for the whole session with it,
+    /// so a proxy that restarts mid-session does not reset it.
+    pub max_bytes: u64,
+    /// On a body chunk: the redacted size of its whole exchange (both parts
+    /// with their heads), the amount it is charged against the cap. Zero on
+    /// [`llm_traffic_kinds::CAP_REACHED`].
+    pub exchange_bytes: u64,
+    /// When the proxy sent it (ns since the Unix epoch).
+    pub received_at_ns: u64,
+}
+
+/// [`LlmTrafficData::kind`] values.
+pub mod llm_traffic_kinds {
+    /// A chunk of a request.
+    pub const REQUEST: u8 = 0;
+    /// A chunk of a response.
+    pub const RESPONSE: u8 = 1;
+    /// The session's capture reached `monitoring.llm-traffic-max-bytes`.
+    pub const CAP_REACHED: u8 = 2;
+}
+
+/// One session-silence incident ([`ExpectedEventRequest::ProxySilence`],
+/// `specs/Halt-Discovery.md` § "Session silence detection"). Mirrors the
+/// proxy side.
+///
+/// The proxy raises one incident per silent period, classified by how the
+/// session's last LLM exchange ended, and closes it when new traffic arrives.
+/// `unattended_only` and `on_silence` travel with it because the decisions
+/// they drive are the recorder's: only the recorder knows whether a human has
+/// typed into the session, and the notification socket is one-way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ProxySilenceData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The incident (UTF-8): one per silent period, shared by the
+    /// notification that opens it and the one that closes it.
+    pub incident_id: Vec<u8>,
+    /// One of [`silence_states`].
+    pub state: u8,
+    /// One of [`silence_classes`].
+    pub class: u8,
+    /// The session's last exchange (UTF-8); empty when there was none.
+    pub exchange_id: Vec<u8>,
+    /// A short description of that exchange
+    /// (`METHOD <endpoint family> -> status`), every part drawn from a
+    /// closed vocabulary rather than copied from the request.
+    pub detail: Vec<u8>,
+    /// When the last exchange ended (ns since the Unix epoch), or 0 when none
+    /// has: what a human's typing is compared against.
+    pub last_exchange_ended_at_ns: u64,
+    /// How long the session had been silent when the incident was raised, ms.
+    pub silent_ms: u64,
+    /// `[anti_halting.proxy_silence] threshold`, ms.
+    pub threshold_ms: u64,
+    /// `[anti_halting.proxy_silence] unattended_only`.
+    pub unattended_only: bool,
+    /// `[anti_halting.proxy_silence] on_silence`: 0 `notify`, 1 `investigate`.
+    pub on_silence: u8,
+    /// When the proxy sent this notification, **on the proxy's clock**
+    /// (ns since the Unix epoch).
+    ///
+    /// Named for the field it mirrors elsewhere on this socket; the proxy is
+    /// the only party that stamps it, and the recorder must not compare it
+    /// with its own clock. [`Self::last_exchange_ended_at_ns`] is on the
+    /// same clock, and it is their **difference** — how long ago the turn
+    /// ended when this was sent — that the recorder uses, because a
+    /// single clock's interval carries no offset even when the proxy runs on
+    /// another host.
+    pub received_at_ns: u64,
+}
+
+/// [`ProxySilenceData::state`] values. Mirrors the proxy side.
+pub mod silence_states {
+    /// The session went silent: the incident is open.
+    pub const OPENED: u8 = 0;
+    /// New LLM traffic arrived: the incident is closed.
+    pub const CLOSED: u8 = 1;
+}
+
+/// [`ProxySilenceData::on_silence`] values, the actions of
+/// `specs/Halt-Discovery.md` § "Session silence detection" → Configuration.
+/// Mirrors the proxy side.
+pub mod silence_actions {
+    /// Record the incident and deliver it, and nothing more.
+    pub const NOTIFY: u8 = 0;
+    /// Also launch an investigating agent session (HD-AREQ3). The recorder
+    /// owns that launch; see `ah_tui::silence_investigation`.
+    pub const INVESTIGATE: u8 = 1;
+}
+
+/// [`ProxySilenceData::class`] values, the four classes of
+/// `specs/Halt-Discovery.md` § "Session silence detection". Mirrors the proxy
+/// side.
+pub mod silence_classes {
+    /// A request is still in flight, with no response bytes.
+    pub const AWAITING_UPSTREAM: u8 = 0;
+    /// The response ended by asking for a tool call.
+    pub const AWAITING_TOOL: u8 = 1;
+    /// The proxy returned an error status or a failed stream.
+    pub const ERROR_RETURNED: u8 = 2;
+    /// The response ended the turn normally.
+    pub const TURN_ENDED: u8 = 3;
 }
 
 /// Kind discriminator for [`QuestionEventData::kind`]. Mirrors the proxy side.
@@ -328,6 +498,34 @@ pub struct LlmApiCallData {
     /// ordinary request, a local compaction included. A remote compaction
     /// reads none of the substrate's compaction instructions.
     pub remote_compaction: Vec<u8>,
+    /// The captured exchange this call is (UTF-8): the `exchange_id` of the
+    /// [`LlmTrafficData`] chunks that hold its full request and response, when
+    /// the session captures its LLM traffic; empty otherwise.
+    pub exchange_id: Vec<u8>,
+    /// LRC-AREQ1 (`specs/LLM-Request-Capture.md`): what the call's usage
+    /// record needs beyond the usage. Behind an `Arc`, which SSZ encodes as
+    /// its contents, so the facts do not size every `ExpectedEventRequest`
+    /// (`clippy::large_enum_variant`).
+    pub usage_facts: std::sync::Arc<LlmUsageFacts>,
+}
+
+/// What an [`LlmApiCallData`]'s usage record needs beyond the usage
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmUsageFacts {
+    /// The provider's id of the request
+    /// (`ah_llm_cost::live_usage::provider_request_id`), UTF-8; empty when
+    /// unknown. The key the usage record is de-duplicated by.
+    pub request_id: Vec<u8>,
+    /// Who made the request (`main`, `subagent`, `compaction`, `auxiliary`;
+    /// `ah_llm_cost::live_usage::classify_request_role`), UTF-8.
+    pub role: Vec<u8>,
+    /// The response's usage-window headers as a JSON object of lower-case
+    /// name to value; empty when it had none.
+    pub window_headers_json: Vec<u8>,
+    /// The usage is partly estimated (a stream cut before its final usage,
+    /// counted from `message_start` plus estimated output).
+    pub estimated: bool,
 }
 
 impl LlmApiCallData {
@@ -451,15 +649,77 @@ pub enum ExpectedEventResponse {
     Ack(u32),
     /// Error response.
     Error(Vec<u8>),
+    /// The recorder's current `ah.turn` context, as a W3C `traceparent`
+    /// value (UTF-8) — the value an `ah-traceparent` request header would
+    /// carry (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace
+    /// Context Propagation Across Process Boundaries", item 2). The capture
+    /// parents the `gen_ai.*` span of a request that names no
+    /// `ah-traceparent` under it. Sent whenever a turn opens. Appended last,
+    /// so the earlier variants keep their union indices; a capture that
+    /// predates it never reads client frames at all.
+    TurnContext(Vec<u8>),
 }
+
+/// The environment variable naming the recorder's notification sink: a
+/// listener the recorder binds, outside any sandbox, that a sandboxed capture
+/// connects to and delivers its notifications over
+/// (`specs/LLM-Request-Capture.md` § "The notification sink").
+pub const NOTIFICATION_SINK_ENV: &str = "AH_NOTIFICATION_SINK_SOCKET";
 
 /// Client that receives expected event notifications from llm-api-proxy.
 ///
 /// The client connects to the notification socket and receives events as they
 /// are extracted from LLM responses. Events are sent in length-prefixed SSZ format.
 pub struct ExpectedEventsClient {
-    /// Buffered reader over the platform IPC stream
-    reader: BufReader<BoxedIpcStream>,
+    /// Buffered reader over the read half of the platform IPC stream
+    reader: BufReader<ReadHalf<BoxedIpcStream>>,
+    /// The write half, shared with [`ExpectedEventsResponder`]s so another
+    /// task can answer the capture while a read is in flight.
+    responder: ExpectedEventsResponder,
+}
+
+/// A handle that writes [`ExpectedEventResponse`] frames to the capture over
+/// an [`ExpectedEventsClient`]'s connection, independently of its reads
+/// (`recv_request` is not cancel-safe, so the reading task cannot also be
+/// the one that writes). Cheap to clone; frames from clones never
+/// interleave.
+#[derive(Clone)]
+pub struct ExpectedEventsResponder {
+    writer: std::sync::Arc<tokio::sync::Mutex<WriteHalf<BoxedIpcStream>>>,
+}
+
+impl std::fmt::Debug for ExpectedEventsResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExpectedEventsResponder(..)")
+    }
+}
+
+impl ExpectedEventsResponder {
+    /// Write one length-prefixed SSZ response frame.
+    pub async fn send(
+        &self,
+        response: &ExpectedEventResponse,
+    ) -> Result<(), ExpectedEventsClientError> {
+        let bytes = response.as_ssz_bytes();
+        let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&bytes);
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    /// Tell the capture which `ah.turn` is current
+    /// ([`ExpectedEventResponse::TurnContext`]).
+    pub async fn send_turn_context(
+        &self,
+        traceparent: &str,
+    ) -> Result<(), ExpectedEventsClientError> {
+        self.send(&ExpectedEventResponse::TurnContext(
+            traceparent.as_bytes().to_vec(),
+        ))
+        .await
+    }
 }
 
 impl ExpectedEventsClient {
@@ -480,8 +740,27 @@ impl ExpectedEventsClient {
     /// ```
     pub async fn connect(socket_path: &Path) -> Result<Self, ExpectedEventsClientError> {
         let stream = ah_ipc::connect(socket_path).await?;
-        let reader = BufReader::new(stream);
-        Ok(Self { reader })
+        Ok(Self::from_stream(stream))
+    }
+
+    /// A client over a connection the capture made to a listener the
+    /// recorder bound: the notification sink of a sandboxed capture, which
+    /// cannot bind a socket where the recorder connects
+    /// (`specs/LLM-Request-Capture.md` § "The notification sink"). The stream
+    /// carries the same frames as a connection to the capture's own socket.
+    pub fn from_stream(stream: BoxedIpcStream) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(read),
+            responder: ExpectedEventsResponder {
+                writer: std::sync::Arc::new(tokio::sync::Mutex::new(write)),
+            },
+        }
+    }
+
+    /// A handle that writes responses over this connection from another task.
+    pub fn responder(&self) -> ExpectedEventsResponder {
+        self.responder.clone()
     }
 
     /// Receive the next expected event.
@@ -591,15 +870,7 @@ impl ExpectedEventsClient {
         &mut self,
         response: ExpectedEventResponse,
     ) -> Result<(), ExpectedEventsClientError> {
-        let response_bytes = response.as_ssz_bytes();
-        let response_len = response_bytes.len() as u32;
-
-        let stream = self.reader.get_mut();
-        stream.write_all(&response_len.to_le_bytes()).await?;
-        stream.write_all(&response_bytes).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.responder.send(&response).await
     }
 
     /// Check if the connection is still alive.
@@ -749,6 +1020,80 @@ mod tests {
         }
     }
 
+    /// SSZ round trip of `ExpectedEventRequest::ProxySilence`, pinned to
+    /// union selector 9: the proxy-side enum appends the same variant last,
+    /// and the proxy's own test pins the same selector, so a silence incident
+    /// decodes here as itself rather than as another variant.
+    /// SSZ round trip of `ExpectedEventRequest::TrafficSourceRecords`, pinned
+    /// to union selector 10: both copies of the enum append it last
+    /// (specs/LLM-Traffic-Sources.md), so a relay's record decodes on the
+    /// recorder's side as itself.
+    #[test]
+    fn test_expected_event_request_traffic_source_records_roundtrip() {
+        let data = TrafficSourceRecordsData {
+            session_id: b"sess-traffic".to_vec(),
+            kind: b"llm_proxy_requests".to_vec(),
+            payload: br#"{"captureSessionId":"cs-1","records":[]}"#.to_vec(),
+            sent_at_ns: 1_793_959_200_000_000_000,
+        };
+        let request = ExpectedEventRequest::TrafficSourceRecords(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 10, "union selector of TrafficSourceRecords");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::TrafficSourceRecords(data));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_expected_event_request_proxy_silence_roundtrip() {
+        let data = ProxySilenceData {
+            session_id: b"sess-silence".to_vec(),
+            incident_id: b"sil-1".to_vec(),
+            state: silence_states::OPENED,
+            class: silence_classes::AWAITING_TOOL,
+            exchange_id: b"x-3".to_vec(),
+            detail: b"POST /v1/responses -> 200".to_vec(),
+            last_exchange_ended_at_ns: 1_706_300_000_000_000_000,
+            silent_ms: 600_000,
+            threshold_ms: 600_000,
+            unattended_only: true,
+            on_silence: 1,
+            received_at_ns: 1_706_300_600_000_000_000,
+        };
+        let request = ExpectedEventRequest::ProxySilence(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 9, "union selector of ProxySilence");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::ProxySilence(data));
+    }
+
+    /// SSZ round trip of `ExpectedEventRequest::LlmTraffic`, pinned to union
+    /// selector 8: both enums append it after `RateLimitAbsorbed`, and the
+    /// mirror test on the other side pins the same selector, so a traffic
+    /// chunk decodes in the recorder as itself.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_expected_event_request_llm_traffic_roundtrip() {
+        let data = LlmTrafficData {
+            session_id: b"sess-traffic".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: llm_traffic_kinds::RESPONSE,
+            chunk_index: 1,
+            chunk_count: 3,
+            head_json: Vec::new(),
+            body: b"data: {\"type\":\"response.completed\"}\n\n".to_vec(),
+            captured_bytes: 0,
+            max_bytes: 4096,
+            exchange_bytes: 512,
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::LlmTraffic(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 8, "union selector of LlmTraffic");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::LlmTraffic(data));
+    }
+
     /// SSZ round trip of `ExpectedEventRequest::RateLimitAbsorbed`, pinned to
     /// union selector 7: the proxy-side enum appends the same variant last,
     /// and the proxy's own test pins the same selector, so an absorbed-overload
@@ -834,6 +1179,13 @@ mod tests {
             cache_write_1h_tokens: 200,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
+            exchange_id: b"x-7".to_vec(),
+            usage_facts: std::sync::Arc::new(LlmUsageFacts {
+                request_id: b"req_7".to_vec(),
+                role: b"subagent".to_vec(),
+                window_headers_json: br#"{"x-codex-primary-used-percent":"3"}"#.to_vec(),
+                estimated: true,
+            }),
         };
         let request = ExpectedEventRequest::LlmApiCall(data.clone());
 

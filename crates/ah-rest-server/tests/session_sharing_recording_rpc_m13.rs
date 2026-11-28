@@ -203,6 +203,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -496,6 +497,14 @@ async fn test_recording_seek_at_moment_renders_terminal_state() -> anyhow::Resul
     let oracle_grid = local_grid_up_to_snapshot(&events, 1);
     let grid = seek.grid.as_ref().expect("grid requested");
     assert_eq!(grid, &oracle_grid, "seek grid must match local replay");
+    // Below the scrollback cap the grid starts at absolute line 0, so a
+    // moment's `terminal_line` indexes it directly.
+    assert_eq!(seek.first_line_index, 0, "grid[0] is absolute line 0");
+    assert!(
+        moment.terminal_line < grid.len(),
+        "the moment's terminal_line {} is a grid line: {grid:?}",
+        moment.terminal_line
+    );
 
     // The grid must show the first two lines and NOT the third.
     let joined = grid.join("\n");

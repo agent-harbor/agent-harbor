@@ -67,8 +67,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("payload.pid");
         let mut command = Command::new("/bin/sh");
+        // CAREFUL: the payload records its OWN pid, as its first act, before
+        // it `exec`s the sleep. The obvious shim -- `sleep 600 & echo $! >
+        // file` -- has the parent record the pid in a SECOND step, after the
+        // fork, and the probe below abandons that parent at its 300 ms limit
+        // whatever it is doing. Killed in the window between the fork and the
+        // `echo`, the payload exists but is unrecorded, and the read below
+        // then fails outright on a file nobody will ever write. That is not
+        // hypothetical: it is how this test failed on a loaded CI host, as
+        // `Os { code: 2, kind: NotFound }` out of that read. A payload that
+        // writes its own pid has the record in place whatever happens to its
+        // parent, which is what makes waiting for the file meaningful: late
+        // it can be, absent it cannot.
         command.arg("-c").arg(format!(
-            "sleep 600 & echo $! > '{}'; wait",
+            "sh -c 'echo $$ > \"{}\"; exec sleep 600' & wait",
             pid_file.display()
         ));
         let started = Instant::now();
@@ -78,11 +90,27 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        let payload: libc::pid_t = std::fs::read_to_string(&pid_file)
-            .expect("the shim recorded its payload")
-            .trim()
-            .parse()
-            .expect("a pid");
+        // The payload writes its pid concurrently with the probe's limit, so
+        // the file can legitimately be a moment late. Require it to PARSE
+        // rather than merely exist: `echo` writes it in one call, but a
+        // reader that is allowed to accept whatever is there can still read
+        // an empty file between the create and the write.
+        let payload: libc::pid_t = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+                {
+                    break pid;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the shim recorded no payload within the wait"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
         let gone_by = Instant::now() + Duration::from_secs(10);
         // SAFETY: signal 0 only checks for existence.
         while unsafe { libc::kill(payload, 0) } == 0 && Instant::now() < gone_by {

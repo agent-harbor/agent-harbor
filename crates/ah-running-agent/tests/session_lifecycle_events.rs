@@ -86,12 +86,13 @@ async fn test_lifecycle_events_emitted_on_transitions() {
     session.end(SessionEndOutcome::Completed);
     assert_eq!(session.liveness().await, SessionLiveness::Dormant);
 
-    // Exactly the four lifecycle events, in transition order, with payloads.
+    // The four lifecycle events in transition order, with payloads. The park
+    // also carries its kind (LU-M5): the refinement follows the park it refines.
     let events = sink.events();
     assert_eq!(
         events.len(),
-        4,
-        "expected 4 lifecycle events, got {events:?}"
+        5,
+        "expected 5 lifecycle events, got {events:?}"
     );
 
     match &events[0] {
@@ -109,12 +110,21 @@ async fn test_lifecycle_events_emitted_on_transitions() {
         other => panic!("event[1] expected SessionAwaitingInput, got {other:?}"),
     }
     match &events[2] {
+        SessionEvent::SessionAwaitingInputKind(e) => {
+            assert_eq!(
+                e.kind,
+                ah_rest_api_contract::AwaitingInputKind::QuestionPending
+            );
+        }
+        other => panic!("event[2] expected SessionAwaitingInputKind, got {other:?}"),
+    }
+    match &events[3] {
         SessionEvent::SessionResumed(e) => {
             assert_eq!(e.deliverer, SessionDeliverer::Human);
         }
-        other => panic!("event[2] expected SessionResumed, got {other:?}"),
+        other => panic!("event[3] expected SessionResumed, got {other:?}"),
     }
-    match &events[3] {
+    match &events[4] {
         SessionEvent::SessionEnded(e) => {
             assert_eq!(e.outcome, SessionEndOutcome::Completed);
         }

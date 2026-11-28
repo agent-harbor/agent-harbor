@@ -49,7 +49,9 @@
 //! / [`ServerToFollower::Resize`] frames before subscribing the follower to
 //! the live broadcast.
 
-use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
+use ah_core::task_manager_wire::{
+    CommandChunkPayload, SCREEN_BACKLOG_REQUEST_CURRENT, TaskManagerMessage,
+};
 use ssz::Decode;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -73,6 +75,10 @@ pub enum FollowerToServer {
     /// Latency probe used by predictive local echo. The server replies with
     /// [`ServerToFollower::Pong`] carrying the same id.
     Ping(u64),
+    /// The first frame of a viewer that wants a screen snapshot of the session
+    /// rather than the retained backlog frames (Live-Upgrades LU-M3). The
+    /// recorder reads it before it sends any backlog.
+    RequestScreenBacklog,
     /// A frame whose `TaskManagerMessage` variant is recognised but is not
     /// part of the documented follower→server set. The recorder ignores
     /// these (matching pre-refactor behavior); they're surfaced typed so
@@ -81,6 +87,11 @@ pub enum FollowerToServer {
     /// expected to be rare on the follower channel.
     Other(Box<TaskManagerMessage>),
 }
+
+/// The exit code a recorder reports when it does not know the recorded
+/// command's status (the pre-refactor sentinel [`ServerToFollower::ExitCode`]
+/// documents).
+pub const UNKNOWN_EXIT_CODE: u32 = u32::MAX;
 
 /// A frame sent from the *recorder* (server) to a *follower* (client) over
 /// the session-socket protocol.
@@ -143,6 +154,9 @@ impl FollowerToServer {
                 TaskManagerMessage::PtyResize((*cols, *rows))
             }
             FollowerToServer::Ping(id) => TaskManagerMessage::PassthroughPing(*id),
+            FollowerToServer::RequestScreenBacklog => {
+                TaskManagerMessage::ScreenBacklogRequest(SCREEN_BACKLOG_REQUEST_CURRENT)
+            }
             FollowerToServer::Other(msg) => (**msg).clone(),
         }
     }
@@ -154,6 +168,7 @@ impl FollowerToServer {
             TaskManagerMessage::InjectInput(bytes) => FollowerToServer::Keystrokes(bytes),
             TaskManagerMessage::PtyResize((cols, rows)) => FollowerToServer::Resize { cols, rows },
             TaskManagerMessage::PassthroughPing(id) => FollowerToServer::Ping(id),
+            TaskManagerMessage::ScreenBacklogRequest(_) => FollowerToServer::RequestScreenBacklog,
             other => FollowerToServer::Other(Box::new(other)),
         }
     }
@@ -563,5 +578,16 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// The viewer's screen-backlog request round-trips through the wire
+    /// encoding, so the recorder reads back the frame the viewer wrote.
+    #[tokio::test]
+    async fn screen_backlog_request_round_trips() {
+        let request = FollowerToServer::RequestScreenBacklog;
+        let bytes = request.to_length_prefixed_bytes();
+        let mut reader = &bytes[..];
+        let decoded = FollowerToServer::read_from(&mut reader).await.expect("read request");
+        assert_eq!(decoded, request);
     }
 }

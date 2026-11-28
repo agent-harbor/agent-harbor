@@ -68,6 +68,31 @@ fi
 info() { printf "${BLUE}[INFO]${NC} %s\n" "$*" >&2; }
 warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
 success() { printf "${GREEN}[OK]${NC} %s\n" "$*" >&2; }
+# How many CPUs this host has, on stdout; a refusal on stderr and a non-zero
+# exit when it cannot be read. Four ways, each checked before the next is
+# tried, because the first two were both absent on the GARM runner that ran
+# a bounded build (job 134539507178) and a chain ending in `echo 1` bounded
+# that build to a single core by accident rather than saying it could not
+# tell.
+nix_build_host_cpus() {
+  local cpus
+  cpus="$(nproc 2>/dev/null || true)"
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+  fi
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    cpus="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+  fi
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    error "could not read this host's CPU count (got \"$cpus\"), so the build cannot be bounded"
+    return 1
+  fi
+  printf '%s\n' "$cpus"
+}
+
 error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
 # Reject control characters before a token reaches either the Actions masking
@@ -327,6 +352,192 @@ EOF
     return 1
   fi
 
+  # Bound how much of the host this build may use, when the caller asks for a
+  # bound. Nothing is bounded unless one of the three variables below is set,
+  # so a developer's build and every other caller are unchanged.
+  #
+  #   AH_NIX_BUILD_MEM_PER_JOB_MIB  how much memory one derivation may need;
+  #                            the bound is then the host's *available*
+  #                            memory divided by it (the preferred one)
+  #   AH_NIX_BUILD_HOST_SHARE  assume this job may use 1/N of the host's CPUs
+  #                            and derive the two settings below from it
+  #   AH_NIX_BUILD_MAX_JOBS    `nix build --max-jobs`: concurrent derivations
+  #   AH_NIX_BUILD_CORES       `nix build --cores`: NIX_BUILD_CORES per
+  #                            derivation, which is what cargo's `-j` reads
+  #
+  # Prefer MEM_PER_JOB_MIB. A CPU share cannot see the thing that actually
+  # runs out: the twelfth draw of this job printed its budget for the first
+  # time (run 44281472794, job 134724680507 on gpu-server-001-agent-harbor-001)
+  # and it reads `cpus: 24`, `MemTotal: 128580 MiB`, `MemAvailable: 49241 MiB`,
+  # `max-jobs = 24`, `cores = 0`. So Nix was planning 24 concurrent
+  # derivations against 48 GiB of available memory, on a workspace where one
+  # rustc peaks at 8.14 GiB (measured: `codegen-units = 1` is already the
+  # frugal setting; 8 and 16 cost ~20% more). Six at once -- what the eighth
+  # draw was killed with -- is 48 GiB, which is all of it. The arithmetic was
+  # never survivable, and no CPU-derived share would have found that out.
+  #
+  # CAREFUL: this exists because `Build package | x86_64-linux` failed eight
+  # consecutive draws of this branch and never once on its own code. The last
+  # one is the clearest: run 44164801831, job 134327858184 on the ephemeral
+  # runner garm-yx9xw5bb6ugc, killed at 29 minutes with exit 137 while SIX of
+  # this repository's crate derivations compiled at once --
+  # agentharborfs-daemon, agentharborfs-fuse, agentharborfs-interpose-shim,
+  # agent-harbor-daemon, agent-harbor-background and ah-command-trace-shim --
+  # each running its own cargo build with `cores` rustc processes inside it.
+  # Six draws before it were the same shape on gpu-server-001, which
+  # co-schedules four runners; the seventh died on nixos-ci-bare-002's storage
+  # pool guard instead, so "move it off that host" is already disproven as a
+  # fix.
+  #
+  # The host cannot be relied on to stop it: infra's
+  # `services/garm-incus-runners.nix` records that the incus backend "emits
+  # neither memory_mb nor vcpus to the provider", so a Linux GARM runner has
+  # no memory reservation at all and sees the whole machine. `max-jobs = auto`
+  # then plans for a machine the job does not have to itself, and the kernel
+  # resolves the disagreement.
+  #
+  # `jobs x cores` is the invariant that matters -- it is the count of
+  # compilers that can run at once -- so the derivation is: a share of the
+  # CPUs, at most two derivations wide, the cores split between them. The
+  # macOS leg is deliberately not bounded (the workflow sets nothing for it):
+  # it is the one that passes, in 160 minutes on a host with 14 runners, and
+  # there is no evidence to spend on it.
+  #
+  # UPDATE, and read this before turning it on again: the one draw that ran
+  # bounded (run 44226093686, job 134539507178 on garm-tuuew6ihn3cq) settled
+  # the question against this lever. `nproc` was not on that step's PATH, so
+  # the detection below fell to its last resort and bounded the build to ONE
+  # derivation on ONE core -- the politest a build can be -- and 49 minutes
+  # later a single rustc compiling `ah-rest-server` was still killed by a
+  # deadly signal. One compiler at a time is already more memory than that
+  # host had to spare, so no `jobs x cores` this script can choose fixes it;
+  # the lever is the host's (a memory reservation for the incus runners, or
+  # fewer heavy builds at once on the bare hosts). The workflow therefore
+  # leaves AH_NIX_BUILD_HOST_SHARE empty, and the operator can set the
+  # repository variable of the same name to bound a build again.
+  local -a parallelism=()
+  local host_share="${AH_NIX_BUILD_HOST_SHARE:-}"
+  local mem_per_job="${AH_NIX_BUILD_MEM_PER_JOB_MIB:-}"
+  local max_jobs="${AH_NIX_BUILD_MAX_JOBS:-}"
+  local build_cores="${AH_NIX_BUILD_CORES:-}"
+  if [[ -n "$mem_per_job" ]]; then
+    if [[ ! "$mem_per_job" =~ ^[1-9][0-9]*$ ]]; then
+      error "AH_NIX_BUILD_MEM_PER_JOB_MIB must be a positive whole number of MiB, got \"$mem_per_job\""
+      return 1
+    fi
+    local available cpus_mem
+    # MemAvailable, not MemFree: the kernel's own estimate of what a new
+    # allocation can have without swapping, which is the number this bound
+    # cares about. Only Linux publishes it, so
+    # AH_NIX_BUILD_MEM_AVAILABLE_MIB overrides it -- the seam the tests use
+    # to exercise this arithmetic on a host without /proc/meminfo, and the
+    # way an operator pins the assumption on a host whose MemAvailable lies
+    # (a big reclaimable cache, say). Without either, this bound declines to
+    # guess and says so.
+    available="${AH_NIX_BUILD_MEM_AVAILABLE_MIB:-}"
+    if [[ -n "$available" ]]; then
+      if [[ ! "$available" =~ ^[1-9][0-9]*$ ]]; then
+        error "AH_NIX_BUILD_MEM_AVAILABLE_MIB must be a positive whole number of MiB, got \"$available\""
+        return 1
+      fi
+    else
+      available="$(awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' /proc/meminfo 2>/dev/null || true)"
+      # A capped container sees the HOST's MemAvailable, not its own ceiling.
+      # The ephemeral pool is not uniform about this: one runner reported
+      # `cgroup memory.max: max` on a 24 GiB container, while another
+      # announced "nixos-ci-bare-001: this job reached 12 GiB memory cap and
+      # the kernel OOM-killed 1 process(es) in it" (run 44567353349, job
+      # 135712635078). Reading only /proc/meminfo there would plan for the
+      # host and be killed by the cap, so take whichever is smaller.
+      # No `break` in this loop on purpose: `tests/attic_workflow_contract.py`
+      # pins an eight-space "break" in the Attic retry loop and counts it as a
+      # substring, so a more deeply indented one elsewhere in this file makes
+      # that fixture match twice and refuse. The `-z` guard gives the same
+      # first-wins behaviour.
+      local own cap=""
+      own="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup 2>/dev/null || true)"
+      for base in "/sys/fs/cgroup${own}" /sys/fs/cgroup; do
+        if [[ -z "$cap" && -r "$base/memory.max" ]]; then
+          cap="$(cat "$base/memory.max" 2>/dev/null || true)"
+        fi
+      done
+      if [[ "${cap:-max}" =~ ^[0-9]+$ ]]; then
+        local cap_mib=$((cap / 1048576))
+        if [[ "$available" =~ ^[0-9]+$ ]] && ((cap_mib > 0 && cap_mib < available)); then
+          info "this job's cgroup caps memory at ${cap_mib} MiB, below the host's ${available} MiB available; bounding by the cap"
+          available="$cap_mib"
+        fi
+      fi
+    fi
+    if [[ ! "$available" =~ ^[1-9][0-9]*$ ]]; then
+      error "could not read MemAvailable from /proc/meminfo, so the build cannot be bounded by memory; set AH_NIX_BUILD_MEM_AVAILABLE_MIB, or AH_NIX_BUILD_MAX_JOBS and AH_NIX_BUILD_CORES instead"
+      return 1
+    fi
+    cpus_mem="$(nix_build_host_cpus)" || return 1
+    # What the memory buys is a number of *concurrent compilers*, and that
+    # is `jobs x cores`, not `jobs`: NIX_BUILD_CORES becomes cargo's `-j`
+    # inside each derivation, so `--max-jobs 4 --cores 6` permits 24 rustc
+    # processes at once -- exactly the thing being bounded. Budget the
+    # product, then split it.
+    local compilers=$((available / mem_per_job))
+    if ((compilers < 1)); then
+      warn "this host has ${available} MiB available and one compiler may need ${mem_per_job} MiB; building with one compiler, which may still be killed"
+      compilers=1
+    fi
+    if ((compilers > cpus_mem)); then
+      compilers="$cpus_mem"
+    fi
+    if [[ -z "$max_jobs" && -z "$build_cores" ]]; then
+      # Two derivations in flight where the budget allows it, so a slow
+      # single-crate tail does not idle the whole build.
+      if ((compilers < 2)); then max_jobs=1; else max_jobs=2; fi
+      build_cores=$((compilers / max_jobs))
+    elif [[ -z "$build_cores" ]]; then
+      build_cores=$((compilers / max_jobs))
+    elif [[ -z "$max_jobs" ]]; then
+      max_jobs=$((compilers / build_cores))
+    fi
+    if ((max_jobs < 1)); then max_jobs=1; fi
+    if ((build_cores < 1)); then build_cores=1; fi
+    info "Bounding the build to ${max_jobs} derivation(s) x ${build_cores} core(s) = $((max_jobs * build_cores)) concurrent compiler(s): ${available} MiB available / ${mem_per_job} MiB each, on ${cpus_mem} CPU(s)"
+  fi
+  if [[ -n "$host_share" ]]; then
+    if [[ ! "$host_share" =~ ^[1-9][0-9]*$ ]]; then
+      error "AH_NIX_BUILD_HOST_SHARE must be a positive whole number, got \"$host_share\""
+      return 1
+    fi
+    local cpus share
+    cpus="$(nix_build_host_cpus)" || return 1
+    if ((cpus == 1)); then
+      error "this host reports a single CPU, which AH_NIX_BUILD_HOST_SHARE cannot divide; unset it, or set AH_NIX_BUILD_MAX_JOBS and AH_NIX_BUILD_CORES directly"
+      return 1
+    fi
+    share=$((cpus / host_share))
+    if ((share < 1)); then
+      share=1
+    fi
+    if [[ -z "$max_jobs" ]]; then
+      if ((share < 2)); then
+        max_jobs="$share"
+      else
+        max_jobs=2
+      fi
+    fi
+    if [[ -z "$build_cores" ]]; then
+      build_cores=$((share / max_jobs))
+      if ((build_cores < 1)); then
+        build_cores=1
+      fi
+    fi
+    info "Bounding the build to ${max_jobs} derivation(s) x ${build_cores} core(s) of ${cpus} (1/${host_share} of this host)"
+  fi
+  if [[ -n "$max_jobs" ]]; then
+    parallelism+=(--max-jobs "$max_jobs")
+  fi
+  if [[ -n "$build_cores" ]]; then
+    parallelism+=(--cores "$build_cores")
+  fi
+
   # Build the package (substitutes from cache if available)
   info "Building $flake_output..."
   # cmd_metadata captures this function in a command substitution, a context
@@ -334,7 +545,7 @@ EOF
   # failure cannot fall through to Attic publication.
   local out_paths
   local build_status
-  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths); then
+  if out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths "${parallelism[@]}"); then
     :
   else
     build_status=$?

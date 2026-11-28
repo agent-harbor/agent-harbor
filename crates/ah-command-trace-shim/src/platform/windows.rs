@@ -4,7 +4,7 @@
 //! Windows implementation using detours via stackable-hooks.
 #![allow(non_snake_case)]
 
-use crate::core::{self, SHIM_STATE, ShimState};
+use crate::core::{self, ShimState};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{CommandChunk, CommandStart};
 use ctor::ctor;
@@ -72,10 +72,8 @@ thread_local! {
 }
 
 fn debug(msg: &str) {
-    let enabled = std::env::var("AH_CMDTRACE_LOG")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
-    if enabled {
+    // The same opt-in rule as the shared tracing subscriber.
+    if core::logging_requested(std::env::var(core::ENV_LOG).ok().as_deref()) {
         eprintln!("[shim/windows] {msg}");
     }
 }
@@ -84,7 +82,7 @@ fn debug(msg: &str) {
 fn initialize_shim() {
     debug("initialize_shim: begin");
     let state = core::initialize_shim_state();
-    let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+    core::install_shim_state(state.clone());
 
     // Decision-making is shared with Linux and macOS. The Windows-specific
     // connect(2) redirection backend (e.g. via Detours hooks on

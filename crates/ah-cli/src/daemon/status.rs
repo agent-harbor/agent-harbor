@@ -60,8 +60,21 @@ pub enum StatusOutcome {
         acp_sock: Option<PathBuf>,
         task_manager_sock: Option<PathBuf>,
         uptime_ms: u128,
+        /// Which build the daemon is and where it logs ([`DaemonFacts`]).
+        daemon: Box<DaemonFacts>,
     },
     NotRunning(String),
+}
+
+/// The daemon's version, the commit its build embeds, and its log file, as its
+/// PID file records them (specs/Fleet-Observability.md § 4.2). An older
+/// daemon's file has no commit or log file. Boxed in [`StatusOutcome`] to keep
+/// its variants of similar size.
+#[derive(Debug)]
+pub struct DaemonFacts {
+    pub version: String,
+    pub commit: Option<String>,
+    pub log_file: Option<PathBuf>,
 }
 
 /// Inspect the PID file and decide whether the daemon is alive.
@@ -103,8 +116,16 @@ pub fn compute_status(path: &Path) -> StatusOutcome {
         acp_sock: parsed.acp_sock,
         task_manager_sock: parsed.task_manager_sock,
         uptime_ms,
+        daemon: Box::new(DaemonFacts {
+            version: parsed.version,
+            commit: parsed.commit,
+            log_file: parsed.log_file,
+        }),
     }
 }
+
+/// What `status` prints for a field the daemon's PID file does not have.
+const NOT_REPORTED: &str = "not reported";
 
 fn render_endpoint(endpoint: &Option<RestEndpoint>) -> String {
     endpoint
@@ -125,9 +146,10 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
             acp_sock,
             task_manager_sock,
             uptime_ms,
+            daemon,
         } => {
             let s = format!(
-                "running\npid={pid}\ncontrol_sock={}\nrest={}\nfleet={}\nacp_sock={}\ntask_manager_sock={}\nuptime={uptime_ms}\n",
+                "running\npid={pid}\ncontrol_sock={}\nrest={}\nfleet={}\nacp_sock={}\ntask_manager_sock={}\nuptime={uptime_ms}\nversion={}\ncommit={}\nlog_file={}\n",
                 control_sock.display(),
                 render_endpoint(rest),
                 render_endpoint(fleet),
@@ -136,6 +158,12 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),
+                daemon.version,
+                daemon.commit.as_deref().unwrap_or(NOT_REPORTED),
+                daemon.log_file.as_ref().map_or_else(
+                    || NOT_REPORTED.to_string(),
+                    |path| path.display().to_string()
+                ),
             );
             (s, 0)
         }
@@ -153,6 +181,7 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
             acp_sock,
             task_manager_sock,
             uptime_ms,
+            daemon,
         } => (
             serde_json::json!({
                 "status": "running",
@@ -163,6 +192,9 @@ pub fn render_status_json(outcome: &StatusOutcome) -> Result<(String, i32)> {
                 "acp_sock": acp_sock,
                 "task_manager_sock": task_manager_sock,
                 "uptime_ms": uptime_ms,
+                "version": daemon.version,
+                "commit": daemon.commit,
+                "log_file": daemon.log_file,
             }),
             0,
         ),
@@ -217,6 +249,62 @@ mod tests {
         }
     }
 
+    /// `ah daemon status` names which build the daemon is and where it logs
+    /// (Fleet-Observability.md § 4.2: `version`, `commit`, `log_file`), and
+    /// says `not reported` for what an older daemon's PID file lacks.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn status_names_the_daemons_version_commit_and_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alive.pid");
+        let contents = DaemonPidFile {
+            pid: std::process::id(),
+            version: "0.6.17".to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            control_sock: PathBuf::from("/tmp/sock"),
+            rest: None,
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: None,
+            database: None,
+            build: None,
+            commit: Some("3c6591578f8a".to_string()),
+            log_file: Some(PathBuf::from("/var/log/ah/daemon.log")),
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let outcome = compute_status(&path);
+        let (text, _) = render_status(&outcome);
+        for line in [
+            "version=0.6.17\n",
+            "commit=3c6591578f8a\n",
+            "log_file=/var/log/ah/daemon.log\n",
+        ] {
+            assert!(text.contains(line), "{line:?} in {text}");
+        }
+        let (json, _) = render_status_json(&outcome).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["version"], "0.6.17", "{json}");
+        assert_eq!(json["commit"], "3c6591578f8a", "{json}");
+        assert_eq!(json["log_file"], "/var/log/ah/daemon.log", "{json}");
+
+        let older = DaemonPidFile {
+            commit: None,
+            log_file: None,
+            ..contents
+        };
+        write_pid_file_atomic(&path, &older).unwrap();
+        let (text, _) = render_status(&compute_status(&path));
+        assert!(text.contains("commit=not reported\n"), "{text}");
+        assert!(text.contains("log_file=not reported\n"), "{text}");
+        let (json, _) = render_status_json(&compute_status(&path)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            json["commit"].is_null() && json["log_file"].is_null(),
+            "{json}"
+        );
+    }
+
     /// Live PID file produces a `running` payload.
     #[cfg(unix)]
     #[test]
@@ -239,7 +327,10 @@ mod tests {
             }),
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);

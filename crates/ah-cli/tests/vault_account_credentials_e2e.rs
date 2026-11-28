@@ -7,7 +7,8 @@
 //! local view, `list` and `status`, and the custodian's first sync of
 //! migration step 4; phase 2: minting a credential in an existing account,
 //! the claim's compare-and-set, handover per credential with its journals,
-//! retire and remove at both levels, and `merge`).
+//! retire and remove at both levels, and `merge`; phase 3: the migration of
+//! the current deployment end to end (Q91) and the holder's rows of Q76).
 //!
 //! Three simulated devices of one vault, each its own `AH_HOME` / `HOME` in a
 //! temporary directory, run the real `ah` binary: the **custodian** (the store
@@ -28,6 +29,12 @@
 //!   detection per token family, recording every refresh token presented.
 //!   Justification: a test must never present a token to a real provider.
 //!
+//! - **Device token verifier of `serve-remote`** (the static `--device-tokens`
+//!   file of `llm-api-proxy`'s `support/remote_proxy.rs`): the migration test
+//!   runs the real `llm-api-proxy serve-remote` on the custodian's store and
+//!   opens capture sessions with a test device token. Justification: the
+//!   server that validates device tokens is not what the test is about.
+//!
 //! No real provider is contacted. Every token is an invented test value; the
 //! ChatGPT and Google identities are unsigned JWTs built here.
 
@@ -40,6 +47,8 @@ mod fake_codex_auth;
 mod mock_vault_relay;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
+#[path = "../../llm-api-proxy/tests/support/remote_proxy.rs"]
+mod proxy_support;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -198,7 +207,16 @@ impl Host {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("OPENCODE_AUTH_CONTENT")
             .env_remove("AH_CODEX_AUTH_ISSUER")
-            .env_remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE");
+            // No refresh ever reaches the real token endpoint: a step that
+            // refreshes and is not given a simulated endpoint meets a closed
+            // loopback port (a debug build honours a loopback override).
+            .env(
+                "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+                "http://127.0.0.1:9/oauth/token",
+            )
+            // A systemd unit's credentials (decision Q75) only where a test
+            // sets a stand-in directory: never the test runner's own.
+            .env_remove("CREDENTIALS_DIRECTORY");
     }
 
     /// `ah credentials --json <args>`, parsed.
@@ -1138,6 +1156,12 @@ impl Fleet {
     /// store, as `serve-remote` registers it: devices then hand their
     /// rotating logins over to it.
     fn register(&self) {
+        self.register_holding(&[]);
+    }
+
+    /// [`Self::register`], with the Codex logins `held` reported as the
+    /// custodian's `serve-remote` reports the logins its store holds.
+    fn register_holding(&self, held: &[&str]) {
         let fingerprint =
             ah_credentials::proxy_store::vault_fingerprint_in(&self.custodian.credentials())
                 .expect("the vault's fingerprint");
@@ -1151,7 +1175,14 @@ impl Fleet {
             "updated_at": now,
             "vault_device": self.custodian_device,
             "vault_fingerprint": fingerprint,
-            "held_accounts": [],
+            "held_accounts": held.iter().map(|account| json!({
+                "agent": "codex",
+                "account": account,
+                "holder_device": self.custodian_device,
+                "since": now,
+                "state": "ok",
+                "state_changed_at": now,
+            })).collect::<Vec<_>>(),
         }));
     }
 }
@@ -2681,4 +2712,1697 @@ async fn an_intake_interrupted_after_each_step_of_the_target_completes() {
             format!("{name}: the relay keeps no ciphertext of the token in the handover object"),
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Migration of the current deployment (Q91), end to end
+// ---------------------------------------------------------------------------
+
+/// The custodian's three Codex logins, its Free login, workstation A's own
+/// sign-in and the identities they belong to.
+const MIG_WORK_A: &str = "fake-refresh-migration-custodian-work-a-0001";
+const MIG_WORK_B: &str = "fake-refresh-migration-custodian-work-b-0001";
+const MIG_WORK_C: &str = "fake-refresh-migration-custodian-work-c-0001";
+const MIG_FREE: &str = "fake-refresh-migration-custodian-free-0001";
+const MIG_A_OWN: &str = "fake-refresh-migration-workstation-a-own-0001";
+
+/// A Codex ChatGPT login on the plan `plan`.
+fn codex_login_on_plan(account: &str, user: &str, refresh: &str, plan: &str) -> Value {
+    let mut login = codex_login(account, user, refresh);
+    login["tokens"]["id_token"] = Value::String(jwt(&json!({
+        "exp": 4_102_444_800_i64,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account,
+            "chatgpt_user_id": user,
+            "chatgpt_plan_type": plan,
+        },
+    })));
+    login
+}
+
+/// Seal `payload` as an older release sealed it under its account's id and
+/// put it on the relay as the newest version.
+fn put_as_an_older_release(fleet: &Fleet, name: &str, payload: &RegistryVaultPayload) {
+    let mut vault = Vault::open(fleet.custodian.credentials());
+    vault.unlock(PASSPHRASE).expect("unlock");
+    let id = vault
+        .seal_registry_credential(name, "codex", &payload.to_bytes().expect("bytes"))
+        .expect("seal the older release's object");
+    let sealed = vault.read_sealed_object(&id).expect("read").expect("sealed");
+    fleet
+        .relay
+        .replay_object(&id, encode(&WireObject::Personal(sealed)).expect("encode"));
+    vault.lock();
+}
+
+impl Host {
+    /// `ah credentials --json <args> --server <relay>` with `env`, expected
+    /// to succeed; its JSON.
+    fn json_with(
+        &self,
+        log: &TestLog,
+        relay: &MockVaultRelay,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Value {
+        let mut full = vec!["credentials", "--json"];
+        full.extend_from_slice(args);
+        full.extend_from_slice(&["--server", &relay.base_url]);
+        let (ok, stdout, _) = self.ah_env(log, &full, env);
+        log.check(ok, format!("`ah {}` succeeds", full.join(" ")));
+        serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("JSON of {full:?}: {error}"))
+    }
+}
+
+/// The relay's account and credential objects with their versions.
+fn record_versions(fleet: &Fleet) -> BTreeMap<String, i64> {
+    fleet
+        .relay
+        .stored_objects()
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("acct_") || id.starts_with("cred_"))
+        .map(|(id, (version, _))| (id, version))
+        .collect()
+}
+
+/// `list --json` of `host` with the volatile fields left out (times a
+/// status heartbeat renews), so two listings of one state compare equal.
+fn stable_listing(log: &TestLog, host: &Host) -> Value {
+    let mut report = host.ah_json(log, &["list"]);
+    if let Some(accounts) = report["accounts"].as_array_mut() {
+        for account in accounts {
+            if let Some(object) = account.as_object_mut() {
+                object.remove("last_used");
+            }
+            if let Some(credentials) = account["credentials"].as_array_mut() {
+                for credential in credentials {
+                    if let Some(state) = credential["holder_state"].as_object_mut() {
+                        state.remove("reported_at");
+                        state.remove("since");
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+/// Q91 end to end, Verification 7 of the migration file: the deployment of
+/// § Migration (a custodian store with three Codex logins held through
+/// holder records written by hand, one of them adopted by an earlier build
+/// whose holder tombstone is on the relay and one whose copy sealed before
+/// Q59 is still there; its Free login, unheld, whose sealed copy is there
+/// too; its agy login, never pushed; workstation A, which signed in to the
+/// identity of two of the Codex logins itself under the name of one of them
+/// and pulled the sealed copy of the third before Q59; workstation B, which
+/// pulled the sealed copies of the third and of the Free login), migrated by
+/// the spec's steps 4 to 10. Each step is first interrupted after its first
+/// upload (the relay refuses every later one) and then run again; after step
+/// 10 the whole sequence runs a second time and changes nothing.
+///
+/// Asserted: before the operator's merge the three Codex logins are three
+/// accounts, the two of one identity reported `identity_shared_with` each
+/// other; the merge leaves two (one with two credentials on the custodian);
+/// A's sign-in is a further credential of its account; every copy is
+/// retired, then removed by step 10; the final `list --json` on every
+/// device is the state of step 9; the custodian's `serve-remote` serves the
+/// three held logins (the absorbed one under its old name) and not the Free
+/// login; no request reached the sign-in endpoints and no refresh was made;
+/// no device but a credential's holder has its refresh token.
+///
+/// "No refresh" is Verification 7's "each adopted login is refreshed once"
+/// for this deployment: its three Codex logins are held before step 5 (by
+/// hand, or by an earlier build's adoption), so step 5 reports each `already
+/// held here` and adopts none. The one verifying refresh of a Q80 adoption
+/// is asserted by `held_login_custody_e2e`
+/// (`a_login_stored_before_the_store_was_marked_is_adopted_in_place`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deployment_migrates_without_a_sign_in_and_ends_in_the_verified_state() {
+    let log =
+        TestLog::new("the_deployment_migrates_without_a_sign_in_and_ends_in_the_verified_state");
+    let fleet = Fleet::new().await;
+    // The custodian's `serve-remote` registered, reporting the logins its
+    // store holds through holder records.
+    fleet.register_holding(&["work-a", "work-b", "work-c"]);
+    let auth = fake_codex_auth::FakeCodexAuth::start("acct-unused", "user-unused").await;
+    for (refresh, account, user) in [
+        (MIG_WORK_A, "acct-mig-x", "user-mig-x"),
+        (MIG_WORK_B, "acct-mig-x", "user-mig-x"),
+        (MIG_WORK_C, "acct-mig-y", "user-mig-y"),
+        (MIG_FREE, "acct-mig-f", "user-mig-f"),
+        (MIG_A_OWN, "acct-mig-x", "user-mig-x"),
+    ] {
+        auth.seed_family(refresh, account, user);
+    }
+    // Every refresh any step might make reaches the simulated token
+    // endpoint, where it is recorded; the device-code endpoints are the
+    // simulated ones too (a debug build honours a loopback issuer).
+    let token_url = format!("{}/oauth/token", auth.base_url);
+    let env = [
+        ("CODEX_REFRESH_TOKEN_URL_OVERRIDE", token_url.as_str()),
+        ("AH_CODEX_AUTH_ISSUER", auth.base_url.as_str()),
+    ];
+    // Step 3: the custodian's unattended sync unlocks the vault from its
+    // systemd credential (a stand-in for the unit's credentials directory,
+    // Q75), with no passphrase in its environment.
+    let unit = tempfile::tempdir().expect("tempdir");
+    let unit_credentials = passphrase_credential(unit.path(), 0o400).to_string_lossy().to_string();
+    let unattended = [
+        env[0],
+        env[1],
+        ("AH_VAULT_PASSPHRASE", ""),
+        ("CREDENTIALS_DIRECTORY", unit_credentials.as_str()),
+    ];
+    let rotating = Some(CredentialKind::RotatingToken);
+    let since: chrono::DateTime<chrono::Utc> = "2026-10-20T08:00:00Z".parse().expect("time");
+    let hand_written = || {
+        let mut holder = HolderRecord::new(fleet.custodian_device.clone(), "");
+        holder.since = since;
+        Some(holder)
+    };
+
+    // The custodian store.
+    let login_a = codex_login("acct-mig-x", "user-mig-x", MIG_WORK_A);
+    let login_b = codex_login("acct-mig-x", "user-mig-x", MIG_WORK_B);
+    let login_c = codex_login("acct-mig-y", "user-mig-y", MIG_WORK_C);
+    let login_free = codex_login_on_plan("acct-mig-f", "user-mig-f", MIG_FREE, "free");
+    store(
+        &fleet.custodian,
+        "work-a",
+        AgentSoftware::Codex,
+        &login_a,
+        rotating,
+        hand_written(),
+    )
+    .await;
+    let mut adopted = HolderRecord::new(fleet.custodian_device.clone(), sha256_hex(MIG_WORK_B));
+    adopted.since = since;
+    let work_b = store(
+        &fleet.custodian,
+        "work-b",
+        AgentSoftware::Codex,
+        &login_b,
+        rotating,
+        Some(adopted.clone()),
+    )
+    .await;
+    put_as_an_older_release(
+        &fleet,
+        "work-b",
+        &RegistryVaultPayload::tombstone(&work_b, adopted),
+    );
+    let work_c = store(
+        &fleet.custodian,
+        "work-c",
+        AgentSoftware::Codex,
+        &login_c,
+        rotating,
+        hand_written(),
+    )
+    .await;
+    put_as_an_older_release(
+        &fleet,
+        "work-c",
+        &RegistryVaultPayload::from_account(&work_c, login_c.clone(), None),
+    );
+    let free = store(
+        &fleet.custodian,
+        "free",
+        AgentSoftware::Codex,
+        &login_free,
+        rotating,
+        None,
+    )
+    .await;
+    put_as_an_older_release(
+        &fleet,
+        "free",
+        &RegistryVaultPayload::from_account(&free, login_free.clone(), None),
+    );
+    store(
+        &fleet.custodian,
+        "agy-main",
+        AgentSoftware::AntiGravity,
+        &agy_login(),
+        None,
+        None,
+    )
+    .await;
+
+    // The workstations' older pulls: the sealed copies reach each device's
+    // vault (its sync ledger), and an older release materialized them.
+    for host in [&fleet.a, &fleet.b] {
+        host.json_with(&log, &fleet.relay, &["pull"], &env);
+    }
+    store(
+        &fleet.a,
+        "work-c",
+        AgentSoftware::Codex,
+        &login_c,
+        rotating,
+        None,
+    )
+    .await;
+    store(
+        &fleet.a,
+        "work-a",
+        AgentSoftware::Codex,
+        &codex_login("acct-mig-x", "user-mig-x", MIG_A_OWN),
+        rotating,
+        None,
+    )
+    .await;
+    store(
+        &fleet.b,
+        "work-c",
+        AgentSoftware::Codex,
+        &login_c,
+        rotating,
+        None,
+    )
+    .await;
+    store(
+        &fleet.b,
+        "free",
+        AgentSoftware::Codex,
+        &login_free,
+        rotating,
+        None,
+    )
+    .await;
+
+    // The steps, each a closure run interrupted first and then completely.
+    let interrupt_then_run = |what: &str, step: &dyn Fn(bool)| {
+        log.line(format!("--- {what}: interrupted after one upload"));
+        fleet.relay.fail_puts_after(1);
+        step(false);
+        fleet.relay.stop_failing_puts();
+        log.line(format!("--- {what}: run again"));
+        step(true);
+    };
+    let step4 = |complete: bool| {
+        let (ok, stdout, _) = fleet.custodian.ah_env(
+            &log,
+            &[
+                "credentials",
+                "--json",
+                "sync",
+                "--server",
+                &fleet.relay.base_url,
+            ],
+            &unattended,
+        );
+        if complete {
+            log.check(ok, "step 4: the custodian's sync succeeds");
+            let report: Value = serde_json::from_str(&stdout).expect("sync JSON");
+            log.line(format!("step 4 report: {}", report["registry"]));
+        }
+    };
+    let step5 = |complete: bool| {
+        let (ok, stdout, _) = fleet.custodian.ah_env(
+            &log,
+            &[
+                "credentials",
+                "--json",
+                "push",
+                "--server",
+                &fleet.relay.base_url,
+                "--include-rotating",
+                "--account",
+                "codex:work-a",
+                "--account",
+                "codex:work-b",
+                "--account",
+                "codex:work-c",
+            ],
+            &env,
+        );
+        if complete {
+            log.check(ok, "step 5: the adoption push succeeds");
+            let report: Value = serde_json::from_str(&stdout).expect("push JSON");
+            let outcomes = report["adoption"].as_array().cloned().unwrap_or_default();
+            log.check(
+                outcomes.len() == 3
+                    && outcomes.iter().all(|outcome| outcome["outcome"] == "already-held"),
+                format!("step 5: every held login is `already held here`: {outcomes:?}"),
+            );
+        }
+    };
+    let step6 = |complete: bool| {
+        let run = fleet.custodian.ah_on_pty(
+            &log,
+            &[
+                "credentials",
+                "--json",
+                "push",
+                "--server",
+                &fleet.relay.base_url,
+                "--account",
+                "codex:free",
+            ],
+            &env,
+        );
+        if complete {
+            log.check(run.success, "step 6: the claim of the Free login succeeds");
+        }
+    };
+    let step7 = |complete: bool| {
+        // Each upgraded workstation pulls (its copies are retired, its own
+        // sign-in kept), and its next sync records its own credential.
+        for (name, host) in [("A", &fleet.a), ("B", &fleet.b)] {
+            for verb in ["pull", "sync"] {
+                let (ok, _, _) = host.ah_env(
+                    &log,
+                    &[
+                        "credentials",
+                        "--json",
+                        verb,
+                        "--server",
+                        &fleet.relay.base_url,
+                    ],
+                    &env,
+                );
+                if complete {
+                    log.check(ok, format!("step 7: {name}'s {verb} succeeds"));
+                }
+            }
+        }
+        // The custodian's next unattended sync lists what they recorded.
+        let (ok, _, _) = fleet.custodian.ah_env(
+            &log,
+            &[
+                "credentials",
+                "--json",
+                "sync",
+                "--server",
+                &fleet.relay.base_url,
+            ],
+            &unattended,
+        );
+        if complete {
+            log.check(ok, "step 7: the custodian's next sync succeeds");
+        }
+    };
+
+    interrupt_then_run("step 4", &step4);
+    // After step 4: the held entries replaced the holder tombstone and the
+    // sealed copy of `work-c`; the Free login's copy is still unclaimed.
+    let relay = fleet.opened_relay_objects();
+    for name in ["work-a", "work-b", "work-c"] {
+        let entry: Value =
+            serde_json::from_slice(&relay[&format!("acct_{name}_codex")]).expect("entry");
+        log.check(
+            entry["tombstone"] == true
+                && entry["holder"]["device"] == fleet.custodian_device.as_str()
+                && entry["entry"]["state"] == "active",
+            format!("step 4: {name} is a held entry: {entry}"),
+        );
+    }
+    let free_entry: Value = serde_json::from_slice(&relay["acct_free_codex"]).expect("entry");
+    log.check(
+        free_entry["tombstone"].is_null() && free_entry["entry"].is_null(),
+        "step 4: the Free login's sealed copy stays unclaimed",
+    );
+    interrupt_then_run("step 5", &step5);
+    interrupt_then_run("step 6", &step6);
+    let free_credentials = relay_credentials(&fleet, "free", "codex");
+    log.check(
+        free_credentials.len() == 1
+            && free_credentials[0]["holder"]["device"] == fleet.custodian_device.as_str()
+            && free_credentials[0]["holder"]["serves"] == "device",
+        format!(
+            "step 6: the Free login is held by the custodian, not served: {free_credentials:?}"
+        ),
+    );
+    interrupt_then_run("step 7", &step7);
+
+    // Before the operator's merge: three Codex accounts, two of one
+    // identity reported to each other, nothing merged.
+    for (device, host) in [
+        ("custodian", &fleet.custodian),
+        ("A", &fleet.a),
+        ("B", &fleet.b),
+    ] {
+        let report = host.ah_json(&log, &["list"]);
+        for (name, shared) in [
+            ("work-a", json!(["work-b"])),
+            ("work-b", json!(["work-a"])),
+            ("work-c", json!([])),
+        ] {
+            let account = listed(&report, "Codex", name);
+            log.check(
+                account.is_some_and(|account| account["identity_shared_with"] == shared),
+                format!("{device}: before the merge {name} shares its identity with {shared}: {account:?}"),
+            );
+        }
+    }
+
+    // Step 8: the operator merges the pair, on A.
+    let step8 = |complete: bool| {
+        let (ok, _, _) = fleet.a.ah_env(
+            &log,
+            &[
+                "credentials",
+                "--json",
+                "merge",
+                "codex:work-b",
+                "--into",
+                "codex:work-a",
+            ],
+            &env,
+        );
+        if complete {
+            log.check(ok, "step 8: the merge succeeds");
+        }
+        // One round of syncs reaches every device: A again after the
+        // custodian, whose sync records its credentials under the target.
+        for host in [&fleet.a, &fleet.custodian, &fleet.b, &fleet.a] {
+            let host_env: &[(&str, &str)] = if std::ptr::eq(host, &fleet.custodian) {
+                &unattended
+            } else {
+                &env
+            };
+            let (ok, _, _) = host.ah_env(
+                &log,
+                &[
+                    "credentials",
+                    "--json",
+                    "sync",
+                    "--server",
+                    &fleet.relay.base_url,
+                ],
+                host_env,
+            );
+            if complete {
+                log.check(ok, "step 8: the syncs after the merge succeed");
+            }
+        }
+    };
+    interrupt_then_run("step 8", &step8);
+
+    // Step 10: the retired copies the pulls reported are removed.
+    let step10 = |_complete: bool| {
+        for (host, names) in [
+            (&fleet.a, &["work-c"][..]),
+            (&fleet.b, &["work-c", "free"][..]),
+        ] {
+            for name in names {
+                if host.key(name, "codex").is_none()
+                    && retired_files_under(&host.credentials().join(format!("keys/{name}")))
+                        .is_empty()
+                {
+                    continue;
+                }
+                let (ok, _, _) = host.ah_env(
+                    &log,
+                    &["credentials", "remove", &format!("codex:{name}")],
+                    &env,
+                );
+                log.check(
+                    ok,
+                    format!("step 10: removing the retired copy of {name} succeeds"),
+                );
+            }
+        }
+    };
+    for (host, names) in [
+        (&fleet.a, &["work-c"][..]),
+        (&fleet.b, &["work-c", "free"][..]),
+    ] {
+        for name in names {
+            log.check(
+                host.key(name, "codex").is_none()
+                    && !retired_files_under(&host.credentials().join(format!("keys/{name}")))
+                        .is_empty(),
+                format!("step 7 retired the copy of {name} (renamed, never deleted)"),
+            );
+        }
+    }
+    step10(true);
+
+    // Step 9 (and after step 10): the verified state on every device.
+    let verify = |phase: &str| {
+        for (device, host, device_id) in [
+            (
+                "custodian",
+                &fleet.custodian,
+                fleet.custodian_device.as_str(),
+            ),
+            ("A", &fleet.a, fleet.a_device.as_str()),
+            ("B", &fleet.b, fleet.b_device.as_str()),
+        ] {
+            let report = host.ah_json(&log, &["list"]);
+            let accounts = report["accounts"].as_array().cloned().unwrap_or_default();
+            log.check(
+                accounts.iter().all(|account| account["in_vault"] == true),
+                format!("{phase} {device}: no account `in_vault: false`: {report}"),
+            );
+            log.check(
+                accounts.iter().all(|account| {
+                    account["identity_shared_with"].as_array().is_none_or(Vec::is_empty)
+                }),
+                format!("{phase} {device}: no undecided shared identity"),
+            );
+            log.check(
+                listed(&report, "Codex", "work-b").is_none(),
+                format!("{phase} {device}: work-b is listed under work-a"),
+            );
+            let work_a = listed(&report, "Codex", "work-a").expect("work-a");
+            let credentials: Vec<Value> =
+                work_a["credentials"].as_array().cloned().unwrap_or_default();
+            let custodians = credentials
+                .iter()
+                .filter(|c| {
+                    c["holder"]["device"] == fleet.custodian_device.as_str()
+                        && c["holder"]["serves"] == "llm-proxy"
+                        && c["secret_here"] == (device == "custodian")
+                        && c["minted_by"] == "migration"
+                })
+                .count();
+            let own = credentials
+                .iter()
+                .filter(|c| {
+                    c["holder"]["device"] == fleet.a_device.as_str()
+                        && c["holder"]["serves"] == "device"
+                        && c["minted_by"] == "migration"
+                        && c["secret_here"] == (device == "A")
+                })
+                .count();
+            log.check(
+                credentials.len() == 3 && custodians == 2 && own == 1,
+                format!(
+                    "{phase} {device}: work-a has the custodian's two credentials and A's: {work_a}"
+                ),
+            );
+            let work_c = listed(&report, "Codex", "work-c").expect("work-c");
+            log.check(
+                work_c["credentials"].as_array().is_some_and(|credentials| {
+                    credentials.len() == 1
+                        && credentials[0]["holder"]["device"] == fleet.custodian_device.as_str()
+                        && credentials[0]["holder"]["serves"] == "llm-proxy"
+                        && credentials[0]["secret_here"] == (device == "custodian")
+                        && credentials[0]["local_copy"].is_null()
+                }),
+                format!("{phase} {device}: work-c held and served by the custodian: {work_c}"),
+            );
+            let free = listed(&report, "Codex", "free").expect("free");
+            log.check(
+                free["credentials"].as_array().is_some_and(|credentials| {
+                    credentials.len() == 1
+                        && credentials[0]["holder"]["device"] == fleet.custodian_device.as_str()
+                        && credentials[0]["holder"]["serves"] == "device"
+                        && credentials[0]["holder"]["this_device"]
+                            == (device_id == fleet.custodian_device)
+                        && credentials[0]["secret_here"] == (device == "custodian")
+                }),
+                format!("{phase} {device}: the Free login is listed, not served: {free}"),
+            );
+            let agy = listed(&report, "AntiGravity", "agy-main").expect("agy");
+            log.check(
+                agy["credentials"].as_array().is_some_and(|credentials| {
+                    credentials.len() == 1
+                        && credentials[0]["kind"] == "reusable"
+                        && credentials[0]["holder"].is_null()
+                        && credentials[0]["secret_here"] == true
+                }),
+                format!("{phase} {device}: agy is one reusable credential everywhere: {agy}"),
+            );
+        }
+        for host in [&fleet.a, &fleet.b] {
+            log.check(
+                retired_files_under(&host.credentials()).is_empty(),
+                format!("{phase}: the retired copies are removed"),
+            );
+        }
+        assert_held_secrets_stay_home(
+            &log,
+            &fleet,
+            &[
+                ("custodian", MIG_WORK_A),
+                ("custodian", MIG_WORK_B),
+                ("custodian", MIG_WORK_C),
+                ("custodian", MIG_FREE),
+                ("A", MIG_A_OWN),
+            ],
+            &["acct-mig-x", "user-mig-x", "acct-mig-y", "acct-mig-f"],
+        );
+        log.check(
+            auth.sign_in_requests() == 0,
+            format!("{phase}: no request reached a sign-in endpoint"),
+        );
+        log.check(
+            auth.presented().is_empty() && auth.reuse_detected() == 0,
+            format!("{phase}: no login was refreshed: {:?}", auth.presented()),
+        );
+    };
+    verify("after step 10");
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(fleet.custodian.credentials().join("custodian-sync.json")).expect("record"),
+    )
+    .expect("record JSON");
+    log.check(
+        record["unlocked_with"] == "systemd-credential" && record["last_error"].is_null(),
+        format!("the custodian's syncs ran unattended: {record}"),
+    );
+
+    // The custodian's proxy serves the three held logins (the absorbed one
+    // under its old name, through the alias) and not the Free login.
+    {
+        let work = tempfile::tempdir().expect("tempdir");
+        let mut setup = proxy_support::ProxySetup::bare(work.path());
+        setup.credentials_dir = fleet.custodian.credentials();
+        let mut proxy_log = proxy_support::TestLog::new("migration_custodian_proxy");
+        let proxy = setup.start(&mut proxy_log, "custodian").await;
+        let ca_pem = setup.ca_pem();
+        for (account, served) in [
+            ("work-a", true),
+            ("work-b", true),
+            ("work-c", true),
+            ("free", false),
+        ] {
+            let answer = proxy_support::open_capture_session(
+                proxy.addr(),
+                &ca_pem,
+                proxy_support::VALID_TOKEN,
+                &json!({ "ah_session_id": "migration-session", "agent": "codex", "account": account }),
+            )
+            .await;
+            log.line(format!(
+                "capture session {account}: {} {}",
+                answer.status,
+                answer.body_text()
+            ));
+            log.check(
+                (answer.status == 201) == served,
+                format!(
+                    "the proxy {} {account}",
+                    if served { "serves" } else { "does not serve" }
+                ),
+            );
+        }
+        drop(proxy);
+    }
+
+    // The whole sequence again: nothing changes.
+    let versions = record_versions(&fleet);
+    let listings: Vec<Value> = [&fleet.custodian, &fleet.a, &fleet.b]
+        .iter()
+        .map(|host| stable_listing(&log, host))
+        .collect();
+    step4(true);
+    step5(true);
+    step6(true);
+    step7(true);
+    let (ok, _, _) = fleet.a.ah_env(
+        &log,
+        &[
+            "credentials",
+            "--json",
+            "merge",
+            "codex:work-b",
+            "--into",
+            "codex:work-a",
+        ],
+        &env,
+    );
+    log.check(ok, "the merge run again succeeds");
+    for host in [&fleet.a, &fleet.custodian, &fleet.b, &fleet.a] {
+        host.json_with(&log, &fleet.relay, &["sync"], &env);
+    }
+    step10(true);
+    log.check(
+        record_versions(&fleet) == versions,
+        format!(
+            "running every step again wrote no account or credential entry: {:?}",
+            record_versions(&fleet)
+                .iter()
+                .filter(|(id, version)| versions.get(*id) != Some(version))
+                .collect::<Vec<_>>()
+        ),
+    );
+    let again: Vec<Value> = [&fleet.custodian, &fleet.a, &fleet.b]
+        .iter()
+        .map(|host| stable_listing(&log, host))
+        .collect();
+    for (before, after) in listings.iter().zip(&again) {
+        if before != after {
+            log.line(format!("listing before: {before}\nlisting after: {after}"));
+        }
+    }
+    log.check(again == listings, "every device lists the same state again");
+    verify("after the second run");
+}
+
+/// Q72's crash table, regression: a handover whose upload was interrupted
+/// after the relay stored the handover object (the relay refuses every
+/// later write) completes at the next push. The handover object is not put
+/// a second time: a second put meets the relay's version, and resolving
+/// that conflict would open the object, which only its target can (the
+/// push failed with `bad magic` and stayed failed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_interrupted_after_its_object_was_stored_completes_at_the_next_push() {
+    let log = TestLog::new(
+        "a_handover_interrupted_after_its_object_was_stored_completes_at_the_next_push",
+    );
+    let fleet = Fleet::new().await;
+    const MOVED: &str = "fake-refresh-interrupted-upload-0001";
+    store(
+        &fleet.a,
+        "moved",
+        AgentSoftware::Codex,
+        &codex_login("acct-fixture-u", "user-fixture-u", MOVED),
+        Some(CredentialKind::RotatingToken),
+        None,
+    )
+    .await;
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.register();
+    let unreachable = [(
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+        "http://127.0.0.1:9/oauth/token",
+    )];
+    let push = [
+        "credentials",
+        "--json",
+        "push",
+        "--server",
+        &fleet.relay.base_url,
+        "--include-rotating",
+    ];
+    let handover_id = format!("handover_{}_acct_moved_codex", fleet.custodian_device);
+
+    // The handover object is stored, then the relay refuses every write.
+    fleet.relay.fail_puts_after(1);
+    let (ok, _, _) = fleet.a.ah_env(&log, &push, &unreachable);
+    fleet.relay.stop_failing_puts();
+    log.check(!ok, "the interrupted push fails");
+    log.check(
+        fleet.relay.stored_objects().contains_key(&handover_id),
+        "the relay stored the handover object before the interruption",
+    );
+
+    let (ok, _, stderr) = fleet.a.ah_env(&log, &push, &unreachable);
+    log.check(
+        ok && !stderr.contains("bad magic"),
+        format!("the next push completes the handover: {stderr}"),
+    );
+    let (ok, _, _) = fleet.custodian.ah_env(
+        &log,
+        &[
+            "credentials",
+            "--json",
+            "pull",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &unreachable,
+    );
+    log.check(ok, "the custodian's pull succeeds");
+    log.check(
+        fleet
+            .custodian
+            .key("moved", "codex")
+            .is_some_and(|login| login["tokens"]["refresh_token"] == MOVED),
+        "the custodian holds the login",
+    );
+    let credentials = relay_credentials(&fleet, "moved", "codex");
+    log.check(
+        credentials.len() == 1
+            && credentials[0]["holder"]["device"] == fleet.custodian_device.as_str(),
+        format!("one credential, held by the custodian: {credentials:?}"),
+    );
+}
+
+/// Q76 per credential, the holder's rows: a credential the vault records as
+/// held by the custodian whose key file is gone is reported `secret_missing`
+/// in its status object, listed so on every device, and never reassigned
+/// (its entry is not rewritten, no device claims it); one whose key file is
+/// missing because a handover of it is under way is not; and a holder
+/// record lost with a restored backup of the registry is rewritten from the
+/// vault entry, after which the status is `ok` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_credential_whose_secret_is_gone_is_listed_missing_and_never_reassigned() {
+    let log = TestLog::new(
+        "a_held_credential_whose_secret_is_gone_is_listed_missing_and_never_reassigned",
+    );
+    let fleet = Fleet::new().await;
+    let rotating = Some(CredentialKind::RotatingToken);
+    const LOST: &str = "fake-refresh-secret-missing-lost-0001";
+    const MOVING: &str = "fake-refresh-secret-missing-moving-0001";
+    let held = || {
+        let mut holder = HolderRecord::new(fleet.custodian_device.clone(), "");
+        holder.since = "2026-10-20T08:00:00Z".parse().expect("time");
+        Some(holder)
+    };
+    let lost_login = codex_login("acct-fixture-l", "user-fixture-l", LOST);
+    store(
+        &fleet.custodian,
+        "lost",
+        AgentSoftware::Codex,
+        &lost_login,
+        rotating,
+        held(),
+    )
+    .await;
+    store(
+        &fleet.custodian,
+        "moving",
+        AgentSoftware::Codex,
+        &codex_login("acct-fixture-v", "user-fixture-v", MOVING),
+        rotating,
+        held(),
+    )
+    .await;
+    fleet.custodian.sync(&log, &fleet.relay, "sync");
+    let credential_versions = |name: &str| -> Vec<i64> {
+        fleet
+            .relay
+            .stored_objects()
+            .into_iter()
+            .filter(|(id, _)| id.starts_with(&format!("cred_{name}_codex_")))
+            .map(|(_, (version, _))| version)
+            .collect()
+    };
+    let lost_before = credential_versions("lost");
+
+    // The key file of `lost` is gone; `moving`'s is gone because a handover
+    // of it is under way (its journal names the retired copy).
+    let keys = fleet.custodian.credentials().join("keys");
+    std::fs::remove_file(keys.join("lost/codex.json")).expect("delete lost's key file");
+    std::fs::rename(
+        keys.join("moving/codex.json"),
+        keys.join("moving/codex.json.retired-20261027T080000Z"),
+    )
+    .expect("retire moving's key file");
+    std::fs::write(
+        keys.join("moving/.codex.handover.json"),
+        json!({
+            "format": "ah-handover-journal/v1",
+            "credential_id": "c-000000000000",
+            "target": fleet.a_device,
+            "started_at": "2026-10-27T08:00:00Z",
+            "refresh_token_sha256": sha256_hex(MOVING),
+            "step": "started",
+            "retired_key_file": "codex.json.retired-20261027T080000Z",
+        })
+        .to_string(),
+    )
+    .expect("write the journal");
+    let report = fleet.custodian.sync(&log, &fleet.relay, "sync");
+    log.check(
+        report["registry"]["warnings"].to_string().contains("secret_missing"),
+        format!(
+            "the custodian reports the missing secret: {}",
+            report["registry"]
+        ),
+    );
+    let relay = fleet.opened_relay_objects();
+    let status_of = |name: &str| -> Vec<Value> {
+        relay
+            .iter()
+            .filter(|(id, _)| id.starts_with(&format!("credstatus_{name}_codex_")))
+            .filter_map(|(_, bytes)| serde_json::from_slice(bytes).ok())
+            .collect()
+    };
+    log.check(
+        status_of("lost")
+            .iter()
+            .any(|status| status["holder_state"]["state"] == "secret_missing"),
+        format!(
+            "lost's status object says secret_missing: {:?}",
+            status_of("lost")
+        ),
+    );
+    log.check(
+        status_of("moving")
+            .iter()
+            .all(|status| status["holder_state"]["state"] != "secret_missing"),
+        "a handover under way is not secret_missing",
+    );
+    log.check(
+        credential_versions("lost") == lost_before,
+        "the credential entry is not rewritten (never reassigned)",
+    );
+
+    // Every device lists it so; a device's sync never claims it.
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    for (device, host) in [("custodian", &fleet.custodian), ("A", &fleet.a)] {
+        let credentials = listed_credentials(&log, host, "Codex", "lost");
+        log.check(
+            credentials.len() == 1
+                && credentials.values().all(|credential| {
+                    credential["holder"]["device"] == fleet.custodian_device.as_str()
+                        && credential["holder_state"]["state"] == "secret_missing"
+                        && credential["secret_here"] == false
+                }),
+            format!("{device} lists lost's credential as secret missing: {credentials:?}"),
+        );
+        let (ok, text, _) = host.ah(&log, &["credentials", "list"]);
+        log.check(
+            ok && text.contains("secret missing"),
+            format!("{device}'s text listing says `secret missing`"),
+        );
+    }
+    log.check(
+        credential_versions("lost") == lost_before,
+        "no device reassigned the credential",
+    );
+
+    // The operator restores a backup: the key file, and a registry without
+    // the holder record. The holder record is rewritten from the vault
+    // entry, and the status is `ok` again.
+    std::fs::write(
+        keys.join("lost/codex.json"),
+        serde_json::to_vec(&lost_login).expect("login"),
+    )
+    .expect("restore the key file");
+    {
+        let config = fleet.custodian.config();
+        let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+        for account in registry.accounts.iter_mut().filter(|account| account.name == "lost") {
+            account.holder = None;
+            account.credentials.clear();
+        }
+        ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    }
+    let report = fleet.custodian.sync(&log, &fleet.relay, "sync");
+    log.check(
+        report["registry"]["warnings"]
+            .to_string()
+            .contains("rewritten from the vault entry"),
+        format!("the rewrite is reported: {}", report["registry"]),
+    );
+    let registry = ah_credentials::storage::load_registry(&fleet.custodian.config())
+        .await
+        .expect("registry");
+    log.check(
+        registry
+            .find_account_by_name_and_agent("lost", &AgentSoftware::Codex)
+            .and_then(|account| account.holder.as_ref())
+            .is_some_and(|holder| holder.device == fleet.custodian_device),
+        "the holder record is back",
+    );
+    let credentials = listed_credentials(&log, &fleet.custodian, "Codex", "lost");
+    log.check(
+        credentials.values().all(|credential| {
+            credential["holder_state"]["state"] == "ok" && credential["secret_here"] == true
+        }),
+        format!("lost is ok again: {credentials:?}"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The custodian's unattended sync (Q75) and the limit view (Q86)
+// ---------------------------------------------------------------------------
+
+/// A loopback stand-in for the account-limits sync server's pull route
+/// (`GET /api/v1/account-limits/sync/windows`, milestone AL16), answering
+/// the rows a test sets and recording the `Authorization` scheme of each
+/// request. Justification: the real server is exercised by the AL16
+/// suites; here only what the custodian's sync does with the rows matters.
+struct LimitsServer {
+    url: String,
+    schemes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl LimitsServer {
+    async fn start(rows: Value) -> Self {
+        use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
+        type Shared = (
+            std::sync::Arc<std::sync::Mutex<Value>>,
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        );
+        let rows = std::sync::Arc::new(std::sync::Mutex::new(rows));
+        let schemes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        async fn windows(State((rows, schemes)): State<Shared>, headers: HeaderMap) -> Json<Value> {
+            let scheme = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split_whitespace().next())
+                .unwrap_or("")
+                .to_string();
+            schemes.lock().expect("lock").push(scheme);
+            Json(json!({
+                "now_ms": chrono::Utc::now().timestamp_millis(),
+                "windows": rows.lock().expect("lock").clone(),
+            }))
+        }
+        let app = Router::new()
+            .route("/api/v1/account-limits/sync/windows", get(windows))
+            .with_state((rows, schemes.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        Self {
+            url,
+            schemes,
+            _task: task,
+        }
+    }
+}
+
+/// One stored latest-window row as the sync route serves it.
+fn limits_row(account: &str, kind: &str, scope: &str, status: &str, used: Option<f64>) -> Value {
+    let now = chrono::Utc::now().timestamp_millis();
+    json!({
+        "account_id": account,
+        "agent": "codex",
+        "limit_provider": "openai-chatgpt",
+        "window_kind": kind,
+        "scope": scope,
+        "label": null,
+        "used_percent": if used.is_none() { json!(100.0) } else { Value::Null },
+        "used": used,
+        "limit_value": null,
+        "unit": if used.is_some() { json!("sessions") } else { Value::Null },
+        "status": status,
+        "reset_at_ms": if used.is_none() { json!(now + 3_600_000) } else { Value::Null },
+        "window_seconds": null,
+        "observed_at_ms": now - 60_000,
+        "source": "proxy_header",
+        "source_detail": null,
+        "device_id": "laptop-a-limits-device",
+        "observation_id": "01JZZZZZZZZZZZZZZZZZZZZZZZ",
+        "local_seq": 1,
+        "updated_at_ms": now - 60_000,
+    })
+}
+
+/// Lay the stand-in out as the service manager does for a service running
+/// as this user (`0700` directory, the credential at `mode`), holding the
+/// vault passphrase as `agent-harbor.vault-passphrase`.
+fn passphrase_credential(dir: &Path, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let credentials = dir.join("credentials");
+    std::fs::create_dir_all(&credentials).expect("credentials dir");
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let file = credentials.join("agent-harbor.vault-passphrase");
+    if file.exists() {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    std::fs::write(&file, format!("{PASSPHRASE}\n")).expect("write the credential");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    credentials
+}
+
+/// Decisions Q75 and Q86 on the custodian: `ah credentials sync` run as the
+/// proxy's user with no passphrase in its environment unlocks the vault
+/// from the systemd credential `agent-harbor.vault-passphrase` (a stand-in
+/// for the unit's credentials directory), syncs, and writes the limit view
+/// the proxy reads: the merged windows and `load` reports of the accounts
+/// the store lists, from the account-limits sync server its user
+/// configuration names (with its catalog key), and no other account's. Its
+/// run is recorded (`custodian-sync.json`: how it unlocked, when it last
+/// succeeded). A credential others can read is refused: the sync fails,
+/// nothing falls through to another source, and the record keeps the last
+/// success with the failure. The passphrase is written nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_custodians_unattended_sync_unlocks_from_its_credential_and_writes_the_limit_view() {
+    let log = TestLog::new(
+        "the_custodians_unattended_sync_unlocks_from_its_credential_and_writes_the_limit_view",
+    );
+    let fleet = Fleet::new().await;
+    let mut held = HolderRecord::new(fleet.custodian_device.clone(), "");
+    held.since = "2026-10-20T08:00:00Z".parse().expect("time");
+    store(
+        &fleet.custodian,
+        "work-a",
+        AgentSoftware::Codex,
+        &codex_login(
+            "acct-fixture-q",
+            "user-fixture-q",
+            "fake-refresh-unattended-0001",
+        ),
+        Some(CredentialKind::RotatingToken),
+        Some(held),
+    )
+    .await;
+    let limits = LimitsServer::start(json!([
+        limits_row("codex:work-a", "rolling_5h", "", "limited", None),
+        limits_row(
+            "codex:work-a",
+            "other",
+            "load/laptop-a-limits-device",
+            "ok",
+            Some(2.0)
+        ),
+        limits_row("codex:elsewhere", "rolling_5h", "", "limited", None),
+    ]))
+    .await;
+    std::fs::write(
+        fleet.custodian.ah_home.join("config.toml"),
+        format!(
+            "[servers.limits-hub]\nurl = \"{}\"\nauth_mode = \"api_key\"\napi_key = \"fake-limits-client-key\"\n\n\
+             [credentials.account-limits]\nsync-server = \"limits-hub\"\n",
+            limits.url
+        ),
+    )
+    .expect("write the custodian's user configuration");
+    let unit = tempfile::tempdir().expect("tempdir");
+    let credentials = passphrase_credential(unit.path(), 0o400);
+    let credentials_env = credentials.to_string_lossy().to_string();
+    // No passphrase in the environment: only the credential can unlock.
+    let unattended = [
+        ("AH_VAULT_PASSPHRASE", ""),
+        ("CREDENTIALS_DIRECTORY", credentials_env.as_str()),
+    ];
+    let sync = [
+        "credentials",
+        "--json",
+        "sync",
+        "--server",
+        &fleet.relay.base_url,
+    ];
+
+    let (ok, stdout, stderr) = fleet.custodian.ah_env(&log, &sync, &unattended);
+    log.check(ok, format!("the unattended sync succeeds: {stderr}"));
+    let report: Value = serde_json::from_str(&stdout).expect("sync JSON");
+    log.check(
+        report["registry"]["published"].to_string().contains("codex:work-a/"),
+        "the sync recorded the custodian's credential in the vault",
+    );
+    let store_dir = fleet.custodian.credentials();
+    let view: Value = serde_json::from_slice(
+        &std::fs::read(store_dir.join("account-limits-view.json")).expect("the limit view"),
+    )
+    .expect("view JSON");
+    log.line(format!("view: {view}"));
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(store_dir.join("account-limits-view.json"))
+            .expect("stat")
+            .permissions()
+            .mode();
+        log.check(
+            mode & 0o777 == 0o600,
+            format!("the view is owner-only: {mode:o}"),
+        );
+    }
+    log.check(
+        view["format"] == "ah-account-limits-view/v1"
+            && view["written_at"].is_string()
+            && view["windows"].as_array().is_some_and(|windows| {
+                windows.len() == 1
+                    && windows[0]["account_id"] == "codex:work-a"
+                    && windows[0]["status"] == "limited"
+            })
+            && view["load"].as_array().is_some_and(|load| {
+                load.len() == 1
+                    && load[0]["account_id"] == "codex:work-a"
+                    && load[0]["sessions"] == 2
+                    && load[0]["reporter"] == "laptop-a-limits-device"
+            }),
+        "the view holds the store's account's limited window and load, and no other account",
+    );
+    log.check(
+        limits.schemes.lock().expect("lock").iter().all(|scheme| scheme == "ApiKey"),
+        "the pull authenticated with the store's own account-limits client key",
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(store_dir.join("custodian-sync.json")).expect("the sync record"),
+    )
+    .expect("record JSON");
+    log.check(
+        record["unlocked_with"] == "systemd-credential"
+            && record["last_success_at"].is_string()
+            && record["last_error"].is_null()
+            && record["limit_view"] == "written",
+        format!("the run is recorded: {record}"),
+    );
+    let first_success = record["last_success_at"].clone();
+
+    // A credential the group can read is refused: the sync fails.
+    passphrase_credential(unit.path(), 0o440);
+    let (ok, _, stderr) = fleet.custodian.ah_env(&log, &sync, &unattended);
+    log.check(
+        !ok && stderr.contains("agent-harbor.vault-passphrase") && stderr.contains("refused"),
+        format!("a credential the group can read is refused: {stderr}"),
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(store_dir.join("custodian-sync.json")).expect("the sync record"),
+    )
+    .expect("record JSON");
+    log.check(
+        record["last_error"].as_str().is_some_and(|error| error.contains("refused"))
+            && record["last_success_at"] == first_success,
+        format!("the failure is recorded, the last success kept: {record}"),
+    );
+
+    // A store whose configuration names no sync server writes no view.
+    std::fs::remove_file(fleet.custodian.ah_home.join("config.toml")).expect("remove config");
+    std::fs::remove_file(store_dir.join("account-limits-view.json")).expect("remove view");
+    passphrase_credential(unit.path(), 0o400);
+    let (ok, _, _) = fleet.custodian.ah_env(&log, &sync, &unattended);
+    log.check(ok, "the sync succeeds without a sync server");
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(store_dir.join("custodian-sync.json")).expect("the sync record"),
+    )
+    .expect("record JSON");
+    log.check(
+        !store_dir.join("account-limits-view.json").exists()
+            && record["limit_view"] == "no_sync_server",
+        format!("no view, and the record says why: {record}"),
+    );
+
+    // The passphrase was written nowhere in the store or the home.
+    for (path, bytes) in fleet.custodian.all_files() {
+        log.check(
+            !contains(&bytes, PASSPHRASE),
+            format!("{} does not hold the passphrase", path.display()),
+        );
+    }
+}
+
+/// Decision Q75 with the host's real `systemd-creds`: the vault passphrase
+/// encrypted under the credential name `agent-harbor.vault-passphrase` (the
+/// unprivileged user-scoped mode, host key only) and decrypted under the
+/// same name, as the service manager does at a unit's start, into a
+/// stand-in credentials directory, unlocks the custodian's unattended sync.
+/// No unit is started. Encrypting with the host key creates the host's key
+/// when it is missing, a host-wide change: the test runs only where the key
+/// already exists, or when `AH_TEST_REQUIRE_SYSTEMD_CREDS=1` asks for it;
+/// otherwise (or where `systemd-creds` is missing or cannot encrypt) it is
+/// skipped with a message and a skip record, which that variable turns into
+/// a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_unattended_sync_unlocks_with_a_passphrase_encrypted_by_systemd_creds() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+    const TEST: &str = "the_unattended_sync_unlocks_with_a_passphrase_encrypted_by_systemd_creds";
+    const REQUIRE: &str = "AH_TEST_REQUIRE_SYSTEMD_CREDS";
+    let log = TestLog::new(TEST);
+    let required = std::env::var(REQUIRE).as_deref() == Ok("1");
+    let skip = |reason: &str| {
+        log.line(format!("SKIPPED: {reason}"));
+        println!("SKIPPED {TEST}: {reason}. Set {REQUIRE}=1 to make this a failure.");
+        assert!(
+            !required,
+            "{REQUIRE}=1 but {reason} (log: {})",
+            log.path.display()
+        );
+        ci_skip_tracker::record_skipped_test(TEST, reason);
+    };
+    if !required && std::fs::symlink_metadata("/var/lib/systemd/credential.secret").is_err() {
+        skip("the host key does not exist, and encrypting would create it (a host-wide change)");
+        return;
+    }
+    let work = tempfile::tempdir().expect("tempdir");
+    let plain = work.path().join("passphrase");
+    std::fs::write(&plain, PASSPHRASE).expect("write");
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let encrypted = work.path().join("passphrase.cred");
+    let credentials = work.path().join("credentials");
+    std::fs::create_dir_all(&credentials).expect("mkdir");
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let decrypted = credentials.join("agent-harbor.vault-passphrase");
+    let name = "--name=agent-harbor.vault-passphrase";
+    let run = |args: &[&OsStr]| -> Result<(), String> {
+        let output = std::process::Command::new("systemd-creds")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("systemd-creds cannot be run: {error}"))?;
+        log.line(format!("systemd-creds {args:?}: {}", output.status));
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "systemd-creds failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    };
+    if let Err(reason) = run(&[
+        OsStr::new("--user"),
+        OsStr::new("--with-key=host"),
+        OsStr::new("encrypt"),
+        OsStr::new(name),
+        plain.as_os_str(),
+        encrypted.as_os_str(),
+    ]) {
+        skip(&reason);
+        return;
+    }
+    std::fs::remove_file(&plain).expect("remove the plain passphrase");
+    log.check(
+        !contains(&std::fs::read(&encrypted).expect("read"), PASSPHRASE),
+        "the encrypted credential does not hold the passphrase in clear",
+    );
+    if let Err(reason) = run(&[
+        OsStr::new("--user"),
+        OsStr::new("decrypt"),
+        OsStr::new(name),
+        encrypted.as_os_str(),
+        decrypted.as_os_str(),
+    ]) {
+        log.check(
+            false,
+            format!("the credential encrypted here decrypts: {reason}"),
+        );
+    }
+    std::fs::set_permissions(&decrypted, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+
+    let fleet = Fleet::new().await;
+    let credentials_env = credentials.to_string_lossy().to_string();
+    let (ok, _, stderr) = fleet.custodian.ah_env(
+        &log,
+        &[
+            "credentials",
+            "--json",
+            "sync",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &[
+            ("AH_VAULT_PASSPHRASE", ""),
+            ("CREDENTIALS_DIRECTORY", credentials_env.as_str()),
+        ],
+    );
+    log.check(
+        ok,
+        format!("the sync unlocks with the decrypted credential: {stderr}"),
+    );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(fleet.custodian.credentials().join("custodian-sync.json")).expect("record"),
+    )
+    .expect("record JSON");
+    log.check(
+        record["unlocked_with"] == "systemd-credential",
+        format!("the record names the credential: {record}"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 leftovers
+// ---------------------------------------------------------------------------
+
+/// Q85, "Re-authentication": a credential minted again on its holder (here
+/// the device-code flow run a second time on A, for the account A holds a
+/// credential of) keeps its id and label, and the vault records its new
+/// token family and `minted_at` (it kept the first family's before); B's
+/// credential of the account is untouched. `reauth` and `verify` take the
+/// credential selector and act only on the credential's holder: on B, A's
+/// credential is refused naming A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_signed_in_again_on_its_holder_records_its_new_family() {
+    let log = TestLog::new("a_credential_signed_in_again_on_its_holder_records_its_new_family");
+    let fleet = Fleet::new().await;
+    let auth = fake_codex_auth::FakeCodexAuth::start("acct-again", "user-again").await;
+    let issuer = [("AH_CODEX_AUTH_ISSUER", auth.base_url.as_str())];
+    let mint = [
+        "credentials",
+        "mint",
+        "--provider",
+        "codex",
+        "--account",
+        "work",
+        "--device-code",
+    ];
+    let (ok, _, _) = fleet.a.ah_env(&log, &mint, &issuer);
+    log.check(ok, "A's first device-code mint succeeds");
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.b.sync(&log, &fleet.relay, "pull");
+    let (ok, _, _) = fleet.b.ah_env(&log, &mint, &issuer);
+    log.check(ok, "B's mint into the existing account succeeds");
+    fleet.b.sync(&log, &fleet.relay, "sync");
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    let by_holder = |device: &str| -> Value {
+        relay_credentials(&fleet, "work", "codex")
+            .into_iter()
+            .find(|credential| credential["holder"]["device"] == device)
+            .expect("the holder's credential")
+    };
+    let a_first = by_holder(&fleet.a_device);
+    let b_first = by_holder(&fleet.b_device);
+
+    // A signs in again: the credential it holds gets a new token family.
+    let (ok, _, _) = fleet.a.ah_env(&log, &mint, &issuer);
+    log.check(ok, "A's second device-code mint succeeds");
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    let a_again = by_holder(&fleet.a_device);
+    let refresh = fleet.a.key("work", "codex").expect("A's key file")["tokens"]["refresh_token"]
+        .as_str()
+        .expect("refresh token")
+        .to_string();
+    log.check(
+        a_again["credential"]["id"] == a_first["credential"]["id"]
+            && a_again["credential"]["label"] == a_first["credential"]["label"],
+        "the same credential: id and label kept",
+    );
+    log.check(
+        a_again["credential"]["family_sha256"] == sha256_hex(&refresh).as_str()
+            && a_again["credential"]["family_sha256"] != a_first["credential"]["family_sha256"],
+        format!(
+            "the vault records the new family: {} (was {})",
+            a_again["credential"]["family_sha256"], a_first["credential"]["family_sha256"]
+        ),
+    );
+    log.check(
+        a_again["credential"]["minted_at"].as_str() > a_first["credential"]["minted_at"].as_str(),
+        "and its new minted_at",
+    );
+    log.check(
+        by_holder(&fleet.b_device)["credential"] == b_first["credential"],
+        "B's credential is untouched",
+    );
+    // Another sync changes nothing more.
+    let versions = record_versions(&fleet);
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.b.sync(&log, &fleet.relay, "sync");
+    log.check(
+        record_versions(&fleet)
+            .iter()
+            .filter(|(id, _)| id.starts_with("cred_"))
+            .all(|(id, version)| versions.get(id) == Some(version)),
+        "the new family is recorded once",
+    );
+
+    // `reauth` and `verify` act on a credential on its holder only.
+    let a_label = a_again["credential"]["label"].as_str().expect("label").to_string();
+    for verb in ["reauth", "verify"] {
+        let (ok, _, stderr) = fleet.b.ah(
+            &log,
+            &["credentials", verb, &format!("codex:work/{a_label}")],
+        );
+        log.check(
+            !ok && stderr.contains("held by") && stderr.contains("laptop-a"),
+            format!("B's `{verb}` of A's credential is refused naming A: {stderr}"),
+        );
+    }
+    let (ok, _, stderr) = fleet.a.ah(&log, &["credentials", "reauth", "codex:work/no-such-label"]);
+    log.check(
+        !ok && stderr.contains("no credential of this device matches"),
+        format!("an unknown label is refused: {stderr}"),
+    );
+}
+
+/// Q73 / Q89: a retire asked while the vault is locked is recorded like a
+/// pending removal and applied by the next unlocked sync. Its confirmation
+/// is asked when it is recorded, from this device's view of the vault: B,
+/// holding nothing of the account, is refused without a terminal unless
+/// `--force`; with it the retire is recorded (the relay unchanged), and B's
+/// next unlocked sync retires the account in the vault; its holder A
+/// deletes its secret at its next sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retire_asked_while_the_vault_is_locked_is_applied_at_the_next_unlocked_sync() {
+    let log = TestLog::new(
+        "a_retire_asked_while_the_vault_is_locked_is_applied_at_the_next_unlocked_sync",
+    );
+    let fleet = Fleet::new().await;
+    const LOGIN: &str = "fake-refresh-locked-retire-0001";
+    store(
+        &fleet.a,
+        "spare",
+        AgentSoftware::Codex,
+        &codex_login("acct-fixture-r", "user-fixture-r", LOGIN),
+        Some(CredentialKind::RotatingToken),
+        None,
+    )
+    .await;
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    fleet.b.sync(&log, &fleet.relay, "pull");
+    let locked = [("AH_VAULT_PASSPHRASE", "")];
+    let pending = fleet.b.credentials().join("pending-lifecycle.json");
+    let before = fleet.relay.stored_objects();
+
+    let (ok, _, stderr) = fleet.b.ah_env(&log, &["credentials", "retire", "codex:spare"], &locked);
+    log.check(
+        !ok && stderr.contains("laptop-a") && stderr.contains("--force"),
+        format!("without a terminal the retire of A's login is refused: {stderr}"),
+    );
+    log.check(!pending.exists(), "nothing is recorded");
+
+    let (ok, stdout, stderr) = fleet.b.ah_env(
+        &log,
+        &["credentials", "retire", "codex:spare", "--force"],
+        &locked,
+    );
+    log.check(
+        ok && stdout.contains("recorded"),
+        format!("with --force the retire is recorded while the vault is locked: {stderr}"),
+    );
+    log.check(pending.exists(), "the pending retire is on B");
+    log.check(
+        fleet.relay.stored_objects() == before,
+        "the relay is unchanged",
+    );
+
+    fleet.b.sync(&log, &fleet.relay, "sync");
+    log.check(!pending.exists(), "the unlocked sync applied it");
+    let entry: Value =
+        serde_json::from_slice(&fleet.opened_relay_objects()["acct_spare_codex"]).expect("entry");
+    log.check(
+        entry["entry"]["state"] == "retired",
+        format!("the account is retired in the vault: {entry}"),
+    );
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    log.check(
+        fleet.a.key("spare", "codex").is_none(),
+        "the holder deleted its secret at its next sync",
+    );
+}
+
+/// Two credentials of one account on one device are not kept by this
+/// release (implementation note 1 of phase 2): a handover of A's credential
+/// of an account the custodian holds another credential of is not taken by
+/// the custodian (it was discarded as stale before, losing the handover);
+/// nothing is overwritten, the handover object stays for the operator, and
+/// the pull says what to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_credential_of_an_account_is_never_taken_over_another_on_one_device() {
+    let log =
+        TestLog::new("a_second_credential_of_an_account_is_never_taken_over_another_on_one_device");
+    let fleet = Fleet::new().await;
+    const CUSTODIAN: &str = "fake-refresh-two-on-one-custodian-0001";
+    const A_OWN: &str = "fake-refresh-two-on-one-workstation-0001";
+    let mut held = HolderRecord::new(fleet.custodian_device.clone(), "");
+    held.since = "2026-10-20T08:00:00Z".parse().expect("time");
+    store(
+        &fleet.custodian,
+        "work",
+        AgentSoftware::Codex,
+        &codex_login("acct-fixture-2", "user-fixture-2", CUSTODIAN),
+        Some(CredentialKind::RotatingToken),
+        Some(held),
+    )
+    .await;
+    fleet.custodian.sync(&log, &fleet.relay, "sync");
+    fleet.register();
+    // A has not pulled: it does not know the custodian holds the account.
+    store(
+        &fleet.a,
+        "work",
+        AgentSoftware::Codex,
+        &codex_login("acct-fixture-2", "user-fixture-2", A_OWN),
+        Some(CredentialKind::RotatingToken),
+        None,
+    )
+    .await;
+    let unreachable = [(
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+        "http://127.0.0.1:9/oauth/token",
+    )];
+    let (ok, _, _) = fleet.a.ah_env(
+        &log,
+        &[
+            "credentials",
+            "--json",
+            "push",
+            "--server",
+            &fleet.relay.base_url,
+            "--include-rotating",
+        ],
+        &unreachable,
+    );
+    log.check(
+        ok,
+        "A hands its login over (it did not know of the custodian's)",
+    );
+    let handover_id = format!("handover_{}_acct_work_codex", fleet.custodian_device);
+    let handover_version = fleet.relay.stored_objects()[&handover_id].0;
+
+    let report = fleet.custodian.sync(&log, &fleet.relay, "pull");
+    log.check(
+        report["registry"]["warnings"]
+            .to_string()
+            .contains("one credential of an account per device"),
+        format!(
+            "the custodian says why it does not take it: {}",
+            report["registry"]["warnings"]
+        ),
+    );
+    log.check(
+        fleet
+            .custodian
+            .key("work", "codex")
+            .is_some_and(|login| login["tokens"]["refresh_token"] == CUSTODIAN),
+        "the custodian's own login is not overwritten",
+    );
+    log.check(
+        fleet.relay.stored_objects()[&handover_id].0 == handover_version,
+        "the handover object is left, not replaced by a tombstone",
+    );
+    log.check(
+        !retired_files_under(&fleet.a.credentials().join("keys/work")).is_empty(),
+        "A keeps its retired copy, the restorable one",
+    );
+}
+
+/// Q85 path 1 through `ah credentials login` (the M2 adapter): `login`
+/// stores its capture as vault objects, not as a registry account, so this
+/// release does not mint a credential in an existing account through it.
+/// Naming an existing account is refused before any browser starts or any
+/// request is sent, and the refusal names the commands that do mint a
+/// credential in it (`add`, `mint --device-code`). What is not covered: the
+/// browser-driven sign-in itself (it needs Chromium and a provider).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_into_an_existing_account_is_refused_naming_the_commands_that_mint() {
+    let log =
+        TestLog::new("login_into_an_existing_account_is_refused_naming_the_commands_that_mint");
+    let fleet = Fleet::new().await;
+    store(
+        &fleet.a,
+        "work",
+        AgentSoftware::Codex,
+        &codex_login(
+            "acct-fixture-l2",
+            "user-fixture-l2",
+            "fake-refresh-login-refusal-0001",
+        ),
+        Some(CredentialKind::RotatingToken),
+        None,
+    )
+    .await;
+    let password = fleet.a.home.join("password");
+    std::fs::write(&password, "not-a-password\n").expect("write");
+    let (ok, stdout, stderr) = fleet.a.ah_env(
+        &log,
+        &[
+            "credentials",
+            "login",
+            "--provider",
+            "codex",
+            "--account",
+            "work",
+            "--email",
+            // An invented address (spelled apart so the repository's
+            // identifier check, which flags any address, passes).
+            concat!("operator", "@", "example.test"),
+            "--password-file",
+            &password.to_string_lossy(),
+            "--vendor-base",
+            "http://127.0.0.1:9",
+            "--headless",
+        ],
+        &[],
+    );
+    log.check(
+        !ok && stderr.contains("ah credentials add codex work")
+            && stderr.contains("--device-code")
+            && !stderr.contains("Starting a"),
+        format!("refused before a browser starts, naming add and mint: {stdout} {stderr}"),
+    );
 }

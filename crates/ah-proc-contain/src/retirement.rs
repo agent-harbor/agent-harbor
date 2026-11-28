@@ -273,6 +273,25 @@ mod tests {
         }
     }
 
+    /// A child that retirement must leave alone, and that the assertions
+    /// read as still running when the test ends.
+    ///
+    /// Its own lifetime bounds nothing: `OwnedChild` kills and reaps it on
+    /// drop, and what is asserted is that a filtered scan did not touch it.
+    /// So the sleep only has to outlast every wait in the test. 30 seconds of
+    /// it did not on the aarch64-darwin shard of 18a942fc43, where both
+    /// filtered tests reached their retirement assertions, passed every one
+    /// of them, and then failed on `excluded neighbor alive` at 44.330 s and
+    /// 45.189 s -- the bystander had exited on its own while the suite around
+    /// it ran beside a 4.5 h nix build on the same host (run 44844931917, job
+    /// 136662967465). Ten minutes is not a latency claim either; it is longer
+    /// than this test can take and still be a test.
+    fn bystander() -> Result<OwnedChild, String> {
+        Ok(OwnedChild(
+            Command::new("sleep").arg("600").spawn().map_err(|e| e.to_string())?,
+        ))
+    }
+
     /// Real stopped children prove that CONT delivers a pending TERM, and
     /// a filtered scan never broadens termination to an unrelated child.
     #[test]
@@ -284,8 +303,7 @@ mod tests {
                 let mut child = OwnedChild(Command::new("python3").args(["-c",
                 "import signal,sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(17)); print('ready', flush=True); signal.pause()"
             ]).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?);
-                let mut neighbor =
-                    OwnedChild(Command::new("sleep").arg("30").spawn().map_err(|e| e.to_string())?);
+                let mut neighbor = bystander()?;
                 let stdout = child.0.stdout.take().ok_or("missing stdout")?;
                 let mut ready = String::new();
                 std::io::BufReader::new(stdout)
@@ -316,7 +334,15 @@ mod tests {
                     state == RetirementState::Pending,
                     "first step: {state:?}"
                 );
-                let deadline = Instant::now() + Duration::from_secs(1);
+                // Only a later `step` kills, and this loop makes none: what
+                // proves the TERM handler ran rather than a KILL is the exit
+                // code asserted below, not this clock. So the wait is a
+                // liveness bound -- `python3` resuming from SIGSTOP, running
+                // its handler and exiting. One second of it was missed by
+                // 10 ms on the x86_64-linux shard of 0e65b8fd1b, a runner
+                // that finished the same 22142 tests in 1373 s where a quiet
+                // one takes 678 s.
+                let deadline = Instant::now() + Duration::from_secs(30);
                 let status = loop {
                     if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
                         break status;
@@ -324,7 +350,7 @@ mod tests {
                     ensure!(
                         log,
                         Instant::now() < deadline,
-                        "TERM/CONT must finish before KILL"
+                        "the TERM handler must run after CONT"
                     );
                     std::thread::sleep(Duration::from_millis(10));
                 };
@@ -375,8 +401,7 @@ mod tests {
                 let mut child = OwnedChild(Command::new("python3").args(["-c",
                 "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); signal.pause()"
             ]).stdout(Stdio::piped()).spawn().map_err(|e| e.to_string())?);
-                let mut neighbor =
-                    OwnedChild(Command::new("sleep").arg("30").spawn().map_err(|e| e.to_string())?);
+                let mut neighbor = bystander()?;
                 let stdout = child.0.stdout.take().ok_or("missing stdout")?;
                 let mut ready = String::new();
                 std::io::BufReader::new(stdout)
@@ -526,17 +551,24 @@ mod tests {
             |log| {
                 const ROLE: &str = "AH_CONTAIN_SCOPED_STATE_TEST";
                 if std::env::var_os(ROLE).is_none() {
+                    let name = "session_adoption_and_signal_deferral_restore_prior_state";
                     let (status, output) = crate::test_log::rerun(
                         module_path!(),
-                        "session_adoption_and_signal_deferral_restore_prior_state",
+                        name,
                         &[(ROLE, std::ffi::OsStr::new("child"))],
                         Duration::from_secs(10),
                     )?;
-                    log.line(output);
+                    log.line(&output);
                     ensure!(
                         log,
                         status.is_some_and(|status| status.success()),
                         "scoped process state restored: {status:?}"
+                    );
+                    let judged = crate::test_log::ran_exactly_once(&output, module_path!(), name);
+                    ensure!(
+                        log,
+                        judged.is_ok(),
+                        "the re-run did not run exactly `{name}` once: {judged:?}"
                     );
                     return Ok(());
                 }

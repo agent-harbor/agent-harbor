@@ -1,0 +1,51 @@
+#+TITLE: The mock-tools oracle fails on a host with a root nixpkgs channel
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ d754d07e1; nix 2.34.8 on m4
+  :area: =assert_mock_tools_build= in =tests/nix_flake_output_contract.py=
+  :END:
+
+* Observed
+
+  On m4, =tests/nix_flake_output_contract.py= stops with:
+
+  #+begin_example
+  executable mock-tools oracle accepted ambient <nixpkgs> lookup
+  #+end_example
+
+  =assert_mock_tools_build= sets =NIX_PATH== to take away the search path, then expects
+  a mutant that says =import <nixpkgs>= to fail. Nix adds its default entries whatever
+  =NIX_PATH= and =nix-path= say, and one of them is root's channel. m4 has that channel:
+
+  #+begin_example
+  $ NIX_PATH= nix-instantiate --eval --strict --expr builtins.nixPath
+  [ { path = "/nix/var/nix/profiles/per-user/root/channels/nixpkgs"; prefix = "nixpkgs"; }
+    { path = "/nix/var/nix/profiles/per-user/root/channels"; prefix = ""; } ]
+  #+end_example
+
+  So on such a host the oracle's first step, the build "without NIX_PATH", does not prove
+  the search path was unused either.
+
+* Expected
+
+  Not specified. Proposed: the oracle works on every host, or refuses a host it cannot
+  judge by saying why.
+
+* Evidence
+
+  =NIX_PATH= nix-instantiate tests/mock-cloud/mocks.nix= on the mutant, from unmodified
+  =d754d07e1=: m4 instantiates it; home-pc, whose root channel has no =nixpkgs=, fails
+  with =file 'nixpkgs' was not found in the Nix search path=. The full contract passes on
+  home-pc. m1 has no root channels directory.
+
+  Neither =NIX_CONFIG='nix-path = '= nor =--option nix-path ''= removes the entries on m4.
+  =--restrict-eval= does, but it also forbids reading the file under test.
+
+* Suggested direction
+
+  Remove the channel from m4, a host change. Or have the oracle read =builtins.nixPath=
+  first and say the host cannot run it. That turns a misleading failure into a clear one
+  at the cost of a check that does not run there.

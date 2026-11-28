@@ -45,6 +45,15 @@ pub const RELAY_PATH_ENV: &str = "AH_COMMAND_RELAY";
 /// are never interposed on.
 pub const RELAY_SELECTION_ENV: [&str; 2] = [TAKEOVER_SOCKET_ENV, RELAY_PATH_ENV];
 
+/// Set in the environment of a command the relay runs in its own place
+/// (`execve` in the same process, because it could not take the command over).
+/// After the `execve` the process shows the command's argv, so this is what
+/// tells a process listing that the command is one the agent waits on
+/// (`/proc/<pid>/environ` keeps the exec-time environment). The command's own
+/// descendants inherit it, which the "outermost" rule of the activity record's
+/// tool executions already excludes.
+pub const IN_PLACE_ENV: &str = "AH_COMMAND_RELAY_IN_PLACE";
+
 /// The relay binary's file name (without a platform suffix).
 pub const RELAY_BINARY_NAME: &str = "ah-command-relay";
 

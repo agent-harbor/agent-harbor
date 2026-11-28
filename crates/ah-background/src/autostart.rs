@@ -38,6 +38,33 @@ pub fn background_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
     AutostartSpec::new(BACKGROUND_APP, binary_path)
 }
 
+/// The argument that makes a packaged AppImage start the Background Process
+/// instead of the GUI: its dispatcher (electron-app/build-resources/
+/// linux-dispatcher.sh) `exec`s the bundled launcher on it.
+pub const APPIMAGE_BACKGROUND_PROCESS_ARG: &str = "--background-process";
+
+/// The registration of a packaged AppImage: the image itself, with
+/// [`APPIMAGE_BACKGROUND_PROCESS_ARG`], skipped at login while the image does
+/// not exist (specs/Agent-Harbor-GUI.md § "Background Process Login Start
+/// From an AppImage", rules 1 and 4).
+///
+/// `APPIMAGELAUNCHER_DISABLE=1` keeps AppImageLauncher from asking whether to
+/// integrate the image at every login (fact A13); the dispatcher removes it
+/// again for the app the Background Process opens. `extract_and_run` is for a
+/// GUI that was itself started with `APPIMAGE_EXTRACT_AND_RUN` (a host without
+/// FUSE): the login start then extracts the image the same way.
+pub fn appimage_background_spec(image: impl Into<PathBuf>, extract_and_run: bool) -> AutostartSpec {
+    let image = image.into();
+    let mut environment = vec![("APPIMAGELAUNCHER_DISABLE", "1")];
+    if extract_and_run {
+        environment.push(("APPIMAGE_EXTRACT_AND_RUN", "1"));
+    }
+    AutostartSpec::new(BACKGROUND_APP, image.clone())
+        .with_args([APPIMAGE_BACKGROUND_PROCESS_ARG])
+        .with_environment(environment)
+        .with_condition_path_exists(image)
+}
+
 /// The Tier-1 launcher's registration, pointing at the running executable.
 pub fn background_spec_for_current_exe() -> anyhow::Result<AutostartSpec> {
     AutostartSpec::current_exe(BACKGROUND_APP)
@@ -217,5 +244,33 @@ mod home_resolution_tests {
         assert_eq!(paths.home_dir, isolated.path());
 
         std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+    }
+
+    /// Under the test hook, an inherited `XDG_CONFIG_HOME` is ignored too: it
+    /// is the developer's, and honouring it put a test's unit into the
+    /// developer's own `~/.config/systemd/user`. The unit directory follows the
+    /// redirected home, and no system-wide unit directory is consulted.
+    #[test]
+    fn from_env_under_the_test_home_ignores_an_inherited_xdg_config_home() {
+        let isolated = tempfile::TempDir::new().expect("create isolated home");
+        let developer_config = tempfile::TempDir::new().expect("create decoy config home");
+
+        std::env::set_var(ah_core::AH_TEST_HOME_ENV, isolated.path());
+        std::env::set_var("XDG_CONFIG_HOME", developer_config.path());
+
+        let paths = AutostartPaths::from_env().expect("the override must resolve");
+        std::env::remove_var(ah_core::AH_TEST_HOME_ENV);
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        assert_eq!(paths.xdg_config_home, None);
+        assert_eq!(
+            paths.linux_user_unit_dir(),
+            isolated.path().join(".config").join("systemd").join("user"),
+            "the unit directory follows the test home, not the inherited XDG_CONFIG_HOME"
+        );
+        assert!(
+            paths.linux_system_unit_dirs.is_empty(),
+            "a test never reads the host's system-wide unit directories"
+        );
     }
 }

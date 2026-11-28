@@ -47,6 +47,8 @@ use tokio_rustls::{
         ServerConfig,
         crypto::aws_lc_rs,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        server::{ClientHello, ResolvesServerCert},
+        sign::CertifiedKey,
     },
 };
 use tokio_tungstenite::{
@@ -301,6 +303,13 @@ fn summary_is_whole_body(body_bytes: usize, summary: &[u8]) -> bool {
 
 /// `(name, value)` pairs of a response header map, skipping values that are
 /// not visible ASCII (no limit header is).
+/// [`header_pairs`], owned.
+fn owned_header_pairs(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    header_pairs(headers)
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 fn header_pairs(headers: &http::HeaderMap) -> impl Iterator<Item = (&str, &str)> {
     headers
         .iter()
@@ -392,6 +401,12 @@ pub struct TlsMitmConfig {
     /// with `request_shield_runtime`, so a request-minted placeholder reverses
     /// exactly.
     pub response_rehydrator: Option<Arc<ResponseRehydrator>>,
+    /// Optional OpenTelemetry export of the MITM's LLM spans. When set, every
+    /// inference exchange emits a span parented under the session trace, with
+    /// shielded prompt/completion content when the session opted in; the
+    /// completion is tapped before rehydration
+    /// (`specs/OpenTelemetry-Observability-Export.md`).
+    pub telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
     /// Optional `SecretShielded` event sink. When set together with
     /// `request_shield_runtime`, the MITM emits one event per replaced secret for
     /// the request direction.
@@ -518,6 +533,64 @@ pub struct MitmCapture {
     /// capture). See [`RequestTiming`]. Defaults to all-zero for construction
     /// sites without a live request context (e.g. WebSocket summaries).
     pub timing: RequestTiming,
+    /// The request and response headers the exchange's usage record reads
+    /// (LRC-AREQ1): the role hints and the request id, the usage windows.
+    /// Empty where no live exchange was seen.
+    pub usage_headers: UsageHeaders,
+}
+
+/// The headers of one exchange its usage record needs
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1), kept apart from the rest so
+/// the capture holds no credential header: on the request, the agent's own
+/// word on the request's role (`ah_llm_cost::live_usage::classify_request_role`);
+/// on the response, the provider's request id and the usage-window headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageHeaders {
+    /// The role hints the agent sent.
+    pub request: Vec<(String, String)>,
+    /// The request id and usage-window headers the provider answered with.
+    pub response: Vec<(String, String)>,
+}
+
+impl UsageHeaders {
+    /// Keep, of a request's and its response's headers, only those a usage
+    /// record reads.
+    pub fn keep(request: &[(String, String)], response: &[(String, String)]) -> Self {
+        use ah_llm_cost::live_usage::{
+            CLAUDE_AGENT_ID_HEADER, CLAUDE_CODE_APP_HEADER, CLAUDE_REQUEST_CLASS_HEADER,
+            CODEX_SUBAGENT_HEADER,
+        };
+        let request = request
+            .iter()
+            .filter(|(name, _)| {
+                [
+                    CLAUDE_REQUEST_CLASS_HEADER,
+                    CLAUDE_AGENT_ID_HEADER,
+                    CODEX_SUBAGENT_HEADER,
+                    // Which agent sent it: Claude Code's tool-less requests
+                    // are its side calls (`classify_request_role`).
+                    "user-agent",
+                    CLAUDE_CODE_APP_HEADER,
+                ]
+                .iter()
+                .any(|kept| name.eq_ignore_ascii_case(kept))
+            })
+            .cloned()
+            .collect();
+        let response = response
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                matches!(
+                    name.as_str(),
+                    "request-id" | "x-request-id" | "openai-request-id"
+                ) || name.starts_with("anthropic-ratelimit-unified-")
+                    || name.starts_with("x-codex-")
+            })
+            .cloned()
+            .collect();
+        Self { request, response }
+    }
 }
 
 /// A reachable credential broker, as the MITM request path sees it.
@@ -797,6 +870,7 @@ impl MitmInterceptor {
                 event_tx: config.event_tx,
                 request_shield_runtime: config.request_shield_runtime,
                 response_rehydrator: config.response_rehydrator,
+                telemetry: config.telemetry,
                 shield_event_tx: config.shield_event_tx,
                 pattern_event_tx: config.pattern_event_tx,
                 expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -816,6 +890,89 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
+                monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            },
+        })
+    }
+
+    /// Build an interceptor whose TLS listener signs leaf certificates with
+    /// whichever of `cas` the connection's upstream host falls under, rather
+    /// than one CA for every routed host (decision Q113, "per-host CA
+    /// selection"; `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+    /// selection).
+    ///
+    /// `cas` is `(cert_pem, key_pem)` pairs, highest priority first. For each
+    /// one, this issues a leaf naming exactly the routed hosts that CA's
+    /// **own** name-constraints extension permits (not a caller-supplied
+    /// list of hosts: a narrowly-scoped CA can never be made to sign outside
+    /// what its certificate already permits). A routed host that no `ca`
+    /// permits gets no certificate from this constructor; the TLS handshake
+    /// for it fails closed rather than silently falling back to an
+    /// unconstrained CA. A caller that wants a catch-all for hosts no named
+    /// CA covers supplies one — unconstrained or otherwise — as `cas`'s last
+    /// entry explicitly.
+    ///
+    /// Unlike [`Self::from_config_with_ca`], which signs one certificate
+    /// naming every routed host under one CA, this resolves the certificate
+    /// per connection by the TLS ClientHello's SNI, because two CAs can never
+    /// share one certificate.
+    pub(crate) fn from_config_with_cas(
+        config: TlsMitmConfig,
+        cas: &[(String, String)],
+    ) -> Result<Self> {
+        if config.routes.is_empty() {
+            bail!("raw TLS MITM requires at least one route");
+        }
+
+        let subject_names =
+            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        let tls_config = multi_ca_server_config(&subject_names, cas, config.enable_http2)?;
+
+        let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
+        // See the identical comment in `from_config_with_ca`.
+        let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
+            Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
+                resolved.dir().to_path_buf(),
+            )?)),
+            None => None,
+        };
+
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(tls_config)),
+            context: MitmProxyContext {
+                routes: Arc::new(
+                    config
+                        .routes
+                        .into_iter()
+                        .map(|(host, route)| (normalize_host(&host), route))
+                        .collect(),
+                ),
+                http_client,
+                capture_tx: config.capture_tx,
+                event_tx: config.event_tx,
+                request_shield_runtime: config.request_shield_runtime,
+                response_rehydrator: config.response_rehydrator,
+                telemetry: config.telemetry,
+                shield_event_tx: config.shield_event_tx,
+                pattern_event_tx: config.pattern_event_tx,
+                expected_tools: Arc::new(Mutex::new(HashMap::new())),
+                completed_tools: Arc::new(Mutex::new(HashSet::new())),
+                consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
+                allowlist: config.allowlist,
+                plaintext_recorder,
+                credential_broker: config.credential_broker,
+                request_record_tee: config.request_record_tee,
+                cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
+                account_cache: config.account_cache,
+                notification_injector: config.notification_injector,
+                recorded_notes: None,
+                monitor_bootstrap: config.monitor_bootstrap,
+                pin_upstream_origin: false,
+                tunnel_host: None,
+                upstream_hooks: None,
+                collection_mode: config.collection_mode,
+                overload_policy: crate::overload::OverloadPolicy::default(),
+                monitors: crate::traffic_capture::ExchangeMonitors::default(),
             },
         })
     }
@@ -832,6 +989,17 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.context.overload_policy = policy;
+        self
+    }
+
+    /// Observe every exchange of this listener with `monitors` (the AHR
+    /// traffic capture, HD-AREQ5, and the session-silence watch, HD-AREQ2).
+    #[must_use]
+    pub(crate) fn with_exchange_monitors(
+        mut self,
+        monitors: crate::traffic_capture::ExchangeMonitors,
+    ) -> Self {
+        self.context.monitors = monitors;
         self
     }
 
@@ -932,6 +1100,25 @@ impl TlsMitmProxy {
         })
     }
 
+    /// [`Self::bind_with_ca`], but resolving the leaf certificate per
+    /// connection among several CAs instead of signing every routed host
+    /// under one (decision Q113, "per-host CA selection"; see
+    /// [`MitmInterceptor::from_config_with_cas`]).
+    pub async fn bind_with_cas(config: TlsMitmConfig, cas: &[(String, String)]) -> Result<Self> {
+        let listen_addr = config.listen_addr;
+        let task_tracker = config.task_tracker.clone();
+        let interceptor = MitmInterceptor::from_config_with_cas(config, cas)?;
+        let listener = TcpListener::bind(listen_addr)
+            .await
+            .with_context(|| format!("bind MITM listener {}", listen_addr))?;
+
+        Ok(Self {
+            listener,
+            interceptor,
+            task_tracker,
+        })
+    }
+
     /// Return the actual local address. This is useful when binding port 0.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.listener.local_addr()?)
@@ -955,6 +1142,20 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.interceptor = self.interceptor.with_overload_policy(policy);
+        self
+    }
+
+    /// Observe every exchange of this listener: publish it, redacted, as LLM
+    /// traffic for the session's AHR file (`specs/Halt-Discovery.md` § "LLM
+    /// traffic capture in AHR"), and/or watch the session for silence
+    /// (§ "Session silence detection"). Both need the notification socket's
+    /// event channel; without one there is nobody to publish to.
+    #[must_use]
+    pub fn with_exchange_monitors(
+        mut self,
+        monitors: crate::traffic_capture::ExchangeMonitors,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_exchange_monitors(monitors);
         self
     }
 
@@ -1216,6 +1417,7 @@ struct MitmProxyContext {
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
     request_shield_runtime: Option<Arc<RequestShieldRuntime>>,
     response_rehydrator: Option<Arc<ResponseRehydrator>>,
+    telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
     shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     pattern_event_tx: Option<broadcast::Sender<PatternDetectionEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
@@ -1257,6 +1459,12 @@ struct MitmProxyContext {
     /// ([`crate::overload`]; `specs/Halt-Discovery.md` § "Provider overload
     /// absorption").
     overload_policy: crate::overload::OverloadPolicy,
+    /// What observes every exchange of this listener: the session's full LLM
+    /// traffic capture (HD-AREQ5, `[monitoring] record-llm-traffic-in-ahr`)
+    /// and the session-silence watch (HD-AREQ2,
+    /// `[anti_halting.proxy_silence]`). Two independent opt-ins, so the
+    /// monitors may hold either, both or neither.
+    monitors: crate::traffic_capture::ExchangeMonitors,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -1288,6 +1496,22 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         None
     }
 
+    /// Observe a request the agent sent, once per request (HTTP/1.1, each
+    /// HTTP/2 stream, a WebSocket upgrade), before anything is looked up or
+    /// forwarded: never for an attempt the proxy itself sends again (a
+    /// replay, a detour, an overload retry), which carries the agent's
+    /// headers as they were before. The remote proxy checks here whether a
+    /// switched session adopted its new login
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Sequence,
+    /// step 4). The default observes nothing.
+    fn observe_agent_request(
+        &self,
+        _origin_host: &str,
+        _headers: &[(String, String)],
+        _body: &[u8],
+    ) {
+    }
+
     /// Answer a request without sending anything upstream: `Some(answer)` is
     /// written to the agent as the response and nothing is forwarded; `None`
     /// forwards the request as usual. Called once the whole request body has
@@ -1316,27 +1540,45 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         headers: &'a [(String, String)],
     ) -> futures::future::BoxFuture<'a, std::result::Result<UpstreamHeaders, UpstreamRefusal>>;
 
+    /// The headers for one replay of a request on the account `detour`
+    /// instead of the connection's own, after
+    /// [`UpstreamRequestHooks::replay_decision`] answered
+    /// [`ReplayDecision::Detour`]. Only hooks that answer `Detour` need it;
+    /// the default looks the connection's headers up as usual.
+    fn rewrite_upstream_headers_on_detour<'a>(
+        &'a self,
+        origin_host: &'a str,
+        headers: &'a [(String, String)],
+        _detour: &'a str,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<UpstreamHeaders, UpstreamRefusal>> {
+        self.rewrite_upstream_headers(origin_host, headers)
+    }
+
     /// Observe the status of the upstream answer to a request whose headers
-    /// came from [`UpstreamRequestHooks::rewrite_upstream_headers`]
-    /// (`credential_generation` as it returned). Awaited before the answer
+    /// came from [`UpstreamRequestHooks::rewrite_upstream_headers`] (or, on
+    /// a detour, [`UpstreamRequestHooks::rewrite_upstream_headers_on_detour`]);
+    /// `attempt` says which credential version and account it carried and
+    /// whether the answer can still be replayed. Awaited before the answer
     /// is passed on, so work it does (a held login's refresh after a `401`)
     /// is finished before the agent can retry. The answer itself is passed
-    /// on unchanged; the request is never replayed.
+    /// on unchanged.
     fn observe_upstream_status<'a>(
         &'a self,
         origin_host: &'a str,
         status: u16,
-        credential_generation: Option<u64>,
+        attempt: UpstreamAttempt<'a>,
     ) -> futures::future::BoxFuture<'a, ()>;
 
     /// Observe the status and headers of every upstream answer, a replayed
     /// one's included (the remote proxy's limit book reads the limit
-    /// headers here). Must not block.
+    /// headers here). `detour` is the account a detoured attempt was sent
+    /// on. Must not block.
     fn observe_upstream_response(
         &self,
         _origin_host: &str,
         _status: u16,
         _headers: &[(String, String)],
+        _detour: Option<&str>,
     ) {
     }
 
@@ -1350,7 +1592,8 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Decide on an upstream fault answer before anything of it reaches the
     /// agent: replay the request (after a wait, with headers looked up
     /// again through [`UpstreamRequestHooks::rewrite_upstream_headers`]) or
-    /// pass the answer on. `body` is the answer's whole body; `history` is
+    /// pass the answer on. `body` is the answer's whole body, decoded from its
+    /// `Content-Encoding` (empty when it does not decode; decision Q116); `history` is
     /// what this request's earlier attempts did, and the hooks note in it
     /// what they must remember across them (the remote proxy: the accounts
     /// that answered a fault). The remote proxy's runtime switching and
@@ -1367,8 +1610,26 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         Box::pin(async { ReplayDecision::PassOn })
     }
 
-    /// Observe one finished exchange (for per-capture-session logs).
-    fn record_exchange(&self, capture: &MitmCapture);
+    /// Observe one finished exchange (for per-capture-session logs). `detour`
+    /// is the account its last attempt was sent on when that was a detour
+    /// ([`ReplayDecision::Detour`]), not the connection's own account.
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>);
+
+    /// Observe one finished inference exchange with its bodies, for its usage
+    /// record (`specs/LLM-Request-Capture.md` LRC-AREQ1): the remote proxy
+    /// emits a record with no body for each request of a capture session.
+    /// `response_body` is the response's summary (its head and its end,
+    /// where the usage events are). Called after
+    /// [`UpstreamRequestHooks::record_exchange`]; must not block. The default
+    /// records nothing.
+    fn record_usage(
+        &self,
+        _capture: &MitmCapture,
+        _request_body: &[u8],
+        _response_body: &[u8],
+        _detour: Option<&str>,
+    ) {
+    }
 }
 
 /// What one request's attempts so far did, for
@@ -1384,6 +1645,29 @@ pub(crate) struct ReplayHistory {
     /// remote proxy notes the account each fault came from, so that one
     /// request tries every account at most once (decision Q94).
     pub(crate) tried: Vec<String>,
+    /// The account the latest attempt was sent on when it was a detour
+    /// ([`ReplayDecision::Detour`]), not the connection's own; `None` for the
+    /// connection's account.
+    pub(crate) detour: Option<String>,
+    /// The request's retry fingerprint
+    /// (`ah_credentials::switch_shim::retry_fingerprint`), set before the
+    /// first replay decision: the remote proxy recognises by it the agent's
+    /// retry of a request that M1′'s credential error answered.
+    pub(crate) request_fingerprint: Option<String>,
+}
+
+/// What an upstream attempt carried, for
+/// [`UpstreamRequestHooks::observe_upstream_status`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UpstreamAttempt<'a> {
+    /// Which version of a refreshed credential the headers carried.
+    pub(crate) credential_generation: Option<u64>,
+    /// The account of a detoured attempt ([`ReplayHistory::detour`]).
+    pub(crate) detour: Option<&'a str>,
+    /// Whether a fault answer to it goes to
+    /// [`UpstreamRequestHooks::replay_decision`] (an HTTP request), or is
+    /// final (a WebSocket upgrade).
+    pub(crate) replayable: bool,
 }
 
 impl ReplayHistory {
@@ -1410,6 +1694,87 @@ pub(crate) enum ReplayDecision {
         /// How long to wait first.
         after: std::time::Duration,
     },
+    /// Send the request again at once on another account, for this request
+    /// only: the connection's (and its session's) account is unchanged. The
+    /// remote proxy detours a request whose account answered a `401` but is
+    /// not (yet) unhealthy (decision Q95).
+    Detour {
+        /// The account to send it on.
+        account: String,
+    },
+    /// Answer the agent with this instead of the upstream answer, which is
+    /// dropped: the credential-switch coordinator's M1 or M1′ answer, a
+    /// retryable error or the `401` after the agent's native login was
+    /// rewritten (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sequence). It is returned as is: it is not an upstream status, so
+    /// no hook observes it (the `401` of M1′ is never evidence about an
+    /// account's health, decision Q95).
+    Answer(LocalAnswer),
+}
+
+/// A complete answer [`ReplayDecision::Answer`] gives the agent: its status,
+/// `content-type` and body, and no other header (so no `Retry-After`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalAnswer {
+    /// The HTTP status.
+    pub(crate) status: u16,
+    /// The `content-type`.
+    pub(crate) content_type: &'static str,
+    /// The body.
+    pub(crate) body: Vec<u8>,
+}
+
+impl LocalAnswer {
+    /// The answer as a response to pass on.
+    fn into_response(self) -> Result<reqwest::Response> {
+        let mut built = http::Response::new(reqwest::Body::from(self.body));
+        *built.status_mut() = http::StatusCode::from_u16(self.status)
+            .with_context(|| format!("local answer status {}", self.status))?;
+        built.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(self.content_type),
+        );
+        Ok(reqwest::Response::from(built))
+    }
+}
+
+#[cfg(test)]
+mod local_answer_tests {
+    use super::*;
+
+    /// The M1 answer reaches the agent exactly: its status, its body and a
+    /// JSON content type, and no `Retry-After` (the agent's own back-off
+    /// decides when it retries).
+    #[tokio::test]
+    async fn a_local_answer_is_passed_on_as_built() {
+        let response = LocalAnswer {
+            status: 503,
+            content_type: "application/json",
+            body: br#"{"error":{"code":"server_unavailable"}}"#.to_vec(),
+        }
+        .into_response()
+        .expect("response");
+        assert_eq!(response.status().as_u16(), 503);
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE).map(HeaderValue::as_bytes),
+            Some(&b"application/json"[..])
+        );
+        assert!(response.headers().get(http::header::RETRY_AFTER).is_none());
+        assert_eq!(response.headers().len(), 1);
+        assert_eq!(
+            response.text().await.expect("body"),
+            r#"{"error":{"code":"server_unavailable"}}"#
+        );
+        assert!(
+            LocalAnswer {
+                status: 42,
+                content_type: "application/json",
+                body: Vec::new(),
+            }
+            .into_response()
+            .is_err()
+        );
+    }
 }
 
 /// The changes [`ReplayDecision::PassOnRewritten`] makes to an upstream
@@ -1418,9 +1783,10 @@ pub(crate) enum ReplayDecision {
 pub(crate) struct PassOnRewrite {
     /// Headers set on the answer, each replacing every header of its name.
     pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
-    /// The answer's new body, when it changes. The agent's framing is not
-    /// affected: an upstream `content-length` is never forwarded
-    /// (`should_forward_response_header`).
+    /// The answer's new body, when it changes, written from the fault body's
+    /// decoded content: it is passed on without the provider's
+    /// `content-encoding`. The agent's framing is not affected: an upstream
+    /// `content-length` is never forwarded (`should_forward_response_header`).
     pub(crate) body: Option<Vec<u8>>,
 }
 
@@ -1437,6 +1803,10 @@ impl PassOnRewrite {
         *rebuilt.status_mut() = response.status();
         *rebuilt.version_mut() = response.version();
         *rebuilt.headers_mut() = response.headers().clone();
+        // The new body is written from the fault body's decoded content
+        // ([`fault_body_content`]), so it is sent without the provider's
+        // coding (decision Q116).
+        rebuilt.headers_mut().remove(http::header::CONTENT_ENCODING);
         reqwest::Response::from(rebuilt)
     }
 }
@@ -1452,6 +1822,10 @@ enum UpstreamSend {
         response: reqwest::Response,
         forwarded_headers: Vec<(String, String)>,
         active_credential: Option<ActiveAccountCredential>,
+        /// The account a detoured last attempt was sent on
+        /// ([`ReplayDecision::Detour`]), not the connection's own: the
+        /// exchange is logged against it.
+        detour: Option<String>,
     },
     /// A replay's header rewrite refused the request.
     Refused(UpstreamRefusal),
@@ -1488,23 +1862,40 @@ async fn send_upstream_with_replays(
         }
         let response = builder.send().await.context(what)?;
         let status = response.status().as_u16();
-        observe_upstream_status(context, origin_host, status, credential_generation).await;
+        observe_upstream_status(
+            context,
+            origin_host,
+            status,
+            UpstreamAttempt {
+                credential_generation,
+                detour: history.detour.as_deref(),
+                replayable: true,
+            },
+        )
+        .await;
         let Some(hooks) = &context.upstream_hooks else {
             return Ok(UpstreamSend::Response {
                 response,
                 forwarded_headers,
                 active_credential,
+                detour: history.detour.clone(),
             });
         };
         let answer_headers: Vec<(String, String)> = header_pairs(response.headers())
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        hooks.observe_upstream_response(origin_host, status, &answer_headers);
+        hooks.observe_upstream_response(
+            origin_host,
+            status,
+            &answer_headers,
+            history.detour.as_deref(),
+        );
         if !hooks.replays_on(status) {
             return Ok(UpstreamSend::Response {
                 response,
                 forwarded_headers,
                 active_credential,
+                detour: history.detour.clone(),
             });
         }
         // The whole fault body is read before the decision, so nothing of an
@@ -1513,19 +1904,25 @@ async fn send_upstream_with_replays(
         let (response, body) = buffer_fault_body(response).await?;
         let decision = match &body {
             Some(body) => {
+                if history.request_fingerprint.is_none() {
+                    history.request_fingerprint =
+                        Some(ah_credentials::switch_shim::retry_fingerprint(request_body));
+                }
                 hooks
                     .replay_decision(origin_host, status, &answer_headers, body, &mut history)
                     .await
             }
             None => ReplayDecision::PassOn,
         };
-        let after = match decision {
-            ReplayDecision::Replay { after } => after,
+        let (after, detour) = match decision {
+            ReplayDecision::Replay { after } => (after, None),
+            ReplayDecision::Detour { account } => (std::time::Duration::ZERO, Some(account)),
             ReplayDecision::PassOn => {
                 return Ok(UpstreamSend::Response {
                     response,
                     forwarded_headers,
                     active_credential,
+                    detour: history.detour.clone(),
                 });
             }
             ReplayDecision::PassOnRewritten(rewrite) => {
@@ -1534,6 +1931,16 @@ async fn send_upstream_with_replays(
                     response,
                     forwarded_headers,
                     active_credential,
+                    detour: history.detour.clone(),
+                });
+            }
+            ReplayDecision::Answer(answer) => {
+                drop(response);
+                return Ok(UpstreamSend::Response {
+                    response: answer.into_response()?,
+                    forwarded_headers,
+                    active_credential,
+                    detour: history.detour.clone(),
                 });
             }
         };
@@ -1541,7 +1948,15 @@ async fn send_upstream_with_replays(
         tokio::time::sleep(after).await;
         history.held = history.held.saturating_add(after);
         history.replays = history.replays.saturating_add(1);
-        current = match forwarded_request_headers(context, origin_host, agent_headers).await {
+        history.detour = detour;
+        current = match forwarded_request_headers_on(
+            context,
+            origin_host,
+            agent_headers,
+            history.detour.as_deref(),
+        )
+        .await
+        {
             Ok(rewritten) => rewritten,
             Err(refusal) => return Ok(UpstreamSend::Refused(refusal)),
         };
@@ -1549,9 +1964,17 @@ async fn send_upstream_with_replays(
 }
 
 /// Read a fault answer's body, up to [`MAX_REPLAY_INSPECTED_BODY_BYTES`],
-/// and return an equivalent response to pass on with it. `None` for the
-/// body when it is larger: the returned response then streams the part
-/// read followed by the rest.
+/// and return an equivalent response to pass on with it: the same status,
+/// headers and (still encoded) bytes the HTTP client received (the
+/// provider's own, except a `gzip` body, which `reqwest` already decoded). `None` for the body
+/// when it is larger: the returned response then streams the part read
+/// followed by the rest.
+///
+/// The body returned is the one to classify: its content decoded from the
+/// answer's `Content-Encoding` ([`fault_body_content`]), because the agent's
+/// `Accept-Encoding` was forwarded upstream and the provider answers errors
+/// compressed (`specs/Remote-LLM-Proxy-Account-Selection.md` § Fault bodies
+/// are read decoded, decision Q116).
 async fn buffer_fault_body(
     response: reqwest::Response,
 ) -> Result<(reqwest::Response, Option<Vec<u8>>)> {
@@ -1578,7 +2001,43 @@ async fn buffer_fault_body(
             return Ok((rebuild(reqwest::Body::wrap_stream(rest)), None));
         }
     }
-    Ok((rebuild(reqwest::Body::from(body.clone())), Some(body)))
+    let content = fault_body_content(&headers, &body);
+    Ok((rebuild(reqwest::Body::from(body)), Some(content)))
+}
+
+/// The content of a buffered fault body `raw`, decoded from every coding
+/// its `Content-Encoding` headers name (several header lines form one list,
+/// RFC 9110 § 5.3) through [`crate::content_coding::decode_content_coding`],
+/// to at most [`MAX_REPLAY_INSPECTED_BODY_BYTES`].
+///
+/// A body that does not decode (an unknown coding, a corrupt stream) or
+/// decodes past the bound matches no classification rule: its content
+/// is empty, so only the answer's status and headers inform the decision,
+/// and the answer itself is still passed on unchanged (decision Q116).
+fn fault_body_content(headers: &http::HeaderMap, raw: &[u8]) -> Vec<u8> {
+    let codings: Vec<&str> = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        // A value that is not text names no coding the proxy knows: it is
+        // kept in the list as one, so the body is not read as identity.
+        .map(|value| value.to_str().unwrap_or("?"))
+        .collect();
+    let content_encoding = (!codings.is_empty()).then(|| codings.join(","));
+    match crate::content_coding::decode_content_coding(
+        content_encoding.as_deref(),
+        raw,
+        MAX_REPLAY_INSPECTED_BODY_BYTES,
+    ) {
+        Some(content) => content.into_owned(),
+        None => {
+            tracing::debug!(
+                content_encoding = content_encoding.as_deref().unwrap_or("identity"),
+                encoded_bytes = raw.len(),
+                "a fault body could not be decoded within the inspection bound; it is classified as unrecognised"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Whether a request is an OpenAI Responses inference call (`POST
@@ -1598,6 +2057,9 @@ struct MitmOverloadOutcome {
     retries: u32,
     /// Time spent waiting between them.
     waited: std::time::Duration,
+    /// Each of those waits as a wall-clock interval: the exchange's
+    /// `ah.proxy.rate_limit_wait` child spans.
+    waits: Vec<crate::metrics::WaitInterval>,
     /// The overload was handed to the agent at the end of the budget: it
     /// reached the agent, so nothing of this request was a prevented halt.
     handed_off: bool,
@@ -1685,6 +2147,7 @@ async fn send_upstream_absorbing_overload(
             response,
             forwarded_headers,
             active_credential,
+            detour,
         } = sent
         else {
             return Ok((sent, outcome));
@@ -1703,6 +2166,7 @@ async fn send_upstream_absorbing_overload(
                         response,
                         forwarded_headers,
                         active_credential,
+                        detour,
                     },
                     outcome,
                 ));
@@ -1714,6 +2178,7 @@ async fn send_upstream_absorbing_overload(
                         response,
                         forwarded_headers,
                         active_credential,
+                        detour,
                     },
                     outcome,
                 ));
@@ -1727,6 +2192,10 @@ async fn send_upstream_absorbing_overload(
             cumulative_wait_ms = retry.waited().as_millis(),
             "Provider overloaded (server_is_overloaded); holding the request and retrying"
         );
+        outcome.waits.push(crate::metrics::WaitInterval::starting_now(
+            crate::metrics::WaitPhase::RateLimit,
+            wait,
+        ));
         tokio::time::sleep(wait).await;
         outcome.retries += 1;
         outcome.waited = outcome.waited.saturating_add(wait);
@@ -1787,6 +2256,9 @@ async fn inspect_responses_answer(
         let mut headers = response.headers().clone();
         headers.insert(http::header::RETRY_AFTER, HeaderValue::from(secs));
         headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        // The hand-off body is written from the decoded content, so it goes
+        // out without the provider's coding (decision Q116).
+        headers.remove(http::header::CONTENT_ENCODING);
         let mut handed = http::Response::new(reqwest::Body::from(body));
         *handed.status_mut() = response.status();
         *handed.version_mut() = response.version();
@@ -2100,6 +2572,18 @@ async fn forwarded_request_headers(
     origin_host: &str,
     headers: &[(String, String)],
 ) -> std::result::Result<(RewrittenHeaders, Option<u64>), UpstreamRefusal> {
+    forwarded_request_headers_on(context, origin_host, headers, None).await
+}
+
+/// [`forwarded_request_headers`] for an attempt sent on the account
+/// `detour` instead of the connection's own ([`ReplayDecision::Detour`]),
+/// when given.
+async fn forwarded_request_headers_on(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    headers: &[(String, String)],
+    detour: Option<&str>,
+) -> std::result::Result<(RewrittenHeaders, Option<u64>), UpstreamRefusal> {
     // Collection mode (AL19) runs an agent only so that Agent Harbor can read
     // its usage screen: a passive read, which must never opt the account in
     // to a provider feature. The Codex TUI's `/status` asks with Luna
@@ -2120,10 +2604,14 @@ async fn forwarded_request_headers(
         headers
     };
     match &context.upstream_hooks {
-        Some(hooks) => hooks
-            .rewrite_upstream_headers(origin_host, headers)
-            .await
-            .map(|rewritten| ((rewritten.headers, None), rewritten.credential_generation)),
+        Some(hooks) => match detour {
+            Some(account) => {
+                hooks.rewrite_upstream_headers_on_detour(origin_host, headers, account)
+            }
+            None => hooks.rewrite_upstream_headers(origin_host, headers),
+        }
+        .await
+        .map(|rewritten| ((rewritten.headers, None), rewritten.credential_generation)),
         None => context
             .account_cache
             .rewrite(headers)
@@ -2138,21 +2626,82 @@ async fn observe_upstream_status(
     context: &MitmProxyContext,
     origin_host: &str,
     status: u16,
-    credential_generation: Option<u64>,
+    attempt: UpstreamAttempt<'_>,
 ) {
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.observe_upstream_status(origin_host, status, credential_generation).await;
+        hooks.observe_upstream_status(origin_host, status, attempt).await;
+    }
+}
+
+/// Open the observation of one exchange — the AHR traffic capture (HD-AREQ5)
+/// and the session-silence watch (HD-AREQ2) — when either is on for this
+/// session and a recorder can be told. `body` is the request as it goes
+/// upstream, after the proxy's own request stages (a shielded body is
+/// captured shielded).
+#[allow(clippy::too_many_arguments)]
+fn begin_traffic_exchange(
+    context: &MitmProxyContext,
+    transport: crate::traffic_capture::TrafficTransport,
+    method: &str,
+    host: &str,
+    path: &str,
+    inference: bool,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<crate::traffic_capture::ObservedExchange> {
+    let tx = context.event_tx.as_ref()?;
+    context.monitors.begin(
+        tx,
+        crate::traffic_capture::ExchangeStart {
+            transport,
+            method,
+            host,
+            path,
+            inference,
+            request_headers: headers.to_vec(),
+            request_body: body.to_vec(),
+        },
+    )
+}
+
+/// The response head of a reqwest response, for the traffic capture.
+fn traffic_response_head(
+    traffic: &mut Option<crate::traffic_capture::ObservedExchange>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) {
+    if let Some(traffic) = traffic.as_mut() {
+        traffic.set_response_head(status.as_u16(), header_pairs(headers));
     }
 }
 
 /// Hand a finished exchange to the capture channel and to the connection's
-/// upstream hooks.
-fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture) {
+/// upstream hooks; `detour` is the account a detoured last attempt was
+/// sent on ([`ReplayDecision::Detour`]), which the hooks log it against.
+fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture, detour: Option<&str>) {
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.record_exchange(capture);
+        hooks.record_exchange(capture, detour);
+    }
+}
+
+/// Hand a finished inference exchange to the connection's upstream hooks for
+/// its usage record (LRC-AREQ1); nothing for any other request.
+fn publish_usage(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+    detour: Option<&str>,
+) {
+    if !inference_endpoint {
+        return;
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.record_usage(capture, request_body, response_body, detour);
     }
 }
 
@@ -2166,6 +2715,120 @@ fn request_host_matches_tunnel(context: &MitmProxyContext, origin_host: &str) ->
         .tunnel_host
         .as_deref()
         .is_none_or(|tunnel_host| tunnel_host == origin_host)
+}
+
+/// A TLS certificate resolver that picks its answer by the ClientHello's
+/// SNI, among certified keys already bound to the host sets their own CAs
+/// permit (decision Q113, "per-host CA selection").
+///
+/// [`Self::resolve`] returns `None` — aborting the handshake — for an SNI
+/// matching no entry, so a host none of the configured CAs permits fails
+/// closed rather than falling through to any of them.
+struct MultiCaCertResolver {
+    /// `(hosts this entry's CA permits, its certified leaf key)`, in the
+    /// priority order [`multi_ca_server_config`] built them in.
+    entries: Vec<(HashSet<String>, Arc<CertifiedKey>)>,
+}
+
+impl std::fmt::Debug for MultiCaCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiCaCertResolver")
+            .field(
+                "hosts",
+                &self.entries.iter().map(|(hosts, _)| hosts).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl ResolvesServerCert for MultiCaCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let host = normalize_host(client_hello.server_name()?);
+        self.entries
+            .iter()
+            .find(|(hosts, _)| hosts.contains(&host))
+            .map(|(_, key)| Arc::clone(key))
+    }
+}
+
+/// Build a TLS server config that resolves its leaf certificate per
+/// connection by SNI among `cas`, instead of signing one certificate for
+/// every one of `subject_names` under a single CA (decision Q113, "per-host
+/// CA selection"; `specs/Remote-LLM-Proxy-Trust.md` § Per-host CA
+/// selection).
+///
+/// `cas` is `(cert_pem, key_pem)`, highest priority first. For each one this
+/// reads its own name-constraints extension ([`crate::remote::ca::inspect`])
+/// and issues a leaf naming exactly the subset of `subject_names` it
+/// permits and no earlier entry already claimed — so the first CA in order
+/// that permits a host signs for it, exactly like
+/// [`crate::remote::state::dns_name_permitted`] is used elsewhere to pick a
+/// CA for a host. A CA that permits none of `subject_names` contributes no
+/// certificate. A `subject_names` entry no `cas` permits gets no certificate
+/// from this config at all: [`MultiCaCertResolver::resolve`] then returns
+/// `None` for it and the handshake fails closed — never falling back to an
+/// unconstrained or wider CA. A caller that wants a catch-all adds it to
+/// `cas` explicitly, as the last entry.
+fn multi_ca_server_config(
+    subject_names: &[String],
+    cas: &[(String, String)],
+    enable_http2: bool,
+) -> Result<ServerConfig> {
+    if cas.is_empty() {
+        bail!("multi-CA MITM requires at least one CA");
+    }
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut entries: Vec<(HashSet<String>, Arc<CertifiedKey>)> = Vec::new();
+    for (cert_pem, key_pem) in cas {
+        let inspected = crate::remote::ca::inspect(cert_pem).context("inspect MITM CA")?;
+        let constraints = inspected
+            .name_constraints
+            .as_ref()
+            .map(|extension| extension.constraints.clone())
+            .unwrap_or_default();
+        let hosts: Vec<String> = subject_names
+            .iter()
+            .filter(|host| {
+                !covered.contains(*host)
+                    && crate::remote::state::dns_name_permitted(&constraints, host)
+            })
+            .cloned()
+            .collect();
+        if hosts.is_empty() {
+            continue;
+        }
+        let leaf = issue_server_certificate(cert_pem, key_pem, &hosts)
+            .context("issue MITM listener certificate")?;
+        let ca_der = first_pem_cert_der(cert_pem).context("decode CA cert PEM")?;
+        let certified_key = CertifiedKey::from_der(
+            vec![
+                CertificateDer::from(leaf.cert_der),
+                CertificateDer::from(ca_der),
+            ],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+            &provider,
+        )
+        .context("build MITM leaf certified key")?;
+        covered.extend(hosts.iter().cloned());
+        entries.push((hosts.into_iter().collect(), Arc::new(certified_key)));
+    }
+    if entries.is_empty() {
+        bail!("none of the configured CAs permit any routed host");
+    }
+
+    let mut tls_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .context("configure MITM TLS protocol versions")?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(MultiCaCertResolver { entries }));
+    // Same ALPN policy as the single-CA config.
+    tls_config.alpn_protocols = if enable_http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Ok(tls_config)
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -2267,6 +2930,7 @@ where
         return Ok(());
     }
     if let Some(hooks) = &context.upstream_hooks {
+        hooks.observe_agent_request(&origin_host, &request.headers, &request.body);
         if let Some(answer) = hooks
             .answer_locally(
                 &origin_host,
@@ -2344,6 +3008,16 @@ where
         }
     };
 
+    // OpenTelemetry (M1): the exchange's LLM span, started on the shielded body.
+    let (otel_span, mut content_tap) = start_mitm_llm_span(
+        &context,
+        inference_endpoint,
+        &request.headers,
+        &request.method,
+        &request.target,
+        &request_body,
+    );
+
     // RAR1: present the active account's credential material in place of the
     // agent's account-bound headers. A rewrite that cannot be applied (an
     // active-account file naming an unknown profile) fails the request closed
@@ -2356,6 +3030,17 @@ where
                 return Ok(());
             }
         };
+    // HD-AREQ5: the exchange as the agent made it, for the session's AHR file.
+    let mut traffic = begin_traffic_exchange(
+        &context,
+        crate::traffic_capture::TrafficTransport::Http,
+        &request.method,
+        &origin_host,
+        &request.target,
+        inference_endpoint,
+        &request.headers,
+        &request_body,
+    );
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
@@ -2415,12 +3100,13 @@ where
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
-    let (response, forwarded_headers, active_credential) = match sent {
+    let (response, forwarded_headers, active_credential, detour) = match sent {
         UpstreamSend::Response {
             response,
             forwarded_headers,
             active_credential,
-        } => (response, forwarded_headers, active_credential),
+            detour,
+        } => (response, forwarded_headers, active_credential, detour),
         UpstreamSend::Refused(refusal) => {
             refusal.write_http11(stream).await?;
             return Ok(());
@@ -2447,6 +3133,7 @@ where
         ),
         None => None,
     };
+    traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
     let (response_body_bytes, response_summary) = write_http11_upstream_response_stream(
         stream,
@@ -2454,12 +3141,14 @@ where
         &headers,
         response,
         plaintext_response_body.as_mut(),
+        traffic.as_mut(),
         note_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         context.allowlist.as_ref().filter(|_| inference_endpoint),
         &context,
         &origin_host,
+        content_tap.as_mut(),
     )
     .await?;
     let latency_ms = request_started.elapsed().as_millis() as u64;
@@ -2480,7 +3169,20 @@ where
             credential_wait_ms: 0,
             rate_limit_wait_ms: overload.waited.as_millis() as u64,
         },
+        usage_headers: UsageHeaders::keep(&request.headers, &owned_header_pairs(&headers)),
     };
+    finish_mitm_llm_span(
+        &context,
+        otel_span,
+        content_tap,
+        MitmSpanExchange {
+            capture: &capture,
+            request_body: &request_body,
+            response_body: &response_summary,
+            waits: &overload.waits,
+            active_credential: active_credential.as_ref(),
+        },
+    );
     emit_overload_absorbed(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
@@ -2490,7 +3192,15 @@ where
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture);
+    publish_capture(&context, &capture, detour.as_deref());
+    publish_usage(
+        &context,
+        inference_endpoint,
+        &capture,
+        &request_body,
+        &response_summary,
+        detour.as_deref(),
+    );
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -2501,6 +3211,9 @@ where
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
+            traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -2524,6 +3237,9 @@ where
         &capture.origin_host,
         &request_body,
     );
+    if let Some(traffic) = traffic {
+        traffic.complete();
+    }
 
     Ok(())
 }
@@ -2629,6 +3345,7 @@ async fn handle_h2_request(
             .context("release h2 flow-control window")?;
     }
     if let Some(hooks) = &context.upstream_hooks {
+        hooks.observe_agent_request(&origin_host, &request_headers, &request_body);
         if let Some(answer) = hooks
             .answer_locally(
                 &origin_host,
@@ -2689,6 +3406,16 @@ async fn handle_h2_request(
         }
     };
 
+    // OpenTelemetry (M1): see the HTTP/1.1 path.
+    let (otel_span, mut content_tap) = start_mitm_llm_span(
+        &context,
+        inference_endpoint,
+        &request_headers,
+        &method,
+        target,
+        &request_body,
+    );
+
     // RAR1: see the HTTP/1.1 path.
     let first_headers =
         match forwarded_request_headers(&context, &origin_host, &request_headers).await {
@@ -2698,6 +3425,17 @@ async fn handle_h2_request(
                 return Ok(());
             }
         };
+    // HD-AREQ5: see the HTTP/1.1 path.
+    let mut traffic = begin_traffic_exchange(
+        &context,
+        crate::traffic_capture::TrafficTransport::Http,
+        &method,
+        &origin_host,
+        target,
+        inference_endpoint,
+        &request_headers,
+        &request_body,
+    );
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
@@ -2754,12 +3492,13 @@ async fn handle_h2_request(
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
-    let (response, forwarded_headers, active_credential) = match sent {
+    let (response, forwarded_headers, active_credential, detour) = match sent {
         UpstreamSend::Response {
             response,
             forwarded_headers,
             active_credential,
-        } => (response, forwarded_headers, active_credential),
+            detour,
+        } => (response, forwarded_headers, active_credential, detour),
         UpstreamSend::Refused(refusal) => {
             refusal.send_h2(&mut respond)?;
             return Ok(());
@@ -2795,17 +3534,20 @@ async fn handle_h2_request(
         ),
         None => None,
     };
+    traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
     let (response_body_bytes, response_summary) = send_h2_upstream_response_stream(
         &mut send_stream,
         response,
         plaintext_response_body.as_mut(),
+        traffic.as_mut(),
         note_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         context.allowlist.as_ref().filter(|_| inference_endpoint),
         &context,
         &origin_host,
+        content_tap.as_mut(),
     )
     .await?;
     let latency_ms = request_started.elapsed().as_millis() as u64;
@@ -2824,7 +3566,20 @@ async fn handle_h2_request(
             credential_wait_ms: 0,
             rate_limit_wait_ms: overload.waited.as_millis() as u64,
         },
+        usage_headers: UsageHeaders::keep(&request_headers, &owned_header_pairs(&headers)),
     };
+    finish_mitm_llm_span(
+        &context,
+        otel_span,
+        content_tap,
+        MitmSpanExchange {
+            capture: &capture,
+            request_body: &request_body,
+            response_body: &response_summary,
+            waits: &overload.waits,
+            active_credential: active_credential.as_ref(),
+        },
+    );
     emit_overload_absorbed(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
@@ -2834,7 +3589,15 @@ async fn handle_h2_request(
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture);
+    publish_capture(&context, &capture, detour.as_deref());
+    publish_usage(
+        &context,
+        inference_endpoint,
+        &capture,
+        &request_body,
+        &response_summary,
+        detour.as_deref(),
+    );
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -2845,6 +3608,9 @@ async fn handle_h2_request(
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
+            traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -2869,6 +3635,9 @@ async fn handle_h2_request(
         &capture.origin_host,
         &request_body,
     );
+    if let Some(traffic) = traffic {
+        traffic.complete();
+    }
 
     Ok(())
 }
@@ -2969,7 +3738,11 @@ where
                     &context,
                     &origin_host,
                     response.status().as_u16(),
-                    credential_generation,
+                    UpstreamAttempt {
+                        credential_generation,
+                        detour: None,
+                        replayable: false,
+                    },
                 )
                 .await;
             }
@@ -2980,7 +3753,11 @@ where
         &context,
         &origin_host,
         upstream_response.status().as_u16(),
-        credential_generation,
+        UpstreamAttempt {
+            credential_generation,
+            detour: None,
+            replayable: false,
+        },
     )
     .await;
     // Account Limits Dashboard AL2: a provider that answers over a WebSocket
@@ -3052,6 +3829,13 @@ where
     let mut ws_turn_create: Option<WsMessage> = None;
     let mut ws_absorbed: u32 = 0;
     let mut ws_waited = std::time::Duration::ZERO;
+    // HD-AREQ5: the turn in flight, captured as one exchange (its
+    // `response.create` and the server frames up to its terminal event).
+    let mut ws_traffic: Option<crate::traffic_capture::ObservedExchange> = None;
+    // OpenTelemetry: the `gen_ai.responses` span of the turn in flight,
+    // started at its `response.create` and finished at its
+    // `response.completed`.
+    let mut ws_otel: Option<WsTurnSpan> = None;
 
     'relay: loop {
         tokio::select! {
@@ -3068,9 +3852,16 @@ where
                         break;
                     }
                 };
-                write_websocket_plaintext_payload(&mut plaintext_request_body, &message)
-                    .await
-                    .context("write plaintext WebSocket request frame")?;
+                if let Err(error) =
+                    write_websocket_plaintext_payload(&mut plaintext_request_body, &message).await
+                {
+                    // The relay ends on this error: the turn in flight still
+                    // exports its span, unfinished.
+                    if let Some(turn) = ws_otel.take() {
+                        abandon_websocket_llm_span(&context, turn);
+                    }
+                    return Err(error.context("write plaintext WebSocket request frame"));
+                }
                 // Agent Notification Channel M5: fold delivered notes out of
                 // (and carry a continued response's note into) the request,
                 // and arm the note for its response.
@@ -3088,6 +3879,36 @@ where
                 );
                 if websocket_response_create(&message) {
                     latest_request_payload = websocket_payload_bytes(&message);
+                    // A turn the socket moved past without completing ends
+                    // its span unfinished.
+                    if let Some(turn) = ws_otel.take() {
+                        abandon_websocket_llm_span(&context, turn);
+                    }
+                    ws_otel = start_websocket_llm_span(
+                        &context,
+                        inference_endpoint,
+                        &request.headers,
+                        &latest_request_payload,
+                    );
+                    // A turn that never reached its terminal event is published
+                    // incomplete when the next one starts.
+                    drop(ws_traffic.take());
+                    ws_traffic = begin_traffic_exchange(
+                        &context,
+                        crate::traffic_capture::TrafficTransport::WebSocket,
+                        &request.method,
+                        &origin_host,
+                        &path,
+                        inference_endpoint,
+                        &request.headers,
+                        &latest_request_payload,
+                    );
+                    if let Some(traffic) = ws_traffic.as_mut() {
+                        traffic.set_response_head(
+                            reqwest::StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+                            std::iter::empty(),
+                        );
+                    }
                     if inference_endpoint {
                         ws_turn_create = Some(message.clone());
                         ws_hold_back.start_turn();
@@ -3170,6 +3991,12 @@ where
                                         wait_ms = wait.as_millis(),
                                         "Provider overloaded (server_is_overloaded) on the WebSocket; re-sending response.create"
                                     );
+                                    if let Some(turn) = ws_otel.as_mut() {
+                                        turn.waits.push(crate::metrics::WaitInterval::starting_now(
+                                            crate::metrics::WaitPhase::RateLimit,
+                                            wait,
+                                        ));
+                                    }
                                     tokio::time::sleep(wait).await;
                                     ws_absorbed += 1;
                                     ws_waited = ws_waited.saturating_add(wait);
@@ -3211,9 +4038,20 @@ where
                     );
                 }
                 for message in frames {
-                    write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
-                        .await
-                        .context("write plaintext WebSocket response frame")?;
+                    if let Some(traffic) = ws_traffic.as_mut() {
+                        traffic.push_response_frame(&websocket_payload_bytes(&message));
+                    }
+                    if let Err(error) =
+                        write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
+                            .await
+                    {
+                        // The relay ends on this error: the turn in flight
+                        // still exports its span, unfinished.
+                        if let Some(turn) = ws_otel.take() {
+                            abandon_websocket_llm_span(&context, turn);
+                        }
+                        return Err(error.context("write plaintext WebSocket response frame"));
+                    }
                     // Agent Notification Channel M5: the note's own messages go
                     // before the event its boundary precedes.
                     if let (Some(noter), Some(injector), Ok(text)) =
@@ -3259,6 +4097,18 @@ where
                             } else {
                                 &latest_request_payload
                             };
+                            if let Some(turn) = ws_otel.take() {
+                                finish_websocket_llm_span(
+                                    &context,
+                                    turn,
+                                    WsTurnExchange {
+                                        origin_host: &origin_host,
+                                        request_payload: turn_request,
+                                        completed_payload: &completed_payload,
+                                        active_credential: active_credential.as_ref(),
+                                    },
+                                );
+                            }
                             emit_websocket_llm_api_call(
                                 context.event_tx.as_ref(),
                                 &origin_host,
@@ -3269,6 +4119,9 @@ where
                                 turn_request,
                                 &completed_payload,
                                 Some(&context.cost_capture),
+                                ws_traffic
+                                    .as_ref()
+                                    .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
                             );
                             // One `response.completed` is one served turn: ledger
                             // it as a 200 exchange of this socket.
@@ -3285,6 +4138,7 @@ where
                                         request_body_bytes: turn_request.len(),
                                         response_body_bytes: completed_payload.len(),
                                         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
                                     },
                                     active: active_credential.as_ref(),
                                     forwarded_headers: &forwarded_headers,
@@ -3295,10 +4149,16 @@ where
                             );
                         }
                     }
+                    let turn_ended = ws_traffic.is_some() && websocket_turn_ended(&message);
                     let is_close = message.is_close();
                     if let Err(err) = downstream_ws.send(message).await {
                         tracing::debug!(error = %err, "downstream websocket write ended");
                         break 'relay;
+                    }
+                    if turn_ended {
+                        if let Some(traffic) = ws_traffic.take() {
+                            traffic.complete();
+                        }
                     }
                     if is_close {
                         break 'relay;
@@ -3308,6 +4168,11 @@ where
         }
     }
 
+    // A turn the socket closed on before it completed ends its span
+    // unfinished.
+    if let Some(turn) = ws_otel.take() {
+        abandon_websocket_llm_span(&context, turn);
+    }
     // Retries of a turn the socket closed on before it completed are not
     // published: the turn never succeeded, so no halt was prevented
     // (`specs/Prevented-Halts-Metric.md`, "retried transparently until
@@ -3330,8 +4195,9 @@ where
         // Long-lived WebSocket tunnel: no discrete request/response latency
         // window, so timing defaults to zero.
         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
     };
-    publish_capture(&context, &capture);
+    publish_capture(&context, &capture, None);
     Ok(())
 }
 
@@ -3418,6 +4284,9 @@ fn upstream_websocket_request(
 }
 
 fn should_forward_websocket_request_header(name: &str) -> bool {
+    if ah_otel::trace_context::is_trace_context_header(name) {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -3544,6 +4413,26 @@ fn emit_websocket_response_events(
     }
 }
 
+/// Whether `message` is the event a Responses WebSocket turn ends on: the
+/// turn's response completed, failed or was cut short, or the server sent an
+/// error. The traffic capture closes the turn's exchange on it.
+fn websocket_turn_ended(message: &WsMessage) -> bool {
+    websocket_payload_json(message)
+        .as_ref()
+        .and_then(|payload| payload.get("type"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|event_type| {
+            matches!(
+                event_type,
+                "response.completed"
+                    | "response.done"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "error"
+            )
+        })
+}
+
 fn websocket_response_completed(message: &WsMessage) -> bool {
     websocket_payload_json(message)
         .as_ref()
@@ -3563,6 +4452,7 @@ fn emit_websocket_llm_api_call(
     request_summary: &[u8],
     response_summary: &[u8],
     cost_capture: Option<&CostCapture>,
+    exchange_id: Option<&str>,
 ) {
     let Some(tx) = tx else {
         return;
@@ -3578,13 +4468,13 @@ fn emit_websocket_llm_api_call(
         // WebSocket summary emit: no discrete live-forward timing window here
         // (the exchange is a long-lived stream), so timing defaults to zero.
         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
     };
-    let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data_with(
-        &capture,
-        request_summary,
-        response_summary,
-        cost_capture,
-    )));
+    let mut call =
+        llm_api_call_data_with(&capture, request_summary, response_summary, cost_capture);
+    // HD-AREQ5: link the AHR `LlmRequest` to the captured turn.
+    call.exchange_id = exchange_id.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
+    let _ = tx.send(ExpectedEventRequest::LlmApiCall(call));
 }
 
 pub(crate) async fn read_http11_request<R>(reader: &mut R) -> Result<RawHttpRequest>
@@ -4106,6 +4996,13 @@ fn should_forward_request_header(name: &str) -> bool {
     if name.starts_with(':') {
         return false;
     }
+    // Trace context is internal: `ah-traceparent` parents the MITM's LLM span
+    // and no W3C trace id may reach the provider
+    // (`specs/OpenTelemetry-Observability-Export.md` § "Trace Context
+    // Isolation from Upstream LLM Providers").
+    if ah_otel::trace_context::is_trace_context_header(name) {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -4161,12 +5058,14 @@ async fn write_http11_upstream_response_stream<W>(
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
     context: &MitmProxyContext,
     session_id: &str,
+    content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
 ) -> Result<(usize, Vec<u8>)>
 where
     W: AsyncWrite + Unpin,
@@ -4195,7 +5094,8 @@ where
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
-    let mut transform = AgentFacingTransform::new(note_stage, rehydrator);
+    let mut transform =
+        AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     while let Some(chunk) = upstream_stream.next().await {
@@ -4213,6 +5113,9 @@ where
         if let Some(file) = plaintext_body.as_deref_mut() {
             file.write_all(&chunk).await?;
             file.flush().await?;
+        }
+        if let Some(traffic) = traffic.as_deref_mut() {
+            traffic.push_response_bytes(&chunk);
         }
         let outbound = transform.push(&chunk).await;
         if !outbound.is_empty() {
@@ -4245,17 +5148,20 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
     context: &MitmProxyContext,
     session_id: &str,
+    content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
 ) -> Result<(usize, Vec<u8>)> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
-    let mut transform = AgentFacingTransform::new(note_stage, rehydrator);
+    let mut transform =
+        AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     let mut saw_sse_terminal = false;
@@ -4294,6 +5200,9 @@ async fn send_h2_upstream_response_stream(
         if let Some(file) = plaintext_body.as_deref_mut() {
             file.write_all(&chunk).await?;
             file.flush().await?;
+        }
+        if let Some(traffic) = traffic.as_deref_mut() {
+            traffic.push_response_bytes(&chunk);
         }
         let outbound = transform.push(&chunk).await;
         let chunk_has_sse_terminal =
@@ -4360,6 +5269,236 @@ async fn send_h2_upstream_response_stream(
         );
     }
     Ok((response_body_bytes, response_summary.finish()))
+}
+
+/// OpenTelemetry (M1): start the LLM span of one inference exchange, and the
+/// pre-rehydration content tap when the session exports content.
+///
+/// `shielded_request_body` is the body **after** request shielding, so the
+/// prompt event carries placeholders, not secrets. A compressed body is not
+/// valid UTF-8 and contributes no prompt event. Nothing is started for a
+/// non-inference request or when telemetry is not configured.
+fn start_mitm_llm_span(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    headers: &[(String, String)],
+    method: &str,
+    target: &str,
+    shielded_request_body: &[u8],
+) -> (
+    Option<ah_otel::SpanRecord>,
+    Option<crate::secret_shielding::ResponseContentTap>,
+) {
+    let Some(telemetry) = context.telemetry.as_ref().filter(|_| inference_endpoint) else {
+        return (None, None);
+    };
+    let parent = telemetry.parent_for(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let operation = if is_responses_inference_request(method, target) {
+        "responses"
+    } else {
+        "chat"
+    };
+    let body = std::str::from_utf8(shielded_request_body).ok();
+    let model = body
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|json| json.get("model").and_then(|m| m.as_str()).map(str::to_string));
+    let mut span = telemetry.start_llm_span(parent.as_ref(), operation, model.as_deref());
+    let tap = if telemetry.wants_content() {
+        if let Some(text) = body {
+            telemetry.add_prompt(&mut span, text);
+        }
+        Some(crate::secret_shielding::ResponseContentTap::new(
+            crate::secret_shielding::DEFAULT_CONTENT_TAP_LIMIT,
+        ))
+    } else {
+        None
+    };
+    (Some(span), tap)
+}
+
+/// What [`finish_mitm_llm_span`] completes an exchange's LLM span from.
+struct MitmSpanExchange<'a> {
+    /// The exchange's capture record (path, host, status, latency).
+    capture: &'a MitmCapture,
+    /// The request body as relayed upstream (shielded).
+    request_body: &'a [u8],
+    /// The provider's response, as the bounded head-and-tail summary the
+    /// capture keeps (usage sits at the stream's start and end).
+    response_body: &'a [u8],
+    /// The overload holds absorbed inside the exchange.
+    waits: &'a [crate::metrics::WaitInterval],
+    /// The account profile whose credential the request carried (RAR1).
+    active_credential: Option<&'a ActiveAccountCredential>,
+}
+
+/// OpenTelemetry: finish and emit an exchange's LLM span — the completion
+/// its tap captured before rehydration (M1), then the response identity,
+/// usage, cost, cache outcome and waits ([`crate::metrics::export_llm_span`],
+/// M2).
+fn finish_mitm_llm_span(
+    context: &MitmProxyContext,
+    span: Option<ah_otel::SpanRecord>,
+    tap: Option<crate::secret_shielding::ResponseContentTap>,
+    exchange: MitmSpanExchange<'_>,
+) {
+    let (Some(telemetry), Some(mut span)) = (context.telemetry.as_ref(), span) else {
+        return;
+    };
+    let status = exchange.capture.status;
+    span.set_attribute("http.response.status_code", i64::from(status));
+    if status >= 400 {
+        span.set_error(format!("provider responded with HTTP {status}"));
+    }
+    if let Some(tap) = tap {
+        let (text, truncated) = tap.into_text();
+        telemetry.add_completion(&mut span, &text);
+        if truncated {
+            span.set_attribute("ah.otel.content_truncated", true);
+        }
+    }
+    let request = serde_json::from_slice::<serde_json::Value>(exchange.request_body).ok();
+    let request_model = request
+        .as_ref()
+        .and_then(|request| request.get("model"))
+        .and_then(|model| model.as_str())
+        .map(str::to_string)
+        .or_else(|| model_from_request_path(&exchange.capture.path));
+    // The served account: the profile the request carried, else the one the
+    // launcher selected (as on the `LlmApiCall` record).
+    let credential_account = exchange
+        .active_credential
+        .map(|active| active.id.as_str())
+        .or(context.cost_capture.attribution.credential_account.as_deref());
+    crate::metrics::export_llm_span(
+        telemetry,
+        span,
+        &crate::metrics::LlmExchange {
+            dialect: ah_llm_cost::UsageDialect::from_path(&exchange.capture.path),
+            provider_host: Some(&exchange.capture.origin_host),
+            request: request.as_ref(),
+            request_model: request_model.as_deref(),
+            response_body: exchange.response_body,
+            latency: std::time::Duration::from_millis(exchange.capture.timing.latency_ms),
+            waits: exchange.waits,
+            credential_account,
+            // One MITM serves one agent session: one prompt-cache stream.
+            cache_stream: "mitm",
+        },
+    );
+}
+
+/// OpenTelemetry: the `gen_ai.responses` span of one OpenAI Responses turn on
+/// a WebSocket (Codex's transport through the transparent MITM): one turn is
+/// a `response.create` and the server events up to its `response.completed`.
+struct WsTurnSpan {
+    span: ah_otel::SpanRecord,
+    started: std::time::Instant,
+    /// Overload holds absorbed inside the turn (`ah.proxy.rate_limit_wait`).
+    waits: Vec<crate::metrics::WaitInterval>,
+}
+
+/// What [`finish_websocket_llm_span`] completes a turn's span from.
+struct WsTurnExchange<'a> {
+    origin_host: &'a str,
+    /// The turn's `response.create` payload.
+    request_payload: &'a [u8],
+    /// The `response.completed` event (it carries the response and usage).
+    completed_payload: &'a [u8],
+    /// The account profile whose credential the socket carries (RAR1).
+    active_credential: Option<&'a ActiveAccountCredential>,
+}
+
+/// Start a turn's span at its `response.create`, parented like the HTTP
+/// paths: under the upgrade request's `ah-traceparent`, else the session
+/// context. `None` for a non-inference socket or without telemetry.
+fn start_websocket_llm_span(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    upgrade_headers: &[(String, String)],
+    request_payload: &[u8],
+) -> Option<WsTurnSpan> {
+    let telemetry = context.telemetry.as_ref().filter(|_| inference_endpoint)?;
+    let parent =
+        telemetry.parent_for(upgrade_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let model = websocket_request_model(request_payload);
+    let mut span = telemetry.start_llm_span(parent.as_ref(), "responses", model.as_deref());
+    if telemetry.wants_content() {
+        if let Ok(text) = std::str::from_utf8(request_payload) {
+            telemetry.add_prompt(&mut span, text);
+        }
+    }
+    Some(WsTurnSpan {
+        span,
+        started: std::time::Instant::now(),
+        waits: Vec::new(),
+    })
+}
+
+/// The model a `response.create` names (top level, or inside `response`).
+fn websocket_request_model(request_payload: &[u8]) -> Option<String> {
+    let request = serde_json::from_slice::<serde_json::Value>(request_payload).ok()?;
+    request
+        .get("model")
+        .or_else(|| request.get("response").and_then(|response| response.get("model")))
+        .and_then(|model| model.as_str())
+        .map(str::to_string)
+}
+
+/// Finish a turn's span at its `response.completed` with the response
+/// identity, usage, cost, cache outcome and waits
+/// ([`crate::metrics::export_llm_span`]).
+fn finish_websocket_llm_span(
+    context: &MitmProxyContext,
+    turn: WsTurnSpan,
+    exchange: WsTurnExchange<'_>,
+) {
+    let Some(telemetry) = context.telemetry.as_ref() else {
+        return;
+    };
+    let WsTurnSpan {
+        mut span,
+        started,
+        waits,
+    } = turn;
+    if telemetry.wants_content() {
+        // The upstream frames, as the provider sent them.
+        telemetry.add_completion(
+            &mut span,
+            &String::from_utf8_lossy(exchange.completed_payload),
+        );
+    }
+    let request = serde_json::from_slice::<serde_json::Value>(exchange.request_payload).ok();
+    let request_model = websocket_request_model(exchange.request_payload);
+    let credential_account = exchange
+        .active_credential
+        .map(|active| active.id.as_str())
+        .or(context.cost_capture.attribution.credential_account.as_deref());
+    crate::metrics::export_llm_span(
+        telemetry,
+        span,
+        &crate::metrics::LlmExchange {
+            dialect: ah_llm_cost::UsageDialect::OpenAiResponses,
+            provider_host: Some(exchange.origin_host),
+            request: request.as_ref(),
+            request_model: request_model.as_deref(),
+            response_body: exchange.completed_payload,
+            latency: started.elapsed(),
+            waits: &waits,
+            credential_account,
+            cache_stream: "mitm",
+        },
+    );
+}
+
+/// Emit the span of a turn that never reached `response.completed` (the
+/// socket closed, or the agent started another turn), marked failed.
+fn abandon_websocket_llm_span(context: &MitmProxyContext, turn: WsTurnSpan) {
+    let Some(telemetry) = context.telemetry.as_ref() else {
+        return;
+    };
+    let mut span = turn.span;
+    span.set_error("the WebSocket turn ended before response.completed");
+    telemetry.emit(span);
 }
 
 /// Resolve the active response-path rehydrator for this exchange, gating on the
@@ -4947,7 +6086,7 @@ impl SseTerminalDetector {
     }
 }
 
-fn sse_text_has_terminal_event(text: &str) -> bool {
+pub(crate) fn sse_text_has_terminal_event(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim_end_matches('\r');
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
@@ -5185,21 +6324,41 @@ fn note_stage_for(
 /// bypass rehydration — they are Agent Harbor's text, not the provider's — and
 /// the rehydrator is flushed before them, which is exact because a note only
 /// ever goes at a structured-item boundary, where no placeholder can be split.
-struct AgentFacingTransform<'a> {
+///
+/// The optional telemetry content tap (OpenTelemetry export M1) observes the
+/// provider's bytes **before** rehydration, so an exported completion carries
+/// the placeholders the provider saw, never the secrets restored for the
+/// agent (`specs/OpenTelemetry-Observability-Export.md` § "Pre-rehydration tap
+/// in `llm-api-proxy`").
+pub(crate) struct AgentFacingTransform<'a, 't> {
     notes: Option<ResponseNoteStage>,
     rehydrate: Option<StreamingRehydrator<'a>>,
+    content_tap: Option<&'t mut crate::secret_shielding::ResponseContentTap>,
 }
 
-impl<'a> AgentFacingTransform<'a> {
-    fn new(notes: Option<ResponseNoteStage>, rehydrator: Option<&'a ResponseRehydrator>) -> Self {
+impl<'a, 't> AgentFacingTransform<'a, 't> {
+    pub(crate) fn new(
+        notes: Option<ResponseNoteStage>,
+        rehydrator: Option<&'a ResponseRehydrator>,
+    ) -> Self {
         Self {
             notes,
             rehydrate: rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream()),
+            content_tap: None,
         }
     }
 
+    /// Feed every provider byte to `tap` before it is rehydrated.
+    pub(crate) fn with_content_tap(
+        mut self,
+        tap: Option<&'t mut crate::secret_shielding::ResponseContentTap>,
+    ) -> Self {
+        self.content_tap = tap;
+        self
+    }
+
     /// The agent-facing bytes for the next provider chunk.
-    async fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+    pub(crate) async fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let Some(stage) = self.notes.as_mut() else {
             return self.provider(chunk);
         };
@@ -5208,6 +6367,11 @@ impl<'a> AgentFacingTransform<'a> {
     }
 
     fn provider(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // The tap sees the provider's (tokenized) bytes; rehydration below
+        // produces the agent's copy only.
+        if let Some(tap) = self.content_tap.as_deref_mut() {
+            tap.observe(bytes);
+        }
         match self.rehydrate.as_mut() {
             Some(state) => state.push(bytes),
             None => bytes.to_vec(),
@@ -5235,7 +6399,7 @@ impl<'a> AgentFacingTransform<'a> {
 
     /// Everything still held once the provider stream ended, and the
     /// rehydration outcome when a rehydrator ran.
-    async fn finish(mut self) -> (Vec<u8>, Option<ShieldOutcome>) {
+    pub(crate) async fn finish(mut self) -> (Vec<u8>, Option<ShieldOutcome>) {
         let mut out = match self.notes.as_mut() {
             Some(stage) => {
                 let outputs = stage.finish().await;
@@ -5375,7 +6539,7 @@ fn llm_api_call_data(
 /// lands in a typed field (EP14). With `cost_capture` the record is also
 /// attributed to its Agent Harbor session, task and credentials account and
 /// carries the request's cache observation.
-fn llm_api_call_data_with(
+pub(crate) fn llm_api_call_data_with(
     capture: &MitmCapture,
     request_body: &[u8],
     response_body: &[u8],
@@ -5439,7 +6603,15 @@ fn llm_api_call_data_with(
     let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
     // The usage object, with a streamed response's pieces deep-merged (the
     // Anthropic `message_start` cache counts and the `message_delta` output).
-    let usage = ah_llm_cost::response_usage(response_body);
+    // A stream cut before its final usage is counted from `message_start`
+    // plus output estimated from the streamed text, and marked estimated
+    // (LRC-AREQ1).
+    let streamed = ah_llm_cost::live_usage::stream_usage(response_body);
+    let usage_estimated = streamed.as_ref().is_some_and(|(_, estimated)| *estimated);
+    let usage = match streamed {
+        Some((usage, true)) => Some(usage),
+        _ => ah_llm_cost::response_usage(response_body),
+    };
     let typed = usage.as_ref().map(|usage| {
         ah_llm_cost::normalize_usage(
             dialect,
@@ -5516,7 +6688,59 @@ fn llm_api_call_data_with(
             .and_then(|body| crate::compaction::remote_compaction(Some(&capture.path), body))
             .map(|kind| kind.label().as_bytes().to_vec())
             .unwrap_or_default(),
+        // Set by the caller when the exchange was captured (HD-AREQ5).
+        exchange_id: Vec::new(),
+        // LRC-AREQ1: what the exchange's usage record needs beyond the usage.
+        usage_facts: std::sync::Arc::new(crate::notification_socket::LlmUsageFacts {
+            request_id: ah_llm_cost::live_usage::provider_request_id(
+                &capture.usage_headers.response,
+                response_body,
+            )
+            .unwrap_or_default()
+            .into_bytes(),
+            role: ah_llm_cost::live_usage::classify_request_role(
+                &capture.usage_headers.request,
+                &capture.path,
+                request_json.as_ref(),
+            )
+            .as_str()
+            .as_bytes()
+            .to_vec(),
+            window_headers_json: ah_llm_cost::live_usage::window_headers(
+                &capture.usage_headers.response,
+            )
+            .and_then(|windows| serde_json::to_vec(&windows).ok())
+            .unwrap_or_default(),
+            estimated: usage_estimated,
+        }),
     }
+}
+
+/// The `LlmApiCall` of one exchange the AHR traffic capture holds, for a
+/// proxy path that emits none of its own (HD-AREQ5: the forwarding proxy's
+/// Responses traffic). The same reading of the request and response as the
+/// MITM's own calls ([`llm_api_call_data_with`]), so the `LlmRequest` the
+/// recorder writes looks the same whichever path served the call.
+pub(crate) fn llm_api_call_for_exchange(
+    origin_host: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> LlmApiCallData {
+    let capture = MitmCapture {
+        origin_host: origin_host.to_string(),
+        upstream_url: String::new(),
+        method: method.to_string(),
+        path: path.to_string(),
+        status,
+        request_body_bytes: request_body.len(),
+        response_body_bytes: response_body.len(),
+        timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
+    };
+    llm_api_call_data_with(&capture, request_body, response_body, None)
 }
 
 fn model_from_request_path(path: &str) -> Option<String> {
@@ -5541,7 +6765,7 @@ enum OutboundShieldResult {
 /// (identity, unknown, or a compound list we do not recognize) is left as-is and
 /// scanned verbatim — the entropy backstop is the only line of defense there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyCodec {
+pub(crate) enum BodyCodec {
     Gzip,
     Deflate,
 }
@@ -5551,7 +6775,7 @@ impl BodyCodec {
     /// codecs we can round-trip are recognized; `identity`, an empty header, a
     /// compound list (e.g. `gzip, br`), or any unknown token returns `None` so
     /// the body is scanned as-is.
-    fn from_header(value: Option<&str>) -> Option<Self> {
+    pub(crate) fn from_header(value: Option<&str>) -> Option<Self> {
         let raw = value?.trim();
         if raw.is_empty() {
             return None;
@@ -5566,7 +6790,7 @@ impl BodyCodec {
     /// Decompress `body`. Returns `None` when decompression fails (truncated /
     /// corrupt stream), so the caller can decide (block in strict, scan-as-is in
     /// `on`).
-    fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
         use std::io::Read as _;
         let mut out = Vec::new();
         let ok = match self {
@@ -6344,6 +7568,7 @@ fn emit_mitm_events_with_state(
     request_body: &[u8],
     response_body: &[u8],
     cost_capture: Option<&CostCapture>,
+    exchange_id: Option<&str>,
 ) {
     let session_id = capture.origin_host.as_str();
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
@@ -6402,12 +7627,10 @@ fn emit_mitm_events_with_state(
     }
 
     if should_emit_llm_api_call(capture, request_body) {
-        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data_with(
-            capture,
-            request_body,
-            response_body,
-            cost_capture,
-        )));
+        let mut call = llm_api_call_data_with(capture, request_body, response_body, cost_capture);
+        // HD-AREQ5: link the AHR `LlmRequest` to the captured exchange.
+        call.exchange_id = exchange_id.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
+        let _ = tx.send(ExpectedEventRequest::LlmApiCall(call));
     }
 }
 
@@ -6429,6 +7652,7 @@ fn emit_mitm_events(
         capture,
         request_body,
         response_body,
+        None,
         None,
     );
 }
@@ -7423,6 +8647,7 @@ mod tests {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -7442,6 +8667,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -7662,6 +8888,7 @@ mod tests {
             event_tx: Some(event_tx),
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -7681,6 +8908,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8077,6 +9305,7 @@ mod tests {
             &serde_json::to_vec(&post_interrupt_request)
                 .expect("serialize request that declares interrupt response"),
             &serde_json::to_vec(&interrupt_response).expect("serialize interrupt response"),
+            None,
             None,
         );
         let response_events = drain_notifications(&mut rx);
@@ -9003,7 +10232,55 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 0,
             timing: RequestTiming::default(),
+            usage_headers: UsageHeaders::default(),
         }
+    }
+
+    /// LRC-AREQ1: a call's record carries the provider's request id, the
+    /// role the request's headers and body give it, the usage-window headers
+    /// and, for a stream cut before its final usage, the estimate. Only the
+    /// headers a usage record reads are kept from the exchange.
+    #[test]
+    fn calls_carry_what_their_usage_record_needs() {
+        let request_headers = vec![
+            ("x-api-key".to_string(), "sk-ant-not-kept".to_string()),
+            ("x-claude-code-agent-id".to_string(), "agent-1".to_string()),
+        ];
+        let response_headers = vec![
+            ("request-id".to_string(), "req_cut".to_string()),
+            (
+                "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                "0.4".to_string(),
+            ),
+            ("set-cookie".to_string(), "not-kept".to_string()),
+        ];
+        let capture = MitmCapture {
+            usage_headers: UsageHeaders::keep(&request_headers, &response_headers),
+            ..test_capture()
+        };
+        assert_eq!(capture.usage_headers.request.len(), 1);
+        assert_eq!(capture.usage_headers.response.len(), 2);
+        let request = br#"{"model":"claude-sonnet-4-5","tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"go"}]}"#;
+        // Cut after its text: no `message_delta` usage.
+        let response = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":9,\"cache_read_input_tokens\":50,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789abcdef\"}}\n\n",
+        );
+        let call = llm_api_call_data(&capture, request, response.as_bytes());
+        assert_eq!(call.usage_facts.request_id, b"req_cut");
+        assert_eq!(call.usage_facts.role, b"subagent");
+        assert!(call.usage_facts.estimated);
+        assert_eq!(call.input_tokens, 9);
+        assert_eq!(call.output_tokens, 4, "16 streamed characters");
+        assert_eq!(call.cache_read_tokens, 50);
+        let windows: serde_json::Value =
+            serde_json::from_slice(&call.usage_facts.window_headers_json).expect("windows");
+        assert_eq!(
+            windows,
+            serde_json::json!({"anthropic-ratelimit-unified-5h-utilization": "0.4"})
+        );
     }
 
     /// EP16: the MITM routes Codex's remote compaction endpoint like any
@@ -10038,6 +11315,29 @@ data: [DONE]
         assert!(should_forward_request_header("x-goog-api-client"));
     }
 
+    /// OpenTelemetry M1: no trace-context header — Agent Harbor's internal
+    /// `ah-traceparent` pair or the agent's own W3C pair — leaves the MITM
+    /// for the provider, on the HTTP or the WebSocket path
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "Trace Context
+    /// Isolation from Upstream LLM Providers").
+    #[test]
+    fn request_header_forwarding_drops_trace_context_headers() {
+        for header in [
+            "ah-traceparent",
+            "AH-TraceParent",
+            "ah-tracestate",
+            "traceparent",
+            "Traceparent",
+            "tracestate",
+        ] {
+            assert!(!should_forward_request_header(header), "{header}");
+            assert!(!should_forward_websocket_request_header(header), "{header}");
+        }
+        // Positive control: ordinary agent headers still pass.
+        assert!(should_forward_request_header("x-request-id"));
+        assert!(should_forward_websocket_request_header("x-request-id"));
+    }
+
     #[test]
     fn upstream_url_preserves_origin_form_paths_with_colons() {
         let url = upstream_url(
@@ -10053,6 +11353,71 @@ data: [DONE]
     }
 
     // ---- M5 follow-up: gzip/deflate Content-Encoding handling -----------------
+
+    /// Decision Q116: a buffered fault body is classified on its decoded
+    /// content and passed on as the provider's bytes. Several
+    /// `content-encoding` lines form one list; an undecodable body is empty
+    /// content (it matches no rule), and the response still carries it.
+    #[tokio::test]
+    async fn a_fault_body_is_classified_decoded_and_passed_on_encoded() {
+        use std::io::Write as _;
+        let plain = br#"{"type":"error","error":{"message":"OAuth authentication is currently not allowed for this organization."}}"#;
+        let gzip_then_zstd = {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(plain).unwrap();
+            zstd::stream::encode_all(&encoder.finish().unwrap()[..], 3).unwrap()
+        };
+        let mut response = http::Response::new(reqwest::Body::from(gzip_then_zstd.clone()));
+        *response.status_mut() = http::StatusCode::FORBIDDEN;
+        response
+            .headers_mut()
+            .append("content-encoding", HeaderValue::from_static("gzip"));
+        response
+            .headers_mut()
+            .append("content-encoding", HeaderValue::from_static("zstd"));
+        let (passed_on, content) =
+            buffer_fault_body(reqwest::Response::from(response)).await.unwrap();
+        assert_eq!(content.as_deref(), Some(&plain[..]));
+        assert_eq!(
+            passed_on.headers().get_all("content-encoding").iter().count(),
+            2
+        );
+        assert_eq!(
+            passed_on.bytes().await.unwrap().as_ref(),
+            &gzip_then_zstd[..]
+        );
+
+        let mut corrupt = http::Response::new(reqwest::Body::from(&b"not brotli"[..]));
+        corrupt.headers_mut().insert("content-encoding", HeaderValue::from_static("br"));
+        let (passed_on, content) =
+            buffer_fault_body(reqwest::Response::from(corrupt)).await.unwrap();
+        assert_eq!(content.as_deref(), Some(&b""[..]));
+        assert_eq!(passed_on.bytes().await.unwrap().as_ref(), b"not brotli");
+    }
+
+    /// Decision Q116: a body the proxy rewrites is written from the decoded
+    /// content, so it is passed on without the provider's coding; a rewrite
+    /// of headers alone keeps the provider's bytes and coding.
+    #[test]
+    fn a_rewritten_fault_body_drops_the_providers_coding() {
+        let encoded = |headers_only: bool| {
+            let mut response = http::Response::new(reqwest::Body::from(&b"\x1b\x00"[..]));
+            response
+                .headers_mut()
+                .insert("content-encoding", HeaderValue::from_static("br"));
+            PassOnRewrite {
+                headers: vec![(http::header::RETRY_AFTER, HeaderValue::from(5_u64))],
+                body: (!headers_only).then(|| b"{}".to_vec()),
+            }
+            .apply(reqwest::Response::from(response))
+        };
+        let rewritten = encoded(false);
+        assert!(rewritten.headers().get("content-encoding").is_none());
+        assert_eq!(rewritten.headers()["retry-after"], "5");
+        let headers_only = encoded(true);
+        assert_eq!(headers_only.headers()["content-encoding"], "br");
+    }
 
     /// `BodyCodec::from_header` classifies only the round-trippable single-step
     /// codecs; identity / unknown / compound encodings are scanned as-is.
@@ -10104,6 +11469,7 @@ data: [DONE]
             event_tx: None,
             request_shield_runtime: Some(Arc::new(runtime)),
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -10123,6 +11489,7 @@ data: [DONE]
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         }
     }
 
@@ -10351,6 +11718,7 @@ data: [DONE]
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,

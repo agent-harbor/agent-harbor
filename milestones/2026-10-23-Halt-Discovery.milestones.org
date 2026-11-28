@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: H1 done (overload absorption on both proxy paths, both Codex transports; real-Codex tests pass on 0.154.0 and 0.162.1). Next: H2 (LLM traffic in AHR) and H3 (silence detection), which do not depend on each other.
-  :last_updated: 2026-10-24
-  :current_milestone: H2
+  :next_steps: H1-H5 done. H5 (macOS) is COMPLETED on =m4=: all 14 Verification entries are =passing=, every count equal to its Linux count. The last gap — the two =ah-command-trace-e2e-tests= entries failing at the harness command they name — is closed, and the literal =just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt= now passes 16/16 in 64.9s. CAUSE: =codex exec= did not exit after =task_complete= while its =plugins-curated-repo-sync= thread ran =git ls-remote= against a hard-coded =https://github.com/openai/plugins.git=, spending the cells' 120s =RECORD_TIMEOUT= on Codex startup work unrelated to the proxy path under test. FIX: =tests/support/codex_proxy_record.rs= writes =[features] plugins = false= into each run's isolated =CODEX_HOME= — Codex's only gate on that thread — and asserts per cell that the sync left no trace. =RECORD_TIMEOUT= was NOT raised, no assertion was relaxed and no skip was added; the recorded upstream traffic was measured identical with the feature on and off. Everything else in H5 was already closed: GAP #1 (=ah-background-proc=) and GAP #2 (=ah-server=) fixed through =ah_ipc::peer::seatbelt_peer= and the =sandboxed_peer= alias, and the MITM interposition-shim question settled as a coverage note rather than a gap. TWO THINGS STAY OPEN AND ARE NOT H5's: the issue file's robustness items (bound the =Command::output()= pipe drain behind the child's exit, and make the timeout report the tree it waited on) keep =issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-...org= at =:status: open=; and H3/H4's =ah-tui= / =ah-cli= entries were measured with =--lib= added to the named command, so the full-package macOS number is still unmeasured and that caveat is recorded in place.
+  :last_updated: 2026-11-02
+  :current_milestone: H5
   :executive_summary: Implement [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]]: the proxy absorbs Codex's "model is at capacity" overload (HD-AREQ1), a cause-agnostic detector notices sessions that stop sending LLM requests (HD-AREQ2), an opt-in investigator session explains each one and files novel halting mechanisms as issues (HD-AREQ3, HD-AREQ4), and the full LLM traffic can be kept in the session's AHR file (HD-AREQ5).
   :END:
 
@@ -24,7 +24,7 @@
   | Milestone | Host | Window | Workspace | State |
   |-----------+------+--------+-----------+-------|
   | H1-H4 | =gpu-server-001= | =halt-discovery@anti-halting-mgr= | =~/ah/halt-discovery/agent-harbor= | planned |
-  | H5 (macOS) | =m4= | assigned when H4 lands | | planned |
+  | H5 (macOS) | =m4= | =halt-discovery-macos@anti-halting-mgr= | =~/ah/anti-halting-channel/agent-harbor= | completed |
 
 * Milestones
 
@@ -65,7 +65,7 @@
 
 ** H2: Full LLM traffic in the session's AHR file
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -74,17 +74,29 @@
     HD-AREQ5, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § LLM traffic capture in AHR]].
 
 *** Deliverables
-    - [ ] The `[monitoring]` options, AHR events linked to `LlmRequest`,
+    - [x] The `[monitoring]` options, AHR events linked to `LlmRequest`,
       redaction, the size cap and its notice, and the third-party-grant refusal.
-    - [ ] AHR tooling that prints a session's captured exchanges, used later by
+    - [x] AHR tooling that prints a session's captured exchanges, used later by
       the investigator.
 
 *** Verification
-    - The capture tests in the spec's Testing section.
+    - test_name: just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr
+      file: crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs
+      description: The capture tests in the spec's Testing section, recording the real Codex CLI with `ah agent record` through the request-rewriting proxy and the MITM, each over HTTP and over the Responses WebSocket: bodies round-trip through the AHR file and back out of `ah agent replay --print-llm-traffic`, the response unredacted (provider ids intact), and every inference exchange linked to its `LlmRequest` on every path; credentials planted in the request (the API key as the Authorization header; an Anthropic key, an AWS key, a GitHub token, a PEM private key, a `password =` assignment and a bearer token in AGENTS.md) reach the mock and are in no decompressed record of the AHR file and in no log or artifact the proxy or recorder wrote; the size cap records one notice and stores nothing past it, on all four paths; a third-party-grant launch is refused with `ahr_raw_body_capture_forbidden` before the agent runs, with a control per variable, on both proxies
+      status: passing 2026-10-24; 9 passed with Codex 0.154.0 (dev shell); the planted-credential test failed on its first run (a `password =` after a JSON-escaped line break, and a PEM block inside a JSON string, survived raw-text redaction) until bodies were redacted per decoded JSON string
+      allowed_mocks: The LLM is the scenario mock (llm-api-proxy test-server); a test cannot spend a live provider's budget, and the mock's request log is the independent record of what was forwarded
+    - test_name: just test-rust-package ah-command-trace-e2e-tests --test codex_overload_prevented_halt
+      file: crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs
+      description: H1's end-to-end test, now on the shared `support/codex_proxy_record.rs` runner
+      status: passing 2026-10-24 (in the package run: 90 passed)
+      allowed_mocks: The LLM is the scenario mock, as above
+    - test_name: just test-rust-package-focused ah-credentials traffic_redaction; just test-rust-package-focused ah-config-types monitoring; just test-rust-package-focused llm-api-proxy traffic_capture; just test-rust-package-focused ah-recorder llm_traffic; just test-rust-package-focused ah-tui traffic; just test-rust-package-focused ah-cli llm_traffic_capture; just test-rust-package-focused ah-command-trace-e2e-tests proxy_llm_traffic_notification_decodes_with_core_client_wire_shape
+      description: Lower layers: the redaction detectors, the JSON-escape case, provider object ids kept and body bytes preserved outside redacted literals, the `[monitoring]` decision table (opt-in, grant refusal, cap parsing) and the policy-floor key set, the proxy's exchange publication, cap, incomplete marking, streaming tee (no buffering) and `LlmRequest` linking on the forwarding proxy, reassembly and rendering, the recorder's second redaction, grant backstop and session-wide cap across proxy restarts, the cross-crate wire shape of the traffic notification, and the launcher reading the floored config (repository scope cannot turn it on)
+      status: passing 2026-10-24
 
 ** H3: Silent sessions are detected and classified
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -93,21 +105,61 @@
     HD-AREQ2, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Session silence detection]].
 
 *** Deliverables
-    - [ ] Per-session last-exchange tracking in the proxy and the four silence
+    - [x] Per-session last-exchange tracking in the proxy and the four silence
       classes.
-    - [ ] The attended/unattended rule for `turn_ended`.
-    - [ ] Silence incidents in the AHR file and on the notification channel,
+    - [x] The attended/unattended rule for `turn_ended`, with the unattended
+      half reaching the recorder: `ah_core::agent_executor` passes
+      `--unattended-launch` to the outer `ah agent record` for every
+      non-interactive launch (REST, dashboard, fleet, `ah task`), because
+      their `--non-interactive` configures the inner `ah agent start` and
+      nothing else told the recorder.
+    - [x] Silence incidents in the AHR file and on the notification channel,
       linked to an open `AntiHaltingMonitor` incident when one explains the
       silence.
-    - [ ] `[anti_halting.proxy_silence]` configuration, with unsupported keys
+    - [x] `[anti_halting.proxy_silence]` configuration, with unsupported keys
       reported through `settings_notices`.
 
 *** Verification
-    - The silence classification tests in the spec's Testing section.
+    - test_name: just test-rust-package-focused llm-api-proxy silence
+      file: crates/llm-api-proxy/src/silence.rs
+      description: The silence classification tests of the spec's Testing section at the proxy. Per-class unit tests over the observation hook (a normal turn end, a Responses tool call, an Anthropic `tool_use` split across a chunk boundary, an error status, a `response.failed` stream, a request still in flight, a non-streamed tool call), one incident per silent period with new traffic closing it, and `each_scenario_session_ends_in_its_own_silence_class`: four scenario sessions through the real `capture_http_exchanges` middleware over a real socket, with the AHR body capture OFF, each producing exactly one incident with its class
+      status: passing 2026-10-29; 16 passed, including `a_hostile_request_target_reaches_no_incident`, which drives a crafted inference path (`/v1/models/<injected sentence>:generateContent?key=...`) through the real middleware and asserts the incident detail is `POST generateContent -> 200` with none of the agent's bytes
+      allowed_mocks: The provider is an axum route serving each scenario's response; a live provider cannot be made to hang or to overload on demand
+    - test_name: just test-rust-package-focused ah-tui silence
+      file: crates/ah-tui/src/record.rs
+      description: The recorder's half: the attendance seam itself (a human keystroke moves the attended clock, Agent Harbor's own `--initial-input` replay does not, and a frame off the session socket or control link — a WebUI terminal, an `ah attach` follower, a sandboxed stdin — counts as a human because the wire frame cannot say), the attended/unattended rule (`turn_ended` is a halt only in an unattended session, and never when a human typed after the turn ended, whatever `unattended_only` says), the link to an open `AntiHaltingMonitor` incident only where it can explain the class, one AHR incident per silent period, and an unknown class from a newer proxy recording nothing
+      status: passing 2026-10-29; 5 passed. In the ah-tui package run the 12 failures are pre-existing: 11 reproduce on origin/agents under the same filter, and the 12th (snapshot_indicator_gutter_line_correspondence) passed 3/3 alone on this tree, so it is contention-flaky rather than a regression
+    - test_name: just test-rust-package-focused ah-notification-routing proxy_silence
+      file: crates/ah-notification-routing/tests/agent_session_proxy_silence.rs
+      description: Delivery on the notification channel through the production publisher into a real migrated SQLite queue: one line per silent period on its own correlation key, retracted by new traffic, the substrate-only summary, default-deny admission, and suppression during a rate-limit wait-out. (The link to an open `AntiHaltingMonitor` incident is the recorder's decision and is covered in ah-tui: a linked incident is recorded in the AHR with its `interventionId` and publishes nothing, which is the spec's "links to it instead of raising a second alarm".)
+      status: passing 2026-10-29; 4 passed
+    - test_name: just test-rust-package-focused ah-command-trace-server proxy_silence
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+      description: `[anti_halting.proxy_silence]`: the spec's defaults, every key, compound humantime durations (`1h30m`) with the bare-number refusal kept, the underscore-only spelling a floored key needs, and `settings_notices` reporting an unknown key, a kebab spelling, the H4-owned `investigator` subtable and `on_silence = "investigate"` — a value this build knows and does not act on, which is the case an unknown-value test does not cover
+      status: passing 2026-10-29; 2 passed
+    - test_name: just test-rust-package-focused ah-cli proxy_silence
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The configuration reaches the capture proxy as the `--proxy-silence-*` flags, in the spelling the proxy parses, and nothing at all when the detector or `[anti_halting]` is off; an action this build does not perform is never passed; and `on_silence` is clamped to `notify` for a repository scope under either spelling of the `[anti_halting]` table while a user scope may ask for `investigate`
+      status: passing 2026-10-29; 2 passed
+    - test_name: just test-rust-package-focused ah-config-types policy_floor
+      file: crates/ah-config-types/src/policy_floor.rs
+      description: `anti_halting.proxy_silence.on_silence` joins the closed set of security-critical keys with the lattice `investigate` → `notify`; the floor's own table tests prove an untrusted scope's request for the weaker rung is clamped
+      status: passing 2026-10-29; 31 passed (the whole policy_floor set, including the two new keys)
+    - test_name: just test-rust-package-focused ah-core unattended
+      file: crates/ah-core/src/agent_executor.rs
+      description: A non-interactive launch tells the OUTER recorder it is unattended (`--unattended-launch` before the `--`) as well as the inner agent (`--non-interactive` after it), and an interactive launch says neither. Without this the `turn_ended` class is unreachable in production: a REST, fleet or `ah task` session gets `--non-interactive` on the inner command only, `--task-prompt` is set solely by the direct launchers, and the CI-environment fallback does not fire on a fleet host
+      status: passing 2026-10-29; 1 passed
+    - test_name: just test-rust-package-focused ah-tui unattended
+      file: crates/ah-tui/src/record.rs
+      description: Which launches the recorder treats as unattended: `--unattended-launch`, its own `--non-interactive` (or a CI variable), and a direct launcher's task prompt; a plain interactive launch is attended and a blank task prompt is not a task
+      status: passing 2026-10-29; 2 passed. The CI-variable control iterates the authoritative `ah_recorder::non_interactive::CI_ENV_VARS` (all 19), not a copy, so it cannot drift from the detector
+    - test_name: just test-rust-package-focused llm-api-proxy proxy_silence_roundtrip; just test-rust-package-focused ah-core proxy_silence_roundtrip
+      description: The cross-crate wire shape: both `ExpectedEventRequest` enums pin `ProxySilence` to SSZ union selector 9, so an incident decodes in the recorder as itself
+      status: passing 2026-10-29; 1 passed in each crate
 
 ** H4: Silent sessions are investigated, novel halts are filed
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: H2, H3
    :complexity: high
    :END:
@@ -116,20 +168,222 @@
     HD-AREQ3 and HD-AREQ4, per [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Investigation of silent sessions]].
 
 *** Deliverables
-    - [ ] `specs/Halt-Mechanisms.md`, the catalogue, assembled from the specs
-      the section names.
-    - [ ] Investigator launch, its read-only and sandboxed boundary, and its
-      budget, concurrency and cooldown.
-    - [ ] The verdict, recorded and delivered.
-    - [ ] Issue filing with duplicate folding, following Recording-Issues.md.
+    - [x] [[file:../specs/Halt-Mechanisms.md][specs/Halt-Mechanisms.md]], the catalogue: 44 entries in six
+      families, assembled from the specs the section names. Three families
+      are generated from closed Rust enums (`BlockedCategory`,
+      `PromptFamily`, `BehaviourPattern`) and `ah_hang_diag::halt_mechanisms`
+      fails its tests when the file and the enums disagree in either
+      direction. The four silence classes are deliberately **not** entries:
+      a class is the investigation's input, and a `known:silence.*` verdict
+      is refused with that reason.
+    - [x] `[anti_halting.proxy_silence.investigator]` undeferred:
+      `InvestigatorSettings` with the spec's six keys, underscores only,
+      durations through the parent table's parser, and its own keys
+      validated by `settings_notices`. `"investigate"` moved from
+      `PROXY_SILENCE_ACTIONS_DEFERRED` to `..._HONOURED`, which is the whole
+      of the launcher's gate. A repository asking for `investigate` is still
+      clamped to `notify`, and therefore reaches none of the investigator
+      keys — and, because that is a statement about who may *ask*, the
+      launcher also rebuilds the `investigator` subtable from the layers
+      that are not untrusted before passing it on. A review of the first
+      cut found both halves of what the one-sided floor missed: a repository
+      could point `issue_repository` at `/` and be handed the whole home as
+      a writable carve-out in an otherwise sealed sandbox, and could
+      suppress the investigation outright with `max_concurrent = 0`,
+      `cooldown = "9999h"` or `time_budget = "1s"`. The rule is the
+      subtable's rather than six floored keys, so a seventh key is covered
+      on the day it is added; `agent` is additionally an allowlist of the
+      sandbox-by-default direct launchers, and `issue_repository` is
+      tilde-expanded and required absolute.
+    - [x] Investigator launch, its read-only and sandboxed boundary, and its
+      budget, concurrency and cooldown. The recorder owns the launch — it
+      holds the AHR, it exists for exactly one stalled session, and it is
+      unsandboxed by construction. The argument vector is built by one
+      function that emits no `--no-sandbox` and no native-bypass flag, and
+      runs `--sandbox-mode static` with the scratch directory and the issue
+      repository as its only writable carve-outs.
+    - [x] The read-only boundary **enforced** at the endpoints a sandboxed
+      peer can actually reach, not only asserted: the daemon's control plane
+      and the recorder's background-process control endpoint (`SendKeys`,
+      `Kill`), both on the same kernel attestation
+      `ah_core::recorder_control` uses. Reads over both are deliberately
+      still answered.
+
+      The control-plane half was rewritten after review. The gate now runs
+      **first** in the connection loop rather than partway down it, because
+      the handlers above it `continue` or hijack the stream and so ran
+      ungated — which is how `OpenSessionSocketTunnel` was reachable, the
+      one route where the *daemon* connects to the session's follower socket
+      and bridges raw bytes, so the recorder attests the daemon and whoever
+      holds the stream can write an `InjectInput` into the session it was
+      investigating. Its classification is now exhaustive over
+      `ControlRequest` instead of ending in a wildcard, which is what
+      surfaced the routed siblings `StopSession` and `SendSessionPrompt`.
+      `ControlOp::steers` on the recorder endpoint was made exhaustive for
+      the same reason.
+
+      A second review pass then found the boundary stated too widely: three
+      requests sat in the not-steering arm under a comment claiming they
+      could not reach a running session, when each takes a **caller-chosen
+      session id** and mutates an existing session's state —
+      `CleanupArenaWorkspace` runs the real workspace teardown against it and
+      drops the cleanup record, `PrepareSession` overwrites its arena entry,
+      and `RegisterExternalSession` overwrites its record and then publishes
+      `Status { Running }` on that session's own event channel, forging the
+      signal silence detection reads.
+
+      A third pass found the fourth and last of that family, and it is the
+      one that shows why the key matters more than the name:
+      `CleanupWorkspace` is the **same teardown** as
+      `CleanupArenaWorkspace`, reached by a `cleanup_token` instead of by a
+      session id — so gating one and not the other gated nothing. The
+      rationale that had excused it was false in both of its clauses. The
+      token is not daemon-minted-and-checked: `cleanup_workspace_local`
+      tests only `is_empty()` and then shells out `ah agent workspace
+      cleanup --cleanup-token <caller bytes>`, with no registry to look it
+      up in. And it is derivable, not secret: a ZFS token is a
+      deterministic function of base dataset and branch id, both of which a
+      sandboxed peer reads off this same socket (the branch from
+      `GetInitialTasks`, the dataset from `SubscribeTaskEvents`'
+      `WorkspacePrepared`) — reads this socket exists to serve. The harm
+      also does not need the destroy to succeed, because
+      `store.mark_terminating` runs before `cleanup()` and that mark is read
+      elsewhere as "deletion already requested, finish it later", so a live
+      session's workspace is condemned even when the unmount fails on a busy
+      mount. The git leg is the same destruction behind an enumerable rather
+      than derivable token.
+
+      All four are gated rather than authorized per session because this
+      tree has no sandboxed caller for any of them: they are sent only by
+      `RpcTaskManager`, whose production callers are
+      `ah_tui_multiplexer::session_launcher`, the dashboard TUI (which calls
+      `cleanup_workspace` to roll back a workspace it prepared itself) and
+      the CLI — the processes that create sandboxes. Per-session
+      authorization would be a redesign: `ControlPeer` is not threaded into
+      `dispatch`, and nothing tells the daemon which session a peer belongs
+      to.
+
+      So the covered set is `StopTask`, `ClearTask`, `SendPrompt`,
+      `OpenSessionSocketTunnel`, `AttachSessionTerminal`, `StopSession`,
+      `SendSessionPrompt`, `RegisterExternalSession`, `PrepareSession`,
+      `CleanupArenaWorkspace` and `CleanupWorkspace`.
+
+      Everything still answered now carries a **per-request verdict** beside
+      the classification rather than a position in a `|` list, because all
+      three rounds' misclassifications were made the same way — reading a
+      request's name instead of following its handler into the task manager.
+      An exhaustive match proves each variant is classified; only the
+      sentences make a classification checkable. The audited verdicts:
+      `LaunchTask` starts work (and is a hard failure in
+      `LocalTaskManager` today, so it starts nothing on this socket);
+      `LaunchCommands` is a pure argv computation; `PrepareWorkspace` is
+      resource creation whose caller-chosen `task_id` reaches branch
+      identity but whose collisions fail at allocation rather than
+      overwrite; `SetMcpConfigPath` is daemon-wide and so poisons future
+      launches rather than reaching an existing session; `SaveDraftTask`
+      upserts a dashboard draft that has not been launched, under a caller-chosen id;
+      `ReconcileFleet` takes no caller-chosen field at all; the two `Mint*`
+      requests apply their own stricter `authorize_ui_credential_peer`
+      check; `UnsubscribeSessionEvents` is per-connection state, so a peer
+      can only cancel its own; and the reads, including the cross-session
+      `SubscribeTaskEvents`, are the disclosure this socket exists to
+      provide.
+
+      `SubscribeSessionEvents` needed its verdict rewritten rather than
+      merely split off: the sentence that covered both halves described only
+      `Unsubscribe`, and asserting "no caller-chosen key" is the same
+      name-not-handler method that produced the three blockers. Its
+      `{session_id, server}` reach `AdaptiveStreamManager::subscribe_on`,
+      which elevates the session and splices the id into the event and PTY
+      URL paths through `RestClient::open_event_stream` — which joins
+      without `confined_url`. It stays answered because it is a read (no
+      input, no resume, no end, so the spec promise holds) and because every
+      sandboxed agent needs it for its own prompt subscription; but its id
+      is now held to the same shape the routed reads use, by applying
+      `session_router::validate_session_id` at the subscribe entry ahead of
+      the pool lookup. The residue is in the issue below. The five that write something a session does not
+      depend on are named in
+      `issues/2026-10-31-a-sandboxed-peer-can-ask-the-daemon-to-start-a-session.org`.
+
+      The trace also found that three of the "reads" are not pure: with
+      `server` empty, `GetSession`, `GetSessionDiff` and `GetSessionTimeline`
+      fan an authenticated lookup out to every online upstream on an index
+      miss, write the discovered entry into the shared index, and can refresh
+      the REST session cache and advance the lifecycle journal. They stay
+      answered, deliberately — the wire method is GET, `insert_discovered`
+      keeps an entry the index already holds so it fills a gap rather than
+      overwriting, and the lifecycle publish reports a drift the durable row
+      already had rather than fabricating one, which is exactly what
+      separates them from `RegisterExternalSession`'s forged
+      `Status { Running }`. What is worth fixing sits below these handlers
+      and would not be fixed by this gate (the fan-out is unbounded, and
+      `GetSessionDiff`'s caller-chosen `path` reaches
+      `ah_rest_client::encode_file_path`, which leaves `/` and `.` unescaped,
+      so `../` retargets the daemon's credentialed GET at another endpoint on
+      the upstream's origin), so it is filed as
+      `issues/2026-11-01-a-routed-session-read-amplifies-into-credentialed-upstream-requests.org`.
+    - [x] The verdict, recorded and delivered: a `verdict.json` the
+      investigation writes (`ah agent silence-verdict` composes and
+      validates it), read back by the recorder, recorded as an
+      `InvestigationVerdict` AHR event (appended last to the SSZ union) and
+      delivered on the incident's own notification-channel correlation id,
+      so the standing line is updated rather than joined.
+    - [x] Issue filing with duplicate folding, following Recording-Issues.md:
+      the task tells the investigation to search `issues/` first and append a
+      dated occurrence after `* Related` rather than refile, and the tests
+      prove a second occurrence folds and still lints.
+    - [ ] Not in this milestone: filesystem credential isolation. The direct
+      launchers expose no path-hiding flag, so "none of that session's
+      credentials" holds for what the investigator is *given* and not for
+      what it could read off disk. Recorded in the spec's coverage notes and
+      filed as
+      `issues/2026-10-30-the-silence-investigator-gets-no-filesystem-credential-isolation.org`.
 
 *** Verification
-    - The investigation tests in the spec's Testing section, including the
-      gated end-to-end run with a real agent as investigator.
+    - test_name: just test-rust-package-focused ah-hang-diag halt_mechanisms
+      file: crates/ah-hang-diag/src/halt_mechanisms.rs
+      description: The catalogue is closed, well formed and cannot drift: every id is lower-case `<family>.<slug>` and unique; the `hang.`, `prompt.` and `behaviour.` families are exactly their enums' variants in order (adding a variant without a row fails, and a row with no variant behind it fails); `specs/Halt-Mechanisms.md` and `HALT_MECHANISMS` list the same ids in the same order, read out of the source tree; and no `silence.*` id resolves. The "adding a variant fails" half was weaker than its wording until review: the `ALL` consts the comparison reads are hand-written, so a variant left out of one was simply not compared. The wording is now what is actually enforced — each `ALL` is checked for duplicates, and the obligation on a new variant is its enum's exhaustive `slug`/`code` `match`, which does not compile without it. Making the stronger claim true needs a derived variant count (`strum::EnumCount`); that is one dependency line in `ah-hang-diag` *and* a refreshed `platform/Cargo.lock`, because that crate is in the sibling workspace's lock too, so it was not taken for a low-severity docs mismatch
+      status: passing 2026-10-30, re-measured 2026-10-31; 5 passed
+    - test_name: just test-rust-package-focused ah-command-trace-server investigator
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+      description: `[anti_halting.proxy_silence.investigator]`: the spec's defaults, every key, both durations refusing a bare number, the underscores-only rule reaching the subtable's own keys, an unknown key inside it reported, and the subtable itself no longer reported as deferred while `on_silence = "investigate"` is no longer reported as unperformed
+      status: passing 2026-10-31; 1 passed
+    - test_name: just test-rust-package-focused ah-tui silence_investigation
+      file: crates/ah-tui/src/silence_investigation.rs
+      description: The launch is never unsandboxed (over three setting shapes, including one that tries to smuggle a flag through a value), the writable set is exactly the scratch directory and the issue repository, the per-session budget caps concurrency and holds a cooldown with a refusal taking no slot, the four verdicts validate with the detector read from the catalogue, every vocabulary violation is refused (naming the `silence.*` mistake), only a bare issue file name is accepted, and the task names the replay path rather than `pty-snapshot`. Added after review: the investigating agent comes from a closed list (and `agent start`, the one sandbox-off launcher, is not on it), `issue_repository` is tilde-expanded and refused when relative with the task naming the same expanded path the carve-out opened, the task is passed after a `--` end-of-options separator, and every agent-chosen field is **bounded** and not merely shaped — a 300-byte issue slug refused, a session id carrying a newline or an ESC sequence refused, and repeated `missing_evidence` entries deduplicated under a cardinality cap instead of growing without limit. Added by the second pass: the verdict file is bounded *before* it is parsed (`MAX_VERDICT_BYTES`, with a cell proving one byte over is refused on size and a file exactly at the cap still reaches validation), and the missing-evidence pass checks the vocabulary before the deduplicating scan, so a long array is refused on its first element instead of running a quadratic loop inside the stalled session's recorder
+      status: passing 2026-11-01; 18 passed
+    - test_name: just test-rust-package-focused ah-background-proc control
+      file: crates/ah-background-proc/src/control.rs
+      description: A real process in a new user and PID namespace — the shape of every Agent Harbor Linux sandbox — is refused `send-keys` and `kill` against the session's taken-over commands and is still answered `list-background` and `pty-snapshot`. Without the gate the cell fails: the peer runs as the same user, which is all the uid check looked at
+      status: passing 2026-10-31; 9 passed (the whole endpoint set, including the new sandboxed-peer cell)
+      allowed_mocks: none; the peer is a real forked process in real namespaces, against the real endpoint
+    - test_name: just test-rust-package-focused ah-server session_subscription
+      file: crates/ah-server/src/rpc/server.rs
+      description: The one request that stays answered and still needed a guard. `SubscribeSessionEvents` splices its caller-chosen session id into the elevation's event and PTY URL paths, and the client joins those without `confined_url`, so the id is held to `session_router::validate_session_id` — the predicate already guarding the routed reads — at the subscribe entry. Two cells, and the second is what makes the first non-vacuous: nine hostile ids (`../../api/v1/admin`, `.`, `..`, empty, `a/b`, `a%2Fb`, `a?b`, `a#b`, `a b`) are refused *on their shape*, and four well-formed ids (two UUID spellings, a `d-` id, a `ses-` id) get past the shape check and are refused only for the absent upstream. Without the guard both cells report the same "no server pool" message and the first fails. The validation runs ahead of the pool lookup on purpose, which is also what lets these cells need no upstream at all
+      status: passing 2026-11-01; 2 passed
+      allowed_mocks: none; the writer is a real `ControlWriter` split from a live socket pair, and `subscribe_session_events` is the production function. Nothing is written to it: both cells end in a refusal, and only the success path spawns the task that owns the writer
+    - test_name: just test-rust-package-focused ah-server -E 'binary(control_plane_steering_gate)'
+      file: crates/ah-server/tests/control_plane_steering_gate.rs
+      description: The same, for the route a sandboxed agent actually has, over the real `serve_daemon_control_socket` with the real `ControlPeer::new`. Four cells. The fourth was added by the second review pass and widened by the third: `RegisterExternalSession`, `PrepareSession`, `CleanupArenaWorkspace` and `CleanupWorkspace` refused, each in its own response shape, because a client that cannot decode the refusal would hang rather than read it. The payloads are deliberately **decodable** — a real `AgentChoice`, a real `TaskLaunchParams` built through its builder and naming the victim as its `task_id`, and a well-formed `zfs:branch:` cleanup token — so that with the gate removed each request reaches its handler and the cell fails on its own assertion rather than on a decode error, which is how the first draft of this cell was vacuous. Ungated it fails on `a refused cleanup is an error: ()`: the task manager answering a sandboxed peer's teardown. The first three cells: (1) `StopTask`, `ClearTask`, `SendPrompt` and `AttachSessionTerminal` refused, with `Ping` on the same connection shape answered, because every agent is handed this socket for its own events and its prompt subscription. (2) `OpenSessionSocketTunnel` refused **with a real resolver configured**, pointing at a session socket the test accepts on — a `None` resolver would fail of its own accord and pass with the gate removed — and the assertion is that the target socket received no connection at all, since the ungated handler connects before it acks. (3) The routed `StopSession` and `SendSessionPrompt` refused with the gate's reason rather than with `route_session`'s "no upstream", which is what distinguishes the gate answering first from the request failing anyway
+      status: passing 2026-11-01; 4 passed. Each cell was proved by reverting its own arm of the classification: with `OpenSessionSocketTunnel` reclassified as not-steering the tunnel cell fails naming the bridged stream; with the routed pair reclassified the routed cell fails on the reason it got instead (`upstream server connection pool not configured in this daemon`) rather than on the gate's; and with the four workspace-lifecycle kinds skipped the fourth cell fails on `a refused cleanup is an error: ()`
+      allowed_mocks: `NullTaskManager` stands in for a task manager; the gate refuses before any task manager is reached, which is the point. The tunnel cell's session socket is a real `UnixListener` the test accepts on, not a mock: what it proves is that the daemon never connected to it
+    - test_name: just test-rust-package-focused ah-cli a_repository_cannot_shape_an_investigation_it_cannot_ask_for
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: The other half of the `on_silence` floor, driven through the production `load_config` over a real user config and a real repository `.agents/config.toml`: the repository cannot redirect the investigation's one writable carve-out (`issue_repository = "/"`), cannot suppress it (`max_concurrent = 0`, `cooldown = "9999h"`, `time_budget = "1s"`), cannot choose the agent or the model, and cannot reach any of them through the kebab spelling of the `[anti_halting]` table — while the same keys from the trusted user scope do arrive, which is the positive control that stops the floor passing by reading nothing. A cell added by the second pass drives the floor's other direction: with **both** spellings of the table present the merged read takes the snake one outright and discards the other, so the floor must not put the discarded kebab value back. It reads only the spelling `live_anti_halting::anti_halting_table_key` selected, which is what keeps it purely restrictive. Without `floor_proxy_silence_investigator` every assertion fails, because `Scope::Repo` outranks `Scope::User` in the ordinary merge
+      status: passing 2026-10-31; 1 passed. Proved by neutering `floor_proxy_silence_investigator` to an early return: the cell then fails on the first assertion, "a repository may not redirect the investigation's one writable carve-out"
+    - test_name: just test-rust-package-focused ah-cli -E 'binary(silence_investigation)'
+      file: crates/ah-cli/tests/silence_investigation.rs
+      description: The scripted investigator of the spec's Testing section, through the production `run_investigation`: the launch (its real argv, asserted to carry no sandbox-disabling flag and only the two writable carve-outs), an issue filed into a real temporary git repository and validated with the real `ah lint`, the verdict recorded, duplicate folding (a second occurrence appended after `* Related`, one issue file, still linting), a budget overrun stopped and recorded as `inconclusive`, and a stale verdict file not read as this investigation's answer. Plus the gated real-agent run (`AH_TEST_REQUIRE_REAL_AGENTS=1`), which investigates a synthetic halt absent from the catalogue and must file exactly one issue
+      status: passing 2026-10-31; 5 passed — the four scripted cells ran, and the real-agent cell recorded itself skipped through `ci_skip_tracker` because `AH_TEST_REQUIRE_REAL_AGENTS` was unset. The first cell initially failed on its own assertion rather than on the code: it recorded the launch's argv newline-separated, which shreds the multi-line task into fake argv entries; it now records NUL-separated, so the element boundaries the assertions are about survive
+      allowed_mocks: the agent. A shell script receives the launch's whole argument vector where the recorder passes its own `ah`, which is also what puts the argv under assertion; the refusals it must meet are proved against real sandboxed processes in the two cells above
+    - test_name: just test-rust-package-focused ah-cli silence_verdict
+      file: crates/ah-cli/src/agent/silence_verdict.rs
+      description: `ah agent silence-verdict` writes what the recorder reads, with the detector resolved from the catalogue, and refuses the same vocabulary violations while the agent still has budget to correct them — writing nothing when it refuses
+      status: passing 2026-10-31; 2 passed
 
 ** H5: macOS
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: H1, H2, H3, H4
    :complexity: medium
    :requires: macos
@@ -139,9 +393,252 @@
     H1-H4 hold on macOS.
 
 *** Deliverables
-    - [ ] The H1-H4 tests run on macOS, both proxy paths included, and pass.
+    - [x] The H1-H4 tests run on macOS, both proxy paths included, and pass.
       Any platform-specific gap is fixed, or recorded in the spec's coverage
-      notes.
+      notes. STATE: all 14 Verification entries are =passing= on =m4=. Every
+      ASSERTION of H1-H4 holds on macOS, and both proxy paths are covered at
+      both levels: H1's =codex_overload_absorption= ran all four transports
+      (25/25), the capture tests all four paths, the prevented-halt tests all
+      three. Every gap the platform inventory found is closed: the two
+      sandboxed-peer gates by a fix, the interposition shim on the MITM paths
+      by measurement and a coverage note, and — the last of them — the
+      harness-path timeout of the two =ah-command-trace-e2e-tests= entries, by
+      making those cells hermetic.
+
+      THE LAST GAP IS CLOSED (2026-11-02). Its cause was named and then fixed.
+      =codex exec= did not exit after =task_complete= while its
+      =plugins-curated-repo-sync= thread ran =git ls-remote= against a
+      hard-coded =https://github.com/openai/plugins.git=
+      (=codex-rs/core-plugins/src/startup_sync.rs=, =OPENAI_PLUGINS_GIT_URL=, a
+      =const=), spending the cells' 120s =RECORD_TIMEOUT= on Codex startup work
+      that has nothing to do with the proxy path under test.
+      =crates/ah-command-trace-e2e-tests/tests/support/codex_proxy_record.rs=
+      now writes =[features] plugins = false= into each run's already-isolated
+      =CODEX_HOME= and asserts afterwards, per cell, that the sync left no
+      trace in =<CODEX_HOME>/.tmp=. The named harness command then passes,
+      including the LITERAL one these two entries name — =just
+      test-rust-package ah-command-trace-e2e-tests --test
+      llm_traffic_capture_ahr --test codex_overload_prevented_halt=, 16/16 on
+      =m4=. Nothing was weakened to get there: no assertion relaxed, no skip
+      added, no proxy disabled, =RECORD_TIMEOUT= still 120s, the
+      =Command::output()= wait untouched — and the recorded upstream traffic
+      was measured to be identical with the feature on and off (same three
+      request-log entries, same nine-tool list, same headers, same
+      100/50/150 token accounting; 1914 of 1915 normalised lines byte-equal,
+      the last differing only in the mock's own epoch and message ids).
+
+      ONE CAVEAT REMAINS RECORDED AND OPEN. It is a scope caveat rather than a
+      gap in this deliverable: H3's and H4's =ah-tui= / =ah-cli= entries were
+      measured with =--lib= added to the named command, because those packages
+      carry 88 integration-test targets the host had no disk for. The cells
+      those entries claim are measured and equal to their Linux counts; the
+      full-package macOS number — and with it how many of H3's 12 pre-existing
+      Linux failures have macOS company — is still unmeasured. The =ah-tui
+      --lib silence= entry says so in place and is left open deliberately.
+    - [x] The platform inventory below: every test H1-H4's Verification
+      entries name, with its gate (or absence of one) cited by line, and —
+      where it cannot run here — the fix-or-record decision. Taken by reading
+      the sources on =m4=, because the host has no disk to build the whole of
+      with. All fourteen entries have since been measured and say so: all
+      fourteen are =passing=. None is left =pending= and none =failing= — the
+      two =ah-command-trace-e2e-tests= entries, which were =failing= at the
+      harness command they name, were fixed rather than re-scoped; see
+      deliverable 1.
+
+      Two gates were found, and they are the same gate: a test whose subject
+      is a *sandboxed peer* named the Linux sandbox shape directly instead of
+      the platform's. Both are now closed.
+      - GAP #1, =ah-background-proc= =control.rs=: fixed. =ah_ipc::peer=
+        gained =seatbelt_peer= — a process under a real macOS Seatbelt
+        profile, which is what =PeerProcess::sandbox_attestation= reads
+        through =sandbox_check= — and the alias =sandboxed_peer=, whichever
+        of the two shapes the target has.
+      - GAP #2, =ah-server= =control_plane_steering_gate.rs=: fixed, in the
+        two edits GAP #1's alias made possible and no more. See its entry
+        below.
+
+      Everything else H1-H4 names is already free of a platform gate: 14 of
+      the 17 named files carry no =target_os= condition on any cell the
+      entries point at, and the three =#![cfg(unix)]= files are satisfied on
+      macOS. One reading was wrong and is corrected in the =llm-api-proxy=
+      entry below: the native =LD_PRELOAD= / =DYLD_INSERT_LIBRARIES=
+      redirector is *not* off the H1 MITM paths, and Codex's linkage differs
+      between the platforms, so those two paths carry an unmeasured platform
+      difference rather than none.
+    - [x] GAP #2 fixed: =control_plane_steering_gate.rs= widened to run on
+      macOS through =sandboxed_peer=, and its four cells measured passing
+      here.
+    - [x] The per-package runs for the nine entries that were =pending= on
+      disk alone: all nine are now measured on =m4=, every count equal to its
+      Linux count, no failure and no unexpected skip. H1's Codex proxy-path
+      run is among them.
+    - [x] The two =ah-command-trace-e2e-tests= runs AT THE COMMANDS THE
+      ENTRIES NAME. Done on =m4= at 2026-11-02, at the literal command: =just
+      test-rust-package ah-command-trace-e2e-tests --test
+      llm_traffic_capture_ahr --test codex_overload_prevented_halt= → =16
+      tests run: 16 passed, 0 skipped=. Their assertions had already been
+      measured and held (H2's =llm_traffic_capture_ahr= 13/13, H1/H2's
+      =codex_overload_prevented_halt= 3/3, with the MITM shim measurement
+      reproduced end to end through the recorder); what failed was only the
+      harness path, and the hermeticity fix named in deliverable 1 fixes it
+      rather than working around it.
 
 *** Verification
-    - The same tests, on =m4=.
+    - test_name: just test-rust-package-focused llm-api-proxy --test codex_overload_absorption
+      file: crates/llm-api-proxy/tests/codex_overload_absorption.rs
+      description: H1's four transports (no-proxy baseline, request-rewriting, MITM over HTTP, MITM over the Responses WebSocket; `PROXY_PATHS` at :81-85). PLATFORM STATUS: compiles and runs on macOS. The only file-level gate is `#![cfg(unix)]` (:33), satisfied here. The cells are gated on the Codex binary, not on the platform: `require_codex!` (:578-583) expands to `ci_skip_tracker::skip_if_binary_unavailable!("codex", ..)`, which skips only when `which("codex")` fails — and Codex 0.154.0 is on PATH on `m4` (`/nix/store/klc6x6ql0wvqxy4fy488kzinpb5fd9im-codex-0.154.0/bin/codex`, a native arm64 Mach-O that reports `codex-cli 0.154.0`), the same version H1 passed on. PER PATH, what each needs and what blocks it. (a) No-proxy baseline (`codex_halts_on_each_overload_signal_without_the_proxy`, :598): Codex plus the scenario mock, which is this workspace's own `llm-api-proxy test-server` (`CARGO_BIN_EXE_llm-api-proxy`, :153-155). No platform constraint. (b) Request-rewriting: `llm-api-proxy proxy` with `/prepare-session` (:400-430), plain HTTP on loopback. No platform constraint. (c) and (d) MITM over HTTP and over the WebSocket: `llm-api-proxy raw-tls-mitm-launch` (:442-490). Codex reaches the interceptor through the `HTTPS_PROXY` child-env templates (:447-470) rather than through connect-redirection, and the test says so in place ("a statically linked binary cannot be connect-redirected; the redirect origin is required but unused", :448-450). CORRECTION (H5 review): an earlier reading of this entry said the native `LD_PRELOAD` redirector — whose macOS analogue `DYLD_INSERT_LIBRARIES` is noted at `crates/llm-api-proxy/src/mitm.rs:15` — is "off this path entirely". It is not. No `--node-connect-shim` is passed, so `raw-tls-mitm-launch` builds `Redirector::Native` (`crates/llm-api-proxy/src/main.rs:3473-3483`), which *requires* the shim cdylib to resolve (`resolve_command_trace_shim`, a hard error when it is absent) and then injects it into the Codex child at `main.rs:3648` through `inject_command_trace_shim` (:4417), whose macOS arm sets `DYLD_INSERT_LIBRARIES` (:4425-4428). What differs between the platforms is Codex's own linkage, and it differs in the direction that matters: the Linux binary is preload-immune, while the Codex 0.154.0 on `m4` is `Mach-O 64-bit arm64 ... DYLDLINK` against `/usr/lib/libSystem.B.dylib` (measured with `file`/`otool -L`), so the shim that cannot load on Linux *can* load here. The redirection itself still comes from `HTTPS_PROXY`, and System Integrity Protection does not strip the variable for a Nix-store binary, but the shim's constructor and its `connect`/`posix_spawn` interposition would be in the Codex process on macOS and not on Linux. The CA is the per-session one, because no `--device-ca-dir` is passed and `load_device_ca` then returns `Ok(None)` (`crates/llm-api-proxy/src/main.rs:2603-2605`); it is trusted process-scoped through the `CODEX_CA_CERTIFICATE` environment variable (`crates/llm-api-proxy/src/trust_env.rs:277-278`), so no system keychain entry, no administrator rights and no entitlement are involved. The Linux-only Landlock egress confinement (`crates/llm-api-proxy/src/collection_mode.rs:217` and its `#[cfg(not(target_os = "linux"))]` stub at :263) is not reached, because no collection-mode flag is passed. Child reaping has an explicit non-Linux arm (`main.rs:3673-3674`) where Linux uses `ah_proc_contain::forward_signals`. DECISION, now that the run has happened: paths (a) and (b) carry no platform constraint. Paths (c) and (d) carry a real platform difference — the interposition shim loads into Codex here and cannot on Linux — and it is **measured**: mechanism only, no effect on outcome, so it is a coverage note and not a gap. The numbers and the two falsifications are in `status:` and `falsifying_mutation:` below, and the note is in `specs/Halt-Discovery.md` § Provider overload absorption
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02 with Codex 0.154.0 from the dev shell. `just test-rust-package-focused llm-api-proxy --test codex_overload_absorption`: `25 tests run: 25 passed, 0 skipped` in 95.862s — the same count, the same cells and the same assertions as the Linux run, with nothing skipped, so all four transports ran. THE MITM MEASUREMENT THE ENTRY ABOVE DEMANDED, taken over both MITM paths with the shim's own instrument (`AH_CMDTRACE_CONNECT_REDIRECT_LOG`, which records every interposed `connect(2)` and every preload-hide decision). RESULT: the shim loads into Codex on macOS, exactly as predicted, and it changes nothing the test judges. (1) `bin/codex` in the Nix store is a 50 KB sibling wrapper around a 222 MB `.codex-wrapped`, both `Mach-O arm64 ... DYLDLINK`. The shim's constructor ran in 32 wrapper launches (`action: "defer"`, `skip_count: 1` — the launcher's `native_hide_preload_skip_count` deliberately carries the dylib through the wrapper's `exec`) and in 32 real-binary launches (`action: "hide"`, `skip_count: 0`, which removes `DYLD_INSERT_LIBRARIES` so it propagates no further). No third executable ever reported the shim, so nothing leaked into the system `arm64e` tools — the hazard the production comment at `crates/ah-command-trace-shim/src/platform/macos.rs:112-123` exists to avoid. Both constructor runs logged "Shim initialized with connect redirection only". (2) Every TCP connect Codex made then went through the shim's hook — 77 of them — and every single one was `no-match`, `redirected: null`. The requested addresses were the MITM listener on loopback, which Codex got from `HTTPS_PROXY`; none was the dummy `127.0.0.1:9` redirect origin the flag requires. CLASSIFICATION: a real platform difference in MECHANISM with no effect on OUTCOME, so it is a coverage note and not a gap — recorded in `specs/Halt-Discovery.md` § Provider overload absorption, Coverage notes, with these numbers, and in the test's own comment at the `--origin` flag, whose previous wording ("a statically linked binary cannot be connect-redirected") was true of Linux only. Worth naming in the other direction too: because the Linux Codex is preload-immune, the shim's injection, the bounded wrapper-chain skip count and the preload-hide step are exercised inside a real agent ONLY here, so macOS coverage of this path is a superset of Linux's
+      falsifying_mutation: not owed — H1 proved these cells by mutation on Linux and H5 changed no production code they touch. The macOS-specific claim was falsified directly instead, which is stronger than a mutation: the shim's own connect/preload log was read out of the live run (above), and `Redirector::Native`'s dependence on the shim was confirmed by hiding the cdylib from `find_shim_in_dir`, at which point `raw-tls-mitm-launch` refuses to start with "command-trace shim not found; pass --shim or set AH_COMMAND_TRACE_SHIM" and never launches Codex — so the shim is genuinely on this path and the measurement above is not of an inert file
+      allowed_mocks: as H1: the LLM is the scenario mock, since provider overloads cannot be produced on demand from a live provider
+    - test_name: just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr
+      file: crates/ah-command-trace-e2e-tests/tests/llm_traffic_capture_ahr.rs
+      description: H2's capture tests over all four paths, including the request-rewriting WebSocket (`per_path!` at :771-790). PLATFORM STATUS: no platform gate. `#![cfg(unix)]` (:31) is satisfied; the Codex gate is the same `skip_if_binary_unavailable!` (:760) and Codex is present. What it additionally needs over the entry above is the recorder: `ah agent record --headless` and `llm-api-proxy`, both resolved from the workspace build (`workspace_binary_path`, `tests/support/capture_ahr.rs:190-195` and :212-230). Two macOS hazards were checked and are already handled in the shared runner `tests/support/codex_proxy_record.rs`. The recorder runs with `AH_CMDTRACE_LOG=0` and no shim (:370-372), so the macOS `DYLD_INSERT_LIBRARIES` preload path of `crates/ah-tui/src/record.rs:7860` is never exercised and System Integrity Protection is not in play. The notification socket is deliberately created under a short prefix in `/tmp` ("A Unix socket path is limited to ~104 bytes: keep it short", :262-264), which is the macOS `sun_path` limit — the long `$TMPDIR` under `/var/folders/...` that `tempfile` would otherwise pick is already avoided. DECISION, after the run: both readings held and nothing in the code needed fixing — but the run found what reading could not, and it is not a code-level platform gate either: the named harness command fails on every attempt on macOS on the recorder-supervised paths — though NOT on every such cell; per-cell incidence varies, see `status:` — while every cell passes when the binary is run directly. See `status:`
+      status: passing on macOS AT THE COMMAND THIS ENTRY NAMES, since 2026-11-02. Measured on `m4` (macOS 25.5.0, arm64, Codex 0.154.0) at the literal command, both test targets together: `just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` → `16 tests run: 16 passed, 0 skipped`. That is this entry's 13 cells plus the three of the `codex_overload_prevented_halt` entry below. WHAT FIXED IT: the cells are now hermetic. `tests/support/codex_proxy_record.rs` writes `[features] plugins = false` into each run's isolated `CODEX_HOME`, which gates off the `plugins-curated-repo-sync` thread that was spending the 120s `RECORD_TIMEOUT` on a `git ls-remote` of a hard-coded `github.com/openai/plugins.git`, and `assert_curated_plugins_sync_never_ran` fails the cell if that sync ever runs again. No assertion was relaxed, no skip added, no proxy disabled and `RECORD_TIMEOUT` was NOT raised; the recorded upstream traffic is identical with the feature on and off, so the fix removes a network call and nothing else. The fail-closed behaviour was demonstrated twice independently, by flipping the one word to `plugins = true` and watching the new assertion catch a `_rewriting` cell. EVERYTHING BELOW IS THE HISTORY THAT NAMED THE CAUSE, AND IS KEPT FOR THAT REASON. THE NAMED COMMAND USED TO FAIL ON macOS ON EVERY ATTEMPT — BUT NOT ON EVERY CELL, AND "DETERMINISTICALLY" WAS TOO STRONG. `just test-rust-package-focused ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` has failed on every attempt — three for three across this agent's run and the reviewer's two — always on the `_rewriting`/`_rewriting_websocket` cells, always at the tests' own 120s `RECORD_TIMEOUT` (120.18s), never on a MITM cell (`16 tests run: 10 passed, 6 failed` and `16 run: 11 passed, 5 failed`). WHICH `rewriting*` cells fail VARIES: counted from the one preserved directory per failed cell under `/Users/Shared/.aht-37dd95b7/`, 5 of the 7 `rewriting*` cells failed in one 16-cell run and 6 of 7 in the other, with `bodies_round_trip_through_the_ahr_rewriting_websocket` passing in both. The subsequent `sample(1)` measurement also NAMED THE CAUSE and it is not the `setsid()` descendant: `codex exec` does not exit after `task_complete` while its `plugins-curated-repo-sync` thread waits on a `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git`, and all twelve preserved failing cells stopped inside that `ls-remote`. See the issue file for the measurement and for the revised direction. It is NOT load-dependent and NOT disk-dependent; an earlier revision of this entry said it was and that was wrong. THE CELLS THEMSELVES PASS, at the exact invocation `scripts/rust-test-binary-env.sh <target>/debug/deps/llm_traffic_capture_ahr-<hash> --test-threads=1`, which runs the libtest binary directly and never enters nextest: `13 passed; 0 failed; 0 ignored; 0 filtered out` in 48.41s, all four paths — `bodies_round_trip`, `planted_credentials_are_absent` and `the_size_cap_records_its_notice` each over `rewriting`, `rewriting_websocket`, `mitm_http` and `mitm_websocket`, plus `a_third_party_grant_session_is_refused_the_traffic_capture`. Zero of eight direct attempts have failed. So every assertion in this file holds on macOS while the command this entry names does not run green, and that gap is the milestone's remainder rather than something this status hides. Both macOS hazards the entry predicted held: the short `/tmp` socket prefix kept the path inside the `sun_path` limit, and the recorder ran without the shim. ELIMINATED, each by a measurement on the direct path that PASSED: the nix dev shell (8.02s); the ephemeral PostgreSQL (9.80s); `STACKABLE_HOOKS_LOG=1` + `AGENTHARBORFS_INTERPOSE_LOG=1` (8.07s); `TMPDIR` redirection (8.33s); the full `run-test-suite.sh` export set at the real `/Users/Shared/.aht-37dd95b7/…` location (8.42s); `stdin=/dev/null` + own session + piped stdio (9.71s); `NEXTEST*` env (8.24s); `nice 0`; and — added here — nextest's whole invocation SHAPE at once: `--exact <name> --nocapture`, cwd set to the crate manifest dir as nextest sets it, own session via `setsid`, piped stdio read to EOF, and `NEXTEST`/`NEXTEST_EXECUTION_MODE`/`__NEXTEST_ATTEMPT` set, all under `scripts/rust-test-binary-env.sh` (9.15s). HOST LOAD IS ELIMINATED: one harness failure was taken deliberately at `nice 0` under load 12 with the nix GC already finished, and the direct binaries then passed back to back on the same host at the same load. DISK IS ELIMINATED: it fails at 22 GiB free and passes at 19 GiB. WHAT REMAINS UNEXCLUDED is `cargo nextest`'s test-process launch IN COMBINATION WITH `scripts/run-test-suite.sh` — neither alone reproduces it, since the wrapper's full export set passes and nextest's full invocation shape passes. The one experiment that would separate them is `run-test-suite.sh` driving the test binary DIRECTLY, with no nextest; it was not run, because that wrapper's 20 GiB pre-flight refuses below the floor and the host is at 17.8 GiB. The floor was not lowered and `AH_TEST_RESOURCE_GUARD` was not faked. The shape of the hang is known and its cause is NOT: in the failed run the proxy had already absorbed all six overloads (`cumulative_wait_ms=3150`, `Request completed successfully … (3304ms)`) and Codex had already logged `task_complete` with "pong" 3.4s in, and the live tree was `ah agent record` → `ah __ah-supervise-command-tree` → `codex` → a `setsid()` `codex` leaf, which is the snapshot-containment limitation `crates/ah-proc-contain/src/command_supervisor.rs` documents for macOS in its own header. THAT SHAPE HAS SINCE BEEN FALSIFIED: the hung tree was `sample(1)`-ed, the `setsid()` descendant is not what the recorder waits on (a probe with one still alive holding the tree's stdio let the recorder exit in under 2s, twice), and the real blocker is Codex's own `plugins-curated-repo-sync` thread waiting on a `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git` — which all twelve preserved failing cells stopped inside. The next step is making the cells hermetic, not more process-containment work. Filed as `issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org`, and deliberately NOT addressed by raising `RECORD_TIMEOUT`, which is the only thing that made the hang visible at all. END OF HISTORY — the fix and its verification are in the first paragraph of this `status:`
+      allowed_mocks: as H2: the LLM is the scenario mock, and its request log is the independent record of what was forwarded
+    - test_name: just test-rust-package ah-command-trace-e2e-tests --test codex_overload_prevented_halt
+      file: crates/ah-command-trace-e2e-tests/tests/codex_overload_prevented_halt.rs
+      description: H1/H2's end-to-end prevented-halt count on three paths (`per_path!` at :167-171), on the same `support/codex_proxy_record.rs` runner as the entry above. PLATFORM STATUS: no platform gate; `#![cfg(unix)]` (:24) is satisfied and the Codex gate is `skip_if_binary_unavailable!` (:156-159). Needs the same two workspace binaries and the same scenario mock. DECISION, after the run: nothing to fix, and the only thing to record is the shared caveat of the entry above
+      status: passing on macOS AT THE COMMAND THIS ENTRY NAMES, since 2026-11-02, for exactly the reason the entry above gives: the cells are hermetic now. The literal `just test-rust-package ah-command-trace-e2e-tests --test llm_traffic_capture_ahr --test codex_overload_prevented_halt` run that proves it covers both entries at once — `16 tests run: 16 passed, 0 skipped` on `m4` — and this entry's three cells are among them. See the entry above for the fix, for why it weakens nothing, and for the fail-closed demonstration. EVERYTHING BELOW IS THE HISTORY THAT NAMED THE CAUSE. THE NAMED HARNESS COMMAND USED TO FAIL ON macOS, DETERMINISTICALLY: `absorbed_overload_is_a_prevented_halt_in_the_ahr_rewriting` timed out at 120.18s in every harness run it was part of — three for three — including one the reviewer took deliberately at 22 GiB free, `nice 0`, load 12, with the nix GC already finished (`3 run: 2 passed, 1 failed`). The two MITM cells passed in all of them. THE CELLS THEMSELVES PASS, at the exact invocation `scripts/rust-test-binary-env.sh <target>/debug/deps/codex_overload_prevented_halt-<hash> --test-threads=1`, which bypasses nextest: `3 passed; 0 failed; 0 ignored; 0 filtered out` in 20.76s, all three paths (`rewriting`, `mitm_http`, `mitm_websocket`). The failing cell alone passes in 8.13s–9.15s, measured repeatedly, once immediately after the harness had just failed it on the same host. The MITM measurement of H1's entry reproduces here end to end through the recorder: the shim's constructor ran in both MITM launches (2 `defer` in the Nix wrapper, 2 `hide` in the real `.codex-wrapped`) and every interposed `connect(2)` was `no-match` or `no-rules`, none redirected. ELIMINATED, each by a measurement on the direct path that PASSED: the nix dev shell (8.02s); the ephemeral PostgreSQL (9.80s); `STACKABLE_HOOKS_LOG=1` + `AGENTHARBORFS_INTERPOSE_LOG=1` (8.07s); `TMPDIR` redirection (8.33s); the full `run-test-suite.sh` export set at the real `/Users/Shared/.aht-37dd95b7/…` location (8.42s); `stdin=/dev/null` + own session + piped stdio (9.71s); `NEXTEST*` env (8.24s); `nice 0`; and — added here — nextest's whole invocation SHAPE at once: `--exact <name> --nocapture`, cwd set to the crate manifest dir as nextest sets it, own session via `setsid`, piped stdio read to EOF, and `NEXTEST`/`NEXTEST_EXECUTION_MODE`/`__NEXTEST_ATTEMPT` set, all under `scripts/rust-test-binary-env.sh` (9.15s). HOST LOAD IS ELIMINATED: one harness failure was taken deliberately at `nice 0` under load 12 with the nix GC already finished, and the direct binaries then passed back to back on the same host at the same load. DISK IS ELIMINATED: it fails at 22 GiB free and passes at 19 GiB. WHAT REMAINS UNEXCLUDED is `cargo nextest`'s test-process launch IN COMBINATION WITH `scripts/run-test-suite.sh` — neither alone reproduces it, since the wrapper's full export set passes and nextest's full invocation shape passes. The one experiment that would separate them is `run-test-suite.sh` driving the test binary DIRECTLY, with no nextest; it was not run, because that wrapper's 20 GiB pre-flight refuses below the floor and the host is at 17.8 GiB. The floor was not lowered and `AH_TEST_RESOURCE_GUARD` was not faked. The shape of the hang is known and its cause is NOT: in the failed run the proxy had already absorbed all six overloads (`cumulative_wait_ms=3150`, `Request completed successfully … (3304ms)`) and Codex had already logged `task_complete` with "pong" 3.4s in, and the live tree was `ah agent record` → `ah __ah-supervise-command-tree` → `codex` → a `setsid()` `codex` leaf, which is the snapshot-containment limitation `crates/ah-proc-contain/src/command_supervisor.rs` documents for macOS in its own header. THAT SHAPE HAS SINCE BEEN FALSIFIED: the hung tree was `sample(1)`-ed, the `setsid()` descendant is not what the recorder waits on (a probe with one still alive holding the tree's stdio let the recorder exit in under 2s, twice), and the real blocker is Codex's own `plugins-curated-repo-sync` thread waiting on a `git ls-remote` / `git fetch --depth 1` of `github.com/openai/plugins.git` — which all twelve preserved failing cells stopped inside. The next step is making the cells hermetic, not more process-containment work. Same issue file as the entry above. END OF HISTORY — that step has since been taken; see the first paragraph of this `status:`
+      allowed_mocks: as H1: the LLM is the scenario mock
+    - test_name: just test-rust-package-focused ah-server -E 'binary(control_plane_steering_gate)'
+      file: crates/ah-server/tests/control_plane_steering_gate.rs
+      description: GAP #2, and the one genuine platform gate in H1-H4 — now FIXED and measured here. PLATFORM STATUS BEFORE THE FIX: the whole test binary was absent on macOS. `#![cfg(target_os = "linux")]` at :29 was file-level, so all four cells — the eleven gated `ControlRequest` kinds, the tunnel cell's "the target socket received no connection at all", the routed pair, and the workspace-lifecycle four — compile away and nothing of H4's enforced read-only boundary is proven on this platform. WHY: the file's own header (:16-21) says it: the peer is "a real process in a new user and PID namespace — the shape of every Agent Harbor Linux sandbox", obtained from `ah_ipc::peer::nested_namespace_peer::spawn` at :150. CLASSIFICATION: a missing macOS counterpart that can be written — the same classification GAP #1 had, and GAP #1 has already supplied the mechanism. `ah_ipc::peer::sandboxed_peer` resolves to `nested_namespace_peer` on Linux and `seatbelt_peer` on macOS and exposes the same `spawn`, and `spawn` is the only member this file uses (the Linux module's `listen`, which has no macOS counterpart, is not used here). The fix was therefore two edits, the same two GAP #1 took in `ah-background-proc`: :29 widened to `#![cfg(any(target_os = "linux", target_os = "macos"))]`, and `sandboxed_peer::spawn` at :150. Nothing else was needed — the prediction held exactly, and the only further change is the file header's own wording, which named the Linux shape as if it were the only one. The macOS attestation the widened cells rest on is production code, not new (`crates/ah-ipc/src/peer.rs`, the `macos` module: `sandbox_check` with a null operation), and the tools `seatbelt_peer` shells out to are present on `m4` (`/usr/bin/sandbox-exec`, `/usr/bin/nc`). DECISION: **fix**, not record — done
+      status: passing; all four cells, measured on `m4` (macOS 25.5.0, arm64) at 2026-11-01. `cargo build -p ah-server --test control_plane_steering_gate` then the test binary directly: `4 passed; 0 failed` in 0.15s
+      falsifying_mutation: in production code, `may_steer_sessions` (`crates/ah-server/src/rpc/server.rs:600`) was changed from `match self.attested` to `match false`, so the control plane never consults the peer attestation. All four cells failed, the first with `StopTask must be refused by the steering gate, got "none"` (`control_plane_steering_gate.rs:270`). Reverted, rebuilt, and all four pass again
+      allowed_mocks: as H4: `NullTaskManager` stands in for a task manager, because the gate refuses before any task manager is reached
+    - test_name: just test-rust-package-focused ah-ipc -E 'test(this_process_is_unsandboxed_and_a_seatbelt_peer_is_not)'
+      file: crates/ah-ipc/src/peer.rs
+      description: The macOS half of the attestation primitive both gates above rest on, added by the GAP #1 fix. Linux already had `this_process_is_unsandboxed_and_a_nested_pid_namespace_is_not` (:971); without its macOS counterpart, every macOS gate built on `PeerProcess::sandbox_attestation` rested on a function never once observed to answer `Sandboxed` on this platform, and a cell asserting a refusal could have passed because the gate refuses everything. The cell asserts all three answers in one run: this very process attests `Unsandboxed`, a process under a Seatbelt profile attests `Sandboxed`, and an unknown peer attests `Unknown`. ON THE PROFILE BEING `(version 1)(allow default)`: the production check is `sandbox_check(pid, NULL, SANDBOX_FILTER_NONE)` (`crates/ah-ipc/src/peer.rs`, the `macos` module), which answers whether the peer runs under a profile *at all*, not how strict that profile is. Measured on `m4` with a standalone C probe calling the same symbol: an unconfined process answers `0`, the same binary under `(version 1)(allow default)` answers `1`, and under a deny-default profile also `1`. The check is therefore monotone in profile strength, the weakest profile is the hardest case a gate built on it has to refuse, and a real deny-default `ah_sandbox_macos` profile is refused a fortiori — while a deny-default profile would first have to be granted the endpoint's socket, which would make the cell prove the profile instead of the gate. DECISION: nothing to fix, nothing to record
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-01. The cell passes, and so does the whole package test binary: `24 passed; 0 failed` in 0.60s
+      falsifying_mutation: `seatbelt_peer::spawn` was changed to exec `/usr/bin/nc` directly instead of through `/usr/bin/sandbox-exec -p "(version 1)(allow default)"`. The cell failed with `a process under a Seatbelt profile must not attest as unsandboxed: Unsandboxed` (`crates/ah-ipc/src/peer.rs:935`). Reverted, rebuilt, and it passes again
+      allowed_mocks: none; the peer is a real process the kernel placed under a real Seatbelt profile
+    - test_name: just test-rust-package-focused ah-background-proc control
+      file: crates/ah-background-proc/src/control.rs
+      description: GAP #1, fixed and measured here. PLATFORM STATUS: the sandboxed-peer cell `a_sandboxed_peer_may_read_a_background_process_and_not_drive_it` was `#[cfg(target_os = "linux")]`; it is now `#[cfg(any(target_os = "linux", target_os = "macos"))]` (:861) and takes its peer from `ah_ipc::peer::sandboxed_peer::spawn` (:880), so the recorder's background-process endpoint proves its `SendKeys`/`Kill` refusal and its `list-background`/`pty-snapshot` answer against a real sandboxed process of this platform's own shape. The module's `#![cfg(unix)]` (:68) is satisfied on macOS; the remaining `#[cfg(target_os = "linux")]`/`#[cfg(not(..))]` pair at :691/:708 is a different cell. Windows is left out deliberately and is recorded in `issues/2026-10-13-windows-cannot-attest-a-recorder-control-peer.org`. DECISION: fixed. This is the only test the GAP #1 fix unblocks on its own; the other test it makes possible is GAP #2's, which took its own two edits and is now fixed too
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-01. The cell passes, and so does the whole package test binary: `113 passed; 0 failed` in 16.74s
+      falsifying_mutation: two, and the second is the one that answers whether a Seatbelt-confined peer is really confined. (1) PRODUCTION: `answer_connection` (`crates/ah-background-proc/src/control.rs:646`) was changed from `match request.op.steers()` to `match false`, so no request consults `require_unsandboxed_peer`. The cell failed with `a sandboxed peer must not send-keys: KeysSent { id: "cmd-abc", bytes: 1 }` (:909). (2) THE SANDBOX ITSELF: `seatbelt_peer::spawn` was changed to exec `/usr/bin/nc` directly instead of through `/usr/bin/sandbox-exec -p "(version 1)(allow default)"`, leaving every other byte of the peer identical. The cell failed with the same `KeysSent` panic — so the Seatbelt profile, permissive as it is, is the whole of what makes the kernel refuse this peer, and the cell is not vacuous. Both reverted and rebuilt; the cell passes again
+      allowed_mocks: none; the peer is a real sandboxed process against the real endpoint
+    - test_name: just test-rust-package-focused ah-server session_subscription
+      file: crates/ah-server/src/rpc/server.rs
+      description: PLATFORM STATUS: runs unconditionally. `#[cfg(test)] mod session_subscription_tests` (:2957-2958) carries no target condition, and neither cell does; both reach `subscribe_session_events` through a `tokio::net::UnixStream::pair()` and need no upstream, because `session_router::validate_session_id` runs ahead of the pool lookup (:2421). The many `#[cfg(target_os = "linux")]` attributes elsewhere in this same file (:2515 through :2888) belong to `ui_credential_tests` and `session_capability_tests` and are not this entry's cells; their gate is explained in place (:2512-2514) as keeping `-D warnings` happy about imports only those cells use. DECISION: nothing to fix, nothing to record
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. `just test-rust-package-focused ah-server session_subscription`: `2 tests run: 2 passed, 139 skipped` in 0.19s — the same two cells and the same count as the Linux run
+      allowed_mocks: as H4: none; the writer is a real `ControlWriter` split from a live socket pair
+    - test_name: just test-rust-package-focused llm-api-proxy silence; just test-rust-package-focused llm-api-proxy proxy_silence_roundtrip; just test-rust-package-focused ah-core proxy_silence_roundtrip
+      file: crates/llm-api-proxy/src/silence.rs
+      description: H3's proxy half. PLATFORM STATUS: runs unconditionally. `crates/llm-api-proxy/src/silence.rs` contains no `target_os` condition, no `#![cfg(..)]`, no `#[ignore]` and no environment gate on any of its 16 cells (:900-:1416), including the two that use a real socket — `a_hostile_request_target_reaches_no_incident` (:1202) and `each_scenario_session_ends_in_its_own_silence_class` (:1295), which drive the real `capture_http_exchanges` middleware over loopback through an axum route; loopback and axum are platform-neutral. The SSZ selector-9 round-trip pair needs nothing of the host at all. DECISION: nothing to fix, nothing to record
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. All three named runs: `llm-api-proxy silence` → `16 tests run: 16 passed` in 3.8s (the same 16 as Linux, including `a_hostile_request_target_reaches_no_incident` and `each_scenario_session_ends_in_its_own_silence_class`, both of which drive the real `capture_http_exchanges` middleware over a loopback socket); `llm-api-proxy proxy_silence_roundtrip` → 1 passed; `ah-core proxy_silence_roundtrip` → 1 passed. No cell behaved differently from Linux
+      allowed_mocks: as H3: the provider is an axum route serving each scenario's response
+    - test_name: just test-rust-package-focused ah-tui silence; just test-rust-package-focused ah-tui unattended
+      file: crates/ah-tui/src/record.rs
+      description: H3's recorder half. PLATFORM STATUS: runs unconditionally. None of the eight cells H3 points at carries a target condition: the attendance seam (:3633, :3707), the attended/unattended rule (:3776, :4024), the class recording (:3987), the one-per-period rule (:4086), the `AntiHaltingMonitor` link (:4159) and the unknown class (:4271). `crates/ah-tui/src/record.rs` does contain `cfg!(target_os = "macos")` branches (the preload variable at :7860, the library name at :15085) and one `#[cfg(target_os = "linux")]` cell at :15692, but none of them is in this set. CAVEAT, and it is a caveat about the package and not about these cells: H3 recorded 12 pre-existing failures in the full `ah-tui` package run on Linux, 11 of them reproducing on `origin/agents`. The macOS package run has not been taken, so how many of those 12 are joined by macOS-specific ones is unmeasured; the eight cells above are what this entry claims, and a package-wide number must be measured before it is written down. DECISION: nothing to fix, nothing to record for these cells
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. `ah-tui --lib silence` → `23 tests run: 23 passed, 751 skipped`, and `ah-tui --lib unattended` → `2 passed`. The 23 are this entry's 5 `record::request_capture_record_tests` silence cells (`a_silence_incident_records_its_class`, `a_silence_links_to_an_open_anti_halting_incident`, `a_silence_of_an_unknown_class_records_nothing`, `a_turn_ended_silence_is_a_halt_only_in_an_unattended_session_nobody_typed_into`, `only_a_raised_silence_incident_is_closed` — listed, to separate them out) plus the 18 of `silence_investigation`, which the substring filter also matches; 5 and 2 are exactly the Linux counts. THE CAVEAT IS NOT CLOSED and is deliberately left open: `--lib` was added to the named command to build the library target alone, because the package has 88 integration-test targets and the host had no disk for them, so the macOS number for the full `ah-tui` package run — and with it the question of how many of H3's 12 pre-existing Linux failures have macOS company — is still unmeasured. This entry claims its own cells and nothing wider
+    - test_name: just test-rust-package-focused ah-tui silence_investigation; just test-rust-package-focused ah-cli silence_verdict
+      file: crates/ah-tui/src/silence_investigation.rs
+      description: H4's launch, boundary, budget and verdict vocabulary. PLATFORM STATUS: runs unconditionally. The 18 cells (:986-:1713) carry no target condition, no `#[ignore]` and no environment gate; they assert over an argument vector and over files in a temporary directory. The two `#[cfg(unix)]` attributes in this file (:439 `process_group(0)`, :469 the `libc::kill` of the process group when the time budget runs out) are production code, not test gates, and macOS is `unix`, so the budget-overrun cell exercises the same code here. `crates/ah-cli/src/agent/silence_verdict.rs` has no conditional compilation at all. DECISION: nothing to fix, nothing to record
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. `ah-tui --lib silence_investigation` → `18 passed; 0 failed`, and `ah-cli --lib silence_verdict` → `2 passed; 0 failed`. Both counts are the Linux ones. The `#[cfg(unix)]` production sites this entry names (`process_group(0)`, the `libc::kill` of the process group at the budget deadline) are compiled in on macOS, so the budget-overrun cell exercised the same code here rather than a stub
+    - test_name: just test-rust-package-focused ah-cli -E 'binary(silence_investigation)'
+      file: crates/ah-cli/tests/silence_investigation.rs
+      description: H4's scripted investigator. PLATFORM STATUS: runs unconditionally; there is no file-level or per-cell target condition. The `#[cfg(unix)]` at :131 is the `chmod 0o755` inside the `scripted_investigator` helper, satisfied on macOS, and the script it writes starts `#!/usr/bin/env bash` rather than `#!/bin/bash` (:457-458) — written for NixOS, and portable to macOS for the same reason. The fifth cell, `a_real_agent_investigating_an_uncatalogued_halt_files_exactly_one_issue` (:480), is gated on `AH_TEST_REQUIRE_REAL_AGENTS=1` (:482) and then on the agent binary; with the variable unset it records itself skipped through `ci_skip_tracker` rather than passing silently, which is what it did on Linux too. CLASSIFICATION of that one gate: not a platform gate and not merely convenient either — it is this repository's cost gate on spending a real agent, it behaves identically on both platforms, and the refusals the scripted cells assert are proved against real sandboxed processes by the two entries above. DECISION: nothing to fix; the real-agent gate is recorded here rather than removed
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. The `silence_investigation` test binary, run through `scripts/rust-test-binary-env.sh`: `5 passed; 0 failed; 0 filtered out` in 0.96s — the same five as Linux, the four scripted cells plus the real-agent cell recording itself skipped through `ci_skip_tracker` with `AH_TEST_REQUIRE_REAL_AGENTS` unset, which is the behaviour the entry predicted and not a host-skip. The `#!/usr/bin/env bash` shebang and the `#[cfg(unix)]` `chmod 0o755` both carried over to macOS unchanged
+      allowed_mocks: as H4: the agent is a shell script, which is also what puts the launch's argv under assertion
+    - test_name: just test-rust-package-focused ah-command-trace-server proxy_silence; just test-rust-package-focused ah-command-trace-server investigator
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+      description: H3's and H4's configuration tables. PLATFORM STATUS: runs unconditionally. Neither the `[anti_halting.proxy_silence]` cells nor the `investigator` ones carry a target condition; they are pure TOML/JSON decision tables over `settings_notices`. This file does hold two `cfg!(target_os = "linux")` expressions (:1757 in the notice builder, :2679 in a test), but they concern a different key — `diagnostics.freeze_before_capture`, a Linux cgroup v2 operation — and they are the shape H5 should prefer wherever a platform difference is real: the production code emits a different notice per platform and the test asserts the right one on each, so the cell runs on macOS and proves the macOS sentence rather than being compiled away. DECISION: nothing to fix, nothing to record
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. `just test-rust-package-focused ah-command-trace-server proxy_silence` → `2 tests run: 2 passed, 122 skipped`; `... investigator` → `1 test run: 1 passed, 123 skipped`. The same counts as Linux. (The two `cfg!(target_os = "linux")` expressions this entry mentions belong to the `diagnostics.freeze_before_capture` cell, which neither filter selects; they are untouched by this run either way)
+    - test_name: just test-rust-package-focused ah-cli proxy_silence; just test-rust-package-focused ah-cli a_repository_cannot_shape_an_investigation_it_cannot_ask_for
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: H3's and H4's launcher and policy-floor halves. PLATFORM STATUS: runs unconditionally. `proxy_silence_flags_follow_the_anti_halting_config` (:6961), `proxy_silence_investigate_is_floored_away_from_a_repository` (:7069) and `a_repository_cannot_shape_an_investigation_it_cannot_ask_for` (:7129) each carry only `#[test]` and `#[serial_test::serial(env)]`. The file has many `#[cfg(unix)]` and `cfg!(target_os = "macos")` sites, including a macOS arm in the launcher itself (:1882, :4792), but none gates these three cells. DECISION: nothing to fix, nothing to record
+      status: passing; measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02. `ah-cli --lib proxy_silence` → `2 passed; 0 failed`, and `ah-cli --lib a_repository_cannot_shape_an_investigation_it_cannot_ask_for` → `1 passed; 0 failed`. Both are the Linux counts. The macOS arms the file does carry (`:1882`, `:4792`) gate other code and none of these three cells
+    - test_name: just test-rust-package-focused ah-config-types policy_floor; just test-rust-package-focused ah-core unattended; just test-rust-package-focused ah-notification-routing proxy_silence; just test-rust-package-focused ah-hang-diag halt_mechanisms
+      file: crates/ah-config-types/src/policy_floor.rs
+      description: The four remaining H3/H4 layers, grouped because each has the same answer. PLATFORM STATUS: all run unconditionally, and none has a `target_os` condition, an `#[ignore]`, an environment gate or an external-binary dependency. `crates/ah-config-types/src/policy_floor.rs`: no conditional compilation anywhere (its one `std::env::var` at :4381 is a test restoring its own marker variable). `crates/ah-core/src/agent_executor.rs:2378`, `a_non_interactive_launch_tells_the_outer_recorder_it_is_unattended`: `#[test]` and `#[serial_test::serial(env)]` only; the file's `#[cfg(unix)]` sites are other cells. `crates/ah-notification-routing/tests/agent_session_proxy_silence.rs`: no conditional compilation and no subprocess — a real migrated SQLite queue, which is portable. `crates/ah-hang-diag/src/halt_mechanisms.rs`: no conditional compilation; its five cells compare `HALT_MECHANISMS` with the closed enums and with `specs/Halt-Mechanisms.md` read out of the source tree, which is platform-neutral. DECISION: nothing to fix, nothing to record for any of the four
+      status: passing; all four measured on `m4` (macOS 25.5.0, arm64) at 2026-11-02, each at the exact command named above: `ah-config-types policy_floor` → `31 tests run: 31 passed, 291 skipped`; `ah-core unattended` → `1 test run: 1 passed, 840 skipped`; `ah-notification-routing proxy_silence` → `4 tests run: 4 passed, 270 skipped` (nextest listed them and all four are `agent_session_proxy_silence`'s own cells, over a real migrated SQLite queue); `ah-hang-diag halt_mechanisms` → `5 tests run: 5 passed, 443 skipped`. Every count matches the Linux run
+
+*** Outstanding Tasks
+    - [X] Clear host disk on =m4=. Done by the operator
+      (=nix-collect-garbage -d= on the 229 GB store, which freed 33 GB), and
+      spent: the cold build of =llm-api-proxy=, =ah-tui=, =ah-cli= and the
+      e2e package — a 376-crate closure, with =CARGO_INCREMENTAL=0= and
+      =CARGO_PROFILE_DEV_DEBUG=0= on every invocation — took the volume to
+      10.8 GB at its low point, against the operator's 10 GB floor, and APFS
+      reclamation then returned it to ~16 GB. The cargo target root finished
+      at ~20 GB.
+
+      Notes for whoever next runs tests on this host, because two of these
+      cost time to discover:
+      - =scripts/run-test-suite.sh= has a 20 GiB pre-flight floor
+        (=AH_TEST_MIN_FREE_DISK_GB=, default 20, =run-test-suite.sh:866=).
+        The first nine runs cleared it; the rest did not. Those were taken by
+        compiling with =cargo nextest list= (which builds without running
+        nextest's setup scripts) and executing the resulting test binaries
+        directly through =scripts/rust-test-binary-env.sh=, which is the same
+        fallback the three earlier entries used.
+      - =cargo test= is disabled in this dev shell, and
+        =scripts/check-test-resource-guard.sh= refuses a bare
+        =cargo nextest run=. That guard must NOT be satisfied by setting
+        =AH_TEST_RESOURCE_GUARD=1= by hand: it would be faking an isolation
+        layer rather than having one. Building and running the test binary is
+        the honest route; faking the variable is not.
+      - Pruning final test EXECUTABLES from =$CARGO_TARGET_DIR/debug/deps=
+        (no-dot, non-build-script files) is a safe ~2 GB lever between
+        crates; cargo rebuilds them on demand. Do not touch the =.rlib=/
+        =.rmeta= artifacts, whose liveness is a graph and not a timestamp.
+    - [X] Take the remaining measurements. All taken. All 14 Verification
+      entries are =passing=, every count equal to its Linux count. The two
+      =ah-command-trace-e2e-tests= entries were the last two =failing=, because
+      the harness command they name timed out on every attempt on macOS (not on
+      every cell: see the entry's `status:`) even though their assertions held
+      when the test binaries were invoked directly. That cause was named and
+      then removed; see H5's remainder, below.
+    - [X] Measure what the interposition shim does to Codex on macOS on H1's
+      two MITM paths, and classify it. Done, and it is a coverage note rather
+      than a gap: the shim loads here and cannot on Linux, and it redirects
+      nothing on this path because the redirect origin is a dummy the agent
+      never addresses. Both halves were falsified rather than assumed — the
+      launcher refuses to start without the cdylib, and the connect hook was
+      shown to be live by a rule that does match. See the
+      =codex_overload_absorption= entry and specs/Halt-Discovery.md
+      § Provider overload absorption.
+    - [X] H5's remainder: name the cause of the harness-path timeout on the
+      recorder-supervised e2e cells (every run, not every cell), filed as
+      =issues/2026-11-02-the-recorder-wrapped-codex-e2e-cells-time-out-deterministically-under-cargo-nextest-on-macos-with-codex-still-alive-after-task-complete.org=.
+      The cause is named AND removed; the issue file stays =open= for two
+      robustness items that are not this milestone's, listed under 2 below.
+      1. DONE (2026-11-02). =sample(1)= of the live tree named the blocker and
+         it is none of the four candidates this step listed: Codex itself does
+         not exit after =task_complete= while its =plugins-curated-repo-sync=
+         thread waits on a =git ls-remote= / =git fetch --depth 1= of
+         =github.com/openai/plugins.git=; the supervisor is idle in =pselect=
+         and the recorder idle in =_pthread_join=. All twelve preserved failing
+         cells stopped inside that =ls-remote=. The =setsid()= escapee is
+         falsified as the cause.
+      2. MOOT, not done, and deliberately not run: =scripts/run-test-suite.sh=
+         driving the test binary directly with no nextest, to separate the
+         wrapper from nextest's launch. It was the separating experiment for a
+         failure that no longer exists — the harness command passes — so there
+         is nothing left for it to separate. The wrapper-vs-nextest question it
+         would have answered is therefore unanswered and recorded as such, not
+         closed by measurement. The issue file's own remaining items (its
+         suggested direction 2 and 3: wait for the child's exit before draining
+         =Command::output()='s pipes with a bound, and make the timeout report
+         the process tree it was waiting on) are genuinely still open, and are
+         why that file keeps =:status: open=. Neither is needed for H5: they
+         harden the diagnostic for the NEXT escapee rather than fix this one.
+      3. DONE (2026-11-02), and it was indeed the first job: the cells are
+         hermetic. =[features] plugins = false= in each run's isolated
+         =CODEX_HOME=, which is the only gate there is
+         (=PluginManager::maybe_start_curated_repo_sync_for_config= runs only
+         =if config.plugins_enabled=, and =Config::plugins_config_input= sets
+         that from =features.enabled(Feature::Plugins)=), plus
+         =assert_curated_plugins_sync_never_ran= so a future Codex that
+         re-enables the sync fails the cell instead of silently restoring the
+         120s hang. Two alternatives were measured DEAD rather than assumed:
+         pre-seeding the curated snapshot cannot help, because
+         =sync_openai_plugins_repo_via_git= calls =git_ls_remote_head_sha=
+         BEFORE it compares the local sha; and
+         =CODEX_SANDBOX_NETWORK_DISABLED= / =CODEX_NETWORK_PROXY_ACTIVE= are
+         not read by the sync at all.
+      The disk note this step used to carry no longer applies — the fix needed
+      no sweep, and the literal =just test-rust-package= run that verifies it
+      was taken at 38-43 GiB free with =CARGO_INCREMENTAL=0=, without lowering
+      =AH_TEST_MIN_FREE_DISK_GB= and without faking =AH_TEST_RESOURCE_GUARD=.

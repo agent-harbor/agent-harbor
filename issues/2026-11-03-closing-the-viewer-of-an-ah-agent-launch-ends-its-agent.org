@@ -1,0 +1,41 @@
+#+TITLE: Closing the viewer of an ah <agent> launch ends its agent, because the recorder lives in the viewer process
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: fleet pin 7521d7f30 (ah 0.6.16), launched exactly as =ai --ah-lite claude= does, nixos-ci-bare-003; process model matches fleet pid 980269 on nixos-ci-bare-001
+  :area: crates/ah-cli/src/agent_launchers.rs (run_with_recording, foreground), crates/ah-tui/src/record.rs (execute, claim_session_socket)
+  :END:
+
+* Observed
+
+  =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+  --home-isolation host -- ...= in a tmux pane is one process that:
+
+  - draws the viewer on the pane's tty;
+  - holds all three =ptmx= masters of the agent's pts (no other process
+    holds one);
+  - listens on the recorder IPC socket (=rec-*/s=), the anti-halting
+    takeover socket (=takeover-*/takeover.sock=, which moves hung *tool
+    commands* to the recorder, not the agent's PTY) and =cmdtrace.sock=;
+  - serves no session (follower) socket: =run_with_recording= passes
+    =session_socket: None=.
+
+  =tmux kill-pane= on that pane ended the agent at once (claude printed
+  =claude --resume 72dd0398-...=), the session was recorded =failed=, and an
+  =ah session attach= follower in another window showed "Session ... ended".
+
+  By contrast =ah claude --detach= runs the same recorder headless in its
+  own session. Killing its =ah session attach= viewer left the agent running.
+  Reattaching with a newer build's =ah session attach= repainted the whole
+  screen, including the unsent draft and the cursor, and input and resize
+  went through.
+
+* Expected
+
+  specs/Daemon-Hot-Upgrades.md § Launch Shapes → Native TUI Agents: the
+  multiplexer launches =ah agent record --headless ...= and the visible
+  terminal is a follower. specs/CLI/session.md § ah session attach:
+  "Detaching ... does not stop the agent, does not end the session". A
+  viewer exit, crash, pane loss or upgrade must not end the session.

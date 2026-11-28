@@ -1,0 +1,31 @@
+#+TITLE: Drop the installer's mkdir lock once the fleet has the flock installer
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-06; deferred until the condition below holds)
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ origin/agents b1eaeb80fdf
+  :area: scripts/install-git-hooks.sh (ah_hooks_lock)
+  :END:
+
+* Observed
+
+  Since 621743de9c the installer takes two locks when =flock= is available:
+  the flock lock and then the =ah-install-git-hooks.lock.d= mkdir lock. The
+  mkdir lock exists only so that installers from 99d38376bb, which take only
+  the mkdir lock when =flock= is not on the dev shell's PATH, still exclude
+  the new ones while the fleet moves over. It costs a second lock, a
+  takeover path for stale directories, and a known gap: two waiters that
+  take over the same stale directory at once can both proceed.
+
+* Expected
+
+  Once no host can run an installer that relies on the mkdir lock alone,
+  the installer takes only the flock lock, keeping mkdir as the fallback
+  for a shell without =flock=.
+
+* Condition (manager, 2026-11-06)
+
+  Drop the mkdir lock two pins after every host's dev shell has the flock
+  installer (ebec3ccd5f or later, with =nix/flock-only.nix=). Until then,
+  keep both. The same condition is recorded in the comment above
+  =ah_hooks_lock=.

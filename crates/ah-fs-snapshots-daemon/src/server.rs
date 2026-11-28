@@ -3099,7 +3099,8 @@ impl DaemonState {
                                             | TaskManagerMessage::TerminalStatusPublished(_)
                                             | TaskManagerMessage::ProducerDrained(_)
                                             | TaskManagerMessage::RegisterRecorderControl(_)
-                                            | TaskManagerMessage::RecorderControlVerdict(_),
+                                            | TaskManagerMessage::RecorderControlVerdict(_)
+                                            | TaskManagerMessage::ScreenBacklogRequest(..),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is
@@ -3647,9 +3648,22 @@ impl DaemonState {
 /// Only dev mode (`AH_DEV_MODE=1`, where the daemon runs as the developer
 /// behind a 0700 per-user runtime dir) gets default-open. In production the
 /// answer is `false`, so `validate_*` fails closed until an allowlist (or
-/// explicit `--unrestricted`) is supplied.
+/// explicit `--unrestricted`) is supplied. It reads the raw `AH_DEV_MODE` in
+/// both build channels; only path resolution ignores it in a `release` build.
 fn is_dev_mode_default_open() -> bool {
     ah_domain_types::workspace::is_dev_mode()
+}
+
+/// Whether `AH_DEV_MODE` (`dev_mode`) opens the validators by default for a
+/// daemon serving `socket_path`: only behind a per-user socket.
+///
+/// Default-open in dev mode is acceptable because the daemon then serves one
+/// user. A `release` build ignores `AH_DEV_MODE` when it resolves its socket
+/// (`ah_domain_types::workspace::dev_mode_applies`), so in dev mode it can
+/// serve the system-wide socket every user reaches (and a root daemon binds
+/// it). There `AH_DEV_MODE` opens nothing; `--unrestricted` still does.
+pub fn dev_mode_default_open_for(dev_mode: bool, socket_path: &Path) -> bool {
+    dev_mode && !ah_domain_types::workspace::is_system_wide_snapshots_socket(socket_path)
 }
 
 /// Validate a ZFS dataset name's structure independently of any allowlist.
@@ -5177,6 +5191,37 @@ exit 99
         let state = state_with_allowlist(vec![], vec![], false);
         assert!(state.validate_btrfs_path("/anything").is_err());
         assert!(state.validate_zfs_dataset("pool/anything").is_err());
+    }
+
+    /// `AH_DEV_MODE` opens a daemon by default only behind a per-user socket.
+    /// A `release` build in dev mode resolves the system-wide socket (or a
+    /// root daemon binds it), and serving every user default-open there would
+    /// lift the dataset restrictions machine-wide
+    /// (`issues/2026-11-04-a-release-daemon-started-from-a-dev-shell-uses-the-per-user-fs-snapshots-socket-for-its-whole-life.org`).
+    #[test]
+    fn dev_mode_default_open_never_applies_to_a_system_wide_socket() {
+        let per_user = Path::new("/run/user/1000/agentharborfsd/ah-fs-snapshots-daemon");
+        let per_worktree =
+            Path::new("/run/user/1000/agentharborfsd/checkout-0123abcd/ah-fs-snapshots-daemon");
+        let macos_per_user =
+            Path::new("/Users/dev/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon");
+        for socket in [per_user, per_worktree, macos_per_user] {
+            assert!(dev_mode_default_open_for(true, socket), "{socket:?}");
+            assert!(!dev_mode_default_open_for(false, socket), "{socket:?}");
+        }
+
+        let linux_system =
+            Path::new(ah_domain_types::LINUX_SYSTEM_SOCKET_DIR).join("ah-fs-snapshots-daemon");
+        let macos_system = Path::new(ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR)
+            .join("ah-fs-snapshots-daemon");
+        // On macOS `/var` is a symlink to `/private/var`: a daemon given the
+        // resolved spelling serves the same system-wide socket.
+        let macos_system_private =
+            Path::new("/private/var/run/agent-harbor").join("ah-fs-snapshots-daemon");
+        for socket in [linux_system, macos_system, macos_system_private] {
+            assert!(!dev_mode_default_open_for(true, &socket), "{socket:?}");
+            assert!(!dev_mode_default_open_for(false, &socket), "{socket:?}");
+        }
     }
 
     /// The explicit `--unrestricted` opt-in restores default-open.

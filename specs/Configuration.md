@@ -28,6 +28,10 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
 
+`<repo>` is the repository of [Repository discovery](#repository-discovery):
+`--repo` when given, otherwise the nearest version-control root above the
+working directory.
+
 A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it is never loaded. `ah config --explain` and `ah workspace show` report it as unread, and `ah workspace import-legacy-config` imports it explicitly into the workspace file.
 
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
@@ -98,9 +102,197 @@ so a configuration is never read from two places at once. A one-time notice
 names the old per-platform file when it exists and is non-empty, so a value
 left behind there after switching is not silently lost.
 
+### Repository discovery
+
+The repository whose `.agents/config.toml` (repo scope) and
+`.agents/config.user.toml` (repo-user scope) a command reads and writes is:
+
+1. the directory named by `--repo`, when given; otherwise
+2. the **nearest version-control root** at or above the working directory (or
+   above `ah agent start --cwd`): the nearest directory holding `.git` (a
+   directory, or the file a linked worktree or submodule has), `.hg`, `.bzr`,
+   `.fslckout` or `_FOSSIL_`. The starting directory is canonicalized first, so
+   one reached through a symlink resolves to the repository it is in.
+
+This is one rule, implemented once (`config_core::paths::discover_repo_root`,
+whose marker list is `ah_repo::VcsRepo`'s), for every consumer of repository
+configuration:
+
+- `ah task` loads `<VcsRepo root>/.agents/…` (`VcsRepo::new(cwd)`, the same walk);
+- `ah agent start` — its third-party-grant policy-floor gate **and** every
+  resolution the session itself makes (Extras, role Extras, credential
+  projection, the role prompt — where a local launch assembles it and where a
+  remote `--server` launch checks the role before dispatch) — resolves from
+  `--cwd` (else the working directory) by this rule, falling back to the
+  starting directory itself when it is in no repository. The gate and the
+  session therefore read the same repository layers; before, the session took
+  `--cwd` literally while the gate walked up from it. Not yet covered: the
+  session-priority default (`[inbox] default-priority`) and a direct remote
+  launch's server access still resolve from `--cwd` taken literally;
+- `ah config --explain-security`, and every `ah config` subcommand — `show`,
+  `get`, `explain`, `set` and `<key> --delete` — resolve the repository the same
+  way, so a value `ah config set --scope repo` writes is the value `get` and
+  `explain` read back, and a repository pin that refuses a `repo-user` write is
+  the pin `explain` reports;
+- the daemon and the REST server resolve a session's configuration at the
+  session's workspace root, which they pass explicitly (and launch
+  `ah agent start --cwd <workspace>`), so they do no discovery of their own.
+
+Outside any repository (and without `--repo`) there is no repository scope:
+`ah config set … --scope repo` fails, naming `--repo` as the remedy, and
+`ah config --explain-security` prints
+`repository: (none discovered from the working directory)`. A repository
+that has no `.agents` directory yet still has a repository scope; a write
+creates `<repo>/.agents/config.toml`.
+
+This replaced a walk to the nearest ancestor holding an `.agents` directory.
+That walk did not stop at the repository: in a repository without `.agents`
+nested under a directory that had one, it chose the outer directory, so
+`ah config set --scope repo` wrote a file `ah task` never read; and a
+repository with no `.agents` yet had no repository scope at all.
+
 ### Admin-enforced values
 
 Enterprise deployments may enforce specific keys at the System scope. Enforced values are read‑only to lower scopes. The CLI surfaces enforcement in `ah config <key> --explain` output and prevents writes with a clear error. See the initial rationale in [Configuration](Configuration.md).
+
+**Write refusal.** "Lower scopes" are the layers a pin binds: every layer
+above the pinning one in the precedence order (masking runs
+foundation-upward). `ah config set`, `ah config <key> --delete` and the
+`ah server remote-tasks enable|disable` toggle (which writes
+`daemon.accept-remote-tasks` to the user scope) refuse a write into a scope
+when a pin bound by a scope **below** it covers the written path — a pin on the
+key itself, on a table containing it (`enforced = ["ui_broker"]` binds
+`ui_broker.mode`), or on a key inside it (deleting `ui_broker` would rewrite a
+pinned `ui_broker.mode`). The error names the key, the target scope, the
+pinning scope and the pinned path
+(`Cannot set 'ui_broker.mode' in user scope: it is enforced by the system scope's pin on 'ui_broker', which a user value cannot override`),
+and nothing is written. The refusal is decided before the write: a
+user-scope `ah config set` commits through the compare-and-swap writer, whose
+retry after a conflict re-applies the same one-key patch, and a change to the
+user file in between cannot add a pin that binds the user scope (a pin binds
+only the scopes above its own). A write into the pinning scope itself (how the pinned
+value is changed) or into a scope below it is not refused: the pin does not
+mask that scope's value (a value below the pin simply loses the ordinary
+merge). Only applied pins count; a [refused](#non-overridable-pins-generalized)
+untrusted pin binds nothing. The lookup is `Provenance::pin_refusing_write`;
+the refusal is `Provenance::refuse_pinned_write`'s value-free `PinnedWrite`.
+
+**Every writer applies the rule.** A key a writer puts under `[general]` is
+checked by the name the loader reads it as (`general.multiplexer` is
+`multiplexer`). Beyond `ah config` and the remote-tasks toggle:
+
+- `ah onboard` checks each of its writes — `general.multiplexer`,
+  `general.agents`, `daemon.autostart`, `general.sign-in-skipped` and
+  `remote-server` — against the resolution every command loads. A pinned value
+  is **not written**; after the wizard it prints
+  `Not saved: Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin on 'multiplexer', which a user value cannot override. The admin-enforced value is in effect.`
+  for each, prints `Configuration saved to <file>` only for files it actually
+  wrote, and prints `You are all set!` only when nothing was left unsaved
+  ([User Onboarding](User-Onboarding.md#admin-enforced-pinned-values)).
+- `POST /api/onboard/select-tools` refuses a pinned selection with
+  `409 Conflict` carrying the same message, and writes nothing.
+- `ah servers add|remove` refuse `servers.<name>`, `ah extensions
+add|remove` (alias `ah extras`) refuse `extensions.default`,
+  `ah extensions enable|disable` refuse `extensions.<NAME>.enabled` — a pin on
+  the key, on `[extensions.<NAME>]` or on `[extensions]`, and `--clear` too
+  (`Cannot delete …`) — and `ah workspace import-legacy-config` refuses an
+  import any of whose keys a pin below the workspace-file scope covers — each
+  naming the pin, and writing nothing. The import's refusal is part of its
+  compare-and-swap patch, so it is made on the file as it is at commit time
+  and `--dry-run` reports it too.
+- `ah breakage-reports enable|disable` apply a stricter check of their own to
+  `breakage-reports.enabled`: any layer's `enforced` entry on the key or on
+  `[breakage-reports]` — the user file's included — refuses `enable` of a value
+  enforced `false` (`cannot change 'breakage-reports.enabled': it is enforced by
+system configuration`) and makes both commands leave the key unwritten,
+  since the consent gate's own `enforced_off` state is decided from the same
+  set ([Breakage-Ingestion-API.md](Breakage-Ingestion-API.md#configuration-keys)).
+- The background process's always-on listening switch is shown as managed
+  (and cannot be toggled) when a pin below the user scope covers
+  `background.always-on-voice` or `[background]`, and its save is refused.
+- The TUI Settings dialog saves only the keys it owns, patched onto the
+  existing file. A dialog value a pin below the selected scope covers is not
+  written: the file keeps whatever it had for that key (nothing is overwritten
+  or deleted), and the dialog's other values are saved. The dialog then stays
+  open with a notice naming each such value
+  (`Cannot save 'theme' in user scope: it is enforced by the system scope's pin on 'theme', which a user value cannot override`)
+  until the next save; each is logged too. A dialog value the user cleared —
+  the MCP config path, or every default agent — is removed from the file
+  (`agent.mcp-config-path`, `default-agents.agents`) by the same rule: a
+  removal such a pin covers is not made, the file keeps the key's value, and
+  the notice names it the same way
+  (`Cannot delete 'agent.mcp-config-path' in user scope: it is enforced by the system scope's pin on 'agent.mcp-config-path', which a user value cannot override`).
+  The values to leave out and the removals to skip are decided before the
+  write, so the compare-and-swap commit (at every writable scope) re-applies
+  only the allowed values and removals after a conflict.
+
+Every writer above refuses before it commits. Its compare-and-swap patch, which
+is re-applied when another writer changed the file in the meantime, sets only
+keys already checked, and a change to the target file cannot add a pin that
+binds the target scope (a pin binds only the scopes above the layer that
+declares it), so a retry never writes a refused key.
+
+Writers that have no command-line resolution of their own (the REST
+onboarding endpoint, `ah extensions add|remove`, the background process, the
+TUI dialog)
+check the pins of the discovered file layers (system, user, and the
+repository layers when they have a repository). Known gaps: those writers do
+not see a database-layer pin or a workspace-file pin; the onboarding wizard
+still offers a choice for a pinned key (it saves nothing for it and says so
+afterwards) rather than showing the enforced value; and the TUI dialog writes
+every value it owns on each save (and removes each cleared one), not only the
+edited ones, so while a pin
+below the selected scope covers any of them every save shows the notice and
+keeps the dialog open (Esc closes it), even when the user did not touch that
+value and whether or not the file holds that key — the dialog still offers
+the pinned value for editing rather than showing the enforced one.
+
+### Typed values on the command line
+
+`ah config set <key> <value>` (and `ah config <key> <value>`) receives the
+value as text and writes it with the **schema type of the key**, read from the
+same runtime schema the loader validates against
+(`config_core::cli_value`): the text is read as a TOML literal — an integer
+(`67108864`, `64_000`), a float, `true`/`false`, or an inline array
+(`["a", "b"]`) — and that literal is written when the key accepts its type (an
+integer also where the key takes a number); otherwise, when the key accepts a
+string, the text is written verbatim as a string (quotes included). A value
+that is none of the key's types is refused with the types the key takes
+(`Cannot set 'plugin-host.max-crashes' in user scope: it takes an integer; the value given is not one`),
+and a well-typed value is still validated against the schema, so a range, an
+enum or a pattern refuses it with what the key accepts, read from the schema
+(`Cannot set 'credentials.storage' in user scope: it takes one of "plaintext", "encrypted-file", "os-keychain", "broker-only"; the value given is not one`;
+a range reads `it takes an integer from <min> to <max>`, a pattern
+`a string matching the pattern …`). Tables (`object`)
+are not written from the command line; set their keys one at a time. A key the
+schema does not describe — the root admits keys it does not list — or describes
+without a type is written as a string, as before. Before this, every value was
+written and validated as a string, so no integer key (all of
+[`[plugin-host]`](#plugin-host-section)) and no boolean key could be set
+through the CLI.
+
+**A refusal never quotes the value.** A configuration value is as likely as
+not a secret (a token pasted into the wrong key), and refusals reach terminals
+and logs. Every `ah config set` refusal names the key, the scope and what the
+key accepts — its types, its enum's values, its range or pattern, all read
+from the schema (`config_core::cli_value::describe_accepted`) — and never the
+value. Schema validation's own messages are value-free for the same reason:
+`config_core::loader::validate_against_schema` reports each failing key with a
+schema-derived reason, as a loaded layer's faults always have. Before, an enum
+or range refusal printed the validator's message, which embeds the instance
+(`{"storage":"ghp_…"} is not valid under any of the schemas…`).
+
+The write scopes are `user` (the default), `repo`, `repo-user` and
+`cli-config` (the `--config` file). `repo` and `repo-user` write the
+repository of [Repository discovery](#repository-discovery) — the same one
+`get`, `show` and `explain` read — and a write is checked against the pins of
+the same resolution those report from (every layer a command run there
+loads, including that repository's). A key of a trusted-only
+table is refused into an untrusted scope before anything is written:
+`ah config set plugin-host.<key> … --scope repo` (or `repo-user`) fails with
+the `[plugin-host]` trusted-scopes error rather than writing a layer
+`effective_policy` would refuse. Deleting such a key from a repository file —
+the repair — is allowed.
 
 System-scope enforcement is the original, most-trusted case of a general
 mechanism: **any** layer may mark keys it sets as non-overridable by the layers
@@ -400,6 +592,18 @@ Configuration keys are therefore split into two classes:
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
     entry (see [`[screen-activity]`](#screen-activity-section)).
+  - `[credentials.interventions] cloaking` and `cloaking-risk-acknowledged`
+    — cloaking sends a subscription login under another client's identity,
+    which a provider may answer by restricting the account, so a
+    repository or workspace layer may only turn it off and cannot
+    acknowledge the risk, and a third-party grant pins both off
+    (`third_party_cloaking_forbidden`; see
+    [Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2)).
+  - `[anti_halting.proxy_silence] on_silence` — `investigate` launches an
+    agent session that reads a stalled session's evidence and files issues
+    into a repository, so a repository or workspace layer may only set
+    `notify` (see
+    [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -435,7 +639,8 @@ layered-default floor consumes that same mapping.
 
 Three sections exist primarily so the floor has keys to constrain:
 `sandbox.profile` (the named, versioned confinement profile), `[monitoring]`
-(`profile`, `plaintext-artifacts`, `record-llm-bodies`) and `[session]`
+(`profile`, `plaintext-artifacts`, `record-llm-bodies`, and the
+[LLM traffic capture](#monitoring-section) keys) and `[session]`
 (`trust-class`). Every key in the latter two is security-critical.
 
 **Scope trust is three-valued, and the grant is not a scope.** Untrusted workspace
@@ -510,12 +715,45 @@ Rules:
   paths (the existing System-scope `enforced` mechanism, now available to every
   layer, including each database layer and fragment). Database layers carry their
   pins alongside the fragment document (see
-  [Database Configuration Source](#database-configuration-source)).
+  [Database Configuration Source](#database-configuration-source)). A path may
+  name a table; the pin then covers every key under it.
+- **Untrusted layers pin only what they set.** The untrusted scopes
+  (`Scope::trust_tier` `untrusted`: a repository's `.agents/config.toml` and
+  `.agents/config.user.toml`) are held to "any key it sets" literally. Each
+  declared path is narrowed to the leaves that layer itself sets at or beneath
+  it, so a repository can neither pin a key it leaves unset nor, by pinning a
+  table, mask the table's other keys out of the database repository layer, the
+  environment, `--config` and flags — which would veto their values without the
+  repository stating any of its own, and without leaving anything in the
+  post-mask history that a consumer refusing untrusted values could see. A
+  narrowed leaf that is, contains or lies within a
+  [security-critical key](#security-critical-keys-and-the-monotonic-policy-floor)
+  is not pinned either: untrusted scopes may only narrow those, the floor
+  decides that from every scope's request, and a pin would hide a stricter
+  request from a higher layer before the floor saw it. A declared pin that is
+  not applied is recorded as a **refused pin** (`Provenance::refused_pins`,
+  reason `sets-nothing` or `security-critical`) and shown by `--explain` and
+  `--explain-security`; the layer's values themselves are unaffected. The
+  configured and invoking-user scopes may still pin a key they leave unset: a
+  pin at the default is how a system or user file keeps a repository from
+  setting `agent-session-user` at all (see [Agent session identity](#agent-session-identity)).
 - **Provenance and explainability.** Each key's winning layer, its full change
-  history, and whether it is pinned (and by which layer) are tracked as
-  provenance and surfaced by `ah config <key> --explain`. A would-be override
-  that was dropped because a lower layer pinned the key is visible, auditable,
-  and testable.
+  history, and whether it is pinned (and by which layer — for a key under a
+  pinned table, the table pin that binds it) are tracked as provenance and
+  surfaced by `ah config <key> --explain`. A would-be override that was dropped
+  because a lower layer pinned the key — or a table containing it — is visible
+  under the key's own path, auditable, and testable; so is a key a pin holds at
+  its default, which no layer set.
+- **Known gap.** An untrusted layer's pin on an _ordinary_ key it does set still
+  binds the higher layers above it, including the configured database
+  repository layer: that is the developer use above, applied to a scope the
+  floor does not trust. It cannot weaken a security-critical key (refused, as
+  above) or a trusted-only setting that refuses any untrusted value (the pin
+  requires setting the key, and setting it is refused — `[plugin-host]`, a
+  plaintext credential-storage request). A consumer that instead _clamps_ an
+  untrusted value against trusted ones for a key outside the
+  security-critical set would be exposed, and must add the key to that set
+  rather than read the post-mask history alone.
 - **Relationship to security-critical keys.** Pins are a general capability;
   the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
   is a stricter, value-clamping discipline that additionally constrains
@@ -741,7 +979,7 @@ product-owner = { monthly-usd = 500 }
 
 The grant vocabulary is the fixed `RequestCategory` set (`task.create`,
 `task.steer`, `feedback.answer`, `product.decision`, `requirements.change`,
-`publication.approve`, `spend.approve`, `org.change`; `"*"` = all). See
+`publication.approve`, `spend.approve`, `legal.approve`, `org.change`; `"*"` = all). See
 [Organizational-Context.md](Organizational-Context.md).
 
 #### Authority is governed by pins, not by scope allow-lists
@@ -808,12 +1046,14 @@ Examples:
 - `chatgpt-username`: string — optional default ChatGPT username used for profile discovery.
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
 - `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state. Also names the **central control plane** this machine connects to: when a platform session exists for it (`ah login`), the per-user daemon automatically enrolls this host as an executor of that server for as long as the daemon runs (see [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)). Onboarding and `ah login` set this key only when it is unset; neither silently overwrites an existing value.
-- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah server autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
-- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
-- `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
+- `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — the **run at startup** setting: whether the per-user daemon starts when the computer starts. The per-user startup service (a LaunchAgent / `systemd --user` unit / `HKCU\…\Run` value, never requiring elevation) is always registered at install; at login it runs `ah server start --at-startup`, which reads this key and, unless it is `true`, exits with status 0 without starting a daemon or enrolling the machine (product-owner decision of 2026-11-04). Only a boolean `true` turns it on: a string `"true"` reads as off, and so does a configuration that cannot be loaded at all. Set by onboarding, the settings screens and `ah server autostart enable|disable`; never by `ah login`. A change takes effect at the next login without reinstalling; `enable` also starts the service at once when no daemon is running. `ah server autostart status` reports the key together with the registration the supervisor holds. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_.
+- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect operator enrollments (the unattended `ah login`). Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
+- `daemon.idle-timeout-secs`: integer, seconds (default `86400`, 24 h) — how long the per-user daemon (`ah server start --no-access-point-loop`) may stay idle before it shuts itself down; `0` disables idle shutdown. "Idle" means no open IPC connection, no REST request, open response stream or upgraded WebSocket, no executor tracked by its fleet listener, and no running session launched by the daemon's REST executor, as defined in [Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_. **A daemon with an active fleet enrollment never idles out, whatever this key says**: while "accept remote tasks" keeps an `auto` enrollment's connection loop running (and not paused), the enrollment is the activity (product owner decision, 2026-11-04). An enrollment whose loop has ended for good (identity refused with no recovery, self-enrollment withheld by policy) does not hold. Read once, when the daemon starts, from the host's own layers (system, user, environment), never a workspace's; a change takes effect at the next daemon start. A string holding a non-negative integer (what `ah config set` writes for a key the schema does not describe) is accepted; any other value is logged and the default applies. The hidden `ah server start --idle-timeout <SECS>` flag overrides it for one process. The per-user daemon started with `--fleet-listen` (the VM-session path) reads it too, and is held up only while an executor on its fleet listener is connected or inside its reattach window. Only the full `ah server start` (without `--no-access-point-loop`) never idles out and does not read this key. Earlier drafts of Auto-Daemonization.md spelled the key `daemon.idleTimeoutSecs`; that spelling was never read and is not accepted, and the daemon logs a warning naming the right key when it finds it.
+- `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah login --state-dir`, `ah logout --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
+- `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
 - `editor`: string — editor command.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
@@ -946,6 +1186,45 @@ key-storage = "os-store"   # default; or "file"
 
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
+
+### `[import]` Section
+
+How `ah session import --upload` imports this host's native agent sessions
+into a central server
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Bulk import").
+
+```toml
+[import]
+upload = true                          # default; false: this host uploads nothing
+server = "hub"                         # a [servers.<name>] name or an http(s) URL
+exclude = ["~/scratch", "~/.claude/projects/*-private-*/**"]
+concurrency = 2                        # default; 1 to 16
+max-upload-bytes-per-second = 4194304  # default (4 MiB/s); 0 is unlimited
+low-priority = true                    # default
+```
+
+- `upload`: `false` makes `ah session import --upload` upload nothing and
+  say so (exit status 0), so a periodic import installed fleet-wide can be
+  turned off on one host. `--dry-run` still reports.
+- `server`: the server to import into, as `--server` takes it; `--server`
+  overrides it. Default: the server of this host's default enrollment.
+- `exclude`: native session paths never imported. An entry without `*`, `?`
+  or `[` is a path, and excludes it and everything under it; any other entry
+  is a glob pattern matched against the whole path (`**` crosses
+  directories). A leading `~/` is the home directory. Excluded files are
+  never read.
+- `concurrency`: sessions converted and uploaded at once.
+- `max-upload-bytes-per-second`: the rate limit, shared by every session of
+  the run, over the bytes of the recording frames sent; one second's worth
+  may go at once.
+- `low-priority`: run the import at the idle IO scheduling class and nice 10
+  on Linux, throttled disk IO and nice 10 on macOS, and the background
+  processing mode on Windows, so it does not starve the agents running on
+  the host.
+
+Typed as `ah_config_types::import::ImportConfig`; `ah session import` reads
+it on each run.
 
 ### `[screen-activity]` Section
 
@@ -1244,17 +1523,104 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+`manager.auto-answer-timing` chooses **when** the Manager evaluates a waiting item, where
+`auto-answer` chooses whether it may answer:
+
+```toml
+[manager]
+auto-answer-timing = "cache-deadline"   # elapsed (default) | cache-deadline | earliest
+```
+
+- **Flag**: `--auto-answer-timing <MODE>` on `ah task`. Declared as an `Option` with no clap
+  default.
+- **ENV**: `AH_AUTO_ANSWER_TIMING`.
+- **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`.
+
+**Precedence**: the standard chain, as for `auto-answer`. The default, `elapsed`, is applied
+after the layers merge. An invalid value in any layer is an error naming that layer, even when a
+higher layer overrides it. The modes, the fire margin and what the Manager may do at the
+deadline are specified in
+[Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+
+☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
+[Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
+
+```toml
+[manager]
+auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
+time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
+time-to-answer = "10m"             # when an auto-answer category is answered for the operator
+drafter = "campaign-manager"       # campaign-manager | fresh-agent
+```
+
+### `[voice.desktop]` Section: the Manager's name
+
+☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
+MN-Q1, MN-Q8 and MN-Q10;
+[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+This section defines the value names only. Like every other setting, each can
+be stored in any writable scope, and the scope is the user's choice: the user
+scope names the Manager of every workspace that does not set its own, and the
+repo scope (shared with the repository's other users) or the repo-user scope
+(personal) of a workspace root names that workspace's Manager.
+
+```toml
+[voice.desktop]
+# leader = "Vega"       # example only: set when the user names the Manager; no default
+leader_suffix = ""      # optional word required after the name; default empty
+```
+
+- `voice.desktop.leader`: string, no default — the Manager's name, the word
+  that opens an always-on utterance (for example, a user who named the Manager
+  Vega says `Vega, run the tests`). Unset, the Manager has no name and
+  always-on listening does not run for that workspace; while no workspace has
+  a name, switching `background.always-on-voice` on is refused with
+  `NoManagerName` (MN-Q14, decided 2026-11-04 by Zahary Karadjov). It is written
+  by the onboarding step, by Settings → Voice, by hand, or, in the user scope,
+  by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
+  2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
+  operator's review).
+  No built-in value takes its place: `Harbor` is not a default, and the
+  naming step's default selection (MN-Q18, decided 2026-11-03 and 2026-11-06
+  by Zahary Karadjov;
+  [User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup))
+  is only a starting point in the picker, written only when the user confirms
+  the step. Two workspaces
+  may not resolve to the same name
+  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+- `voice.desktop.leader_suffix`: string, default empty — a word the listener
+  requires after the name (`please` makes the phrase `Vega, please …`).
+- `background.always-on-voice`: boolean, default `false` — always-on listening.
+  It is a resident mode: onboarding, the tray item and Settings switch it with
+  `set_mode(ResidentMode::AlwaysOnVoice, …)`
+  ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
+
 ### `[inbox]` Section
 
-How the inbox orders the items waiting for the user. The key defined today is
-`default-priority`, the level of a session created without one. The behavior is
-specified in [Inbox-Prioritization.md](Inbox-Prioritization.md#session-priority);
-the inbox ordering keys listed there arrive with the next-item selector.
+How the inbox orders the items waiting for the user. `default-priority` is the
+level of a session created without one; the other keys tune the next-item
+selector that orders `GET /api/v1/inbox`. The behavior is specified in
+[Inbox-Prioritization.md](Inbox-Prioritization.md#next-item-selector).
 
 ```toml
 [inbox]
-default-priority = "normal"   # urgent | high | normal | low
+default-priority = "normal"     # urgent | high | normal | low
+cache-boost = true              # apply the cache-warm boost
+boost-threshold = 25000         # minimum stake (token equivalents) for it
+local-boost-threshold = "10s"   # minimum prefill time for it on local inference
+recency-window = "10m"          # a duration, or "off"
+reach-margin = "auto"           # "auto" (60 s / 3 min), or a duration
+notify-before = "off"           # a duration, or "off"
 ```
+
+- `inbox.cache-boost`, `inbox.boost-threshold`, `inbox.local-boost-threshold`,
+  `inbox.recency-window`, `inbox.reach-margin`, `inbox.notify-before`: read by
+  the server that orders the inbox (the local daemon, `ah server`), at its
+  start. Durations use the duration syntax of `[notifications]` (`45s`, `30m`,
+  `2h`). A value the server cannot use is logged, naming the key, and the
+  section's defaults apply; the server still starts. The defaults and meanings
+  are in [Inbox-Prioritization.md § Configuration](Inbox-Prioritization.md#configuration).
+  No CLI flag or environment variable maps to them.
 
 - `inbox.default-priority`: one of `urgent`, `high`, `normal`, `low`. A session
   started without an explicit level gets this one; a fork or a child session
@@ -1283,6 +1649,44 @@ Instead the CLI validates every layer that sets the key, including layers a high
 one overrides, and refuses to create the session with an error that names the
 layer (for example, `invalid [inbox] default-priority in the repo configuration
 layer: unknown session priority 'critical'`).
+
+### `[upgrades]` Section
+
+What happens to running sessions when a new third-party agent executable is
+installed. The behavior is specified in
+[Live-Upgrades.md § Policy](Live-Upgrades.md#policy).
+
+```toml
+[upgrades]
+agent-policy = "new-sessions"   # new-sessions (default) | eager; the fleet sets eager
+wait-for-background = "0"       # a duration; how long an upgrade at a checkpoint
+                                # waits for background work and watchers
+[upgrades.agents.codex]
+policy = "eager"                # per agent, overriding agent-policy
+```
+
+- `upgrades.agent-policy`, `upgrades.agents.<agent>.policy`: `new-sessions`
+  leaves running sessions on their executable until they end or someone runs
+  `ah upgrade <agent>`; `eager` upgrades each at its next safe checkpoint. An
+  agent's own `policy` wins over `agent-policy`. Read by the daemon, which
+  applies the policy, and by `ah upgrade status`, which shows it.
+- `upgrades.wait-for-background`: the duration syntax of `[notifications]`;
+  `0` does not wait.
+- There is no runner policy: an Agent Harbor update alone never restarts an
+  agent ([Live-Upgrades.md OD-14](Live-Upgrades.md#od-14-whether-an-agent-harbor-only-update-restarts-agents)).
+  The section refuses unknown keys.
+
+Flag / ENV / REST mapping: `ah upgrade apply --policy <new-sessions|eager>`
+applies a policy for one run without changing the configuration. No
+environment variable maps to these keys.
+
+**Validation**: the schema types the policies and the duration as strings, as
+in `[inbox]`, so a misspelled string does not make its file fail to load; it
+is reported where it is read, in an error that starts with its key (for
+example `upgrades.agents.grok.policy:`) and names the policies it accepts. A
+value of another type (`wait-for-background = 0`, not `"0"`), or an unknown
+key, fails the section. An agent name under `[upgrades.agents]` is not
+checked: a misspelled one applies to no agent.
 
 ### `[notifications]` Section
 
@@ -1505,11 +1909,27 @@ allowed-accounts  = ["personal"]
 # reset time is more than N minutes away, switch to an alternate account allowed by
 # the session's governed repository set.
 wait-out-session-limit-up-to = "15m"
+# Remote LLM proxy host only (decision Q95): provider 401s must keep coming this
+# long, at least this many of them, before the account is marked unhealthy and
+# sessions move off it. A single 401 never marks an account.
+auth-failure-persists-for = "3m"
+auth-failure-min-count = 2
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
 # The remote LLM proxy host applies it across every device's capture sessions.
 max-concurrent-per-account = 2
+
+[credentials.interventions]
+# Where the proxies may change an agent's credential or identity (ACS-AREQ1).
+# The first three keys are read by the remote LLM proxy host; an unset key keeps
+# today's behaviour.
+substitution = "unrestricted"    # unrestricted | recorded (only versions with a study or blessing)
+borrowed-logins = true           # OpenCode and Goose on held Codex and grok logins
+answer-auth = true               # answer the agent's own auth requests for held/served logins
+# The device (planned, ACS-M2): the local base-URL proxy's cloaking, off by default.
+cloaking = "off"                 # off | on
+cloaking-risk-acknowledged = false
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1549,6 +1969,23 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
   fails the launch naming its origin. The resolved value reaches the LLM API proxy's
   automated credential switcher in `/prepare-session` (`RAR5`).
+- **`[credentials.interventions]`** (`ah_config_types::llm_policy::CredentialInterventionsConfig`)
+  is specified in
+  [3rd-Party-Agents/Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2).
+  The remote LLM proxy reads `substitution`, `borrowed-logins` and `answer-auth` from
+  the file given to `serve-remote --credentials-config`, at every capture session and
+  request, so an edit applies to open tunnels without a restart. A file it cannot
+  read or parse, or a table that does not parse (an unknown key, a misspelt value), is
+  read as the strictest setting: `recorded`, no borrowed logins, no auth answers.
+  `cloaking` and `cloaking-risk-acknowledged` are read by no component yet.
+- **`auth-failure-persists-for`** and **`auth-failure-min-count`**
+  (`[credentials.switching]`) are read by the remote LLM proxy host only, from the
+  configuration file given to `serve-remote --credentials-config`, like the cap and the
+  threshold above (decision Q95,
+  [Remote-LLM-Proxy-Account-Selection.md § Account health](Remote-LLM-Proxy-Account-Selection.md#account-health)).
+  The window takes the `wait-out-session-limit-up-to` syntax, default **3 minutes**,
+  clamped to 30 s - 1 h; the count defaults to **2**, and a smaller value counts as 2,
+  so one `401` alone never marks an account.
 - **Enforcement.** The policy above is enforced at session admission
   (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
   proxy session a launch prepares (provider check, static alternates, dynamic reload
@@ -1604,6 +2041,89 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   configuration by `ah_credentials::routing::{repo_policy_layers_from_resolved,
 routing_layers_from_resolved}`.
 
+### `[credentials]` Section
+
+The credentials registry and account selection
+([Credentials-Management.md](Credentials-Management.md) § Configuration). The
+table is closed: a key not listed here or in the `[credentials.*]` sections of this
+document makes the whole file fail to load (§"A layer that does not load"), with the
+key named.
+
+```toml
+[credentials]
+storage-path = "credentials"     # registry directory
+default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
+selection-strategy = "default"   # default | round-robin | highest-limit | auto
+proxy-auto-switch = false        # proxy retries another account on 401/403/429
+
+[credentials.auto-verify]
+on-start = false                 # verify credentials when Agent Harbor starts
+# interval = 86400               # seconds between background checks; unset: none
+
+[credentials.crypto]             # an encrypted account's key
+memory-kib = 65536               # Argon2id memory cost (64 MiB)
+iterations = 3                   # Argon2id iterations
+parallelism = 1                  # Argon2id lanes
+cache-ttl-secs = 900             # how long an unlocked key stays cached
+
+[credentials.minting]
+on-demand-accounts = []          # accounts this device's daemon may mint in unattended
+```
+
+- **`storage-path`** wins over `$AH_HOME/credentials`, which wins over the
+  platform configuration directory's `agent-harbor/credentials`. A relative path
+  is relative to the configuration directory
+  ([Credentials-Management.md](Credentials-Management.md) § Credential Storage
+  Settings); the reader does not resolve it that way yet, so write an absolute
+  path until it does
+  (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
+  `llm-api-proxy serve-remote --credentials-config FILE` reads
+  `storage-path` and `default-accounts` from FILE
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md)).
+- **`default-accounts`** is a table from agent type to account name, the
+  "default mapping" step of account resolution
+  ([Credentials-Management.md](Credentials-Management.md) § Account Resolution
+  Algorithm).
+- **`selection-strategy`** is a closed set; a misspelling fails the layer rather than
+  reading as `default`. `--accounts-strategy` overrides it for one invocation.
+- **`[credentials.minting] on-demand-accounts`** entries are `<agent>:<name>` or a bare
+  `<name>` ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)).
+- Every `[credentials.auto-verify]`, `[credentials.crypto]` and
+  `[credentials.minting]` key is optional, and the tables reject unknown keys.
+- **Read but not yet acted on.** `proxy-auto-switch`, `[credentials.auto-verify]`
+  and `crypto.cache-ttl-secs` are accepted and read into
+  `ah_credentials::config::CredentialsConfig`, but no component acts on them yet:
+  the proxy's account switching is governed by `[credentials.switching]`, nothing
+  verifies credentials on start or on an interval, and the unlocked-key cache uses
+  its built-in lifetime. `crypto.memory-kib`, `iterations` and `parallelism` are
+  the Argon2id cost `ah credentials` uses when it writes an encrypted account's key
+  (`CredentialsConfig::kdf_params`). The minting opt-in follows the status in
+  [CLI/credentials.md](CLI/credentials.md).
+- **Scope.** The reader takes these keys from the merged configuration by the
+  ordinary precedence, so a repository's `.agents/config.toml` can set them, as it
+  could before the table was closed. `[credentials.minting]` is specified as part of
+  the device's user configuration
+  ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md));
+  no production path consumes it yet. Whether `storage-path`, `[credentials.crypto]`
+  or `[credentials.minting]` must be honoured only from trusted scopes is not
+  settled
+  (`issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org`).
+- **Other `[credentials]` keys.** `storage`, `plaintext-acknowledged`,
+  `broker-isolation` and `native-projection` are the security-critical credential
+  isolation keys (TPWI M18, `ah_config_types::policy_floor::SecurityCriticalKey`);
+  `[credentials.routing]`, `[credentials.switching]` and `[credentials.selection]`
+  are specified under "Repository LLM Provider/Account Policy and Credential
+  Switching" above, and `[credentials.account-limits]` and
+  `[credentials.usage-refresh]` below.
+- **Types.** `ah_config_types::credential_storage::CredentialsConfig` with its
+  `CredentialAutoVerifyConfig`, `CredentialCryptoConfig` and
+  `CredentialMintingConfig` sub-tables, and
+  `ah_config_types::llm_policy::SelectionStrategy` (the schema, the `credentials`
+  field of `config_core::SchemaRoot`); `ah_credentials::config::CredentialsConfig`
+  reads the merged table (`from_resolved_config`). A test in
+  `crates/ah-credentials/tests/config_precedence_integration.rs` validates every key
+  that reader honours against the schema.
+
 ### `[credentials.account-limits]` Section
 
 The account limits dashboard's refresh scheduler
@@ -1625,7 +2145,9 @@ max-interval = "4h"
 collectors = ["provider_api", "agent_screen", "browser_page"]   # collector classes this device may run
 browser-enabled = false        # the browser collector also needs this
 agent-screen-enabled = false   # the agent-screen collector also needs this
-sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+sync-server = ""               # the hub: a [servers.<name>] to sync with and read the fleet view from (empty = none)
+hub-timeout = "3s"             # how long a display read waits for the hub before the local copy (AL40)
+fallback-max-age = "24h"       # the oldest fleet copy the fallback shows; older, this device's rows only (AL40)
 auto-refresh = true            # a stale reading triggers a quota-free refresh (AL25)
 auto-refresh-after = "15m"     # the trigger's age, and the least time between tries
 
@@ -1666,6 +2188,19 @@ exclude-accounts = []          # never probed, not even on an explicit refresh
   and the 6-hour drift backoff are not configurable.
 - **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
   is still subject to backoff, the signed-out stop and the per-host cap.
+- **The hub** (milestones AL16 and AL40; Account-Limits-Dashboard.md § "Hub as
+  the source of truth"). `sync-server` names the `[servers.<name>]` entry the
+  daemon synchronizes with, and since AL40 the hub every display surface reads:
+  the daemon's `GET /api/v1/account-limits*` routes relay the hub's fleet view,
+  and serve its local copy, marked, when the hub cannot be read. It is read from
+  the **user** configuration only and is a catalog name, never a URL (only a
+  catalog entry carries the hub's credential). `hub-timeout` (1 s to 60 s,
+  default 3 s) bounds each display read of the hub; `fallback-max-age` (at
+  least 1 s, default 24 h) is the oldest merged fleet copy the fallback shows,
+  beyond which it shows this device's own rows only. Both choose no
+  destination, so any configuration scope may set them. An invalid value makes
+  the table invalid as a malformed interval does (the scheduler logs the key
+  and makes no call that tick), and the display reads use the defaults.
 - **The agent-screen collector** (milestone AL19) reads an account's limits
   from the agent's own usage screen (Claude Code `/usage`, Codex's rate-limit
   read, Gemini CLI's quota rows) by starting the agent headless, behind the
@@ -2043,6 +2578,129 @@ allow-plain-http = true   # the hub is reached over an encrypted overlay only
 (`ExperimentalConfig`, `crates/ah-config-types/src/experimental.rs`;
 `deny_unknown_fields`).
 
+### `[monitoring]` Section
+
+The request-capture profile (`MonitoringConfig`,
+`crates/ah-config-types/src/monitoring.rs`; `deny_unknown_fields`). Besides the
+third-party-floor keys above, it holds the opt-in that keeps a session's full
+LLM traffic in its AHR file
+([Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr)).
+
+| Key                                    | Type                                                    | Purpose                                                                                     | Default  |
+| -------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------- |
+| `monitoring.record-llm-traffic-in-ahr` | boolean                                                 | Write every request and response exchanged through the LLM proxy, redacted, to the AHR file | `false`  |
+| `monitoring.llm-traffic-max-bytes`     | byte size (integer, or `"2GiB"`, `"512MiB"`, `"100MB"`) | Per-session cap on that capture; a notice is recorded when it is reached                    | `"2GiB"` |
+
+Both are **security-critical** keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+`record-llm-traffic-in-ahr` is `BoolSafe(false)` with the safe value as the
+default, so only a trusted scope (user, system) can turn it on and a
+repository's `.agents/config.toml` can only turn it off; under a third-party
+grant the floor pins it `false` and the capture proxy refuses the launch with
+`ahr_raw_body_capture_forbidden`. `llm-traffic-max-bytes` is unordered
+(reported by `ah config --explain-security`, not clamped). The launcher passes
+the floored value to the capture proxy as `--record-llm-traffic-in-ahr` and
+`--llm-traffic-max-bytes`; `ah agent replay --print-llm-traffic` prints what
+was captured.
+
+### `[anti_halting.proxy_silence]` Section
+
+The LLM proxy's session-silence detector
+([Halt-Discovery.md § Session silence detection](Halt-Discovery.md#session-silence-detection),
+HD-AREQ2), typed by `ProxySilenceSettings` in
+`crates/ah-command-trace-server/src/anti_halting/config.rs` with the rest of
+`[anti_halting]` (which
+[Agent-Anti-Halting.md § Configuration](Agent-Anti-Halting.md) documents).
+
+| Key                                          | Type                                        | Purpose                                                                      | Default    |
+| -------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.enabled`         | boolean                                     | Watch the session for silence at all                                         | `false`    |
+| `anti_halting.proxy_silence.threshold`       | duration text (`"250ms"`, `"30s"`, `"10m"`) | How long without an LLM request before the session counts as silent          | `"10m"`    |
+| `anti_halting.proxy_silence.on_silence`      | `"notify"` \| `"investigate"`               | What to do with an incident; `investigate` launches an investigating session | `"notify"` |
+| `anti_halting.proxy_silence.unattended_only` | boolean                                     | Suppress a `turn_ended` silence in a session a person is watching            | `true`     |
+
+`threshold` **requires a unit**, like every other `[anti_halting]` duration: a
+bare number is refused. An `on_silence` this build cannot act on is reported
+through `settings_notices`, with every other unsupported key under the
+subsection, and the incident is only notified.
+
+`on_silence` is a **security-critical** key
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+its lattice is `investigate` → `notify`, `notify` is both the default and the
+safe rung, so a repository's or workspace's `.agents/config.toml` may only
+ever set `notify` and a request for `investigate` from one is clamped. The
+reason is what `investigate` does — by
+[Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions)
+it launches an agent session on a time budget that reads the stalled
+session's evidence and **files issues into a repository**. `enabled`,
+`threshold` and `unattended_only` carry no floor: they decide only whether,
+and how soon, an incident is recorded, so a repository may set them.
+
+The **underscore spelling is the only one** this subsection accepts. The
+other `[anti_halting]` subsections take a kebab alias; this one does not,
+because the floor matches the literal dotted path a layer wrote and a second
+accepted spelling of a floored key would be a bypass. A kebab spelling is
+reported through `settings_notices` and ignored.
+
+The launcher passes the resolved settings — `on_silence` read through the
+floor — to the capture proxy as `--proxy-silence-threshold`,
+`--proxy-silence-on` and `--proxy-silence-unattended-only`. Only an action
+this build performs is passed: a spelling it does not perform is reported by
+`settings_notices` rather than travelling to a proxy and a recorder that
+cannot act on it.
+
+### `[anti_halting.proxy_silence.investigator]` Section
+
+What `on_silence = "investigate"` launches
+([Halt-Discovery.md § Investigation of silent sessions](Halt-Discovery.md#investigation-of-silent-sessions),
+HD-AREQ3), typed by `InvestigatorSettings` beside `ProxySilenceSettings`.
+
+| Key                                                        | Type          | Purpose                                                  | Default    |
+| ---------------------------------------------------------- | ------------- | -------------------------------------------------------- | ---------- |
+| `anti_halting.proxy_silence.investigator.agent`            | string        | The agent that investigates; one of the direct launchers | `"claude"` |
+| `anti_halting.proxy_silence.investigator.model`            | string        | The model it runs; empty leaves the agent's own          | `""`       |
+| `anti_halting.proxy_silence.investigator.max_concurrent`   | integer       | Investigations of **one** stalled session at once        | `1`        |
+| `anti_halting.proxy_silence.investigator.cooldown`         | duration text | How soon this session may be investigated again          | `"1h"`     |
+| `anti_halting.proxy_silence.investigator.time_budget`      | duration text | How long one investigation may run                       | `"30m"`    |
+| `anti_halting.proxy_silence.investigator.issue_repository` | string        | Where bug reports are filed; empty files none            | `""`       |
+
+Both durations require a unit, like `threshold`. The table takes the
+**underscore spelling only**, for the same reason the parent does, and a key
+it does not know is reported through `settings_notices`.
+
+`agent` is an allowlist of the direct launchers (`claude`, `codex`, `goose`,
+`grok`, `muse`, `opencode`), every one of which sandboxes by default. A value
+outside it falls back to the default; `ah agent start`, whose sandbox default
+is the opposite, is deliberately not on the list.
+
+`issue_repository` is tilde-expanded (`~/ah/dev/agent-harbor` works) and must
+be absolute after expansion. A relative value files no bug report rather than
+resolving against the investigation's scratch directory, because the value
+becomes a writable carve-out in an otherwise sealed sandbox and the task must
+name the same path the sandbox opened.
+
+**The whole table is read from trusted scopes only.** It is not a set of
+individually floored keys: the `repo`, `repo-user` and un-enrolled
+workspace-file layers are dropped from this subsection before it is read, so a
+key added to it later is covered on the day it is added rather than defaulting
+to having no floor at all. The rule is the subsection's because every key in it
+shapes something `on_silence`'s own floor exists to bound — `issue_repository`
+becomes a writable mount, `agent` decides what runs, and `max_concurrent = 0`,
+`cooldown = "9999h"` or `time_budget = "1s"` each **suppress** the
+investigation, which the `investigate → notify` lattice does not stop because
+it is monotonic in the other direction. There is no order over repository
+paths or agent names to clamp to, so the verdict is the one
+§ "Security-critical keys and the monotonic policy floor" already names for
+the routing-rule attributes: an untrusted scope's value is not read.
+
+They do not travel through the proxy, which carries only the `on_silence`
+choice. The launcher resolves and floors them and hands them to the recorder
+(`ah agent record --silence-investigator <json>`), which owns the launch
+because it holds the session's AHR file and is the only process that exists
+for exactly one stalled session and for the whole of its life — which is also
+what makes `max_concurrent` and `cooldown`, both per stalled session,
+enforceable.
+
 ### `[breakage-reports]` Section
 
 Opt-in breakage reports to the Agent Harbor maintainers
@@ -2069,6 +2727,88 @@ reporting off with `enabled = false` and
 force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
+
+### `[plugin-host]` Section
+
+The trusted plugin-host policy (Plugin Framework X10;
+`PluginHostPolicyConfig`, `crates/ah-config-types/src/plugin_host.rs`;
+`deny_unknown_fields`): restart, crash-window, circuit, deadline, I/O and
+resource limits for every plugin child an owner — the unified daemon, each
+foreground Active Proxy — supervises. Normative behaviour:
+[Plugin-Framework.md → Trusted `[plugin-host]` policy](Plugin-Framework.md#trusted-plugin-host-policy).
+
+**Trusted scopes only.** The table may be set from every scope whose
+`Scope::trust_tier` is `configured` or `invoking-user` (see
+[Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+the system and user files, the database layers, `--config` and flags (`AH_*`
+environment variables are accepted too, but their flat keys cannot express a
+table).
+A repository's `.agents/config.toml` (`repo`) or `.agents/config.user.toml`
+(`repo-user`) that sets **any** `[plugin-host]` key — even to a stricter value —
+is refused (`plugin_host_untrusted_scope`), and no plugin child starts until it
+is removed; a value such a layer wrote that a trusted scope's pin (`enforced`)
+masked never reaches the resolved configuration and is not refused. Such a
+layer's own pin cannot veto the table either: an untrusted pin binds only keys
+the layer sets ([Non-overridable pins](#non-overridable-pins-generalized)), and
+setting one is the refusal. A plugin
+manifest may only _request_ tighter values for the requestable keys, never
+through configuration. The loader is `ah_plugin_host::config::effective_policy`.
+`ah config set plugin-host.<key> <integer>` writes an integer into a trusted
+scope ([Typed values on the command line](#typed-values-on-the-command-line))
+and refuses the repository scopes.
+
+**Every key is optional** and takes its default; every value must lie within
+its hard floor and ceiling (the JSON Schema states both as `minimum` /
+`maximum`), and the combination must be satisfiable:
+`restart-max-delay-ms ≥ restart-initial-delay-ms` and
+`max-in-flight ≤ queue-capacity`. An unknown key, a non-integer or an
+out-of-bounds value is refused rather than ignored: a file layer whose
+`[plugin-host]` content fails the schema is not loaded (the usual warning), and
+because running on the remaining layers would silently replace the operator's
+policy with defaults, the policy itself is then refused
+(`plugin_host_layer_rejected`); values from layers the schema does not check
+(database layers, flags) are checked when the policy is built
+(`plugin_host_unknown_key`, `plugin_host_not_an_integer`,
+`plugin_host_invalid_policy`).
+
+| Key                                       | Default    | Hard floor | Hard ceiling | Stricter | Requestable | Purpose                                                                                               |
+| ----------------------------------------- | ---------- | ---------- | ------------ | -------- | ----------- | ----------------------------------------------------------------------------------------------------- |
+| `plugin-host.restart-initial-delay-ms`    | 250        | 10         | 60000        | higher   | yes         | First restart delay after a crash; doubles per consecutive restart                                    |
+| `plugin-host.restart-max-delay-ms`        | 30000      | 10         | 3600000      | higher   | yes         | Cap on the restart delay; also the open-circuit cool-down before a half-open probe                    |
+| `plugin-host.restart-jitter-percent`      | 20         | 0          | 100          | —        | no          | Downward jitter of every delay, as a percentage of it                                                 |
+| `plugin-host.crash-window-ms`             | 60000      | 100        | 86400000     | higher   | yes         | Sliding window in which crashes count toward `max-crashes`                                            |
+| `plugin-host.max-crashes`                 | 5          | 1          | 1000         | lower    | yes         | Crashes within the window that open the circuit (persistent crash-loop condition)                     |
+| `plugin-host.restart-budget`              | 20         | 0          | 10000        | lower    | yes         | Restarts allowed per crash episode; exhaustion halts the child until reset                            |
+| `plugin-host.stable-recovery-ms`          | 60000      | 10         | 86400000     | higher   | yes         | Continuous ready time that ends an episode and clears the condition                                   |
+| `plugin-host.handshake-timeout-ms`        | 10000      | 10         | 300000       | lower    | yes         | Bound on spawn-to-handshake-accepted                                                                  |
+| `plugin-host.request-deadline-ms`         | 30000      | 1          | 3600000      | lower    | yes         | Default and maximum per-request deadline (queueing included)                                          |
+| `plugin-host.shutdown-grace-ms`           | 2000       | 0          | 60000        | lower    | yes         | Graceful shutdown window before the process tree is killed                                            |
+| `plugin-host.deadline-misses-before-kill` | 3          | 1          | 1000         | lower    | yes         | Consecutive deadline misses after which the child is killed as hung                                   |
+| `plugin-host.abandon-grace-ms`            | 5000       | 10         | 300000       | lower    | yes         | How long an abandoned, already-written request may stay unanswered                                    |
+| `plugin-host.stderr-max-bytes`            | 65536      | 0          | 16777216     | lower    | yes         | Bytes of stderr tail retained per child                                                               |
+| `plugin-host.max-line-bytes`              | 1048576    | 1024       | 67108864     | lower    | yes         | Maximum NDJSON line in either direction                                                               |
+| `plugin-host.max-json-depth`              | 64         | 2          | 128          | lower    | yes         | Maximum JSON nesting of an inbound message                                                            |
+| `plugin-host.queue-capacity`              | 64         | 1          | 65536        | lower    | yes         | Requests admitted per child (queued plus in flight)                                                   |
+| `plugin-host.max-in-flight`               | 8          | 1          | 4096         | lower    | yes         | Requests written but not yet answered (the handshake may only narrow it)                              |
+| `plugin-host.inbound-queue-capacity`      | 1024       | 1          | 65536        | lower    | yes         | Child-originated messages buffered for the owner                                                      |
+| `plugin-host.memory-max-bytes`            | 1073741824 | 16777216   | 68719476736  | lower    | yes         | Memory ceiling (Windows: Job committed memory of the tree; Linux: `RLIMIT_DATA`; macOS: not enforced) |
+
+Durations are milliseconds and sizes bytes. "Stricter" is the direction a
+manifest request may move a value (`lower` for ceilings, budgets and deadlines;
+`higher` for delays, windows and the recovery interval).
+
+```toml
+[plugin-host]
+restart-initial-delay-ms = 250
+max-crashes = 5
+queue-capacity = 64
+memory-max-bytes = 536870912
+```
+
+This table and the generated schema's `plugin-host` property are kept in
+agreement by `crates/ah-plugin-host/tests/layered_config.rs` (both directions:
+every knob documented here with its default and bounds, and no key here that
+is not a knob).
 
 ### `[sharing]` Section
 
@@ -2180,7 +2920,7 @@ provider's endpoint is enabled by its secret.
 ### `[workspace-feed]` Section (server)
 
 Tunes the REST server's workspace feed commit sweep
-([Coordinator-Agent.md §"What it is fed"](Coordinator-Agent.md#what-it-is-fed)). The
+([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)). The
 server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlWorkspaceFeedConfig`, `crates/ah-rest-server/src/config.rs`,
 `deny_unknown_fields`) and refuses to start when an entry is malformed.
@@ -2236,7 +2976,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 - Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
-- Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
+- Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found. Repository configuration follows the same rule for every consumer — see [Repository discovery](#repository-discovery).
 - Operating-system-specific key variants are **not** a general facility. A `<key>-<os>` spelling is meaningful only where a key's own section documents it — currently only [Command execution shell](#command-execution-shell). Making the suffix universal would require every layer of the merge, the [admin-enforced values](#admin-enforced-values), the [monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor), and the [non-overridable pins](#non-overridable-pins-generalized) to treat `<key>` and `<key>-<os>` as one pinnable unit — otherwise an admin pin on `<key>` would be trivially bypassed by setting `<key>-<os>` in a lower-trust scope. Any key adopting the suffix must state so explicitly, so an unrecognized `<key>-<os>` remains an error rather than a key that silently does nothing.
 
 ### Configuration Schema, Validation & Evolution
@@ -2496,8 +3236,9 @@ Flag and ENV mapping:
 Behavior:
 
 - `auto` selects the highest‑score provider for the repo and platform. Users can pin to `git` (or any provider) even if CoW is available.
+- Continuous snapshots (one after every file-changing tool call, and the REST server's automatic per-event snapshots) are **off unless opted into**. Setting `fs-snapshots` to a provider name (`zfs`, `btrfs`, `agentharborfs…`, `git`) opts every launch in, unless the launch itself passes another `--fs-snapshots` value; `auto` (the default) selects a provider for workspace preparation only, and `disable` turns every kind of snapshot off. See [FS-Snapshots-Overview.md § Continuous snapshots are opt-in](FS-Snapshots/FS-Snapshots-Overview.md#continuous-snapshots-are-opt-in).
 - `cow-overlay` requests isolation at the original repo path (Linux: namespaces/binds; macOS/Windows: AgentHarborFS). When impossible, the system falls back to `worktree` with a diagnostic.
-- `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be available when the chosen provider supports in‑place capture (e.g., Git shadow commits, ZFS/Btrfs snapshots). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
+- `in-place` runs the agent directly on the original working copy. Isolation is disabled, but FsSnapshots may still be taken when continuous snapshots are opted into and the chosen provider supports in‑place capture (e.g., Git shadow commits; ZFS/Btrfs only of a dataset the session owns). Use `fs-snapshots = "disable"` to turn snapshots off entirely.
 
 ### Static syscall interception
 
@@ -2620,7 +3361,7 @@ Which **OS account** an agent session is spawned as.
 
 The question only becomes interesting when Agent Harbor is running as a
 service. A Windows service registered with a NULL `lpServiceStartName` — which
-is how `ah enroll daemon enable` registers the enrollment daemon — runs as
+is how `ah login service enable` registers the enrollment daemon — runs as
 **LocalSystem**, and a child process inherits its parent's token unless it is
 explicitly given another one. Without an answer here, every agent session such a
 daemon spawns would run with full machine privilege, and with the wrong identity
@@ -3089,7 +3830,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-# Omit model to inherit the quality-first default.
+# Omit model to use the reviewer agent's own default (see Model-Selection.md).
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -3460,53 +4201,48 @@ executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
 
-## Quality-first model defaults
+## Model selection
 
-When both AH and native agent configuration omit a model/provider choice, Agent
-Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
-implementation supervisors, local `ah ask` queries (also used by planning and
-research), the fallback agent catalog, and proxy model mappings share this
-policy. Precedence is explicit AH model flags/configuration, then native agent
-configuration (including provider/profile choices), then this policy. Native
-choices must not be displaced by a policy `--model` argument. The `default`
-sentinel requests that precedence chain. Custom ACP commands whose
-provider is unknown retain their own policy unless an explicit model is supplied.
-A policy model is also withheld when the agent has no credential for the
-provider it names: OpenCode, which serves many providers, gets the policy
-`provider/model` only when that provider has a credential OpenCode reads (its
-own `auth.json`, or the provider's key variable such as `OPENAI_API_KEY` in the
-launch environment). Otherwise OpenCode chooses its own default, since a model
-of a provider it cannot reach fails the launch.
-Proxy model mappings only route: they name the provider for a model pattern and
-no target model, so every request reaches the provider with the model it asked
-for — a family alias (`opus`, `sonnet`), a pinned dated ID
-(`claude-sonnet-4-5-20250929`) or an older generation (`claude-3-opus-…`) alike.
-The proxy matches patterns as substrings and cannot tell an alias from a pinned
-ID that contains it, so the policy is applied when the agent is launched, never
-by rewriting a request.
+Agent Harbor selects a model for an agent only when the user asked for one; with
+no request, the agent chooses its own default. The rule, what counts as a
+request, and the few places that still use built-in model names are specified in
+[Model-Selection.md](Model-Selection.md). This replaces the former "Quality-first
+model defaults" policy, under which Agent Harbor injected a built-in model.
 
-The source of truth is
-[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
-Deployment overrides are inherited environment configuration:
+### Built-in model names
 
-| Route                                 | Built-in model                               | Override                      |
-| ------------------------------------- | -------------------------------------------- | ----------------------------- |
-| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
-| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
-| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
-| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
-| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
-| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
-| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
-| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
-| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+The names Agent Harbor uses where it calls a provider itself or must display a
+model (see [Model-Selection.md](Model-Selection.md) §"What remains of
+`model_defaults`") are in
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs). They are
+not applied to native agent launches. Deployment overrides are inherited
+environment configuration:
 
-Per-launch `--model` and agent-specific model flags override these defaults.
-Existing configured agent choices and deployment endpoint model selections remain
-explicit choices. Empty override variables are treated as unset. Provider access
-restrictions must be handled by configuring an available model, not by silently
-falling back to a cheaper model. Browser service model selectors and agents that
-do not expose model selection remain provider-owned.
+| Route                                 | Built-in model                               | Override                       |
+| ------------------------------------- | -------------------------------------------- | ------------------------------ |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`      |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`   |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`      |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`      |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`         |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`        |
+| AntiGravity (`agy`)                   | `gemini-3.1-pro-high` (unverified, below)    | `AH_MODEL_DEFAULT_ANTIGRAVITY` |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`      |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`      |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER`  |
+
+Empty override variables are treated as unset. Provider access restrictions
+must be handled by configuring an available model, not by silently falling back
+to a cheaper model. Browser service model selectors and agents that do not
+expose model selection remain provider-owned.
+
+One model in the same module is not a launch model: `ANTHROPIC_PROBE`
+(`claude-haiku-4-5`), the smallest current Claude model. Agent Harbor asks for it
+only in the one-token requests it sends to learn something about a Claude
+credential: the account-limits quota probe of a setup-token account and the
+organization probe of a minted token. A probe spends the account's quota and
+discards the answer, so it uses the cheapest model and has no override. It is
+declared there so that every model ID the product chooses has one source.
 
 Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, and
 `sonnet` aliases; its Codex config selects `gpt-6-astra`. Provider documentation
@@ -3541,21 +4277,9 @@ Whether a failure is retryable is read from structured fields only: ACP's reques
 (`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
 `server_error`. Message text never makes an error retryable, and a usage limit is
 never retryable — the session fails with the provider's message as its reason.
-An implicit policy selection may defer to a bridge returning method-not-found;
-an explicit choice cannot. Model selection has a 15-second timeout.
+A requested model that a bridge cannot select (method not found included)
+fails the session; with no request, no selection is made. Model selection has a
+15-second timeout.
 The source audit test `default_model_ids_have_one_source_of_truth`
 rejects model-ID-shaped literals in production code outside the shared source,
 with explicit exceptions for test fixtures and non-model identifiers.
-
-AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
-`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
-required sign-in in the review environment; availability is therefore an
-unverified assumption based on the documented native ID format. A rejection
-must be surfaced, never silently downgraded. Goose resolves native
-`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
-unknown/custom providers retain their own model configuration.
-
-OpenCode's native config and remembered recent/favorite model selection also
-precede policy. If stored credentials identify one known provider but no model
-was selected, AH uses that provider's policy model; custom or ambiguous
-credential sets retain native resolution.

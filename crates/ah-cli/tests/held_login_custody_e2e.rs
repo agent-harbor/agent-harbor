@@ -434,12 +434,17 @@ async fn push_and_pull_never_carry_a_held_login() {
         "the retired copy is intact",
     );
 
-    // `ah credentials remove` confirms the retirement.
+    // `ah credentials remove` confirms the retirement. The account itself
+    // stays listed from the vault, held by the proxy (VAR-AREQ1: every
+    // device lists every account; a metadata entry, no secret here).
     let (ok, _, _) = device.ah(&mut log, &["credentials", "remove", "work"], &[]);
     log.check(ok, "remove succeeds");
     log.check(
-        device.entry("work", AgentSoftware::Codex).await.is_none(),
-        "the entry is gone",
+        device
+            .entry("work", AgentSoftware::Codex)
+            .await
+            .is_none_or(|entry| entry.is_metadata_entry()),
+        "the retired copy's entry is gone (the account stays listed from the vault)",
     );
     log.check(
         device.retired_key_files("work", "codex").is_empty(),
@@ -1521,6 +1526,23 @@ async fn import_claude_takes_custody_of_the_login_and_retires_its_entry() {
         &env,
     );
     log.check(!ok, "without a terminal the import fails");
+    if cfg!(target_os = "macos") {
+        // On macOS custody of a Claude Code claude.ai login is refused by
+        // design (Q40): Claude Code keeps it in the login Keychain, which
+        // Agent Harbor never modifies, so the file this test retires is not
+        // the live copy there. The flow below is the Linux proxy host's.
+        log.check(
+            stderr.contains("cannot be taken into custody on macOS"),
+            "macOS refuses custody of a Claude Code login, naming why",
+        );
+        log.check(
+            std::fs::read(&native).expect("read") == original
+                && proxy.entry("work-claude", AgentSoftware::Claude).await.is_none()
+                && sim.grants().is_empty(),
+            "nothing was stored, retired or refreshed",
+        );
+        return;
+    }
     log.check(
         stderr.contains("entries claudeAiOauth") && stderr.contains(&native.display().to_string()),
         "naming the file and its claude.ai entry",

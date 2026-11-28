@@ -81,6 +81,8 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
         SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
+        // Written beside the `LlmRequest` it accounts for, with the same tag.
+        SessionEvent::LlmUsage(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionStarted(_)
@@ -101,6 +103,19 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         SessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::ProxySilence(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::InvestigationVerdict(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::SessionActivityObservation(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::SessionAwaitingInputKind(_) => EVENT_TAG_SESSION_INFO,
+        // Badge attribution facts (`specs/Public-Telemetry-Badges.md`).
+        SessionEvent::SessionGitCommitAttributed(_)
+        | SessionEvent::SessionPullRequestAttributed(_)
+        | SessionEvent::SessionRepoInventorySample(_)
+        | SessionEvent::SessionGitCommitPatchId(_)
+        | SessionEvent::SessionDeepResearchCompleted(_)
+        | SessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

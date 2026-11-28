@@ -241,7 +241,8 @@ impl AgentMonitorArgs {
         // a matter of which methods this file happens to call.
         let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
 
-        let presence = own_reader_presence(&target, pool, |name| std::env::var(name).ok());
+        let presence =
+            own_reader_presence(&target, &database, pool, |name| std::env::var(name).ok());
 
         let since = match (self.since, presence.as_ref()) {
             (Some(since), _) => since,
@@ -329,7 +330,8 @@ impl AgentMonitorArgs {
                 .busy_timeout(Duration::from_secs(5)),
         );
         let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
-        let presence = own_reader_presence(&target, pool, |name| std::env::var(name).ok());
+        let presence =
+            own_reader_presence(&target, database, pool, |name| std::env::var(name).ok());
         let since = match (self.since, presence.as_ref()) {
             (Some(since), _) => since,
             (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
@@ -386,12 +388,22 @@ impl AgentMonitorArgs {
 /// is read through `variable` so the choice is testable.
 pub(crate) fn own_reader_presence(
     target: &ResolvedAgentSession,
+    database: &Path,
     pool: sqlx::SqlitePool,
     variable: impl Fn(&str) -> Option<String>,
 ) -> Option<OwnReaderPresence> {
     use crate::notification_drain::{DrainReader, inherited_endpoint_for};
     enclosing_session_from(&variable).filter(|enclosing| *enclosing == target.session_id)?;
-    let presence = OwnReaderPresence::new(MonitorPresence::new(pool), target);
+    // The heartbeat runs every few seconds for the life of the session, so it
+    // is the steadiest writer of the file a monitor can be: it goes to the daemon
+    // that owns the file (`specs/Agent-Notification-Channel.md` § "The daemon is
+    // the single writer") and is written here only when that daemon is
+    // unavailable.
+    let forwarder = std::sync::Arc::new(
+        crate::queue_forwarder::DaemonQueueForwarder::for_database(database),
+    );
+    let presence =
+        OwnReaderPresence::new(MonitorPresence::new(pool).with_forwarder(forwarder), target);
     Some(
         match inherited_endpoint_for(DrainReader::Monitor, &target.session_id, &variable) {
             Some(socket) => {
@@ -2593,11 +2605,18 @@ mod tests {
     }
 
     /// While a live session's delivery records stay unconfirmed, the monitor
-    /// says so at `warn` repeatedly — not only on the first failure — and
-    /// otherwise logs each retry at `debug`.
+    /// says so at `warn` once per warning interval — not only on the first
+    /// failure — and logs the retries in between at `debug`, numbering every
+    /// attempt exactly once either way.
     ///
-    /// Fails if a persistent failure is warned about only once (the rest at
-    /// `debug`), or if every retry is a warning.
+    /// Fails if the first failure is silent, if an attempt is logged twice,
+    /// silently or out of sequence, if the monitor writes any of the session's
+    /// events while unconfirmed, or if an attempt whose interval has passed is
+    /// logged quietly instead of warned about.
+    ///
+    /// It asserts nothing about HOW MANY warnings a wall-clock window holds:
+    /// that is a function of what one refused endpoint exchange costs on the
+    /// host, not of the throttle. See the `CAREFUL` notes in the body.
     ///
     /// The log is captured by a thread-scoped subscriber, and `tracing`
     /// caches whether a callsite is enabled across every subscriber in the
@@ -2693,12 +2712,147 @@ mod tests {
             })
             .count();
         assert!(
-            warnings >= 2,
-            "a persistent failure is warned about more than once ({warnings} warnings, {retries} quiet retries):\n{log}"
+            warnings >= 1,
+            "the first unconfirmed record is warned about rather than logged quietly \
+             ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+        // CAREFUL: this used to assert `warnings >= 2` as well, which is the
+        // same density claim in a second disguise: two warnings inside a
+        // 3500ms window with a 1s interval require attempts to keep arriving
+        // at least every second. On 2026-11-28's `Rust tests | x86_64-linux`
+        // (draw 30, CI run 46100235274, job 140854879902 -- gpu-server-001
+        // carrying all 22143 library-unit cells) attempt 6 landed 1412ms in
+        // and attempt 7 never completed inside the bound, so the run held 1
+        // warning and 5 quiet retries and the test failed on `1 >= 2`.
+        // Nothing was wrong with the monitor.
+        //
+        // The first failure warning above IS deterministic: `unconfirmed`
+        // takes `last_warning == None` as due, so attempt 1 always warns.
+        // That a PERSISTENT failure is warned about again once the interval
+        // has passed is pinned twice over without any clock assumption: on a
+        // synthetic clock by `a_run_of_unconfirmed_records_is_warned_about_once_per_interval`
+        // (Warn at 0, Retry through 59, Warn again at 60), and on the live
+        // path by the zero-interval run at the end of this test, where every
+        // attempt's interval has passed by construction and so none of them
+        // may be quiet.
+        //
+        // It also used to assert `retries > warnings`, which is a claim
+        // about the attempt *density*, not about the throttle. `poll_interval`
+        // here is 1ms, so the cadence is whatever one refused endpoint
+        // exchange costs on the host: on an idle machine that is hundreds of
+        // attempts inside a 1s warning interval, and on 2026-11-17's
+        // `Rust tests | x86_64-linux` (run 44090513974, job 134106945951,
+        // gpu-server-002 carrying the whole 22147-test suite) it was ~875ms --
+        // 4 attempts in the 3500ms window, which the policy correctly split
+        // into 2 warnings and 2 quiet retries, and the test failed on
+        // `2 > 2`. Nothing was wrong with the monitor; one attempt per
+        // interval is not a defect, it is a slow host.
+        //
+        // What the policy actually promises is accounting, and it is provable
+        // without any assumption about speed: `UnconfirmedRun::unconfirmed`
+        // increments `attempts` first and then takes exactly one branch, so
+        // attempt N is logged exactly once -- at WARN carrying `attempts=N`
+        // when its interval has passed, at DEBUG carrying `attempt=N`
+        // otherwise. A warning twice for one attempt, a silent attempt, or a
+        // skipped one all break the sequence below, on a fast host and a
+        // starved one alike.
+        /// The attempt number `field` names on `line` (`attempts=4` on a
+        /// warning, `attempt=5` on a quiet retry). Matched whole, so
+        /// `attempts_since_warning=2` is not read as `attempts`.
+        fn numbered(line: &str, field: &str) -> Option<u32> {
+            line.split_whitespace()
+                .find_map(|token| token.strip_prefix(field)?.strip_prefix('=')?.parse().ok())
+        }
+        let mut logged = log
+            .lines()
+            .filter_map(|line| {
+                if line.contains("WARN") && line.contains("the delivery record is not confirmed") {
+                    numbered(line, "attempts")
+                } else if line.contains("DEBUG")
+                    && line.contains("the delivery record was not confirmed")
+                {
+                    numbered(line, "attempt")
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            logged.len(),
+            warnings + retries,
+            "every unconfirmed record names its attempt number ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+        logged.sort_unstable();
+        assert_eq!(
+            logged,
+            (1..=u32::try_from(logged.len()).expect("attempts fit a u32")).collect::<Vec<_>>(),
+            "each attempt is logged exactly once, at warning or at debug ({warnings} warnings, {retries} quiet retries):\n{log}"
+        );
+
+        // A persistent failure keeps being warned about, not warned about
+        // once: with the interval at zero every attempt's interval has
+        // already passed, so the live path must warn on every one of them and
+        // leave none quiet. This holds whether the host manages one attempt
+        // or hundreds inside the bound -- a monitor that warned only on the
+        // first failure and dropped the rest to `debug` fails it with a
+        // single quiet retry.
+        //
+        // The bound matches the run above deliberately: `warnings >= 1` below
+        // needs ONE attempt to complete inside it, and the same starved host
+        // that broke the old `>= 2` still finished its first attempt in
+        // 670ms. `retries == 0` needs no attempt at all -- a host too slow for
+        // even one leaves it vacuously true rather than wrongly red.
+        let always = UnconfirmedRecordPolicy {
+            grace_after_end: Duration::from_secs(30),
+            warning_interval: Duration::ZERO,
+        };
+        let captured = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let (streamed, out) = fixture
+            .stream(
+                &[SessionLifecycle::Live],
+                &always,
+                Duration::from_millis(3500),
+            )
+            .await;
+        drop(guard);
+        assert!(
+            streamed.is_err(),
+            "a live session's monitor keeps asking: {streamed:?}"
         );
         assert!(
-            retries > warnings,
-            "retries within an interval stay at debug ({warnings} warnings, {retries} quiet retries)"
+            out.is_empty(),
+            "the monitor wrote {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let log =
+            String::from_utf8(captured.0.lock().expect("captured log").clone()).expect("utf-8");
+        let warnings = log
+            .lines()
+            .filter(|line| {
+                line.contains("WARN") && line.contains("the delivery record is not confirmed")
+            })
+            .count();
+        let retries = log
+            .lines()
+            .filter(|line| {
+                line.contains("DEBUG") && line.contains("the delivery record was not confirmed")
+            })
+            .count();
+        assert!(
+            warnings >= 1,
+            "an unconfirmed record is reported at all ({warnings} warnings, {retries} quiet \
+             retries):\n{log}"
+        );
+        assert_eq!(
+            retries, 0,
+            "with the warning interval at zero every attempt is due a warning, so none may be \
+             logged quietly ({warnings} warnings, {retries} quiet retries):\n{log}"
         );
     }
 
@@ -2989,6 +3143,7 @@ mod tests {
         let socket = monitor_socket();
         let handed = own_reader_presence(
             &target,
+            Path::new("/unused/daemon.sqlite"),
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
@@ -2998,8 +3153,16 @@ mod tests {
         )
         .expect("the session's own monitor records its presence");
         assert_eq!(handed.endpoint, Some(PathBuf::from(&socket)));
+        // The database fallback of the heartbeat goes to the daemon too: a
+        // monitor that dropped the forwarder would write the file itself every
+        // five seconds for the life of the session.
+        assert!(
+            handed.presence.has_forwarder(),
+            "the monitor's presence must be built with the daemon forwarder"
+        );
         let elsewhere = own_reader_presence(
             &target,
+            Path::new("/unused/daemon.sqlite"),
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
@@ -3015,6 +3178,7 @@ mod tests {
         assert!(
             own_reader_presence(
                 &target,
+                Path::new("/unused/daemon.sqlite"),
                 pool,
                 environment(&[
                     (ENV_SESSION_ID, "ses_supervisor"),

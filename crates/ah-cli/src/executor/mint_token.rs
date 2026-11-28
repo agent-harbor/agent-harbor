@@ -9,7 +9,7 @@
 //! self-enrollment (Executor-Enrollment.md §2.4): instead of a human copying a
 //! token out of a web UI, an operator runs one command against a named
 //! `[servers.<name>]` catalog entry and gets back the single-use bootstrap
-//! token plus the fleet QUIC URL to feed into `ah enroll install
+//! token plus the fleet QUIC URL to feed into `ah login
 //! --bootstrap-token <token> --fleet-url <url>` on the machine being enrolled
 //! (Executor-Enrollment.md §2.3).
 //!
@@ -23,7 +23,7 @@ use clap::Args;
 use serde::Deserialize;
 
 use crate::config::ConfigResult;
-use crate::rest_cli::RestTargetArgs;
+use crate::rest_cli::{RestTarget, RestTargetArgs};
 
 /// `POST /api/v1/executors/bootstrap-token`.
 const BOOTSTRAP_TOKEN_PATH: &str = "/api/v1/executors/bootstrap-token";
@@ -54,13 +54,40 @@ pub struct MintTokenArgs {
     pub project_id: Option<String>,
 }
 
-/// Subset of `MintBootstrapTokenResponse` the CLI prints.
-#[derive(Debug, Deserialize)]
-struct MintResponse {
-    executor_id: String,
-    bootstrap_token: String,
-    expires_at_unix: i64,
-    fleet_url: String,
+/// Subset of `MintBootstrapTokenResponse` the CLI uses.
+///
+/// Deliberately not `Debug`: `bootstrap_token` is a live, single-use
+/// enrollment capability and must never reach a log line by accident.
+#[derive(Deserialize)]
+pub(crate) struct MintResponse {
+    pub(crate) executor_id: String,
+    pub(crate) bootstrap_token: String,
+    pub(crate) expires_at_unix: i64,
+    pub(crate) fleet_url: String,
+}
+
+/// `POST /api/v1/executors/bootstrap-token` on `target` for `executor_id`.
+///
+/// Shared by `ah executors mint-token` and `ah login --api-key-file`
+/// (Self-Hosted-Fleet.md §3.2). The response is decoded in two steps so that a
+/// body of an unexpected shape fails with the decoder's message alone: the
+/// generic REST helper quotes the whole body on a decode failure, and this
+/// body carries the minted token.
+pub(crate) async fn mint_bootstrap_token(
+    target: &RestTarget,
+    executor_id: &str,
+    expires_in_seconds: Option<u64>,
+    project_id: Option<&str>,
+) -> Result<MintResponse> {
+    let mut body = serde_json::json!({ "executor_id": executor_id });
+    if let Some(ttl) = expires_in_seconds {
+        body["expires_in_seconds"] = serde_json::json!(ttl);
+    }
+    if let Some(project_id) = project_id.map(str::trim).filter(|p| !p.is_empty()) {
+        body["project_id"] = serde_json::json!(project_id);
+    }
+    let raw: serde_json::Value = target.post_json(BOOTSTRAP_TOKEN_PATH, &body).await?;
+    serde_json::from_value(raw).context("the bootstrap-token response has an unexpected shape")
 }
 
 impl MintTokenArgs {
@@ -79,20 +106,14 @@ impl MintTokenArgs {
         };
         let expires_in_seconds = self.ttl.as_deref().map(parse_ttl_seconds).transpose()?;
 
-        let mut body = serde_json::json!({ "executor_id": executor_id });
-        if let Some(ttl) = expires_in_seconds {
-            body["expires_in_seconds"] = serde_json::json!(ttl);
-        }
-        if let Some(project_id) =
-            self.project_id.as_deref().map(str::trim).filter(|p| !p.is_empty())
-        {
-            body["project_id"] = serde_json::json!(project_id);
-        }
-
-        let resp: MintResponse =
-            target.post_json(BOOTSTRAP_TOKEN_PATH, &body).await.with_context(|| {
-                format!("mint an executor bootstrap token against '{}'", self.server)
-            })?;
+        let resp = mint_bootstrap_token(
+            &target,
+            &executor_id,
+            expires_in_seconds,
+            self.project_id.as_deref(),
+        )
+        .await
+        .with_context(|| format!("mint an executor bootstrap token against '{}'", self.server))?;
 
         if json {
             crate::rest_cli::print_json(&serde_json::json!({
@@ -107,7 +128,7 @@ impl MintTokenArgs {
             println!("executor_id:     {}", resp.executor_id);
             println!("expires_at_unix: {}", resp.expires_at_unix);
             println!(
-                "\nEnroll the target host with:\n  ah enroll install --remote-server {base_url} \
+                "\nEnroll the target host with:\n  ah login --server {base_url} \
                  --fleet-url {} --bootstrap-token {}",
                 resp.fleet_url, resp.bootstrap_token
             );
@@ -118,7 +139,7 @@ impl MintTokenArgs {
 
 /// This host's hostname as a default executor id, falling back to a random id
 /// when the hostname is unreadable or not a legal id.
-fn default_executor_id() -> String {
+pub(crate) fn default_executor_id() -> String {
     let host = gethostname::gethostname().to_string_lossy().trim().to_string();
     let legal = !host.is_empty()
         && host.len() <= 96

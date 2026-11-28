@@ -77,6 +77,13 @@ pub struct TuiDependencies {
     /// where advanced terminal features (keyboard enhancement, mouse, bracketed
     /// paste) are not supported by the test harness.
     pub terminal_config: Option<crate::terminal::TerminalConfig>,
+    /// Where the dashboard's account limits page reads (milestone AL43): the
+    /// hub-view reader `ah tui` builds. `None` shows no "Limits" button.
+    pub account_limits: Option<crate::account_limits::page::AccountLimitsSource>,
+    /// Where the dashboard reads the server's inbox and changes a session's
+    /// priority (Inbox-Prioritization M7): the remote server's REST API, or
+    /// the local daemon's. `None` keeps the dashboard's own order.
+    pub inbox: Option<crate::view_model::dashboard_inbox::InboxSource>,
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering

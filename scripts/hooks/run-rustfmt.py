@@ -118,6 +118,7 @@ def main(
         print("rustfmt: not found on PATH", file=sys.stderr)
         return 127
 
+    failure = 0
     for argument in dict.fromkeys(selected):
         source = Path(argument)
         if not source.is_absolute():
@@ -144,9 +145,14 @@ def main(
             ],
             cwd=root,
         )
-        if result.returncode != 0:
-            return result.returncode
-    return 0
+        if result.returncode != 0 and failure == 0:
+            # Keep formatting the rest: one unparsable file must not hide the
+            # formatting of every file selected after it (run-eslint.py carries
+            # the long version of this note). A missing file or an unresolvable
+            # edition above still aborts -- those say the invocation is wrong,
+            # not that a file needs work.
+            failure = result.returncode
+    return failure
 
 
 if __name__ == "__main__":

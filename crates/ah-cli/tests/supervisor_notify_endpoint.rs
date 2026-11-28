@@ -110,6 +110,7 @@ impl Bound {
         let endpoint = SupervisorNotifyEndpoint::bind(SupervisorNotifyScope {
             remote_server,
             recipient_session: SUPERVISOR.to_string(),
+            parent_session: None,
             database,
             org_id: ORG.to_string(),
             confirming_session: SUB_SESSION.to_string(),
@@ -181,8 +182,31 @@ impl Bound {
             .await
             .expect("reach the endpoint");
         let (reader, mut writer) = stream.into_split();
-        writer.write_all(payload).await.expect("send the bytes");
-        writer.flush().await.expect("flush");
+        // An endpoint that stops reading at its frame bound and closes may do
+        // so while this write is still going. Whether the writer sees that
+        // depends on the kernel's AF_UNIX buffering: Linux buffers a 64 KiB
+        // frame whole, so the write completes; macOS buffers about 8 KiB, so
+        // the rest of the write meets the closed socket with EPIPE (or
+        // ECONNRESET). Either way the endpoint has already answered, and that
+        // answer is what the tests assert on, so a write cut short by the
+        // endpoint is not a failure here.
+        let cut_short = |error: std::io::Error| {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "send the bytes: {error}"
+            );
+        };
+        match writer.write_all(payload).await {
+            Ok(()) => {
+                if let Err(error) = writer.flush().await {
+                    cut_short(error);
+                }
+            }
+            Err(error) => cut_short(error),
+        }
         let _ = writer.shutdown().await;
         let mut reader = BufReader::new(reader);
         let mut lines = Vec::new();
@@ -679,7 +703,7 @@ async fn r5_parent_message_cli_uses_the_carried_socket_and_fixed_upstream() {
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .env("AH_HOME", bound._root.path().join("ah-home"))
         .env("AH_SESSION_ID", SUB_SESSION)
-        .env("AH_SUPERVISOR_SESSION_ID", SUPERVISOR)
+        .env("AH_PARENT_SESSION_ID", SUPERVISOR)
         .env("AH_SUPERVISOR_NOTIFY_SOCKET", bound.socket())
         .env("AH_REMOTE_SERVER", "http://127.0.0.1:9")
         .args([

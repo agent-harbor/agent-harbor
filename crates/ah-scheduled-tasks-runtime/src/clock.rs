@@ -41,6 +41,20 @@ pub trait Clock: Send + Sync + 'static {
     async fn sleep_until(&self, until: DateTime<Utc>);
 }
 
+/// A shared clock is a clock: the REST server holds one
+/// `Arc<dyn Clock>` that its scheduled-task handlers and its Runner both
+/// read, so a test that injects a clock moves both.
+#[async_trait]
+impl Clock for std::sync::Arc<dyn Clock> {
+    fn now(&self) -> DateTime<Utc> {
+        (**self).now()
+    }
+
+    async fn sleep_until(&self, until: DateTime<Utc>) {
+        (**self).sleep_until(until).await
+    }
+}
+
 // ---------------------------------------------------------------------
 // SystemClock — production impl
 // ---------------------------------------------------------------------

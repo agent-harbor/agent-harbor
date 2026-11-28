@@ -1,0 +1,188 @@
+#+TITLE: The command-trace shim replaces a child's =LD_PRELOAD= with itself, dropping every other library the parent asked to preload
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-06, 5f77d61369; the opt-out question under "Open" is a product decision left undecided)
+  :recorded: 2026-11-04
+  :observed_in: installed agent-harbor-cli 0.6.16 (/nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so, preloaded by an =ai --ah-lite claude= session) on nixos-ci-bare-002 (NixOS, Linux 6.18.55, x86_64); source checked at agent-harbor =origin/agents= 15e69c837
+  :area: crates/ah-command-trace-shim (environment handed to exec / posix_spawn children)
+  :END:
+
+* Observed
+
+  Inside an ah-launched session, every command runs with
+  =LD_PRELOAD=…/libah_command_trace_shim.so=. When a process in that session
+  starts a child with its own =LD_PRELOAD= value, the child does not receive
+  that value: it receives the shim's path alone. Libraries the parent put
+  there are silently dropped. The shim also comes back after the variable
+  has been unset in a shell.
+
+  #+begin_src sh
+  M=/nix/store/3bvxjkkmwlymr0fssczhgi39c3aj1l7i-glibc-2.40-36/lib/libm.so.6
+  LD_PRELOAD="$M:$LD_PRELOAD" sh -c 'echo "$LD_PRELOAD"'   # prints only the shim path
+  LD_PRELOAD="$M" sh -c 'echo "$LD_PRELOAD"'               # prints only the shim path
+  sh -c 'unset LD_PRELOAD; sh -c "echo \$LD_PRELOAD"'     # prints the shim path again
+  env -u LD_PRELOAD sh -c 'echo "$LD_PRELOAD"'            # empty: the only way out
+  #+end_src
+
+  The same happens through =posix_spawn=: a child spawned with
+  =LD_PRELOAD=<libm>:<shim>= arrived with =<shim>= alone.
+
+* Impact
+
+  Any tool that works by preloading its own library into the processes it
+  starts breaks when run from an agent session. Measured 2026-11-04 while
+  stabilising io-mon (a filesystem monitor that injects its shim with
+  =LD_PRELOAD=): =test_io_mon_cli_evidence_scope= failed, and 54 tests failed
+  in one =repro test= run. All of them passed once the commands were started
+  with =env -u LD_PRELOAD -u AH_*=. The failure looks like a defect in the tool
+  under test, not in the session, so it costs a misdiagnosis first. The same
+  applies to reprobuild's =librepro_monitor_shim=, sanitizer runtimes and rr's
+  preload library (compare
+  [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]]).
+
+  It also breaks two local gates of this repository, measured 2026-11-04 on
+  home-pc by the BPP-M2 review from an =ah=-recorded agent session (the same
+  0.6.16 shim), on bg-packaging @ 3caaa41223:
+
+  - =just test-cargo-registry-contract=: =credential_free_environment= hands
+    each Nix stage an explicit allowlisted environment without =LD_PRELOAD=,
+    the shim adds it back at =execve=, and the FOD regression
+    (=tests/cargo_registry_fod_contract.py= =exercise=) rejects it: =cold stage
+    1 inherited credential/config variables=. A wrapper printed the extra
+    variable: =['LD_PRELOAD']=. With =env -u LD_PRELOAD= the same tree passes.
+  - =just test-linux-appimage-background=: the packaged Electron of the x64
+    AppImage aborted in its zygote (=FATAL:zygote_host_impl_linux.cc(207)]
+    Check failed: . : Invalid argument (22)=), so neither the GUI nor
+    =ah-background= started
+    (=.result/test-logs/appimage-background-ql1ks2zi/appimage.log=). With
+    =env -u LD_PRELOAD= the same image passed
+    (=.result/test-logs/appimage-background-3k27j5wx=). Not minimized: whether
+    the shim breaks Chromium's zygote outside the test's =bwrap= namespace,
+    for a user who starts the GUI from a recorded shell, was not checked; if
+    it does, that is a product defect of its own.
+
+* Expected
+
+  Not specified. Proposed: the shim keeps itself in a child's =LD_PRELOAD= by
+  *adding* its path to the value the parent passed when it is missing, and
+  keeps every other entry and their order. An explicit removal by the parent
+  (an exec whose environment has no =LD_PRELOAD=) is already respected for
+  =env -u=. Re-injection after a shell =unset= should follow the same rule as
+  the rest of the session's opt-out policy (=ENV_HIDE_PRELOAD=).
+
+* Workaround
+
+  Run preload-dependent tools with =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET=
+  (the command then goes untraced).
+
+* Cause
+
+  Not in the shim crate itself but in the propagation layer it links,
+  =crates/stackable-hooks=. Its low-priority hooks on =execve=, =execveat=,
+  =execvpe=, =posix_spawn= and =posix_spawnp= build the child's environment
+  with =auto_propagation::modify_envp_with_injection=. That function read
+  only the registry of libraries that opted into propagation (the shim) and
+  *replaced* the environment's =LD_PRELOAD= entry with their paths, so
+  =<libm>:<shim>= became =<shim>=. An environment without =LD_PRELOAD= got
+  one added, which is why the shim came back after a shell's =unset=: bash
+  runs a command with =execve= and its export environment. =env -u
+  LD_PRELOAD= escaped because =env= starts its command with =execvp=, which
+  the hooks pass through unchanged and which reaches =execve= inside glibc,
+  out of reach of any preloaded hook.
+
+  The recorder's =compose_recorder_env=
+  (=crates/ah-recorder/src/passthrough_recorder.rs=) is not involved: it
+  already prepends the shim to an inherited =LD_PRELOAD= for the agent it
+  starts. =ENV_HIDE_PRELOAD= only removes =LD_PRELOAD= from the shim's own
+  process environment, at load, and only when asked.
+
+* Fix (5f77d61369)
+
+  =modify_envp_with_injection= keeps the value the child's environment has
+  and appends each propagated library it does not already name
+  (=merge_injection_value=): every existing entry stays, unchanged and in
+  its order, and a shim already named (by its path or another path to the
+  same file; glibc's loader splits on colons and spaces) keeps its place
+  and is not named twice. A child whose environment has no =LD_PRELOAD=
+  still gets the shim alone. =specs/Command-Execution-Tracing.md= §
+  "Runtime Modes (single shim)" now says so.
+
+  Tests: =crates/ah-command-trace-shim/tests/child_preload_preservation.rs=
+  runs a program under the shim, with a recorder listening, that starts a
+  child with =execve= and with =posix_spawn= and a chosen =LD_PRELOAD=
+  (=<libm>:<libc>=, =<libm>:<shim>:<libc>=, =<libm>:<shim>=, none), and
+  checks the child's =/proc/self/environ= and that its loader mapped every
+  entry. =stackable-hooks= unit tests cover the merge rule.
+
+  Measured 2026-11-05 on that test, outside any session: with
+  =AH_CMDTRACE_SHIM= naming the shim built from =origin/agents= 617e91a120
+  or the installed 0.6.16 shim, the four cases that pass an =LD_PRELOAD=
+  fail, each child arriving with the shim's path alone; the case without
+  one passes. With the fixed shim all five pass. The issue's shell repro,
+  under the fixed shim (=libm= for =$M=):
+
+  #+begin_example
+  LD_PRELOAD="$M:$LD_PRELOAD" bash -c show   ->  <libm>:<shim>
+  LD_PRELOAD="$M" bash -c show               ->  <libm>:<shim>
+  bash -c 'unset LD_PRELOAD; bash -c show'   ->  <shim>
+  #+end_example
+
+  (=show= prints the =LD_PRELOAD= of =cat /proc/self/environ=); under the
+  0.6.16 shim all three print =<shim>=.
+
+* Kept unchanged: an absent =LD_PRELOAD= still gets the shim
+
+  =specs/Command-Execution-Tracing.md= § "Runtime Modes" makes propagation
+  to indirect children the capture-only mode's guarantee ("it *does*
+  auto-propagate itself to indirect children via =stackable-hooks= so
+  grandchildren continue emitting CommandStart/Chunk events"), and the
+  hooks cannot tell a shell's =unset= from a program that built a fresh
+  environment for its child. So the fix keeps today's re-injection when
+  the variable is absent; it only stops dropping the other entries. This
+  is not an answer to the open question below, which may change it.
+
+* Open: should an explicit removal opt a child out of tracing?
+
+  A product decision, not taken here. Today it depends on the exec call:
+  =execve=, =execveat=, =execvpe=, =posix_spawn= and =posix_spawnp= put the
+  shim back, =execv= and =execvp= (=env -u=) do not. The opt-outs the shim
+  reads are =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION= and
+  =AH_CMDTRACE_HIDE_PRELOAD_ENV=. Still affected after this fix, because
+  they hand a child an environment *without* =LD_PRELOAD=:
+
+  - =just test-cargo-registry-contract=: =credential_free_environment='s
+    allowlisted environment still gains =LD_PRELOAD= (the shim alone) at
+    =execve=, so its FOD regression still rejects it.
+  - The AppImage zygote abort was not minimized; whether it comes from the
+    replaced value, the injected shim, or neither is unknown, so this fix
+    is not claimed for it.
+
+  Fixed by it, by mechanism, not re-measured here: the io-mon,
+  =librepro_monitor_shim=, sanitizer and =rr= preload cases, where the
+  parent keeps =LD_PRELOAD= and adds its own library.
+
+
+* Decided: an explicit removal does not opt a child out (H1, 2026-11-08)
+
+  The operator settled the open question above on 2026-10-23, for
+  =milestones/2026-10-17-Agent-Safety-Prompts.milestones.org= § H1: the hooks
+  are what keeps the exec-time veto and the other Agent Harbor mechanisms in
+  place, so "there should be no way to escape the hooks with =env= or tricks
+  like this". H1 (=specs/Command-Execution-Tracing.md= § 8) applies it:
+
+  - every exec and spawn entry point, =execv= and =execvp= included, rebuilds
+    the child's environment, so =env -u LD_PRELOAD=, =env -i=, an empty or
+    =NULL= =envp= and =clearenv()= all get the shim back. The only opt-outs
+    are the ones a launcher sets before the shim loads (and, while the veto is
+    armed, not even =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=);
+  - the caller's =LD_PRELOAD= value is still kept byte for byte with the shim
+    appended (this issue's fix, 5f77d61369), now without allocating, so the
+    rule also holds in a =vfork= child.
+
+  So the =env -u LD_PRELOAD= workaround above no longer opts a command out;
+  tools that preload their own library keep working through the merge, which
+  is what this issue asked for. A command that must run with no shim at all
+  (=credential_free_environment='s allowlisted environment) has to be started
+  outside the session, or declared by its launcher, not stripped by its
+  caller.

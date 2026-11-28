@@ -9,6 +9,7 @@
  * Includes search input and type filter badges.
  */
 
+import { Present } from '../common/Present';
 import { createSignal, For, Show } from 'solid-js';
 import type { MemoryFile, MemoryFileContent, MemoryType } from '@agent-harbor/rest-client';
 
@@ -191,7 +192,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
 
       {/* Content viewer */}
       <div class="flex flex-1 flex-col bg-surface-card">
-        <Show
+        <Present
           when={props.selectedFile}
           fallback={
             <div class="flex flex-1 items-center justify-center text-muted">
@@ -242,7 +243,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
               </>
             );
           }}
-        </Show>
+        </Present>
       </div>
     </div>
   );

@@ -13,7 +13,12 @@
 //!   unique within the tenant, gets a `sessions` row with a terminal status
 //!   and no placement (nothing launches it, no executor claims it), its
 //!   `task_launch_params` row (the `VcsInfo`), and its `imported_sessions`
-//!   row, in one signed tenant transaction ([`ah_local_db::ImportedSessions`]).
+//!   row (the provenance), in one signed tenant transaction
+//!   ([`ah_local_db::ImportedSessions`]). The same transaction gives the
+//!   session the property its recording needs: only its origin node uploads
+//!   it, under recording generations (`sessions.recording_generation`,
+//!   [`ah_local_db::RecordingGenerations`]; `specs/Fleet-Session-Archive.md`
+//!   §3 "Session properties").
 //! * **The native-file check.** Re-registering a key compares the stored
 //!   `converter_version`, `native_len` and `native_sha256` with the request
 //!   and answers an action ([`decide`]): `verify`, `unchanged`, `append`
@@ -37,7 +42,10 @@
 //!   multi-tenant server accepts only the token.
 //! * **Links.** Sub-agent, fork and continuation links named by native ids
 //!   are resolved to `parent_session_ids` / `continues_from` whichever end
-//!   registers first ([`ah_local_db::ImportedSessions::resolve_links`]).
+//!   registers first ([`ah_local_db::ImportedSessions::resolve_links`]). A
+//!   parent Agent Harbor recorded, which is never imported, is named by its
+//!   session id instead (`parent_session_id`), and linked when it is one of the
+//!   tenant's sessions ([`link_recorded_parent`]).
 
 use crate::ahr_events::SessionEventsGuard;
 use crate::config::DeploymentMode;
@@ -47,8 +55,8 @@ use crate::recording_upload_auth::{RecordingUploadAuthorization, RecordingUpload
 use crate::state::AppState;
 use ah_local_db::{
     ImportKey, ImportProvenanceFields, ImportedSessionRecord, ImportedSessions, NativeFileState,
-    NewImportedSession, RecordingsIndexStore, SessionRecord, SessionStore, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore, TenantContext,
+    NewImportedSession, RecordingGenerations, RecordingsIndexStore, SessionRecord, SessionStore,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext,
 };
 use ah_rest_api_contract::{
     SessionImportAction, SessionImportRequest, SessionImportResponse, redact_remote_url,
@@ -185,6 +193,7 @@ pub async fn import_session(
             Some(row) => Some(reregister(&state, &org_id, row, &request).await?),
         };
         if let Some(response) = outcome {
+            link_recorded_parent(&state, &org_id, &response.session_id, &request).await;
             info!(
                 target: "ah_audit",
                 event = "session_import_registered",
@@ -247,6 +256,50 @@ fn import_identity(
     Ok((origin_node, principal.user_id.clone()))
 }
 
+/// Link the registered session `session_id` to the session Agent Harbor
+/// recorded that the request names as its parent (`parent_session_id`,
+/// Fleet-Session-Archive.md §3, "Sub-agents and forks"), when that session is
+/// one of the tenant's; it replaces a link `resolve_links` made.
+///
+/// Never fails the registration: a parent the tenant does not hold (the
+/// recording never reached this server, or it is another tenant's) leaves the
+/// session without that link, and that and a database error are logged.
+async fn link_recorded_parent(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    request: &SessionImportRequest,
+) {
+    let Some(parent) = request.parent_session_id.as_deref() else {
+        return;
+    };
+    let linked = async {
+        let mut tx = state.db.begin_tenant_tx(org_id).await?;
+        let linked =
+            ImportedSessions::link_to_session(tx.as_mut(), org_id, session_id, parent).await?;
+        tx.commit().await.map_err(ah_local_db::Error::from)?;
+        Ok::<_, ah_local_db::Error>(linked)
+    }
+    .await;
+    match linked {
+        Ok(true) => {}
+        Ok(false) => warn!(
+            org_id = %org_id,
+            session_id = %session_id,
+            parent_session_id = %parent,
+            "imported session names a recorded parent this tenant does not hold; \
+             registered without that link"
+        ),
+        Err(error) => warn!(
+            org_id = %org_id,
+            session_id = %session_id,
+            parent_session_id = %parent,
+            error = %error,
+            "could not link an imported session to its recorded parent"
+        ),
+    }
+}
+
 fn validate_request(request: &SessionImportRequest) -> Result<(), ServerError> {
     let bad = |message: String| Err(ServerError::BadRequest(message));
     let agent_ok = !request.agent.is_empty()
@@ -269,6 +322,10 @@ fn validate_request(request: &SessionImportRequest) -> Result<(), ServerError> {
         "continued_in_native_session_id",
         request.continued_in_native_session_id.as_deref(),
     )?;
+    check_id("parent_session_id", request.parent_session_id.as_deref())?;
+    if request.parent_session_id.is_some() && request.parent_native_session_id.is_none() {
+        return bad("parent_session_id is given only beside parent_native_session_id".to_string());
+    }
     if request.parent_native_session_id.is_some() != request.parent_relation.is_some() {
         return bad(
             "parent_native_session_id and parent_relation are given together or not at all"
@@ -643,7 +700,7 @@ async fn complete_reimport(
         )
         .into_response());
     }
-    ImportedSessions::advance_recording_generation(tx.as_mut(), org_id, session_id)
+    RecordingGenerations::advance(tx.as_mut(), org_id, session_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| internal_message("the imported session vanished in its own transaction"))?;
@@ -652,6 +709,14 @@ async fn complete_reimport(
     RecordingsIndexStore::truncate_on(tx.as_mut(), session_id)
         .await
         .map_err(internal)?;
+    // The session index's entry goes with the recording it was built from
+    // (Fleet-Session-Archive.md §4): the new upload's finalize, or the next
+    // search, indexes the new recording.
+    ah_local_db::EncryptedChatHistoryStore::delete_session_index(tx.as_mut(), org_id, session_id)
+        .await
+        .map_err(|error| {
+            internal_message(&format!("removing the session's index entry: {error}"))
+        })?;
     let refreshed = ImportedSessions::get(tx.as_mut(), org_id, session_id)
         .await
         .map_err(internal)?
@@ -725,7 +790,7 @@ async fn store_native_state(
         .into_response());
     }
     if advance == AdvanceGeneration::Yes {
-        ImportedSessions::advance_recording_generation(tx.as_mut(), org_id, session_id)
+        RecordingGenerations::advance(tx.as_mut(), org_id, session_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| {

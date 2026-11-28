@@ -715,54 +715,179 @@ mod tests {
     /// its size: many skipped elements, bare `&`s, unclosed and nested links,
     /// deeply nested lists and quotes, and long lines of backtick spans or
     /// unclosed emphasis. Each of these was quadratic in time or output.
+    ///
+    /// Linearity is measured as *growth*, not against a deadline. The old
+    /// form timed one pass over each input against a 2 s budget, and that is
+    /// a statement about the host: it failed in CI at 2.364645073 s (recorded
+    /// with the rest of this shape in c17bbec3e8) with the converters linear
+    /// and correct, because no budget can tell a quadratic pass from a loaded
+    /// machine. Complexity is a ratio, so the assertion is a ratio -- four
+    /// times the input costs a linear pass about four times as much and a
+    /// quadratic one about sixteen. `MAX_GROWTH` sits between, far from both,
+    /// so the host's speed cancels and only the shape of the curve is left.
     #[test]
     fn hostile_markup_converts_in_linear_time() {
-        // Each input is under a megabyte, which a linear pass converts in
-        // milliseconds even unoptimized; the budget leaves room for a loaded
-        // host, and a quadratic pass over the same input takes far longer.
-        let budget = std::time::Duration::from_secs(2);
+        use std::time::{Duration, Instant};
+
+        /// Four times the input: a linear pass grows by about 4, a quadratic
+        /// one by about 16. Between them, and clear of both.
+        const MAX_GROWTH: f64 = 10.0;
+        /// Each size is measured as the best of this many passes.
+        /// Interference can only make a pass look slower, never faster, so
+        /// the minimum is the measurement and the rest is noise.
+        ///
+        /// Two was not enough samples on a runner finishing 22142 tests: the
+        /// code-span case reported "37500 bytes took 28.437132ms and 150000
+        /// bytes took 325.68658ms -- growth 11.5x over 10x for 4.0x the
+        /// input" (run 44393127564, job 135384595356) with the converter
+        /// linear and correct. Five samples, not a larger `MAX_GROWTH`: the
+        /// bound has to stay clear of a quadratic pass's ~16x, and the way
+        /// to a truer ratio is a truer minimum on both sizes.
+        const REPS: u32 = 5;
+        /// Independent attempts at a whole case before its growth is
+        /// reported. `REPS` takes the minimum *inside* one measurement
+        /// window, which cannot help when the host is slow for the whole
+        /// window: on the x86_64-linux shard of run 44948279554 (job
+        /// 136998688276) the "bare ampersands" case read "75000 bytes took
+        /// 31.013793ms and 300000 bytes took 765.607004ms -- growth 24.7x",
+        /// in a suite whose Postgres checkpoints were writing for 52.7 s and
+        /// 82.6 s. Load only ever ADDS time, so three attempts, each with
+        /// its own pair of minima, make a false reading need the host to be
+        /// slow across all fifteen conversions of the larger input, while a
+        /// quadratic pass fails all three. The loop stops at the first
+        /// attempt inside the bound, so a healthy host pays for one.
+        const ATTEMPTS: usize = 3;
+        /// A quadratic regression has to FAIL here rather than run until
+        /// nextest's per-test cap kills the cell, which would report a
+        /// timeout instead of a cause. No linear pass over these inputs
+        /// comes near this on any host, loaded or not.
+        const SMALL_CEILING: Duration = Duration::from_secs(20);
+
         let html = |input: &str| html_to_markdown(input);
         let slack = |input: &str| slack_to_markdown(input, &|_| None, &|_| None);
-        // A named input and the converter it is fed to.
-        type Case<'a> = (&'a str, String, &'a dyn Fn(&str) -> String);
+        // A named input, built at a requested number of repetitions, and the
+        // converter it is fed to. Building it from `reps` is what lets the
+        // same case be measured at two sizes.
+        type Case<'a> = (
+            &'a str,
+            usize,
+            &'a dyn Fn(usize) -> String,
+            &'a dyn Fn(&str) -> String,
+        );
         let cases: Vec<Case<'_>> = vec![
-            ("skipped elements", "<style></style>".repeat(50_000), &html),
-            ("bare ampersands", "&".repeat(600_000), &html),
+            (
+                "skipped elements",
+                50_000,
+                &|reps| "<style></style>".repeat(reps),
+                &html,
+            ),
+            ("bare ampersands", 600_000, &|reps| "&".repeat(reps), &html),
             (
                 "unclosed links",
-                "<a href=\"https://x.example/\">word ".repeat(80_000),
+                80_000,
+                &|reps| "<a href=\"https://x.example/\">word ".repeat(reps),
                 &html,
             ),
             (
                 "nested lists",
-                format!("{}{}", "<ul>".repeat(5_000), "<li>x".repeat(5_000)),
+                5_000,
+                &|reps| format!("{}{}", "<ul>".repeat(reps), "<li>x".repeat(reps)),
                 &html,
             ),
             (
                 "nested quotes",
-                format!(
-                    "{}x{}",
-                    "<blockquote>".repeat(2_000),
-                    "</blockquote>".repeat(2_000)
-                ),
+                2_000,
+                &|reps| {
+                    format!(
+                        "{}x{}",
+                        "<blockquote>".repeat(reps),
+                        "</blockquote>".repeat(reps)
+                    )
+                },
                 &html,
             ),
-            ("code spans", "`a`".repeat(100_000), &slack),
-            ("unclosed emphasis", "*a ".repeat(80_000), &slack),
+            ("code spans", 100_000, &|reps| "`a`".repeat(reps), &slack),
+            (
+                "unclosed emphasis",
+                80_000,
+                &|reps| "*a ".repeat(reps),
+                &slack,
+            ),
         ];
-        let mut failures = Vec::new();
-        for (name, input, convert) in cases {
-            let started = std::time::Instant::now();
-            let output = convert(&input);
-            let elapsed = started.elapsed();
-            if elapsed > budget {
-                failures.push(format!("{name}: {elapsed:?} for {} bytes", input.len()));
+
+        // The best of `REPS` conversions, with the last output's size.
+        let measure = |convert: &dyn Fn(&str) -> String, input: &str| -> (Duration, usize) {
+            let mut best = Duration::MAX;
+            let mut len = 0;
+            for _ in 0..REPS {
+                let started = Instant::now();
+                let output = convert(input);
+                best = best.min(started.elapsed());
+                len = output.len();
             }
-            if output.len() > input.len() * 8 + 64 {
+            (best, len)
+        };
+
+        let mut failures = Vec::new();
+        for (name, reps, build, convert) in cases {
+            // An eighth and a half of the repetition count the old form used,
+            // so the larger input is smaller than one this test already
+            // proved safe (no deeper nesting, no bigger allocation) and the
+            // two sizes still differ by the factor the growth bound assumes.
+            let small_input = build(reps / 8);
+            let large_input = build(reps / 2);
+            // Every attempt's pair of readings, so a failure reports the
+            // whole measurement rather than its best line.
+            let mut readings: Vec<(Duration, Duration, f64)> = Vec::new();
+            let mut over_ceiling = None;
+            let mut output_len = 0;
+            for _ in 0..ATTEMPTS {
+                let (small, _) = measure(convert, &small_input);
+                if small > SMALL_CEILING {
+                    over_ceiling = Some(small);
+                    break;
+                }
+                let (large, len) = measure(convert, &large_input);
+                output_len = len;
+                let growth = large.as_secs_f64() / small.as_secs_f64().max(f64::EPSILON);
+                readings.push((small, large, growth));
+                if growth <= MAX_GROWTH {
+                    break;
+                }
+            }
+            if let Some(small) = over_ceiling {
                 failures.push(format!(
-                    "{name}: {} bytes of Markdown from {} bytes",
-                    output.len(),
-                    input.len()
+                    "{name}: {small:?} for {} bytes, over the {SMALL_CEILING:?} ceiling; \
+                     too slow to measure growth against",
+                    small_input.len()
+                ));
+                continue;
+            }
+            let best = readings.iter().map(|(_, _, growth)| *growth).fold(f64::INFINITY, f64::min);
+            if best > MAX_GROWTH {
+                let attempts = readings
+                    .iter()
+                    .map(|(small, large, growth)| {
+                        format!(
+                            "{} bytes took {small:?} and {} bytes took {large:?} -- growth \
+                             {growth:.1}x",
+                            small_input.len(),
+                            large_input.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                failures.push(format!(
+                    "{name}: best growth {best:.1}x over {MAX_GROWTH}x for {:.1}x the input, \
+                     in {} attempt(s): {attempts}",
+                    large_input.len() as f64 / small_input.len().max(1) as f64,
+                    readings.len()
+                ));
+            }
+            if output_len > large_input.len() * 8 + 64 {
+                failures.push(format!(
+                    "{name}: {output_len} bytes of Markdown from {} bytes",
+                    large_input.len()
                 ));
             }
         }

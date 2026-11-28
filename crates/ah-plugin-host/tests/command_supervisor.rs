@@ -327,6 +327,45 @@ fn unkillable_retirement(root_exits: bool) {
     }
 }
 
+/// What a subprocess-driven assertion must say when it fails.
+///
+/// CAREFUL: every test here captures a driver's output and writes it to a
+/// file under `CARGO_TARGET_TMPDIR`, then names only that PATH in its panic.
+/// On a developer's machine that is enough -- the file is right there. In CI
+/// it is not: the runner's target directory is never collected as an
+/// artifact, and the file is gone by the time anyone reads the log. A real
+/// failure of `command_supervisor_retires_tree_on_terminal_hangup` on the
+/// promotion gate was therefore undiagnosable -- the panic read
+/// `log=/var/lib/github-runner-work/.../hangup-quNIua.log` and nothing else.
+/// So keep writing the file, AND put the output in the message.
+fn diagnosis(path: &std::path::Path, output: &std::process::Output) -> String {
+    /// The last `LIMIT` lines of one stream, so a driver that prints a lot
+    /// still fits in a CI log without burying the end, which is where the
+    /// assertion that failed is.
+    fn tail(label: &str, bytes: &[u8]) -> String {
+        const LIMIT: usize = 40;
+        let text = String::from_utf8_lossy(bytes);
+        let lines: Vec<&str> = text.trim_end().lines().collect();
+        if lines.is_empty() {
+            return format!("\n--- {label}: empty");
+        }
+        let kept = lines.len().saturating_sub(LIMIT);
+        let elided = if kept > 0 {
+            format!(" (last {LIMIT} of {} lines)", lines.len())
+        } else {
+            String::new()
+        };
+        format!("\n--- {label}{elided}:\n{}", lines[kept..].join("\n"))
+    }
+    format!(
+        "status={} log={}{}{}",
+        output.status,
+        path.display(),
+        tail("stdout", &output.stdout),
+        tail("stderr", &output.stderr)
+    )
+}
+
 #[test]
 fn command_supervisor_reexec_survives_unlinked_image() {
     let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
@@ -346,7 +385,12 @@ fn command_supervisor_reexec_survives_unlinked_image() {
         .keep()
         .unwrap();
     log.write_all(&output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(27), "log={}", path.display());
+    assert_eq!(
+        output.status.code(),
+        Some(27),
+        "{}",
+        diagnosis(&path, &output)
+    );
     assert!(!executable.exists());
 }
 
@@ -458,7 +502,7 @@ finally:
         .unwrap();
     log.write_all(&output.stdout).unwrap();
     log.write_all(&output.stderr).unwrap();
-    assert!(output.status.success(), "log={}", path.display());
+    assert!(output.status.success(), "{}", diagnosis(&path, &output));
 }
 
 /// Closing the PTY master is a kernel hangup (no sending process). The
@@ -545,7 +589,7 @@ finally:
         .unwrap();
     log.write_all(&output.stdout).unwrap();
     log.write_all(&output.stderr).unwrap();
-    assert!(output.status.success(), "log={}", path.display());
+    assert!(output.status.success(), "{}", diagnosis(&path, &output));
 }
 
 /// A command that cannot be started is named, and the supervisor exits as a

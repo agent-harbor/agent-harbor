@@ -774,7 +774,7 @@ pub struct AcpAgentSession {
     pending_model_requests: PendingModelRequests,
     turn_failure: Arc<Mutex<Option<String>>>,
     initial_model: Option<String>,
-    initial_model_is_policy: bool,
+    initial_model_is_pinned: bool,
     selected_model: Option<String>,
     model_config_id: Option<String>,
 
@@ -892,7 +892,7 @@ impl AcpAgentSession {
             pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
             turn_failure: Arc::new(Mutex::new(None)),
             initial_model: None,
-            initial_model_is_policy: false,
+            initial_model_is_pinned: false,
             selected_model: None,
             model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
@@ -969,7 +969,7 @@ impl AcpAgentSession {
             pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
             turn_failure: Arc::new(Mutex::new(None)),
             initial_model: None,
-            initial_model_is_policy: false,
+            initial_model_is_pinned: false,
             selected_model: None,
             model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
@@ -1013,17 +1013,19 @@ impl AcpAgentSession {
         self.initial_model = model;
     }
 
-    /// A policy fallback may defer to bridges without model-selection support;
-    /// explicit requests must always be acknowledged or rejected visibly.
-    pub fn set_initial_model_is_policy(&mut self, is_policy: bool) {
-        self.initial_model_is_policy = is_policy;
+    /// Mark the initial model as one Agent Harbor pinned itself (the
+    /// remote-proxy OpenCode exception of `specs/Model-Selection.md`), not one
+    /// the user requested. A bridge without model selection then keeps its own
+    /// choice; a requested model must always be acknowledged or rejected visibly.
+    pub fn set_initial_model_is_pinned(&mut self, is_pinned: bool) {
+        self.initial_model_is_pinned = is_pinned;
     }
 
     async fn configure_initial_model(&mut self) -> Result<()> {
         if let Some(model) = self.initial_model.clone() {
             if let Err(error) = self.set_model(&model).await {
                 let message = format!("{error:#}");
-                if self.initial_model_is_policy && message.contains("-32601") {
+                if self.initial_model_is_pinned && message.contains("-32601") {
                     warn!(%message, "ACP bridge has no model selection method; retaining native selection");
                     self.initial_model = None;
                     self.emit_selected_model().await;
@@ -5809,11 +5811,13 @@ for line in sys.stdin:
     }
 
     /// The deterministic peer models a bridge without optional model methods;
-    /// real process pipes and the startup request/response handshake run.
+    /// real process pipes and the startup request/response handshake run. A
+    /// requested model that cannot be selected must fail visibly, never be
+    /// replaced silently by the agent's own choice.
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn unsupported_policy_model_retains_native_but_explicit_selection_fails() {
-        let log = unique_acp_test_log("unsupported-policy-model");
+    async fn unsupported_model_selection_fails_visibly() {
+        let log = unique_acp_test_log("unsupported-model-selection");
         let script = r#"
 import json, sys
 for line in sys.stdin:
@@ -5827,26 +5831,36 @@ for line in sys.stdin:
         reply['error'] = {'code': -32601, 'message': 'Method not found'}
     print(json.dumps(reply), flush=True)
 "#;
-        for is_policy in [true, false] {
-            let config = AcpSessionConfig {
-                agent_command: AcpLaunchCommand {
-                    binary: "python3".into(),
-                    args: vec!["-u".into(), "-c".into(), script.into()],
-                },
-                ..Default::default()
-            };
-            let mut session =
-                AcpAgentSession::new(format!("unsupported-{is_policy}"), config).unwrap();
-            session.set_initial_model(Some("requested-choice".into()));
-            session.set_initial_model_is_policy(is_policy);
-            let result = session.start().await;
-            append_test_log(&log, format!("is_policy={is_policy}, result={result:?}"));
-            assert_eq!(result.is_ok(), is_policy, "{}", log.display());
-            if is_policy {
-                assert_eq!(session.selected_model(), Some("native-choice"));
-            }
-            session.stop().await.unwrap();
-        }
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("unsupported-model".to_string(), config).unwrap();
+        session.set_initial_model(Some("requested-choice".into()));
+        let result = session.start().await;
+        append_test_log(&log, format!("result={result:?}"));
+        assert!(result.is_err(), "{}", log.display());
+        session.stop().await.unwrap();
+
+        // A model Agent Harbor pinned itself defers to the bridge's own choice.
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("unsupported-pinned".to_string(), config).unwrap();
+        session.set_initial_model(Some("pinned-choice".into()));
+        session.set_initial_model_is_pinned(true);
+        let result = session.start().await;
+        append_test_log(&log, format!("pinned result={result:?}"));
+        assert!(result.is_ok(), "{}", log.display());
+        assert_eq!(session.selected_model(), Some("native-choice"));
+        session.stop().await.unwrap();
     }
 
     /// The peer replaces the paid provider only; real ACP pipes and lifecycle run.

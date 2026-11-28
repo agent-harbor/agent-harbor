@@ -13,7 +13,7 @@
  * agent PTY when switching views.
  */
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@solidjs/testing-library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const navigateMock = vi.hoisted(() => vi.fn());
@@ -60,6 +60,10 @@ vi.mock('@xterm/addon-fit', () => ({
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 
 vi.mock('@solidjs/router', () => ({
+  A: (props: { href: string; children: unknown }) => (
+    <a href={props.href}>{props.children as never}</a>
+  ),
+  useLocation: () => ({ pathname: '/tasks/x' }),
   useNavigate: () => navigateMock,
   useParams: () => ({ id: 'task-loop-1' }),
   // The sidebar's history query lives in `?q=`; these tests start without one.
@@ -285,11 +289,19 @@ function seedRunningSession(): void {
 // jsdom we swap in an inert fake so no connection is attempted (the switch and
 // layout behavior is what these tests assert; the real WS is covered by the
 // Rust integration tests and the Playwright E2E).
+// Counts the sockets the page opens, so a test can see whether switching views
+// opens a new one (TDP-AREQ11: it must not).
+const fakeSockets: FakeWebSocket[] = [];
 class FakeWebSocket {
-  constructor(public url: string) {}
+  closed = false;
+  constructor(public url: string) {
+    fakeSockets.push(this);
+  }
   addEventListener(): void {}
   send(): void {}
-  close(): void {}
+  close(): void {
+    this.closed = true;
+  }
 }
 
 describe('M8 center-panel Activity ⇄ Terminal switch', () => {
@@ -299,7 +311,9 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     }
     navigateMock.mockReset();
     terminalWriteMock.mockReset();
+    fakeSockets.length = 0;
     vi.stubGlobal('WebSocket', FakeWebSocket);
+    window.localStorage.clear();
     seedRunningSession();
   });
 
@@ -311,14 +325,16 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
   it('test_webui_center_panel_switches_activity_and_terminal', async () => {
     render(() => <TaskDetailsPage />);
 
-    // Activity is the default view.
-    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
-    expect(screen.queryByTestId('center-view-terminal')).toBeNull();
-
-    // Switch to Terminal.
-    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    // The Terminal is the default view for a session that has one (the
+    // terminal bridge, specs/WebUI-PRD.md "View switch").
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
-    expect(screen.queryByTestId('activity-timeline')).toBeNull();
+    // TDP-AREQ11: the Activity view stays mounted behind it, hidden and inert.
+    expect(screen.getByTestId('center-view-activity-host').hasAttribute('inert')).toBe(true);
+    expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // TDP-AREQ16: opening on the terminal leaves the files sidebar as the viewer has it.
+    expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull();
     // The real terminal panel (xterm mounted) is present and interactive
     // (running session => not observer/read-only).
     const panel = screen.getByTestId('terminal-panel');
@@ -327,38 +343,212 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
       observer: false,
     });
 
-    // Switch back to Activity.
+    // Switch to Activity.
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() =>
+      expect(screen.getByTestId('center-view-activity-host').hasAttribute('inert')).toBe(false),
+    );
+    expect(screen.getByTestId('center-view-terminal').hasAttribute('inert')).toBe(true);
+
+    // And back to Terminal.
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+  });
+
+  // PLB-AREQ7: a machine that never answers the relayed panels does not hold the page.
+  // The files and the snapshots never resolve; the header and the terminal still show.
+  it('plb_areq7_a_machine_that_never_answers_does_not_hold_the_page', async () => {
+    apiClientMock.listSessionFiles.mockReturnValue(new Promise(() => {}));
+    apiClientMock.listSessionFsSnapshots.mockReturnValue(new Promise(() => {}));
+
+    render(() => <TaskDetailsPage />);
+
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+    expect(screen.queryByTestId('task-details-header')).not.toBeNull();
+  });
+
+  // TDP-AREQ11: switching Activity and Terminal shows one and hides the other;
+  // nothing is recreated. The operator: "Switching between activity and
+  // terminal should also be instant (hide and show DOM elements instead of
+  // recreating them)."
+  it('tdp_areq11_toggle_keeps_xterm_and_socket', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeNull());
+
+    const terminalPanel = screen.getByTestId('terminal-panel');
+    const terminalHost = screen.getByTestId('center-view-terminal');
+    const timeline = screen.getByTestId('activity-timeline');
+    // The panel loads xterm.js asynchronously, then opens its socket.
+    await waitFor(() => expect(fakeSockets).toHaveLength(1));
+
+    for (let round = 0; round < 3; round++) {
+      fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+      await waitFor(() => expect(terminalHost.hasAttribute('inert')).toBe(true));
+      fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+      await waitFor(() => expect(terminalHost.hasAttribute('inert')).toBe(false));
+    }
+
+    // The very same DOM nodes: hidden and shown, never rebuilt.
+    expect(screen.getByTestId('terminal-panel')).toBe(terminalPanel);
+    expect(screen.getByTestId('center-view-terminal')).toBe(terminalHost);
+    expect(screen.getByTestId('activity-timeline')).toBe(timeline);
+    // One socket for the whole sequence, still open; one xterm instance.
+    expect(fakeSockets).toHaveLength(1);
+    expect(fakeSockets[0]!.closed).toBe(false);
+  });
+
+  // TDP-AREQ2, TDP-AREQ5, TDP-AREQ8 and TDP-AREQ9: one row of controls, the
+  // secondary chips in a separate row under it, the priority as a light before
+  // the task name and no priority row.
+  it('tdp_areq2_header_is_one_control_row_plus_a_separate_info_row', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+
+    const header = screen.getByTestId('task-details-header');
+    const main = within(header).getByTestId('task-details-header-main');
+    const info = within(header).getByTestId('task-details-header-info');
+
+    // The main row, in order: sidebar toggle, menu, priority light, the one breadcrumb.
+    const order = [
+      within(main).getByTestId('task-details-left-sidebar-toggle'),
+      within(main).getByRole('button', { name: 'Menu' }),
+      within(main).getByTestId('priority-light'),
+      within(main).getByTestId('session-breadcrumbs'),
+    ];
+    for (let i = 0; i < order.length - 1; i++) {
+      expect(
+        order[i]!.compareDocumentPosition(order[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        `element ${i} precedes element ${i + 1}`,
+      ).toBeTruthy();
+    }
+    // The right sidebar toggle ends the main row.
+    expect(within(main).getByTestId('task-details-right-sidebar-toggle')).toBeTruthy();
+
+    // One breadcrumb on the page, and no workspace crumb in it.
+    expect(screen.getAllByTestId('session-breadcrumbs')).toHaveLength(1);
+    expect(screen.queryByTestId('workspace-link')).toBeNull();
+    // The secondary chips live in their own row, never inside the main row.
+    expect(main.contains(info)).toBe(false);
+    expect(info.contains(screen.getByTestId('session-breadcrumbs'))).toBe(false);
+    // The old priority row is gone.
+    expect(screen.queryByTestId('priority-control')).toBeNull();
+    expect(screen.queryByTestId('priority-chip')).toBeNull();
+  });
+
+  it('tdp_areq6_portal_and_account_limits_are_not_controls_of_the_task_page_header', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('task-details-header')).not.toBeNull());
+    const header = screen.getByTestId('task-details-header');
+    for (const name of ['Portal', 'Account limits', 'Analytics', 'Settings']) {
+      expect(within(header).queryByRole('link', { name }), name).toBeNull();
+    }
+    // They are in the menu, which is closed until opened.
+    expect(within(header).getByRole('button', { name: 'Menu' }).getAttribute('aria-expanded')).toBe(
+      'false',
+    );
+  });
+  it('remembers the chosen view for the next session page', async () => {
+    const first = render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    expect(window.localStorage.getItem('ah.taskDetails.centerView')).toBe('activity');
+    first.unmount();
+
+    render(() => <TaskDetailsPage />);
     await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
     expect(screen.queryByTestId('center-view-terminal')).toBeNull();
   });
 
+  it('watch only reopens a live terminal read-only and back (Self-Hosted-Fleet M15)', async () => {
+    window.localStorage.setItem('ah.taskDetails.centerView', 'activity');
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    // Not offered outside the terminal view.
+    expect(screen.queryByTestId('terminal-watch-only-toggle')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(screen.queryByTestId('terminal-panel')).not.toBeNull());
+    expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false');
+    const toggle = screen.getByTestId('terminal-watch-only-toggle');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('true'),
+    );
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByTestId('terminal-readonly-reason')).not.toBeNull();
+    expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
+      'implementation-session',
+      { observer: true },
+    );
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(screen.getByTestId('terminal-panel').getAttribute('data-readonly')).toBe('false'),
+    );
+    expect(screen.queryByTestId('terminal-readonly-reason')).toBeNull();
+    expect(apiClientMock.getSessionTerminalWsUrl).toHaveBeenLastCalledWith(
+      'implementation-session',
+      { observer: false },
+    );
+  });
+
   it('test_webui_terminal_view_resizes_column_to_fixed_grid', async () => {
+    window.localStorage.setItem('ah.taskDetails.centerView', 'activity');
     render(() => <TaskDetailsPage />);
 
     // Files sidebar is visible in the default Activity view.
     await waitFor(() => expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull());
 
-    // Switch to Terminal: the files sidebar collapses to widen the center
-    // column, and the center sizes itself to the agent's fixed 80x24 grid.
+    // Switch to Terminal: the center sizes itself to the agent's fixed 80x24
+    // grid. The files sidebar stays as it is (TDP-AREQ16).
     fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
 
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
-    // Sidebar collapsed (column widened for the grid).
-    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull();
 
     const terminalHost = screen.getByTestId('center-view-terminal');
     expect(terminalHost.getAttribute('data-terminal-grid-cols')).toBe('80');
     expect(terminalHost.getAttribute('data-terminal-grid-rows')).toBe('24');
-    // 80 cols * 8px + 16px padding = 656px min-width (see terminal-layout.ts).
-    expect(terminalHost.getAttribute('style')).toContain('656px');
+    // TDP-AREQ10: the pane takes its column's place and declares no minimum width
+    // (it used to demand the grid's 656px, which pushed it past the column when a
+    // sidebar opened and hid part of the terminal); the panel fits the grid inside.
+    expect(terminalHost.getAttribute('style') ?? '').not.toContain('min-width');
+    expect(terminalHost.className).toContain('min-w-0');
 
     // The agent PTY is never resized to fit the browser: switching views sends
     // no keystroke/resize (no WebSocket opened in jsdom; nothing written back).
     expect(terminalWriteMock).not.toHaveBeenCalled();
 
-    // Switch back to Activity: the files sidebar is restored.
+    // Switch back to Activity: the files sidebar was never closed by the switch.
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull());
+  });
+
+  // TDP-AREQ4: the third-party agent's native TUI has its own input box, so the
+  // Instructions Card is not shown under the terminal. It stays mounted (a
+  // half-typed instruction survives a tab switch) but hidden and inert.
+  it('tdp_areq4_instructions_card_is_hidden_in_terminal_view_and_back_in_activity', async () => {
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+
+    const host = () => screen.getByTestId('instructions-card-host');
+    expect(host().hasAttribute('inert')).toBe(true);
+    expect(host().getAttribute('aria-hidden')).toBe('true');
+    // R26: the page root says which view is shown, so infinite animations can stop.
+    expect(screen.getByTestId('task-details').getAttribute('data-center-view')).toBe('terminal');
+
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
+    await waitFor(() => expect(screen.queryByTestId('activity-timeline')).not.toBeNull());
+    expect(host().hasAttribute('inert')).toBe(false);
+    expect(screen.getByTestId('task-details').getAttribute('data-center-view')).toBe('activity');
+    expect(host().getAttribute('aria-hidden')).toBeNull();
+    // The same card instance is still there: nothing was recreated.
+    expect(within(host()).getByTestId('instructions-card')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    await waitFor(() => expect(host().hasAttribute('inert')).toBe(true));
   });
 });

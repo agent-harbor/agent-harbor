@@ -61,7 +61,7 @@ pub struct GrokAgent {
 
 impl GrokAgent {
     pub fn new() -> Self {
-        let resolved = binary_resolver::resolve_preferred_binary("grok", "AH_GROK_BINARY");
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Grok);
         info!(
             binary = %resolved.path,
             source = ?resolved.source,
@@ -958,6 +958,8 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -976,6 +978,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 

@@ -233,8 +233,10 @@ struct MonitoredProcess {
     /// Number of timeout extensions granted.
     extension_count: u32,
 
-    /// Output guard for this process.
-    output_guard: OutputGuard,
+    /// Output guard for this process; `None` once it panicked and was
+    /// retired ([`run_output_guard`]). The command stays monitored without
+    /// it.
+    output_guard: Option<OutputGuard>,
 
     /// Whether output has been truncated.
     output_truncated: bool,
@@ -275,7 +277,7 @@ impl MonitoredProcess {
             started_at: now,
             deadline: now + config.initial_timeout,
             extension_count: 0,
-            output_guard,
+            output_guard: Some(output_guard),
             output_truncated: false,
             output_bytes: 0,
             output_counter: Arc::new(AtomicU64::new(0)),
@@ -677,8 +679,17 @@ impl AntiHaltingMonitor {
             timestamp_secs: current_timestamp(),
         });
 
-        // Finalize output guard
-        let summary = process.output_guard.finish();
+        // Finalize output guard. A guard that was retired, or that panics
+        // while summarising (the content analysis runs here), leaves a
+        // summary of the byte count alone.
+        let pid = process.pid;
+        let summary = process
+            .output_guard
+            .and_then(|guard| run_output_guard(pid, "summarising", move || guard.finish()))
+            .unwrap_or_else(|| OutputSummary {
+                total_bytes: process.output_bytes,
+                ..OutputSummary::empty()
+            });
 
         // Generate feedback for errors
         if let Some(code) = exit_code {
@@ -722,14 +733,24 @@ impl AntiHaltingMonitor {
         process.output_bytes = process.output_bytes.saturating_add(chunk.len());
         process.record_output(chunk);
 
-        // Process through output guard
-        let result = process.output_guard.process(chunk)?;
+        // Process through output guard. A panic in it retires the guard for
+        // this command: the chunk is already counted above, and everything
+        // else the monitor does with the command goes on without the guard.
+        let Some(guard) = process.output_guard.as_mut() else {
+            return Ok(None);
+        };
+        let Some(result) = run_output_guard(process.pid, "taking a chunk", || guard.process(chunk))
+        else {
+            process.output_guard = None;
+            return Ok(None);
+        };
+        let lines_processed = guard.lines_processed();
 
         // Check if truncation just occurred
         if let ah_output_guard::GuardResult::Redirected {
             redirect_path,
             summary,
-        } = result
+        } = result?
         {
             if !process.output_truncated {
                 process.output_truncated = true;
@@ -737,7 +758,7 @@ impl AntiHaltingMonitor {
                 // Emit event
                 self.event_emitter.emit(AntiHaltingEvent::output_truncated(
                     process.pid,
-                    process.output_guard.lines_processed(),
+                    lines_processed,
                     process.output_bytes,
                     Some(redirect_path.to_string_lossy().to_string()),
                 ));
@@ -1781,6 +1802,70 @@ fn relay_progress(sender: &SyncSender<DiagnosisProgress>, event: DiagnosisProgre
     }
 }
 
+/// Run one output-guard operation for the command `pid` (`doing` names it in
+/// the log), containing a panic in it: the panic is logged and `None`
+/// returned, and the caller retires the guard, so each command logs at most
+/// one such panic (`specs/Agent-Anti-Halting.md` § "Safety Invariants" 1).
+///
+/// The guard analyses arbitrary agent output on the live terminal path, so a
+/// defect in it must cost the guard's report, never `ah` and the agent it
+/// hosts. Containment works only where panics unwind: a build with
+/// `panic = "abort"` (the workspace's release profile) aborts before
+/// `catch_unwind` sees anything, which is why the guard crate itself must
+/// stay panic-free.
+fn run_output_guard<T>(pid: u32, doing: &str, operation: impl FnOnce() -> T) -> Option<T> {
+    let operation = std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        guard_panic_injection::fire(doing);
+        operation()
+    });
+    // `AssertUnwindSafe`: whatever state the operation touched is the guard's,
+    // and a guard that panicked is never used again.
+    match std::panic::catch_unwind(operation) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("a non-string panic payload");
+            tracing::warn!(
+                component = "ah-command-trace-server",
+                operation = "anti_halting_output_guard",
+                pid,
+                "the output guard panicked while {doing}; it is retired for this command, which \
+                 stays monitored without it: {message}"
+            );
+            None
+        }
+    }
+}
+
+/// Test-only fault injection: makes the next output-guard operation of a
+/// given kind on this thread panic, standing in for a defect in the guard's
+/// analysis.
+#[cfg(test)]
+pub(super) mod guard_panic_injection {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ARMED: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// Panic in the next guard operation on this thread whose description
+    /// is `doing` (`"taking a chunk"`, `"summarising"`).
+    pub(in super::super) fn arm(doing: &'static str) {
+        ARMED.with(|armed| armed.set(Some(doing)));
+    }
+
+    pub(super) fn fire(doing: &str) {
+        if ARMED.with(|armed| armed.get()) == Some(doing) {
+            ARMED.with(|armed| armed.set(None));
+            panic!("injected output-guard panic while {doing}");
+        }
+    }
+}
+
 /// Persist the redacted `bundle` about `subject` — unless `store_artifacts` is
 /// off — and return its absolute path, or `None` (logged) when it was not
 /// persisted: evidence collection must not suppress the conclusion or reminder
@@ -1836,6 +1921,12 @@ fn degraded_bundle(process: &MonitoredProcess, why: &str, error: &DiagError) -> 
 ///
 /// Absolute because the path is the reference a notification carries, and a
 /// reader runs the follow-up command from its own working directory.
+///
+/// The evidence directory is usually in the session's working tree, so it is
+/// made to ignore itself in Git before the bundle is written
+/// ([`ArtifactStore::keep_out_of_git`]). Failing to do so is logged and does
+/// not stop the bundle from being persisted: evidence collection must not
+/// suppress the conclusion it supports.
 fn persist_bundle(
     evidence_dir: &std::path::Path,
     bundle: &HangEvidenceBundle,
@@ -1845,7 +1936,18 @@ fn persist_bundle(
     } else {
         std::env::current_dir()?.join(evidence_dir)
     };
-    ArtifactStore::new(base).store_bundle(bundle)
+    let store = ArtifactStore::new(base);
+    if let Err(error) = store.keep_out_of_git() {
+        tracing::warn!(
+            component = "ah-command-trace-server",
+            operation = "anti_halting_persist_evidence",
+            diagnosis_id = %bundle.diagnosis_id,
+            evidence_dir = %store.base_path().display(),
+            "could not keep the evidence directory out of Git; the bundle is persisted \
+             anyway and may show in `git status`: {error}"
+        );
+    }
+    store.store_bundle(bundle)
 }
 
 /// Action recommended based on hang detection.

@@ -192,15 +192,21 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
         "    continue-on-error: ${{ matrix.allowedToFail }}\n",
         "    continue-on-error: true\n",
     ),
+    # Anchored on the step's own name and its `if:`, not on its body. The
+    # previous fixtures pinned the whole step down to the recipe invocation,
+    # so adding one `env:` key to it (the lowered disk floor) left both
+    # fixtures matching nothing -- and a fixture that matches nothing proves
+    # nothing. `mutate` refuses that rather than mutating silently, and
+    # `audit_fixtures` below now says so before any tree is copied.
     "hosted-step-matches-no-shard": (
         CI,
-        "        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'\n        run: |\n          export AH_HOME=$(mktemp -d)\n          trap 'rm -rf \"$AH_HOME\"' EXIT\n          just test-ah-cli-integration-linux --locked --retries 0\n",
-        "        if: matrix.shard == 2 && matrix.name == 'x86_64-linux'\n        run: |\n          export AH_HOME=$(mktemp -d)\n          trap 'rm -rf \"$AH_HOME\"' EXIT\n          just test-ah-cli-integration-linux --locked --retries 0\n",
+        "      - name: Run Linux ah-cli integration suites\n        if: matrix.shard == 1",
+        "      - name: Run Linux ah-cli integration suites\n        if: matrix.shard == 2",
     ),
     "hosted-step-masked": (
         CI,
-        "        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'\n        run: |\n          export AH_HOME=$(mktemp -d)\n          trap 'rm -rf \"$AH_HOME\"' EXIT\n          just test-ah-cli-integration-linux --locked --retries 0\n",
-        "        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'\n        continue-on-error: true\n        run: |\n          export AH_HOME=$(mktemp -d)\n          trap 'rm -rf \"$AH_HOME\"' EXIT\n          just test-ah-cli-integration-linux --locked --retries 0\n",
+        "      - name: Run Linux ah-cli integration suites\n        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'\n",
+        "      - name: Run Linux ah-cli integration suites\n        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'\n        continue-on-error: true\n",
     ),
     # -- the isolation job --
     "sandboxed-suites-step-dropped": (
@@ -237,8 +243,8 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     ),
     "isolation-skips-land-in-the-crate-dir": (
         JUSTFILE,
-        '    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
-        '    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
+        '    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
+        '    {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs',
     ),
     "sandboxed-suites-wipe-the-isolation-skips": (
         JUSTFILE,
@@ -325,6 +331,30 @@ def copy_fixture(root: Path, into: Path) -> None:
         shutil.copy2(source, target)
 
 
+def audit_fixtures(root: Path, names: list[str]) -> None:
+    """Every fixture must match its file exactly once, before anything runs.
+
+    A fixture whose `old` text has drifted out of the file matches nothing,
+    and `mutate` then refuses it one mutation at a time, deep inside a run
+    whose output is a log file on the runner. Checking all of them up front
+    turns that into one message naming every stale fixture, which is the
+    difference between a fix and another draw of CI (run 44257087809, job
+    134641616482: two fixtures pinned the hosted step's whole body and an
+    `env:` key added to that step left both matching nothing).
+    """
+    stale = []
+    for name in names:
+        relative, old, _ = MUTATIONS[name]
+        found = (root / relative).read_text(encoding="utf-8").count(old)
+        if found != 1:
+            stale.append(f"  {name}: {found} occurrences in {relative} (expected 1)")
+    if stale:
+        raise SystemExit(
+            "stale mutation fixture(s) -- the file changed under them, so they prove nothing:\n"
+            + "\n".join(stale)
+        )
+
+
 def mutate(tree: Path, name: str) -> None:
     relative, old, new = MUTATIONS[name]
     path = tree / relative
@@ -345,6 +375,8 @@ def main(argv: list[str]) -> None:
     if unknown:
         parser.error(f"unknown mutation(s): {sorted(unknown)}")
     names = args.only or list(MUTATIONS)
+
+    audit_fixtures(root, names)
 
     scratch = Path(tempfile.mkdtemp(prefix="mutations.", dir=contract.scratch_parent(root)))
     try:

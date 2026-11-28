@@ -294,19 +294,30 @@ pub enum HandoverRecovery {
     Anomaly,
 }
 
-/// The recovery of `journal` (see the module documentation).
-/// `key_file_present`: the credential's key file; `retired_present`: the
-/// file the journal names; `holder`: the credential entry's holder as the
-/// vault records it now.
+/// The recovery of `journal` on the handing `device` (see the module
+/// documentation). `key_file_present`: the credential's key file;
+/// `retired_present`: the file the journal names; `holder`: the credential
+/// entry's holder as the vault records it now.
+///
+/// The handover is over, and the journal goes, once the target holds the
+/// credential, and also once it moved on from there before this device saw
+/// the target hold it: the target handed it on (the holder's `handover_from`
+/// is the target, pending or held), or it came back to this device (held by
+/// or pending to `device` since the handover started). Otherwise a journal
+/// whose target handed the credential back to its originator would wait for
+/// ever, and keep the originator's retired copy from being removed.
 pub fn handover_recovery(
     journal: &HandoverJournal,
+    device: &str,
     key_file_present: bool,
     retired_present: bool,
     holder: Option<&HolderRecord>,
 ) -> HandoverRecovery {
     let taken = holder.is_some_and(|holder| {
-        holder.device == journal.target
-            && holder.custody.unwrap_or(HolderCustody::Held) == HolderCustody::Held
+        let held = holder.custody.unwrap_or(HolderCustody::Held) == HolderCustody::Held;
+        (holder.device == journal.target && held)
+            || holder.handover_from.as_deref() == Some(journal.target.as_str())
+            || (holder.device == device && holder.since >= journal.started_at)
     });
     match journal.step {
         HandoverStep::Started => match (key_file_present, retired_present) {
@@ -403,48 +414,89 @@ mod tests {
         let _log = TestLog::new("vault_handover_recovery_d");
         let started = journal(HandoverStep::Started);
         assert_eq!(
-            handover_recovery(&started, true, false, None),
+            handover_recovery(&started, "dev-a", true, false, None),
             HandoverRecovery::Drop
         );
         assert_eq!(
-            handover_recovery(&started, false, true, None),
+            handover_recovery(&started, "dev-a", false, true, None),
             HandoverRecovery::Reseal {
                 retired_key_file: "codex.json.retired-20261027T100000Z".into()
             }
         );
         assert_eq!(
-            handover_recovery(&started, false, false, None),
+            handover_recovery(&started, "dev-a", false, false, None),
             HandoverRecovery::Anomaly
         );
         let pending = holder("dev-t", HolderCustody::HandoverPending);
         let held = holder("dev-t", HolderCustody::Held);
         let sealed = journal(HandoverStep::Sealed);
         assert_eq!(
-            handover_recovery(&sealed, false, true, Some(&pending)),
+            handover_recovery(&sealed, "dev-a", false, true, Some(&pending)),
             HandoverRecovery::Upload
         );
         assert_eq!(
-            handover_recovery(&sealed, false, true, Some(&held)),
+            handover_recovery(&sealed, "dev-a", false, true, Some(&held)),
             HandoverRecovery::Done
         );
         let uploaded = journal(HandoverStep::Uploaded);
         assert_eq!(
-            handover_recovery(&uploaded, false, true, Some(&pending)),
+            handover_recovery(&uploaded, "dev-a", false, true, Some(&pending)),
             HandoverRecovery::Wait
         );
         assert_eq!(
-            handover_recovery(&uploaded, false, true, Some(&held)),
+            handover_recovery(&uploaded, "dev-a", false, true, Some(&held)),
             HandoverRecovery::Done
         );
         // Another device holding it is not the target taking it.
         assert_eq!(
             handover_recovery(
                 &uploaded,
+                "dev-a",
                 false,
                 true,
                 Some(&holder("dev-x", HolderCustody::Held))
             ),
             HandoverRecovery::Wait
+        );
+    }
+
+    /// Regression: a handover whose target handed the credential back to its
+    /// originator (or on to another device) before the originator saw the
+    /// target hold it is over; its journal does not wait for ever (it kept the
+    /// originator's retired copy from being removed). The originator's own
+    /// custody from before the handover is not mistaken for a return.
+    #[test]
+    fn a_handover_the_target_handed_back_or_on_is_over() {
+        let _log = TestLog::new("vault_handover_recovery_handed_back");
+        let uploaded = journal(HandoverStep::Uploaded);
+        let mut back = holder("dev-a", HolderCustody::Held);
+        back.handover_from = Some("dev-t".into());
+        back.since = uploaded.started_at + chrono::Duration::minutes(5);
+        assert_eq!(
+            handover_recovery(&uploaded, "dev-a", false, true, Some(&back)),
+            HandoverRecovery::Done,
+            "handed back to the originator"
+        );
+        let mut pending_back = back.clone();
+        pending_back.custody = Some(HolderCustody::HandoverPending);
+        assert_eq!(
+            handover_recovery(&uploaded, "dev-a", false, true, Some(&pending_back)),
+            HandoverRecovery::Done,
+            "on its way back to the originator"
+        );
+        let mut on = holder("dev-x", HolderCustody::Held);
+        on.handover_from = Some("dev-t".into());
+        assert_eq!(
+            handover_recovery(&uploaded, "dev-a", false, true, Some(&on)),
+            HandoverRecovery::Done,
+            "handed on by the target"
+        );
+        let mut before = holder("dev-a", HolderCustody::Held);
+        before.since = uploaded.started_at - chrono::Duration::minutes(5);
+        assert_eq!(
+            handover_recovery(&uploaded, "dev-a", false, true, Some(&before)),
+            HandoverRecovery::Wait,
+            "the originator's custody from before the handover"
         );
     }
 

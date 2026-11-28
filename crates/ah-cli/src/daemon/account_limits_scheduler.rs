@@ -52,7 +52,7 @@ use ah_rest_server::account_limits::scheduler::{
 };
 use ah_rest_server::account_limits::settings::settings_from_resolved_layers;
 use anyhow::{Context as _, Result};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Start the scheduler against the daemon database at `database_path`.
 /// `None` (logged) when it cannot be set up; the daemon serves on.
@@ -193,6 +193,15 @@ fn account_source(registry: &ah_credentials::CredentialsConfig) -> RegistryAccou
 /// throttle state it shares with the chat-history backfill in `database`,
 /// the daemon database; it is left out, with the reason logged, when the
 /// `ah` binary it runs cannot be found.
+///
+/// With `AH_ACCOUNT_LIMITS_TEST_LOOPBACK_ONLY=1`
+/// ([`ah_account_limits::api_collectors::LOOPBACK_ONLY_ENV`], which every
+/// test daemon harness sets) each API collector calls only a loopback URL,
+/// and the agent-screen and browser collectors are left out: they reach the
+/// provider through an agent or a browser this process cannot confine to
+/// loopback. The daemon logs
+/// [`ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG`] so that a harness can
+/// check that the binary it started honours the confinement.
 fn collectors(
     registry: &ah_credentials::CredentialsConfig,
     database: &Arc<ah_local_db::Database>,
@@ -208,10 +217,20 @@ fn collectors(
         Arc::new(ah_account_limits::DeepSeekBalanceCollector::for_daemon()),
         Arc::new(ah_account_limits::MoonshotBalanceCollector::for_daemon()),
         Arc::new(ah_account_limits::ZaiQuotaLimitCollector::for_daemon()),
-        // The setup-token probe (milestone AL25): its own rank, run only
-        // within `[credentials.account-limits.probe]`'s bounds.
+        // MiniMax's Token Plan windows (milestone AL29): OpenCode's `minimax` key.
+        Arc::new(ah_account_limits::MinimaxRemainsCollector::for_daemon()),
+        // The quota probes: their own rank, run only within
+        // `[credentials.account-limits.probe]`'s bounds. The setup-token
+        // probe (milestone AL25), and the Kimi Code membership's key check
+        // (AL32), whose Messages answer's rate-limit headers are the only
+        // usage that plan states.
         Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
+        Arc::new(ah_account_limits::KimiCodeKeyCheckCollector::for_daemon()),
     ];
+    if ah_account_limits::api_collectors::loopback_only() {
+        info!("{}", ah_account_limits::api_collectors::LOOPBACK_ONLY_LOG);
+        return collectors;
+    }
     #[cfg(unix)]
     collectors.push(Arc::new(
         crate::daemon::agent_screen_collector::AgentScreenCollector::for_daemon(registry.clone()),
@@ -296,6 +315,7 @@ mod tests {
     /// credentials there. The release and Nix package builds never name the
     /// feature.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_test_recipes_build_ah_with_the_account_limits_test_support() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest: toml::Value = toml::from_str(
@@ -405,7 +425,13 @@ mod tests {
             "deepseek.balance",
             "moonshot.balance",
             "zai.quota_limit",
+            // Milestone AL29: MiniMax's Token Plan windows. (This entry was
+            // missing, so the test did not hold the list it claims to.)
+            "minimax.remains",
+            // The quota probes, in registration order: AL25's setup-token
+            // probe and AL32's Kimi Code key check.
             "anthropic.unified_probe",
+            "kimi_code.key_check",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");

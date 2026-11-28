@@ -27,6 +27,9 @@ ah-account-limits = { workspace = true }
 # Configuration integration
 ah-config-types = { path = "../ah-config-types" }
 ah-domain-types = { path = "../ah-domain-types" }
+# Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
+# (companion fields, dashboard URLs) are the single source of what a key needs.
+ah-subscriptions = { workspace = true }
 
 # M3: unattended-auth factors. Reuse the authenticator primitives (RFC 6238 TOTP,
 # ES256 soft-token WebAuthn signer, mandatory 2FA-secret decryption audit, and
@@ -50,8 +53,13 @@ base64 = "0.22"
 # Time handling
 chrono = { workspace = true }
 config-core = { path = "../config-core" }
+proptest = "1.6"
 
 # System interfaces
+# The credential shim's native-login writer (`switch_shim`): handle-relative,
+# no-follow writes inside the session's configuration root.
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 dirs = { workspace = true }
 fs2 = { workspace = true }
 libc = { workspace = true }
@@ -116,7 +124,10 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The crate's own integration tests use the in-memory test support.
 ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
+proptest = "1.6"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+# Captures the credential shim's log lines in its tests (no secret may reach them).
+tracing-subscriber = { workspace = true }
 which = { workspace = true }
 wiremock = "0.6"

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Length-prefixed JSON control-socket protocol used by
-//! `ah server enrollment-agent` and the `ah enroll {reload,status,…}`
+//! `ah server enrollment-agent` and the `ah login {reload,status,…}`
 //! client commands. M9 contract; M10 will extend the response shape
 //! for per-enrollment connection diagnostics.
 //!
@@ -36,9 +36,24 @@ const MAX_FRAME_LEN: u32 = 1 << 20; // 1 MiB; M9 payloads are tiny.
 pub enum ControlRequest {
     Reload,
     Status,
-    Pause { name: String },
-    Resume { name: String },
+    Pause {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
     Shutdown,
+    /// Ask for a recording-upload token with the `session_import` scope, for
+    /// `ah session import --upload` (Fleet-Session-Archive.md §3
+    /// "Authentication"). The daemon obtains it over the enrollment's fleet
+    /// connection (`IssueSessionImportToken`); `name` is the enrollment, the
+    /// default one when absent. Wire form:
+    /// `{"verb": "import-token", "name": <optional>}`.
+    #[serde(rename = "import-token")]
+    ImportToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,9 +71,32 @@ pub enum ControlResponse {
     Error {
         message: String,
     },
+    /// The answer to [`ControlRequest::ImportToken`]: the token (presented as
+    /// `Authorization: AhRecordingToken <token>`), its lifetime, and the
+    /// enrollment's `remote_server`, the server the token is valid on. Wire
+    /// form: `{"kind": "import-token", ...}`.
+    #[serde(rename = "import-token")]
+    ImportToken {
+        enrollment: String,
+        remote_server: String,
+        token: ImportTokenSecret,
+        expires_in_secs: u64,
+    },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A token on the control socket: serialized as the plain string, and never
+/// printed by `Debug` (an unexpected response is reported with `{:?}`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ImportTokenSecret(pub String);
+
+impl std::fmt::Debug for ImportTokenSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnrollmentStatus {
     pub name: String,
     pub remote_server: String,
@@ -68,7 +106,7 @@ pub struct EnrollmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// Provenance of the row (Executor-Enrollment.md §2.4.4), so
-    /// `ah enroll list` can tag which enrollments the user manages and which
+    /// `ah login list` can tag which enrollments the user manages and which
     /// the daemon manages on their behalf. `#[serde(default)]` keeps a client
     /// talking to a pre-Fleet-Connect daemon working: the absent field reads
     /// back as `operator`, which is all such a daemon could have had.
@@ -90,13 +128,77 @@ pub struct EnrollmentStatus {
     /// See [`EnrollmentStatus::remint_attempts`].
     #[serde(default)]
     pub remints_succeeded: u64,
+    /// Login-First-Onboarding M6 (Fleet-Observability.md §4.2): where the
+    /// connection loop is in its life. [`EnrollmentStatus::state`] keeps the
+    /// M9 `active|paused` shape older clients decode; this is the finer
+    /// answer to "is this enrollment connected right now". Absent from a
+    /// daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<EnrollmentConnection>,
+    /// The fleet endpoint the connection loop dials: the row's `fleet-url`,
+    /// else its `remote-server` (the connector's own choice), with any
+    /// userinfo, query and fragment removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialed_address: Option<String>,
+    /// RFC 3339 time the current connecting episode began: set when the loop
+    /// starts (or loses its connection) and cleared once a connection is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connecting_since: Option<String>,
+    /// The number of the connection attempt in progress, or last made, in the
+    /// current connecting episode (1 for the first). `0` before any attempt.
+    #[serde(default)]
+    pub attempt: u32,
+    /// RFC 3339 `notAfter` of the enrollment's identity certificate, when the
+    /// identity is a certificate on this host's disk (the `spiffe` bootstrap
+    /// path and the `files` provider). Absent for `vault` and `exec`, whose
+    /// certificate is fetched on every connect, and before the first SVID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    /// Whether [`EnrollmentStatus::not_after`] has passed. Present exactly
+    /// when `not_after` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EnrollmentStatusState {
+    #[default]
     Active,
     Paused,
+}
+
+/// Where an enrollment's connection loop is (Fleet-Observability.md §4.2).
+///
+/// The public spelling of the pool's runtime state
+/// (`crate::server::enrollment_pool::RuntimeState`). `connected` is published
+/// when the QUIC connection is up, which is before the access point has
+/// answered the `Hello`; a refused identity moves it on to `lost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollmentConnection {
+    /// Dialing, or waiting out the back-off before the next dial.
+    Connecting,
+    /// The QUIC connection is up.
+    Connected,
+    /// The connection ended and the loop is about to reconnect.
+    Degraded,
+    /// The last attempt failed; the loop retries after its back-off.
+    Lost,
+    /// The enrollment is paused; the loop does not dial.
+    Paused,
+}
+
+impl std::fmt::Display for EnrollmentConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Degraded => "degraded",
+            Self::Lost => "lost",
+            Self::Paused => "paused",
+        })
+    }
 }
 
 /// Bind the Unix-domain control socket. When no group resolution has
@@ -247,10 +349,53 @@ async fn handle_connection(
             shutdown.notify_waiters();
             ControlResponse::Ok
         }
+        ControlRequest::ImportToken { name } => import_token(&state, name.as_deref()).await,
     };
 
     write_frame(&mut stream, &response).await?;
     Ok(())
+}
+
+/// Answer [`ControlRequest::ImportToken`]: the enrollment `name` (else the
+/// default one) asks its hub for a `session_import` token over its live
+/// connection. `Error` when there is no such enrollment, it is not connected,
+/// or the hub refused.
+async fn import_token(state: &DaemonState, name: Option<&str>) -> ControlResponse {
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => match state.pool.current_default().await {
+            Some(name) => name,
+            None => {
+                return ControlResponse::Error {
+                    message: "no default enrollment; name one".to_string(),
+                };
+            }
+        },
+    };
+    let handle = state.pool.list().await.into_iter().find(|(entry, _)| *entry == name);
+    let Some((_, handle)) = handle else {
+        return ControlResponse::Error {
+            message: format!("enrollment '{name}' not found"),
+        };
+    };
+    match crate::server::recording_credentials::request_session_import_token(&handle.live).await {
+        Ok(issued) => {
+            info!(
+                component = "ah-enrollment-daemon",
+                enrollment = %name,
+                "issued a session-import token to a local client"
+            );
+            ControlResponse::ImportToken {
+                enrollment: name,
+                remote_server: handle.entry.remote_server.clone(),
+                token: ImportTokenSecret(issued.token),
+                expires_in_secs: issued.expires_in_secs,
+            }
+        }
+        Err(message) => ControlResponse::Error {
+            message: format!("enrollment '{name}': {message}"),
+        },
+    }
 }
 
 /// Client-side single round-trip. Connects, sends the request, reads
@@ -288,4 +433,43 @@ async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut BoxedIpcStream)
     stream.read_exact(&mut payload).await.context("read frame payload")?;
     let parsed = serde_json::from_slice(&payload).context("parse control frame")?;
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_import_token_verb_has_its_spec_wire_form() {
+        let named = serde_json::to_value(ControlRequest::ImportToken {
+            name: Some("hub".to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            named,
+            serde_json::json!({"verb": "import-token", "name": "hub"})
+        );
+        let default = serde_json::to_value(ControlRequest::ImportToken { name: None }).unwrap();
+        assert_eq!(default, serde_json::json!({"verb": "import-token"}));
+        let parsed: ControlRequest =
+            serde_json::from_value(serde_json::json!({"verb": "import-token"})).unwrap();
+        assert!(matches!(parsed, ControlRequest::ImportToken { name: None }));
+
+        let answer = serde_json::to_value(ControlResponse::ImportToken {
+            enrollment: "hub".to_string(),
+            remote_server: "http://127.0.0.1:1".to_string(),
+            token: ImportTokenSecret("t0ken".to_string()),
+            expires_in_secs: 3600,
+        })
+        .unwrap();
+        assert_eq!(answer["kind"], "import-token");
+        assert_eq!(answer["token"], "t0ken");
+        assert_eq!(answer["expires_in_secs"], 3600);
+        let parsed: ControlResponse = serde_json::from_value(answer).unwrap();
+        assert!(
+            !format!("{parsed:?}").contains("t0ken"),
+            "Debug redacts the token"
+        );
+    }
 }

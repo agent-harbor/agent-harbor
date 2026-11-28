@@ -1,0 +1,97 @@
+#+TITLE: =Run Linux sandbox isolation suites= spends its hour compiling, not testing -- the step's wall time tracks cargo-cache warmth
+
+* Issue
+  :PROPERTIES:
+  :status: resolved -- the premise was wrong; see "What it actually is"
+  :recorded: 2026-11-04
+  :observed_in: CI =Sandbox isolation | x86_64-linux=, runs 41742045171, 41772877444, 41802581961 (three different runners)
+  :area: just test-sandbox-isolation -> -p sandbox-fs -p sandbox-core -p sandbox-integration, and ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest
+  :window: f077db27a5 (green, 19.7 min) .. 0c1b9169eb (first slow, 99.6 min)
+  :END:
+
+* Observed
+
+  | run        | runner             | isolation suites | job / 180 | conclusion        |
+  |------------+--------------------+------------------+-----------+-------------------|
+  | 4136227443 | garm-uigsjdr0ngfy  |        27.4 min  |      81.0 | success           |
+  | 4165792547 | garm-ogy0nllllzzj  |        19.7 min  |      51.8 | success           |
+  | 4174204517 | garm-ogy6leqexfdi  |        99.6 min  |     181.8 | cancelled (budget)|
+  | 4177287744 | garm-qiwxb5auhdyq  |   ~98 min, killed|     142.2 | failure (host)    |
+  | 4180258196 | (this run)         |   75.3 min, still running |  |                   |
+
+  Three consecutive runs at 75-99 minutes for a step that took 19.7 and 27.4
+  minutes in the two runs that passed, on three different runners.
+
+* What is established
+
+  *The suite's own code did not change.* No commit between f077db27a5 and
+  0c1b9169eb touches =crates/sandbox-fs=, =crates/sandbox-core=,
+  =crates/sandbox-integration=, =crates/ah-cli/tests/sandbox_isolation_linux.rs=
+  or =crates/ah-cli/tests/sandbox_jobs_rest.rs= -- the five things
+  =just test-sandbox-isolation= runs. =git log= over those paths for that range
+  is empty.
+
+  So the tests are the same tests. What they exercise, or what they run on,
+  changed.
+
+* What it actually is
+
+  *Corrected.* The first version of this file called this a 3-5x slowdown of
+  the suite. That was wrong, and run 41802581961 settled it by being the first
+  of the slow runs to finish the step instead of being killed:
+
+  #+begin_example
+  Summary [ 395.835s] 249 tests run: 248 passed, 1 failed, 2 skipped
+  #+end_example
+
+  *The tests take 6.6 minutes.* The step took 77.2. The difference is
+  compilation: 1386 =Compiling= lines between 09:51:14 and 11:07:45, because
+  =test-sandbox-isolation= depends on =build-sandbox-isolation-tests= and that
+  runner's cargo cache was cold.
+
+  So the 19.7 / 27.4 / ~99 / ~98 / 77.2 spread is not the suite getting
+  slower. It is how much a given runner had to build first:
+
+  | run        | step  | of which tests | reading                     |
+  |------------+-------+----------------+-----------------------------|
+  | 4136227443 |  27.4 | not recorded   | warm cache                  |
+  | 4165792547 |  19.7 | not recorded   | warm cache                  |
+  | 4174204517 |  99.6 | never reported | cold cache, killed at budget|
+  | 4177287744 | ~98   | never reported | cold cache, killed with host|
+  | 4180258196 |  77.2 | *6.6*          | cold cache, finished        |
+
+  249 tests in 6.6 minutes is healthy, and it is what the two green runs were
+  also doing -- their step was short because they had little to compile, not
+  because they ran different tests.
+
+  This is the same shape as two other findings in this campaign rather than a
+  new one: the Windows shards spending 238.5 of 240 minutes on cache-shaped
+  setup, and `ah-lib-loader` serving templates from a stale compilation unit.
+  A build artifact's age decides the verdict.
+
+* What it leaves
+
+  One real failure, which the step had never got far enough to report before:
+
+  #+begin_example
+  FAIL [3.591s] (163/249) sandbox-core::session_sandbox_e2e
+                          session_timeout_kills_and_reports_timed_out
+  panicked at crates/sandbox-core/tests/session_sandbox_e2e.rs:934:5:
+  output before the deadline is kept; full output in .../target/test-logs/sandbox-cor...
+  #+end_example
+
+  248 of 249 pass. That one test is what stands between this gate and green,
+  and like `unsandboxed_native_stop_reaps_agent_tree` it reports a *path*
+  rather than its diagnosis -- though this step does upload
+  `target/test-logs`, so the log is reachable from the run's artifacts.
+
+* What I got wrong, and why it was avoidable
+
+  I had the figure (77.2 minutes for the step) and reached for a cause before
+  reading what the step spent it on. The nextest summary line was in the log
+  the whole time. Two earlier runs could not have told me -- they were killed
+  before printing it -- but this one could, and I wrote the analysis from the
+  step duration alone, then corrected it ten minutes later from the same log.
+
+  The candidate commit named in the first version, `bd68cff901`, is not
+  implicated at all: there is no slowdown to explain.

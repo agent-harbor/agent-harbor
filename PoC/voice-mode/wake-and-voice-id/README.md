@@ -81,7 +81,8 @@ case needs liveness detection, which is out of scope here.
 
 On first use the script downloads the models (about 550 MB) into
 `~/.cache/agent-harbor/voice-poc/wake-and-voice-id/models/`. It builds the
-`wakeid` evaluator through the agent-harbor dev shell (`direnv exec`), runs
+`wakeid` evaluator with the repository's Rust toolchain (this directory's
+`.envrc` layers the repository's shell under `./flake.nix`), runs
 it, and then runs `report.py`. When you evaluate your own set, the synthetic
 voices (`recordings/synthetic`) are added automatically as speaker-ID
 impostors; pass `--no-synthetic` to leave them out. A set with about 40 files

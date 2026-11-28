@@ -145,3 +145,36 @@
 
   Still not this campaign's crate to own, and still assigned. What changed is that the
   owner no longer needs to reproduce it to learn the mechanism.
+
+* The next occurrence happened, and the number is not on the list: =st_nlink=0=
+
+  Run 44300242055, job 134807678854 on =gpu-server-002-agent-harbor-002=
+  (=Rust tests | x86_64-linux=, 22142 tests),
+  =ah-extensions concurrent_cross_generation_registration_never_rekeys_or_loses_publishers=:
+
+  : failed to read publisher trust anchor: hard-linked payload file is forbidden:
+  : st_nlink=0 st_dev=34 st_ino=63180
+
+  The three cases this file predicted were =st_nlink=2= with the root's
+  =st_dev=, =st_nlink=2= with a different one, and a count above 2. The
+  measurement is **zero**, which answers the question in a way none of them
+  did.
+
+  =st_nlink=0= on an *open* file means exactly one thing: the inode has no
+  name left -- it was unlinked while this descriptor held it open. That is
+  the signature of the writer's rename landing between the reader's =open=
+  and its =fstat=: the reader is holding the *old* inode, whose last name the
+  rename has just replaced. It is not an alias, and no second name ever
+  existed; it is the opposite, a name count that fell to nothing.
+
+  So the guard's verdict is wrong in this case and its message is wrong
+  about why. =st_nlink > 1= is a real alias and must stay forbidden.
+  =st_nlink == 0= is a file that was replaced under the reader, and the
+  correct response is to read again (the new inode is in place, and a second
+  attempt gets it) rather than to refuse the trust anchor.
+
+  This is still not this campaign's crate to own, and the change touches a
+  security refusal, so it stays assigned rather than fixed here. What the
+  owner now has is the mechanism, the distinguishing number, and the implied
+  fix, without needing to reproduce it on that runner class -- which is what
+  the =payload.rs= comment asked the next occurrence to provide.

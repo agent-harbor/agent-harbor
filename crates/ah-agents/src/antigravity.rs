@@ -856,9 +856,12 @@ pub struct AntiGravityAgent {
 
 impl AntiGravityAgent {
     pub fn new() -> Self {
-        let env_val = std::env::var("AH_ANTIGRAVITY_BINARY").ok();
-        let which_val = which::which("agy").ok().and_then(|p| p.to_str().map(ToOwned::to_owned));
-        let binary_path = env_val.or(which_val).unwrap_or_else(|| "agy".to_string());
+        // `AH_ANTIGRAVITY_BINARY` as written, else `agy` on `PATH`, else the
+        // bare name (`binary_resolver::launch_resolution`).
+        let binary_path = crate::binary_resolver::resolve_agent_binary(
+            ah_domain_types::AgentSoftware::AntiGravity,
+        )
+        .path;
         Self { binary_path }
     }
 
@@ -967,17 +970,24 @@ impl AntiGravityAgent {
         // stays disabled rather than creating a second, conflicting policy
         // boundary around commands.
         let settings_path = gemini_cli_dir.join("settings.json");
-        let settings = serde_json::json!({
+        let mut settings = serde_json::json!({
             "enableTelemetry": false,
             "enableTerminalSandbox": false,
-            "model": config.model.clone().or_else(|| {
-                std::fs::read(&settings_path).ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .and_then(|settings| settings["model"].as_str().map(str::to_owned))
-            }).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("antigravity")),
             "toolPermission": "always-proceed",
             "trustedWorkspaces": [config.working_dir.to_string_lossy()],
         });
+        // A model is written only when one was requested or the file already
+        // names one; otherwise AntiGravity keeps its own default
+        // (specs/Model-Selection.md).
+        let model = config.model.clone().or_else(|| {
+            std::fs::read(&settings_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|settings| settings["model"].as_str().map(str::to_owned))
+        });
+        if let Some(model) = model {
+            settings["model"] = serde_json::Value::String(model);
+        }
         if let Err(e) = replace_session_file(
             &settings_path,
             &serde_json::to_vec_pretty(&settings)

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Show, type JSX } from 'solid-js';
+import { Present } from '../common/Present';
+import { type JSX } from 'solid-js';
 
 import type { TaskDetailsStartingPointSummaryVM } from '../../viewmodel/task-details-starting-point-summary-vm.js';
 
@@ -26,7 +27,7 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
   };
 
   return (
-    <Show when={props.summary}>
+    <Present when={props.summary}>
       {summary => (
         <div
           class={`
@@ -39,7 +40,7 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
           data-testid="task-details-starting-point-summary"
         >
           <span class="flex-none font-medium text-brand">{summary().title}</span>
-          <Show when={summary().startingPointId}>
+          <Present when={summary().startingPointId}>
             {id => (
               <code
                 class="max-w-36 truncate font-mono text-[10px] text-primary"
@@ -48,8 +49,8 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
                 {id()}
               </code>
             )}
-          </Show>
-          <Show when={summary().selectedArtifactIdentity}>
+          </Present>
+          <Present when={summary().selectedArtifactIdentity}>
             {identity => (
               <>
                 <span class="flex-none text-muted">artifact</span>
@@ -61,8 +62,8 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
                 </code>
               </>
             )}
-          </Show>
-          <Show when={summary().fallbackReason}>
+          </Present>
+          <Present when={summary().fallbackReason}>
             {reason => (
               <span
                 class="max-w-56 truncate text-status-warning"
@@ -71,10 +72,10 @@ export function StartingPointSummary(props: StartingPointSummaryProps): JSX.Elem
                 {reason()}
               </span>
             )}
-          </Show>
+          </Present>
         </div>
       )}
-    </Show>
+    </Present>
   );
 }
 

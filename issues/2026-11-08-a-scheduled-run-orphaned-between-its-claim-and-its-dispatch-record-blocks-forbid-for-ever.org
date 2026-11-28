@@ -1,0 +1,66 @@
+#+TITLE: A scheduled run orphaned between its claim and its dispatch record blocks Forbid for ever
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 5dcf2949f2e with the EP5 part A scheduler fix (enabled-practices branch)
+  :area: crates/ah-scheduled-tasks-runtime/src/runner.rs (Runner::dispatch_claimed_run, Runner::track_running_runs), crates/ah-local-db/src/scheduled_tasks.rs
+  :END:
+
+* Observed
+
+  =Runner::dispatch_claimed_run= moves a run =Pending= → =Running=
+  (=claim_pending_run=), calls the dispatcher, and only then writes the
+  downstream task's ID (=record_run_dispatch=). If the server stops between
+  the two writes, or =record_run_dispatch= fails (the error is logged and the
+  run is left =Running=), the row stays =Running= with
+  =target_task_id = NULL=, and nothing ever ends it:
+
+  - =track_running_runs= lists only =Running= runs with a =target_task_id=
+    (=list_running_task_runs=);
+  - =dispatch_pending_runs= re-dispatches only =Pending= runs;
+  - the timeout watcher ends it only when the task sets =timeout_secs=.
+
+  =has_in_flight_run= counts =Running= rows, so a =Forbid= task with no
+  =timeout_secs= records every later fire and trigger as
+  =Skipped(ConcurrencyForbid)= until an operator cancels the run
+  (=ah scheduled-task cancel-run=). A =Replace= task recovers at its next fire.
+
+  Before EP5 part A the same window existed with a shorter life (the run was
+  written =Succeeded= right after the dispatch).
+
+* Expected
+
+  Not specified. =specs/Scheduled-Tasks.md= § Run history says a =task=
+  fire's run "stays =Running= until its task ends and then takes the task's
+  outcome", and § Scheduler runtime says a =Pending= run a stopped host left is
+  dispatched again; neither says what ends a =Running= run that never
+  recorded its task. Proposed: the Runner recovers it. The WA5 admission makes
+  re-dispatch safe — the run is the launch's idempotency key
+  (=scheduled-task-run:<run>=, § Relationship to existing systems, REST row),
+  so dispatching the run again returns the task the first dispatch created
+  instead of launching a second one — after which the run is tracked like any
+  other.
+
+* Evidence
+
+  Inferred from source, not reproduced: the order of =claim_pending_run=,
+  =FireDispatcher::dispatch= and =record_run_dispatch= in
+  =dispatch_claimed_run=, the =Err= arm after =record_run_dispatch= (returns
+  =RunState::Running=), and the =target_task_id IS NOT NULL= filter of
+  =list_running_task_runs=.
+
+* Suggested direction
+
+  On Runner startup (and on each pass, for runs older than a grace period),
+  re-dispatch =Running= runs with no =target_task_id= through the admitting
+  dispatcher and record the returned task; for a dispatcher without an
+  idempotent launch (=RestFireDispatcher=), end such a run =Failed= with a
+  structured reason instead. Regression test: a =Forbid= task whose run is
+  =Running= with no task ID, after a Runner restart, dispatches its next fire.
+
+* Related
+
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5 (a promotion
+  schedule needs =Forbid= that holds only while a run's task is running).

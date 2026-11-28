@@ -8,6 +8,7 @@
 //! endpoint; the command line surface is documented in
 //! `specs/CLI.md` §"Scheduled Tasks".
 
+use ah_domain_types::scheduled_task::{ScheduleSpec, ScheduleTrigger};
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -163,25 +164,47 @@ impl ConcurrencyOpt {
 ///   * `every:<SECS>` → Interval trigger
 ///   * `rrule:<RULE>` → RRule trigger
 ///
-/// Returns the wire-shape JSON object.  This is kept in a dedicated
-/// helper so the integration test can call it without the REST round-
-/// trip.
+/// Returns the wire-shape JSON object, serialized from the typed
+/// [`ScheduleSpec`] the server deserializes, so the trigger's `kind` tag
+/// cannot drift from the server's (issue
+/// `2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects`:
+/// a hand-written `"rrule"` was refused, the server's tag is `"r_rule"`).
+/// This is kept in a dedicated helper so the integration test can call it
+/// without the REST round-trip.
 pub fn schedule_spec_from_cli(spec: &str, timezone: &str, jitter_secs: u32) -> Result<Value> {
     let trigger = if let Some(rest) = spec.strip_prefix("every:") {
         let every_secs: u64 = rest
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid interval seconds in --schedule every:{rest}"))?;
-        json!({ "kind": "interval", "every_secs": every_secs, "anchor_at": null })
+        ScheduleTrigger::Interval {
+            every_secs,
+            anchor_at: None,
+        }
     } else if let Some(rest) = spec.strip_prefix("rrule:") {
-        json!({ "kind": "rrule", "rule": rest.to_string() })
+        ScheduleTrigger::RRule {
+            rule: rest.to_string(),
+        }
     } else {
-        json!({ "kind": "cron", "expression": spec.to_string() })
+        ScheduleTrigger::Cron {
+            expression: spec.to_string(),
+        }
     };
-    Ok(json!({
-        "trigger": trigger,
-        "timezone": timezone,
-        "jitter_secs": jitter_secs,
-    }))
+    schedule_spec_value(trigger, timezone, jitter_secs)
+}
+
+/// The wire JSON of a [`ScheduleSpec`] with `trigger`, `timezone` and
+/// `jitter_secs`.
+fn schedule_spec_value(
+    trigger: ScheduleTrigger,
+    timezone: &str,
+    jitter_secs: u32,
+) -> Result<Value> {
+    Ok(serde_json::to_value(ScheduleSpec {
+        trigger,
+        timezone: timezone.to_string(),
+        jitter_secs,
+        natural_language_hint: None,
+    })?)
 }
 
 /// Map the operator-facing `--misfire <SPEC>` flag onto the JSON
@@ -355,29 +378,22 @@ impl ValidateScheduleArgs {
             self.interval_secs,
             self.rrule.as_deref(),
         ) {
-            (Some(expr), None, None) => json!({
-                "kind": "cron",
-                "expression": expr,
-            }),
-            (None, Some(secs), None) => json!({
-                "kind": "interval",
-                "every_secs": secs,
-                "anchor_at": null,
-            }),
-            (None, None, Some(rule)) => json!({
-                "kind": "rrule",
-                "rule": rule,
-            }),
+            (Some(expr), None, None) => ScheduleTrigger::Cron {
+                expression: expr.to_string(),
+            },
+            (None, Some(secs), None) => ScheduleTrigger::Interval {
+                every_secs: secs,
+                anchor_at: None,
+            },
+            (None, None, Some(rule)) => ScheduleTrigger::RRule {
+                rule: rule.to_string(),
+            },
             _ => anyhow::bail!(
                 "validate-schedule requires exactly one of --cron / --interval-secs / --rrule"
             ),
         };
         let body = json!({
-            "schedule": {
-                "trigger": trigger,
-                "timezone": self.timezone,
-                "jitter_secs": self.jitter,
-            },
+            "schedule": schedule_spec_value(trigger, &self.timezone, self.jitter)?,
             "count": self.count,
         });
         let value: Value =
@@ -414,8 +430,11 @@ mod tests {
     #[serial_test::parallel(env)]
     fn schedule_spec_rrule_round_trip() {
         let v = schedule_spec_from_cli("rrule:FREQ=DAILY;BYHOUR=9", "America/New_York", 0).unwrap();
-        assert_eq!(v["trigger"]["kind"], "rrule");
+        // The server's tag (`ScheduleTrigger` is snake_case-tagged).
+        assert_eq!(v["trigger"]["kind"], "r_rule");
         assert_eq!(v["trigger"]["rule"], "FREQ=DAILY;BYHOUR=9");
+        let parsed: ScheduleSpec = serde_json::from_value(v).expect("the server's shape");
+        assert!(matches!(parsed.trigger, ScheduleTrigger::RRule { .. }));
     }
 
     #[test]

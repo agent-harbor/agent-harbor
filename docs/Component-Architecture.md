@@ -172,7 +172,7 @@ inventory below is generated from `crates/ah-cli/src/lib.rs`
 | `ah starting-points`        | `src/starting_points.rs`               | Manage Layer-4 starting-point artifacts.                                      |
 | `ah server <sub>`           | `src/server/`                          | Long-lived server processes — see Part 1.1.4.                                 |
 | `ah executor <sub>`         | `src/executor/`                        | Provision a new executor over SSH/WinRM.                                      |
-| `ah enroll <sub>`           | `src/enroll/`                          | Operator surface for the per-host enrollment registry (Part 3.2).             |
+| `ah login <sub>`            | `src/login/`, `src/enroll/`            | Unattended enrollment and the per-host enrollment registry (Part 3.2).        |
 | `ah editor` / `editor-mux`  | `src/editor.rs`, `src/editor_mux.rs`   | Editor integration helpers (VS Code, Cursor, Windsurf launchers).             |
 | `ah gc`                     | `src/gc.rs`                            | Garbage-collect old snapshots, recordings, starting points.                   |
 | `ah lint`                   | `src/lint.rs`                          | Lint AH-specific files (`.status.org`, `.milestones.org`, `.plan.org`).       |
@@ -221,9 +221,9 @@ These run inside the per-session context. Source: `src/agent/`.
 | `ah agent branch`            | `agent/branch.rs`                                                                                   | Interactive branch management (create, enter, list, delete).                   |
 | `ah agent fs <sub>`          | `agent/fs.rs`                                                                                       | AgentHarborFS branch / snapshot operations (talks to `agentharborfs-daemon`).  |
 | `ah agent workspace`         | `agent/workspace.rs`                                                                                | Per-session workspace preparation.                                             |
-| `ah agent sandbox`           | `sandbox.rs`                                                                                        | Run a command inside the configured sandbox substrate.                         |
+| `ah sandbox` (top level)     | `sandbox.rs`                                                                                        | Run a command inside the configured sandbox substrate.                         |
 | `ah agent access-point`      | `agent/access_point.rs` (hidden alias for `ah server start`)                                        | The actual server-side loop — see Part 1.1.4.                                  |
-| `ah agent enroll`            | `agent/enroll.rs` (hidden alias for `ah enroll`)                                                    | Manage the per-host enrollment registry.                                       |
+| `ah executor enroll`         | `agent/enroll.rs` (deprecated; writes the same registry row as the unattended `ah login`)           | Legacy alias of the unattended `ah login` enrollment.                          |
 | `ah agent start`             | `agent/start.rs` (hidden — replaced by the direct launchers `ah codex` / `ah claude` / `ah cursor`) | Legacy unified entry; spawns an agent under the recording stack.               |
 | `ah agent models`            | `agent/models.rs`                                                                                   | List available models for an agent.                                            |
 | `ah agent record`            | (via `ah_tui::record`)                                                                              | Record a session interactively for replay.                                     |
@@ -259,11 +259,16 @@ These run inside the per-session context. Source: `src/agent/`.
 
 ### 1.1.5 Other helper subcommand groups inside `ah`
 
-- `ah enroll` (`src/enroll/`): the long-form operator surface for the
-  enrollment registry. Subcommands include `install`, `list`, `status`,
-  `pause`, `resume`, `set-default`, `uninstall`, plus `daemon enable
-/ disable / status / restart` which dispatch through the SC2
-  `ServiceActivator` per OS (`crates/ah-cli/src/server/service_activator.rs`).
+- The enrollment forms of `ah login` (`src/login/enrollment.rs`, over the
+  registry operations in `src/enroll/`): the operator surface for the
+  enrollment registry, which replaced `ah enroll` (Login-First-Onboarding
+  M6). The unattended form (`ah login --bootstrap-token[-file]`,
+  `--api-key-file`, `--identity-provider …`) writes an operator enrollment;
+  the subcommands `list`, `status`, `pause`, `resume`, `set-default`,
+  `reload` and `share --team` manage enrollments; `ah logout --enrollment
+<NAME>` removes one; and `ah login service enable / disable / status /
+restart / set` dispatches through the SC2 `ServiceActivator` per OS
+  (`crates/ah-cli/src/server/service_activator.rs`).
 - `ah executor` (`src/executor/`): `executor/provision.rs` ships the
   SSH / WinRM provisioning flow that installs `ah` on a remote host
   and enrolls it. The `RemoteTransport` trait there has two impls
@@ -312,7 +317,7 @@ the end.
 | `agentharborfs-fuse-host`   | `agentharborfs-fuse-host`                | Linux + macOS FUSE adapter (libfuse / macFUSE). Mounts AgentHarborFS volumes.                                                                                                                                                               |
 | `agentharborfs-fuse`        | `agentharborfs-fuse`                     | Standalone FUSE binary distributed in the `agent-harbor-fs` package; mounts an AgentHarborFS workspace.                                                                                                                                     |
 | `ah lint`                   | `ah-cli`                                 | In-process linter for `.status.org` / `.milestones.org` / `.plan.org` files per `ah-lib/specs/Milestones-Files.md`.                                                                                                                         |
-| `ah-background`             | `ah-background`                          | Tier-1 native launcher daemon with a Slint UI. M12 — empty launcher window + hotkey plumbing + Tier-2 RPC integration.                                                                                                                      |
+| `ah-background`             | `ah-background`                          | The Background Process (Tier 1): tray icon, global shortcuts, Slint composer launcher, voice entry and notifications; started by the GUI (§3.15).                                                                                           |
 | `ah-macos-launcher`         | `ah-macos-launcher`                      | macOS sandbox launcher (library + binary). Spawns child processes under the per-session sandbox profile.                                                                                                                                    |
 | `ah-vm-provision`           | `ah-vm-provision`                        | Idempotent VM provisioning over SSH for AH fleets. Drives a chain of `ProvisionStep` impls per OS.                                                                                                                                          |
 | `ah-remote-build`           | `ah-remote-build`                        | Remote build execution on VMs after Mutagen sync.                                                                                                                                                                                           |
@@ -966,12 +971,13 @@ context, and uploader replay buffer. Records carry an `enrollment`
 selector that the daemon's router uses to pick the outbound
 connection.
 
-Operator surface: `ah enroll install / list / status / pause /
-resume / set-default / uninstall`. Implementation:
-`crates/ah-cli/src/agent/enroll.rs` +
-`crates/ah-enroll-config/`. The OS-unit lifecycle is owned by
-`ah enroll daemon {enable,disable,status,restart}` and dispatches via
-the SC2 `service_activator.rs` per OS.
+Operator surface: the unattended `ah login --bootstrap-token[-file] …`
+and `ah login list / status / pause / resume / set-default / reload`,
+with `ah logout --enrollment <NAME>` to remove an enrollment.
+Implementation: `crates/ah-cli/src/login/enrollment.rs` +
+`crates/ah-cli/src/enroll/` + `crates/ah-enroll-config/`. The OS-unit
+lifecycle is owned by `ah login service {enable,disable,status,restart}`
+and dispatches via the SC2 `service_activator.rs` per OS.
 
 ### 3.2.2 In-VM execution
 
@@ -1196,12 +1202,44 @@ route through. Source: `crates/llm-api-proxy/src/main.rs`. The
 `libah-expected-events-notifier` shim (§2.8) lets external recorders
 push expected-event notifications into a shared proxy.
 
-## 3.15 `ah-background` (Tier-1 launcher daemon)
+## 3.15 `ah-background` (the Background Process, Tier 1)
 
-The M12 Tier-1 launcher daemon with the Slint UI. Runs as a
-long-lived process providing a system-wide quick-launch surface
-that talks to the unified `ah server` over the M12-F submission
-RPC.
+The always-running, per-user process of the resident architecture
+([Auto-Daemonization.md](../specs/Auto-Daemonization.md) §_Tier 1_), formerly
+`ah-tier1`. It stays small (Slint, no web runtime) and starts the unified
+`ah server` only on demand. It owns:
+
+- **The tray icon** (`tray.rs`, `tray_activity.rs`, `tray_feedback.rs`,
+  `activity_feed.rs`): the animated activity icon of
+  [Agent-Harbor-GUI.md](../specs/Agent-Harbor-GUI.md) §_Animated Tray Icon_,
+  fed from a running daemon's activity stream; tray-channel feedback requests
+  and fleet machines in its menu. The GUI app has no tray of its own.
+- **Global shortcuts** (`lib.rs`): the coding and chat launcher hotkeys and
+  hold-to-talk.
+- **The launcher** (`ui/launcher.slint`, `view_model.rs`, `mentions.rs`): a
+  compact composer with Task and Chat modes, `@`/`/` sigil autocomplete and
+  mention chips; submits tasks over the M12-F RPC
+  (`crates/ah-background/tests/m12f_submission_rpc.rs`).
+- **Voice entry** (`audio.rs`, `always_on.rs`): hold-to-talk dictation into
+  the composer, and opt-in always-on listening for the leader phrase
+  (`background.always-on-voice`, toggled from the tray).
+- **Notifications** (`notifications.rs`): UNUserNotificationCenter on macOS,
+  freedesktop/WinRT elsewhere; a click opens the request in the app.
+- **Login autostart** (`autostart.rs`, over `ah_core::resident::autostart`).
+
+On macOS it ships inside the GUI as
+`Agent Harbor.app/Contents/Library/LoginItems/Agent Harbor Background Process.app`
+(bundle id `com.agentharbor.AgentHarbor.BackgroundProcess`, assembled from
+`crates/ah-background/macos/` by electron-builder's `afterPack.cjs` and by
+`nix/macos-app.nix`). The GUI registers it for login and starts it
+(`electron-app/src/main/background-process.ts`); one instance runs per user.
+On Linux, `nix/linux-background.nix` builds it with GTK, fontconfig and a
+pinned Skia archive. The Nix `agent-harbor` packages install it beside `ah`.
+The AppImage, `.deb` and `.rpm` carry the portable form (`ah-background-portable`,
+assembled by `scripts/bundle-linux-background.py`): a `resources/cli/ah-background`
+launcher and its private loader and libraries in `resources/lib/ah-background/`
+([Packaging.md](../specs/Packaging.md) §_Linux_ binary verification).
+Product requirements: [Slint-Tier1-Launcher-PRD.md](../specs/Slint-Tier1-Launcher-PRD.md).
 
 ## 3.16 Fleet orchestrator
 

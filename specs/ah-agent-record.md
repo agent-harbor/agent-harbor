@@ -36,7 +36,7 @@
 
 ```
 Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
-       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta]
+       ah agent replay [--session <session-id|file.ahr>] [--fast [--at <TIME>]] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
        ah agent branch-points [--session <session-id|file.ahr>]
        ah show-sandbox-execution "<CMD...>" --id <execution-id> [--session <session-id|file.ahr>] [--follow]
 ```
@@ -61,7 +61,7 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 - `--brotli-q <0..11>`: Brotli level (default: 4 for fast/compact balance).
 - `--cols <n> --rows <n>`: Initial terminal size; resizes are tracked live. When specified, attempts to resize the current terminal window using Window Ops escape sequences. By default, preserve the size of the current terminal.
 - `--ipc <auto|uds|tcp:host:port>`: Instruction injection server transport.
-- `--gutter <left|right|none>`: Position of the snapshot indicator gutter column (default: right).
+- `--gutter <left|right|none>` and `--line-numbers`: Retired. They selected a column of snapshot indicators beside the agent's terminal (and line numbers drawn into it), which the viewer no longer draws (§6, §6.0.1). Both are still accepted, with the values they took, so existing launch lines keep parsing, and are ignored; neither is listed in the help. The agent's terminal always gets the viewer's whole width.
 - `--events-pipe-fd <FD>`: File descriptor of an unnamed pipe for streaming SSE-like events to parent process (used by TUI/CLI for real-time task monitoring).
 - **Input injection (`inject_message`)**: every recording session exposes a PTY-backed control channel that can simulate keystrokes inside the launched third-party agent. SessionViewer, the supervisor CLI, or ACP bridges call `inject_message` to feed bytes into the recorder; those bytes travel through the same TTY, are captured in the `.ahr`, and reach the child process exactly as if the user had typed them live (useful for responding to prompts such as sudo passwords).
 
@@ -72,14 +72,28 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 #### `--fast`
 
 - Replay the complete `.ahr` file immediately, producing the file state of all lines. Print the final state to the current terminal.
+- The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
+- Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
+- When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
+
+#### `--at <TIME>`
+
+- With `--fast`: print the state as it was at `TIME` instead of at the end. Every output and resize record whose time is at or before `TIME` is replayed, and later ones are not.
+- `TIME` is Unix milliseconds (as the LLM traffic views show an exchange's start) or an RFC 3339 time. Anything else is refused with a message that names `--at`.
+- Replay stops at the first record later than `TIME`, so a clock that stepped back mid-recording cannot apply later output after a gap. `--at` does not combine with `--viewer`.
+- The LLM traffic views use the same replay for their Terminal tab ([LLM-Traffic-Visualizer.md § Terminal at an exchange](LLM-Traffic-Visualizer.md#terminal-at-an-exchange)).
 
 #### `--no-colors`
 
-Don't emit ANSI color codes when replaying or emitting the final state.
+Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
 
 #### `--print-meta`
 
 - Prints metadata and basic stats; does not render.
+
+#### `--print-llm-traffic`
+
+- Prints the session's captured LLM traffic instead of rendering: every request and response the agent exchanged through the LLM proxy, reassembled from the AHR `LlmTraffic` events, each with its head (transport, method, host, path, status, redacted headers), its body (a streamed response as its event sequence), its link to the `LlmRequest` event, and any `LlmTrafficCapReached` notice. `--json` prints the same as one JSON document (`ah_recorder::llm_traffic::LlmTrafficReport`). Traffic is captured only with `[monitoring] record-llm-traffic-in-ahr = true` ([Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr)).
 
 ### `branch-points`
 
@@ -120,7 +134,9 @@ Replay Pipeline:
    - Then to the **AHR file writer** for persistent storage
    - Finally to the **viewer** for real-time display
 
-4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, snapshot indicators at the correct lines, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
+4. **The viewer uses the information in TerminalState to render the final screen output with the correct colors, each moment at its correct line, etc.** The viewer queries the TerminalState for current terminal content and snapshot positions.
+
+   The native view keeps the text attributes the agent draws with as well as its colors: bold (SGR 1), dim (SGR 2), italic (SGR 3), underline (SGR 4) and reverse (SGR 7) reach the viewer's terminal on the cells the agent set them on, and nowhere else. Dim matters in particular: Claude Code draws its empty-prompt placeholder (`Try "..."`) and its post-turn suggestion dim, and without the attribute they cannot be told from text the user typed. The recorder's vt100 parser does not track blink (SGR 5), hidden (SGR 8) or strikethrough (SGR 9), so those are not reproduced. The viewer's own dimming of the lines after a selected moment's branch point (§6.0.1) is applied on top of the agent's attributes.
 
 - **Single vt100 parser instance:** There is only one vt100 parser, stored in TerminalState, ensuring consistency between recording and display.
 - **Unified state:** TerminalState maintains both the terminal display state and snapshot positioning information.
@@ -129,6 +145,71 @@ Replay Pipeline:
 - **Session/follower sockets:** `ah agent record --passthrough` keeps two sockets alive: `--parent-recorder-socket` (used by the session recorder to persist `.ahr`) and `--session-socket` (allows multiple followers to attach, receive backlog output, stream live bytes, and inject input back into the PTY).
 - **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
 - On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
+
+### 4.1 Relay guarantees
+
+The live recorder relays between two parties that can each stop reading: the
+agent (it is busy, or waits on something else, and leaves its terminal input
+unread) and the outer terminal (a stalled terminal client, or a multiplexer
+on a loaded host, stops draining the recorder's output). Neither may stop the
+relay in the other direction, and nothing either side was given is dropped:
+
+- **Input is never dropped.** Every byte written to the agent's PTY (typed
+  keys, pastes, forwarded signals such as Ctrl-C, injected input, terminal
+  query replies) is accepted into one ordered queue and delivered as soon as
+  the PTY has room; the recorder never discards a write the PTY refused. The
+  queue holds up to 1 MiB. A write that would exceed that is refused whole
+  (never split) and counted, and the footer says so (below); this takes
+  minutes of typing, or a paste of that size, into an agent that reads
+  nothing.
+- **Input keeps the pieces the terminal sent.** The recorder reads its
+  terminal in bursts: one event, then every event already waiting, at
+  most 4096 in all. Input the terminal holds is read before the burst is
+  handed out, so no part of a burst waits for the next key. The keys a burst forwards
+  (a note typed with `tmux send-keys -l` arrives as one) reach the agent's
+  PTY in a single write, in order. A key that arrives after the burst, such
+  as the Enter pressed 0.3 s after the typing, is a later write. How the
+  agent's reads split those writes depends on when it reads, as with any
+  terminal. The recorder's own keys (the leader and its follower, the
+  palette, an open overlay) stay out of the write. A paste, a mouse event
+  or a resize first writes the keys collected before it, so input keeps its
+  order. Why this matters: agents tell typing from a paste by how their
+  input arrives. Claude Code treats a read of several characters that holds
+  a carriage return as a paste, and inserts the return as a line break.
+  Forwarding one write per key stretched a typed note into hundreds of
+  small writes, and the tail of a burst over 1 KiB waited in the terminal
+  for the next key. The Enter pressed after the note therefore reached the
+  agent in the same read as the note's tail, and the note stayed in the
+  composer with a line break added. An agent that reads nothing for a
+  while (still starting, or stopped) receives whatever the PTY queued in
+  one read, as it would from any terminal.
+- **Output and recording never wait for the terminal.** The agent's output is
+  read, written to the AHR and fed to the TerminalState whether or not the
+  outer terminal drains what the viewer draws, and keys keep being forwarded
+  meanwhile. The viewer's frames are handed to a writer of their own; while a
+  frame is still being written, newer frames are skipped and the next one is
+  drawn once the terminal has drained, so the screen catches up with
+  everything that happened. The runtime UI switch's terminal mode changes go
+  through the same writer, in order with the frames. When the recorder
+  exits, it gives the terminal up to 2 s to take what is still queued and
+  then drops the rest, so nothing is painted after the terminal is restored.
+- **The PTY reader waits for readiness.** It waits on the PTY for output
+  (polling with a short timeout so it also notices the agent exiting), and
+  never sleeps while output is waiting to be read.
+
+While the relay is degraded the live viewer's footer says so, at its left
+edge in the warning color, in both the native view and the Agent Activity
+view. Each indication appears once its condition has lasted 1 s and clears
+as soon as it ends:
+
+| Footer text                                   | Shown while                                                                                                                                                                                                                                                                               |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent not reading input (N held)`            | input has waited for the agent's PTY for 1 s without the PTY accepting any of it; `N` is how much (`512 B`, `12.5 KiB`)                                                                                                                                                                   |
+| `agent not reading input (N held, M refused)` | as above, after the queue was full and refused `M`; shown from the first refusal until the queue drains                                                                                                                                                                                   |
+| `terminal not draining`                       | a frame has waited for the outer terminal for 1 s without the terminal accepting any of it. It is drawn behind the frame the terminal is stuck on, so the terminal shows it as soon as it drains anything                                                                                 |
+| `relay stalled Ns`                            | the recorder's event loop has missed its heartbeat (it beats at least every 250 ms) for 2 s or more. The loop cannot draw while it is stalled, so a watchdog paints this over the start of the footer row once a second; the next frame after the loop recovers repaints the whole screen |
+
+When both queues are held up the two notices are joined with `·`.
 
 ---
 
@@ -273,48 +354,56 @@ The **SessionViewer UI** is the unified interface displayed by `ah agent record`
 
 During live recording mode, the terminal content is displayed without a frame to provide an immersive, full-screen experience.
 
-- **Gutter system:** The viewer supports an optional gutter column (`agent.record.gutter: <left|right|none>`) that displays snapshot indicators. Snapshot markers appear in the gutter at positions corresponding to when snapshots were taken during recording. The position is determined by the TerminalState's vt100 parser state.
+- **Nothing beside the agent's terminal:** The agent's terminal gets the viewer's whole width: the recorder sizes the agent's PTY to every column of the viewer and every row but the status bar's, at the start and on every resize. The viewer draws no column of snapshot indicators or line numbers beside it; a moment is reached by navigating to it (§6.0.1), not by a marker drawn next to its line. (Earlier versions reserved a `▶` gutter column for snapshot indicators, selected with `--gutter`; that design is retired, and `--gutter` and `--line-numbers` are accepted and ignored, §3.)
+- **Every resize repaints the whole screen:** Each resize event the viewer receives from its terminal clears the screen and draws the next frame in full, whatever the size is now, even when it equals the size the last frame was drawn at. Between resizes the viewer draws only the cells that changed since its last frame, which is correct only while the terminal still shows that frame, and a multiplexer may change what a pane shows when it resizes it, even when the pane ends at the size it started from. tmux 3.6 does not reflow either screen when a pane's height changes: when the pane gets shorter it deletes the rows below the cursor first, then moves rows off the top (into the history on the primary screen; for good on the alternate screen); when it grows back it pulls the history's rows back and adds blank rows at the bottom. A pane that goes from one height to another and back before the viewer handles the first change (a client attaching at another size, or a viewer loop that is stalled meanwhile) therefore reports the size the viewer already has, over a screen that has lost rows. Drawing only the changed cells over it leaves blank rows, rows moved up, and the stray letters of later frames drawn into them. One full redraw per resize event is the cost; frames between resizes stay diffs. The same applies to the headless recorder's overlay viewer and to the viewer `ah session` opens on a running session.
 
-### 6.0.1 Snapshot Indicator Design (Simplified)
+### 6.0.1 Navigating to a Moment
 
-The snapshot indicator line uses a **visually distinctive background color** to stand
-out from the third-party agent's own terminal output. When the user navigates to a
-snapshot, the viewer:
+Each snapshot the recorder takes is a **moment** of the session: a point in the
+recording the user can return to and fork from. The user navigates between moments
+with the moment keys below and with the timeline. When the user navigates to an
+earlier moment, the viewer:
 
-1. **Rewinds the AHR recording** to the snapshot's byte offset, replaying terminal
-   data through the vt100 parser to reconstruct the exact screen state at that moment.
-   This is the "how the agent's TUI looked at that time" view.
+1. **Restores the agent's screen as it was at that moment.** The viewport shows the
+   native TUI's terminal grid exactly as the agent had drawn it when the moment was
+   recorded: every row, in place, with its colors and attributes, and nothing the
+   agent drew after it. For a full-screen agent that redraws its screen (Claude Code,
+   Codex), this is that earlier screen, not the line history scrolled to the moment's
+   line. The screen is reconstructed by replaying the recording up to the moment's
+   byte offset through a vt100 parser (the AHR rewind below). This is the "how the
+   agent's TUI looked at that time" view, and the session is ready to be forked from
+   there.
 
-2. **Renders the snapshot indicator** as a full-width highlighted line at the snapshot's
-   position in the gutter. The line has:
+2. **Marks the branch point** with a full-width highlighted line, so the user sees
+   that the instructions they type continue the session from this moment. The line
+   has:
    - A distinct background color (e.g., amber/warning theme color) that is visually
      separate from the agent's own UI chrome
    - Horizontal padding on both sides of the message
    - Text: `"The agent session will be branched here"`
 
 3. **Keeps the instructions box at the bottom** of the screen (fixed position). The
-   instructions box does NOT move to the snapshot position — this simplifies the UI
+   instructions box does NOT move to the moment's position — this simplifies the UI
    significantly compared to the previous design where the instructions box would be
    injected between terminal lines. The user types their branching prompt in the
-   fixed bottom box while viewing the agent's historical state above.
+   fixed bottom box while viewing the agent's restored screen above. Submitting it
+   forks the session from the moment.
+
+Navigating forward to the latest moment, or dismissing the instructions box, returns
+the viewport to the agent's current terminal.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│▶│ $ cargo build                                                                │
-│ │    Compiling foo v0.1.0                                                      │
-│ │    Compiling bar v0.2.0                                                      │
-│ │     Finished in 2.3s                                                         │
-│▶│ $ cargo test                                                                 │
-│ │ running 5 tests                                                              │
-│ │ test test_a ... ok                                                           │
-│ │                                                                              │
-│ │ ░░░░░ The agent session will be branched here ░░░░░                          │
-│ │                                                                              │
-│ │ test test_b ... ok   ← dimmed: lines after the branch point                 │
-│ │ test test_c ... ok                                                           │
-│ │ ...                                                                          │
+│ $ cargo test                                                                     │
+│ running 5 tests                                                                  │
+│ test test_a ... ok                                                               │
+│                                                                                  │
+│ (the agent's screen as it was at the moment, restored row by row)                │
+│                                                                                  │
 ├──────────────────────────────────────────────────────────────────────────────────┤
-│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB      42/61 ↕  Context: 45% │
+│ ░░░░░░░░░░░░░░░░ The agent session will be branched here ░░░░░░░░░░░░░░░░░░░░░ │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│ ⛨ 3 halts prevented • ◳ 5 changes recorded · 412 MB • $3.12            45% ctx │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ > Enter branching instructions here...                                         │
 │                                                                                │
@@ -329,24 +418,34 @@ contents at the snapshot point, which the viewer renders in the main viewport.
 
 **Navigation:**
 
-- `Ctrl+Shift+Up` / `Ctrl+Shift+Down`: Move to previous/next snapshot
-- Clicking a gutter `▶` marker: Jump to that snapshot
-- Lines after the current snapshot are dimmed to indicate they won't be part of the branch
+- `Ctrl+Shift+Up` / `Ctrl+Shift+Down` (`keys:move-to-previous-snapshot` /
+  `keys:move-to-next-snapshot`): Move to the previous/next moment
+- The timeline: select a moment to move to it
 - The instructions box at the bottom always stays visible
+
+**A pane shorter than the instructions box:** the viewer renders at any pane
+size. An instructions box given fewer rows than it needs first shortens its text
+area, down to the box's shortest layout, keeping its title and its action bar.
+Given fewer rows than that, it shows its top rows, from its title down, and is
+cut off at the bottom: the row the user types into stays visible when the box
+has at least four rows, its action bar is cut off, and the text cursor is
+hidden while its row is cut off. When the box needs at least as many rows as
+the pane has above the status row, it takes all of them, starting on the
+pane's top row, and no terminal lines are shown above it. A box that fits
+leaves the rows above it to the terminal lines, and a jump to a moment
+positions them so that the moment's line, drawn as the branch point, is the
+last of them, right above the box; a moment with fewer lines before it than
+those rows shows the oldest held line on the top row.
 
 ### 6.0.2 Runtime UI Switch (native TUI ⇄ Agent Activity)
 
 The SessionViewer and the Agent Activity TUI (see
 [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md)) are two views of the
 **same running session**. The user switches between them at run time — pressing
-`keys:toggle-agent-activity-ui` or clicking the **switch affordance in the
-footer**. That affordance names its destination and is prefixed with the
-resolved key hint (the key currently bound to `keys:toggle-agent-activity-ui`,
-honoring user overrides): the native SessionViewer shows "`<key> Switch to AH
-TUI`" (e.g. `F4 Switch to AH TUI`), and the Agent Activity TUI shows "`<key>
-Switch to <agent> TUI`" naming the recorded third-party agent (e.g. `F4 Switch
-to Codex TUI`), falling back to "`Switch to Native TUI`" when the agent identity
-is unknown. The switch is not a start-up choice:
+`keys:toggle-agent-activity-ui` or clicking the **switch affordance** in the
+status bar, which names its destination (its labels and where it is shown are
+in [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)). The
+switch is not a start-up choice:
 both view models stay hydrated while hidden (the SessionViewer keeps feeding PTY
 bytes to its vt100 `TerminalState`; the Agent Activity view keeps feeding the
 structured `SessionEvent` stream), so flipping is instantaneous and loss-free.
@@ -354,29 +453,55 @@ When the Agent Activity view is opened for an already-running or recorded
 session, it catches up by reconstructing the timeline from the recorded session
 events (the AHR `RecAgentEvent` stream, or the daemon's paginated events API per
 [`Auto-Daemonization.md`](Auto-Daemonization.md)), then follows live — the same
-catch-up path the WebUI uses.
+catch-up path the WebUI uses. The Agent Activity view's header names the
+session's agent (`Agent Activity  <agent> session`, e.g. `Claude session`, in
+the same concise form as the switch affordance); it never shows a placeholder, and shows no
+name when the agent is unknown. When a switch moves between the alternate and
+the primary screen (a viewer whose two views use different terminal modes, such
+as `ah session view`), the newly shown view is drawn whole on its screen: the
+screen it lands on still holds whatever it showed before, so drawing only the
+cells that differ from the previous frame would leave stale glyphs behind.
+
+**The live recorder offers the switch too.** The viewer `ah agent record`
+shows while it records (and so every `ah <agent>` launch that records the same
+way, e.g. `ah claude`) co-owns both views exactly like the post-record viewer,
+through the same switchable session and compositor (§6.0.4): it starts on the
+native view, whose status bar names the leader that reaches the toggle
+(§6.0.5 LRK-AREQ5) and offers no switch affordance
+([SVSB-AREQ4](Session-Viewer-Status-Bar.md#svsb-areq4)),
+and its Agent Activity view names the recorded agent from `--agent-software`
+in its switch affordance. The Agent Activity model is built when the
+recording starts and is fed every structured `SessionEvent` the recorder emits
+(the stream it forwards to the daemon), buffered from the first event, so it is
+caught up whenever it is opened and follows live afterwards; the native
+`TerminalState` keeps ingesting PTY output while the Activity view is shown.
+While the native view is active, keys keep their live meaning (see "Keys in the
+live recorder" below): the toggle is the leader followed by
+`keys:toggle-agent-activity-ui` (§6.0.5), and a bare toggle key is the agent's. While the
+Activity view is active, keys drive that view and are not written to the agent;
+its dismiss (`Esc`) and `keys:focus-dashboard` return to the native view rather
+than leaving the recorder, and `keys:close-session-to-dashboard` still closes
+the session from either view. The live Activity view has no task-entry
+composer: input to the agent is typed in its own TUI. The live recorder keeps the primary screen and
+mirrors the agent's mouse-tracking modes onto its terminal (§6.0.5 LRK-AREQ8),
+in **both** views, so a switch changes no terminal mode. The headless overlay (`--no-viewer` with the overlay key) is a
+separate, read-only native view and does not offer the switch.
 
 **Presence of the switch depends on there being a native view.** The switch
 affordance and toggle exist **only when the session has a native third-party
 TUI** to flip to — i.e. the record/replay path (`ah agent record`, `.ahr`
 replay), which seeds the vt100 `TerminalState` from the recorded terminal (this
-includes recordings of an unrecognized agent, which legitimately show the generic
-"`Switch to Native TUI`"). **Structured-only sessions have no native view** —
+includes recordings of an unrecognized agent, whose affordance names the
+generic `Native` destination). **Structured-only sessions have no native view** —
 most notably the ACP interactive path, which produces only a structured
 `SessionEvent` stream and never feeds a PTY into the native `TerminalState`, so
 that view would be permanently empty. Such sessions show **no switch affordance**
-on either view, their toggle (`keys:toggle-agent-activity-ui`) and footer-click
-switch are **inert**, and the status-bar view switcher (§6.0.4) **omits the
-native entry** — the user can never land on the empty native view; the Agent
-Activity UI is the entire experience. For a structured-only **ACP** session the
-footer's right-side slot instead shows a **passive, non-interactive** label
-naming the bridged ACP agent, formatted `<agent> (ACP)` (e.g. `Codex (ACP)`,
-`Claude (ACP)`). It registers no hit zone (clicking it does nothing) and merely
-identifies the underlying agent. Since `ah acp client` models every agent
-generically, the name is derived from the launch-command **binary** file stem,
-mapped to the recognized agent when known (`codex-acp` → Codex, `claude-code-acp`
-→ Claude, `opencode-local` → OpenCode, …) and shown verbatim otherwise (e.g.
-`mock-agent`).
+on either view, their toggle (`keys:toggle-agent-activity-ui`) and the
+affordance's click are **inert**, and the status-bar view switcher (§6.0.4)
+**omits the native entry** — the user can never land on the empty native view;
+the Agent Activity UI is the entire experience. A structured-only **ACP**
+session shows the passive `<agent> (ACP)` label in the affordance's place
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)).
 
 ### 6.0.3 Click-to-Open-File and Multiplexer Views
 
@@ -447,45 +572,13 @@ new-pane/new-window file-open path, a sibling of the viewer's pane); it never ho
 the viewer's internal splits or overlays. There is no case where Agent Harbor needs
 to composite an overlay over an external multiplexer, and no overlay fallback.
 
-**Status Bar Indicators:**
-
-The status bar (footer) is **unified** across the native SessionViewer view and the
-Agent Activity view — both render the identical spine through one shared renderer, so
-the footer is stable across a runtime UI switch (§6.0.2).
-The session-health indicators are docked **left**; `Context: N%` and the switch-affordance
-slot are docked **right**. The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator has been
-removed** from the footer, and the shortcut hints now live in the `?` help modal (see
-[`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md) §Global Help) rather than as inline
-chips.
-
-The status bar shows two session-health indicators (replacing the former raw snapshot
-count), a live context-usage figure, plus a conditional scroll indicator:
-
-- **⛨ N halts prevented** — the running count of prevented halts for the session: every
-  time Agent Harbor's anti-halting machinery, the LLM proxy's silent recovery, the
-  loop-driver restart, or a Manager reply kept the session progressing. The count and what
-  qualifies are defined in [`Prevented-Halts-Metric.md`](Prevented-Halts-Metric.md). Activating the
-  indicator opens the [Session Analytics](Session-Analytics.md) session view.
-- **◳ N changes recorded · S MB** — the number of recorded changes (filesystem snapshots,
-  one per top-level tool execution) the session holds and the disk space they consume (see
-  [`Session-Analytics.md`](Session-Analytics.md) §Snapshots & disk footprint). Activating this
-  indicator opens the **recorded-changes management modal** (see
-  [`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md)), where recorded changes can be
-  deleted to reclaim disk space; the footprint updates live after a reclaim.
-  - `Ctrl+Shift+S`: Open the recorded-changes management modal.
-- **Context: N%** — the percentage of the agent's context window consumed, docked to the
-  **right** just before the switch-affordance slot. It is sourced from **live token usage**:
-  `round(100 × tokens_used / context_window)`, where `tokens_used` accumulates the per-turn
-  input/output token counts reported by `SessionEvent::TurnComplete` and `context_window` is
-  the model's context limit (default 200K). `≥80%` renders in `color:warning`, `≥95%` in
-  `color:error`. When no token source is attached (a standalone native render with no live
-  session), `Context: N%` is **hidden** rather than showing a fabricated number. In the
-  switchable session both views share the same value, so the native footer shows the
-  Agent Activity model's live usage.
-- **Scroll position** (e.g. `42/61 ↕`) — shown **only when the content is actually
-  scrollable / has been scrolled**. It is docked to the **right** (just left of
-  `Context: N%`), so appearing or disappearing **never shifts** the halts-prevented /
-  changes-recorded indicators.
+**Status bar:** the status bar (footer) is shared by the native view and the
+Agent Activity view and is specified in
+[Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md): its segments
+(prevented halts, recorded changes, cost, runway, `N% ctx`, the switch
+affordance, the leader caption), when each is shown, the drop order and the
+popups they open. `keys:show-recorded-changes` (default `Ctrl+Shift+S`) opens
+the recorded-changes management modal.
 
 - **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
   the bottom of the screen, following the **Task Entry TUI** specification (see
@@ -501,17 +594,297 @@ count), a live context-usage figure, plus a conditional scroll indicator:
 - **Tool execution followers:** The status bar lists active `show-sandbox-execution` sessions (identified by `execution-id`). Pressing `Ctrl+Shift+T` (default, configurable) opens a modal that renders the follower TTY exactly as recorded; the modal behaves like a tmux pane, letting the user scroll, copy output, or type input. Any keystrokes typed inside the modal are sent through the recorder’s `inject_message` bridge so the underlying third-party agent sees them immediately, which is critical for unblocking commands waiting on interactive prompts (e.g., sudo). Completed executions remain accessible until dismissed, enabling re-watch without leaving the viewer.
 - **Pipeline step explorer:** Inside the follower modal a sidebar shows every pipeline associated with the selected execution. Selecting a pipeline reveals its steps; highlighting a step displays per-stream stats (stdout/stderr byte counts, start/end timestamps) and lets the user stream just that step’s output or input. Users can flip between steps without leaving the modal, and ACP clients can render the same UI using the pipeline endpoints described in `specs/ACP.extensions.md`.
 
+### 6.0.5 Leader Key, Command Palette and Mouse in the Live Recorder
+
+The live recorder is the third-party agent's terminal first. An interactive
+`ai --ah-lite claude` session in tmux (2026-11-01) showed three ways Agent
+Harbor got in the agent's way: the mouse wheel started tmux's own scrolling
+(copy mode) instead of reaching Claude Code, which scrolls its own UI on wheel
+events; a `?` typed in the middle of a prompt opened Agent Harbor's shortcut
+screen instead of typing `?`; and `F4` did nothing (in fleet build 0.6.16,
+agent-harbor `4ee2688b`, `SessionViewerViewModel::resolves_key` claimed `F4`
+through `SESSION_VIEWER_MODE`'s `keys:toggle-agent-activity-ui` binding, so the
+live loop in `record.rs` neither wrote it to the agent nor acted on it; `?`
+was written to the agent, but `SessionViewerViewModel::handle_key_event` also
+opened the shortcut help on it, which then swallowed the agent's next key). The requirements below are the
+operator's decisions of 2026-11-01 (LRK = Live Recorder Keys). They apply to
+the live recorder's **native view** (the agent's terminal); the post-record
+viewer and `.ahr` replay have no agent to type to and keep their bare keys, and
+the headless overlay (`--no-viewer` with the overlay key) is unchanged.
+
+#### LRK-AREQ1: Every key reaches the agent unless it follows the leader
+
+In the native view every key is written to the agent's PTY, with these
+exceptions only:
+
+- the **leader key** `keys:ah-leader` and the one key that follows it
+  (LRK-AREQ3);
+- `keys:inbox-next` and `keys:inbox-prev` while inbox navigation is available
+  (LRK-AREQ7);
+- keys while one of Agent Harbor's own overlays has the focus: the command
+  palette (LRK-AREQ4), the instruction overlay, an incremental search, the
+  recorded-changes modal; they take every key, and `Esc` closes them;
+- `Esc` after the agent has exited, which closes the recorder (§ "Keys in the
+  live recorder").
+
+In particular a bare `?`, a bare `keys:toggle-agent-activity-ui` (`F4`),
+`keys:close-session-to-dashboard` (`F10`), `keys:focus-dashboard` (`F1`),
+`keys:open-view-switcher` (`F6`), `PgUp`/`PgDn`, `Ctrl+Up`/`Ctrl+Down`,
+`Ctrl+S`, `Ctrl+F` and the snapshot keys are the agent's. Each Agent Harbor
+command bound to one of them is reached as the leader followed by that key.
+While the Agent Activity view is shown keys are Agent Harbor's, as before
+(§6.0.2): there a bare `keys:toggle-agent-activity-ui` still returns to the
+native view, and the leader followed by it does too.
+
+#### LRK-AREQ2: The leader key is 0x1E (`Ctrl+6`), typed without Shift, and configurable
+
+`keys:ah-leader` (config variable `ah-leader` under `[tui.keymap]`, like every
+other `keys:*` binding) defaults to the control character **0x1E**, typed as
+**`Ctrl+6`**: on common layouts it needs no Shift. It was chosen because no
+agent, terminal default, terminal-hosting editor default or known multiplexer
+prefix binds it, while through tmux with default settings only the legacy
+control bytes are distinguishable and every other shift-free one is taken
+(surveyed 2026-11-01, refreshed 2026-11-04 from the programs' key tables,
+sources and bundles):
+
+| Key (byte)                             | Taken by                                                                                                                                                                                                                              |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Ctrl+<letter>`                        | Claude Code 2.1.312 binds every one but `Ctrl+Q`; Codex binds `Ctrl+Q` (queue); OpenCode's leader is `Ctrl+X`; tmux `Ctrl+B`, screen and common tmux prefixes `Ctrl+A`, `Ctrl+S`, `Ctrl+T`; zellij `Ctrl+G/P/T/N/H/S/O/Q/B`; XON/XOFF |
+| `Ctrl+Space`, `Ctrl+2` (0x00)          | macOS input-source switch; a common tmux prefix                                                                                                                                                                                       |
+| `Ctrl+\`, `Ctrl+4` (0x1C)              | Claude Code; the Vim/Neovim terminal escape (`Ctrl+\ Ctrl+N`); abduco/dtach detach; a tmux prefix in use                                                                                                                              |
+| `Ctrl+]`, `Ctrl+5` (0x1D)              | Claude Code (`app:openArtifact`), Codex, telnet                                                                                                                                                                                       |
+| `Ctrl+/`, `Ctrl+_`, `Ctrl+7` (0x1F)    | Claude Code (`chat:undo`), Codex                                                                                                                                                                                                      |
+| `Ctrl+;`, `Ctrl+'`, `Ctrl+,`, `Ctrl+.` | distinguishable only with the kitty keyboard protocol or modifyOtherKeys; plain characters through default tmux                                                                                                                       |
+| function keys, double `Esc`            | Byobu, user tmux bindings (`F12`), missing function rows; Claude Code and Codex rewind                                                                                                                                                |
+| **`Ctrl+6` (0x1E)**                    | **nothing surveyed**                                                                                                                                                                                                                  |
+
+`[status:proposed]` (2026-11-04): each spelling of the leader is lost in some
+host, so the keymap accepts all of them and the status bar names the one that
+works:
+
+- plain `Ctrl+6` is eaten or dead in Terminal.app (it beeps), the VS Code and
+  Cursor terminal on Linux and Windows (`workbench.action.focusSixthEditorGroup`,
+  in the default `terminal.integrated.commandsToSkipShell`), Zed's macOS pane
+  keymap and GUI Emacs (`digit-argument`); there `Ctrl+Shift+6` delivers 0x1E;
+- `Ctrl+Shift+6` is eaten in kitty (`kitty_mod+6`), WezTerm (`ActivateTab(5)`)
+  and Windows Terminal (`OpenNewTabProfile5`); there `Ctrl+6` delivers 0x1E;
+- the keymap matches the leader as the raw byte; as `Char('6')` or `Char('^')`
+  with Control, with or without Shift; as CSI-u (`CSI 54;5u`, `CSI 54;6u`,
+  `CSI 94;5u`, `CSI 54:94;6u`); and as xterm modifyOtherKeys (`CSI 27;5;54~`,
+  `CSI 27;6;54~`), which is tmux's default `extended-keys-format` and which
+  crossterm 0.29 does not parse, so the recorder decodes it itself. It acts on
+  key presses only (the recorder enables release reporting);
+- the leader caption and the command palette name it `Ctrl+6`, or
+  `Ctrl+Shift+6` where only the shifted form arrives (`TERM_PROGRAM` is
+  `Apple_Terminal`, `zed`, or `vscode` on Linux and Windows).
+
+A program the agent runs in its own terminal may bind 0x1E (Vim's alternate
+file); the leader pressed twice writes one leader to the agent (LRK-AREQ3).
+
+#### LRK-AREQ3: After the leader
+
+The leader is not written to the agent. It puts the viewer in **leader mode**
+until the next key press, which is resolved against the session viewer's
+keymap (the same `keys:*` bindings, with user overrides):
+
+- a key bound to an Agent Harbor command runs that command, exactly as the
+  bare key did before LRK-AREQ1 (e.g. leader `F4` switches views, leader `F10`
+  closes the session, leader `PgUp` scrolls Agent Harbor's scrollback);
+- `keys:show-help` (`?`) opens the command palette (LRK-AREQ4);
+- the leader again writes one leader to the agent;
+- `Esc` leaves leader mode;
+- any other key leaves leader mode and is discarded: it was meant for Agent
+  Harbor, so it must not reach the agent. A paste in leader mode likewise
+  ends it and is discarded.
+
+Leader mode has no timeout. The follower key is never written to the agent.
+In the Agent Activity view, whose keys are Agent Harbor's already, the
+leader changes nothing: the key after it acts as the bare key does there
+(leader `PgUp` scrolls the Activity view), except that `?` opens the command
+palette and the leader twice writes nothing.
+
+#### LRK-AREQ4: Leader then `?` opens the command palette
+
+The command palette is an overlay listing **every** Agent Harbor command the
+live recorder offers, one row per command: its name (the operation's
+description, as the `?` help names it) and its keys, written as the full
+sequence (`Ctrl+6 F4`; inbox commands without the leader). At the top is a
+search field. While the palette is open:
+
+- typing a printable character edits the search, and the list shows only the
+  commands whose name contains every typed word, case-insensitively, in the
+  palette's order; `Backspace` edits it; a paste is typed into the search,
+  each line break as a space;
+- `Up`/`Down` (and `Ctrl+P`/`Ctrl+N`) move the selection, which starts on the
+  first listed command and stays on a listed one as the search narrows;
+- `Enter` closes the palette and runs the selected command exactly as its keys
+  would (running "Switch to the Agent Activity view" flips to it); a command
+  of the native view (scrolling, search, snapshots, the instruction overlay,
+  the recorded-changes modal) run from the palette over the Agent Activity
+  view shows the native view first;
+- `Esc` closes it, and a click outside it closes it;
+- no key reaches the agent.
+
+#### LRK-AREQ5: The status bar names the leader
+
+The native view's status bar always names the resolved leader
+(`Ctrl+6 to execute AH commands`), and clicking that caption enters leader
+mode. While leader mode is active the status bar lists the most prominent
+followers instead. The bare-key hints of earlier versions (`F4 Switch to AH
+TUI`, `F10 Close session`) are not shown: their keys are followers now. The
+caption never pushes the session indicators off the row. The caption's forms,
+its place, the leader-mode row and the drop order are in
+[Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
+
+#### LRK-AREQ6: The native ⇄ Agent Activity switch is a follower
+
+`keys:toggle-agent-activity-ui` (`F4`) is reached through the leader in the
+native view (leader `F4`); a bare `F4` is the agent's. The native view shows
+no switch affordance
+([SVSB-AREQ4](Session-Viewer-Status-Bar.md#svsb-areq4)); the command palette
+offers the switch, and the Agent Activity view's affordance flips back.
+Everything else in §6.0.2 holds.
+
+#### LRK-AREQ7: Inbox next/prev need no leader and are status-bar buttons
+
+`keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`) are the one
+exception to LRK-AREQ1: while inbox navigation is available to the viewer
+(an inbox source is attached: the server's inbox order of
+[Inbox-Prioritization.md](Inbox-Prioritization.md)), they act without the
+leader, and the status bar shows the inbox segment `‹ N ›` of
+[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line),
+whose `‹` and `›` are click targets that do what the keys do (placed per
+[Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#segments)). While
+no inbox source is attached (a session with no server inbox, and every session
+until `ah inbox` ships) the segment is absent and `Alt+]`/`Alt+[` are the
+agent's like any other key. They are listed in the palette while available.
+
+#### LRK-AREQ8: The mouse follows the agent's mouse tracking
+
+tmux (with `mouse on`) and most terminal emulators deliver mouse events to the
+program in a pane only while that program has enabled mouse tracking;
+otherwise they act on the wheel themselves (tmux enters copy mode). The live
+recorder therefore **mirrors the agent's mouse-tracking modes onto its own
+terminal**:
+
+- When the agent enables a tracking mode (DEC private modes `9` X10, `1000`
+  press/release, `1002` button motion, `1003` any motion), the recorder
+  enables the same mode on its terminal; when the agent disables it, so does
+  the recorder. The recorder always asks its terminal for SGR encoding
+  (`1006`) while any tracking mode is on, to parse every event unambiguously.
+  On exit, and when the agent exits, the recorder disables every mode it
+  enabled.
+- While mirrored, a mouse event over the agent's terminal area is written to
+  the agent's PTY, re-encoded in the encoding the agent asked for (SGR `1006`,
+  SGR-pixel `1016` treated as SGR, URXVT `1015`, UTF-8 `1005`, else the
+  default X10 form; when the agent has enabled more than one, SGR wins, then
+  URXVT, then UTF-8) with coordinates relative to the agent's terminal, and
+  only the event kinds the agent's mode reports: presses, releases and wheel
+  steps (buttons 64/65, horizontal 66/67) for `1000` (`9`: presses only), plus
+  drags for `1002`, plus motion for `1003`. The wheel therefore reaches the
+  agent and tmux does not enter copy mode.
+- Events over Agent Harbor's status row are the recorder's: they click the
+  row's click targets
+  ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#click-targets-and-mouse)),
+  among them the leader caption, which enters leader mode, so the follower
+  list is discoverable by mouse. While the Agent
+  Activity view is shown every mouse event is that view's.
+- **When the agent tracks no mouse mode**, the recorder enables none: the wheel
+  scrolls the **outer terminal** (tmux copy mode over the pane's history, or
+  the terminal emulator's scrollback), and the terminal keeps its own text
+  selection. Agent Harbor's own scrollback is reached from the keyboard (leader
+  `PgUp`/`PgDn`). The recorder does not capture the mouse for itself while the
+  agent does not, because that would take selection and scrollback from every
+  agent that leaves the mouse alone.
+
+A runtime switch (§6.0.2) changes no terminal mode, because the mirrored modes
+follow the agent, not the view.
+
+### 6.0.6 The Cursor
+
+The session viewer draws the agent's terminal itself, from its
+`TerminalState`, so the agent's cursor movements never reach the outer
+terminal as such: the viewer has to put the outer terminal's one hardware
+cursor where the agent's cursor is, the way tmux does for each of its panes.
+An `ai --ah-lite claude` session in tmux (2026-11-03) showed the cursor away
+from Claude Code's input line; the reproduction and the cause are in
+`issues/2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org`.
+The requirements below (CUR = cursor) hold for the live recorder and
+`ah session view`. The `.ahr` replay viewer and the headless recorder's
+overlay draw the session viewer without the switchable session: they place a
+shown cursor as CUR-AREQ2 to CUR-AREQ4 say, but neither move a hidden cursor
+to its cell nor mirror the shape.
+
+#### CUR-AREQ1: A cursor per nested terminal
+
+The viewer keeps, for every nested terminal it shows (today the agent's
+terminal; each pane of a future in-house multiplexer the same way), the
+cursor as the program in it last set it: its position in that terminal's
+grid, whether it is shown (DECTCEM, `CSI ? 25 h/l`) and its shape (DECSCUSR,
+`CSI Ps SP q`, `Ps` 0–6; an undefined `Ps` is ignored and a soft reset,
+DECSTR `CSI ! p`, restores the default shape). The building block is
+`ah_mux_ah::cursor` (`PaneCursor`, `PaneViewport`, `FrameCursor`).
+
+#### CUR-AREQ2: The focused terminal's cursor is the hardware cursor
+
+When the nested terminal has the focus and no overlay of the viewer's own has
+it (CUR-AREQ3), every frame shows the hardware cursor at that terminal's
+cursor cell, translated to the screen: offset by the region the terminal is
+drawn in and by the viewer's scroll position, and placed on the row that
+shows the cursor's grid row (the instructions box of §6.0.1 is drawn below
+the terminal's rows, so it moves none of them). The hardware cursor is visible exactly when
+the program shows its cursor, and has the program's shape. A cursor the
+program hides is still moved to its cell, as tmux does: Claude Code, for one,
+hides the terminal cursor and draws its own, but keeps the hidden cursor at
+its input, where an input method opens its composition and a screen reader
+follows it. The cursor moves with every change the program makes: typing
+that advances it, multi-line input, output the program streams elsewhere on
+its screen while its cursor waits at the prompt. Every cell of the program's
+line is drawn in the column the program wrote it to, so the cursor stays
+next to the text it follows: a wide character (CJK, most emoji) covers its
+two columns and nothing is drawn for its second one.
+
+#### CUR-AREQ3: A focused overlay owns the cursor, and gives it back
+
+While one of Agent Harbor's own overlays takes the keys, the cursor is that
+overlay's: the command palette (LRK-AREQ4) and the incremental search (drawn
+over the status row) show it after the typed text, the instruction entry in
+its text area, and a live pane hosted beside the agent's terminal that has
+the focus (an editor, §6.0.3) shows its own program's cursor; overlays
+without a text input (the recorded-changes modal, the `?` shortcut help, a
+popup menu) hide it. Agent Harbor's own inputs use the terminal's default
+shape (`CSI 0 SP q`, the user's configured cursor). When the overlay closes,
+the next frame shows the nested terminal's cursor again, with its visibility
+and shape. Leader mode (LRK-AREQ3) does not move the cursor. The Agent
+Activity view (§6.0.2) has no text input in the live recorder and hides the
+cursor; switching back to the native view restores the agent's.
+
+#### CUR-AREQ4: A cursor scrolled off screen is hidden
+
+When the user scrolls Agent Harbor's scrollback (leader `PgUp`) so that the
+row holding the agent's cursor is not on screen, the hardware cursor is
+hidden; scrolling back to it shows it again.
+
+#### CUR-AREQ5: The cursor is part of the frame
+
+The cursor's position, visibility and shape are written with the frame they
+belong to, after its cells, in one write to the terminal (the live recorder's
+frames are committed whole, §4.1). The frame starts by hiding
+the cursor, so it is never visible at a cell the frame is drawing, and a
+shape change is written only when the shape changes. When the viewer exits it
+restores the terminal's default shape.
+
 ### 6.1 Pipeline Explorer UX (Detailed)
 
-In SessionViewer every tool execution already emits a snapshot marker (gutter indicator plus inline banner). Pipeline insight is an extension of that system: each marker line gains a subtle `P` badge when the underlying command formed a pipeline (e.g., `find … | grep … | head`). Hovering the badge (mouse) or focusing the marker with the keyboard and pressing `Enter` opens a context sheet anchored to that line. From the footer the viewer advertises the shortcut `P Pipeline Details` whenever focus is on a command marker; pressing `P` (or clicking the badge) toggles the pipeline sheet. Power users can also call `Ctrl+Shift+P` to open the sheet for the currently followed execution without moving focus.
+In SessionViewer every tool execution already records a moment (§6.0.1), shown with an inline banner when the user navigates to it. Pipeline insight is an extension of that system: when the user is on a moment whose underlying command formed a pipeline (e.g., `find … | grep … | head`), the footer advertises the shortcut `P Pipeline Details`; pressing `P` toggles a context sheet for that command. Power users can also call `Ctrl+Shift+P` to open the sheet for the currently followed execution without moving focus.
 
 **Layout**
 
 ```
 ┌─────────────────────────────── Terminal / Follower PTY ───────────────────────────────┬───── Pipeline Context Sheet ───┐
-│ marker ▸ find . -type f                                                              │ Pipelines ▾ (Execution: exec…) │
+│ moment ▸ find . -type f                                                              │ Pipelines ▾ (Execution: exec…) │
 │   │ snapshot #42                                                                    │ ┌────────────────────────────┐  │
-│   │ pipeline badge (mouse clickable)                                                │ │ #3 find | grep | head   8s│  │
+│   │ P Pipeline Details (footer shortcut)                                            │ │ #3 find | grep | head   8s│  │
 │                                                                                     │ │ #2 npm test            45s│  │
 │  (Live terminal output; dimmed slightly when sheet focused)                         │ │ #1 env-setup             2s│  │
 └──────────────────────────────────────────────────────────────────────────────────────│ └────────────────────────────┘  │
@@ -528,8 +901,8 @@ In SessionViewer every tool execution already emits a snapshot marker (gutter in
 
 **Interactions**
 
-- Mouse: clicking the pipeline badge on a marker line opens the sheet anchored to that line; within the sheet, clicking a pipeline row focuses it; scroll wheel over the list switches pipelines without affecting main terminal focus.
-- Keyboard: while the sheet is open, `Tab` moves focus between the pipeline list, step timeline, and micro terminal. `Alt+Up/Down` navigates pipelines; `Alt+Left/Right` moves between steps. `P` (from the terminal) opens/closes the sheet when a marker is focused. `F` toggles “Follow Step” streaming, `B` branches a new session at the step snapshot, `S` opens the snapshot inspector.
+- Mouse: within the sheet, clicking a pipeline row focuses it; scroll wheel over the list switches pipelines without affecting main terminal focus.
+- Keyboard: while the sheet is open, `Tab` moves focus between the pipeline list, step timeline, and micro terminal. `Alt+Up/Down` navigates pipelines; `Alt+Left/Right` moves between steps. `P` (from the terminal) opens/closes the sheet when the user is on a pipeline's moment. `F` toggles “Follow Step” streaming, `B` branches a new session at the step snapshot, `S` opens the snapshot inspector.
 - Hover tooltips show derived metadata (e.g., “stdout 3.4 MiB, truncated”).
 
 **Visual design cues**
@@ -541,7 +914,7 @@ In SessionViewer every tool execution already emits a snapshot marker (gutter in
 **Activation from other contexts**
 
 - From the follower tray: selecting an execution automatically opens the sheet if the execution contains pipelines; otherwise a toast hints that no pipelines were captured.
-- From the timeline gutter: clicking a pipeline marker jumps the main terminal to that timestamp and opens the sheet focused on the associated pipeline.
+- From the timeline: selecting a pipeline's moment moves the main terminal to that moment and opens the sheet focused on the associated pipeline.
 
 All UI states (open/closed, selected pipeline/step, follow mode) are exposed via the telemetry API so Scenario Format tests can assert deterministic rendering.
 
@@ -550,11 +923,55 @@ All UI states (open/closed, selected pipeline/step, follow mode) are exposed via
 - Scroll: PgUp/PgDn / Mouse
 - Task Entry UI: `keys:move-to-previous-snapshot` activates instruction entry at latest snapshot, `keys:move-to-previous-snapshot`/`keys:navigate-up` (previous snapshot), `keys:move-to-next-snapshot`/`keys:navigate-down` (next snapshot)
 - Insert instruction: `i` or mouse click → overlay → submit
-- Gutter interaction: Click on gutter snapshot markers to insert instruction UI between program output lines
 - Incremental search with `/`
 - Support all standard short-cuts from `less` and `more`
 - Navigate nearest instruction: `[`/`]` (prev/next by anchor)
-- Quit: `Esc` (double-press to exit)
+- Quit: `Esc` (double-press to exit) in the post-record viewer; in the live
+  recorder `keys:close-session-to-dashboard` (default `F10`), because there
+  `Esc` is the agent's (below)
+
+**Keys in the live recorder (`LiveRecording`)**
+
+The live viewer is the agent's terminal first: every key it does not keep for
+itself is written to the agent's PTY, encoded as a terminal would
+(`terminal::key_event_to_bytes_with_features`, honouring the agent's
+application-cursor mode), and a paste is written as one piece, wrapped in
+`ESC[200~` … `ESC[201~` when the agent enabled bracketed paste.
+
+- **Forwarded** (among them): printable keys, `Enter` (CR; it confirms the
+  agent's dialogs and submits its prompt), `Ctrl+<letter>` including `Ctrl-C`,
+  `Backspace`, the arrows (`Up`/`Down` reach the agent's prompt history),
+  `Tab` and `Shift+Tab`, `Home`/`End`, function keys the viewer does not bind.
+- **`Esc`** is the agent's while the agent's TUI is in the foreground: every
+  press, the first and any later one, is written to the agent, idle or busy,
+  so the agent's own `Esc` behaviour applies (interrupt a turn, close a dialog
+  or a startup review, Claude Code's and Codex's own double-`Esc` gestures).
+  Agent Harbor never takes `Esc` from a running agent and shows no "press
+  again" prompt. The viewer keeps `Esc` only for its own overlays while one is
+  open: it dismisses the instruction overlay or ends a search. After the
+  agent has exited, `Esc` closes the recorder. (Operator decision,
+  2026-10-30: "Esc goes to the agent, and ah never takes Esc while the
+  agent's TUI is in the foreground; the dashboard needs its own key chord".
+  It replaces the double-`Esc` close of 2026-10-27, which took an agent's own
+  second `Esc`.)
+- **`keys:close-session-to-dashboard`** (default `F10`), reached as the
+  leader followed by it (LRK-AREQ1, §6.0.5), closes the recorder: it stops
+  the agent and returns focus to the dashboard, what a double `Esc` did
+  before. The leader-mode status row and the command palette name it
+  ("F10 Close session"). `keys:focus-dashboard` (`F1`, also behind the leader)
+  still switches to the dashboard without stopping the agent.
+- **Behind the leader** (§6.0.5; before 2026-11-01 these were bare keys the
+  viewer kept): `PgUp`/`PgDn` and `Ctrl+Up`/`Ctrl+Down` (scrolling Agent
+  Harbor's scrollback), `Ctrl+Home`/`Ctrl+End`, incremental search
+  (`Ctrl+S`, `Ctrl+F`), `Ctrl+Shift+S` (recorded changes), `Ctrl+Shift+Up/Down`
+  (snapshot navigation), the instruction overlay key, `?` (the command
+  palette), and the view-switcher, follower and Activity-UI toggles. Bare,
+  each of them is the agent's. The mouse wheel reaches the agent when it
+  tracks the mouse and is the outer terminal's otherwise (LRK-AREQ8). Only
+  `keys:inbox-next`/`keys:inbox-prev` act without the leader, while inbox
+  navigation is available (LRK-AREQ7). Click-to-open's
+  keyboard activation (`keys:activate-current-item`, `Enter`) applies only in
+  the post-record viewer; in the live recorder `Enter` is the agent's.
 
 ---
 
@@ -587,6 +1004,186 @@ TerminalState processes events in chronological order through the unified pipeli
 - **Data events**: PTY output bytes fed to the vt100 parser, updating terminal state
 - **Snapshot events**: Recorded when snapshots occur, associating them with the line that was active at that moment
 
+**Alternate screen.** The parser has one screen. The alternate-screen switches
+(private modes `1049`, `1047` and `47`, set with `CSI ? n h` and reset with `CSI ? n l`;
+<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>)
+are stripped from the data, as tmux does with `alternate-screen off`, so a
+full-screen agent's output stays on that screen and its frames reach the
+viewer's scrollback. A switch is recognised wherever the PTY reads cut it:
+when a read ends partway through one (`ESC [ ? 104` with the rest in the
+next read), those bytes are held back until the next read completes the
+switch or shows it is something else. A switch is not ignored, though:
+
+- On a switch to the alternate screen, TerminalState saves the main screen
+  (its visible contents and cursor position). A second switch before a
+  leave keeps the first saved screen.
+- On the leave, it captures the screen's last frame into the frame
+  scrollback (so the viewer can still scroll to it), then redraws the saved
+  main screen: what the agent drew on the alternate screen is no longer on
+  the visible screen, as on a terminal. Only the cursor's visibility stays as
+  the agent last set it. A leave without a switch changes nothing.
+
+An agent may draw a transient screen on the alternate screen and its session
+on the main screen after leaving it, clearing only from the cursor down: agy
+(1.3.5, 1.4.9) draws "Welcome to the Antigravity CLI. You are currently not
+signed in." and "Signing in..." (and its sign-in menu when signing in takes a
+while, as through the remote LLM proxy) on the alternate screen until its
+login is loaded. When the leave was ignored, that interstitial stayed above
+agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
+
+**Where the parser follows xterm.** The agents draw for the terminal they
+run in, and the cell-diff renderers (Claude Code's fullscreen renderer
+writes only the cells that changed since its last frame) leave any cell the
+model places differently on the viewer's screen until that cell changes.
+The recorder's vt100 parser (the `agent-harbor` branch of the
+blocksense-network/vt100-rust fork) follows xterm and tmux here, rather than
+upstream vt100, so TerminalState feeds it the program's bytes unchanged,
+and every other user of the fork follows them too. That includes each model
+that repaints a user's terminal: the headless mirror's model of the pane
+(its redraw at an alternate-screen leave), the terminal model a screen
+follower is painted from (`ScreenModel`: the session socket's and the REST
+server's) and the `ah session attach` viewer's model. None of them rewrites
+the bytes of the cases below before the parser or changes the cells' widths
+after it (the headless mirror strips only DEC private modes, its
+alternate-screen switches among them, before its model):
+
+- **A vertical move ends a pending wrap.** After a character in the last
+  column, the cursor waits there for the next one. A cursor up or down
+  (`CSI Ps A`, `CSI Ps B`) ends the wait and leaves the cursor in the last
+  column of the row it moved to, so the next character is printed there and
+  not wrapped onto the row below
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `CUU`, `CUD`).
+- **A character with VS16 is two columns wide.** VARIATION SELECTOR-16
+  (U+FE0F) asks for an emoji presentation, and a character with it takes the
+  width the viewer lays out the line with (`unicode-width`): two columns
+  when Unicode defines the pair as an emoji presentation sequence
+  (<https://www.unicode.org/Public/UCD/latest/ucd/emoji/emoji-variation-sequences.txt>),
+  as for `⚠️`, `✔️`, `©️`, `#️` or `™️`, and one column otherwise, as for
+  `a` U+FE0F. tmux and Claude Code also count `⚠️`, `✔️` and `©️` two
+  columns wide. tmux 3.6 makes `a` U+FE0F two columns wide too; the parser
+  deliberately keeps it one column, because the viewer draws the line with
+  ratatui, which measures it with `unicode-width` as one column, so a wide
+  cell there would put the rest of the viewer's line one column left of
+  where the agent drew it. When the selector makes the character two columns wide, the parser
+  makes its cell a real wide cell, as for any other wide character: the
+  next cell becomes its wide continuation, over whatever it held (the other
+  half of a wide character that started there is cleared), and the cursor
+  moves past it. Text taken from the screen has the character once, with no
+  blank after it, and the viewer draws it with its selector over both
+  columns. When the program later writes over the second column, the
+  parser clears the character, as it does any wide character whose second
+  column is written over and as tmux does, and the viewer draws a blank for
+  it. A character in the last column has no second column: it stays one
+  column wide, drawn without its selector, and, as in tmux, the cursor
+  stays on it instead of waiting to wrap, so the next character is printed
+  over it. A selector that reaches it from the first column of the row
+  below, after that row wrapped, leaves the cursor where it is.
+- **An emoji cluster is one cell.** An emoji ZWJ sequence (`❤️‍🔥`,
+  `👨‍👩‍👧`, `🏳️‍🌈`), an emoji with a skin-tone modifier (`👍🏽`) and a flag
+  (two regional indicators, `🇧🇬`) are each one extended grapheme cluster
+  (<https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries>), and
+  `unicode-width` measures each as a whole, two columns wide, as tmux 3.6a
+  lays it out. Their later characters are not zero-width, but when one joins
+  the cluster in the cell before the cursor on the cursor's row (the
+  character after a ZWJ, an emoji modifier or a regional indicator), the
+  parser appends it to that cell instead of giving it a cell of its own. It
+  joins only when UAX #29 makes the result one grapheme that
+  `unicode-width` measures at most two columns wide; that holds for a ZWJ
+  between letters of other scripts too (a Devanagari conjunct with a ZWJ
+  becomes one cell, two columns wide, as ratatui lays it out). A character
+  that reaches column 0 of a row below a wrapped one is printed there, as in
+  tmux, and does not join the last cell of the row above. A cell the
+  cluster makes two columns wide becomes a wide cell as a character with
+  VS16 does, in the last column included. The viewer draws a wide cell
+  holding more than one character whole, without a ZWJ it ends with, which
+  ratatui lays out as one grapheme two columns wide; in the agent's last
+  column, or when `unicode-width` does not measure the contents two columns
+  wide, it draws the first character only.
+  Where tmux 3.6a differs from `unicode-width` and UAX #29, the parser keeps
+  to them, for the reason given for `a` U+FE0F: characters that UAX #29
+  does not join keep their cells (`a` ZWJ `b`, as in tmux; tmux joins `デ`
+  ZWJ `デ`, two columns there and four here), and so do the characters of a
+  cluster `unicode-width` measures wider than two columns, which ratatui
+  lays out that wide too (`❤` ZWJ `🔥` without VS16 is three columns, one in
+  tmux; a third regional indicator is a lone one, one more column, none in
+  tmux). A combining mark before VS16 (`⚠` U+0301 U+FE0F) leaves the
+  character one column wide, as `unicode-width` counts it; tmux makes it
+  two. A cell holds at most 21 bytes of UTF-8, so a longer cluster (a family
+  of four, 25 bytes) is split into two wide cells, four columns (two in
+  tmux), and the ZWJ between them, which the first cell has no room for, is
+  dropped. The join depends only on where the cursor is, as in tmux, so two
+  cells that would join but were written apart (the cursor moved between
+  them, or they sit on either side of a wrapped row's end) are joined when
+  the parser's formatted contents are replayed; that replay does not
+  reproduce such a screen exactly
+  (`issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`).
+- **IND and NEL move down a row.** IND (`ESC D`) moves the cursor down one
+  row in its column and scrolls the scroll region at its bottom margin, as
+  LF does; NEL (`ESC E`) is a carriage return and an IND
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `IND`,
+  `NEL`). After a character in the last column, IND keeps the cursor
+  waiting to wrap, as LF, `VPA` and RI do, so the next character wraps onto
+  the row below the one IND moved to; NEL's carriage return ends the wait.
+  tmux 3.6a does the same. `VPR` (`CSI Ps e`) and `HPR` (`CSI Ps a`) are
+  left ignored: xterm defines them, but tmux 3.6a ignores both, and the
+  parser follows tmux there.
+
+**Alternate screen in the headless mirror.** With `--no-viewer` the
+recorder mirrors the agent's output to its own terminal (normally a tmux
+pane) and strips the switches from it too, together with the mouse-tracking
+modes (`9`, `1000`–`1016`). The reason is the pane's, and it holds there: a
+pane that tmux keeps on its main screen keeps its history, so copy-mode has
+the agent's earlier frames to show, and `#{alternate_on}` stays 0, so a
+wheel scroll enters copy-mode (even in a dead pane) rather than being sent to
+the application as cursor keys. Passing the switches through would give up
+both for every full-screen agent, so the mirror emulates them instead, as
+TerminalState does:
+
+- It keeps its own model of the pane: a parser fed exactly the bytes it
+  writes, resized with the agent's PTY. On a switch to the alternate screen
+  it saves the model's main screen; a second switch before a leave keeps the
+  first.
+- On the leave it writes, in the leave's place in the stream, the bytes that
+  redraw the saved screen (its contents, cursor position and attributes;
+  the cursor's visibility stays as the agent last set it), so what the agent
+  drew on the alternate screen is no longer on the pane and its next output
+  lands where it expects. The redraw starts by homing the cursor and erasing
+  the screen (`CSI H CSI J`), which tmux, with its default `scroll-on-clear`,
+  first scrolls into the pane's history: the alternate screen's last frame
+  stays reachable in copy-mode, as the viewer keeps it in its frame
+  scrollback. A leave without a switch writes nothing.
+
+The model starts as a blank screen when the recorder starts, as the pane the
+launch opens does. In a terminal that already showed something, the redraw
+replaces that with the agent's own main screen (under tmux the earlier
+content is in the pane's history).
+
+When the agent has ended, the recorder leaves the pane fit for a dead pane:
+it leaves the alternate screen (in case the agent was killed on it), turns
+mouse tracking off, resets the scrolling region, and, when the agent drew
+full-screen frames, writes the captured frames again so the pane's main
+screen has them to scroll.
+
+All of this is for a terminal. When the recorder's stdout is not one (a pipe
+or a file, such as a one-shot launch's caller reads), there is no pane: the
+mirror writes the agent's bytes unchanged, switches included, and nothing is
+written after the agent has ended
+([CLI/direct-launchers.md](CLI/direct-launchers.md) § "One-shot launches end
+after the answer").
+
+The headless overlay (`--overlay-key`, default F2) is terminal handling too:
+it switches the recorder's terminal to the alternate screen, turns mouse
+capture on and draws the session viewer there. With stdin a terminal and
+stdout not one (`ah claude --no-viewer > out`), the recorder still reads the
+keys from stdin and writes them to the agent, but the overlay key does
+nothing special: it reaches the agent like any other key, nothing is drawn
+and no terminal mode is written to stdout, which keeps only the agent's
+bytes. The key is forwarded rather than swallowed because there is no
+overlay to open there, and a key that is silently eaten is indistinguishable
+from a dropped one. Verified by
+`overlay_key_reaches_the_agent_when_stdout_is_not_a_terminal`
+(`crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs`).
+
 ### 7.3 Key Methods
 
 - **`process_data(bytes)`**: Feeds PTY output through the vt100 parser, updating terminal state
@@ -603,9 +1200,9 @@ TerminalState processes events in chronological order through the unified pipeli
 #### Live Recording
 
 ```rust
-// Terminal size is adjusted for UI elements (gutter width subtracted)
-let effective_cols = cols - gutter_width;
-let mut recording_state = TerminalState::new(rows, effective_cols);
+// The agent's terminal is the viewer's width, and its height but the status bar's row
+let effective_rows = rows - 1;
+let mut recording_state = TerminalState::new(effective_rows, cols);
 
 // As PTY data arrives through the unified pipeline
 recording_state.process_data(pty_bytes);
@@ -613,11 +1210,8 @@ recording_state.process_data(pty_bytes);
 // When snapshots are created via IPC (after draining buffers)
 recording_state.record_snapshot(snapshot);
 
-// Viewer queries for rendering
+// Viewer queries for rendering: the agent's lines, edge to edge
 for line_idx in 0..recording_state.line_count() {
-    if recording_state.has_snapshot_at_line(line_idx) {
-        // Show ▶ indicator
-    }
     let content = recording_state.line_content(line_idx);
     // Render line
 }
@@ -628,9 +1222,8 @@ for line_idx in 0..recording_state.line_count() {
 Replay uses the same unified pipeline as live recording, but sources events from the stored AHR file instead of live PTY/IPC input:
 
 ```rust
-// Terminal size is adjusted for UI elements (gutter width subtracted from recorded size)
-let effective_cols = recorded_cols - gutter_width;
-let mut recording_state = TerminalState::new(recorded_rows, effective_cols);
+// The terminal has the recorded size
+let mut recording_state = TerminalState::new(recorded_rows, recorded_cols);
 
 // Replay all events from AHR file through the same pipeline as recording
 // Events are processed in chronological order: TerminalState first, then viewer
@@ -680,7 +1273,7 @@ The core algorithm ensures that terminal output data and snapshots are received 
 2. Snapshot notifications arrive via IPC from external commands
 3. When snapshot received: drain all pending PTY data buffers first
 4. Process events in chronological order: TerminalState → AHR writer → viewer
-5. Viewer renders from TerminalState with correct colors and snapshot indicators
+5. Viewer renders from TerminalState with correct colors and moment positions
 
 **Replay flow**:
 
@@ -699,6 +1292,94 @@ This approach ensures that snapshot positioning reflects the actual terminal sta
 - **vt100 accuracy**: Terminal state reflects actual program output interpretation
 - **Snapshot timing**: Snapshots associated with the line active at capture time
 - **Unified pipeline**: Same events processed by recording, storage, and display components
+
+### 7.7 Line Numbering and the Scrollback Cap
+
+`TerminalState` keeps a bounded scrollback above the screen (1,000,000 lines in
+the live recorder). Once it is full, every new line drops the oldest one off
+the top, so the number of lines **held** stops growing while the session keeps
+producing output. Lines therefore have two numberings:
+
+- the **absolute** `LineIndex`, counting every line the session has output
+  since the terminal was created; it never shifts, and moments (§6.0.1) are
+  anchored to it;
+- the **in-memory** `InMemoryLineIndex`, counting from the oldest line still
+  held. An absolute index is the in-memory index plus the number of lines that
+  have dropped off the top; an absolute line older than the oldest held one has
+  no content.
+
+The frames a full-screen agent leaves in the frame scrollback (7.2, "Alternate
+screen") are lines above the screen too, and the same cap holds them together
+with the scrollback. Frames are captured only while the scrollback is empty, so
+every frame line is older than every scrollback line: frame lines come first in
+the absolute numbering, and when frame lines and scrollback together pass the
+cap the oldest frame lines are discarded first. They count among the lines
+that have dropped off the top, so only the oldest lines are ever discarded and
+no held line's absolute index shifts.
+
+A full reset (RIS, `ESC c`) clears the screen the agent sees, as it does on a
+terminal, but not what the recording holds. The lines above the screen and the
+screen's rows at the moment of the reset stay held at their absolute indices,
+the lines that had already dropped off the top stay counted, and the first line
+after the reset is numbered after the last line before it, so the absolute
+numbering keeps growing across any number of resets. The kept lines join the
+frame scrollback: the reset leaves the scrollback empty, so they are older than
+every line that follows, and they count toward the cap like any held line, the
+oldest discarded first. A moment recorded before a reset therefore finds its
+own line, or once the cap has discarded that line is reported as no longer
+held, as for any line past the cap. The screen's rows are kept as they stand,
+blank ones included, without the compaction a full-screen redraw's frame gets.
+A reset is recognised exactly where the terminal parser performs one: `ESC c`
+cut between two PTY reads is a reset, and so is `ESC c` after an `ESC` that
+ended a sequence or a string, while a `c` inside an OSC, DCS or APC string,
+ending another sequence (`CSI c`, `ESC # c`), or after `CAN`, `SUB` or an
+8-bit CSI is not. A frame the agent draws after a reset is captured as usual,
+whether or not it shares a PTY read with the reset. A reset also returns the
+terminal to its main screen, so a later leave of the alternate screen does not
+redraw the main screen saved before the reset. The modes the terminal parser
+tracks (the mouse tracking mode, bracketed paste, application cursor keys) are
+reset with it; the ones the recorder tracks itself (the mouse encodings, focus
+reporting, the cursor shape) keep their last setting.
+
+The SessionViewer works in the absolute numbering end to end: its scroll
+position, the window it renders, the moment it lands on and the click-to-open
+line map are all absolute, and only `TerminalState`
+converts to in-memory indices when it reads a line's content. The window may
+start no earlier than the oldest held line (`Home` lands there) and ends at the
+newest line. Selecting a moment whose line has dropped off the top lands the
+window on the oldest held line, with the instructions box at the bottom as
+for any moment; no branch-point line is drawn, because the line it would mark
+is gone. Such a jump never lands silently:
+the status row shows "this moment's output is no longer held; showing the
+oldest line kept" at its left edge, in the warning style of the relay notice
+and after it, separated by a middle dot, when both are up. The notice is
+transient, like the exit confirmation: the next key clears it, wherever
+that key goes (a viewer command, the instruction overlay and its `Esc`, or the
+agent), as does a wheel scroll; the next moment jump shows it again only if
+that moment has dropped off too. Reaching the cap therefore only discards the oldest lines: the
+viewer keeps following the agent's screen, scrolling and `End` keep working,
+and input that reaches the agent shows on screen for the life of the session.
+
+Replay for `branch-points` (3) follows the same rule: it replays the
+recording through a `TerminalState` with the live recorder's cap, walks the
+held lines in the absolute numbering, and prints each moment immediately
+before the line it was recorded at, so a moment recorded after the cap is
+printed next to its own line's text. A moment whose line has dropped off the
+top is not lost: it is printed before the oldest held line, ahead of every
+line, in recording order, and its `line` field in the JSON, Markdown and CSV
+output still reports the absolute line it was recorded at (1-based in
+Markdown and CSV).
+
+The follower recording RPCs (Session-Sharing M13) follow it too. They replay
+the recording with the live recorder's cap, and a moment's `terminalLine` in
+the `recording/moments` index and in a `recording/seek` response is its
+absolute line. The seek's `grid` holds the lines the replay still holds,
+oldest to newest, and its `firstLineIndex` is the absolute index of `grid[0]`:
+0 below the cap, the number of lines that have dropped off the top past it.
+Absolute line `n` is therefore `grid[n - firstLineIndex]`, and a moment whose
+`terminalLine` is below `firstLineIndex` has dropped off and is not in the
+grid. A response from a server that predates the field omits it, and a client
+reads that as 0.
 
 ---
 
@@ -755,6 +1436,20 @@ The recorder's confirmation process:
 - `Snapshot`
   - `snapshot_id`: uint64 - ID of the filesystem snapshot that was created
   - `label`: string (optional) - human-readable label for this snapshot
+- `DeepResearchCompleted` (appended after every earlier request, so their union
+  selectors are unchanged) - a deep-research run inside the recorded session
+  (`ah ask --deep-research`) produced a brief
+  ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) item 6, "Deep
+  research briefs")
+  - `provider`: tagged enum - the research provider
+  - `brief_id`: string - `hex(SHA256("ah-badge-brief-v1:" || brief))`; the
+    server answers an error, and the recorder never sees the request, unless it
+    is 64 lowercase hex characters
+  - `completed_at`: uint64 - Unix seconds at which the brief completed
+
+  The recorder appends a `SessionDeepResearchCompleted` session event under its
+  own session id to the `.ahr` file and forwards it to the daemon, then answers
+  success; a recording without a session id answers an error.
 
 **Response**
 

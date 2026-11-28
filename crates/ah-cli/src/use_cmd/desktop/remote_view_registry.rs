@@ -378,6 +378,12 @@ fn write_entry_file(path: &Path, contents: &str) -> Result<()> {
 /// Terminate detached host PIDs (SIGTERM, then SIGKILL) that this process does
 /// not own as children. Sentinel PIDs (`<= 1`) are skipped so we never signal
 /// init or a whole process group.
+///
+/// It only signals, never waits: a host this process started is owned by the
+/// reaper its provider's handle was handed to, and a `waitpid` here would race
+/// it; a host another process started is reaped by that process, or by `init`
+/// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+/// spawns").
 #[cfg(unix)]
 pub(crate) fn terminate_pids(pids: &[u32]) {
     let targets: Vec<u32> = pids.iter().copied().filter(|&pid| pid > 1).collect();
@@ -488,7 +494,7 @@ pub(crate) mod tests {
             format!(
                 "#!/bin/sh\n\
                  if [ \"$1\" = \"--get-id\" ]; then echo 199058877; exit 0; fi\n\
-                 env > {env}\n\
+                 env > {env}.part && mv {env}.part {env}\n\
                  i=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
                 env = dir.join("host.env").display(),
             ),
@@ -498,13 +504,23 @@ pub(crate) mod tests {
     }
 
     /// The environment [`write_env_recording_fake_host`]'s child recorded,
-    /// waiting up to two seconds for it: the host is spawned detached and
-    /// writes the file after `exec`, so it is not there the instant `start`
-    /// returns.
+    /// waiting for it: the host is spawned detached and writes the file after
+    /// `exec`, so it is not there the instant `start` returns.
+    ///
+    /// Two details are load-bearing, both learned from the sibling helper in
+    /// `rustdesk_provider.rs`. The dump is published by `mv` from a `.part`
+    /// file, because `env` writes ~58 KB through a fully buffered stdout and a
+    /// reader accepting the first non-empty content otherwise observes a
+    /// prefix -- which is exactly how that sibling failed on aarch64-darwin in
+    /// run 44031075022. And the deadline is 30s, not the 2s this used to give:
+    /// a 2s deadline is the documented cause of five failures of that same
+    /// family on the same leg, where the tests take ~0.5s each locally. A
+    /// longer deadline costs a responsive host nothing, since this returns as
+    /// soon as the file is there.
     #[cfg(unix)]
     pub(crate) fn fake_host_env(dir: &Path) -> String {
         let path = dir.join("host.env");
-        for _ in 0..100 {
+        for _ in 0..1500 {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if !text.is_empty() {
                     return text;
@@ -665,20 +681,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether a process *this* test process spawned has exited, waiting up to
-    /// two seconds for it to.
+    /// Whether a host *this* test process spawned and let go has exited and
+    /// been reaped, waiting up to two seconds for it to.
     ///
-    /// `kill(pid, 0)` is not usable for an own child: a terminated-but-unreaped
-    /// child is a zombie that `kill(pid, 0)` still reports as alive.
-    /// `waitpid(WNOHANG)` distinguishes the two, and reaps.
+    /// This never waits for the host itself: once `start_surface` lets a
+    /// provider go, the reaper its handle was handed to owns the host's pid,
+    /// and a `waitpid` here would race it (`specs/Auto-Daemonization.md` §
+    /// "Reaping what a long-lived process spawns"). `kill(pid, 0)` still
+    /// answers for an exited host that nothing reaped, which stays a zombie,
+    /// so this also fails when the reaping does.
     #[cfg(unix)]
     pub(crate) fn child_exited(pid: u32) -> bool {
         for _ in 0..100 {
-            let mut status: libc::c_int = 0;
-            // SAFETY: waitpid on a PID this process spawned; WNOHANG never blocks.
-            let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-            // A negative return is ECHILD — already reaped, so also gone.
-            if reaped == pid as libc::pid_t || reaped < 0 {
+            if !super::super::rustdesk_provider::pid_alive(pid) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

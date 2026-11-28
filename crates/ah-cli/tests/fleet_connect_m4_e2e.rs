@@ -15,7 +15,7 @@
 //! * `e2e_remote_tasks_disable_keeps_fleet_access` — turning the mode off drops
 //!   this machine's automatic enrollment while the platform session, credential
 //!   sync, the fleet view and another machine's reachability keep working.
-//! * `test_remote_tasks_does_not_touch_operator_rows` — an `ah enroll install`
+//! * `test_remote_tasks_does_not_touch_operator_rows` — an `ah login --bootstrap-token-file`
 //!   row on the same host stays connected and unmodified across both toggles.
 //! * `e2e_both_modes_off_preserves_every_local_feature` — with both modes off a
 //!   real agent session runs to completion through on-demand spawn, and no
@@ -88,9 +88,41 @@ fn acp_echo_scenario() -> PathBuf {
 /// and launchd read the real profile, not ours — so `_AH_TEST_HOME` is the
 /// sanctioned hook, and without it these tests would write into the developer's
 /// own `~/Library/LaunchAgents`.
+///
+/// The supervisor commands `ah server autostart` runs (`systemctl --user`,
+/// `loginctl`, `launchctl`) are record-only stand-ins first on `PATH`: the real
+/// ones would reload and start units in the developer's own user manager.
+/// What these tests verify is the artifact on disk and the daemon its argv and
+/// environment start, which they run themselves.
 fn user_command(user: &UserHost) -> Command {
+    let bin = user.home.join("supervisor-bin");
+    let calls = user.home.join("supervisor-calls.log");
+    for shim in ["systemctl", "loginctl", "launchctl"] {
+        let path = bin.join(shim);
+        if !path.exists() {
+            std::fs::create_dir_all(&bin).expect("create the supervisor shim directory");
+            ah_test_process_tree::write_executable(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '{shim} %s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                    calls.display()
+                ),
+            )
+            .expect("write a supervisor stand-in");
+        }
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut cmd = user.command();
-    cmd.env("_AH_TEST_HOME", &user.home);
+    // `XDG_CONFIG_HOME` under the test home, so an inherited value (the
+    // developer's) reaches neither the engine nor the daemons these tests
+    // start; the engine ignores it under `_AH_TEST_HOME` anyway.
+    cmd.env("_AH_TEST_HOME", &user.home)
+        .env("XDG_CONFIG_HOME", user.home.join(".config"))
+        .env("PATH", path);
     cmd
 }
 
@@ -381,7 +413,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
         log.context()
     );
 
-    // --- Status agrees, and disable removes it -----------------------------
+    // --- Status agrees, and disable turns the setting off -----------------
     let status_report = run_ah_json(
         &user,
         &["server", "autostart", "status", "--json"],
@@ -407,15 +439,24 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
         &["server", "autostart", "disable", "--json"],
         &mut log,
     )?;
+    // The startup service stays registered (product-owner decision of
+    // 2026-11-04); the setting it reads at login is what turned off.
     assert_eq!(
-        disabled["state"].as_str(),
-        Some("disabled"),
-        "disable must remove the registration; {}",
+        disabled["run_at_startup"].as_bool(),
+        Some(false),
+        "disable must turn the run-at-startup setting off; {}",
         log.context()
     );
-    assert!(
-        !documented.exists(),
-        "the artifact at {} must be gone; {}",
+    assert_eq!(
+        disabled["mode_status"]["enabled"].as_bool(),
+        Some(false),
+        "with the setting off the mode is not in effect; {}",
+        log.context()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&documented).ok().as_deref(),
+        Some(artifact.as_str()),
+        "the startup service at {} stays registered, byte for byte; {}",
         documented.display(),
         log.context()
     );
@@ -426,7 +467,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
 // Shared fixture: this machine, plus one other machine in the fleet
 // =============================================================================
 
-/// A second, real executor: a distinct `device_id`, an `ah enroll install` row,
+/// A second, real executor: a distinct `device_id`, an `ah login --bootstrap-token-file` row,
 /// and a real `ah server enrollment-agent` holding its QUIC connection.
 ///
 /// This is "another machine" as far as the fleet is concerned. It cannot be a
@@ -455,7 +496,7 @@ async fn enroll_other_machine(
     // The capability comes from the self-enroll route under a *different*
     // device id purely because that is the mint this harness can reach without
     // an administrator principal; what makes the row an operator row is that
-    // `ah enroll install` wrote it (§2.4.4), which is what reconciliation reads.
+    // `ah login --bootstrap-token-file` wrote it (§2.4.4), which is what reconciliation reads.
     let mint: Value = http
         .post(format!("{rest_base}/api/v1/executors/self-enroll"))
         .json(&json!({ "device_id": device_id, "device_name": name }))
@@ -478,17 +519,16 @@ async fn enroll_other_machine(
     let enroll_sock = root.join(format!("{name}.sock"));
     std::fs::create_dir_all(&enroll_state).context("create the shared enrollment state dir")?;
     let install = Command::new(ah_bin())
-        .arg("enroll")
+        .arg("login")
         .arg("--state-dir")
         .arg(&enroll_state)
         .arg("--control-socket")
         .arg(&enroll_sock)
-        .arg("install")
-        .arg("--remote-server")
+        .arg("--server")
         .arg(rest_base)
         .arg("--fleet-url")
         .arg(fleet_url)
-        .arg("--name")
+        .arg("--enrollment")
         .arg(name)
         .arg("--identity-provider")
         .arg("spiffe")
@@ -500,10 +540,10 @@ async fn enroll_other_machine(
         .stdout(log.stdio()?)
         .stderr(log.stdio()?)
         .status()
-        .context("run ah enroll install")?;
+        .context("run ah login --bootstrap-token-file")?;
     anyhow::ensure!(
         install.success(),
-        "ah enroll install must succeed; {}",
+        "ah login --bootstrap-token-file must succeed; {}",
         log.context()
     );
 
@@ -763,17 +803,17 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
         log.context()
     );
 
-    // 4. `ah enroll status` still reports the fleet from this machine.
-    let status = run_ah(&user, &["enroll", "status"], &mut log)?;
+    // 4. `ah login status` still reports the fleet from this machine.
+    let status = run_ah(&user, &["login", "status"], &mut log)?;
     assert!(
         status.status.success(),
-        "ah enroll status must still work; {}",
+        "ah login status must still work; {}",
         log.context()
     );
     let rendered = String::from_utf8_lossy(&status.stdout).to_string();
     assert!(
         rendered.contains(&other.name),
-        "ah enroll status must still name the other machine; output={rendered}; {}",
+        "ah login status must still name the other machine; output={rendered}; {}",
         log.context()
     );
 
@@ -874,7 +914,7 @@ fn read_access_token(session_path: &Path) -> Option<String> {
 // test_remote_tasks_does_not_touch_operator_rows
 // =============================================================================
 
-/// Toggling remote-tasks off and on leaves an `ah enroll install` row on the
+/// Toggling remote-tasks off and on leaves an `ah login --bootstrap-token-file` row on the
 /// same host connected and unmodified throughout.
 ///
 /// "Unmodified" is asserted field-by-field against a snapshot of the row, and
@@ -937,7 +977,7 @@ async fn test_remote_tasks_does_not_touch_operator_rows() -> Result<()> {
     assert_eq!(
         before_row.source,
         EnrollmentSource::Operator,
-        "`ah enroll install` writes an operator row; {}",
+        "`ah login --bootstrap-token-file` writes an operator row; {}",
         log.context()
     );
 
@@ -1054,8 +1094,8 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
         &mut log,
     )?;
     assert_eq!(
-        autostart["state"].as_str(),
-        Some("disabled"),
+        autostart["run_at_startup"].as_bool(),
+        Some(false),
         "autostart must be off; {}",
         log.context()
     );
@@ -1070,9 +1110,13 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
         "remote tasks must be off; {}",
         log.context()
     );
-    assert!(
-        !documented_registration_path(&user).exists(),
-        "no login registration may exist with autostart off; {}",
+    // Off is the setting, not the absence of the startup service: the service
+    // stays registered and exits at login without starting a daemon
+    // (autostart_beside_running_daemon_e2e covers what it does).
+    assert_eq!(
+        autostart["mode_status"]["enabled"].as_bool(),
+        Some(false),
+        "with autostart off the mode is not in effect; {}",
         log.context()
     );
     assert!(
@@ -1163,9 +1207,12 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
         &mut log,
     )?;
     assert_eq!(
-        autostart_status["state"].as_str(),
-        Some("disabled"),
-        "autostart must report a plain `disabled`, not an error state; {}",
+        (
+            autostart_status["run_at_startup"].as_bool(),
+            autostart_status["mode_status"]["enabled"].as_bool()
+        ),
+        (Some(false), Some(false)),
+        "autostart must report a plain off, not an error state; {}",
         log.context()
     );
     assert_eq!(
@@ -1209,7 +1256,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
             "remote-tasks status",
             vec!["server", "remote-tasks", "status"],
         ),
-        ("enroll list", vec!["enroll", "list"]),
+        ("login list", vec!["login", "list"]),
         ("session list", vec!["session", "list"]),
     ] {
         let output = run_ah(&user, &args, &mut log)?;
@@ -1252,11 +1299,10 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
 
 /// Record the user's intent in the profile `AH_HOME` points at.
 ///
-/// `daemon.autostart` is the key the daemon-start self-heal consults, and M4
-/// deliberately never writes it (`ah server autostart` writes the registration,
-/// because the supervisor's own registration is that mode's source of truth).
-/// M5's onboarding step is what writes it in production, so a test that wants
-/// the daemon-start path has to stand in for onboarding here. Written as TOML
+/// `daemon.autostart` is the run-at-startup setting the daemon-start self-heal
+/// consults. `ah server autostart enable` writes it too; the test records it
+/// up front, standing in for onboarding, so that the precondition is a fact of
+/// the fixture rather than a side effect of the command under test. Written as TOML
 /// rather than through `ah config set`, which renders every value as a string —
 /// `autostart = "true"` is not a boolean and the gate would read it as "not
 /// asked for", which is exactly the reading

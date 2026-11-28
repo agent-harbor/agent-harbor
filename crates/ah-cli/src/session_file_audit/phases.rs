@@ -203,7 +203,8 @@ pub(crate) fn store_session_id(
             .map(str::to_string)
     };
     match agent {
-        SessionFileAgent::Grok => directory(),
+        // `<session-uuid>/chat_history.jsonl`, `<session-uuid>/session.jsonl`.
+        SessionFileAgent::Grok | SessionFileAgent::Muse => directory(),
         _ => None,
     }
 }

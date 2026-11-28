@@ -14,8 +14,8 @@ Top-level `ah` subcommands relevant to agent-driven work:
 - `ah implement` — execute a `.milestones.org` file end-to-end.
 - `ah review` — run code-review agents over a diff.
 - `ah branch` — create / enter / list / delete filesystem branches.
-- `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah opencode` — launch a
-  coding agent with AHR session recording enabled.
+- `ah claude`, `ah codex`, `ah goose`, `ah grok`, `ah muse`, `ah opencode` —
+  launch a coding agent with AHR session recording enabled.
 - `ah tui` — open the dashboard TUI.
 
 # Using Agent Harbor agentically
@@ -116,10 +116,44 @@ have been failing, run just that test on `origin/agents` with
   guest isolation for a known reason.
 - Lint the codebase with `just lint-rust`. Don't disable lints just to
   make the linter happy. ALWAYS try to fix the code first.
+- Clippy runs at three scopes. The pre-commit `clippy` hook lints only the
+  workspace packages the staged paths belong to, plus every package that
+  compiles them through `#[path]`/`include!`, plus every workspace package
+  that depends on those (`scripts/hooks/clippy-scope.py`). It lints the whole
+  workspace instead when a staged path affects every crate (the root
+  `Cargo.toml`, `.cargo/config*`, `clippy.toml`, `rust-toolchain*`,
+  `scripts/rustc-workspace-wrapper.sh`, the selector itself) or is a Rust
+  source no package owns. A staged `Cargo.lock` selects only the members whose
+  locked dependency graph reaches an entry the commit adds, removes or changes
+  (plus their dependents), and the whole workspace when that diff cannot be
+  computed (no `HEAD` lock, a lock the index does not change or the working
+  tree holds differently, a parse error, a lock `version` change, a changed
+  entry no member reaches). A source of a crate outside the workspace
+  (`vendor/`, patched in by path) selects the members whose locked graph
+  reaches it, and nothing when no member compiles it. A selection of half the
+  members clippy lints or more lints the whole workspace. The pre-push `clippy-workspace`
+  hook and CI lint the whole workspace, so a green commit can still be refused
+  at push; fix the lint, do not skip the hook. A push that changes no file a
+  crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
+  its build script reads) lints nothing; one that changes only non-Rust
+  files crates compile lints those crates and their dependents, and one that
+  changes `.pre-commit-config.yaml` or a script the clippy entry runs lints
+  the whole workspace. A push retried after losing the
+  race reuses the earlier pass (`scripts/hooks/clippy-push-gate.py`): the same
+  tree lints nothing, and a merge or rebase onto the new remote tip without
+  hand edits lints only the crates the incoming change reaches. Details:
+  `docs/contributors/how-to-fix-pre-commit-issues.md`.
+  Both hooks run cargo without the command-trace shim in `LD_PRELOAD` or
+  `DYLD_INSERT_LIBRARIES`, a stopgap against a cargo that hangs under the
+  0.6.16 shim, until the fleet pin carries 6b0c64351b and 27b83fd013.
 - Once tests and lints pass, run the single cross-platform hook configuration
   inside the development environment (`repro exec -- prek run --files ...` on
   Windows), including every changed and untracked file in the explicit list.
   This checkout does not currently define a `just prek-changed` recipe.
+- When you rebase a branch or merge `origin/agents` into it, follow
+  `docs/contributors/how-to-rebase-branches-and-resolve-conflicts.md`; in
+  particular re-sync the `platform` submodule afterwards, or `cargo --locked`
+  and the pre-push gate refuse the tree.
 
 ## 🧪 Testing Tips
 

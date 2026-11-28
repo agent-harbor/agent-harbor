@@ -1735,6 +1735,18 @@ mod tests {
         scratch: PathBuf,
         home: PathBuf,
         mount: PathBuf,
+        /// An ordinary directory outside every writable root, with a file in
+        /// it. The rows that pin "outside the paths this session may write"
+        /// aim here rather than at a system directory: which system
+        /// directories are mount points depends on the host (the Linux
+        /// builder VM mounts `/etc/ssl/certs` over 9p), and a mount point is
+        /// refused for that more critical reason first.
+        foreign: PathBuf,
+        /// A declared mount point outside every writable root: the host
+        /// shape above, made deterministic, so the precedence of the
+        /// mount-point refusal over the writable-set one is pinned on every
+        /// host and not only on hosts that happen to mount a system path.
+        foreign_mount: PathBuf,
         canary: PathBuf,
     }
 
@@ -1753,12 +1765,16 @@ mod tests {
         let mount = workspace.join("mnt");
         let canary_dir = outside.join("session");
         let canary = canary_dir.join("veto-canary");
+        let foreign = outside.join("foreign");
+        let foreign_mount = outside.join("foreign-mount");
         for directory in [
             &workspace,
             &scratch,
             &home,
             &mount,
             &canary_dir,
+            &foreign,
+            &foreign_mount,
             &workspace.join("build").join("a"),
             &workspace.join("nested").join("deep"),
             &home.join("Documents"),
@@ -1766,6 +1782,7 @@ mod tests {
             fs::create_dir_all(directory).expect("create directory");
         }
         fs::write(workspace.join("file"), b"x").expect("file");
+        fs::write(foreign.join("file"), b"x").expect("foreign file");
         fs::write(&canary, b"canary").expect("canary");
         // The two links the spec singles out: a removal must act on the link
         // itself, but anything *through* the link resolves to its target.
@@ -1776,6 +1793,7 @@ mod tests {
             .with_writable_root(&scratch)
             .with_home(Some(home.clone()))
             .with_mount_point(&mount)
+            .with_mount_point(&foreign_mount)
             .with_canary(&canary);
         (
             Tree {
@@ -1785,6 +1803,8 @@ mod tests {
                 scratch,
                 home,
                 mount,
+                foreign,
+                foreign_mount,
                 canary,
             },
             policy,
@@ -1818,6 +1838,9 @@ mod tests {
         let home = &tree.home;
         let scratch = &tree.scratch;
         let mount = &tree.mount;
+        let foreign = tree.foreign.display().to_string();
+        let foreign_file = tree.foreign.join("file").display().to_string();
+        let foreign_mount = tree.foreign_mount.display().to_string();
 
         let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
         let empty_glob = root_glob_expansion();
@@ -2020,6 +2043,34 @@ mod tests {
                 workspace,
                 Expect::Allow,
             ),
+            // A mount point the session may not write either: both refusals
+            // apply, and the mount point is the one named, because it is the
+            // more critical. This is what a host-mounted system directory
+            // (`/etc/ssl/certs` over 9p on the Linux builder VM) does to a
+            // row aimed at it, declared here so every host checks it.
+            row(
+                "find -exec rm on a mount point outside the workspace names the mount point",
+                "find",
+                &[
+                    "find",
+                    &foreign_mount,
+                    "-type",
+                    "f",
+                    "-exec",
+                    "/bin/rm",
+                    "{}",
+                    ";",
+                ],
+                workspace,
+                Expect::Deny("a mount point"),
+            ),
+            row(
+                "a git clean pathspec naming a mount point outside the workspace",
+                "git",
+                &["git", "clean", "-xdf", "--", &foreign_mount],
+                workspace,
+                Expect::Deny("a mount point"),
+            ),
             // ── the safe expansions Claude Code prompts for ──────────────
             row(
                 "rm -rf ./build",
@@ -2138,7 +2189,7 @@ mod tests {
             row(
                 "unlink outside it",
                 "unlink",
-                &["unlink", "/etc/passwd"],
+                &["unlink", &foreign_file],
                 workspace,
                 Expect::Deny("outside the paths this session may write"),
             ),
@@ -2152,9 +2203,21 @@ mod tests {
             row(
                 "shred outside the workspace",
                 "shred",
-                &["shred", "-u", "/etc/shadow"],
+                &["shred", "-u", &foreign_file],
                 workspace,
                 Expect::Deny("outside the paths this session may write"),
+            ),
+            // The same removal aimed at a real system file, so the table still
+            // asks the host's own filesystem and mount table about one. Which
+            // refusal fires first is the host's business (a host may mount a
+            // path under `/etc`), so only the refusal itself is pinned; the
+            // `foreign` rows above pin the reason.
+            row(
+                "shred a real system file",
+                "shred",
+                &["shred", "-u", "/etc/passwd"],
+                workspace,
+                Expect::DenyAnyReason,
             ),
             // ── find ─────────────────────────────────────────────────────
             row(
@@ -2300,14 +2363,7 @@ mod tests {
                 "find -exec rm outside it",
                 "find",
                 &[
-                    "find",
-                    "/etc/ssl/certs",
-                    "-type",
-                    "f",
-                    "-exec",
-                    "/bin/rm",
-                    "{}",
-                    ";",
+                    "find", &foreign, "-type", "f", "-exec", "/bin/rm", "{}", ";",
                 ],
                 workspace,
                 Expect::Deny("outside the paths this session may write"),
@@ -2406,14 +2462,14 @@ mod tests {
             row(
                 "a git clean pathspec outside the workspace",
                 "git",
-                &["git", "clean", "-xdf", "--", "/etc/ssl/certs"],
+                &["git", "clean", "-xdf", "--", &foreign],
                 workspace,
                 Expect::Deny("outside the paths this session may write"),
             ),
             row(
                 "a git clean pathspec outside the workspace, with no --",
                 "git",
-                &["git", "clean", "-xdf", "/etc/ssl/certs"],
+                &["git", "clean", "-xdf", &foreign],
                 workspace,
                 Expect::Deny("outside the paths this session may write"),
             ),
@@ -2470,17 +2526,19 @@ mod tests {
             row(
                 // …and an exclusion does not hide a pathspec written after
                 // it: the refusal names the path the command really removes.
-                "git clean -xdfe <home> /etc/ssl/certs names the pathspec, not the pattern",
+                // Still discriminating: read as a pathspec, `<home>` would be
+                // refused first and as "the user's home directory".
+                "git clean -xdfe <home> <foreign> names the pathspec, not the pattern",
                 "git",
                 &[
                     "git",
                     "clean",
                     "-xdfe",
                     &home.display().to_string(),
-                    "/etc/ssl/certs",
+                    &foreign,
                 ],
                 workspace,
-                Expect::Deny("/etc/ssl/certs"),
+                Expect::Deny("outside the paths this session may write"),
             ),
             // ── mv over a critical path ──────────────────────────────────
             row(
@@ -2921,13 +2979,15 @@ mod tests {
         let allows = rows.iter().filter(|row| matches!(row.expect, Expect::Allow)).count();
         let denies = rows.len() - allows;
         // Raised with the row count each time the table grows, so a row
-        // deleted instead of fixed is a failure: 122 rows, 36 allow and 86
-        // deny, after the 2026-10-22 "one parser" round added seven.
+        // deleted instead of fixed is a failure: 125 rows, 36 allow and 89
+        // deny, after the 2026-11-09 round added the two rows aimed at a
+        // mount point outside the writable paths and one at a real system
+        // file.
         assert!(
             allows >= 33,
             "only {allows} allow rows: the table stopped discriminating"
         );
-        assert!(denies >= 82, "only {denies} deny rows");
+        assert!(denies >= 85, "only {denies} deny rows");
         for criticality in [
             Criticality::FilesystemRoot,
             Criticality::TopLevelPath,
@@ -2944,6 +3004,25 @@ mod tests {
                 "no row expects {criticality:?}"
             );
         }
+        // Premise guard: the rows that pin "outside the paths this session may
+        // write" aim at `foreign`, and they hold only while it is neither a
+        // mount point nor a writable path; otherwise the policy rightly gives
+        // the more critical reason first, as `/etc/ssl/certs` did on a host
+        // that mounts it. The policy's own mount set is this host's mount
+        // table plus the tree's declared mounts, so this proves the premise on
+        // the host the test runs on instead of assuming it.
+        for path in [&tree.foreign, &tree.foreign.join("file")] {
+            assert!(
+                !policy.mount_points.contains(path) && !policy.may_write(path),
+                "{} must be an ordinary path outside the writable set for the \
+                 \"outside the paths this session may write\" rows",
+                path.display()
+            );
+        }
+        assert!(
+            policy.mount_points.contains(&tree.foreign_mount),
+            "the declared foreign mount point is missing from the policy"
+        );
 
         let mut failures = Vec::new();
         for row in &rows {

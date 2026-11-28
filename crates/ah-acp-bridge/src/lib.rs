@@ -117,6 +117,18 @@ pub fn session_event_to_notification(
                 evt.is_session_tied,
             ))
         }
+        ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
+            "[llm_usage] {} {} ({})",
+            bytes_to_string(&evt.model),
+            bytes_to_string(&evt.role),
+            evt.usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| format!(
+                    "{input_tokens}/{output_tokens} tokens"
+                ))
+                .unwrap_or_else(|| "tokens unavailable".to_string()),
+        )),
         ApiSessionEvent::ContextFiles(evt) => agent_chunk(&format!(
             "[context] {}: {} files",
             bytes_to_string(&evt.kind),
@@ -213,6 +225,65 @@ pub fn session_event_to_notification(
             evt.from,
             evt.to,
             bytes_to_string(&evt.by)
+        )),
+        ApiSessionEvent::LlmTraffic(evt) => agent_chunk(&format!(
+            "[llm traffic] {} {} chunk {}/{}",
+            bytes_to_string(&evt.exchange_id),
+            bytes_to_string(&evt.part),
+            evt.chunk_index + 1,
+            evt.chunk_count
+        )),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => agent_chunk(&format!(
+            "[llm traffic cap reached] {} of {} bytes captured",
+            evt.captured_bytes, evt.max_bytes
+        )),
+        ApiSessionEvent::ProxySilence(evt) => agent_chunk(&format!(
+            "[session silence {}] {} after {} ms",
+            bytes_to_string(&evt.state),
+            bytes_to_string(&evt.class),
+            evt.silent_ms
+        )),
+        ApiSessionEvent::SessionAwaitingInputKind(evt) => {
+            agent_chunk(&format!("[awaiting input] {:?}", evt.kind))
+        }
+        ApiSessionEvent::SessionActivityObservation(evt) => agent_chunk(&format!(
+            "[{}] {}",
+            bytes_to_string(&evt.name),
+            bytes_to_string(&evt.payload)
+        )),
+        // Badge attribution facts: counts only, never names or fingerprints.
+        ApiSessionEvent::SessionGitCommitAttributed(evt) => agent_chunk(&format!(
+            "[commit attributed] +{} / -{} lines",
+            evt.lines_added, evt.lines_removed
+        )),
+        ApiSessionEvent::SessionGitCommitPatchId(evt) => agent_chunk(&format!(
+            "[commit patch id] {}",
+            bytes_to_string(&evt.commit_sha)
+        )),
+        ApiSessionEvent::AgentCacheReport(evt) => agent_chunk(&format!(
+            "[agent cache report] warm={} expires_at={:?}",
+            evt.warm, evt.expires_at
+        )),
+        ApiSessionEvent::SessionPullRequestAttributed(evt) => agent_chunk(&format!(
+            "[pull request attributed] {} #{} {}",
+            evt.forge_kind.as_str(),
+            evt.pr_number,
+            evt.state.as_str()
+        )),
+        ApiSessionEvent::SessionRepoInventorySample(evt) => agent_chunk(&format!(
+            "[repository inventory] {} code lines, {} doc lines, {}",
+            evt.tracked_code_loc,
+            evt.tracked_doc_loc,
+            evt.test_count_label()
+        )),
+        ApiSessionEvent::SessionDeepResearchCompleted(evt) => agent_chunk(&format!(
+            "[deep research completed] {}",
+            evt.provider.as_str()
+        )),
+        ApiSessionEvent::InvestigationVerdict(evt) => agent_chunk(&format!(
+            "[silence investigation] {} {}",
+            bytes_to_string(&evt.verdict),
+            bytes_to_string(&evt.mechanism)
         )),
     };
 
@@ -1156,6 +1227,16 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "isSessionTied": evt.is_session_tied,
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::LlmUsage(evt) => json!({
+            "type": "llm_usage",
+            "requestId": bytes_to_string(&evt.request_id),
+            "role": bytes_to_string(&evt.role),
+            "model": bytes_to_string(&evt.model),
+            "usage": evt.usage.as_ref(),
+            "estimated": evt.estimated,
+            "source": bytes_to_string(&evt.source),
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::ContextFiles(evt) => json!({
             "type": "context_files",
             "kind": bytes_to_string(&evt.kind),
@@ -1269,6 +1350,64 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "text": bytes_to_string(&evt.text),
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::SessionAwaitingInputKind(evt) => json!({
+            "type": "session_awaiting_input_kind",
+            "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionActivityObservation(evt) => json!({
+            "type": "session_activity_observation",
+            "name": bytes_to_string(&evt.name),
+            "payload": bytes_to_string(&evt.payload),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionGitCommitAttributed(evt) => json!({
+            "type": "session_git_commit_attributed",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "lines_added": evt.lines_added,
+            "lines_removed": evt.lines_removed,
+            "doc_lines_delta": evt.doc_lines_delta,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionGitCommitPatchId(evt) => json!({
+            "type": "session_git_commit_patch_id",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AgentCacheReport(evt) => json!({
+            "type": "agent_cache_report",
+            "warm": evt.warm,
+            "ttl_secs": evt.ttl_secs,
+            "expires_at": evt.expires_at,
+            "recache_tokens_if_cold": evt.recache_tokens_if_cold,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionPullRequestAttributed(evt) => json!({
+            "type": "session_pull_request_attributed",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "forge_kind": evt.forge_kind,
+            "pr_number": evt.pr_number,
+            "state": evt.state,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionRepoInventorySample(evt) => json!({
+            "type": "session_repo_inventory_sample",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "tracked_code_loc": evt.tracked_code_loc,
+            "tracked_doc_loc": evt.tracked_doc_loc,
+            "tracked_test_count": evt.tracked_test_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionDeepResearchCompleted(evt) => json!({
+            "type": "session_deep_research_completed",
+            "provider": evt.provider,
+            "brief_id": bytes_to_string(&evt.brief_id),
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::LoginRequired(evt) => json!({
             "type": "login_required",
             "request": bytes_to_string(&evt.request),
@@ -1287,6 +1426,34 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "from": evt.from,
             "to": evt.to,
             "by": bytes_to_string(&evt.by),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTraffic(evt) => json!({
+            "type": "llm_traffic",
+            "exchangeId": bytes_to_string(&evt.exchange_id),
+            "part": bytes_to_string(&evt.part),
+            "chunkIndex": evt.chunk_index,
+            "chunkCount": evt.chunk_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => json!({
+            "type": "llm_traffic_cap_reached",
+            "capturedBytes": evt.captured_bytes,
+            "maxBytes": evt.max_bytes,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxySilence(evt) => json!({
+            "type": "proxy_silence",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "state": bytes_to_string(&evt.state),
+            "class": bytes_to_string(&evt.class),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::InvestigationVerdict(evt) => json!({
+            "type": "investigation_verdict",
+            "incidentId": bytes_to_string(&evt.incident_id),
+            "verdict": bytes_to_string(&evt.verdict),
+            "mechanism": bytes_to_string(&evt.mechanism),
             "timestamp": evt.timestamp,
         }),
     }

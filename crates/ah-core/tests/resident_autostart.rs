@@ -74,6 +74,10 @@ struct FakeSupervisor {
     systemd_is_enabled: Mutex<Option<String>>,
     /// Labels `launchctl print-disabled` reports as disabled.
     launchd_disabled: Mutex<Vec<String>>,
+    /// What `systemctl --user show <unit> --property=…` answers, if anything.
+    systemd_show: Mutex<Option<String>>,
+    /// What `launchctl print gui/<uid>/<label>` answers, if anything.
+    launchd_print: Mutex<Option<String>>,
 }
 
 impl FakeSupervisor {
@@ -143,6 +147,18 @@ impl CommandRunner for FakeSupervisor {
             ("systemctl", ["--user", "is-enabled", _]) => {
                 match self.systemd_is_enabled.lock().expect("is-enabled").clone() {
                     Some(answer) => ok(format!("{answer}\n")),
+                    None => failed(),
+                }
+            }
+            ("systemctl", ["--user", "show", _, _]) => {
+                match self.systemd_show.lock().expect("show").clone() {
+                    Some(answer) => ok(answer),
+                    None => failed(),
+                }
+            }
+            ("launchctl", ["print", _]) => {
+                match self.launchd_print.lock().expect("print").clone() {
+                    Some(answer) => ok(answer),
                     None => failed(),
                 }
             }
@@ -1070,4 +1086,661 @@ fn rendered_systemd_unit_documents_a_live_repository() {
             log.hint()
         );
     }
+}
+
+/// The unit carries the spec's success exit statuses as one `SuccessExitStatus=`
+/// line in `[Service]`, and none when there are none; a unit written without
+/// the statuses the build declares reads stale, so the daemon's self-heal
+/// rewrites it.
+///
+/// The daemon's unit lists the status of a daemon start that found a running
+/// daemon; a unit without it restarts in a loop beside that daemon
+/// (Auto-Daemonization.md § "Toggling afterwards"). systemd.service(5)
+/// `SuccessExitStatus=`: a space-separated list, read by `Restart=on-failure`.
+#[test]
+fn test_systemd_unit_success_exit_statuses_render_and_count_for_staleness() {
+    use ah_core::resident::autostart::{
+        parse_linux_unit_success_exit_statuses, render_linux_systemd_unit,
+    };
+
+    let mut log =
+        TestLog::create("test_systemd_unit_success_exit_statuses_render_and_count_for_staleness");
+    let fixture = Fixture::new();
+    let plain = fixture.spec();
+    let with_statuses = fixture.spec().with_success_exit_statuses([3, 75]);
+
+    let unit = render_linux_systemd_unit(&plain).expect("render unit");
+    log.record(format!("--- without statuses ---\n{unit}"));
+    assert!(
+        !unit.contains("SuccessExitStatus="),
+        "a spec without success statuses writes no SuccessExitStatus= line; {}",
+        log.hint()
+    );
+
+    let unit = render_linux_systemd_unit(&with_statuses).expect("render unit");
+    log.record(format!("--- with statuses ---\n{unit}"));
+    let service = unit
+        .split("[Service]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Service] section");
+    assert!(
+        service.lines().any(|line| line == "SuccessExitStatus=3 75"),
+        "the statuses are one space-separated SuccessExitStatus= line in [Service]; {}",
+        log.hint()
+    );
+    assert_eq!(parse_linux_unit_success_exit_statuses(&unit), vec![3, 75]);
+
+    // Staleness: a unit an earlier build wrote without the statuses.
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    engine.enable(&plain).expect("enable the earlier unit");
+    let status = engine.status(&with_statuses);
+    log.record(format!("status of the earlier unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a unit without the declared success statuses must read stale; {}",
+        log.hint()
+    );
+    engine.enable(&with_statuses).expect("rewrite the unit");
+    let status = engine.status(&with_statuses);
+    log.record(format!("status after the rewrite: {status:?}"));
+    assert!(
+        !status.stale,
+        "the rewritten unit matches the spec; {}",
+        log.hint()
+    );
+}
+
+// =============================================================================
+// The per-user startup service, installed by an installer
+// =============================================================================
+
+/// A startup-service registration an installer owns is reported as theirs and
+/// is never rewritten or removed by `enable` / `disable` (Packaging.md
+/// §"Installed Services vs. Activated Modes"; Auto-Daemonization.md §"Toggling
+/// afterwards"; product-owner decision of 2026-11-04).
+///
+/// Three ways an installer's unit is recognised, each its own case: the
+/// `AH_STARTUP_SERVICE_MANAGER` marker in the unit (Home Manager, NixOS,
+/// nix-darwin all set it); a symlink in the user's unit directory (Home
+/// Manager links into the Nix store, so writing through it would fail or
+/// worse); a unit found only in a system-wide user-unit directory (the NixOS
+/// module's `/etc/systemd/user`). The artifact bytes must survive both verbs.
+#[test]
+fn test_installer_managed_startup_service_is_reported_and_left_alone() {
+    use ah_core::resident::autostart::{
+        AutostartAction, STARTUP_SERVICE_MANAGER_ENV, render_linux_systemd_unit,
+        render_macos_launchd_plist,
+    };
+    let mut log =
+        TestLog::create("test_installer_managed_startup_service_is_reported_and_left_alone");
+
+    #[derive(Debug, Clone, Copy)]
+    enum Case {
+        LinuxMarker,
+        // The fixture is a Unix symlink (`std::os::unix::fs::symlink`); on
+        // Windows a symlink needs a privilege a test host may lack, and the
+        // case it stands for (Home Manager linking a unit into the Nix store)
+        // exists only on Unix. The other three cases run everywhere.
+        #[cfg(unix)]
+        LinuxSymlink,
+        LinuxSystemDir,
+        MacosMarker,
+    }
+
+    for case in [
+        Case::LinuxMarker,
+        #[cfg(unix)]
+        Case::LinuxSymlink,
+        Case::LinuxSystemDir,
+        Case::MacosMarker,
+    ] {
+        let fixture = Fixture::new();
+        let system_dir = fixture.root.join("etc-systemd-user");
+        let paths = fixture.paths.clone().with_linux_system_unit_dirs(vec![system_dir.clone()]);
+        // What the installer wrote: a different program and environment, so
+        // that AH's own spec would call it stale if it were AH's.
+        let installer_spec = |manager: Option<&str>| {
+            let mut environment = vec![("AH_BIN".to_owned(), "/nix/store/x-ah/bin/ah".to_owned())];
+            if let Some(manager) = manager {
+                environment.push((STARTUP_SERVICE_MANAGER_ENV.to_owned(), manager.to_owned()));
+            }
+            AutostartSpec::new(DAEMON_APP, "/nix/store/x-ah/bin/ah")
+                .with_args(["server", "start", "--no-access-point-loop", "--at-startup"])
+                .with_environment(environment)
+                .with_success_exit_statuses([3])
+        };
+        let (platform, artifact_path, artifact, expected_manager) = match case {
+            Case::LinuxMarker => {
+                let path = paths.linux_unit_path(&DAEMON_APP);
+                let unit = render_linux_systemd_unit(&installer_spec(Some("home-manager")))
+                    .expect("render");
+                fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                fs::write(&path, &unit).expect("write unit");
+                (
+                    AutostartPlatform::Linux,
+                    path,
+                    unit,
+                    "home-manager".to_owned(),
+                )
+            }
+            #[cfg(unix)]
+            Case::LinuxSymlink => {
+                let store = fixture.root.join("store").join(DAEMON_APP.systemd_unit_name);
+                let unit = render_linux_systemd_unit(&installer_spec(None)).expect("render");
+                fs::create_dir_all(store.parent().expect("parent")).expect("mkdir");
+                fs::write(&store, &unit).expect("write store unit");
+                let path = paths.linux_unit_path(&DAEMON_APP);
+                fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                std::os::unix::fs::symlink(&store, &path).expect("symlink unit");
+                (AutostartPlatform::Linux, path, unit, "symlink".to_owned())
+            }
+            Case::LinuxSystemDir => {
+                let path = system_dir.join(DAEMON_APP.systemd_unit_name);
+                let unit = render_linux_systemd_unit(&installer_spec(None)).expect("render");
+                fs::create_dir_all(&system_dir).expect("mkdir");
+                fs::write(&path, &unit).expect("write system unit");
+                (
+                    AutostartPlatform::Linux,
+                    path,
+                    unit,
+                    system_dir.display().to_string(),
+                )
+            }
+            Case::MacosMarker => {
+                let path = paths.macos_plist_path(&DAEMON_APP);
+                let plist = render_macos_launchd_plist(&installer_spec(Some("nix-darwin")))
+                    .expect("render");
+                fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+                fs::write(&path, &plist).expect("write plist");
+                (
+                    AutostartPlatform::Macos,
+                    path,
+                    plist,
+                    "nix-darwin".to_owned(),
+                )
+            }
+        };
+        let runner = FakeSupervisor::default().with_linger(false);
+        *runner.systemd_is_enabled.lock().expect("is-enabled") = Some("enabled".to_owned());
+        let engine =
+            AutostartEngine::new(platform, paths.clone(), DAEMON_APP, &runner).with_uid(501);
+
+        let status = engine.status(&fixture.spec());
+        log.record(format!("{case:?}: status {status:?}"));
+        let manager = status.managed_by.clone().unwrap_or_default();
+        assert!(
+            manager.contains(&expected_manager),
+            "{case:?}: the registration must name its installer ({expected_manager}), got \
+             {manager:?}; {}",
+            log.hint()
+        );
+        assert_eq!(
+            status.registration.as_deref().map(PathBuf::from),
+            Some(artifact_path.clone()),
+            "{case:?}: status reports where the installer put it; {}",
+            log.hint()
+        );
+        assert_eq!(
+            status.state,
+            AutostartState::Enabled,
+            "{case:?}; {}",
+            log.hint()
+        );
+        assert!(
+            !status.stale,
+            "{case:?}: an installer's registration is never stale for AH to rewrite; {}",
+            log.hint()
+        );
+
+        let enabled = engine.enable(&fixture.spec()).expect("enable");
+        assert_eq!(
+            enabled.action,
+            AutostartAction::ManagedElsewhere,
+            "{case:?}; {}",
+            log.hint()
+        );
+        let disabled = engine.disable(&fixture.spec()).expect("disable");
+        assert_eq!(
+            disabled.action,
+            AutostartAction::ManagedElsewhere,
+            "{case:?}; {}",
+            log.hint()
+        );
+        assert_eq!(
+            fs::read_to_string(&artifact_path).ok().as_deref(),
+            Some(artifact.as_str()),
+            "{case:?}: neither verb may rewrite or remove the installer's artifact; {}",
+            log.hint()
+        );
+        if matches!(case, Case::LinuxSystemDir) {
+            assert!(
+                !paths.linux_unit_path(&DAEMON_APP).exists(),
+                "a user unit of the same name would shadow the installer's; {}",
+                log.hint()
+            );
+        }
+        log.record(format!("{case:?}: commands {:?}", runner.recorded()));
+    }
+}
+
+/// `enable` with `start_now` off registers for the next login and does not
+/// start the registration now. The daemon's startup service uses it beside a
+/// running daemon (issue 2026-11-04, "enable starts the unit beside a running
+/// daemon").
+#[test]
+fn test_enable_without_start_now_registers_without_starting() {
+    let mut log = TestLog::create("test_enable_without_start_now_registers_without_starting");
+    for (platform, start_command) in [
+        (AutostartPlatform::Linux, "systemctl --user start"),
+        (AutostartPlatform::Macos, "launchctl bootstrap"),
+    ] {
+        let fixture = Fixture::new();
+        let runner = FakeSupervisor::default().with_linger(false);
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501);
+        let outcome = engine.enable(&fixture.spec().with_start_now(false)).expect("enable");
+        log.record(format!(
+            "{platform:?}: {outcome:?}\ncommands {:?}",
+            runner.recorded()
+        ));
+        assert!(
+            outcome.status.registration.is_some(),
+            "{platform:?}: the registration is written; {}",
+            log.hint()
+        );
+        assert!(
+            !runner.ran_any(start_command),
+            "{platform:?}: start_now off must not run `{start_command}`; {}",
+            log.hint()
+        );
+
+        // The default still starts it, which is what the background process
+        // and a daemon-less `enable` rely on.
+        let fixture = Fixture::new();
+        let runner = FakeSupervisor::default().with_linger(false);
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501);
+        engine.enable(&fixture.spec()).expect("enable");
+        assert!(
+            runner.ran_any(start_command),
+            "{platform:?}: the default enable runs `{start_command}`; {}",
+            log.hint()
+        );
+    }
+}
+
+/// `status` reports what the supervisor last recorded about the registration's
+/// runs, and says so in a note when the last run failed (issue 2026-11-04,
+/// "status does not report that the unit is failing"). A deliberate exit — 0,
+/// or a declared success status such as 3 — is not a failure.
+#[test]
+fn test_status_reports_the_startup_services_last_failure() {
+    let mut log = TestLog::create("test_status_reports_the_startup_services_last_failure");
+
+    let cases: [(AutostartPlatform, &str, bool, Option<i32>); 5] = [
+        (
+            AutostartPlatform::Linux,
+            "ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n",
+            true,
+            Some(1),
+        ),
+        (
+            AutostartPlatform::Linux,
+            "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
+            false,
+            Some(0),
+        ),
+        (
+            AutostartPlatform::Macos,
+            "gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n\tlast exit code = 1\n}\n",
+            true,
+            Some(1),
+        ),
+        (
+            AutostartPlatform::Macos,
+            "gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n\tlast exit code = 3\n}\n",
+            false,
+            Some(3),
+        ),
+        (
+            AutostartPlatform::Macos,
+            "gui/501/com.agent-harbor.daemon = {\n\tstate = running\n\tlast exit code = (never exited)\n}\n",
+            false,
+            None,
+        ),
+    ];
+    for (platform, answer, failed, exit_status) in cases {
+        let fixture = Fixture::new();
+        let runner = FakeSupervisor::default().with_linger(false);
+        let engine = AutostartEngine::new(platform, fixture.paths.clone(), DAEMON_APP, &runner)
+            .with_uid(501);
+        let spec = fixture.spec().with_success_exit_statuses([3]);
+        engine.enable(&spec).expect("enable");
+        match platform {
+            AutostartPlatform::Linux => {
+                *runner.systemd_show.lock().expect("show") = Some(answer.to_owned());
+            }
+            _ => *runner.launchd_print.lock().expect("print") = Some(answer.to_owned()),
+        }
+        let status = engine.status(&spec);
+        log.record(format!("{platform:?} {answer:?}: {status:?}"));
+        let run = status.last_run.clone().unwrap_or_else(|| {
+            panic!(
+                "{platform:?}: status must carry the supervisor's last-run record; {}",
+                log.hint()
+            )
+        });
+        assert_eq!(
+            run.failed,
+            failed,
+            "{platform:?} {answer:?}; {}",
+            log.hint()
+        );
+        assert_eq!(
+            run.last_exit_status,
+            exit_status,
+            "{platform:?} {answer:?}; {}",
+            log.hint()
+        );
+        let noted = status.notes.iter().any(|note| note.contains("last run failed"));
+        assert_eq!(
+            noted,
+            failed,
+            "{platform:?}: a failed last run is noted, a deliberate exit is not; {}",
+            log.hint()
+        );
+    }
+
+    // A supervisor that does not answer is not reported as a run.
+    let fixture = Fixture::new();
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    )
+    .with_uid(501);
+    engine.enable(&fixture.spec()).expect("enable");
+    assert_eq!(
+        engine.status(&fixture.spec()).last_run,
+        None,
+        "{}",
+        log.hint()
+    );
+}
+
+/// The supervisor parsers on the forms the status probe must not misread.
+///
+/// **The inputs are hand-written**, not captured: no macOS host is available
+/// to this suite. The `launchctl print` lines follow the shape of the fixture
+/// in `ah-cli`'s `use_cmd::desktop::macos_isolated` tests and the
+/// `last exit code = 78: EX_CONFIG` form recorded in
+/// `nix/vm-recipes/macos-executor/README.md`; the `last terminating signal`
+/// line follows launchd's documented `print` output and is unverified against
+/// a real capture. The `systemctl show` forms are systemd's `KEY=VALUE`
+/// property output (org.freedesktop.systemd1(5)).
+#[test]
+fn test_supervisor_run_parsers_read_suffixed_codes_signals_and_unloaded_units() {
+    use ah_core::resident::autostart::{
+        parse_launchctl_last_exit_code, parse_launchctl_print_run, parse_systemctl_show_run,
+    };
+    let mut log = TestLog::create(
+        "test_supervisor_run_parsers_read_suffixed_codes_signals_and_unloaded_units",
+    );
+
+    // launchd appends the sysexits(3) name to the code.
+    let suffixed = "gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n}\n";
+    assert_eq!(
+        parse_launchctl_last_exit_code(suffixed),
+        Some(78),
+        "{}",
+        log.hint()
+    );
+    let run = parse_launchctl_print_run(suffixed, &[3]).expect("a run");
+    log.record(format!("suffixed: {run:?}"));
+    assert!(
+        run.failed && run.last_exit_status == Some(78),
+        "{}",
+        log.hint()
+    );
+
+    // A job killed by a signal reports the signal instead of an exit code.
+    let signalled = "gui/501/com.agent-harbor.daemon = {\n\tstate = not running\n\tlast terminating signal = Killed: 9\n}\n";
+    let run = parse_launchctl_print_run(signalled, &[3]).expect("a run");
+    log.record(format!("signalled: {run:?}"));
+    assert!(
+        run.failed,
+        "a terminating signal is a failure; {}",
+        log.hint()
+    );
+    assert_eq!(
+        run.result.as_deref(),
+        Some("signal: Killed: 9"),
+        "{}",
+        log.hint()
+    );
+
+    // The deliberate exits stay successes.
+    let already_running = "\tlast exit code = 3\n";
+    assert!(!parse_launchctl_print_run(already_running, &[3]).expect("a run").failed);
+    assert_eq!(
+        parse_launchctl_last_exit_code("\tlast exit code = (never exited)\n"),
+        None
+    );
+
+    // systemd answers for a unit it never loaded with inactive/success, which
+    // must not read as a clean last run.
+    assert_eq!(
+        parse_systemctl_show_run(
+            "LoadState=not-found\nActiveState=inactive\nResult=success\nExecMainStatus=0\n"
+        ),
+        None,
+        "{}",
+        log.hint()
+    );
+    let loaded = parse_systemctl_show_run(
+        "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=1\n",
+    )
+    .expect("a loaded unit's run");
+    assert!(
+        loaded.failed && loaded.last_exit_status == Some(1),
+        "{}",
+        log.hint()
+    );
+}
+
+/// The LaunchAgent restarts after a crash only when the spec asks for it
+/// (`KeepAlive = { SuccessfulExit = false; }`, launchd.plist(5)); the default,
+/// which the background process keeps, is not kept alive at all.
+#[test]
+fn test_launch_agent_keep_alive_after_failure_renders_successful_exit_false() {
+    use ah_core::resident::autostart::render_macos_launchd_plist;
+    let mut log =
+        TestLog::create("test_launch_agent_keep_alive_after_failure_renders_successful_exit_false");
+    let fixture = Fixture::new();
+
+    let default = render_macos_launchd_plist(&fixture.spec()).expect("render");
+    log.record(format!("--- default ---\n{default}"));
+    assert!(
+        default.contains("\t<key>KeepAlive</key>\n\t<false/>\n"),
+        "the default plist is not kept alive; {}",
+        log.hint()
+    );
+
+    let kept = render_macos_launchd_plist(&fixture.spec().with_keep_alive_after_failure(true))
+        .expect("render");
+    log.record(format!("--- keep alive after failure ---\n{kept}"));
+    assert!(
+        kept.contains(
+            "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n"
+        ),
+        "the daemon's plist restarts only an unsuccessful exit; {}",
+        log.hint()
+    );
+    assert!(
+        parse_macos_plist_argv(&kept).is_some(),
+        "the dictionary form keeps the plist parseable; {}",
+        log.hint()
+    );
+    // launchd has no start limit; a start that fails every time is paced by
+    // ThrottleInterval instead of launchd's 10-second default.
+    assert!(
+        kept.contains(&format!(
+            "\t<key>ThrottleInterval</key>\n\t<integer>{}</integer>\n",
+            ah_core::resident::autostart::LAUNCHD_THROTTLE_INTERVAL_SECS
+        )),
+        "a job kept alive after failures carries a ThrottleInterval; {}",
+        log.hint()
+    );
+    assert!(
+        !default.contains("ThrottleInterval"),
+        "a job that is not kept alive needs none; {}",
+        log.hint()
+    );
+}
+
+/// The `systemd --user` unit bounds its restarts: with `RestartSec=5s`,
+/// systemd's default start limit (5 in 10 s) is never reached, so without an
+/// explicit `StartLimitIntervalSec=`/`StartLimitBurst=` in `[Unit]` a start that
+/// fails every time would be retried forever.
+#[test]
+fn test_systemd_unit_bounds_its_restarts_with_a_start_limit() {
+    use ah_core::resident::autostart::{
+        STARTUP_SERVICE_START_LIMIT_BURST, STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+        render_linux_systemd_unit,
+    };
+    let mut log = TestLog::create("test_systemd_unit_bounds_its_restarts_with_a_start_limit");
+    let fixture = Fixture::new();
+    let unit = render_linux_systemd_unit(&fixture.spec()).expect("render unit");
+    log.record(format!("--- unit ---\n{unit}"));
+    let unit_section = unit
+        .split("[Unit]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Unit] section");
+    for line in [
+        format!("StartLimitIntervalSec={STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS}"),
+        format!("StartLimitBurst={STARTUP_SERVICE_START_LIMIT_BURST}"),
+    ] {
+        assert!(
+            unit_section.lines().any(|candidate| candidate == line),
+            "[Unit] must carry {line}; {}",
+            log.hint()
+        );
+    }
+    // With RestartSec=5s the burst must fit inside the interval, or the limit
+    // never triggers; checked when the test compiles.
+    const { assert!(STARTUP_SERVICE_START_LIMIT_BURST * 5 < STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS) };
+}
+
+/// `ConditionPathExists=` (specs/Agent-Harbor-GUI.md § "Background Process
+/// Login Start From an AppImage", rule 4): a registration of an AppImage is
+/// skipped at login, not retried, once the image is moved or deleted.
+///
+/// The condition is part of the registration: it is written into `[Unit]`
+/// with `%` escaped, read back, and a unit whose condition differs from the
+/// desired one is stale, so the next `enable` rewrites it. launchd and the
+/// Run key cannot express it, and their renderers refuse a spec that has one
+/// rather than drop it.
+#[test]
+fn test_systemd_unit_carries_the_condition_path() {
+    use ah_core::resident::autostart::{
+        parse_linux_unit_condition_path_exists, render_linux_systemd_unit,
+        render_macos_launchd_plist, render_windows_run_value,
+    };
+    let mut log = TestLog::create("test_systemd_unit_carries_the_condition_path");
+    let fixture = Fixture::new();
+    let image = fixture.root.join("Agent Harbor 100%.AppImage");
+    fs::write(&image, b"image").expect("write image");
+    let spec = AutostartSpec::new(BACKGROUND_APP, &image)
+        .with_args(["--background-process"])
+        .with_condition_path_exists(&image);
+
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(format!("--- unit ---\n{unit}"));
+    let unit_section = unit
+        .split("[Unit]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Unit] section");
+    let expected = format!(
+        "ConditionPathExists={}",
+        image.display().to_string().replace('%', "%%")
+    );
+    assert!(
+        unit_section.lines().any(|line| line == expected),
+        "[Unit] must carry {expected}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        parse_linux_unit_condition_path_exists(&unit),
+        Some(image.clone()),
+        "the condition round-trips; {}",
+        log.hint()
+    );
+    assert!(
+        !render_linux_systemd_unit(&fixture.spec())
+            .expect("plain unit")
+            .contains("Condition"),
+        "a spec without a condition writes none; {}",
+        log.hint()
+    );
+    let newline = AutostartSpec::new(BACKGROUND_APP, &image)
+        .with_condition_path_exists(fixture.root.join("a\nb"));
+    assert!(
+        render_linux_systemd_unit(&newline).is_err(),
+        "{}",
+        log.hint()
+    );
+    let relative = AutostartSpec::new(BACKGROUND_APP, &image).with_condition_path_exists("a/b");
+    assert!(
+        render_linux_systemd_unit(&relative).is_err(),
+        "{}",
+        log.hint()
+    );
+    // systemd strips trailing whitespace, joins a line ending in `\` with the
+    // next, and ignores a condition path with `..`; none can be written.
+    for unwritable in [
+        "Agent Harbor.AppImage ",
+        "Agent Harbor.AppImage\\",
+        "../x.AppImage",
+    ] {
+        let spec = AutostartSpec::new(BACKGROUND_APP, &image)
+            .with_condition_path_exists(fixture.root.join(unwritable));
+        assert!(
+            render_linux_systemd_unit(&spec).is_err(),
+            "{unwritable:?} must be refused; {}",
+            log.hint()
+        );
+    }
+    assert!(render_macos_launchd_plist(&spec).is_err(), "{}", log.hint());
+    assert!(render_windows_run_value(&spec).is_err(), "{}", log.hint());
+
+    // Stale when the written condition is not the desired one.
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        BACKGROUND_APP,
+        &runner,
+    );
+    engine.enable(&spec).expect("enable");
+    assert!(!engine.status(&spec).stale, "{}", log.hint());
+    let without = AutostartSpec::new(BACKGROUND_APP, &image).with_args(["--background-process"]);
+    let status = engine.status(&without);
+    log.record(format!("status without the condition: {status:?}"));
+    assert!(
+        status.stale,
+        "a differing condition is stale; {}",
+        log.hint()
+    );
 }

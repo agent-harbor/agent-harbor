@@ -375,10 +375,23 @@ pub struct CredentialsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<crate::llm_policy::CredentialRoutingConfig>,
 
+    /// `[credentials.account-policy.<account>]`: account-centric repository
+    /// policy (`specs/Fleet-Account-Repo-Policy.md` P1, FP3): where each
+    /// account may see code. Every layer only narrows; see
+    /// [`crate::account_policy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_policy: Option<crate::account_policy::AccountPolicyTable>,
+
     /// `[credentials.switching]`: the rate/usage-limit wait-out threshold of the
     /// automated credential switcher (`RAR-AREQ8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
+
+    /// `[credentials.interventions]`: where the proxies may change an agent's
+    /// credential or identity; see
+    /// [`crate::llm_policy::CredentialInterventionsConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interventions: Option<crate::llm_policy::CredentialInterventionsConfig>,
 
     /// `[credentials.selection]`: the per-account concurrency cap of the
     /// scored account selection; see
@@ -397,6 +410,111 @@ pub struct CredentialsConfig {
     /// [`crate::account_limits::UsageRefreshAliasConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_refresh: Option<crate::account_limits::UsageRefreshAliasConfig>,
+
+    // The keys below are the registry and selection settings that
+    // `ah_credentials::config::CredentialsConfig` reads from the merged
+    // configuration (`specs/Configuration.md` § "`[credentials]` Section"). They
+    // were written in `[credentials]` before this section was closed by
+    // `deny_unknown_fields`, and a key missing here makes the whole layer that
+    // writes it fail to load, so each one the reader honours is typed here with
+    // the shape the reader accepts.
+    /// The credentials registry directory, in place of
+    /// `$AH_HOME/credentials` or the platform configuration directory.
+    ///
+    /// Key: `credentials.storage-path`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub storage_path: Option<std::path::PathBuf>,
+
+    /// The account used for an agent when a launch names none, keyed by agent
+    /// type (`codex = "work"`).
+    ///
+    /// Key: `credentials.default-accounts`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_accounts: Option<std::collections::BTreeMap<String, String>>,
+
+    /// `[credentials.auto-verify]`: credential verification at start and on an
+    /// interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_verify: Option<CredentialAutoVerifyConfig>,
+
+    /// `[credentials.crypto]`: the Argon2id cost of an encrypted account's key
+    /// and the unlocked-key cache lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto: Option<CredentialCryptoConfig>,
+
+    /// How an account is chosen when several are active for an agent.
+    ///
+    /// Key: `credentials.selection-strategy`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_strategy: Option<crate::llm_policy::SelectionStrategy>,
+
+    /// Whether the LLM API proxy tries an alternate account on a 401, 403 or
+    /// 429 before failing the request.
+    ///
+    /// Key: `credentials.proxy-auto-switch`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_auto_switch: Option<bool>,
+
+    /// `[credentials.minting]`: the accounts this device's daemon may mint a
+    /// credential in unattended
+    /// (`specs/Vault-Account-Credentials-Operations.md` § Minting a credential
+    /// in an existing account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minting: Option<CredentialMintingConfig>,
+}
+
+/// `[credentials.auto-verify]`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialAutoVerifyConfig {
+    /// Verify credentials when Agent Harbor starts (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_start: Option<bool>,
+
+    /// Seconds between background verifications; unset means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+}
+
+/// `[credentials.crypto]`. Each key falls back to its default when unset.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialCryptoConfig {
+    /// Argon2id memory cost in KiB (default 65536, 64 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_kib: Option<u32>,
+
+    /// Argon2id iterations (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<u32>,
+
+    /// Argon2id parallelism (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism: Option<u32>,
+
+    /// Seconds an unlocked key stays cached (default 900).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u64>,
+}
+
+/// `[credentials.minting]`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialMintingConfig {
+    /// The accounts (`<agent>:<name>`, or `<name>` under every agent) this
+    /// device's daemon may mint a credential in unattended. Empty by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_demand_accounts: Option<Vec<String>>,
 }
 
 /// The dotted key carrying the explicit plaintext acknowledgement.
@@ -690,5 +808,69 @@ mod tests {
             SessionPolicy::UNRESTRICTED.grant,
             ThirdPartyGrantPresence::Absent
         );
+    }
+
+    // ---- the registry and selection keys ----------------------------------
+
+    fn parse(text: &str) -> Result<CredentialsConfig, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    /// The registry and selection keys in the shapes the credentials reader
+    /// takes (`specs/Configuration.md` § "`[credentials]` Section").
+    #[test]
+    fn the_registry_and_selection_keys_parse() {
+        let config = parse(
+            r#"
+            storage-path = "/srv/credentials"
+            default-accounts = { codex = "work", claude = "personal" }
+            selection-strategy = "round-robin"
+            proxy-auto-switch = true
+            [auto-verify]
+            on-start = true
+            interval = 3600
+            [crypto]
+            memory-kib = 131072
+            cache-ttl-secs = 60
+            [minting]
+            on-demand-accounts = ["claude:work"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.storage_path.as_deref(),
+            Some(std::path::Path::new("/srv/credentials"))
+        );
+        let accounts = config.default_accounts.unwrap();
+        assert_eq!(accounts.get("codex").map(String::as_str), Some("work"));
+        assert_eq!(
+            config.selection_strategy,
+            Some(crate::llm_policy::SelectionStrategy::RoundRobin)
+        );
+        assert_eq!(config.proxy_auto_switch, Some(true));
+        let auto_verify = config.auto_verify.unwrap();
+        assert_eq!(
+            (auto_verify.on_start, auto_verify.interval),
+            (Some(true), Some(3600))
+        );
+        let crypto = config.crypto.unwrap();
+        assert_eq!((crypto.memory_kib, crypto.iterations), (Some(131072), None));
+        assert_eq!(
+            config.minting.unwrap().on_demand_accounts,
+            Some(vec!["claude:work".to_string()])
+        );
+    }
+
+    /// The new tables are closed, and the strategy is a closed set: a typo is
+    /// refused rather than read as the default.
+    #[test]
+    fn a_misspelled_registry_key_or_strategy_is_refused() {
+        assert!(parse("selection-strategy = \"round-robbin\"").is_err());
+        assert!(parse("[auto-verify]\non-startup = true").is_err());
+        assert!(parse("[crypto]\nmemory-mib = 64").is_err());
+        assert!(parse("[minting]\non-demand = [\"work\"]").is_err());
+        // The pre-schema design's flat spellings are not keys.
+        assert!(parse("auto-verify-on-start = true").is_err());
+        assert!(parse("argon2-memory-kib = 65536").is_err());
     }
 }

@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serial_test::serial;
@@ -105,63 +108,64 @@ struct ScenarioContext {
 
 /// Tests task create on new branch scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_create_new_branch() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_create_new_branch")
-}
-
-/// Tests task follow-up appends to existing task file.
-#[test]
-#[serial]
-fn scenario_task_follow_up_append() -> Result<()> {
-    run_task_scenario("task_follow_up_append")
 }
 
 /// Tests task metadata-only commit scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_metadata_only_commit() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_metadata_only_commit")
 }
 
 /// Tests task push behavior scenarios.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_push_behaviors() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_push_behaviors")
 }
 
 /// Tests task multi-agent follow scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_multi_agent_follow() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_multi_agent_follow")
 }
 
 /// Tests delivery PR requires push scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_delivery_pr_requires_push() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_delivery_pr_requires_push")
 }
 
 /// Tests task browser disabled scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_browser_disabled() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_browser_disabled")
 }
 
 /// Tests task follow with tmux scenario.
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_task_follow_tmux() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     run_task_scenario("task_follow_tmux")
 }
 
 #[test]
-#[serial]
+#[serial(env)]
 fn scenario_command_env_uses_isolated_daemon_db_path() -> Result<()> {
+    let _env = env_snapshot::EnvSnapshot::take();
     let poisoned_home = TempDir::new().context("failed to create poisoned DB dir")?;
     std::env::set_var(
         "AH_DAEMON_DB_PATH",

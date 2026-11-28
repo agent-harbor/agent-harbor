@@ -608,6 +608,7 @@ mod tests {
                     },
                     "secretShielding": { "mode": "strict", "patterns": true },
                     "sudo": { "allow-dynamic": true, "allowed-commands": "apt-get *", "run-as": "root" },
+                    "allowedTools": ["Read", "Edit(./report/**)"],
                     "agents": [
                         {
                             "agent": { "software": "claude", "version": "1.2" },
@@ -738,6 +739,7 @@ mod tests {
             &agents,
             &[("owner".to_string(), "cli".to_string())],
             ah_domain_types::SessionPriority::default(),
+            ah_domain_types::AutoAnswerTiming::default(),
         )
     }
 

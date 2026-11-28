@@ -601,6 +601,7 @@ mod tests {
             priority: None,
             sub_session_supervisor: None,
             execution_profile: None,
+            allowed_tools: None,
         }
     }
 

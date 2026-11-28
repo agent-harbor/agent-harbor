@@ -46,6 +46,19 @@ pub mod command_relay;
 /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod exec_veto;
+
+// What a veto-armed exec hook knows about the image it starts (Linux)
+#[cfg(target_os = "linux")]
+pub mod image_judge;
+
+/// `close_range`/`closefrom` for the hooks when the C library has neither.
+#[cfg(target_os = "linux")]
+mod fd_range_close;
+/// The window between `fork` and `exec`: knowing a hook runs there, and
+/// reading the environment without the standard library's lock.
+/// @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod fork_window;
 /// Process-scoped TCP connect redirection.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net_redirect;
@@ -62,6 +75,13 @@ pub mod passthrough;
 /// Shared POSIX functionality
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod posix;
+/// Lock-free, allocation-free state for the hooks that may run inside a
+/// signal handler (the wait family, `_exit`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod signal_safe;
+/// The directory a posix_spawn child runs in (Linux).
+#[cfg(target_os = "linux")]
+pub mod spawn_chdir;
 
 /// Core types and logic shared across platforms
 pub mod core {
@@ -92,6 +112,12 @@ pub mod core {
     /// Remaining wrapper hops before `ENV_HIDE_PRELOAD` takes effect.
     pub const ENV_HIDE_PRELOAD_SKIP_COUNT: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 
+    /// Room the stdout/stderr descriptor table is created with. The `dup`
+    /// family's hooks, which may run in a signal handler, add an entry only
+    /// while that needs no allocation (specs/Command-Execution-Tracing.md
+    /// § "8. Signal-context safety").
+    pub const FD_TABLE_CAPACITY: usize = 64;
+
     /// Stream type for captured output
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum StreamType {
@@ -99,8 +125,11 @@ pub mod core {
         Stderr = 1,
     }
 
-    /// Global state for the shim
-    pub static SHIM_STATE: OnceCell<Mutex<ShimState>> = OnceCell::new();
+    /// Global state for the shim.
+    ///
+    /// Installed only through [`get_or_initialize_shim_state`] and
+    /// [`install_shim_state`], which publish its socket path.
+    static SHIM_STATE: OnceCell<Mutex<ShimState>> = OnceCell::new();
 
     /// Current state of the shim
     #[derive(Debug, Clone, Default)]
@@ -118,24 +147,83 @@ pub mod core {
         Error(String),
     }
 
+    /// The recorder's socket path of a Ready shim, set once with the state
+    /// and never changed, so it is read without the state mutex (see
+    /// [`ready_socket_path`]).
+    static READY_SOCKET_PATH: OnceCell<String> = OnceCell::new();
+
     /// Get or initialize the shim state (thread-safe lazy initialization)
     pub fn get_or_initialize_shim_state() -> Option<&'static Mutex<ShimState>> {
         // Use get_or_init for thread-safe lazy initialization
-        Some(SHIM_STATE.get_or_init(|| Mutex::new(initialize_shim_state())))
+        Some(SHIM_STATE.get_or_init(|| shim_state_cell(initialize_shim_state())))
     }
+
+    /// Install `state` as the shim state, unless one is installed already
+    /// (the platform initializers call this).
+    pub fn install_shim_state(state: ShimState) {
+        // `get_or_init`, not `set`: the path is published only by the
+        // initialization that wins, so it is always the installed state's.
+        SHIM_STATE.get_or_init(|| shim_state_cell(state));
+    }
+
+    /// `state` in the mutex [`SHIM_STATE`] holds, its socket path published
+    /// for [`ready_socket_path`] first. Every way of installing the state
+    /// goes through here, inside the `OnceCell` initialization that installs
+    /// it, so the path is published exactly when a Ready state is, before any
+    /// reader that has seen [`SHIM_STATE`] initialized (its release/acquire
+    /// ordering) looks for it.
+    fn shim_state_cell(state: ShimState) -> Mutex<ShimState> {
+        if let ShimState::Ready { socket_path, .. } = &state {
+            let _ = READY_SOCKET_PATH.set(socket_path.clone());
+        }
+        Mutex::new(state)
+    }
+
+    /// The recorder's socket path, or `None` when the shim is not Ready.
+    ///
+    /// Read without the state mutex, which guards the stdout/stderr map: the
+    /// `fork` hook holds that mutex across the real `fork`, which in a large
+    /// multithreaded process on a loaded host can take longer than any
+    /// bounded wait for it, so a connection that needed the lock to learn
+    /// where to connect was skipped and its events lost
+    /// (specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim
+    /// Initialization").
+    pub fn ready_socket_path() -> Option<&'static str> {
+        get_or_initialize_shim_state()?;
+        READY_SOCKET_PATH.get().map(String::as_str)
+    }
+
+    /// Whether the value of [`ENV_LOG`] (`None` when unset) asks for the
+    /// shim's diagnostics: only an explicit `1`, `true`, `yes` or `on`
+    /// (any case) does.
+    ///
+    /// The shim writes them to the standard error of the process it is
+    /// loaded into, which belongs to that process: an agent's, whose one-shot
+    /// answer is its caller's result, and every process the shim propagates
+    /// to, including those that never saw a recorder. So an unset, empty or
+    /// unrecognised value means silence (specs/Command-Execution-Tracing.md
+    /// § Operational Considerations: "all instrumentation remains silent by
+    /// default"; specs/LLM-Request-Capture.md). The interpose-hook layer's own
+    /// `STACKABLE_HOOKS_LOG` is read by `stackable-hooks` and is likewise off
+    /// unless set to `1`.
+    pub fn logging_requested(value: Option<&str>) -> bool {
+        value.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+
     /// Initialize the shim state from environment variables
     pub fn initialize_shim_state() -> ShimState {
-        // Only install the stderr tracing subscriber when logging is explicitly
-        // enabled (AH_CMDTRACE_LOG not "0"/"false"). The shim is LD_PRELOADed into
-        // agents — including cursor's connect-redirect MITM two-hop — so an
-        // unconditional stderr subscriber spams INFO logs onto the agent's PTY and
-        // corrupts native-TUI recorder captures (the root cause behind amp needing
-        // `--no-monitoring` and cursor's native-TUI approval dialog not rendering
-        // under the recorder). Default (env unset) stays enabled → unchanged; only
-        // an explicit AH_CMDTRACE_LOG=0 (set by the native-TUI harness) silences it.
-        let tracing_wanted = std::env::var(ENV_LOG)
-            .map(|v| v != "0" && v.to_lowercase() != "false")
-            .unwrap_or(true);
+        // Install the stderr tracing subscriber only when the shim's log was
+        // asked for (`logging_requested`). The shim is LD_PRELOADed into
+        // agents — including cursor's connect-redirect MITM two-hop — and
+        // propagates to their descendants, so a subscriber installed by
+        // default writes INFO lines into the agent's PTY, a one-shot agent's
+        // answer, and the stderr of every tool it runs.
+        let tracing_wanted = logging_requested(std::env::var(ENV_LOG).ok().as_deref());
         if tracing_wanted
             && !TRACING_INIT.load(Ordering::Relaxed)
             && tracing_subscriber::fmt().with_writer(std::io::stderr).try_init().is_ok()
@@ -163,14 +251,12 @@ pub mod core {
             }
         };
 
-        let log_enabled = std::env::var(ENV_LOG)
-            .map(|v| v != "0" && v.to_lowercase() != "false")
-            .unwrap_or(true); // Default to logging enabled
+        let log_enabled = logging_requested(std::env::var(ENV_LOG).ok().as_deref());
 
         info!(log_enabled, "Shim logging configuration resolved");
         info!("Shim Ready state established");
 
-        let mut fd_table = HashMap::new();
+        let mut fd_table = HashMap::with_capacity(FD_TABLE_CAPACITY);
         fd_table.insert(1, StreamType::Stdout);
         fd_table.insert(2, StreamType::Stderr);
 
@@ -251,6 +337,44 @@ pub mod core {
             connect_redirect_hooks,
             hide_preload,
             hide_preload_skip_count: skip_count,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core::logging_requested;
+
+    /// The shim is loaded into agents whose stdout and stderr are their
+    /// callers' results, so its diagnostics stay silent unless the operator
+    /// asked for them (specs/Command-Execution-Tracing.md, "all
+    /// instrumentation remains silent by default").
+    #[test]
+    fn shim_logging_is_silent_unless_asked_for() {
+        for silent in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some("no"),
+        ] {
+            assert!(
+                !logging_requested(silent),
+                "{silent:?} must keep the shim silent"
+            );
+        }
+        for asked in [
+            Some("1"),
+            Some("true"),
+            Some("TRUE"),
+            Some("yes"),
+            Some(" on "),
+        ] {
+            assert!(
+                logging_requested(asked),
+                "{asked:?} asks for the shim's log"
+            );
         }
     }
 }

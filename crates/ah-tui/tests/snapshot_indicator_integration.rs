@@ -5,12 +5,15 @@
 // Integration test: eprintln! is appropriate for test diagnostics
 #![allow(clippy::disallowed_methods)]
 
-//! PTY-level integration test for snapshot indicators in the Session Viewer TUI.
+//! PTY-level integration test for snapshots (moments) recorded by the
+//! Session Viewer recorder.
 //!
 //! This test launches `ah <agent>` directly (which internally sets up AHR
 //! recording and the session viewer overlay), driven by the mock LLM server,
-//! and verifies that snapshot indicators (`▶`) appear at the correct terminal
-//! lines.
+//! and verifies that the recorder records each tool's snapshot, at the
+//! terminal line the tool's output starts on. The viewer draws no marker for
+//! a snapshot (the `▶` gutter is retired, `specs/ah-agent-record.md` §6), so
+//! the positions are checked on the AHR recording.
 //!
 //! # Architecture
 //!
@@ -22,29 +25,26 @@
 //! │  2. Start `ah <agent> --no-sandbox "prompt"` with API env vars      │
 //! │     - Internally sets up AHR recording + session viewer             │
 //! │     - Agent's start() installs PostToolUse snapshot hooks           │
-//! │     - Hooks fire `ah agent fs snapshot` (auto-detects git provider) │
+//! │     - Hooks fire `ah agent fs snapshot --fs-snapshots git`          │
 //! │  3. Monitor status bar region for "N changes recorded" counter chgs │
 //! │     via wait_for_region_change() on the bottom status bar           │
-//! │  4. At each change, capture golden screenshot via insta             │
-//! │  5. Verify indicator markers appear in gutter column                │
-//! │  6. Clean exit                                                      │
+//! │  4. Verify the snapshot lines in the AHR recording and trace log    │
+//! │  5. Clean exit                                                      │
 //! └─────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! # Trigger mechanism
 //!
-//! Instead of scanning the gutter for `▶` (which moves as the screen scrolls,
-//! producing false triggers), we monitor the **snapshot counter** in the status
-//! bar at the bottom of the screen. The counter is at a fixed screen position
-//! and only changes when a new snapshot is actually recorded. We use the
+//! We monitor the **snapshot counter** in the status bar at the bottom of
+//! the screen. The counter is at a fixed screen position and only changes
+//! when a new snapshot is actually recorded. We use the
 //! `wait_for_region_change()` API from `tui-testing` to detect when the
-//! counter area changes, then capture the full screen for golden comparison.
+//! counter area changes.
 //!
 //! # Running
 //!
 //! ```sh
 //! AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-tui --test snapshot_indicator_integration -- --nocapture
-//! cargo insta review
 //! ```
 
 use std::ffi::OsStr;
@@ -1004,135 +1004,6 @@ fn node_connect_shim_path() -> PathBuf {
     workspace_root().join("scripts").join("ah_node_connect_redirect.cjs")
 }
 
-/// Normalize screen content for deterministic golden snapshots.
-fn normalize_screen(content: &str) -> String {
-    // Filter out dyld error lines (non-deterministic shim loading errors)
-    // and command-trace shim log lines (contain variable socket paths/PIDs)
-    let mut s: String = content
-        .lines()
-        .filter(|line| {
-            let t = line.trim();
-            !t.contains("[stackable-hooks]")
-                && !t.starts_with("dyld[")
-                && !t.contains("libah_command_trace_shim")
-                && !t.contains("libah_command_")
-                && !t.contains("trace_shim.dylib")
-                && !t.contains("ah_command_trace_shim::")
-                && !t.contains("could not be loaded")
-                && !t.contains("incompatible architecture")
-                && !t.contains("arm64e")
-                && !t.contains("dyld cache")
-                && !t.contains("target/debug/build")
-                && !t.contains("target/debug/deps")
-                && !t.contains("System/Volumes/Preboot")
-                && !t.contains("cmdtrace.sock")
-                // Wrapped command-trace startup noise can leave a lone fragment.
-                && t != "e"
-        })
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-    s.push('\n'); // Preserve trailing newline
-    // Codex can emit volatile rollout persistence errors when using temporary
-    // test homes. They are unrelated to snapshot rendering.
-    s = regex::Regex::new(
-        r"(?m)^[^\n]*failed to record rollout items: thread [^\n]*\n[^\n]*not found\s*\n[^\n]*tokens used\s*\n[^\n]*[0-9,]+\s*\n",
-    )
-    .unwrap()
-    .replace_all(&s, "")
-    .to_string();
-    // ISO timestamps
-    s = regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*")
-        .unwrap()
-        .replace_all(&s, "[TIMESTAMP]")
-        .to_string();
-    // Relative timestamps
-    s = regex::Regex::new(r"\d+[smhd] ago")
-        .unwrap()
-        .replace_all(&s, "[TIME_AGO]")
-        .to_string();
-    // PIDs
-    s = regex::Regex::new(r"PID:\s*\d+")
-        .unwrap()
-        .replace_all(&s, "PID: [PID]")
-        .to_string();
-    // Copilot's Node runtime warning includes a volatile process id.
-    s = regex::Regex::new(r"\(node:\d+\)")
-        .unwrap()
-        .replace_all(&s, "(node:[PID])")
-        .to_string();
-    // Temp paths
-    s = regex::Regex::new(r"/tmp/[^\s]+")
-        .unwrap()
-        .replace_all(&s, "[TMPPATH]")
-        .to_string();
-    s = regex::Regex::new(r"/private/var/folders/[^\s]+")
-        .unwrap()
-        .replace_all(&s, "[TMPPATH]")
-        .to_string();
-    // Recording file paths
-    s = regex::Regex::new(r"[^\s]*\.ahr")
-        .unwrap()
-        .replace_all(&s, "[RECORDING_FILE]")
-        .to_string();
-    // Wrapped temp path fragments: when a long temp path wraps to the next
-    // line, only the tail (e.g., "rZ/workspace") appears. Normalize any
-    // short alphanum fragment followed by /workspace or /cmdtrace.sock.
-    s = regex::Regex::new(r"\b[a-zA-Z0-9]{2}/workspace\b")
-        .unwrap()
-        .replace_all(&s, "[TMP]/workspace")
-        .to_string();
-    // Command trace socket paths (contain temp dir + cmdtrace.sock)
-    s = regex::Regex::new(r"[^\s]*cmdtrace\.sock")
-        .unwrap()
-        .replace_all(&s, "[CMDTRACE_SOCKET]")
-        .to_string();
-    // Command-trace bridge startup lines can wrap differently depending on
-    // terminal width and build paths; they are not part of agent output.
-    s = regex::Regex::new(
-        r"(?m)^ *\[CMDTRACE_SOCKET\] *\n(?:^ *e *\n)?(?:^ *self-reported\) *\n)?(?:^ *with hooks \(self-reported\) *\n)?",
-    )
-    .unwrap()
-    .replace_all(&s, "")
-    .to_string();
-    s = regex::Regex::new(r"(?m)^ *self-reported\) *\n|^ *with hooks \(self-reported\) *\n")
-        .unwrap()
-        .replace_all(&s, "")
-        .to_string();
-    // Claude collapsed tool-output counts vary with filtered startup noise.
-    s = regex::Regex::new(r"… \+\d+ lines")
-        .unwrap()
-        .replace_all(&s, "… +[N] lines")
-        .to_string();
-    // Wrapped /var/folders fragments (line break inside the path)
-    s = regex::Regex::new(r"\b[a-zA-Z0-9]{10,}/T/[^\s]+")
-        .unwrap()
-        .replace_all(&s, "[TMPPATH_CONT]")
-        .to_string();
-    // dyld error PIDs vary per run
-    s = regex::Regex::new(r"dyld\[\d+\]")
-        .unwrap()
-        .replace_all(&s, "dyld[PID]")
-        .to_string();
-    // OpenCode renders JSON object fields in tool summaries in whichever
-    // order they arrive from the runtime.
-    s = regex::Regex::new(r"Read Cargo\.toml \[(?:limit=30, offset=1|offset=1, limit=30)\]")
-        .unwrap()
-        .replace_all(&s, "Read Cargo.toml [offset=1, limit=30]")
-        .to_string();
-    // The SessionViewer status bar (Session-Analytics M3) shows the
-    // halts-prevented / changes-recorded health indicators plus a conditional,
-    // right-docked scroll indicator. All of these vary with timing and terminal
-    // content (counts, disk figures, scroll position), so collapse the whole
-    // status-bar line to a stable token. The numeric change count is asserted
-    // separately from the visual snapshot via `parse_snapshot_count`.
-    s = regex::Regex::new(r"(?m)^.*changes recorded.*$")
-        .unwrap()
-        .replace_all(&s, "  [STATUS BAR]")
-        .to_string();
-    s
-}
-
 fn screen_prefix(screen: &str, max_bytes: usize) -> &str {
     if screen.len() <= max_bytes {
         return screen;
@@ -1219,7 +1090,7 @@ fn snapshot_poll_timeout(config: &AgentTestConfig) -> Duration {
 struct AgentTestConfig {
     /// Agent subcommand name (e.g., "claude", "codex", "gemini")
     agent_cmd: &'static str,
-    /// Name used for golden snapshot files.
+    /// Name of the configuration, used in messages and to select its setup.
     snapshot_name: &'static str,
     /// Binary name to require before running the scenario (e.g., "claude", "codex")
     agent_binary: &'static str,
@@ -1246,18 +1117,6 @@ struct AgentTestConfig {
     /// Minimum snapshot count the scenario must produce. This keeps active
     /// milestone tests from passing after only a partial scenario run.
     expected_min_snapshots: usize,
-    /// Capture a golden before any snapshots are observed. Some live TUIs
-    /// render only a splash frame before the seeded prompt starts executing,
-    /// so their milestone value is in the after-tool snapshots.
-    capture_initial_screen: bool,
-    /// Capture golden screenshots every time the live counter increments.
-    /// Some live TUIs keep the current viewport on transient chrome while the
-    /// durable AHR stream contains the meaningful operation boundary.
-    capture_after_screens: bool,
-    /// Optional allowlist of snapshot counts whose after-screens are stable
-    /// enough for golden comparison. When omitted, every observed count is
-    /// captured.
-    capture_after_screen_counts: Option<&'static [usize]>,
     /// Stop polling after the expected snapshot count has been observed and
     /// the screen has had a short settle period. This is for live interactive
     /// TUIs that return to an input prompt instead of exiting.
@@ -2215,7 +2074,10 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )?;
         let process = TestDaemonEnvironment::new(
@@ -2279,7 +2141,10 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )?;
         let stale_guard = TestDaemonEnvironment::new(
@@ -2317,7 +2182,10 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )?;
         let caller_guard = TestDaemonEnvironment::new(
@@ -2515,12 +2383,12 @@ Create a utils module for the project. Read the existing config
 ///
 /// `ah <agent>` internally sets up AHR recording and the session viewer
 /// overlay. The agent's own TUI renders inside the recorder's PTY, and
-/// the recorder adds the gutter with snapshot indicators. PostToolUse
+/// the recorder records a snapshot at each tool boundary. PostToolUse
 /// hooks are installed automatically by the agent's start() method.
 struct TestHarness {
     recorder: tui_testing::TuiTestRunner,
     proxy: tokio::process::Child,
-    /// Agent name for golden snapshot naming
+    /// Agent name, in messages
     agent_name: String,
     /// Prompt injected through the child PTY, used to detect a missed submit.
     initial_prompt: Option<&'static str>,
@@ -2637,7 +2505,7 @@ impl TestHarness {
                         "hooks": [{
                             "type": "command",
                             "command": format!(
-                                "{} agent fs snapshot 2>/dev/null || true",
+                                "{} agent fs snapshot --fs-snapshots git 2>/dev/null || true",
                                 ah_bin.display()
                             ),
                             "async": true
@@ -2833,9 +2701,14 @@ impl TestHarness {
         if !launch_via_agent_start {
             args_vec.push("--no-sandbox".to_string());
         }
+        // Continuous snapshots are opt-in: name the provider explicitly. Git,
+        // never auto-detection: a test must not reach a real ZFS dataset
+        // through the machine-wide snapshots daemon.
         args_vec.extend([
             "--working-copy".to_string(),
             "in-place".to_string(),
+            "--fs-snapshots".to_string(),
+            "git".to_string(),
             "--cwd".to_string(),
             cwd_str,
         ]);
@@ -2987,11 +2860,6 @@ impl TestHarness {
             _temp_dir: temp_dir,
             _notification_socket_dir: notification_socket_dir,
         })
-    }
-
-    /// Backward-compatible: start Claude Code specifically.
-    async fn start_claude(width: u16, height: u16) -> anyhow::Result<Self> {
-        Self::start_agent(claude_config(), width, height).await
     }
 
     /// Wait for the status bar to appear (contains "changes recorded").
@@ -3280,62 +3148,11 @@ impl TestHarness {
         }
     }
 
-    /// Check whether the gutter column contains at least one `▶` indicator.
-    fn has_gutter_indicator_in(screen: &str) -> bool {
-        screen.lines().any(|line| {
-            let prefix: String = line.chars().take(4).collect();
-            prefix.contains('▶') || prefix.contains('\u{25B6}')
-        })
-    }
-
-    fn visible_gutter_indicator_rows(screen: &str) -> Vec<usize> {
-        let terminal_rows = screen.lines().count().saturating_sub(1);
-        screen
-            .lines()
-            .take(terminal_rows)
-            .enumerate()
-            .filter_map(|(row, line)| {
-                let prefix = line.chars().take(4).collect::<String>();
-                (prefix.contains('▶') || prefix.contains('\u{25B6}')).then_some(row)
-            })
-            .collect()
-    }
-
-    fn parse_scroll_position(screen: &str) -> Option<(usize, usize)> {
-        let legacy = regex::Regex::new(r"Scroll:\s*(\d+)/(\d+)").unwrap();
-        if let Some(caps) = legacy.captures(screen) {
-            return Some((
-                caps.get(1)?.as_str().parse().ok()?,
-                caps.get(2)?.as_str().parse().ok()?,
-            ));
-        }
-
-        // Session-Analytics M3 compacted the status bar from
-        // `Scroll: current/total` to a right-docked `current/total ↕`
-        // indicator. Accept both forms so this test can stay focused on
-        // gutter-to-recording correspondence.
-        let compact = regex::Regex::new(r"(?m)(\d+)/(\d+)\s*\u{2195}").unwrap();
-        compact.captures(screen).and_then(|caps| {
-            Some((
-                caps.get(1)?.as_str().parse().ok()?,
-                caps.get(2)?.as_str().parse().ok()?,
-            ))
-        })
-    }
-
-    /// Capture a normalized golden screenshot.
-    fn capture_golden(&self, name: &str) {
-        let screen = self.recorder.screen_text();
-        let normalized = normalize_screen(&screen);
-        insta::assert_snapshot!(name, normalized);
-    }
-
     /// Poll for snapshot counter changes until the requested count is stable,
     /// the PTY closes, or the timeout expires.
     ///
-    /// This is resilient to agents exiting quickly: it captures golden
-    /// screenshots each time the snapshot counter increments, and if the
-    /// PTY closes, it checks the last known screen state.
+    /// This is resilient to agents exiting quickly: if the PTY closes, it
+    /// checks the last known screen state.
     ///
     /// Returns `(max_snapshot_count, last_screen, pty_closed)`.
     async fn poll_for_snapshots(
@@ -3343,24 +3160,12 @@ impl TestHarness {
         timeout: Duration,
         stop_after_count: Option<usize>,
         settle_after_stop: Duration,
-        capture_after_screens: bool,
-        capture_after_screen_counts: Option<&'static [usize]>,
-    ) -> (usize, String, bool, String) {
+    ) -> (usize, String, bool) {
         let deadline = Instant::now() + timeout;
         let mut max_snapshot_count: usize = 0;
         let mut last_screen = self.recorder.screen_text();
-        // Screen at the highest observed snapshot count. The poll keeps
-        // running through the settle window after the last new snapshot, so
-        // `last_screen` is typically post-turn (summary rendered, snapshot
-        // rows scrolled out of the viewport, no gutter marks visible) while
-        // the count-peak screen still shows the live gutter indicators the
-        // correspondence test must map. Falls back to the initial screen
-        // when no snapshot is ever observed.
-        let mut best_screen = last_screen.clone();
         let mut pty_closed = false;
         let mut reached_stop_count_at: Option<Instant> = None;
-
-        let agent_name = self.agent_name.clone();
 
         loop {
             let bytes = match self.recorder.drain_output(50).await {
@@ -3395,19 +3200,6 @@ impl TestHarness {
             if let Some(count) = Self::parse_snapshot_count(&screen) {
                 if count > max_snapshot_count {
                     max_snapshot_count = count;
-                    best_screen = screen.clone();
-                    if capture_after_screens
-                        && capture_after_screen_counts.is_none_or(|counts| counts.contains(&count))
-                    {
-                        // Capture golden screenshot at this moment.
-                        let normalized = normalize_screen(&screen);
-                        insta::assert_snapshot!(
-                            format!("snapshot_indicator_{}_after_{}", agent_name, count),
-                            normalized
-                        );
-                        eprintln!("Captured golden screenshot at snapshot count {}", count);
-                    }
-
                     if stop_after_count.is_some_and(|target| count >= target) {
                         reached_stop_count_at = Some(Instant::now());
                     }
@@ -3432,26 +3224,10 @@ impl TestHarness {
         // Even after loop exit, check the final screen state for snapshots
         // we might have missed (e.g. PTY closed right after a snapshot)
         if let Some(count) = Self::parse_snapshot_count(&last_screen) {
-            if count > max_snapshot_count {
-                max_snapshot_count = count;
-                best_screen = last_screen.clone();
-                if capture_after_screens
-                    && capture_after_screen_counts.is_none_or(|counts| counts.contains(&count))
-                {
-                    let normalized = normalize_screen(&last_screen);
-                    insta::assert_snapshot!(
-                        format!("snapshot_indicator_{}_after_{}", agent_name, count),
-                        normalized
-                    );
-                    eprintln!(
-                        "Captured golden screenshot from final screen at count {}",
-                        count
-                    );
-                }
-            }
+            max_snapshot_count = max_snapshot_count.max(count);
         }
 
-        (max_snapshot_count, last_screen, pty_closed, best_screen)
+        (max_snapshot_count, last_screen, pty_closed)
     }
 
     async fn shutdown(&mut self) {
@@ -3508,17 +3284,22 @@ fn replay_terminal_state_from_recording(recording_path: &Path) -> anyhow::Result
         TerminalState::new_with_scrollback(replay.initial_rows, replay.initial_cols, 1_000_000);
 
     for event in replay.events {
-        match event {
-            AhrEvent::Data { data, .. } => state.process_data(&data),
-            AhrEvent::Resize { cols, rows, .. } => state.resize(cols, rows),
-            AhrEvent::Snapshot(snapshot) => {
-                state.record_snapshot(snapshot);
-            }
-            AhrEvent::AgentEvent { .. } => {}
-        }
+        apply_replay_event(&mut state, event);
     }
     state.compute_indicator_lines();
     Ok(state)
+}
+
+/// Apply one replayed AHR event to `state`, as the live recorder applied it.
+fn apply_replay_event(state: &mut TerminalState, event: AhrEvent) {
+    match event {
+        AhrEvent::Data { data, .. } => state.process_data(&data),
+        AhrEvent::Resize { cols, rows, .. } => state.resize(cols, rows),
+        AhrEvent::Snapshot(snapshot) => {
+            state.record_snapshot(snapshot);
+        }
+        AhrEvent::AgentEvent { .. } => {}
+    }
 }
 
 fn validate_recording_request_capture_events(
@@ -4324,7 +4105,7 @@ fn validate_claude_hook_snapshots(
         let effective_line = snapshot.effective_indicator_line();
         anyhow::ensure!(
             state.has_snapshot_at_line(effective_line),
-            "Claude hook snapshot {:?} should have a gutter indicator at effective line {} in {}",
+            "Claude hook snapshot {:?} should be recorded at effective line {} in {}",
             snapshot.label,
             effective_line,
             recording_path.display()
@@ -4519,7 +4300,7 @@ fn validate_codex_tui_recording_snapshot_positions(
         let effective_line = snapshot.effective_indicator_line();
         anyhow::ensure!(
             state.has_snapshot_at_line(effective_line),
-            "Codex TUI protocol ToolResult snapshot {:?} should have a gutter indicator at effective line {} in {}",
+            "Codex TUI protocol ToolResult snapshot {:?} should be recorded at effective line {} in {}",
             snapshot.label,
             effective_line,
             recording_path.display()
@@ -5435,9 +5216,6 @@ fn claude_config() -> AgentTestConfig {
         // hook snapshot still proves the Claude hook path is active; other
         // agents keep higher floors where their protocol streams are stable.
         expected_min_snapshots: 1,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: Some(InitialRecorderInput::ChildPty {
@@ -5472,9 +5250,6 @@ fn claude_print_config() -> AgentTestConfig {
         // enough for this print-mode smoke path; the interactive Claude test
         // keeps the higher tool-boundary coverage floor.
         expected_min_snapshots: 1,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5520,9 +5295,6 @@ fn codex_config() -> AgentTestConfig {
         // request-capture regression must not depend on a long nested Codex
         // transcript completing under full-suite load.
         expected_min_snapshots: 7,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5555,9 +5327,6 @@ fn codex_tui_config() -> AgentTestConfig {
         ],
         model: Some("gpt-4o"),
         expected_min_snapshots: 2,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 5_000,
         initial_recorder_input: Some(InitialRecorderInput::ChildPty {
@@ -5602,9 +5371,6 @@ fn copilot_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
-        capture_initial_screen: false,
-        capture_after_screens: true,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5633,9 +5399,6 @@ fn gemini_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gemini-2.5-flash"),
         expected_min_snapshots: 1,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5673,9 +5436,6 @@ fn gemini_tui_config() -> AgentTestConfig {
         ],
         model: Some("gemini-2.5-flash"),
         expected_min_snapshots: 1,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 3_000,
         initial_recorder_input: None,
@@ -5713,9 +5473,6 @@ fn cursor_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5755,9 +5512,6 @@ fn cursor_tui_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 3_000,
         initial_recorder_input: Some(InitialRecorderInput::ChildPty {
@@ -5797,9 +5551,6 @@ fn goose_config() -> AgentTestConfig {
         ],
         model: Some("gpt-4o"),
         expected_min_snapshots: 5,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5836,9 +5587,6 @@ fn goose_tui_config() -> AgentTestConfig {
         ],
         model: Some("gpt-4o"),
         expected_min_snapshots: 9,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 4_000,
         initial_recorder_input: None,
@@ -5866,9 +5614,6 @@ fn amp_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 0,
-        capture_initial_screen: true,
-        capture_after_screens: true,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -5929,9 +5674,6 @@ fn opencode_config() -> AgentTestConfig {
         // with the mock server. The format is "provider/model".
         model: Some("openai/gpt-4o"),
         expected_min_snapshots: 8,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 4_000,
         initial_recorder_input: None,
@@ -5985,9 +5727,6 @@ fn opencode_tui_config() -> AgentTestConfig {
         // placement at every observed tool boundary without coupling the
         // assertion to OpenCode's session lifecycle.
         expected_min_snapshots: 4,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 4_000,
         initial_recorder_input: None,
@@ -6020,9 +5759,6 @@ fn grok_config() -> AgentTestConfig {
         ],
         model: Some("grok-build"),
         expected_min_snapshots: 4,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -6067,9 +5803,6 @@ fn qwen_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
@@ -6100,9 +5833,6 @@ fn qwen_tui_config() -> AgentTestConfig {
         extra_env: vec![("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "1000")],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
-        capture_initial_screen: false,
-        capture_after_screens: false,
-        capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 10_000,
         initial_recorder_input: None,
@@ -6117,9 +5847,6 @@ fn qwen_tui_config() -> AgentTestConfig {
 fn transparent_config(mut config: AgentTestConfig, snapshot_name: &'static str) -> AgentTestConfig {
     config.snapshot_name = snapshot_name;
     config.api_base_env = "";
-    config.capture_initial_screen = false;
-    config.capture_after_screens = false;
-    config.capture_after_screen_counts = None;
     config
 }
 
@@ -8755,7 +8482,7 @@ fn rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance() -> anyhow::
 /// This is the core test logic shared by all agent-specific test functions.
 /// It spawns the full stack (mock proxy -> `ah <agent>` with integrated
 /// recorder), polls for snapshot counter changes in the status bar, and
-/// captures golden screenshots at each increment.
+/// validates the recorded snapshots.
 async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<()> {
     // Check skip_reason BEFORE starting any infrastructure (mock proxy, PTY, etc.)
     if let Some(reason) = config.skip_reason {
@@ -8766,9 +8493,6 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     let agent_name = config.snapshot_name.to_string();
     let transparent_request_capture = config.api_base_env.is_empty();
     let expected_min_snapshots = config.expected_min_snapshots;
-    let capture_initial_screen = config.capture_initial_screen;
-    let capture_after_screens = config.capture_after_screens;
-    let capture_after_screen_counts = config.capture_after_screen_counts;
     let stop_after_expected_snapshots = config.stop_after_expected_snapshots;
     let settle_after_expected_snapshots =
         Duration::from_millis(config.settle_after_expected_snapshots_ms);
@@ -8906,14 +8630,12 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             h.shutdown().await;
             return Ok(());
         }
-        let has_indicator = TestHarness::has_gutter_indicator_in(&screen);
-        if expected_min_snapshots > 0 && has_indicator {
-            anyhow::ensure!(
-                shim_trace_validation.is_some() || recording_position_validation.is_some(),
-                "{} exited before the status bar appeared with a gutter indicator, but no structural trace or replay validation is configured",
-                agent_name
-            );
-
+        // An agent that ended before the status bar showed can still have
+        // recorded its snapshots: the structural trace and the AHR replay say
+        // whether it did.
+        if expected_min_snapshots > 0
+            && (shim_trace_validation.is_some() || recording_position_validation.is_some())
+        {
             let trace_log_path = h.trace_log_path.clone();
             let recording_path = h.recording_path.clone();
             h.shutdown().await;
@@ -8981,10 +8703,8 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     {
         let initial_count_before_pump = h.snapshot_count_from_screen().unwrap_or(0);
 
-        // Capture the initial screen only when no snapshots have already
-        // landed. Fast agents can record tool snapshots before the status bar
-        // is first observed, and those intermediate gutter positions are
-        // timing-dependent; the numeric max-count assertion below still
+        // Fast agents can record tool snapshots before the status bar is
+        // first observed; the numeric max-count assertion below still
         // enforces the active scenario.
         h.pump_output_for(Duration::from_millis(750)).await;
         let initial_count = h
@@ -8998,8 +8718,6 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                  {} may have processed the prompt during startup.",
                 initial_count, agent_name
             );
-        } else if capture_initial_screen {
-            h.capture_golden(&format!("snapshot_indicator_{}_initial", agent_name));
         }
 
         // Poll for snapshot counter changes even when the first render already
@@ -9007,13 +8725,11 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         // the status bar is first observed, but later multi-round responses may
         // still be pending.
         let stop_after_count = stop_after_expected_snapshots.then_some(expected_min_snapshots);
-        let (max_count, last_screen, pty_closed, _best_screen) = h
+        let (max_count, last_screen, pty_closed) = h
             .poll_for_snapshots(
                 poll_timeout,
                 stop_after_count,
                 settle_after_expected_snapshots,
-                capture_after_screens,
-                capture_after_screen_counts,
             )
             .await;
         let max_count = max_count.max(initial_count);
@@ -9037,10 +8753,8 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 retain_failure_artifact("trace log", h.trace_log_path.as_deref()),
                 retain_failure_artifact("AHR recording", h.recording_path.as_deref()),
             );
-            let has_indicator = TestHarness::has_gutter_indicator_in(&last_screen);
             eprintln!(
-                "No snapshots observed in counter. has_gutter_indicator={}\nLast screen:\n{}",
-                has_indicator,
+                "No snapshots observed in counter.\nLast screen:\n{}",
                 screen_prefix(&last_screen, 2000)
             );
             // Optional/unsupported agents may hit auth before they can be
@@ -9064,9 +8778,8 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                     agent_name
                 );
             }
-            anyhow::ensure!(
-                has_indicator,
-                "Expected at least one snapshot (counter or gutter indicator) for {}. \
+            anyhow::bail!(
+                "Expected at least one snapshot in the changes-recorded counter for {}. \
                  Possible causes per agent: PostToolUse hook did not fire (Claude); \
                  protocol ToolResult was not observed by the recorder \
                  (Codex/Cursor/OpenCode); a direct-child command or completed TUI tool \
@@ -9555,158 +9268,4 @@ async fn snapshot_indicator_qwen_tui() -> anyhow::Result<()> {
     let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(qwen_tui_config()).await
-}
-
-/// Verify that snapshot indicators are rendered at their computed gutter
-/// lines, and that the live status-bar line corresponds to the visible gutter
-/// row when that line is inside the current viewport.
-#[tokio::test]
-async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
-    let _ah = require_binary!("ah");
-    let _claude = require_binary!("claude");
-    let _proxy = require_binary!("llm-api-proxy");
-
-    let mut h = TestHarness::start_claude(120, 40).await?;
-
-    let status_bar_found = h.wait_for_status_bar().await?;
-    if !status_bar_found {
-        h.shutdown().await;
-        anyhow::bail!(
-            "PTY closed before status bar appeared; cannot verify gutter line correspondence"
-        );
-    }
-
-    // Poll until the regular Claude milestone count is visible. Claude's
-    // interactive TUI intentionally stays open at the prompt after the mocked
-    // scenario completes, so the test must not wait for process exit.
-    let expected_min_snapshots = claude_config().expected_min_snapshots;
-    let (max_count, last_screen, _pty_closed, best_screen) = h
-        .poll_for_snapshots(
-            // Under full-workspace parallel load, the mocked llm-api-proxy +
-            // claude TUI produces snapshots ~10× slower than in isolation
-            // (10s standalone vs. 96s under load). Extend the poll window to
-            // accommodate parallel contention while still failing loudly if
-            // the scenario never produces enough snapshots.
-            Duration::from_secs(180),
-            Some(expected_min_snapshots),
-            Duration::from_secs(2),
-            false,
-            None,
-        )
-        .await;
-
-    if max_count < expected_min_snapshots {
-        h.shutdown().await;
-        anyhow::bail!(
-            "Expected at least {expected_min_snapshots} snapshots during the Claude gutter correspondence session, observed {max_count}.\nLast screen:\n{}",
-            screen_prefix(&last_screen, 2000)
-        );
-    }
-
-    // Use the screen captured at the snapshot-count peak, not the settled
-    // screen: the poll runs through the settle window after the last new
-    // snapshot, so by the time it stops the turn has usually completed and
-    // the summary has scrolled the snapshot rows (and their gutter marks)
-    // out of the viewport. The count-peak screen still shows the live
-    // gutter indicators this correspondence check must map. The current
-    // status-bar spec intentionally shows session-health indicators
-    // ("changes recorded") and a right-docked scroll position, not the
-    // legacy raw "Last snapshot at line N" counter. Durable gutter-line
-    // correspondence is verified from the AHR replay below, where every
-    // persisted snapshot retains its computed line.
-    let screen = best_screen;
-    anyhow::ensure!(
-        screen.contains("changes recorded"),
-        "status bar did not contain the recorded-changes indicator with snapshot count {max_count}. Screen:\n{}",
-        screen_prefix(&screen, 2000)
-    );
-    let screen_lines = screen.lines().collect::<Vec<_>>();
-    let terminal_rows = screen_lines.len().saturating_sub(1);
-
-    let scroll_position: Option<(usize, usize)> = regex::Regex::new(r"(\d+)/(\d+)\s*↕")
-        .unwrap()
-        .captures(&screen)
-        .and_then(|caps| {
-            Some((
-                caps.get(1)?.as_str().parse().ok()?,
-                caps.get(2)?.as_str().parse().ok()?,
-            ))
-        });
-
-    let (_last_visible, total_rows) = scroll_position.with_context(|| {
-        format!(
-            "status bar did not contain a parseable right-docked scroll indicator. Screen:\n{}",
-            screen_prefix(&screen, 2000)
-        )
-    })?;
-
-    let visible_gutter_rows = TestHarness::visible_gutter_indicator_rows(&screen);
-    anyhow::ensure!(
-        total_rows > 0,
-        "status bar reported a zero-row scroll range. Screen:\n{}",
-        screen_prefix(&screen, 2000)
-    );
-    anyhow::ensure!(
-        !visible_gutter_rows.is_empty(),
-        "screen with snapshot count {max_count} did not contain a visible gutter indicator. Screen:\n{}",
-        screen_prefix(&screen, 2000)
-    );
-
-    let recording_path = h
-        .recording_path
-        .clone()
-        .context("Claude gutter correspondence test requires an AHR recording path")?;
-
-    h.shutdown().await;
-    let state = replay_terminal_state_from_recording(&recording_path)?;
-    anyhow::ensure!(
-        state.all_snapshots().len() >= max_count,
-        "AHR replay for {} should contain at least {max_count} snapshots, found {}",
-        recording_path.display(),
-        state.all_snapshots().len()
-    );
-    for snapshot in state.all_snapshots().iter().take(max_count) {
-        let indicator_line = snapshot.effective_indicator_line();
-        anyhow::ensure!(
-            state.has_snapshot_at_line(indicator_line),
-            "Snapshot {:?} should render a gutter indicator at effective line {} in {}",
-            snapshot.label,
-            indicator_line,
-            recording_path.display()
-        );
-    }
-
-    let snapshot_lines = state
-        .all_snapshots()
-        .iter()
-        .take(max_count)
-        .map(|snapshot| snapshot.effective_indicator_line())
-        .collect::<std::collections::HashSet<_>>();
-    let first_visible = if terminal_rows == 0 {
-        1
-    } else if let Some((last_visible, total_rows)) = TestHarness::parse_scroll_position(&screen) {
-        anyhow::ensure!(
-            last_visible <= total_rows,
-            "status bar reported scroll position {last_visible}/{total_rows}, where current exceeds total. Screen:\n{}",
-            screen_prefix(&screen, 2000)
-        );
-        last_visible.saturating_sub(terminal_rows.saturating_sub(1)).max(1)
-    } else {
-        1
-    };
-    for screen_row in visible_gutter_rows {
-        let line_number = first_visible + screen_row;
-        let indicator_line = LineIndex(line_number.saturating_sub(1));
-        anyhow::ensure!(
-            snapshot_lines.contains(&indicator_line),
-            "visible gutter row {} maps to content line {line_number}, \
-             but replayed AHR snapshots for {} did not contain that effective line. \
-             Snapshot lines: {:?}. Screen:\n{}",
-            screen_row + 1,
-            recording_path.display(),
-            snapshot_lines,
-            screen_prefix(&screen, 2000)
-        );
-    }
-    Ok(())
 }

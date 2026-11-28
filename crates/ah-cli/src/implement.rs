@@ -336,6 +336,8 @@ impl ImplementArgs {
             final_message: None,
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
+            description: None,
+            name: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(repo_root, config, ah_lib))
             .await
@@ -1850,10 +1852,8 @@ fn normalize_driver_api_url(api_url: &str) -> String {
 ///
 /// The supervisor runs non-interactive, no-sandbox, in the requested working
 /// copy, fed the rendered driver prompt via `--prompt-file`. Only an operator
-/// `--model` is forwarded: the launched `ah agent start` applies the precedence
-/// of specs/Configuration.md § Quality-first model defaults (native agent
-/// configuration, then the shared policy), and a policy `--model` here would
-/// displace the native choice.
+/// `--model` is forwarded: without one, the launched `ah agent start` adds no
+/// model and the agent chooses its own (specs/Model-Selection.md).
 pub(crate) fn build_agentic_launch_args(
     agent: &str,
     model: Option<&str>,
@@ -1972,8 +1972,7 @@ fn build_loop_driver_args(
 
     // Model selection. Only an operator `--model` is forwarded. Without one the
     // driver omits `settings.model`, and each session's `ah agent start`
-    // resolves native agent configuration before the shared policy model
-    // (specs/Configuration.md § Quality-first model defaults).
+    // adds no model, so the agent chooses its own (specs/Model-Selection.md).
     if let Some(m) = model {
         args.push("--model".to_string());
         args.push(m.to_string());

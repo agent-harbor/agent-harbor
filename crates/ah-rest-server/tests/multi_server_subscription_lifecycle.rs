@@ -63,6 +63,7 @@ fn catalog(listener: &TcpListener) -> BTreeMap<String, ServerEntry> {
     BTreeMap::from([(
         "work".to_string(),
         ServerEntry {
+            fallback_urls: Vec::new(),
             url: format!(
                 "http://{}",
                 listener.local_addr().expect("listener address")

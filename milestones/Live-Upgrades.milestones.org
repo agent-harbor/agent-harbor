@@ -1,0 +1,1238 @@
+#+TITLE: Live Upgrades Milestones
+
+* Document
+  :PROPERTIES:
+  :status: in_progress
+  :current_milestone: LU-M2
+  :last_updated: 2026-11-03
+  :executive_summary: Make every layer of a running Agent Harbor installation upgradable without interrupting sessions, starting with the `ai --ah-lite` launch shape the fleet runs: daemon hand-over that the next launch keeps (M1), daemon restarts that never mark live sessions stopped or downgrade (M2), the agent PTY moved out of the viewer into a headless runner (M3), in-place viewer upgrades behind an "upgrading" placeholder (M4), a safe-checkpoint detector (M5), agent upgrade policies and version transitions (M6), and `ah upgrade` plus the fleet procedure (M7); Windows follows in its own track (W1 to W3).
+  :next_steps: LU-M1 completed 2026-11-03. The spec and OD-1 to OD-20 were approved on 2026-11-03. LU-M2 (this session), LU-M3 (nixos-ci-bare-001:lu-m3) and LU-M5 (nixos-ci-bare-001:lu-m5) are in progress in parallel; LU-W1 can start on a Windows host after LU-M3.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The operator's decisions of 2026-11-03, recorded as LU-AREQ1 to LU-AREQ10 and the decided OD-1 to OD-20 in specs/Live-Upgrades.md.
+  :related_specs: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]], [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/CLI/session.md][CLI/session.md]]
+  :END:
+
+  Every milestone lands on =agents= with a failing test first (proven by
+  reverting the fix) and is read by a separate adversarial reviewer session
+  before it is pushed. "Implementer" names who builds it; "parallel" says
+  whether it needs its own session.
+
+** Dependency Graph
+
+   #+begin_example
+   M1 ── M2 ──────────────┐
+          │               ├── M7 (ah upgrade, fleet procedure, dotfiles)
+   M3 ── M4               │      (M2 and M3 share the parenting model:
+    │                     │       the daemon spawns runners, LU-M2 first)
+    │                     │
+    └──── M6 ─────────────┘
+   M5 ───┘
+
+   W1 ── W2               (Windows track, on a Windows host;
+    └─── W3                after M3, M5 and M6 settle the protocols)
+   #+end_example
+
+   - M1, M3 and M5 have no dependencies and can run at the same time.
+   - M2 follows M1 (same files: daemon startup and the client's version
+     policy).
+   - M3 follows M2 for the parenting model (the daemon's =SpawnRunner=);
+     M3's viewer work can start in parallel.
+   - M4 follows M3 (the viewer must be a follower before it can re-exec).
+   - M6 needs M3 (runner replacement) and M5 (checkpoints).
+   - M7 needs M1 and M2 for the daemon step, M4 for viewers, M6 for agents.
+     Its dotfiles step can land after M1 and M2 alone.
+   - W1 to W3 reuse the protocols of M3 to M6 (session socket, hand-off
+     file, checkpoint, capture), so each starts once its Linux counterpart
+     has landed; they share no files with the Linux milestones' platform
+     code.
+
+* Milestones
+
+** LU-M1: The daemon publishes the payload identity its clients compute
+   :PROPERTIES:
+   :status: completed
+   :implementer: the live-upgrades worker session on nixos-ci-bare-003 (this one)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on:
+   :END:
+
+   Issue =2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon=.
+   Spec: Live-Upgrades.md § Daemon identity (LU-M1). A defect fix under the
+   already-governing Daemon-Hot-Upgrades.md (its successor must be the serving
+   daemon), so it does not wait for Live-Upgrades.md to be approved.
+
+*** Deliverables
+    - [X] A daemon given no =AH_DAEMON_PAYLOAD_VERSION= publishes the identity
+      of its identity executable (=AH_BIN= when set, else the running
+      executable), the rule its clients apply; the successor and rollback
+      daemons get =AH_BIN= set to their own binary.
+    - [X] The hand-over successor is no longer stamped with the
+      installed-version directory's name.
+    - [X] Existing hand-over tests assert the identity instead of the
+      directory name.
+    - [X] Verified end to end in the lab (nixos-ci-bare-003): fleet-pin daemon
+      with a live session, hand-over to the fixed build, then an =ah claude=
+      launch of that build keeps the successor and the session =running=.
+
+*** Verification
+    - test_name: unstamped_daemon_publishes_its_executable_identity
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: A daemon its spawner did not stamp publishes the identity its build's clients compute.
+      status: passing (failed without the fix, 2026-11-03)
+    - test_name: handover_completes_when_the_predecessor_drains_longer_than_the_prepare_budget
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: The successor publishes this build's identity (asserted for every successful hand-over test through assert_handover_succeeded).
+      status: passing (failed without the fix, 2026-11-03)
+    - test_name: successor_behind_a_wrapper_publishes_the_identity_its_clients_compute
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: A successor whose bin/ah is a Nix-style wrapper publishes the wrapper's identity, not the stale AH_BIN the coordinator inherited.
+      status: passing (failed with the AH_BIN fix disabled, 2026-11-03)
+
+** LU-M2: Daemon restarts never mark live sessions stopped, never downgrade, and never die with one session
+   :PROPERTIES:
+   :status: in_progress
+   :implementer: the live-upgrades worker session on nixos-ci-bare-003
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M1
+   :depends_on: LU-M1
+   :END:
+
+   Issues =2026-10-31-a-daemon-restart-marks-a-running-interactive-session-stopped=,
+   =2026-11-02-an-agent-session-keeps-calling-the-ah-it-was-launched-with-after-the-host-upgrades=,
+   =2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends=.
+   Spec: Live-Upgrades.md § Daemon identity (LU-M1), § Daemon replacement (LU-M2),
+   § Who starts the runner; OD-5, OD-6, OD-18 (all decided).
+
+*** Deliverables
+    - [X] A restart stops only sessions whose runner did not re-register in
+      the grace window and whose recorded recorder process is gone; a
+      re-registering runner restores =running= (grace, mark and revival from
+      issue 2026-10-31, the recorder-process record from LU-M2). The visible
+      =reconnecting= state (OD-5) moved to LU-M7 with the rest of § Display.
+    - [X] "Current" is the activation store's current root, applied only to
+      the daemon the activation recorded; no store, no current build.
+    - [X] A client never replaces the current daemon; every spawn of a
+      governed daemon (recorders included) runs the current build.
+    - [X] A daemon spawn from inside a supervised agent tree goes through
+      the session's recorder (OD-6), legacy foreground sessions included;
+      an unreachable route fails naming =ah server autostart=.
+    - [X] OD-18: the successor inherits the predecessor's =PATH= on Linux,
+      and a strict client never replaces a current daemon over host-tool
+      drift.
+    - [X] The Home Manager module's activation no longer aborts a switch
+      when a hand-over fails.
+    - [X] A launch no longer pins its agent to its own store path when
+      =PATH= already reaches the same =ah= through the profile link (issue
+      2026-11-02).
+    - [ ] dotfiles: import the Home Manager module so =home-switch= hands the
+      per-user daemon over (branch =lu-m2-per-user-daemon-activation=, 30da928);
+      merge after the fleet pin carries LU-M1 and LU-M2.
+
+*** Verification
+    - test_name: older_client_does_not_downgrade_the_current_daemon
+      file: crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+      description: A strict client of an older build uses the current daemon instead of replacing it.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: current_client_replaces_an_older_daemon
+      file: crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+      description: A daemon of an older build is replaced by the current build, started from its launcher without the spawning build runtime environment.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: daemon_spawned_in_an_agent_tree_outlives_the_session
+      file: crates/ah-cli/tests/daemon_live_upgrade_m2.rs
+      description: A daemon an ah command inside a supervised agent tree starts survives the end of that tree.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: successor_inherits_the_predecessors_path
+      file: crates/ah-cli/tests/daemon_hot_upgrade_handover.rs
+      description: The hand-over successor resolves host tools from the predecessor daemon PATH, not the coordinator one.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: daemon_restart_keeps_live_sessions_running
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: A session whose recorder process lives is not stopped after the startup grace, and is stopped once it exits.
+      status: passing (failed with the fix disabled, 2026-11-03)
+    - test_name: an_older_client_never_replaces_the_current_daemon
+      file: crates/ah-server/src/current_build.rs
+      description: The replacement decision keeps a current daemon for an older client and for host-tool drift (OD-18).
+      status: passing (2026-11-03)
+    - test_name: agent_path_reaches_ah_through_the_profile_not_a_pinned_store_path
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: Under the Nix layout, the agent keeps the profile route to ah and loses the store directory that pins the launching build.
+      status: passing (failed with the fix disabled, 2026-11-03)
+
+** LU-M3: `ah <agent>` runs its agent under a headless runner and becomes its viewer
+   :PROPERTIES:
+   :status: in_progress
+   :implementer: worker session nixos-ci-bare-001:lu-m3
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Issue =2026-11-03-closing-the-viewer-of-an-ah-agent-launch-ends-its-agent=.
+   Spec: Live-Upgrades.md § Target Process Model, § What the foreground
+   viewer still owes the person who launched it; OD-1 (decided).
+
+*** Deliverables
+    - [X] The foreground launch starts the runner detached and execs
+      =ah session attach --launched <id>= in the same terminal (03e88e29f).
+    - [X] The runner serves a session socket whose snapshot carries the
+      cursor and terminal modes (9fed8f1834): a private, owner-only
+      =ah-sess/<short-id>/runner.sock=, painted from a terminal model on the
+      viewer's =RequestScreenBacklog=
+      (=specs/Live-Upgrades-M3-Snapshot-Attach-Design.md=).
+    - [X] The launch's exit status is the agent's (03e88e29f).
+    - [X] Closing the pane leaves the session running detached (OD-1,
+      03e88e29f).
+    - [ ] Ctrl-C, resize and the close command (=Ctrl+^= leader, then =F10=)
+      behave as today.
+    - [ ] The parenting model of § Who starts the runner (a systemd transient
+      service, or the daemon's =SpawnRunner=), shared with the daemon spawn of LU-M2.
+    - [X] The pane marker (=@ah_attach_session=, =@ah_agent_pid=), and
+      dotfiles =ai-restore-sessions= reading it instead of walking
+      =pane_pid='s tree (03e88e29f; dotfiles main 90de5b2). Deviation:
+      =@ah_agent_pid= holds the runner's main pid, not the agent's.
+    - [ ] The attach viewer offers every command of today's in-process viewer
+      (overlay, Agent Activity view, leader commands).
+
+*** Verification
+    - test_name: foreground_launch_exit_status_is_the_agents
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: The viewer of a foreground launch exits with the agent's exit status.
+      status: passing (2026-11-03, reported by lu-m3)
+    - test_name: foreground_launch_survives_pane_kill
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: Killing the pane of a foreground launch leaves the agent running and its session attachable.
+      status: passing (2026-11-03, reported by lu-m3)
+    - test_name: late_attach_after_eviction_shows_the_current_screen
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: A viewer attaching after 4.5 MB of output evicted the agent's hide-cursor sequence shows the current screen with the cursor hidden.
+      status: passing (2026-11-07, nixos-ci-bare-002, 9fed8f1834; with the 14 other live_upgrades_m3 tests)
+
+** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
+   :PROPERTIES:
+   :status: completed
+   :implementer: worker session lu-cursor-m4 (fleet, launched by agent-upgrades)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M3
+   :depends_on: LU-M3
+   :END:
+
+   Spec: Live-Upgrades.md § Viewer Upgrades; OD-3 (decided). Amended in
+   LU-M4 (§ Trigger, § Restart in place step 2, § Running an older build;
+   each marked "Amended in LU-M4").
+
+   Completed 2026-11-08 by 79b91fe4bc (on =agents= through 8ae76995d5).
+   Three items wait on later milestones and move to them:
+   =ViewerUpgradeRequested= to LU-M7 (its sender is step (2) of
+   =ah upgrade apply=), and the wait while the session reports
+   =RunnerReplacing= and the agent rollback to LU-M6 (the message and the
+   agent hand-over are LU-M6's). Not done anywhere yet: reopening a crashed
+   viewer in a new window on a backend without a respawn primitive, and the
+   native multiplexer's production wiring (no production path puts a viewer
+   in a native pane).
+
+*** Deliverables
+    - [X] Trigger (activation pointer, =ViewerUpgradeRequested=), the
+      placeholder, the restart state file, =execve= of the new build, and
+      the fallback to the previous build.
+      - [X] The activation-pointer trigger (=current.json=, else the stable
+        launcher on =PATH=), compared by =AH_RUNTIME_ROOT= about once a
+        second; the placeholder over the dimmed screen; the 0600
+        =viewer-restart-<pid>.json= state file; =execve= as
+        =--resume-viewer=; the fallback with the failure on the status row,
+        not retried for the same build (=crates/ah-cli/src/viewer_upgrade.rs=,
+        =session_attach_terminal.rs= =watch_for_upgrades=).
+      - [X] The viewer of a launch waits (up to 10 s) for its runner's
+        =runner.sock= before it resolves its route: it used to fall through
+        to the daemon's WebSocket for its whole life when it started before
+        the runner served the socket, and then could neither repaint from
+        the runner nor upgrade.
+      - Moved to LU-M7: =ViewerUpgradeRequested=. Viewers have no daemon
+        control connection, and its sender is =ah upgrade apply= step (2).
+        The pointer trigger already moves every viewer after an activation.
+    - [X] The =--check-viewer= pre-flight before the =execve=, and the wait
+      while the session reports =RunnerReplacing=.
+      - [X] =--check-viewer= (follows the session as a plain follower,
+        answers =ready=, 10 s budget, killed when it runs out).
+      - Moved to LU-M6: the wait while the session reports
+        =RunnerReplacing=. The message does not exist yet (LU-M6 adds it).
+        Verified there by =viewer_and_agent_upgrade_at_once=.
+    - [X] Running an older build outside the newer session (§ Running an
+      older build).
+      - [X] The one variable list (=ah_core::session_shim_environment=),
+        applied to the auto-spawned daemon, every activation hand-over (the
+        daemon rollback included) and the activation's version probe;
+        verified by =upgrade_apply_hands_an_older_daemon_over_to_the_installed_version=.
+      - [X] The viewer's move to another build (a rollback of the pointer
+        included), its check, and a respawn into the build a crashed viewer
+        ran (=rollback_launch_has_no_shim_environment=).
+      - Moved to LU-M6: the agent rollback.
+    - [X] A respawn operation on the =Multiplexer= trait, used for crashed
+      viewers only (upgrades stay on =execve=): tmux =respawn-pane -k=,
+      kill-then-spawn in the same =AhPane=, and zellij, screen, WezTerm and
+      kitty wherever their control interface allows, each backend's spec
+      recording its primitive or why it has none.
+      - [X] =Multiplexer::respawn_pane= (=NotAvailable= by default), tmux
+        =respawn-pane -k= (=respawn_pane_replaces_the_process_in_place= in
+        =ah-mux=, which runs only with =CI= unset, as every tmux runtime
+        test there), and the native =AhMultiplexer::respawn_pane= /
+        =AhPane::respawn= (=respawn_replaces_the_process_in_place=).
+      - [X] The crash detection that calls it (=crates/ah-cli/src/viewer_respawn.rs=):
+        a viewer that is its pane's process arms the pane with a 0600
+        respawn spec; tmux keeps the dead pane and runs
+        =ah session viewer-exited= from a pane =pane-died= hook; the native
+        multiplexer asks the pane's =ExitPolicy=. Respawn only when the spec
+        is still there (a clean exit disarms), the session's socket is
+        served, and fewer than 3 respawns in 60 s.
+      - [X] zellij, screen, WezTerm and kitty: none has a primitive (each
+        can keep a dead pane but cannot start a process in it from outside),
+        so =respawn_pane= stays =NotAvailable= there; each backend's spec
+        records why (=specs/Terminal-Multiplexers/*.md= § Replacing a Pane's
+        Process).
+
+*** Verification
+    - test_name: viewer_upgrade_in_place_tmux
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: The launch's viewer in a tmux pane moves to the new build in the same process behind the placeholder; pane, size and layout unchanged; keys reach the agent.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: viewer_upgrade_in_place_native
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: The same in a pane of the native multiplexer: same process and size, placeholder, then the agent's screen.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: viewer_upgrade_falls_back_to_previous_build
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A new build whose check fails is not execed: the viewer stays, reports it on its status row, and does not retry it.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: viewer_upgrade_falls_back_when_the_check_hangs
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A check that does not answer within 10 s is a failed check.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: crashed_viewer_is_respawned_in_place_tmux
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A killed viewer is started again in the same tmux pane; a viewer that detaches is not.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: crashed_viewer_is_respawned_in_place_native
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A killed viewer is started again in the same native pane by its exit policy.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: rollback_launch_has_no_shim_environment
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A viewer inside a session moved to an older build runs it, and its check, with none of the session's command-trace variables.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+
+*** Review findings left open (LU-M4)
+    - =ah session viewer-exited= and the respawned viewer start with the
+      tmux server's environment, and apply the respawn spec's environment
+      only afterwards.
+    - =TmuxMultiplexer::for_current_client= names the server by
+      =-L <socket basename>=, wrong for a server started with =-S= outside
+      tmux's socket directory.
+    - The non-systemd detached runner still inherits
+      =AH_VIEWER_RESPAWN_SPEC=.
+    - No end-to-end test of the Close path (remain set by arming, then
+      =kill-pane=) or of the give-up after 3 respawns in 60 s.
+    - A respawn spec can be left in the run directory after its pane is
+      killed from outside.
+
+*** Hand-off to the LU-M4 session (written 2026-11-07 by lu-m3)
+    - Design: =specs/Live-Upgrades-M4-Design.md= (proposal for review by
+      ah-live-upgrades; =Live-Upgrades.md= is not edited there). Sections:
+      Placeholder, Hand-over, Respawn, Rollback constraint, Named tests, Open
+      questions.
+    - Rollback constraint: an older =ah= launched from inside a newer session
+      inherits both shims and spins at 100% CPU (nixos-ci-bare-003:viewer-enter
+      relay). A rollback must not launch an older =ah= inside the newer shim
+      environment. Design section "Rollback constraint" states the rule; the
+      named test =rollback_launch_has_no_shim_environment= pins it.
+    - Named tests: six =#[ignore]= tests in =crates/ah-cli/tests/live_upgrades_m4.rs=
+      (=viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
+      =viewer_upgrade_falls_back_to_previous_build=,
+      =crashed_viewer_is_respawned_in_place_tmux=,
+      =crashed_viewer_is_respawned_in_place_native=,
+      =rollback_launch_has_no_shim_environment=). Each =panic!=s with an LU-M4
+      message until implemented; remove the =#[ignore]= with the implementation.
+    - RESOLVED (2026-11-07, LU-M4 session): which server the foreground
+      viewer's socket reaches. Every process of the late-attach test ran the
+      test build (runner =ah claude --no-sandbox …= under =systemd --user=);
+      the guess about a daemon with its own =ah= was wrong. The runner, which
+      records through =ah_tui::record::execute=, bound no follower socket
+      (=session_socket: None=), so viewers attached through the daemon's
+      terminal WebSocket, which replays retained frames and drops the
+      viewer's request. Since 9fed8f1834 the runner serves
+      =ah-sess/<short-id>/runner.sock= and viewers take the local route to
+      it; the hand-over can build on =serve_follower=-style followers of the
+      runner (ah-tui's follower socket and the passthrough recorder's now
+      share ah-recorder's backlog and snapshot helpers).
+    - Viewer/runner split to build on: viewer = =ah session attach --launched=
+      (session_cmd.rs =run_attached_terminal=, session_attach_terminal.rs);
+      follower = show_execution.rs =run_follower_with_options=; wire =
+      ah-passthrough-protocol FollowerToServer / ServerToFollower over the
+      runner's follower socket (ah-tui record.rs =setup_session_socket=).
+      Exit status: =FollowerOptions::exit_status_tx=.
+    - Done: the screen-snapshot change for the cursor check (9fed8f1834,
+      on top of the red tests of =d84964f71=).
+
+
+** LU-M5: The activity record, safe checkpoints and the restart capture
+   :PROPERTIES:
+   :status: in_progress
+   :implementer: worker session lu-cursor-m4 (fleet, launched by agent-upgrades), from 2026-11-08; before it nixos-ci-bare-001:lu-m5
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Spec: Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture
+   (LU-AREQ8, LU-AREQ9, LU-AREQ10), § Versions no declaration covers; OD-4,
+   OD-15, OD-17, OD-19, OD-20 (all decided).
+
+   Progress (eaed370e8): the tracker for live signals, the per-agent
+   declarations, the version probe decision, the capture field names, and
+   the appended =SessionActivityObservation= event for
+   =session.restart.capture= and =session.activity.discrepancy= landed.
+   =resume_behavior= measured on the lab mock: claude-code, codex, grok and
+   opencode start no turn by themselves after a checkpoint or a mid-turn
+   stop; agy and amp are unmeasured (blocked in the lab). Open: the recorder
+   feeding the tracker, a restart path writing the capture, and the probe
+   runner that starts a real executable (lab only so far).
+
+   The SSZ rules of 5d966fd91 (=SessionAwaitingInput= keeps its pre-LU-M5
+   layout; the kind travels as the appended =SessionAwaitingInputKind=
+   variant) are in specs/Session-Events.md, marked for operator
+   confirmation.
+
+*** Deliverables
+    - [X] The awaiting-input event carries a kind (turn finished, question
+      pending, unknown), so the detector never reads the =claude-stop-hook=
+      label (38a57e490, wire layout 5d966fd91).
+    - [X] The =ah-agent-activity= crate: the activity record, the safe
+      checkpoint predicate with the 5 s quiet period (menus, dialogs,
+      questions and unobservable fields block; watchers, background work and
+      schedules do not), the restart capture with redaction and draft
+      exclusion, and the discrepancy rules (38a57e490). Fed by live signals
+      in the items below.
+    - [X] Wire compatibility across builds (LU-AREQ7): the successor decodes
+      every event an older runner sends. Observed 2026-11-04 on gpu-server-001:
+      =Failed to decode inner SessionEvent from SessionEventSeq ...
+      OffsetSkipsVariableBytes(13)= for an older recorder after a hand-over.
+      Golden bytes of every =SessionEvent= variant the previous pin sends;
+      test =old_runner_events_decode_in_the_successor=.
+      Progress: the awaiting-input frame of the older three-field build (the
+      gpu-server-001 case) decodes since e3b7735bf; the park and its kind are
+      kept locally and only the park goes upstream, so the sequence stays
+      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=).
+      Done: =crates/ah-rest-api-contract/tests/session_event_wire_golden.rs=
+      holds the bytes pin 11's own build (efe2c0ec9c0) writes for one sample
+      of every variant, checked in both directions, and
+      =just test-pin-compatibility= runs it with the older-layout decoders and
+      the =ahead= database tests on every pin candidate. Pin 12's review
+      found that 9825f3f6 had reshaped =SessionGitCommitAttributedEvent=, and
+      the golden test fails on that layout;
+      the patch id now travels as the appended =SessionGitCommitPatchId=, and
+      9825f3f6's frames still decode
+      (=crates/ah-core/tests/commit_patch_id_mixed_build.rs=).
+    - [-] =tool_executions= for every agent from the agent's direct command
+      relays (background keepers and watchers are recorded but do not block,
+      LU-AREQ8).
+      - [X] The native recorder lists the command-tree supervisor's tree once
+        a second (Linux): the outermost relays under its main child are tool
+        executions, its other children background
+        (=crates/ah-agent-activity/src/process_tree.rs=,
+        =crates/ah-tui/src/activity_tree.rs=). =tool_executions= is observed
+        only where relays run or Claude Code's ledger reads the transcript;
+        before, codex, grok and opencode declared it observed with nothing
+        feeding it (=declared_tool_executions_need_relays=, red first).
+      - [ ] The passthrough recorder (no supervisor) and macOS (no reader).
+      - [ ] Grok (no verified takeover harness), and agy (its commands are not
+        relayed): their tool executions stay unobservable.
+      - [X] A command the relay runs in place (issue
+        =2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record=).
+    - [-] The activity record from the generic signals (command relay and
+      keepers, process tree, listening sockets, PTY screen, hook events,
+      =ah agent list-background=), and the checkpoint the daemon can query.
+      - [X] The checkpoint the daemon can query: =session.activity.checkpoint=
+        for every agent, =session_checkpoint_reached= with the quiet period
+        (=crates/ah-agent-activity/tests/checkpoint_publisher.rs=,
+        =lu_m5_session_summary_projects_the_checkpoint=).
+      - [X] The PTY screen (=classify_screen=) and the hook boundary feed the
+        record for every agent; before, =ui= stayed unknown and no session
+        could reach a checkpoint. Only Claude Code's idle prompt is declared.
+      - [-] Listening sockets and =ah agent list-background=: decided to add
+        no feed (Live-Upgrades.md § Generic signals, "Amended in LU-M5"): a
+        socket cannot tell the agent's own server from one it started, and
+        the registry's commands are the keepers the tree lists. Revisit when
+        a per-agent measurement makes =background= observable.
+    - [X] Measure the idle prompts of codex, grok, opencode and agy (lab, on
+      the scenario mock, per version): the screen pattern each declaration's
+      =idle_prompt= holds, and how a menu or dialog over it looks. Done
+      2026-11-08 (codex 0.165.0, grok 1.0.70, opencode 1.19.4, agy 1.3.5):
+      =specs/evidence/live-upgrades-lu-m5/idle-prompts.md=, the real screens in
+      =crates/ah-agent-activity/tests/fixtures/idle-prompts/=, and
+      =idle_prompt_<agent>= over them. The declarations carry the prompt and its
+      =PromptFrame=. Not measured: permission and question dialogs the agent
+      raises (the one-turn scenario has no tool call), and amp.
+    - [-] Negative screens for the idle prompts: the agent-raised dialogs of
+      Claude Code, codex, grok, opencode and agy must never classify as the
+      idle prompt. Driven in the lab 2026-11-09 (the declared versions, agents
+      set to ask), captured in =crates/ah-agent-activity/tests/fixtures/dialogs/=
+      and checked by =an_agent_raised_dialog_never_reads_as_idle= with the
+      question recognizer assumed blind.
+      - [X] Permission boxes: Claude Code, codex, grok, opencode, agy. Found:
+        Claude Code's box left the stale =❯ run it= echo as the last row that
+        matched the prompt, so the classifier read the screen as idle. Fixed in
+        =classify_screen=: the input row counts only with at most four
+        non-blank rows below it (=MAX_ROWS_BELOW_PROMPT=; idle screens have
+        two, a dialog under an echo has nine or more). Red first, and
+        =the_input_row_must_be_near_the_bottom= and the fixture test fail with
+        the fix reverted. The cost: a multi-line draft reads as unknown.
+      - [X] Question dialogs: Claude Code (=AskUserQuestion=), grok
+        (=ask_user_question=). Startup dialogs: Claude Code's trust folder and
+        custom API key (unnumbered =❯ No …= rows, indented, so not prompts),
+        agy's workspace trust.
+      - [ ] Not captured (retried by lu-m5d 2026-11-09, still not producible
+        on this lab; the recorder's question recognizer is still not shown to
+        see any of them, and the screen rules hold without it):
+        - codex's =request_user_input=: the mock drops the question unless codex
+          is in plan mode with a live tool list; the scripted =enterPlanMode=
+          does not reach it (unchanged from lu-m5c).
+        - opencode's =question= panel: with the mock at =--agent-version 1.2.27=
+          (the version whose question capability is recorded), the question as
+          the model's first answer and =OPENCODE_ENABLE_QUESTION_TOOL=1=, opencode
+          1.19.4 answers =Lab reply.= with no panel: the mock skips the step. Why
+          is not found: the =third-party/opencode= clone is from 2025 and shows
+          nothing of 1.19.4's gating. Lab modes added: =LAB_QUESTION_FIRST=1=,
+          =LAB_EXTRA_ENV=.
+        - agy's edit approval: a =write_to_file= with the required arguments
+          (=TargetFile=, =CodeContent=, =Description=, =EmptyFile=, =Overwrite=,
+          =toolSummary=, =toolAction=) is applied with no approval, in and
+          outside the trusted workspace; agy rewrites its =settings.json= on
+          start, so the lab's =toolPermission= is not honoured. agy's question
+          tool was not found.
+        - codex's and grok's trust dialogs and every update prompt: the update
+          prompts need the agent's own version check against the network, which
+          the lab blocks by design (opencode's =/update to install= hint is on
+          its home screen, in the idle fixtures).
+      - [X] Review findings of lu-m5c (2026-11-09), closed by lu-m5d:
+        a multi-line draft no longer blocks the checkpoint where the composer
+        has an edge (Claude Code and agy between rules, grok's box, opencode's
+        =╹▀= edge): the composer, not its first row, is what the window below is
+        counted from (=crates/ah-agent-activity/tests/screen_composer.rs=, real
+        four-line drafts of all five agents in =tests/fixtures/drafts/=; the
+        tests fail with the edge search reverted). The capture reads a
+        multi-row draft as unreadable instead of its first row alone
+        (=read_screen_draft= takes the frame; Live-Upgrades.md § Safe checkpoint
+        amended). opencode's =BarBlock= now has the window (the command palette,
+        captured, reads unknown). "Idle screens with five or more rows below the
+        prompt": measured, none exist apart from drafts: Claude Code's and
+        agy's, codex's and grok's slash popups, =@= completion, codex's queued
+        messages all draw above the composer.
+      - [X] codex's draft (lu-m5e, 2026-11-09; manager chose the codex-store
+        option, else report unreadable): codex 0.165.0 keeps the draft only in
+        memory (=specs/evidence/live-upgrades-lu-m5/codex-draft-store.md=), so
+        =DraftSource::EmptyOnly= reads an empty composer or its placeholder as
+        empty and every other codex draft as unreadable, never truncated
+        (=read_draft=, tests in =tests/draft.rs= fail with it off). Ctrl-C
+        writes the whole draft to =history.jsonl=: noted as an option, not used.
+      - [ ] Open: codex draws no edge and indents its footer like a draft's
+        rows, so a codex draft of more than three extra rows still reads
+        unknown (blocks the checkpoint). A dialog of four rows or
+        fewer under a stale echo still reads idle in codex's unframed layout,
+        and one of three rows or fewer under a stale echo with rules around
+        it in the others; none captured. A pointer-row menu in a grok box
+        whose rows are not numbered or pointed reads like a draft.
+      - Lab: =idle-prompt-lab.sh= takes =LAB_TOOL=1= (the first answer is a
+        tool call or question, =LAB_DIALOG=cmd|write|question=), =LAB_ASK=1=
+        (each agent set to ask), =LAB_NOTRUST=1=, =LAB_CMD=, =LAB_MOCK_VER=
+        (grok's and opencode's question capability is recorded only for older
+        versions) and =LAB_ESCALATE=1= (codex asks for approval only when the
+        model's call requests escalation, which the mock's mapping omits, so
+        =escalate_proxy.py= adds it on loopback). The scenario's tool step
+        must come first in the timeline, and agy needs a raw =run_command=.
+    - [ ] Turn state from the LLM stream in local-proxy mode. Publishing it
+      from the hub's =serve-remote= needs its own spec change
+      (Remote-LLM-Proxy.md) first and is not part of this milestone.
+    - [-] =session.restart.capture= before every restart, the activity record
+      in the manifest for unplanned ones, redaction through secret shielding,
+      =session.activity.discrepancy= events.
+      - [X] Unplanned: the native recorder writes =session.activity.record=
+        on change and as a heartbeat (it wrote none before, so a recovery
+        captured everything as unobservable); the capture names each
+        background process's pid (it did not).
+      - [X] Planned: =RestartCapture::at_stop= builds the capture at the stop,
+        redacted, with the cause
+        (=at_stop_lists_background_redacted_and_names_the_cause=).
+        Nothing calls it yet: the upgrade's =PrepareUpgrade= (LU-M6) writes it
+        before it stops the agent. The daemon's own resume already writes the
+        recovery capture.
+      - [ ] =started= of a captured item, and the agent report (the
+        declarations name none the runner reads yet).
+      - [ ] Review findings left open: the daemon's recovery capture records
+        =runner_generation= 0 and version =unknown= (nothing records the
+        generation or the agent's version in the history yet; LU-M6 owns the
+        generation), and it is written on every resume, planned or not. A
+        snapshot a newer build wrote with an unknown variant reads as no
+        snapshot (every class unobservable), which errs conservative.
+    - [X] The draft capture (OD-4): read from the input line at the idle
+      prompt, a collapsed paste counted unreadable, kept in a 0600
+      per-session file outside the capture, restored by bracketed paste
+      without submitting (c39f0ea53).
+    - [-] The =resume_behavior= and =rearm= measurements per agent and
+      version, after a checkpoint stop and after a mid-turn stop (OD-17).
+      =specs/evidence/live-upgrades-lu-m5/resume-behavior.md=.
+      - [X] claude-code 2.1.312, codex 0.165.0, grok 1.0.70, opencode 1.19.4
+        (2026-11-03).
+      - [X] agy 1.3.5 (2026-11-08): no turn by itself after either stop; a
+        killed command does not survive. Unblocked by the mock answering
+        agy's title request as housekeeping
+        (=agy_1_3_5_session_title_preserves_the_scripted_tool_call=) and a
+        =run_command= with 1.3.5's required arguments; the SQLite
+        =bad address= failure did not reproduce.
+      - [ ] amp: a turn runs against the mock with a scenario role, but its
+        resume reads the thread back from the server, and the mock keeps no
+        threads (issue
+        =2026-11-08-the-scenario-mock-keeps-no-amp-threads-so-amp-resume-cannot-be-measured=).
+    - [-] The Live-upgrade declarations verified per agent and version, with
+      the version probe in =RecoveryCapability=: the scenario files shipped
+      with the payload and the probe that runs a new executable through them,
+      results cached per executable identity, =probed= recorded (OD-20). The
+      probe's resume and draft checks land with LU-M6.
+      - [X] The real-executable layer (=probe_exec.rs=): executable identity,
+        the =--version= check run for real (scratch home, scrubbed
+        environment, timeout, process group), the per-host 0600 result file,
+        and =ProbeOutcome::Unavailable= for a host without a scenario driver
+        (=crates/ah-agent-activity/tests/probe_exec.rs=).
+      - [-] The scenario driver: the scenario files shipped with the payload,
+        and a =ScenarioDriver= that runs the executable through them against
+        the mock in a terminal (hooks, process tree, quit, resume).
+        - [X] The screen-only checks (lu-m5d, 613363fc29c, f1600a9a44f):
+          =PrivateTmux= (a tmux server on a private socket), the mock
+          launcher, each agent's scratch-home setup, and =run_screen_checks=:
+          a turn ends at the measured idle prompt with the reply on screen,
+          the agent quits with status 0 and prints its conversation id, and a
+          resume with that id shows the earlier reply at the idle prompt. The
+          five agents pass in the lab
+          (=crates/ah-agent-activity/tests/probe_lab_agents.rs=, ignored unless
+          =AH_PROBE_LAB_MOCK= names the mock).
+        - [X] The mock check on resumed history (lu-m5e): after the resume a
+          second prompt is typed and the mock's request log
+          (=--request-log --log-body --minimize-logs=, =RequestLog=) must hold
+          one request with both prompts, so an agent that draws its history
+          but starts a new conversation fails (=ScreenObservation::resume_history_sent=;
+          =tests/probe_request_log.rs=, =probe_tmux.rs=, the real five agents
+          pass in the lab on 2026-11-09 with the two-step scenario; an agent that
+          resumes with a summary or a server-side thread id and not the turn's
+          text would fail it).
+        - [X] The turn-end hooks (lu-m5e): =prepare_agent_lab= wires the hooks
+          Agent Harbor installs (=install_turn_hooks=, Claude Code's
+          =snapshot_hook_settings=) and codex's =notify= to a script that writes
+          a marker; =run_screen_checks= reads it after the first turn
+          (=ScreenObservation::turn_end_fired=). Measured in the lab for Claude
+          Code, codex, grok and opencode
+          (=specs/evidence/live-upgrades-lu-m5/turn-end-hooks.md=); agy loads its
+          hooks and runs none against the mock, so it has no turn-end check.
+          grok's config moved to =~/.grok= (=GROK_HOME= hides its hooks) with its
+          workspace trusted in advance.
+        - [X] The =ScenarioDriver= impl that joins the checks (lu-m5f,
+          6b927b0dec4, spec 5a31541f990): =LabScreenDriver= implements
+          =ScenarioDriver= through =join_checks=. A check the lab cannot
+          exercise is =ProbeUnavailable= for that check (never =false=, never
+          skipped; Live-Upgrades.md § Versions no declaration covers,
+          "Unavailable per check", approved by the manager 2026-11-09): agy's
+          turn end, Claude Code's =sub_agent_report=, =background_command= and
+          =watcher_class=, a history check without a request log, and the relay
+          check. A turn-end reading counts only when the turn reached the idle
+          prompt. A failure is named before an unavailable check, and an
+          unavailable answer is never cached. The five real agents give the
+          expected answers in the lab (=probe_lab_agents.rs=
+          =the_real_agents_are_unavailable_for_the_checks_the_lab_cannot_make=).
+          The two =probe_tmux= tests that needed =TURN_MARKER= were failing at
+          290c3f5f1ce (the session never set it) and are fixed.
+        - [-] The relay check (=tool_is_relay_child=): *not built; it is
+          =ProbeUnavailable= for every agent that declares =tool_executions=*, so
+          no version outside =tested_versions= reaches =probed= yet. Decision
+          (lu-m5f, 2026-11-09): neither option fits this milestone. A supervisor
+          (the =ah= recorder) or a =TakeoverServer= in the driver would both need
+          per-agent scripted tool calls the agent runs without a dialog, and the
+          lab found none that works for most (lu-m5e's measurements, not repeated by lu-m5f): codex runs its tools in the
+          app-server daemon, which started =tail -f /dev/null= directly with the
+          shim variables set (no relay); Claude Code's classifier blocks the call
+          unless its =settings.json= has a Bash allow rule and
+          =permissions.defaultMode=; grok has no verified takeover harness; agy's
+          commands are not relayed (it declares no =tool_executions=). Smallest
+          route when taken up: a =TakeoverServer= (=ah-command-relay=) bound in
+          the driver with =LD_PRELOAD=libah_command_trace_shim.so=,
+          =AH_COMMAND_RELAY= and =AH_ANTI_HALT_TAKEOVER= in the agent's
+          environment, a scripted =run_command= per agent, and the check =a
+          process whose argv =is_relay_argv= under the agent's pid=
+          (=TakeoverServer::registered= lists the relayed pids). Do codex first:
+          whether its daemon ever relays decides whether its declaration of
+          =tool_executions= is right.
+
+*** Verification
+    - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,
+      =checkpoint_waits_for_sub_agent=, =resume_behavior_<agent>=,
+      =checkpoint_not_blocked_by_watcher=,
+      =capture_lists_background_watchers_schedules_menus_queue_<agent>=,
+      =capture_is_redacted=, =discrepancy_is_logged=,
+      =declaration_version_probe_<agent>=.
+
+*** Update (2026-11-08/09, fleet session lu-m5b, launched by agent-upgrades)
+    - Landed on =agents=: c82dd69453a and 4499bf9ab80 (the checkpoint the
+      daemon can query, for every agent; review fixes), c8f9438685c (tests that
+      drive the recorder's tick and hook boundary; revert checks all red),
+      1464ec0329e (snapshot for unplanned restarts, =RestartCapture::at_stop=),
+      02388fe7c0f (the probe's real-executable layer), a2b87a1e5df (snapshot
+      redaction and probe hardening from review), 6cdf4c63118 and the commit
+      after it (a command the relay runs in place, with its review fix).
+      Every part had a separate adversarial review; all findings that were real
+      are fixed with a test, and the rest are listed in the items above.
+    - Decided, not built (Live-Upgrades.md § Generic signals, "Amended in
+      LU-M5"): listening sockets and =ah agent list-background= add no feed.
+    - The hand-off's open items, checked: agy resume's =bad address= did not
+      reproduce (measured 2026-11-08); amp stays blocked on the mock (issue);
+      the supervisor CPU spin has no cause found and no new data here; the
+      =direct_sessions_reach_hub_m20= failure is not in this milestone's code
+      (hub-session-identity owns it); the children-list read that can miss a
+      reparenting process for one listing is held by the 5 s quiet period and
+      is not fixed; the passthrough recorder and macOS still read no tree.
+    - Next, in order: (1) measure the idle prompts of codex, grok, opencode and
+      agy in the lab (own item above): without them those sessions show
+      =unobservable:ui= and reach no checkpoint; (2) the probe's
+      =ScenarioDriver= (needs 1); (3) LU-M6's =PrepareUpgrade= calls
+      =RestartCapture::at_stop= before it stops the agent and records the
+      runner generation and agent version the daemon's recovery capture lacks;
+      (4) a per-agent measurement that makes =background= observable.
+    - Working notes for the next session: =just test-rust-package-focused
+      <crate> <filter>= takes one substring filter (check the new test's name
+      matches it: a filter that matched nothing once read as "green"); commit
+      hooks run rustfmt and cargo-sort and fail the first commit when they
+      change a file, so restage and commit again; NixOS has no =/bin/bash=
+      (run helper scripts with =bash script=); a long =just= run under the
+      anti-halting shim is moved to the background after a while, so run it
+      with =setsid nohup= to a log and watch the log.
+
+*** Update (2026-11-09, fleet session lu-m5c, launched by agent-upgrades)
+    - Landed on =agents=: the agent-raised dialogs (item "Negative screens"
+      above): real dialog fixtures for Claude Code, codex, grok, opencode and
+      agy, a false idle found and fixed in =classify_screen= (red first, revert
+      checked), a measured Claude Code idle screen, the lab harness's dialog
+      modes, a separate adversarial review whose open findings are listed in
+      that item.
+    - Not done: (2) the probe's =ScenarioDriver= is not started. Scope found:
+      the lab script holds each agent's scratch-home setup (config, mock port,
+      version), which a Rust driver would carry; =turn_end_report= needs each
+      agent's hook or notify channel wired to a marker (Claude Stop hook, codex
+      =notify=, grok and agy hooks, opencode's AH plugin), =tool_is_relay_child=
+      needs the command relay and the process tree, and =resume_restores_history=
+      needs the mock to receive the earlier turns. The screen-only checks
+      (=quit_exits=, resume shows the earlier reply, the turn ends at the
+      measured idle prompt) can be done with tmux and =classify_screen= alone.
+    - (3) amp: unchanged, still blocked on the mock's missing thread wire (issue
+      =2026-11-08-the-scenario-mock-keeps-no-amp-threads-so-amp-resume-cannot-be-measured=).
+    - Lab notes: the mock keys its capability tables on the agent version
+      (=LAB_MOCK_VER=); a scripted tool step must come first in the timeline and
+      a question needs the scenario's =enterPlanMode= for codex, which did not
+      surface it here; agy needs a raw =run_command=; commit hooks reformat
+      files and refuse the first commit (restage); the =platform= submodule
+      needs =git submodule update --init --reference ../platform platform=
+      before any cargo run; =just test-rust-package= builds every helper
+      binary first (tens of minutes on a fresh workspace), so use
+      =test-rust-package-focused= while iterating.
+
+*** Update (2026-11-09, fleet session lu-m5d, launched by agent-upgrades)
+    - Landed on =agents=: 613363fc29c and f1600a9a44f (the probe's screen-only
+      checks on a private tmux, review fixes; five real agents pass), 97788b7718b
+      and 9c99eec77da (the composer follows its own edge, so a multi-line draft
+      does not block; opencode's window; Claude Code declared =Ruled=;
+      =read_screen_draft= finds an empty composer and reads a multi-row draft as
+      unreadable instead of truncating it; review fixes). Merge 2af3a7b2cea.
+      Each part had a separate adversarial review; the confirmed findings are
+      fixed with a test, each reverted and seen to fail.
+    - Spec amendment (Live-Upgrades.md § Safe checkpoint, "Capture"): a draft of
+      more than one row counts as not readable, and a draft of any height does not
+      block the checkpoint where the composer has an edge; codex stated as the
+      exception.
+    - Open, needs a product decision: codex's draft (see the "Negative screens"
+      item): restore the first row only (today), report every non-empty codex
+      draft as unreadable, or read codex's own draft store.
+    - Not done: the hook, relay and mock checks of the ScenarioDriver and its
+      =ScenarioDriver= impl. Scope found: =turn_end_report= can reuse the
+      installers of =ah-agents= (=notification_capability/tui.rs=,
+      =install_turn_hooks=: Grok, AntiGravity and the opencode plugin; Claude's
+      Stop hook in =claude.rs=; codex's =notify=) pointed at a script that writes
+      a marker, which needs =ah-agents= (or the hook JSON copied) on the
+      driver's side; the mock check can send a second turn after the resume and
+      read =--request-log= with =--log-body= for the first turn's text;
+      =tool_is_relay_child= needs the command relay under the supervisor, which
+      the lab does not run. A host that cannot exercise a declared check reports
+      =probe unavailable= for it.
+    - Lab notes: tmux's =send-keys C-q= does not reach grok (use =/exit=); every
+      agent prints its resume command when it quits (Claude =--resume=, codex
+      =resume=, grok =--resume=, opencode =-s=, agy =--conversation=), which the
+      driver reads; agy needs =C-c= twice; the mock's =LAB_REPLY_MS= delay does
+      not hold a turn open (a =tail -f /dev/null= tool call does).
+
+*** Update (2026-11-09, fleet session lu-m5e, launched by agent-upgrades)
+    - Landed on =agents=: b09a66d6fb1 (codex drafts: =DraftSource::EmptyOnly=,
+      =read_draft=, an empty-first-row hole closed for codex and composers
+      between rules; evidence =codex-draft-store.md=; spec § Safe checkpoint
+      "Capture" amended), 14d4acfb098 (the mock check on resumed history), and
+      the turn-end hooks commit after it. Each part had a separate adversarial
+      review; the real findings are fixed with a test, each seen to fail with
+      the fix reverted.
+    - codex's draft: no store (memory only), so every non-empty codex draft is
+      reported unreadable. Ctrl-C writes the whole draft to =history.jsonl=
+      (a keystroke, not a store): an option for the manager, not used.
+    - Spec amendment (Live-Upgrades.md § Safe checkpoint, "Capture"): codex's
+      draft is not readable, an empty composer means nothing but the footer
+      follows its input row, the placeholder is matched whole.
+    - Not done, in order:
+      1. =tool_is_relay_child=. Lab findings: the shim rewrites only
+         shell-command spawns (=interposes_on=) and needs
+         =LD_PRELOAD=libah_command_trace_shim.so=, =AH_COMMAND_RELAY= and
+         =AH_ANTI_HALT_TAKEOVER= (a bound =TakeoverServer= socket, not tried).
+         codex runs its tools in the app-server daemon, which started
+         =tail -f /dev/null= directly (no relay) in the lab with those
+         variables set and no server; Claude Code's auto-mode classifier blocks
+         the tool call against the mock (its =settings.json= needs a Bash allow
+         rule and =permissions.defaultMode=). What is missing is a supervisor
+         (the =ah= recorder, as in the 2026-11-04 =ah claude= run) or a
+         =TakeoverServer= in the driver. The check itself is simple: a process
+         whose argv =is_relay_argv= under the agent's pid.
+      2. The =ScenarioDriver= impl joining the screen checks
+         (=LabScreenDriver::screen_checks=: idle, quit, resume, history sent,
+         turn end) with the relay check. Mapping decisions the review left:
+         =turn_end_fired= =None= (agy: hooks not exercisable here) must become
+         =ProbeUnavailable{TurnEndReport}=, not =false= and not skipped, while
+         agy's declaration still says =Stop hook=; a declared check with no
+         observation here (=sub_agent_report=, =background_command=,
+         =watcher_class= for Claude Code) is =ProbeUnavailable= too, because
+         =evaluate= fails a declared signal that was not observed; spec
+         § Versions no declaration covers "Unavailable" needs the per-check
+         wording (it speaks only of a host with no driver). The check must
+         also treat =turn_end_fired= as meaningful only when
+         =turn_ends_at_idle= holds.
+      3. =probe_exec.rs= =ScenarioObservation= has bool fields where the screen
+         observation has options: join through =ProbeUnavailable=.
+    - Lab notes: the five real agents pass =probe_lab_agents.rs= (run with
+      =AH_PROBE_LAB_MOCK= = the =llm-api-proxy= of a built =agent-harbor-cli=
+      and =AH_PROBE_LAB_AGENT_DIR=~/.nix-profile/bin=, through =just
+      test-rust-package-focused ah-agent-activity --run-ignored all <name>=);
+      the anti-halting shim may background a lab run as a "deadlock" while it
+      is only waiting; =repro exec= fails here (a =claude-code= interface
+      mismatch in =reprobuild-llm-agent-packages=), the commit hooks and
+      =just= work; the first commit is refused when rustfmt changes a file, so
+      restage; clippy may fail once on a =skia-bindings= download (504), retry;
+      grok keeps its config in =~/.grok= now (=GROK_HOME= hides its hooks).
+
+*** Hand-off (written 2026-11-08 by lu-cursor-m4, at its context limit)
+    - Landed: 9997bd9096 (on =agents= through 7995b2aaed). The process-tree
+      feed of =tool_executions=, the =activity_observability= rule
+      (=crates/ah-tui/src/activity_tree.rs=), agy 1.3.5 measured, the mock's
+      agy title fix, two issues, and the amendment in Live-Upgrades.md
+      § Generic signals ("Amended in LU-M5").
+    - Lab: probe scripts and scenarios that worked on nixos-ci-bare-002 are
+      summarised with their setup in
+      =specs/evidence/live-upgrades-lu-m5/resume-behavior.md=. agy needs the
+      placeholder login files and a =run_command= with =WaitMsBeforeAsync=,
+      =toolSummary= and =toolAction=. amp needs a scenario role
+      (=server.roles.<r>.promptContains=), a =secrets.json= for the mock URL
+      to resume, and a mock that keeps threads (issue). Use bash, not zsh, for
+      =env $VARS= lines (zsh does not split them; amp then starts a real
+      device login).
+    - Review findings left open: the relay's in-place =execve= (issue
+      =2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record=);
+      a children-list read can miss a reparenting process for one listing
+      (flicker, held by the 5 s quiet period); the tree reads nothing in the
+      passthrough recorder or on macOS.
+    - Next, in this milestone's order: the remaining generic signals
+      (watchers per declaration, listening sockets, =ah agent
+      list-background=) and a checkpoint the daemon can query; the capture
+      before planned restarts (supervisor restart now, upgrades with LU-M6);
+      the version probe's real-executable runner. The checkpoint interface
+      with needs-input (nixos-ci-bare-002) had no answer as of lu-m5's last
+      report.
+
+*** Update (2026-11-09, fleet session lu-m5f, launched by agent-upgrades)
+    - Landed on =agents=: spec 5a31541f990 ("Unavailable per check", its own
+      commit, ahead of the code) and 6b927b0dec4 (the =ScenarioDriver= impl;
+      merged as f2063b90c98). A separate adversarial reviewer found no defect;
+      the new tests were each seen to fail with the fix reverted
+      (=evaluate= ignoring =unavailable=, the idle rule, the cache guard).
+    - Spec amendment (Live-Upgrades.md § Versions no declaration covers,
+      "Unavailable per check"): the manager's decision as worded, plus: a failed
+      check is named before an unavailable one; a turn-end reading counts only at
+      the idle prompt; the answer is not cached.
+    - Decided by the manager, not built: Ctrl-C on a codex draft changes the
+      agent's state before a checkpoint is confirmed, so it is not used. A
+      possible later improvement: Ctrl-C writes the whole draft to codex's
+      =history.jsonl=, which would make a non-empty draft readable.
+    - agy's hooks (time-boxed): =/hooks= lists them, the turn completes, and
+      =strace= over the run shows no =execve= but agy's own, so agy never
+      tries to start the hook; a gate inside agy, likely tied to the gateway
+      session (fields =enabled_hooks=, =enable_json_hooks=), not shown. Detail in
+      =specs/evidence/live-upgrades-lu-m5/turn-end-hooks.md=. The earlier
+      "no hook ran" may also have been a prompt typed before agy's ten-second
+      start; the re-run waited.
+    - Not done: the relay check (above), the probe's resume/draft behaviour
+      measurements (LU-M6), amp.
+    - Lab notes: agy needs about ten seconds before its TUI takes input;
+      =tail -N= of a tmux capture cuts the screen (trailing blank rows);
+      a commit's hooks background under the anti-halting shim, so run
+      commits and pushes with =setsid nohup bash script=; the pre-push gate
+      (clippy of the whole workspace) takes tens of minutes, so a push can lose the
+      race: merge and push again at once.
+
+** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
+   :PROPERTIES:
+   :status: in_progress
+   :implementer: this session (ah-live-upgrades), as the manager assigned it
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M3 and LU-M5
+   :depends_on: LU-M3, LU-M5
+   :END:
+
+   Spec: Live-Upgrades.md § Agent Upgrades, § Which Binaries a Restart Uses;
+   Agent-Session-Supervision.md §3, §5, §7.5; OD-2, OD-4, OD-7, OD-9 to OD-12,
+   OD-14, OD-15, OD-17 (all decided).
+
+*** Deliverables
+    - [ ] Pending-upgrade detection (agent executable), and =runner behind=
+      (information only, OD-14).
+      - [X] One launch-resolution table every executor resolves through
+        (=ah_agents::binary_resolver::launch_resolution=,
+        =resolve_agent_binary=), and the same resolution from given inputs
+        for a daemon (=resolve_launch_executable=). Antigravity's entry is
+        its launch's: =AH_ANTIGRAVITY_BINARY= as written, then =PATH=.
+      - [X] The agent record (=ah_agents::agent_record=), with the file
+        identity that tells an in-place install, written by the launch that
+        resolves the agent (the inner =ah <agent>=, through
+        =AH_RUNNER_AGENT_FILE=) or by the runner when it spawns the agent
+        itself; every recorded session's manifest at its default path,
+        removed with the agent file when the runner exits; the policy and
+        =pending agent <from>→<to>= in =ah upgrade status=.
+      - [X] The pending state on the daemon's session rows
+        (=agent_upgrade_pending=) and in the =UPGRADE= column (=pending
+        agent <reported>→?=, =--upgrade-pending=), from the daemon's recheck
+        on a current-version change and every 10 minutes, which runs nothing
+        a record names (the spec's security requirement, a manager decision
+        of 2026-11-06).
+      - [X] =runner behind= (LU-M7, 6874e72a5).
+    - [ ] =[upgrades]= configuration: =agent-policy= (=new-sessions=, the
+      default, and =eager=) and =wait-for-background=. No runner policy: an
+      Agent Harbor update alone never restarts an agent (OD-14).
+      - [X] The section and its accessors (=ah_config_types::upgrades=), with
+        per-agent =policy=, unknown keys refused, a bad value reported naming
+        its key; =specs/Configuration.md= § =[upgrades]=.
+      - [ ] Read by the daemon and shown by =ah upgrade status=; acted on by
+        the version transitions below.
+    - [ ] =PrepareUpgrade=, the native-session-file copy, the
+      =RunnerReplacing= fence and input rule, the hand-off file and =--adopt=
+      (workspace, sandbox, mounts, account), initial-prompt stripping, the
+      socket and =.ahr= hand-over by generation, =version_transition= events
+      and epochs, and automatic rollback (OD-11).
+      - [X] Slice 1 (2026-11-09): the hand-off file
+        (=ah_agents::runner_handoff::Handoff=: 0600, no link followed, bounded,
+        checked against the predecessor's manifest — final, or its process
+        gone) and =ah agent record --adopt <file>= (=ah_tui::runner_adopt=):
+        the new runner starts in the adopted workspace with the hand-off's
+        environment (not the old agent-file claim, which it makes again), binds
+        the released session socket, appends to the =.ahr= as the next
+        generation, and writes =runners/{id}.{generation}.json= with
+        =runner_generation=, =state= and =adopted=. One runner takes a
+        generation (an exclusive =.claim= file, and a served session socket is
+        refused); the hand-off's paths must be absolute and match the
+        predecessor's manifest. Not yet: who writes the hand-off
+        file and the final manifest (slice 2), the old runner's exit leaving the
+        agent file alone, the frame sequence continuing
+        (=last_emitted_frame_seq= is read, nothing emits one yet, slice 3).
+    - [ ] From LU-M4: viewers wait while the session reports
+      =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
+      and the agent rollback starts the older agent outside the newer
+      session's command-trace environment (§ Running an older build).
+    - [ ] The restart binary rule for every cause, and live references (Nix
+      GC roots) for recorded agent executables.
+    - [ ] AntiGravity resume argv (today restored by prompt replay).
+    - [ ] The resume summary (format, 2 KiB / 20-item cap, the delivery
+      rules of OD-17 driven by the declarations) for upgrades and for every
+      Agent-Session-Supervision recovery, the draft restore (OD-4), and the
+      probe's resume and draft checks (OD-20).
+
+*** Verification
+    - =eager_upgrade_resumes_conversation_<agent>= for claude, codex, grok,
+      opencode, agy; =new_sessions_policy_leaves_running_sessions=;
+      =upgrade_rollback_to_previous_executable=; =restart_binary_matrix=;
+      =crash_recovery_new_sessions_keeps_recorded_agent=;
+      =crash_recovery_eager_moves_to_current_agent=;
+      =version_transition_appends_profile_change_and_new_epoch=;
+      =old_version_is_kept_while_an_open_session_records_it=;
+      =removed_recorded_executable_falls_forward=;
+      =resume_summary_in_first_prompt=;
+      =unplanned_restart_uses_the_last_activity_record=;
+      =agent_upgrade_keeps_the_pane_and_exit_status=;
+      =events_continue_across_runner_generations=;
+      =input_before_the_fence_aborts_the_transition=;
+      =upgrade_with_two_viewers=; =viewer_and_agent_upgrade_at_once=;
+      =draft_survives_the_restart_<agent>=;
+      =upgrade_waits_for_background_up_to_the_bound=.
+    - test_name: the_new_runner_adopts_the_workspace_socket_and_recording
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: A real ah agent record --adopt starts in the hand-off's workspace with its environment, serves the released session socket, appends to the .ahr after the old generation's output, writes its generation manifest and removes it on exit.
+      status: passing (failed with the recording created instead of appended, 2026-11-09)
+    - test_name: a_runner_that_still_writes_is_not_replaced
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: With the predecessor alive and no final manifest the adopting runner exits non-zero naming it, starts nothing and writes no manifest.
+      status: passing (2026-11-09)
+    - test_name: a_hand_off_for_the_wrong_generation_or_readable_by_others_is_refused
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: A hand-off that is not the next generation, or is readable by other users, is refused and nothing starts.
+      status: passing (2026-11-09)
+    - test_name: a_second_adopter_of_the_same_generation_is_refused_and_disturbs_nothing
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: A second runner started from the same hand-off while the first lives is refused (generation claim, served socket), runs no agent, and leaves the first runner's manifest and exit untouched.
+      status: passing (failed with the claim and the served-socket refusal removed, 2026-11-09)
+    - test_name: what_the_hand_off_names_must_be_what_the_predecessor_served
+      file: crates/ah-agents/src/runner_handoff.rs
+      description: Relative paths, a bad variable name, another session's or socket's manifest, pid 0, a non-socket at the socket path and a linked recording are refused.
+      status: passing (2026-11-09)
+    - test_name: an_agent_launch_claims_its_runners_record
+      file: crates/ah-cli/tests/agent_record_launch.rs
+      description: A real ah agent start with a stand-in claude writes its runner's empty agent-file claim with the executable its own resolution chose; a second launch leaves the record.
+      status: passing (failed with the launch hook disabled, 2026-11-06)
+    - test_name: upgrade_status_reports_a_pending_agent_upgrade
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runner, once the recorded profile link names a newer build, the daemon's row reads pending agent ?→?, --upgrade-pending lists it, and ah upgrade status probes pending agent ?→2.1.320.
+      status: passing (failed with detection disabled, 2026-11-06)
+    - test_name: the_recheck_never_runs_what_the_record_names
+      file: crates/ah-agents/src/agent_record.rs
+      description: The security requirement — with every executable on the recorded PATH leaving a mark when run, the daemon's recheck finds the Codex upgrade pending against the first codex on PATH and leaves no mark; the ranked resolution does run them.
+      status: passing (failed with the recheck on the ranked resolution, 2026-11-06)
+    - test_name: the_daemons_agent_recheck_runs_nothing_and_rechecks_on_schedule
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: The daemon's recheck marks the pending session, runs nothing, keeps its judgement for 10 minutes, and judges again once the interval passes or the installed version changes.
+      status: passing (2026-11-06)
+
+*** LU-M6 hand-off (2026-11-09, session lu-m6, stopped before any landing)
+    - Daemon policy reader, kept out of this commit (tests pass: =just test-rust-package-focused
+      ah-cli upgrade_cmd=, 13 of 13): =UpgradePolicies= and
+      =AgentRecheck::eager_pending= in =crates/ah-cli/src/upgrade_cmd.rs=, with
+      the test =the_daemon_reads_the_upgrades_policy_for_pending_sessions=
+      (revert-checked). Clippy refuses it alone (dead code: nothing consumes
+      it yet), so it lands with the slice whose caller uses it (manager decision 2026-11-09: three slices — (1) hand-off file and =--adopt=; (2) =PrepareUpgrade=, the fence, native-file copy, claude resume argv, driven by =eager_pending=; (3) =version_transition= events, epochs, rollback, =eager_upgrade_resumes_conversation_claude=; no spec amendment, no in-process respawn). Adversarial
+      review of the first form found the policy key must come from the
+      daemon's session row, not the agent file (fixed), and that
+      =load_config= ignores an invalid user layer (noted above the driver
+      must read strictly).
+    - Code map (nothing of the transition exists yet): runner =crates/ah-tui/src/record.rs=
+      (=execute= 12147, =write_runner_manifest= 7933, =claim_session_socket= 8706,
+      exit path 15495-15530); wire =ah-core/src/task_manager_wire.rs=
+      (=TaskManagerMessage= appends only; add =PrepareUpgrade=,
+      =RunnerReplacing=, =RunnerReplaced=); =AhrWriter::open_append= exists
+      (=ah-recorder/src/writer.rs:99=); =RestartCapture::at_stop= has no
+      caller; =LiveUpgradeDeclaration= lacks =quit=; no native-session-id
+      finder, resume-argv builder or initial-prompt stripper (only
+      =session_forker.rs= =to_cli_args= and =resumed_session.rs= carry
+      helpers); harness to copy: =tests/live_upgrades_m3.rs=,
+      =tests/common/foreground_launch.rs=, whose stand-in claude must record
+      its =--resume <id>= argv.
+    - Plan: one landing for claude end to end, spec-faithful (a separate new
+      runner via =--adopt=, not an in-process respawn, which the spec does not
+      allow without an approved amendment): wire types and manifest
+      generation/final state; hand-off file and =--adopt=; claude argv
+      builder and prompt stripping; native-file copy; =RunnerReplacing= fence
+      and input rule; socket and =.ahr= hand-over; =eager_upgrade_resumes_conversation_claude=.
+      Then rollback, events and epochs, the other agents, then step 3.
+
+** LU-M7: `ah upgrade` and the fleet procedure
+   :PROPERTIES:
+   :status: in_progress
+   :implementer: this session (CLI), with the dotfiles change after LU-M1 and LU-M2
+   :reviewer: a separate adversarial reviewer session
+   :parallel: no
+   :depends_on: LU-M1, LU-M2, LU-M4, LU-M6
+   :END:
+
+   Spec: Live-Upgrades.md § CLI, § Display, § Fleet Procedure, § Fleet Test
+   Plan; OD-8, OD-13 (decided). Dotfiles issue
+   =2026-11-03-home-switch-never-hands-the-per-user-daemon-over=.
+
+*** Deliverables
+    - [X] The =reconnecting= display state (OD-5), an additive field of the
+      session view: shown for a =running= session whose recorder has not
+      reconnected since the daemon started (moved here from LU-M2). Shown by
+      =ah session list= as a column after the status and by =ah session show=
+      as a =Recorder:= line; local to the daemon, not uploaded to the hub
+      (§ Display). The WebUI badge comes with the =UPGRADE= state below.
+    - [X] =ah upgrade status [--json]=: the installed version, the daemon's
+      build and each running session's runner build and agent version
+      (§ Display). The policy and the agent upgrade state follow LU-M6.
+    - [ ] =ah upgrade apply= and =ah upgrade <agent>… [--asap | --now]
+      [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and hub fields.
+      - [X] The =UPGRADE= column's =runner behind=: judged by the daemon as
+        =ah upgrade status= judges a runner, carried as =runner_behind= beside
+        =reconnecting= on list and detail responses, printed by =ah
+        session list=, and =--runner-behind= filters every running session
+        on the client.
+      - [X] =ah upgrade apply= step (1): a daemon =behind= (or =unknown=
+        under an installed version) is handed over by repeating the
+        activation the current pointer records, which now records its
+        runtime pin; steps (2) and (3) print =not available in this build=
+        until LU-M4 and LU-M6.
+      - [X] The WebUI badges: the session list's cards and the session
+        page's header show =reconnecting= and the =UPGRADE= state
+        (=pending agent <reported>→?=, else =runner behind=) of a running
+        session, from the same fields the CLI reads (=session-upgrade-state-vm=).
+      - [X] The hub fields: a session's registration with each connected
+        server carries =runnerBehind= and =agentUpgradePending= as its daemon
+        judges them, and a change of either registers it again; the hub
+        stores them and lists them while the session runs, judging nothing
+        itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
+      - [ ] From LU-M4: =ViewerUpgradeRequested=, sent by step (2) of
+        =apply= and acted on by every viewer (today viewers follow the
+        activation pointer only).
+      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
+        agent upgrade states in the column (the ones a policy acting gives).
+    - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
+      LU-M1 and LU-M2), then =ah upgrade apply=.
+    - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
+
+*** Verification
+    - =upgrade_apply_end_to_end=, =upgrade_asap_waits_and_now_interrupts=;
+      the Fleet Test Plan's three stages.
+    - test_name: a_session_awaiting_its_live_recorder_reads_reconnecting
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: After a restart, a session whose recorder lives reads running and reconnecting over REST until its control link is back; one whose recorder is gone reads stopped.
+      status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: without_startup_reconciliation_only_a_live_recorder_reads_reconnecting
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: After a hot hand-over, which reconciles nothing, only a session whose recorder process runs reads reconnecting, and it stops once that process exits.
+      status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: session_list_marks_and_filters_the_sessions_whose_runner_is_behind
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runners, the session whose live reference names a root outside the installed version reads runner_behind on list and detail, ah session list prints runner behind after the status, and --runner-behind lists it alone.
+      status: passing (failed with the fix disabled, 2026-11-06)
+    - test_name: upgrade_apply_hands_an_older_daemon_over_to_the_installed_version
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: With no daemon apply hands nothing over; a daemon of an older build is handed over by repeating the recorded activation, its pin recorded; a second apply keeps the successor.
+      status: passing (failed with the fix disabled, 2026-11-06)
+    - test_name: session_list_and_show_render_a_reconnecting_session
+      file: crates/ah-cli/src/session_cmd.rs
+      description: ah session list prints reconnecting after the unchanged status and show prints a Recorder: line.
+      status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: the_hub_lists_the_upgrade_state_a_direct_sessions_daemon_reports
+      file: crates/ah-rest-server/tests/direct_session_upgrade_marks.rs
+      description: A hub with a marks source of its own lists and shows the marks each direct session's daemon registered, never asks its source about them, replaces them on re-registration, and shows none once the session ended.
+      status: passing (failed with the reported marks unstored, and with the hub judging direct sessions itself, 2026-11-07)
+    - test_name: a_session_is_registered_again_when_its_upgrade_state_changes
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: The daemon sends a session's marks only when set and registers it again when either changes, and not otherwise.
+      status: passing (failed with the marks left out of the re-registration key, 2026-11-07)
+    - test_name: sessionUpgradeState (7 cases)
+      file: webui/shared/src/viewmodel/session-upgrade-state-vm.test.ts
+      description: The WebUI reads the UPGRADE state as the CLI prints it: pending agent <reported>→? (? for none or a stand-in) wins over runner behind, reconnecting beside either, nothing for a session that is not running.
+      status: passing (failed before the change, 2026-11-07)
+    - test_name: SessionCard ViewModel Tests > Upgrade state; M7 Session Card Component Tests > Upgrade state
+      file: webui/app/src/viewmodel/__tests__/session-card-vm.test.ts, webui/app/src/components/task-feed/session/SessionCard.test.tsx
+      description: The card carries the state of a running session by its live status, and the rendered card shows the reconnecting and upgrade badges in its status line.
+      status: passing (each failed before the change, the render test with the card's badge removed, 2026-11-07)
+    - test_name: the_header_shows_a_running_sessions_upgrade_state; the_header_drops_reconnecting_once_the_recorder_is_back; the_header_drops_the_upgrade_state_once_the_session_ends
+      file: webui/app/src/pages/__tests__/task-details-mock-services.test.tsx
+      description: The real session page over fake services shows the upgrade and reconnecting badges in its header, reads the session again while it shows reconnecting until the recorder is back, and drops the badges when its stream reports the end.
+      status: passing (failed before the change, and the last two with the re-read or the end check disabled, 2026-11-07)
+
+** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
+   :PROPERTIES:
+   :status: planned
+   :implementer: a worker session on a Windows host
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-M3
+   :depends_on: LU-M3
+   :END:
+
+   Spec: Live-Upgrades.md § Windows (OD-16). Specifies its part of § Windows
+   in full, and gets it approved, before implementing it.
+
+*** Deliverables
+    - [ ] The runner started by the daemon outside the console's process
+      tree; the console runs =ah session attach --launched=.
+    - [ ] Exit status, Ctrl-C, resize and the close command as on Linux;
+      closing the console leaves the session running (OD-1).
+
+*** Verification
+    - =foreground_launch_survives_console_close_windows=,
+      =foreground_launch_exit_status_is_the_agents_windows=.
+
+** LU-W2: Windows: viewer upgrades through a stable viewer host process
+   :PROPERTIES:
+   :status: planned
+   :implementer: a worker session on a Windows host
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-W1 and LU-M4
+   :depends_on: LU-W1, LU-M4
+   :END:
+
+   Spec: Live-Upgrades.md § Windows, § Viewer Upgrades. Specifies its part of
+   § Windows in full, and gets it approved, before implementing it.
+
+*** Deliverables
+    - [ ] A small viewer host that owns the console and runs viewer builds as
+      its children, replacing the child behind the placeholder.
+
+*** Verification
+    - =viewer_upgrade_in_place_windows=,
+      =viewer_upgrade_falls_back_to_previous_build_windows=.
+
+** LU-W3: Windows: checkpoints, capture and agent upgrades
+   :PROPERTIES:
+   :status: planned
+   :implementer: a worker session on a Windows host
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes, after LU-W1, LU-M5 and LU-M6
+   :depends_on: LU-W1, LU-M5, LU-M6
+   :END:
+
+   Spec: Live-Upgrades.md § Windows, § Session Activity, Checkpoints and
+   Restart Capture, § Agent Upgrades. Specifies its part of
+   § Windows in full, and gets it approved, before implementing it.
+
+*** Deliverables
+    - [ ] A Job object in place of the command-tree subreaper; the activity
+      record's process signals from it.
+    - [ ] Runner replacement and version transitions on Windows.
+
+*** Verification
+    - =eager_upgrade_resumes_conversation_<agent>_windows=,
+      =checkpoint_not_blocked_by_watcher_windows=.
+
+** LU-M8: The remote LLM proxy upgrades without dropping streams
+   :PROPERTIES:
+   :status: planned
+   :implementer: a new worker session (parallel)
+   :reviewer: a separate adversarial reviewer session
+   :parallel: yes
+   :depends_on:
+   :END:
+
+   Spec: Live-Upgrades.md § Remote LLM Proxy Upgrades (proposed, awaiting
+   operator approval; LU-AREQ11). Recorded 2026-11-03 at the fleet manager's
+   request, after a =home-switch= restarted the hub's
+   =agent-harbor-llm-proxy= unit and every session's in-flight requests
+   failed. Starts only once the operator approves the section.
+
+*** Deliverables
+    - [ ] Listener hand-over for =llm-api-proxy serve-remote= (=--upgrade-from=),
+      the predecessor's bounded drain of in-flight streams, and the state the
+      successor must take over.
+    - [ ] Session relays retry a request cut before its first byte.
+    - [ ] dotfiles: =X-RestartIfChanged=false= on =agent-harbor-llm-proxy= and an
+      explicit upgrade step in activation, once the hand-over exists.
+
+*** Verification
+    - =proxy_upgrade_keeps_an_inflight_stream=, =proxy_upgrade_refuses_no_connection=,
+      =relay_retries_a_request_cut_before_its_first_byte=,
+      =proxy_drain_bound_cuts_and_logs= (Live-Upgrades.md § Remote LLM Proxy
+      Upgrades).
+

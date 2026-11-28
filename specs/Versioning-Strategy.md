@@ -271,6 +271,25 @@ git push origin v1.0.0-rc1
 Pre-release versions are marked as "Pre-release" in GitHub Releases and are not
 promoted to the stable package repositories.
 
+## Fleet Builds
+
+☐ Planned. Operator decision of 2026-11-04 (issue
+`2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart`),
+verbatim: "When we issue fleet builds, we can bump the build number without
+going through a full release workflow." A build pinned for the fleet bumps
+the build number, so each pin has its own version. A packaged
+build embeds no commit, so its version is what tells two pins apart, on each
+host (`ah --version`, `ah daemon status`) and on the hub, which shows the
+version of the daemon that registered each session
+([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ5). Proposed
+consequence: a fleet pin is not cut at a commit that carries the same
+version as an earlier pin. The step belongs to the pin rollout
+([Live-Upgrades.md § Fleet Procedure](Live-Upgrades.md#fleet-procedure)).
+
+The build number is the patch version (operator decision, 2026-11-04): each
+fleet pin is `just bump-patch`, committed without a tag, and the next release
+takes the following patch number.
+
 ## macOS Version Numbering
 
 macOS apps require two version fields:

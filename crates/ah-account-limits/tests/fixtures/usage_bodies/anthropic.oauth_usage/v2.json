@@ -1,0 +1,20 @@
+{
+  "limits": [
+    {"kind": "session", "group": "session", "percent": 42.0,
+     "resets_at": "2026-10-24T15:00:00.000000+00:00", "severity": "normal", "is_active": true,
+     "scope": null},
+    {"kind": "weekly", "group": "weekly", "percent": 81.5,
+     "resets_at": "2026-10-30T09:00:00Z", "severity": "normal", "is_active": false,
+     "scope": null},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 12.0,
+     "resets_at": "2026-10-30T09:00:00Z", "severity": "normal", "is_active": false,
+     "scope": {"model": {"display_name": "Opus"}}},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 7.0,
+     "resets_at": null, "severity": "normal", "is_active": false,
+     "scope": {"model": {"display_name": "Fable"}}},
+    {"kind": "fixture_unknown_kind", "group": "fixture", "percent": 99.0,
+     "resets_at": "2026-10-30T09:00:00Z", "severity": "normal", "is_active": false,
+     "scope": null}
+  ],
+  "invented_identifier": "fixture-org-al50-0001"
+}

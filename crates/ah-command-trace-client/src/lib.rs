@@ -31,6 +31,8 @@ pub struct ClientConfig {
     process: ProcessConfig,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    #[cfg_attr(not(unix), allow(dead_code))] // Read on Unix only
+    descriptor_floor: Option<i32>,
 }
 
 impl ClientConfig {
@@ -47,6 +49,7 @@ impl ClientConfig {
             process: None,
             read_timeout: None,
             write_timeout: None,
+            descriptor_floor: None,
         }
     }
 }
@@ -60,6 +63,7 @@ pub struct ClientConfigBuilder {
     process: Option<ProcessConfig>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    descriptor_floor: Option<i32>,
 }
 
 impl ClientConfigBuilder {
@@ -103,6 +107,20 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Move the connection to the lowest free descriptor at or above `floor`
+    /// (`F_DUPFD_CLOEXEC`) once it is open. Unix only.
+    ///
+    /// For a client living inside another program (the shim): a program
+    /// that assumes the descriptors above stderr are its own (`exec 3>file`,
+    /// a socket opened right after `closefrom(3)`) then rarely lands on the
+    /// connection. When no descriptor at or above `floor` is available (a low
+    /// `RLIMIT_NOFILE`), the connection stays where it was opened. Ownership
+    /// does not depend on this: see [`CommandTraceClient::owns_connection`].
+    pub fn descriptor_floor(mut self, floor: i32) -> Self {
+        self.descriptor_floor = Some(floor);
+        self
+    }
+
     /// Finalise the configuration.
     pub fn build(self) -> Result<ClientConfig> {
         let handshake_version =
@@ -124,6 +142,7 @@ impl ClientConfigBuilder {
             process,
             read_timeout: self.read_timeout,
             write_timeout: self.write_timeout,
+            descriptor_floor: self.descriptor_floor,
         })
     }
 }
@@ -194,25 +213,107 @@ impl ProcessConfig {
 }
 
 /// Handshake connection to the command trace server.
+///
+/// The connection is a raw descriptor, and inside the shim it lives in a
+/// program that may close it behind the client's back (`closefrom`,
+/// `close_range`, a raw syscall, a `dup2` over it) and reuse the number for
+/// its own file or socket. The client therefore never trusts the number
+/// alone: it remembers what the descriptor named when it was opened and
+/// checks that before every write, read and close. Once the check fails the
+/// client is *detached*: it never touches the descriptor again, every send
+/// fails, and dropping it closes nothing.
+/// @spec specs/Command-Execution-Tracing.md § "2. Fail-Open Connection Strategy"
 pub struct CommandTraceClient<IO: SocketIO> {
     fd: SocketHandle,
+    /// What `fd` named at connect time; `None` where that cannot be learned
+    /// (Windows), in which case the descriptor is trusted as before.
+    identity: Option<DescriptorIdentity>,
+    detached: bool,
     io: IO,
+}
+
+/// The kernel object a descriptor refers to: `(st_dev, st_ino)` from
+/// `fstat(2)`. Every socket has its own inode on the socket filesystem, so a
+/// reused descriptor number names a different identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))] // Never constructed off Unix
+struct DescriptorIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+// `dev_t` and `ino_t` differ by platform (`st_dev` is `i32` on macOS, `u64`
+// on 64-bit Linux), so the `as u64` casts below are needed on some targets
+// and redundant on others.
+#[allow(clippy::unnecessary_cast)]
+fn descriptor_identity(fd: SocketHandle) -> Option<DescriptorIdentity> {
+    // SAFETY: fstat writes into a zeroed, correctly sized stat buffer; an
+    // fd that is not open returns EBADF.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat) != 0 {
+            return None;
+        }
+        Some(DescriptorIdentity {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+fn descriptor_identity(_fd: SocketHandle) -> Option<DescriptorIdentity> {
+    None
+}
+
+/// Move `fd` to the lowest free descriptor at or above `floor`, closing the
+/// original. Keeps `fd` when it is already there or no such descriptor is
+/// free.
+#[cfg(unix)]
+fn relocate_descriptor<IO: SocketIO>(io: &IO, fd: SocketHandle, floor: i32) -> SocketHandle {
+    if fd >= floor {
+        return fd;
+    }
+    // SAFETY: duplicates a descriptor this client just opened.
+    let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, floor) };
+    if moved < 0 {
+        return fd;
+    }
+    let _ = io.close(fd);
+    moved
 }
 
 impl<IO: SocketIO> CommandTraceClient<IO> {
     /// Establish a handshake and return a ready-to-use client.
     pub fn connect(socket_path: &Path, config: &ClientConfig, io: IO) -> Result<Self> {
         let socket_display = socket_path.display();
-        let fd = io
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut fd = io
             .connect(socket_path)
             .with_context(|| format!("failed to connect to {}", socket_display))?;
+        #[cfg(unix)]
+        if let Some(floor) = config.descriptor_floor {
+            fd = relocate_descriptor(&io, fd, floor);
+        }
+        // Owned from here on, so every error below closes the connection.
+        let client = Self {
+            fd,
+            identity: descriptor_identity(fd),
+            detached: false,
+            io,
+        };
 
         if let Some(timeout) = config.read_timeout {
-            io.set_read_timeout(fd, timeout)
+            client
+                .io
+                .set_read_timeout(fd, timeout)
                 .with_context(|| format!("failed to set read timeout on {}", socket_display))?;
         }
         if let Some(timeout) = config.write_timeout {
-            io.set_write_timeout(fd, timeout)
+            client
+                .io
+                .set_write_timeout(fd, timeout)
                 .with_context(|| format!("failed to set write timeout on {}", socket_display))?;
         }
 
@@ -221,13 +322,15 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
 
         // Send length-prefixed message
         let handshake_len = handshake_bytes.len() as u32;
-        io.write_all(fd, &handshake_len.to_le_bytes())
-            .and_then(|_| io.write_all(fd, &handshake_bytes))
+        client
+            .io
+            .write_all(fd, &handshake_len.to_le_bytes())
+            .and_then(|_| client.io.write_all(fd, &handshake_bytes))
             .with_context(|| format!("failed to send handshake to {}", socket_display))?;
 
         // Read response (length + SSZ message)
         let mut len_buf = [0u8; 4];
-        io.read_exact(fd, &mut len_buf).with_context(|| {
+        client.io.read_exact(fd, &mut len_buf).with_context(|| {
             format!(
                 "failed to read handshake acknowledgement from {}",
                 socket_display
@@ -236,7 +339,7 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
         let response_len = u32::from_le_bytes(len_buf) as usize;
 
         let mut response_buf = vec![0u8; response_len];
-        io.read_exact(fd, &mut response_buf).with_context(|| {
+        client.io.read_exact(fd, &mut response_buf).with_context(|| {
             format!(
                 "failed to read handshake response payload from {}",
                 socket_display
@@ -261,7 +364,45 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
             }
         }
 
-        Ok(Self { fd, io })
+        Ok(client)
+    }
+
+    /// The raw descriptor this client was opened on. It names the connection
+    /// only while [`owns_connection`](Self::owns_connection) holds.
+    pub fn raw_handle(&self) -> SocketHandle {
+        self.fd
+    }
+
+    /// Whether the descriptor still names the connection this client opened.
+    ///
+    /// `false` once the program closed it or put something else at its
+    /// number; the client is then detached for good (see the type's docs).
+    pub fn owns_connection(&mut self) -> bool {
+        if self.detached {
+            return false;
+        }
+        if let Some(identity) = self.identity {
+            if descriptor_identity(self.fd) != Some(identity) {
+                self.detached = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The descriptor, if it is still this client's to use.
+    fn owned_fd(&mut self) -> Result<SocketHandle> {
+        if self.owns_connection() {
+            Ok(self.fd)
+        } else {
+            // `{:?}`, not `{}`: `SocketHandle` is a raw `c_void` pointer on
+            // Windows, which has no `Display`. A unix descriptor (`i32`)
+            // prints the same either way.
+            Err(anyhow!(
+                "the command trace connection's descriptor {:?} was closed or reused by the program",
+                self.fd
+            ))
+        }
     }
 
     /// Send a raw request and expect no response (one-way message).
@@ -269,9 +410,10 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
         let request_bytes = encode_ssz(&request);
         let request_len = request_bytes.len() as u32;
 
+        let fd = self.owned_fd()?;
         self.io
-            .write_all(self.fd, &request_len.to_le_bytes())
-            .and_then(|_| self.io.write_all(self.fd, &request_bytes))
+            .write_all(fd, &request_len.to_le_bytes())
+            .and_then(|_| self.io.write_all(fd, &request_bytes))
             .context("failed to send command trace request")?;
 
         Ok(())
@@ -287,19 +429,23 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
     pub fn request_response(&mut self, request: Request) -> Result<Response> {
         let request_bytes = encode_ssz(&request);
         let request_len = request_bytes.len() as u32;
+        let fd = self.owned_fd()?;
         self.io
-            .write_all(self.fd, &request_len.to_le_bytes())
-            .and_then(|_| self.io.write_all(self.fd, &request_bytes))
+            .write_all(fd, &request_len.to_le_bytes())
+            .and_then(|_| self.io.write_all(fd, &request_bytes))
             .context("failed to send command trace request")?;
 
+        // Checked again before reading: a read from a descriptor the program
+        // now owns would consume its bytes, and could block on them.
+        let fd = self.owned_fd()?;
         let mut len_buf = [0u8; 4];
         self.io
-            .read_exact(self.fd, &mut len_buf)
+            .read_exact(fd, &mut len_buf)
             .context("failed to read the response length")?;
         let response_len = u32::from_le_bytes(len_buf) as usize;
         let mut response_buf = vec![0u8; response_len];
         self.io
-            .read_exact(self.fd, &mut response_buf)
+            .read_exact(fd, &mut response_buf)
             .context("failed to read the response payload")?;
         decode_ssz(&response_buf).map_err(|e| anyhow!("failed to decode SSZ response: {:?}", e))
     }
@@ -348,7 +494,10 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
 
 impl<IO: SocketIO> Drop for CommandTraceClient<IO> {
     fn drop(&mut self) {
-        let _ = self.io.close(self.fd);
+        // A detached descriptor may by now be one the program owns.
+        if self.owns_connection() {
+            let _ = self.io.close(self.fd);
+        }
     }
 }
 
@@ -361,4 +510,120 @@ fn build_handshake(config: &ClientConfig) -> Result<Request> {
         pid: config.process.pid,
         platform: std::env::consts::OS.as_bytes().to_vec(),
     }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ah_command_trace_proto::HandshakeResponse;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// A recorder on a socket private to this test process that answers one
+    /// handshake, then reads until EOF and returns how many bytes followed it.
+    fn one_shot_recorder(name: &str) -> (std::path::PathBuf, std::thread::JoinHandle<usize>) {
+        let socket =
+            std::env::temp_dir().join(format!("ah-ctc-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let path = socket.clone();
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = std::fs::remove_file(&path);
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).expect("handshake length");
+            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            stream.read_exact(&mut body).expect("handshake body");
+            let ack = encode_ssz(&Response::Handshake(HandshakeResponse {
+                success: true,
+                error_message: None,
+            }));
+            stream.write_all(&(ack.len() as u32).to_le_bytes()).expect("ack length");
+            stream.write_all(&ack).expect("ack body");
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            rest.len()
+        });
+        (socket, thread)
+    }
+
+    fn config() -> ClientConfig {
+        ClientConfig::builder("test", "0")
+            .descriptor_floor(500)
+            .build()
+            .expect("config")
+    }
+
+    fn end() -> CommandEnd {
+        CommandEnd {
+            command_id: 1,
+            exit_code: 0,
+            signal: 0,
+            end_time_ns: 0,
+        }
+    }
+
+    /// The connection moves to the floor, and a descriptor the program put
+    /// at its number is neither written to nor closed by the client.
+    ///
+    /// @spec specs/Command-Execution-Tracing.md
+    #[test]
+    fn a_reused_descriptor_is_never_written_or_closed() {
+        let (socket, recorder) = one_shot_recorder("reused");
+        let mut client =
+            CommandTraceClient::connect(&socket, &config(), io_trait::StandardIO).expect("connect");
+        let fd = client.raw_handle();
+        // SAFETY: getrlimit into a zeroed rlimit.
+        let open_limit = unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+            limit.rlim_cur
+        };
+        if open_limit > 500 {
+            assert!(
+                fd >= 500,
+                "the connection was not moved to the floor: fd {fd}"
+            );
+        }
+        assert!(client.owns_connection());
+
+        // The program closes the connection and puts a pipe at its number.
+        let mut pipe = [0; 2];
+        // SAFETY: plain descriptor operations on descriptors this test owns.
+        unsafe {
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            assert_eq!(libc::dup2(pipe[1], fd), fd);
+            libc::close(pipe[1]);
+        }
+
+        assert!(!client.owns_connection());
+        assert!(client.send_command_end(end()).is_err());
+        drop(client);
+
+        // SAFETY: as above.
+        unsafe {
+            assert_ne!(
+                libc::fcntl(fd, libc::F_GETFD),
+                -1,
+                "the client closed a descriptor it no longer owned"
+            );
+            libc::close(fd);
+            let mut buf = [0u8; 16];
+            let n = libc::read(pipe[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            assert_eq!(n, 0, "the client wrote {n} bytes into the program's pipe");
+            libc::close(pipe[0]);
+        }
+        assert_eq!(recorder.join().expect("recorder"), 0);
+    }
+
+    /// While the descriptor is the client's own, sends reach the recorder.
+    #[test]
+    fn an_owned_descriptor_carries_requests() {
+        let (socket, recorder) = one_shot_recorder("owned");
+        let mut client =
+            CommandTraceClient::connect(&socket, &config(), io_trait::StandardIO).expect("connect");
+        client.send_command_end(end()).expect("send");
+        drop(client);
+        assert!(recorder.join().expect("recorder") > 0);
+    }
 }

@@ -33,8 +33,8 @@ use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore, TeamContext, TenantCont
 use ah_rest_api_contract::{
     Executor, ExecutorCapabilities, ExecutorEntitlementDenial, ExecutorInventory,
     ExecutorSummaryResponse, FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse,
-    FleetAvailabilityQuery, FleetAvailabilityResponse, FleetEntitlement, OsAvailability,
-    OsExecutorCount,
+    FleetAvailabilityQuery, FleetAvailabilityResponse, FleetEntitlement,
+    FleetServerExecutorSummary, OsAvailability, OsExecutorCount,
 };
 use axum::{
     Json,
@@ -580,16 +580,32 @@ pub async fn check_fleet_availability(
 // Executor Summary Endpoint (M12)
 // =============================================================================
 
+/// The `byOs` key of the executor summary for an executor known only from
+/// its gateway lease: the operating system its advertised `os.*` feature
+/// names (`capability_vocabulary::operating_system`, the projection the
+/// inventory uses), else `unknown`.
+fn gateway_summary_os(features: &[FeatureDescriptor]) -> String {
+    capability_vocabulary::operating_system(features)
+        .map(|os| os.trim().to_lowercase())
+        .filter(|os| !os.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 /// Get executor summary for dashboard badge.
 ///
 /// GET /api/v1/executors/summary
 ///
 /// Returns per-OS counts and totals for the WebUI executor badge.
 /// This endpoint returns all registered hosts (including unavailable ones)
-/// to provide accurate total vs available counts.
+/// to provide accurate total vs available counts. On a daemon connected to
+/// other servers it adds each one's own executors (DAPP-AREQ3), unless the
+/// request asks for `scope=local`, which is how a daemon asks another server.
 #[utoipa::path(
     get,
     path = "/api/v1/executors/summary",
+    params(
+        ("scope" = Option<String>, Query, description = "`local`: this server's own executors only, without its connected servers'")
+    ),
     responses(
         (status = 200, description = "Executor summary", body = ExecutorSummaryResponse),
     )
@@ -598,6 +614,7 @@ pub async fn get_executor_summary(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
     State(state): State<AppState>,
+    Query(query): Query<ExecutorSummaryQuery>,
 ) -> ServerResult<Json<ExecutorSummaryResponse>> {
     let all_hosts = all_hosts_for_request(&state, &tenant_ctx);
 
@@ -622,15 +639,19 @@ pub async fn get_executor_summary(
         }
     }
 
-    // A hosted REST replica does not own the long-lived QUIC connections, so
-    // its in-memory host registry cannot describe operator-supplied executors.
-    // Fold in the same durable, live-SVID gateway authority used by placement
-    // and the full inventory endpoint. Unknown OS is deliberate: gateway
-    // ownership does not yet persist the executor's display-only Hello labels.
-    if state.config.deployment_mode == DeploymentMode::MultiTenant
-        && state.config.platform.enabled
-        && state.config.platform.byo_executor_enabled
-    {
+    // The REST process's in-memory host registry cannot describe
+    // operator-supplied executors: on a hosted deployment the long-lived QUIC
+    // connections are owned by another process, and on a single-user hub
+    // (`ah server start`) an executor enrolled through the enrollment daemon
+    // holds a gateway lease but never joins the registry. Fold in the same
+    // durable, live-SVID gateway authority used by placement and the full
+    // inventory endpoint, wherever BYO executors are enabled — the gate the
+    // inventory (`handlers::capabilities`) has used since Fleet Connect M2,
+    // which Self-Hosted-Fleet M14 extends to the summary so the dashboard
+    // badge counts the machines the listing shows. Each executor's OS is
+    // projected from its advertised `os.*` feature (Self-Hosted-Fleet M4),
+    // `unknown` when it advertised none.
+    if state.config.platform.byo_executor_enabled {
         let org_id = team_ctx.org_id().as_str();
         let team_id = team_ctx.team().map(|team| team.as_str());
         let summary_unavailable = |error: String| {
@@ -638,11 +659,9 @@ pub async fn get_executor_summary(
                 org_id,
                 team_id = team_id.unwrap_or("<org-level>"),
                 error = %error,
-                "hosted BYO executor summary authority is unavailable"
+                "BYO executor summary authority is unavailable"
             );
-            ServerError::Internal(
-                "Hosted BYO executor summary is temporarily unavailable".to_string(),
-            )
+            ServerError::Internal("BYO executor summary is temporarily unavailable".to_string())
         };
         // In the caller's signed org transaction: the team predicate reads the
         // forced-RLS `executor_team_authorizations` (see
@@ -661,16 +680,38 @@ pub async fn get_executor_summary(
         )
         .await
         .map_err(|error| summary_unavailable(error.to_string()))?;
-        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
         let registry_ids: std::collections::HashSet<&str> =
             all_hosts.iter().map(|host| host.name.as_str()).collect();
+        let mut gateway_os = Vec::new();
         for gateway in gateways {
             if registry_ids.contains(gateway.executor_id.as_str()) {
                 continue;
             }
+            // A feature inventory that cannot be read is reported as an
+            // unknown OS rather than failing the badge: the executor is still
+            // live and counted.
+            let features: Vec<FeatureDescriptor> =
+                ah_local_db::ExecutorFeaturesStore::list_for_executor_on(
+                    &mut tx,
+                    &gateway.executor_id,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        executor_id = %gateway.executor_id,
+                        error = %error,
+                        "could not read this executor's advertised features; \
+                         counting its OS as unknown"
+                    );
+                    Vec::new()
+                });
+            gateway_os.push(gateway_summary_os(&features));
+        }
+        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
+        for os_key in gateway_os {
             total += 1;
             available += 1;
-            let entry = by_os.entry("unknown".to_string()).or_insert(OsExecutorCount {
+            let entry = by_os.entry(os_key).or_insert(OsExecutorCount {
                 total: 0,
                 available: 0,
             });
@@ -679,18 +720,121 @@ pub async fn get_executor_summary(
         }
     }
 
-    debug!(
-        total,
-        available,
-        os_count = by_os.len(),
-        "Executor summary computed"
-    );
-
-    Ok(Json(ExecutorSummaryResponse {
+    let mut summary = ExecutorSummaryResponse {
         total,
         available,
         by_os,
-    }))
+        servers: Vec::new(),
+    };
+    // DAPP-AREQ3: a daemon connected to other servers (the operator's hub)
+    // adds each one's own summary, so the app's badge counts what the hub's
+    // WebUI counts. Each server is asked for `scope=local`, its own executors
+    // only, so two daemons connected to each other never ask each other in a
+    // loop, and a server two of them share is counted once. A server that is
+    // not online is listed at once with its state; the others are asked
+    // concurrently, each within FLEET_SUMMARY_TIMEOUT, so an unreachable one
+    // delays the badge by at most that.
+    let fan_out = !query.is_local();
+    if let Some(upstream) = state.config.fleet_upstream.get().filter(|_| fan_out) {
+        let servers = upstream.servers();
+        let replies = futures::future::join_all(servers.iter().map(|server| async {
+            if server.state != "online" {
+                return (
+                    server.name.clone(),
+                    Err(format!("the server is {}", server.state)),
+                );
+            }
+            let reply = match tokio::time::timeout(
+                FLEET_SUMMARY_TIMEOUT,
+                upstream.executor_summary(&server.name),
+            )
+            .await
+            {
+                Ok(Ok(remote)) => Ok(remote),
+                Ok(Err(error)) => Err(ServerError::from(error).to_string()),
+                Err(_) => Err(format!(
+                    "no answer within {} s",
+                    FLEET_SUMMARY_TIMEOUT.as_secs()
+                )),
+            };
+            (server.name.clone(), reply)
+        }))
+        .await;
+        fold_fleet_summaries(&mut summary, replies);
+    }
+
+    debug!(
+        total = summary.total,
+        available = summary.available,
+        os_count = summary.by_os.len(),
+        servers = summary.servers.len(),
+        "Executor summary computed"
+    );
+
+    Ok(Json(summary))
+}
+
+/// The query of `GET /api/v1/executors/summary`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ExecutorSummaryQuery {
+    /// `local`: this server's own executors only (what a daemon asks a
+    /// connected server for).
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+impl ExecutorSummaryQuery {
+    fn is_local(&self) -> bool {
+        self.scope.as_deref().map(str::trim) == Some("local")
+    }
+}
+
+/// How long the summary waits for each connected server's own summary.
+const FLEET_SUMMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Add each connected server's summary to `summary` (DAPP-AREQ3): its counts
+/// go into the totals and the per-OS breakdown, and it is listed under
+/// `servers`, by name; a server that could not be asked is listed with its
+/// error and counted nowhere. Each server was asked for `scope=local`, so
+/// its counts are its own executors.
+fn fold_fleet_summaries(
+    summary: &mut ExecutorSummaryResponse,
+    replies: Vec<(String, Result<ExecutorSummaryResponse, String>)>,
+) {
+    for (server, reply) in replies {
+        match reply {
+            Ok(remote) => {
+                summary.total += remote.total;
+                summary.available += remote.available;
+                for (os, count) in &remote.by_os {
+                    let entry = summary.by_os.entry(os.clone()).or_insert(OsExecutorCount {
+                        total: 0,
+                        available: 0,
+                    });
+                    entry.total += count.total;
+                    entry.available += count.available;
+                }
+                summary.servers.push(FleetServerExecutorSummary {
+                    server,
+                    total: remote.total,
+                    available: remote.available,
+                    by_os: remote.by_os,
+                    error: None,
+                });
+            }
+            Err(error) => {
+                tracing::warn!(server = %server, error = %error, "could not read a connected server's executor summary");
+                summary.servers.push(FleetServerExecutorSummary {
+                    server,
+                    total: 0,
+                    available: 0,
+                    by_os: HashMap::new(),
+                    error: Some(error),
+                });
+            }
+        }
+    }
+    summary.servers.sort_by(|a, b| a.server.cmp(&b.server));
 }
 
 // =============================================================================
@@ -988,6 +1132,7 @@ mod tests {
             total,
             available,
             by_os,
+            servers: Vec::new(),
         }
     }
 
@@ -1065,6 +1210,7 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+            session_root: Default::default(),
         }
     }
 

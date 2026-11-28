@@ -49,7 +49,7 @@ agent-harbor/
 │  ├─ skills/                    # Reusable agent skills (Desktop-Automation, Onboard-Project-VM, …)
 │  ├─ workflows/                 # `/cmd` workflow definitions
 │  ├─ guides/                    # AI-Development-Guide and related authoring guides
-│  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs
+│  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs + declarative Org schemas (milestones-file.schema.toml, manager-journal.schema.toml)
 ├─ platform/                     # GIT SUBMODULE — commercial layer (private repo)
 │  └─ crates/
 │     ├─ ah-auth/                # OAuth / password / email-verification for the hosted platform
@@ -138,6 +138,7 @@ agent-harbor/
 │  ├─ darwin-module.nix
 │  ├─ devshell.nix, packages.nix, package-sets/
 │  ├─ home-manager-module.nix
+│  ├─ linux-background.nix       # Linux Background Process: native (beside `ah`) and portable (Electron) builds
 │  ├─ nixos-modules/             # Reusable NixOS modules (vm-recipes, test isolation, …)
 │  ├─ sc27-base-images.nix       # SC27 base-image flake outputs
 │  ├─ sc28-devcontainer-images.nix # SC28 devcontainer flake outputs
@@ -164,8 +165,8 @@ agent-harbor/
 ├─ vendor/agent-client-protocol-schema/ # Vendored ACP schema crate (path dependency in Cargo.toml)
 ├─ spack/                        # Spack package definitions (experimental reprobuild integration)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
-├─ codex-setup, copilot-setup, jules-setup, goose-setup, open-hands-setup # Cloud-agent provider helper scripts
-├─ common-pre-setup, common-setup-env, common-materialize-extras, common-post-setup # Shared helpers they source
+├─ codex-setup, copilot-setup, jules-setup, goose-setup, open-hands-setup, claude-code-setup # Cloud-agent provider helper scripts
+├─ common-pre-setup, common-setup-env, common-agent-instructions, common-materialize-extras, common-post-setup # Shared helpers they source
 └─ README.md, AGENTS.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
 
@@ -177,13 +178,13 @@ The workspace contains **199 crates** under `crates/` (its members there, as `ca
 
 #### 1. CLI & front-end (`ah` binary surface)
 
-- `ah-cli` — **Bin** `ah`: the main Clap-driven CLI. Subcommand surface spans `acp`, `agent`, `ask`, `branch`, `browser-profiles`, `cloud-coding`, `code`, `completions`, `config`, `credentials`, `editor` (+ `editor-mux`), `enroll`, `executor`, `feedback`, `gc`, `health`, `implement`, `lint`, `login`/`logout`, `manager`, `messages`, `milestone`, `onboard`, `open`, `parallel-query`, `plan`, `predictive-echo`, `provider-discovery`, `record-snapshot`, `repo`, `research`, `rest-branch`, `rest`, `review`, `sandbox`, `scheduled-task`, `search`, `server` (start, stop, status, activate-installed-version, cleanup-installed-version, footprint, autostart, remote-tasks, install, perm-setup, in-vm services, pull-RPC dispatcher, enrollment IPC/pool, service-activator, bootstrap-from-carrier, drop-privs-exec, run-as-user), `session`, `show-execution`, `snapshot`, `spec`, `starting-points`, `system`, `task`, `transport`, `tui`, `use`, `version`, `vm` (recipe), `voice`, `webui`, `workspace`. Includes `ah enroll` (control-protocol, daemon-config, paths).
+- `ah-cli` — **Bin** `ah`: the main Clap-driven CLI. Subcommand surface spans `acp`, `agent`, `ask`, `branch`, `browser-profiles`, `cloud-coding`, `code`, `completions`, `config`, `credentials`, `editor` (+ `editor-mux`), `executor`, `feedback`, `gc`, `health`, `implement`, `lint`, `login`/`logout` (including enrollment management), `manager`, `messages`, `milestone`, `onboard`, `open`, `parallel-query`, `plan`, `predictive-echo`, `provider-discovery`, `record-snapshot`, `repo`, `research`, `rest-branch`, `rest`, `review`, `sandbox`, `scheduled-task`, `search`, `server` (start, stop, status, activate-installed-version, cleanup-installed-version, footprint, autostart, remote-tasks, install, perm-setup, in-vm services, pull-RPC dispatcher, enrollment IPC/pool, service-activator, bootstrap-from-carrier, drop-privs-exec, run-as-user), `session`, `show-execution`, `snapshot`, `spec`, `starting-points`, `system`, `task`, `transport`, `tui`, `use`, `version`, `vm` (recipe), `voice`, `webui`, `workspace`. Includes the `enroll` module behind the enrollment forms of `ah login` and `ah logout --enrollment` (control-protocol, daemon-config, paths).
 - `ah-tui` — Ratatui-based terminal UI: dashboard loop, ACP client, agent-session loop, scheduled-tasks view, session-viewer dependencies, golden-test harness, replay/record helpers.
 - `ah-tui-multiplexer` — AH-specific multiplexer abstractions on top of `ah-mux-core` (standard layouts, task management).
 - `ah-tui-test` — **Bin** test driver for TUI scenarios. Not a workspace member: commented out of `[workspace] members` until it is updated for the new TUI architecture.
 - `tui-testing` — TUI testing framework with ZeroMQ IPC for screenshot capture.
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
-- `ah-background` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
+- `ah-background` — **Bin** the Background Process (Tier 1, formerly `ah-tier1`): always-running per-user process that owns the tray icon (animated activity icon, feedback requests, fleet machines), the global launcher and hold-to-talk shortcuts, the Slint composer launcher (Task/Chat modes, `@`/`/` sigil autocomplete), voice dictation and always-on listening, and feedback notifications. Ships inside the GUI on macOS as `Agent Harbor Background Process.app` (`crates/ah-background/macos/`); the GUI starts it. See [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) and [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
 
 #### 2. Core domain, configuration, and shared types
@@ -622,8 +623,9 @@ The following helper scripts remain at the repository root for backwards compati
 - `jules-setup`
 - `goose-setup`
 - `open-hands-setup`
+- `claude-code-setup` (+ `claude-code-session-start`, its SessionStart hook; see [docs/Claude-Code-Cloud-Setup.md](../docs/Claude-Code-Cloud-Setup.md))
 
-They share setup logic through the `common-pre-setup`, `common-setup-env`, `common-materialize-extras`, and `common-post-setup` scripts beside them. They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
+They share setup logic through the `common-pre-setup`, `common-setup-env`, `common-agent-instructions`, `common-materialize-extras`, and `common-post-setup` scripts beside them. They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
 
 ### Legacy Ruby
 

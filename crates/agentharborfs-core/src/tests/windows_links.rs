@@ -1152,9 +1152,18 @@ fn nt_prefixed_unicode_absolute_directory_target_is_followed() {
     std::fs::write(file, "UNICODE").unwrap();
     let nt = format!(r"\??\{}", target.display());
     s.core
-        .create_link(&s.pid, &s.ws("l_unicode"), &nt, LinkKind::DirectorySymlink, false)
+        .create_link(
+            &s.pid,
+            &s.ws("l_unicode"),
+            &nt,
+            LinkKind::DirectorySymlink,
+            false,
+        )
         .unwrap();
-    assert_eq!(s.read(&s.ws("l_unicode").join("inner.txt")).unwrap(), "UNICODE");
+    assert_eq!(
+        s.read(&s.ws("l_unicode").join("inner.txt")).unwrap(),
+        "UNICODE"
+    );
 }
 
 #[test]

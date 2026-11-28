@@ -63,6 +63,9 @@ fn fixture(endpoint: UsageEndpoint) -> Value {
         UsageEndpoint::ZaiQuotaLimit => {
             include_str!("fixtures/usage_bodies/zai.quota_limit/v1.json")
         }
+        UsageEndpoint::MinimaxRemains => {
+            include_str!("fixtures/usage_bodies/minimax.remains/v1.json")
+        }
     };
     let mut body: Value = serde_json::from_str(text).expect("fixture JSON");
     // The markers: an unexpected member with identifying values, beside the

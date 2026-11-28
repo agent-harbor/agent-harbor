@@ -113,6 +113,75 @@ When a session ends or `cleanup(token)` is invoked:
 - Optionally run `git gc --prune=now` when all refs are gone (guarded by a heuristic to avoid heavy GC during active work).
   - Shadow repo GC is deferred; a scheduled maintenance task MAY repack shared objects when the project is idle.
 
+### Task session worktrees
+
+A worktree the local task manager prepares for a task session (a `worktree`,
+`isolated` or `cow-overlay` launch with the Git provider, through
+`ah branch create`: `ah task`, the dashboard, every `prepare_session` launch;
+its token is `git:worktree:…` or `git:branch:…`) is owned by that session and
+is removed by the task manager **when the session ends** — when the session
+reaches a terminal state (`Completed`, `Failed`, `Cancelled`; or `Stopped` /
+`Merged` when the recorder itself reported that status before it disconnected)
+through the recorder's exit report or the recorder's disconnect — and before
+the task manager publishes that state on the session's status watcher, so an
+observer of the published terminal state can rely on the worktree being gone
+(a terminal `Status` event the agent's own event stream relays earlier is not
+that publication: the task manager defers the authoritative one to the
+recorder's end). A reused branch worktree
+(`git:reuse:…`) outlives the session and is never removed by its end. A failed
+removal is logged at error level, never changes the session's terminal state,
+and leaves the obligation recorded for the next reconciliation.
+
+The removal is a durable obligation, not a property of the task manager's
+memory: the task manager records it (the session id, the cleanup token, the
+workspace path, the provider; `session_workspace_cleanups` in the local
+database) **before** the prepared session is handed to the launcher — if the
+record cannot be written the workspace is rolled back and the launch fails —
+and deletes the record only after the removal succeeded. The daemon's startup
+reconciliation finishes the removals a restart interrupted: after its
+stale-recording reconciliation has waited out the recorder reconnect grace
+period, it removes the worktree of every recorded session that has no live
+recorder; a session whose recorder reconnected within the grace period is
+running, and its worktree is kept. ZFS session workspaces are not recorded
+here: they have an owner-liveness worker and the resource-intent ledger
+([Task-Resource-Management.md](../Task-Resource-Management.md)).
+
+Only a task manager that outlives the sessions it prepares — the daemon's —
+records the obligation durably. A launcher that exits right after the launch
+(`ah task`'s in-process task manager, whose recorder socket is private to
+that process) keeps the obligation in memory only: it cannot discharge it at a
+session end it does not live to see, and a daemon start must never remove a
+worktree whose session it cannot see, so no record of it is left to reap. The
+removal of such a worktree is pending the product decision recorded in the
+issue.
+
+### Launch-owned worktrees
+
+A worktree a launcher prepares for itself — `ah agent start` with
+`--working-copy worktree` (or `isolated`/`cow-overlay` resolved to the Git
+provider), `ah sandbox` with `--fs-snapshots git` — is owned by that launcher
+process, which is the only thing that removes it. It does so on every path
+that ends the launch short of `SIGKILL`: after the agent or the sandboxed
+command exits, when the launch fails after the preparation, and on a stop
+signal (`SIGTERM`, `SIGINT`, `SIGHUP`) it handles — including one that arrives
+**before the agent is spawned**, which removes the worktree before the launch
+ends by that signal. On Linux the delegated-scope supervisor of a sandboxed
+launch waits for the relaunched `ah`'s exit before it kills the scope, so that
+this removal can finish
+([Task-Resource-Management.md § Processes](../Task-Resource-Management.md)).
+
+Both launchers arm the same guard as soon as the worktree is prepared: it
+removes the worktree when the launch returns before the path that runs the
+command removed it, and registers it for the stop path. `ah sandbox` on Linux
+holds a stop signal that arrives **while the worktree is prepared** (there is
+no sandbox to pass it on to yet): once the worktree is prepared it is removed
+and the launch ends by that signal, without running the command. On macOS a
+launch that owns a Git worktree does not `exec` the sandboxed command over
+itself: it runs the command as its stand-in under the same Seatbelt profile,
+waits for it, removes the worktree, and reports a failed command in its own
+exit status, as the Linux launch does
+([Local-Sandboxing-on-macOS.md § 13](../Sandboxing/Local-Sandboxing-on-macOS.md)).
+
 ## Edge Cases and Safeguards
 
 - Reentrancy: A session ID is unique; provider uses it to scope all refs and directories.

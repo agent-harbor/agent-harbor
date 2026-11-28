@@ -228,6 +228,7 @@ async fn spawn_m2_server_with_recordings_dir(
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+        session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -266,6 +267,10 @@ async fn spawn_m2_server_with_recordings_dir(
         workspace_events: Default::default(),
         side_effects: Default::default(),
         cache_warmth: Default::default(),
+        proxy_usage: Default::default(),
+        reconnect_window: Default::default(),
+        upgrade_marks: Default::default(),
+        inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         manager_thinking_assistants: Arc::new(
@@ -400,6 +405,7 @@ async fn spawn_m2_server_with_recordings_dir(
         grantee_sso_gate: None,
         switch_os: None,
         scheduled_tasks_wakeup_tx: None,
+        scheduled_tasks_clock: std::sync::Arc::new(ah_scheduled_tasks_runtime::SystemClock::new()),
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
         sandbox_jobs: None,
@@ -417,6 +423,8 @@ async fn spawn_m2_server_with_recordings_dir(
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        daemon_channels: Default::default(),
+        session_presence: Default::default(),
     };
 
     let server = Server::with_state(config, state).await?;
@@ -509,6 +517,7 @@ fn sample_task_request(session_count: usize) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 

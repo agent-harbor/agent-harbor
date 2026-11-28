@@ -828,6 +828,82 @@ fn test_output_truncation_feedback() {
     }
 }
 
+/// The output a live session was printing when the guard's analysis panicked
+/// on its em dash and aborted `ah` with the agent (2026-10-31).
+const EM_DASH_OUTPUT: &[u8] =
+    "> issuer — under `services.isonim-web.*`. The two can run on one machine and\n".as_bytes();
+
+/// A panic in the guard's analysis when a command ends (where the analysis
+/// runs) costs only the guard's report: the stop succeeds with a byte-count
+/// summary and the monitor goes on monitoring the next command.
+#[test]
+fn a_panic_in_the_output_analysis_does_not_end_the_session() {
+    use super::monitor::guard_panic_injection;
+
+    let mut log = TestLog::new("a_panic_in_the_output_analysis_does_not_end_the_session");
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.start_command(12345, "cat notes.md").expect("start");
+    let taken = monitor.process_output(EM_DASH_OUTPUT);
+    log.line(format!("process_output: {taken:?}"));
+    assert!(matches!(taken, Ok(None)), "{log}");
+
+    guard_panic_injection::arm("summarising");
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor.stop_command(Some(0))
+    }));
+    log.line(format!("stop_command: {stopped:?}"));
+    let summary = match stopped {
+        Ok(Ok(summary)) => summary,
+        other => panic!("the stop survives the analysis panic, got {other:?}: {log}"),
+    };
+    assert_eq!(summary.total_bytes, EM_DASH_OUTPUT.len(), "{log}");
+    assert!(!monitor.is_monitoring(), "{log}");
+
+    // The next command gets a guard of its own, which works.
+    monitor.start_command(12346, "cat notes.md").expect("restart");
+    assert!(
+        matches!(monitor.process_output(EM_DASH_OUTPUT), Ok(None)),
+        "{log}"
+    );
+    let summary = monitor.stop_command(Some(0)).expect("stop");
+    assert_eq!(summary.head_lines.len(), 1, "{log}");
+}
+
+/// A panic while the guard takes a chunk retires the guard for that command
+/// (logged once) instead of propagating: the chunk is still counted, later
+/// chunks skip the guard, and the command stays monitored.
+#[test]
+fn a_panic_while_the_guard_takes_a_chunk_retires_only_the_guard() {
+    use super::monitor::guard_panic_injection;
+
+    let mut log = TestLog::new("a_panic_while_the_guard_takes_a_chunk_retires_only_the_guard");
+    let mut monitor = AntiHaltingMonitor::new(AntiHaltingConfig::default());
+    monitor.start_command(12345, "cat notes.md").expect("start");
+
+    guard_panic_injection::arm("taking a chunk");
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        monitor.process_output(EM_DASH_OUTPUT)
+    }));
+    log.line(format!("first chunk: {taken:?}"));
+    assert!(
+        matches!(taken, Ok(Ok(None))),
+        "the chunk survives the panic: {log}"
+    );
+    assert!(monitor.is_monitoring(), "{log}");
+
+    let taken = monitor.process_output(EM_DASH_OUTPUT);
+    log.line(format!("second chunk: {taken:?}"));
+    assert!(matches!(taken, Ok(None)), "{log}");
+
+    let summary = monitor.stop_command(Some(0)).expect("stop");
+    log.line(format!("summary: {summary:?}"));
+    assert_eq!(summary.total_bytes, 2 * EM_DASH_OUTPUT.len(), "{log}");
+    assert!(
+        summary.head_lines.is_empty(),
+        "the retired guard reported nothing: {log}"
+    );
+}
+
 /// Test feedback from classification.
 #[test]
 fn test_feedback_from_classification() {
@@ -996,7 +1072,8 @@ fn drain_ladder(
     events
 }
 
-/// Every regular file under `root`, recursively.
+/// Every regular file under `root`, recursively, but the evidence
+/// directory's own `.gitignore`.
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1005,7 +1082,7 @@ fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 pending.push(path);
-            } else {
+            } else if path != root.join(".gitignore") {
                 files.push(path);
             }
         }
@@ -1105,6 +1182,131 @@ fn test_an_unpersistable_bundle_still_concludes_without_a_reference() {
         drain_ladder(&mut ladder),
         vec![LadderEvent::Concluded(conclusion)]
     );
+}
+
+/// Run `git` in `dir` with no system or user configuration, logging the
+/// invocation and its output to `log`; returns stdout and the exit status.
+fn isolated_git(log: &mut TestLog, dir: &std::path::Path, args: &[&str]) -> (String, bool) {
+    let output = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("run git");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.line(format!(
+        "$ git {} (in {})\n{stdout}{}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    (stdout, output.status.success())
+}
+
+/// Conclude a stall whose evidence directory is `working_copy/.ah/diagnostics`
+/// and return the persisted bundle's path.
+fn conclude_into(working_copy: &std::path::Path) -> PathBuf {
+    use ah_hang_diag::{Classification, HangEvidenceBundle};
+
+    let evidence_dir = working_copy.join(DEFAULT_EVIDENCE_DIR);
+    let (mut monitor, _ladder) =
+        monitor_with_ladder(AntiHaltingConfig::default().with_evidence_dir(&evidence_dir));
+    monitor.start_command(31, "npm init").expect("start");
+    let conclusion = monitor
+        .conclude_stall(HangEvidenceBundle::new(31, Classification::unknown()))
+        .expect("conclude");
+    conclusion.bundle_path.expect("the bundle was persisted")
+}
+
+/// A bundle persisted into a Git working copy never shows in `git status`
+/// and so is never committed — in an ordinary checkout and in a linked
+/// worktree — while the rest of `.ah/` (the repository's own configuration)
+/// stays visible to Git (`specs/Agent-Anti-Halting.md` § "Configuration").
+#[test]
+fn test_a_bundle_persisted_into_a_working_copy_is_kept_out_of_git() {
+    let mut log = TestLog::new("bundle_kept_out_of_git");
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(repo.join(".ah")).expect("create .ah");
+    std::fs::write(repo.join(".ah/config.toml"), "[anti_halting]\n").expect("write config");
+    let (_, ok) = isolated_git(&mut log, &repo, &["init", "-q", "-b", "main"]);
+    assert!(ok, "git init: {log}");
+    let (_, ok) = isolated_git(&mut log, &repo, &["add", ".ah/config.toml"]);
+    assert!(ok, "git add: {log}");
+    let (_, ok) = isolated_git(&mut log, &repo, &["commit", "-q", "-m", "config"]);
+    assert!(ok, "git commit: {log}");
+    let linked = root.path().join("linked");
+    let linked_arg = linked.to_str().expect("utf-8 path");
+    let (_, ok) = isolated_git(
+        &mut log,
+        &repo,
+        &["worktree", "add", "-q", "-b", "side", linked_arg],
+    );
+    assert!(ok, "git worktree add: {log}");
+
+    for working_copy in [&repo, &linked] {
+        // An untracked file elsewhere in `.ah/` must stay visible.
+        std::fs::write(working_copy.join(".ah/notes.toml"), "x = 1\n").expect("write notes");
+        let bundle = conclude_into(working_copy);
+        assert!(
+            bundle.starts_with(working_copy) && bundle.is_file(),
+            "the bundle is in the working copy: {bundle:?}"
+        );
+
+        let (status, ok) = isolated_git(
+            &mut log,
+            working_copy,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        assert!(ok, "git status: {log}");
+        assert_eq!(
+            status.lines().collect::<Vec<_>>(),
+            vec!["?? .ah/notes.toml"],
+            "only the user's own untracked file is reported, never the bundle \
+             ({}): {log}",
+            working_copy.display()
+        );
+        let (ignored, _) = isolated_git(
+            &mut log,
+            working_copy,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+            ],
+        );
+        let ignored: Vec<_> = ignored.lines().filter(|line| line.starts_with("!! ")).collect();
+        assert!(
+            !ignored.is_empty()
+                && ignored.iter().all(|line| line.starts_with("!! .ah/diagnostics/")),
+            "the evidence directory, and nothing else of .ah/, is ignored: {log}"
+        );
+        let (_, config_ignored) = isolated_git(
+            &mut log,
+            working_copy,
+            &["check-ignore", "-q", ".ah/config.toml"],
+        );
+        assert!(!config_ignored, ".ah/config.toml is not ignored: {log}");
+        // Adding everything stages nothing of the evidence directory.
+        let (_, ok) = isolated_git(&mut log, working_copy, &["add", "-A"]);
+        assert!(ok, "git add -A: {log}");
+        let (staged, _) =
+            isolated_git(&mut log, working_copy, &["diff", "--cached", "--name-only"]);
+        assert_eq!(
+            staged.lines().collect::<Vec<_>>(),
+            vec![".ah/notes.toml"],
+            "git add -A stages no evidence: {log}"
+        );
+    }
 }
 
 /// The ladder exhausting its extensions is the monitor's conclusion: the
@@ -1293,46 +1495,91 @@ const ARGV_PASSWORD: &str = "hunter2-from-argv";
 const ENV_SECRET: &str = "sk-ant-api03-environment-secret-value";
 const OUTPUT_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 
-/// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS: confidence
-/// by level" (and the fixture table for Linux) documents for each fixture's
-/// category, and whether reaching that category needs the engine's L2
-/// kernel stacks.
-///
-/// The last field matters only on Linux, where `/proc/<pid>/stack` is
-/// readable only with `CAP_SYS_ADMIN`: a blocked fixture is still
-/// classified from `/proc/<pid>/syscall` and `wchan` at L0/L1, but a busy
-/// loop is in no syscall at all and only the stack-plus-CPU verdict names
-/// it, so on a host without that capability its category is `Unknown` and
-/// the bundle says why. See the gate in the test body.
-const STUCK_FIXTURES: &[(
-    &str,
-    FixtureStdinKind,
-    ah_hang_diag::BlockedCategory,
-    f32,
-    bool,
-)] = &[
-    (
-        "hang_stdin_block",
-        FixtureStdinKind::Pty,
-        ah_hang_diag::BlockedCategory::Interactive,
-        0.9,
-        false,
-    ),
-    (
-        "hang_deadlock",
-        FixtureStdinKind::Null,
-        ah_hang_diag::BlockedCategory::DeadlockOrContention,
-        0.85,
-        false,
-    ),
-    (
-        "hang_busyloop_cpu",
-        FixtureStdinKind::Null,
-        ah_hang_diag::BlockedCategory::BusyLoop,
-        0.9,
-        true,
-    ),
+/// One real fixture this suite puts under the monitor, and what the engine's
+/// verdict on it has to be.
+#[derive(Clone, Copy)]
+struct StuckFixture {
+    /// The `ah-hang-diag-fixtures` binary.
+    name: &'static str,
+    stdin: FixtureStdinKind,
+    /// The category the engine must reach.
+    category: ah_hang_diag::BlockedCategory,
+    /// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS:
+    /// confidence by level" (and the fixture table for Linux) documents for
+    /// that category.
+    min_confidence: f32,
+    /// Whether reaching the category needs the engine's L2 kernel stacks.
+    ///
+    /// Matters only on Linux, where `/proc/<pid>/stack` is readable only
+    /// with `CAP_SYS_ADMIN`: a blocked fixture is still classified from
+    /// `/proc/<pid>/syscall` and `wchan` at L0/L1, but a busy loop is in no
+    /// syscall at all and only the stack-plus-CPU verdict names it, so on a
+    /// host without that capability its category is `Unknown` and the bundle
+    /// says why. See the gate in the test body.
+    needs_stacks: bool,
+    /// The category the same fixture is honestly given when the diagnosis is
+    /// blind -- L2 delivered no stacks and the levels below it cannot see the
+    /// blocking call either.
+    ///
+    /// A deadlocked thread is the case where it differs: with the stacks it
+    /// is `DeadlockOrContention`, and without them macOS sees only a thread
+    /// waiting on something that never arrives, which is `WaitingForEvent`
+    /// (run 44226093686, job 134541997841 on m3-agent-harbor-001:
+    /// "hang_deadlock: reached L3, degraded=true", left `WaitingForEvent`,
+    /// right `DeadlockOrContention`). `None` means the levels below L2 name
+    /// this fixture's category on their own, which the stdin and busy-loop
+    /// fixtures do on both platforms.
+    blind_category: Option<ah_hang_diag::BlockedCategory>,
+}
+
+const STUCK_FIXTURES: &[StuckFixture] = &[
+    StuckFixture {
+        name: "hang_stdin_block",
+        stdin: FixtureStdinKind::Pty,
+        category: ah_hang_diag::BlockedCategory::Interactive,
+        min_confidence: 0.9,
+        needs_stacks: false,
+        blind_category: None,
+    },
+    StuckFixture {
+        name: "hang_deadlock",
+        stdin: FixtureStdinKind::Null,
+        category: ah_hang_diag::BlockedCategory::DeadlockOrContention,
+        min_confidence: 0.85,
+        needs_stacks: false,
+        blind_category: Some(ah_hang_diag::BlockedCategory::WaitingForEvent),
+    },
+    StuckFixture {
+        name: "hang_busyloop_cpu",
+        stdin: FixtureStdinKind::Null,
+        category: ah_hang_diag::BlockedCategory::BusyLoop,
+        min_confidence: 0.9,
+        needs_stacks: true,
+        blind_category: None,
+    },
 ];
+
+/// The note macOS records in a bundle when it diagnosed without
+/// `task_for_pid`, or `None` on a platform that has no such mode.
+///
+/// CAREFUL: this is a function with two `cfg` bodies rather than a direct
+/// reference to `ah_hang_diag::macos::MACOS_DEGRADED_NOTE`, because that
+/// module is `#[cfg(target_os = "macos")]` and this file is not. The direct
+/// reference compiled on the macOS host that wrote it, passed the pre-push
+/// hook (which lints only the host platform), and failed `lint` on Linux
+/// with E0433 two draws later -- "could not find `macos` in `ah_hang_diag`"
+/// (run 44281472237, job 134726740909). Keep every reference to that module
+/// inside a `cfg`-gated item, so the file compiles everywhere by
+/// construction rather than by review.
+#[cfg(target_os = "macos")]
+fn macos_degraded_note() -> Option<&'static str> {
+    Some(ah_hang_diag::macos::MACOS_DEGRADED_NOTE)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_degraded_note() -> Option<&'static str> {
+    None
+}
 
 /// The confidence a category carries when the level that would have
 /// confirmed it could not run: L0's own reading, unraised. See the gate in
@@ -1372,7 +1619,15 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
     use ah_hang_diag_fixtures::FixtureCommand;
 
     let mut log = TestLog::new("test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process");
-    for &(name, stdin, category, min_confidence, needs_stacks) in STUCK_FIXTURES {
+    for &StuckFixture {
+        name,
+        stdin,
+        category,
+        min_confidence,
+        needs_stacks,
+        blind_category,
+    } in STUCK_FIXTURES
+    {
         log.line(format!("=== {name}"));
         let fixture = FixtureCommand::new(name)
             .arg(format!("--token={ARGV_TOKEN}"))
@@ -1435,18 +1690,84 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         #[cfg(target_os = "linux")]
         let stacks_readable = ah_hang_diag::stack::linux::LinuxStackSampler::with_defaults()
             .can_sample(std::process::id());
+        // macOS has no such capability to probe: there L2 is `sample(1)`,
+        // which this host is always *allowed* to run and may simply not
+        // finish in L2's 3 s budget while the runner is loaded. So the fact
+        // this suite keys to is the one the bundle records below -- whether
+        // L2 delivered stacks at all -- and the probe above only narrows
+        // *why* on Linux.
         #[cfg(not(target_os = "linux"))]
         let stacks_readable = true;
-        let min_confidence = if stacks_readable || !needs_stacks {
-            min_confidence
-        } else {
+        // The bundle is read here, before the category is asserted, because
+        // what the ladder was able to see is recorded in it, and a blind
+        // diagnosis cannot be held to the category only the stacks could
+        // have named. Everything the bundle itself has to contain is
+        // asserted further down, where it was before.
+        let path = conclusion
+            .bundle_path
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: the bundle was persisted: {log}"));
+        let raw = std::fs::read_to_string(&path).expect("read the bundle");
+        log.line(format!("bundle {}:\n{raw}", path.display()));
+        let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
+        // Whether the level that raises a category's confidence actually ran.
+        // On Linux it is refused outright (no CAP_SYS_ADMIN); on macOS it was
+        // allowed and ran out of budget -- run 44164801831, job 134368303917
+        // on m3-agent-harbor-001: "hang_stdin_block: confidence 0.70000005 is
+        // below the documented 0.9", with the bundle recording "L2
+        // unavailable: sample(1) did not finish within 2.999998666s and was
+        // killed". Both are degraded mode, and degraded mode carries L0's own
+        // reading; what neither may do is leave the reason unrecorded, which
+        // the block further down requires.
+        let l2_delivered = bundle.stacks.is_some();
+        // What the ladder can still see when L2 delivers nothing. On Linux L1
+        // reads `/proc/<pid>/syscall` and `wchan`, which name all but the busy
+        // loop on their own -- that is what `needs_stacks` marks. macOS has
+        // neither without `task_for_pid` and says so in the bundle
+        // (`MACOS_DEGRADED_NOTE`), so there every category rests on L2, and
+        // the first darwin leg of this campaign to run proved it: 0.70 for
+        // `hang_stdin_block` where 0.9 is documented, with no stacks and
+        // "sample(1) did not finish within 2.999999417s" in the reasons.
+        let blind_without_stacks = needs_stacks
+            || macos_degraded_note()
+                .is_some_and(|note| bundle.degradation_reasons.iter().any(|reason| reason == note));
+        let blind = !l2_delivered && blind_without_stacks;
+        let min_confidence = if blind {
             log.line(format!(
-                "{name}: /proc/<pid>/stack is unreadable here (no CAP_SYS_ADMIN), so L2 is \
-                 degraded and this fixture's category carries only L0's confidence"
+                "{name}: L2 delivered no stacks here ({:?}), so this fixture's category carries \
+                 only L0's confidence",
+                bundle.degradation_reasons
             ));
             L0_ONLY_CONFIDENCE
+        } else {
+            min_confidence
         };
-        assert_eq!(conclusion.category, category, "{name}: {log}");
+        // A blind diagnosis may also name the category one level lower: see
+        // `blind_category` in the fixture table.
+        let categories: Vec<ah_hang_diag::BlockedCategory> = if blind {
+            [Some(category), blind_category].into_iter().flatten().collect()
+        } else {
+            vec![category]
+        };
+        // Say what the verdict actually was, in the message. This suite
+        // writes its detail to a log under the process's temp dir, which the
+        // Rust-shard job does not collect (its artifact takes
+        // `target/test-logs/`), and every runner has a private `/tmp`, so on
+        // a CI failure that path names a file no one can ever read. When this
+        // last went red on the promotion gate -- `Unknown` where
+        // `DeadlockOrContention` was required -- the level the diagnosis
+        // reached and whether its evidence was degraded were the two facts
+        // that would have identified the cause, and both were already in
+        // hand here and thrown away.
+        assert!(
+            categories.contains(&conclusion.category),
+            "{name}: {got:?} is none of {categories:?}; reached {level:?}, degraded={degraded}, \
+             blind={blind}, bundle={bundle:?}; {log}",
+            got = conclusion.category,
+            level = conclusion.diagnostic_level,
+            degraded = conclusion.degraded,
+            bundle = conclusion.bundle_path,
+        );
 
         // The engine ran level by level, and only the conclusion is one.
         let (conclusions, escalations): (Vec<_>, Vec<_>) =
@@ -1477,15 +1798,13 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             "{name}: {log}"
         );
 
-        // The persisted bundle is the engine's, and is redacted.
-        let path = conclusion
-            .bundle_path
-            .clone()
-            .unwrap_or_else(|| panic!("{name}: the bundle was persisted: {log}"));
-        let raw = std::fs::read_to_string(&path).expect("read the bundle");
-        log.line(format!("bundle {}:\n{raw}", path.display()));
-        let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
-        assert_eq!(bundle.classification.category, category, "{name}: {log}");
+        // The persisted bundle is the engine's, and is redacted. It was read
+        // above, where the category expectation was derived from it.
+        assert!(
+            categories.contains(&bundle.classification.category),
+            "{name}: {:?} is none of {categories:?}: {log}",
+            bundle.classification.category
+        );
         assert!(
             bundle.classification.confidence >= min_confidence,
             "{name}: confidence {} is below the documented {min_confidence}: {log}",
@@ -1510,18 +1829,37 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
         // Only for a fixture the ladder had to climb to L2 for: the others
         // stop early at L0/L1 with a confident, correct category, which is
         // the engine working as designed.
-        if !stacks_readable && needs_stacks {
+        if blind {
+            log.line(format!(
+                "{name}: L2 delivered no stacks; this host can{} read kernel stacks",
+                if stacks_readable { "" } else { "not" }
+            ));
+            // Either L2 ran and could not sample, or the ladder never got
+            // there: on a busy runner the engine's whole budget can expire at
+            // L1, and then there is no L2 record to find and the reason reads
+            // "the 5000 ms diagnosis budget ran out at L1 (detailed)" instead
+            // of "L2 unavailable" (run 44375024563, job 135062900914, which
+            // is how this arrived). What this gate is for is unchanged -- a
+            // missing-stacks verdict must say *why*, because one that says
+            // nothing is a broken L2 rather than a restricted or busy host --
+            // so it accepts both answers and still refuses silence.
+            let out_of_budget =
+                bundle.degradation_reasons.iter().any(|note| note.contains("budget ran out"));
             assert!(
-                bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
-                "{name}: L2 is recorded in the bundle: {:?} {log}",
-                bundle.levels
+                out_of_budget
+                    || bundle.levels.iter().any(|level| level.level == DiagnosticLevel::L2),
+                "{name}: L2 is recorded in the bundle, or the budget expired before it: \
+                 {:?} {:?} {log}",
+                bundle.levels,
+                bundle.degradation_reasons
             );
             assert!(
                 bundle.degraded
                     && bundle
                         .degradation_reasons
                         .iter()
-                        .any(|note| note.contains("L2 unavailable")),
+                        .any(|note| note.contains("L2 unavailable")
+                            || note.contains("budget ran out")),
                 "{name}: the bundle records why L2 could not sample: {:?} {log}",
                 bundle.degradation_reasons
             );
@@ -1564,6 +1902,16 @@ fn test_a_progressing_command_gets_its_deadline_extended() {
     let mut log = TestLog::new("test_a_progressing_command_gets_its_deadline_extended");
     let fixture = FixtureCommand::new("progress_download")
         .stdin(FixtureStdin::Null)
+        // Two thousand 4 KiB chunks, 50 ms apart: a hundred seconds of
+        // writing instead of the default two and a half. The diagnosis this
+        // test waits for took 6.1 s to conclude on a loaded x86_64-linux
+        // shard (run 44948279554, job 136998688276) and read the fixture as
+        // `recvfrom -> blocked on network I/O` -- which it was, because its
+        // sender had finished and closed the stream seconds earlier. A
+        // progress verdict needs a process that is still progressing when
+        // the engine looks, and the fixture's own length is no place to put
+        // that bound.
+        .env("AH_FIXTURE_DOWNLOAD_CHUNKS", "2000")
         .spawn_ready(Duration::from_secs(15))
         .unwrap_or_else(|error| panic!("fixture: {error}"));
     let evidence = tempfile::tempdir().expect("evidence dir");
@@ -1575,6 +1923,49 @@ fn test_a_progressing_command_gets_its_deadline_extended() {
     );
     monitor.start_command(fixture.pid(), "curl -O big.bin").expect("start");
     drain_ladder(&mut ladder);
+
+    // Progress, to the engine, is an observed file write
+    // (`RecoveryAction::shows_progress`: a written file, or a clean exit).
+    // `progress_download` signals READY *before* it creates its download
+    // file, then writes 4 KiB every 50 ms, so `spawn_ready` returning means
+    // nothing has been written yet. Sleeping 150 ms assumed a write had
+    // landed by then; on a loaded x86_64-linux shard it had not, the engine's
+    // verdict was "stalled", and the first decisive action -- the one
+    // `check_until_decided` stops at -- was `Kill` (run 41657925477).
+    //
+    // So wait for the writing itself. Two increases in the file's length mean
+    // the fixture is actively writing at the moment the check runs, which is
+    // the precondition this test's name states and the only thing that makes
+    // a progress verdict meaningful.
+    let download = std::env::temp_dir()
+        .join(format!("download_fixture_{}", fixture.pid()))
+        .join("downloaded_file.bin");
+    let writing = {
+        let until = Instant::now() + Duration::from_secs(15);
+        let mut last = 0u64;
+        let mut increases = 0;
+        loop {
+            if let Ok(len) = std::fs::metadata(&download).map(|m| m.len()) {
+                if len > last {
+                    last = len;
+                    increases += 1;
+                }
+            }
+            if increases >= 2 {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(
+        writing,
+        "the fixture must be writing before a progress verdict means anything: {}",
+        download.display()
+    );
+    // Past the deadline, so the next check diagnoses rather than waits.
     std::thread::sleep(Duration::from_millis(150));
 
     let results = check_until_decided(&mut monitor, Duration::from_secs(20));

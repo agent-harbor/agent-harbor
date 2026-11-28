@@ -42,6 +42,9 @@ pub const VERB_FACTOR: &str = "data-source.step-up-factor";
 pub const VERB_ENDPOINT: &str = "data-source.endpoint";
 /// A sync of a history adapter's account, started by a human (SDS9).
 pub const VERB_SYNC: &str = "data-source.sync";
+/// A revealed value copied to the clipboard (SDS27). The detail names the
+/// conversation and field and the byte count, never the secret itself.
+pub const VERB_CLIPBOARD: &str = "data-source.clipboard-copy";
 /// Every verb the data-source audit view lists.
 pub const AUDIT_VERBS: &[&str] = &[
     VERB_READ,
@@ -49,6 +52,7 @@ pub const AUDIT_VERBS: &[&str] = &[
     VERB_FACTOR,
     VERB_ENDPOINT,
     VERB_SYNC,
+    VERB_CLIPBOARD,
 ];
 
 /// The policy version stamped on these records: the data-access policy is
@@ -70,16 +74,29 @@ pub struct AuditPrincipal {
     /// For a UI credential: the first 8 bytes of its digest, in hex.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// For a REST credential on a multi-tenant server: the platform user it
+    /// was attributed to. Never serialized into the detail: it reaches the
+    /// record only through the tenant-scoped actor pseudonym, so the log
+    /// tells a tenant's users apart without naming them.
+    #[serde(skip)]
+    pub user: Option<String>,
 }
 
 impl AuditPrincipal {
     /// The string the actor pseudonym is derived from.
     fn actor(&self) -> String {
-        match (&self.session_id, &self.credential) {
-            (Some(session), _) => format!("{}:{session}", self.kind),
-            (None, Some(credential)) => format!("{}:{credential}", self.kind),
-            (None, None) => self.kind.to_string(),
+        match (&self.session_id, &self.credential, &self.user) {
+            (Some(session), _, _) => format!("{}:{session}", self.kind),
+            (None, Some(credential), _) => format!("{}:{credential}", self.kind),
+            (None, None, Some(user)) => format!("{}:user:{user}", self.kind),
+            (None, None, None) => self.kind.to_string(),
         }
+    }
+
+    /// The actor pseudonym this principal's records carry in `org_id`'s
+    /// chain (`ah_local_db::policy_decision_log::hash_actor`).
+    pub fn actor_id_hash(&self, org_id: &str) -> String {
+        ah_local_db::policy_decision_log::hash_actor(org_id, &self.actor())
     }
 }
 
@@ -151,7 +168,7 @@ pub async fn append(
         org_id: org_id.to_string(),
         decision_id: uuid::Uuid::new_v4().to_string(),
         request_id: String::new(),
-        actor_id_hash: ah_local_db::policy_decision_log::hash_actor(org_id, &principal.actor()),
+        actor_id_hash: principal.actor_id_hash(org_id),
         executor_id: entry.resource.map(str::to_string),
         verb: entry.verb.to_string(),
         decision: entry.outcome,
@@ -179,6 +196,27 @@ pub struct EndpointDetail<'a> {
     pub principal: AuditPrincipal,
     #[serde(flatten)]
     pub event: &'a ah_endpoint_broker::AuditEvent,
+}
+
+/// The detail of a [`VERB_CLIPBOARD`] record (SDS27): who copied a revealed
+/// value from which conversation and field, and how many bytes. **Never the
+/// value itself** — the audit log is not a second copy of the secret. The
+/// grant that lifted masking is named, so a copy is tied to the step-up that
+/// made the value visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardDetail {
+    pub principal: AuditPrincipal,
+    /// The conversation the value came from.
+    pub conversation: String,
+    /// Which field was copied (`message`, `source-url`, `title`, …), a label,
+    /// never the content.
+    pub field: String,
+    /// The length in bytes of the value copied; its content is never recorded.
+    pub bytes: u64,
+    /// Whether a clear-after-timeout was scheduled on this platform.
+    pub clear_scheduled: bool,
+    pub grant: Option<AuditGrant>,
 }
 
 /// The detail of a [`VERB_SYNC`] record: who started the sync of which

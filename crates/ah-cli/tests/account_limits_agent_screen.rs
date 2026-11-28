@@ -47,6 +47,9 @@
 //!
 //! @spec specs/Account-Limits-Dashboard.md
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -512,6 +515,33 @@ impl Daemon {
     }
 }
 
+/// Why the collector serves no account on this host, when it does not.
+///
+/// The collector runs each agent in `llm-api-proxy`'s collection mode, which
+/// confines the agent's TCP egress to the collection listener and is refused
+/// on a host that cannot do that: Linux with Landlock network rights (ABI 4,
+/// kernel 6.7+) is required, and macOS and Windows have no equivalent
+/// (`llm_api_proxy::collection_mode`, "Egress confinement of the collected
+/// agent"). `AgentScreenCollector::supports` therefore answers `false` for
+/// every account there, by design, and the scheduler reports `NoCollector`.
+const NO_EGRESS_CONFINEMENT: &str = "this host cannot confine a collected agent's TCP egress \
+     (Linux with Landlock network rights is required), so by design the agent-screen \
+     collector serves no account here; \
+     on_a_host_without_egress_confinement_the_collector_serves_no_account covers that";
+
+/// Skip (recorded, never a silent pass) a test that needs the collector to
+/// RUN an agent, on a host where it never does ([`NO_EGRESS_CONFINEMENT`]).
+/// These tests asserted `Called` on every host and so failed wherever the
+/// confinement is unavailable, macOS included, reading as collector
+/// regressions.
+macro_rules! require_egress_confinement {
+    () => {
+        if !llm_api_proxy::collection_mode::egress_confinement_available() {
+            ci_skip_tracker::skip_void!(NO_EGRESS_CONFINEMENT);
+        }
+    };
+}
+
 /// The agent-screen collector enabled and the only collector class.
 fn screens_only(refresh_enabled: bool) -> AccountLimitsSettings {
     AccountLimitsSettings {
@@ -554,6 +584,41 @@ fn read_json(path: &Path) -> Value {
     .expect("JSON")
 }
 
+/// Where egress confinement is unavailable the collector refuses to run an
+/// agent at all, so a refresh of an account it would otherwise serve is
+/// refused with `NoCollector` and no agent is launched: the guarantee that a
+/// collection spends no model quota does not depend on the agent honouring
+/// `HTTPS_PROXY`. Where confinement IS available the tests above cover the
+/// collector; this one has nothing to show there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
+async fn on_a_host_without_egress_confinement_the_collector_serves_no_account() {
+    if llm_api_proxy::collection_mode::egress_confinement_available() {
+        ci_skip_tracker::skip_void!(
+            "this host confines collected agents, so the collector serves accounts here; \
+             the collector tests above cover it"
+        );
+    }
+    let world = World::new().await;
+    world.script_agent("claude", AgentScript::default());
+    let daemon = Daemon::start(&world, world.collector(), screens_only(false)).await;
+
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert!(
+        matches!(
+            outcome,
+            ManualRefreshOutcome::Refused(RefreshRefusal::NoCollector)
+        ),
+        "an unconfinable host must refuse the collection, not run the agent: {outcome:?}"
+    );
+    assert!(
+        !world.launch_log("claude").exists(),
+        "no agent may be launched where its egress cannot be confined"
+    );
+    assert_eq!(world.provider.usage_calls("anthropic"), 0);
+    assert_eq!(world.provider.inference_calls(), 0);
+}
+
 /// The daemon's collector reads a Claude, a Codex and a Gemini account
 /// through the fixture agents, each of which also sends a prompt at start:
 /// windows are recorded as `agent_output` with the screen as their
@@ -561,7 +626,9 @@ fn read_json(path: &Path) -> Value {
 /// inference endpoints count none, and `refused_requests` names each
 /// refused prompt by host and path template.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_agent_screen_collector_reads_the_fixture_agent_without_inference() {
+    require_egress_confinement!();
     let world = World::new().await;
     for agent in ["claude", "codex", "gemini"] {
         world.script_agent(
@@ -694,7 +761,9 @@ async fn e2e_agent_screen_collector_reads_the_fixture_agent_without_inference() 
 /// key log holds only the command; shown at start, nothing at all; and the
 /// print route's "not logged in" answer is the same verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
+    require_egress_confinement!();
     let world = World::new().await;
     let collector = world.collector();
     let ctx = CollectContext {
@@ -772,7 +841,9 @@ async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
 /// token valid for an hour launches the agent once, and an agent that tries
 /// to refresh its token anyway is refused by collection mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
+    require_egress_confinement!();
     let world = World::new().await;
     let collector = world.collector();
     let ctx = CollectContext {
@@ -872,7 +943,10 @@ async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
 /// the throwaway home gone. The agent ran in that throwaway home, not in the
 /// operator's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
 async fn test_agent_screen_run_leaves_no_session_trace() {
+    require_egress_confinement!();
+    let _env = env_snapshot::EnvSnapshot::take();
     let world = World::new().await;
     let operator_home = world.dir.path().join("operator-home");
     let seeded: BTreeMap<&str, &str> = BTreeMap::from([
@@ -970,7 +1044,9 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// (`no_collector`, `collectors_disabled`); a hung agent is killed at the
 /// run bound and records a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_collector_paces_and_honours_its_switch() {
+    require_egress_confinement!();
     let world = World::new().await;
 
     // Off: nothing runs, and a refresh says why.
@@ -1072,7 +1148,9 @@ impl Daemon {
 /// refuses that inference request, the provider counts no inference call,
 /// the refusal is recorded, and the run is drift rather than a reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_claude_print_usage_sent_as_a_prompt_reaches_no_model() {
+    require_egress_confinement!();
     let world = World::new().await;
     let collector = world.collector();
     let ctx = CollectContext {
@@ -1131,7 +1209,9 @@ fn process_runs(pid: i32) -> bool {
 /// run: the proxy died with its pipes and the agent with the proxy, but a
 /// process the agent had started did not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
+    require_egress_confinement!();
     let world = World::new().await;
     let collector = world.collector();
     let claude = world.reference(AgentSoftware::Claude, "work-a").await;
@@ -1184,7 +1264,9 @@ async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
 /// queued behind the first on the device's run lock, is held back by the
 /// 15-minute pacing it then sees (AL19 review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
+    require_egress_confinement!();
     let world = World::new().await;
     let daemon = Daemon::start(&world, world.collector(), screens_only(false)).await;
     let (first, second, third) = tokio::join!(
@@ -1215,7 +1297,9 @@ async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
 /// can be; a recent one, possibly another daemon's live run, is kept (AL19
 /// review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
+    require_egress_confinement!();
     let world = World::new().await;
     let collector = world.collector();
     let ctx = CollectContext {
@@ -1249,7 +1333,9 @@ async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
 /// capture proxy does not route is refused, which must not be mistaken for
 /// a pass. Every missing precondition is a recorded skip with its reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_real_agents_read_their_screens_against_the_fixture_provider() {
+    require_egress_confinement!();
     if std::env::var("AH_TEST_REAL_AGENT_SCREENS").as_deref() != Ok("1") {
         ci_skip_tracker::skip_void!(
             "the real agents run only with AH_TEST_REAL_AGENT_SCREENS=1 (their startup calls \
@@ -1317,7 +1403,9 @@ impl ah_rest_server::account_limits::scheduler::AccountSource for OnlyClaude {
 /// and only the primary's windows are recorded; at ratio 0 the agent is
 /// never started (negative control). No model is reached either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading() {
+    require_egress_confinement!();
     use ah_account_limits::AnthropicOauthUsageCollector;
     use ah_account_limits::exercise::ExerciseOutcome;
     use ah_rest_server::account_limits::scheduler::{ScheduledAccount, SeededExerciseDraw};
@@ -1438,7 +1526,9 @@ async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading()
 /// `status_5xx` and then the screen, and no model is reached. Negative
 /// control: with the primary answering, the agent is never started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn e2e_al26_a_failing_usage_api_falls_back_to_the_real_agent_screen() {
+    require_egress_confinement!();
     use ah_account_limits::AnthropicOauthUsageCollector;
     use ah_rest_server::account_limits::scheduler::{RefreshTrigger, ScheduledAccount};
 

@@ -48,6 +48,9 @@
 //! [`drain_once`]: ah_cli::agent::operations_worker::drain_once
 //! [`ExecutorPresenceRegistry`]: ah_rest_server::executor_presence::ExecutorPresenceRegistry
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -293,6 +296,7 @@ async fn intend_creating_lease(
             shard_id: Some(shard_id_for(ORG, "session", "0")),
             region: Some("us-east-1".to_string()),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend creating lease");
@@ -506,6 +510,7 @@ async fn run_stonith_before_launch(
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn e2e_stonith_terminates_vm_before_replacement_launch_mockcloud() {
     let db = Database::open_in_memory().await.expect("db");
     let pool = db.pool().clone();
@@ -605,7 +610,9 @@ async fn e2e_stonith_terminates_vm_before_replacement_launch_mockcloud() {
 /// context, run the async scenario body on an explicit runtime via `block_on`,
 /// then drop the runtime + orchestrator back in sync context.
 #[test]
+#[serial_test::serial(env)]
 fn e2e_stonith_terminates_vm_before_replacement_launch_moto() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let Ok(endpoint) = std::env::var("AH_M11_MOTO_ENDPOINT") else {
         eprintln!(
             "SKIP e2e_stonith_terminates_vm_before_replacement_launch_moto: \
@@ -673,6 +680,7 @@ fn e2e_stonith_terminates_vm_before_replacement_launch_moto() {
 /// On any host where the gate is unset, or where no M15 substrate is present, it
 /// logs a skip and returns Ok — "cannot run" is not "ran and failed".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn e2e_real_boot_restart_incus() {
     match run_real_boot_restart_incus().await {
         Ok(true) => eprintln!(

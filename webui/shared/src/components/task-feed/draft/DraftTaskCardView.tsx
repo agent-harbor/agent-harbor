@@ -36,30 +36,24 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       id={`draft-task-${props.draftId}`}
       data-testid="draft-task-card"
       aria-selected={props.isSelected}
+      aria-label="New task"
       class={`
-        relative rounded-xl p-3 pt-4
-        bg-surface-card font-mono text-[10px] leading-relaxed
-        shadow-lg
+        relative rounded-lg border
+        bg-surface-overlay font-mono text-[10px] leading-relaxed
         transition-all duration-200
         group
       `}
       classList={{
-        'border-2 border-brand/50 ring-2 ring-cyan-400/20 shadow-[0_0_25px_rgba(0,255,247,0.15)]':
+        'border-brand/50 ring-1 ring-cyan-400/30 shadow-[0_0_20px_rgba(0,255,247,0.12)]':
           props.isSelected,
-        'border border-brand/30 hover:border-brand/50 hover:shadow-[0_0_20px_rgba(0,255,247,0.1)]':
+        'border-white/[0.08] hover:border-white/[0.12] focus-within:border-cyan-500/30':
           !props.isSelected,
       }}
     >
-      {/* Floating label title - positioned on border like fieldset legend */}
-      <div
-        class={`
-          absolute -top-2 left-2
-          bg-surface-card px-1
-          text-brand text-[10px] font-bold tracking-wide
-        `}
-      >
-        New Task
-      </div>
+      {/* The reviewed design's compact box (the story's InstructionsCard): the
+          prompt on top, a divided toolbar below. The "New Task" legend that sat on
+          the border is gone with the old look; the card keeps its name as an
+          aria-label. */}
 
       {/* Remove draft button */}
       <button
@@ -80,7 +74,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       </button>
 
       {/* Prompt area - matches website's text input style */}
-      <div class="relative mb-3">
+      <div class="relative px-3 pt-2 pb-3">
         <textarea
           ref={props.registerPromptTextarea}
           data-testid="draft-task-textarea"
@@ -92,16 +86,16 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           onFocus={props.onPromptFocus}
           placeholder={props.promptPlaceholder}
           class={`
-            w-full resize-none rounded-md border-0 bg-transparent p-2 pr-16
+            w-full resize-none rounded-md border-0 bg-transparent p-0 pr-16
             text-[11px] text-primary font-mono
             placeholder:text-muted
             focus:ring-0 focus:outline-none
           `}
-          rows="2"
+          rows="3"
           aria-label="Task description"
         />
 
-        <div class="absolute right-1 bottom-1">
+        <div class="absolute right-3 bottom-2">
           <SaveStatus status={props.saveStatus} />
         </div>
       </div>
@@ -113,7 +107,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
       {/* Validation errors */}
       <Show when={props.validationErrors && props.validationErrors.length > 0}>
-        <div class="mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
+        <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
           <For each={props.validationErrors}>
             {error => (
               <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
@@ -125,7 +119,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
       </Show>
 
       {/* Execution controls - badge-style layout */}
-      <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+      <div class="flex flex-wrap items-center gap-1.5 border-t border-white/[0.04] px-3 py-1.5 text-[10px] overflow-visible">
         {/* Arena mode toggle */}
         <button
           class={`
@@ -286,6 +280,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         isOpen={showOptions()}
         onClose={() => setShowOptions(false)}
         extras={props.launchExtras}
+        {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>

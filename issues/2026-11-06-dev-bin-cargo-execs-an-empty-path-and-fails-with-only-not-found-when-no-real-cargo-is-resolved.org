@@ -1,0 +1,84 @@
+#+TITLE: dev-bin/cargo execs an empty path and fails with only "not found" when it resolves no real cargo
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ agents (dev-bin/cargo last changed in b4cedb396), nixos-ci-bare-003, Linux; a Claude Code session under ai --ah-lite whose =just test-rust-package= run had been detached into the background by the anti-halt layer
+  :area: dev-bin/cargo (the dev-shell cargo wrapper)
+  :END:
+
+* Observed
+
+  =just test-rust-package ah-command-trace-e2e-tests -E '...'= built for about
+  50 minutes, started the ephemeral PostgreSQL, and then failed before any
+  test ran:
+
+  #+begin_example
+  [ephemeral-pg] running: .../scripts/rust-test-binary-env.sh bash -c ... cargo nextest run -p ah-command-trace-e2e-tests --profile single -E ...
+  /home/zahary/ah/traffic-index/agent-harbor/dev-bin/cargo: line 137: exec: : not found
+  error: recipe `test-rust-package` failed on line 1115 with exit code 127
+  #+end_example
+
+  =exec: : not found= is =exec ""=: the wrapper's last line,
+  =exec "$REAL_CARGO" "$@"=, ran with =REAL_CARGO= empty. The same log holds
+  no "could not find real cargo binary in PATH" line, the message
+  =real_cargo()= prints before it exits 127.
+
+  The next run, the same command in the same checkout started in the same
+  way, found cargo and ran the tests. In the dev shell, =type -a cargo= lists
+  the wrapper and then the real cargo
+  (=/nix/store/...-rust-minimal-1.94.1/bin/cargo=), and that store path
+  exists.
+
+* Expected
+
+  When the wrapper cannot resolve the real cargo it stops with its own
+  message, naming what it searched (=PATH= without the wrapper's own
+  directory), and never runs =exec= on an empty path. A failure there should
+  say "the dev shell's cargo is not on PATH", not "not found" after a
+  50-minute build.
+
+* Why the message is lost
+
+  #+begin_src bash
+  REAL_CARGO="$(real_cargo)"
+  #+end_src
+
+  =real_cargo()= reports a miss with =echo ... >&2; exit 127=. Inside a
+  command substitution that =exit= ends only the subshell. The assignment
+  succeeds with an empty value, and the wrapper continues to =exec "" "$@"=.
+  The wrapper does not run under =set -e= (which would stop it there: a
+  plain assignment takes the substitution's exit status), and nothing checks
+  the value. This much is established by reading the code.
+
+* Not yet established
+
+  - Why =REAL_CARGO= was empty in that run. The missing "could not find real
+    cargo" line means either =real_cargo()='s message went somewhere other
+    than the run's log, or the variable was emptied another way. The run's
+    =PATH= was not captured.
+  - Whether the anti-halt detach (see Related) changed the run's environment.
+    Every run in that session was detached the same way, and only this one
+    failed like this.
+
+* Fix direction
+
+  Check the result where it is assigned, and fail there:
+
+  #+begin_src bash
+  REAL_CARGO="$(real_cargo)" || exit 127
+  [[ -n "$REAL_CARGO" && -x "$REAL_CARGO" ]] || {
+    echo "dev-bin/cargo: no real cargo on PATH besides this wrapper (PATH=$PATH)" >&2
+    exit 127
+  }
+  #+end_src
+
+  Add a test in the dev-env checks (the "verify cargo subcommands resolve to
+  the dev environment toolchain" hook's suite): with a =PATH= holding only
+  the wrapper's directory, =dev-bin/cargo --version= exits 127 with the
+  wrapper's message and never prints "exec: : not found".
+
+* Related
+  - [[file:2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org]]:
+    the run was one of that session's detached commands.

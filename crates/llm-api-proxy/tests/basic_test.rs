@@ -347,6 +347,7 @@ fn test_browser_backend_config_roundtrip() {
             rate_limit_rpm: None,
             timeout_seconds: None,
             auth_mode: AuthMode::BrowserBackend,
+            cloaking: false,
             browser_backend: Some(BrowserBackendConfig {
                 browser_profile_path: "/tmp/chrome-profile".to_string(),
                 provider_type: "claude".to_string(),
@@ -391,6 +392,7 @@ fn test_browser_backend_config_validation() {
             rate_limit_rpm: None,
             timeout_seconds: None,
             auth_mode: AuthMode::BrowserBackend,
+            cloaking: false,
             browser_backend: None,
         },
     );
@@ -416,6 +418,7 @@ fn test_browser_backend_config_validation() {
             rate_limit_rpm: None,
             timeout_seconds: None,
             auth_mode: AuthMode::BrowserBackend,
+            cloaking: false,
             browser_backend: Some(BrowserBackendConfig {
                 browser_profile_path: "/tmp/profile".to_string(),
                 provider_type: "invalid-provider".to_string(),
@@ -446,6 +449,7 @@ fn test_browser_backend_config_validation() {
             rate_limit_rpm: None,
             timeout_seconds: None,
             auth_mode: AuthMode::BrowserBackend,
+            cloaking: false,
             browser_backend: Some(BrowserBackendConfig {
                 browser_profile_path: "/tmp/chrome-profile".to_string(),
                 provider_type: "claude".to_string(),
@@ -861,6 +865,7 @@ async fn test_browser_backend_provider_in_session() {
         base_url: "http://localhost:9222".to_string(),
         headers: std::collections::HashMap::new(),
         auth_mode: AuthMode::BrowserBackend,
+        cloaking: false,
         browser_backend: Some(BrowserBackendConfig {
             browser_profile_path: "/home/user/.browser-profiles/claude".to_string(),
             provider_type: "claude".to_string(),

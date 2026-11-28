@@ -353,13 +353,41 @@ queue-capacity = 64
 memory-max-bytes = 536870912
 ```
 
-The schema is `ah_plugin_host::PluginHostPolicyConfig`
-(`PluginHostPolicy::from_toml_document` reads the `[plugin-host]` table of a
-document). Loading it from the layered configuration — restricted to trusted
-scopes under the [policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
-and listed in `specs/Configuration.md` / `config.schema.expected.json` — is
-part of the daemon migration (X10 slice 2); until then owners construct the
-policy programmatically.
+The schema is `PluginHostPolicyConfig`, declared once (with the `Knob` table
+above) in `ah_config_types::plugin_host` and re-exported by `ah_plugin_host`;
+it is the `plugin-host` table of the layered configuration's `SchemaRoot`, so
+`specs/config.schema.expected.json` states every key with its default and hard
+floor/ceiling (`minimum` / `maximum`), and it is documented in
+[Configuration.md → `[plugin-host]` Section](Configuration.md#plugin-host-section).
+`ah_plugin_host::config::effective_policy(&config_core::Resolved)` yields an
+owner's effective `PluginHostPolicy` from the configuration it loaded:
+
+- **Trusted scopes only**, by the policy floor's single scope-trust mapping
+  (`config_core::Scope::trust_tier`, see
+  [Configuration.md → Security-critical keys and the monotonic policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)):
+  the system and user files, the database layers, `--config` and flags are
+  accepted; a repository's `.agents/config.toml` / `.agents/config.user.toml`
+  setting any key is refused (`plugin_host_untrusted_scope`), even to a
+  stricter value — a manifest tightens through `tighten`, never through
+  configuration. A repository value that a trusted pin masked never reaches the
+  resolved configuration and is not refused. Nor can a repository _pin_ the
+  table away from the trusted scopes above it (`enforced = ["plugin-host"]`
+  with no key set): the configuration engine applies an untrusted layer's pin
+  only to keys that layer sets, and setting one is refused
+  ([Configuration.md → Non-overridable pins](Configuration.md#non-overridable-pins-generalized)).
+- **Invalid values are refused, never dropped silently.** A file layer whose
+  `[plugin-host]` content fails the schema (unknown key, non-integer, out of
+  bounds) is not loaded by the engine, and the policy is then refused
+  (`plugin_host_layer_rejected`) rather than computed from defaults; values
+  from layers the engine does not validate (database layers, flags) are
+  checked key by key and against the bounds and the cross-key rules
+  (`plugin_host_unknown_key`, `plugin_host_not_an_integer`,
+  `plugin_host_not_a_table`, `plugin_host_invalid_policy`).
+- No `[plugin-host]` anywhere yields `PluginHostPolicy::default()`.
+
+`PluginHostPolicy::from_toml_document` still reads the table of a single
+document. The daemon and the foreground proxy consume `effective_policy` in
+X10 slice 2b and Active Proxy M3.
 
 ### Wire contract
 
@@ -608,7 +636,10 @@ caught at the hello as another protocol version (persistent) and can never be
 misread as a transient malformed plan. The plan carries the whole child
 environment; its `Debug` redacts the values (keys only), as every public plan
 type does.
-Its memory is a few hundred KiB of its own whatever the owner's size, which
+Its memory is its own and independent of the owner's size — what loading its
+executable costs: a few hundred KiB for a small program such as the crate's
+test fixture, about 14.5 MiB private for a debug `ah` (almost all of it the
+pages the dynamic loader writes relocations into, measured below) — which
 also gives it the lowest `oom_score` of owner, reaper and plugin (an
 unprivileged process cannot lower its `oom_score_adj` below the inherited
 value, so that is the lever there is; the plugin's own score is left alone).
@@ -628,6 +659,30 @@ that cannot install the hook itself (a test harness, whose `main` is
 `libtest`'s) names another executable that has it with
 `ReaperExecutable::Path`; it is trusted like the owner itself. On Windows
 there is no reaper and the hook does nothing.
+
+**`ah` installs the hook.** The `ah` binary — the unified daemon and every
+foreground Active Proxy — calls `main_if_requested()` as the first statement
+of its `main` (`crates/ah-cli/src/main.rs`), before the entrypoint thread, the
+Tokio runtime, logging and its panic hook, so an `ah`-embedded `PluginHost`
+can keep the default `CurrentExe`. An ordinary invocation passes straight
+through (the hook only records itself); `ah` started with the reserved
+argument by anything but an owner (no control socket and event pipe at the
+reserved descriptors) does nothing and exits with status 125 instead of
+reaching argument parsing; on Windows the reserved argument is refused as an
+unknown argument. `crates/ah-cli/tests/plugin_host_reaper_hook.rs` proves all
+three against the built binary and, on Linux, runs a real `PluginHost` whose
+reaper is the built `ah` (the child becomes ready, its parent is an `ah`
+reaper with the reserved argument, and that reaper's own memory does not grow
+while the owner rewrites a 256 MiB heap). Measured on Linux with a debug `ah`
+(474 MiB executable, WSL2 kernel 6.18): the `ah` reaper's own (anonymous)
+memory is about 14.5 MiB (14 840 KiB; 13 928 KiB of it the executable's
+relocated read-only-after-relocation pages), with 53 MiB resident (mostly
+clean pages of the shared executable), unchanged after the owner rewrote its
+heap; the fixture reaper holds about 0.5 MiB. (Right after `ah` is linked its
+not-yet-written-back page-cache pages also count as the reaper's dirty pages,
+about 32 MiB more `Private_Dirty`; they are file pages, not reaper memory.) Each live plugin generation of
+an `ah` owner therefore costs one such reaper on Linux / macOS. The release
+footprint is not measured.
 
 **macOS runs the owner's executable by path.** It has no name for a running
 image (Linux uses `/proc/self/exe`), so an upgrade that replaces or removes
@@ -774,7 +829,20 @@ The host defines four kinds. They share the frame/compositing model and differ i
   [`activity_feed_sanitization`](../crates/ah-tui/tests/activity_feed_sanitization.rs)
   discipline to plugin content. A plugin _may_ supply a size-limited per-item
   frame, but never controls where the item sorts.
-- **`slot`** is a tiny box in a host-managed inline location.
+- **`slot`** is a tiny box in a host-managed inline location. The host
+  registers each location and the content it accepts; a manifest names the
+  location of each slot it contributes (`"slots": [{ "id": "ci", "location":
+"session-viewer.status-bar" }]`). The first location is
+  `session-viewer.status-bar`: a widget the user names in the status bar's
+  template as `<plugin-id>.<id>`. It takes typed content through `slot/upsert`
+  (its forms widest first, each a short text with an optional theme role, whether
+  it is visible, and an action that opens one of the plugin's panels, runs one
+  of its input commands or opens a link), not a frame, so the host fits and
+  degrades it like a built-in widget
+  ([Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)).
+  The method and the manifest's `location` field are an additive minor of the
+  frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): protocol
+  `1.1`, with a deliberate re-freeze of the baseline.
 
 **Targeting is explicit.** Because each extension point declares its tier, a
 plugin's **manifest makes plain what it targets** — and a plugin that contributes
@@ -1037,6 +1105,7 @@ Host → Core
   activity/item         { contributionId, item: { kind, sortKey, ts, title, body, links, frame? } }  // → activity feed (commercial)
   inbox/upsert          { contributionId, item: { kind, title, body, urgency, actions, state, links, ts } }  // → dashboard inbox
   inbox/retract         { contributionId, itemId }
+  slot/upsert           { contributionId, viewer, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }

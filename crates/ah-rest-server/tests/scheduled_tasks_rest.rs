@@ -146,7 +146,11 @@ async fn scheduled_task_crud_round_trip() {
     assert_eq!(created["name"].as_str(), Some("daily-scan"));
     assert_eq!(created["status"].as_str(), Some("Enabled"));
     assert_eq!(created["consecutive_failure_count"].as_u64(), Some(0));
-    assert!(created["next_fire_at"].is_null());
+    // An enabled task is created with its first fire (issue
+    // `2026-10-11-rest-created-scheduled-tasks-never-fire`: it was stored
+    // with none, so the runner never fired it).
+    let next_fire_at = created["next_fire_at"].as_str().expect("the first fire");
+    assert!(next_fire_at > created["created_at"].as_str().unwrap());
     assert!(created["last_fire_at"].is_null());
     assert!(created["last_run_state"].is_null());
     assert_eq!(created["org_id"].as_str(), Some(DEFAULT_TENANT_ID));

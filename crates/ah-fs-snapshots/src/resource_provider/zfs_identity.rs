@@ -557,7 +557,7 @@ impl ZfsResourceProvider {
     }
 
     #[cfg(test)]
-    fn recovery_with_runner(runner: Arc<dyn CommandRunner>) -> Self {
+    pub(crate) fn recovery_with_runner(runner: Arc<dyn CommandRunner>) -> Self {
         Self {
             runner,
             base_dataset: None,
@@ -1158,10 +1158,9 @@ impl ResourceProvider for ZfsResourceProvider {
         // pool-wide lock, so two scans do not overlap even when they are
         // issued concurrently — they queue, and on a host whose ZFS control
         // plane is already busy they queue behind everyone else's scans too.
-        // Since this inventory runs inside the M3/M4 startup passes the daemon
-        // awaits before publishing its PID file, every avoidable enumeration
-        // is added directly to how long the daemon takes to become
-        // discoverable. `-t filesystem,snapshot` returns exactly the union of
+        // Since this inventory runs inside the M3/M4 startup passes, every
+        // avoidable enumeration is added directly to how long they take (the
+        // daemon used to await them before publishing its PID file). `-t filesystem,snapshot` returns exactly the union of
         // the two separate listings, so the rows below are identical; they
         // simply arrive interleaved (each dataset followed by its snapshots)
         // instead of grouped.
@@ -1630,7 +1629,19 @@ impl ResourceProvider for ZfsResourceProvider {
     }
 
     async fn health(&self) -> ProviderHealth {
-        // Treat an unavailable or unauthorized control plane as degraded. The
+        // A host without the `zfs` executable has no ZFS control plane at all,
+        // which is not a fault: it is the normal state of an ext4/APFS/NTFS
+        // host. Report it as `Unavailable` without running the probe, so the
+        // reconciler can skip this provider quietly while the ledger holds no
+        // ZFS intent (issue
+        // 2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled).
+        if !self.runner.program_available("zfs") {
+            return ProviderHealth::Unavailable(
+                "the `zfs` executable is not on PATH (ZFS is not installed on this host)"
+                    .to_string(),
+            );
+        }
+        // Treat an unreachable or unauthorized control plane as degraded. The
         // reconciler may still inventory for diagnostics, but its health gate
         // will prohibit a false "absent" observation from authorizing terminal
         // state when the `zfs` executable or permissions are missing.
@@ -1642,10 +1653,10 @@ impl ResourceProvider for ZfsResourceProvider {
         // takes, so a missing binary, a missing module and a permission denial
         // all still surface identically. Enumerating the whole pool to answer
         // it is a third full-pool scan on top of the two the inventory already
-        // runs, and it sits inside the startup reconcile pass the daemon awaits
-        // before publishing its PID file: on a host whose ZFS control plane is
-        // busy, that scan alone has pushed daemon startup past the budget its
-        // callers wait on.
+        // runs, and it sits inside the startup reconcile pass (which the daemon
+        // awaited before publishing its PID file until it moved to the
+        // background): on a host whose ZFS control plane is busy, that scan
+        // alone pushed daemon startup past the budget its callers wait on.
         let output = self.runner.run("zfs", &["list", "-H", "-o", "name", "-d", "0"]);
         if output.success {
             ProviderHealth::Ok
@@ -3330,5 +3341,48 @@ mod tests {
             "retry must delete only the exact remaining snapshot; log={}",
             log.display()
         );
+    }
+
+    /// A host without the `zfs` executable: the health probe is not run and
+    /// the provider reports `Unavailable`, not `Degraded`.
+    #[tokio::test]
+    async fn health_is_unavailable_when_zfs_is_not_installed() {
+        struct NoZfs(Mutex<Vec<String>>);
+        impl CommandRunner for NoZfs {
+            fn run(&self, program: &str, _args: &[&str]) -> CommandResult {
+                self.0.lock().unwrap().push(program.to_string());
+                CommandResult::failure(format!(
+                    "failed to spawn {program}: No such file or directory (os error 2)"
+                ))
+            }
+            fn program_available(&self, _program: &str) -> bool {
+                false
+            }
+        }
+        let runner = Arc::new(NoZfs(Mutex::new(Vec::new())));
+        let provider = ZfsResourceProvider::recovery_with_runner(runner.clone());
+
+        let health = provider.health().await;
+        assert!(
+            matches!(&health, ProviderHealth::Unavailable(reason) if reason.contains("zfs")),
+            "{health:?}"
+        );
+        assert!(runner.0.lock().unwrap().is_empty(), "no probe is spawned");
+    }
+
+    /// An installed `zfs` whose probe fails is still `Degraded`.
+    #[tokio::test]
+    async fn health_is_degraded_when_the_installed_zfs_probe_fails() {
+        struct FailingZfs;
+        impl CommandRunner for FailingZfs {
+            fn run(&self, _program: &str, _args: &[&str]) -> CommandResult {
+                CommandResult::failure("permission denied")
+            }
+        }
+        let provider = ZfsResourceProvider::recovery_with_runner(Arc::new(FailingZfs));
+        assert!(matches!(
+            provider.health().await,
+            ProviderHealth::Degraded(_)
+        ));
     }
 }

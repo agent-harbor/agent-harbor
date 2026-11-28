@@ -23,7 +23,9 @@
 //! scheduler and Anthropic usage collector call it. The fallback exercise
 //! test (AL23) also runs a scripted agent-screen fallback,
 //! `common/exercise_fixtures.rs`'s `ScriptedFallback`, justified there.
-//! Nothing else is mocked. UI credentials are minted from the server's own `UiAuth` store (the
+//! The in-flight list test (AL25) runs a `HeldCollector`, which holds a
+//! usage-API call open until the test releases it; no fixture server can do
+//! that deterministically. Nothing else is mocked. UI credentials are minted from the server's own `UiAuth` store (the
 //! store the control socket mints into; the control socket's peer checks are
 //! tested against a real daemon in `crates/ah-cli/tests/daemon_rest.rs`), and
 //! session capability tokens from the server's own issuer, for a session
@@ -118,6 +120,9 @@ struct RunningServer {
     accounts_file: std::path::PathBuf,
     /// The server's registry, for rewriting a credential.
     credentials: CredentialsConfig,
+    /// The refresh scheduler the manual refresh runs on, when one was
+    /// installed (`RefreshSetup`); a test ticks it to run unattended refreshes.
+    scheduler: Option<Arc<AccountLimitsScheduler>>,
     handle: JoinHandle<()>,
     _temp: tempfile::TempDir,
 }
@@ -555,6 +560,7 @@ async fn start_server_full(
         .await
         .expect("dependencies");
     let (state, _abort_handles) = deps.into_state_with_abort_handles();
+    let mut installed = None;
     if let Some(RefreshSetup {
         provider_url,
         fallbacks,
@@ -583,7 +589,9 @@ async fn start_server_full(
             clock: Arc::new(SystemClock),
             jitter: Arc::new(FixedJitter(0.0)),
         });
-        manual_refresh.install(Arc::new(scheduler));
+        let scheduler = Arc::new(scheduler);
+        manual_refresh.install(Arc::clone(&scheduler));
+        installed = Some(scheduler);
     }
 
     // The "proxy process": its own database handle on the migrated file.
@@ -637,6 +645,7 @@ async fn start_server_full(
         seeded_at_ms,
         accounts_file,
         credentials: credentials_for_test,
+        scheduler: installed,
         handle,
         _temp: temp,
     }
@@ -974,11 +983,15 @@ async fn e2e_account_limits_list_and_account_over_rest() {
     let codex = get_json(&http, &server.url("?agent=codex&sort=provider"), &auth).await;
     assert_eq!(account_ids(&codex), ["codex:quiet", "codex:work-b"]);
     let by_provider = get_json(&http, &server.url("?sort=provider"), &auth).await;
+    // AL45: within a provider the weekly-depleted claude:work-a (its weekly
+    // window held until tomorrow) comes first, and claude:idle, with no
+    // weekly reading, last; the two Codex accounts have no weekly reading
+    // and so tie, by id.
     assert_eq!(
         account_ids(&by_provider),
         [
-            "claude:idle",
             "claude:work-a",
+            "claude:idle",
             "gemini:api-key",
             "codex:quiet",
             "codex:work-b"
@@ -1145,6 +1158,65 @@ async fn e2e_al28_the_list_carries_each_accounts_pacing_and_age() {
     let one = get_json(&http, &server.url("/codex%3Awork-b"), &auth).await;
     assert_eq!(one["pacing"]["state"], "paced", "{one}");
     assert!(one["created_at_ms"].is_i64());
+}
+
+/// Milestone AL44: each account carries the ETA to its 5-hour and weekly
+/// limits beside its pacing, computed by `ah_account_limits::limit_etas`
+/// over the windows as served at the list's `now_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al44_the_list_carries_each_accounts_limit_eta() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "al44_limit_eta");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let now = list["now_ms"].as_i64().expect("now_ms");
+    let seeded = server.seeded_at_ms;
+
+    // claude:work-a: 42.5 % two hours into a 5-hour window that resets three
+    // hours after seeding runs out before it resets; its weekly window is
+    // held at its limit, limited until its reset.
+    let work_a = find(&list, "claude:work-a");
+    let eta = &work_a["limit_eta"];
+    assert_eq!(eta["rolling_5h"]["state"], "exhausts_at", "{work_a}");
+    let start = seeded + 3 * HOUR_MS - 5 * HOUR_MS;
+    let projected = start + ((now - start) as f64 / 0.425).round() as i64;
+    assert_eq!(eta["rolling_5h"]["at_ms"], projected, "{work_a}");
+    assert_eq!(eta["weekly"]["state"], "limited", "{work_a}");
+    assert!(eta["weekly"]["at_ms"].is_i64(), "{work_a}");
+
+    // codex:quiet has a share but no reset time: unknown; claude:idle has no
+    // window, so neither ETA is served.
+    assert_eq!(
+        find(&list, "codex:quiet")["limit_eta"]["rolling_5h"]["state"],
+        "unknown"
+    );
+    let idle = &find(&list, "claude:idle")["limit_eta"];
+    assert!(
+        idle.get("rolling_5h").is_none() && idle.get("weekly").is_none(),
+        "{idle}"
+    );
+
+    // The served value is the crate's rule over the served windows, for
+    // every account.
+    for account in list["accounts"].as_array().expect("accounts") {
+        let read = ah_account_limits::limit_etas(&pacing_inputs(account), now);
+        for (key, eta) in [("rolling_5h", read.rolling_5h), ("weekly", read.weekly)] {
+            let served = &account["limit_eta"][key];
+            match eta {
+                None => assert!(served.is_null(), "{key}: {account}"),
+                Some(eta) => {
+                    assert_eq!(served["state"], eta.state.as_str(), "{key}: {account}");
+                    assert_eq!(served["at_ms"].as_i64(), eta.at_ms, "{key}: {account}");
+                }
+            }
+        }
+    }
+
+    // The single-account route carries the same.
+    let one = get_json(&http, &server.url("/claude%3Awork-a"), &auth).await;
+    assert_eq!(one["limit_eta"]["weekly"]["state"], "limited", "{one}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1567,8 +1639,10 @@ async fn e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_with
     let cookie_secret = server
         .ui_auth
         .exchange_login_code(&code)
+        .await
         .expect("exchange")
-        .expect("a WebUI session");
+        .expect("a WebUI session")
+        .0;
     let cookie = format!("ah_ui_session={cookie_secret}");
     for route in ["", "/claude%3Awork-a"] {
         let (status, body, _) = read(
@@ -2027,6 +2101,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        allowed_tools: None,
     }
 }
 
@@ -2208,6 +2283,9 @@ fn batch(
         sent_at_ms,
         observations,
         refreshed: Vec::new(),
+        facts: Vec::new(),
+        roster: None,
+        device_status: None,
     }
 }
 
@@ -3304,8 +3382,10 @@ async fn e2e_account_limits_refresh_post_cookie_rule() {
     let secret = server
         .ui_auth
         .exchange_login_code(&code)
+        .await
         .expect("exchange")
-        .expect("a WebUI session");
+        .expect("a WebUI session")
+        .0;
     let cookie = format!("ah_ui_session={secret}");
     let url = server.url("/codex%3Awork-b/refresh");
 
@@ -4036,4 +4116,655 @@ async fn e2e_account_limits_rest_and_sse_carry_the_last_refresh_and_fallback() {
     let gui = format!("AhUiToken {}", plain.gui_token());
     let account = get_json(&http, &plain.url("/claude%3Awork-a"), &gui).await;
     assert!(account.get("last_refresh").is_none(), "{account}");
+}
+
+// ---------------------------------------------------------------------------
+// A refresh in flight does not hold the list (AL25, review R1)
+// ---------------------------------------------------------------------------
+
+/// A usage-API collector whose calls are held open until the test releases
+/// them, for every account the Anthropic usage collector does not serve.
+/// No fixture server can hold a call open deterministically, so it stands
+/// in for a provider usage API here only (the in-flight test of
+/// `account_limits_auto_refresh.rs` uses the same gate).
+struct HeldCollector {
+    gate: tokio::sync::Semaphore,
+    entered: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+#[async_trait::async_trait]
+impl ah_account_limits::AccountLimitCollector for HeldCollector {
+    fn id(&self) -> ah_account_limits::CollectorId {
+        ah_account_limits::CollectorId("fixture.held")
+    }
+    fn rank(&self) -> ah_account_limits::CollectorRank {
+        ah_account_limits::CollectorRank::ProviderApi
+    }
+    fn supports(&self, account: &ah_account_limits::AccountRef) -> bool {
+        account.limit_provider != LimitProvider::Anthropic
+    }
+    fn host(&self, _account: &ah_account_limits::AccountRef) -> String {
+        "held.example.com".into()
+    }
+    async fn collect(
+        &self,
+        account: &ah_account_limits::AccountRef,
+        _ctx: &ah_account_limits::CollectContext,
+    ) -> Result<ah_account_limits::CollectedLimits, ah_account_limits::CollectError> {
+        let _ = self.entered.send(account.account_id.clone());
+        let _permit = self
+            .gate
+            .acquire()
+            .await
+            .map_err(|_| ah_account_limits::CollectError::transport("closed"))?;
+        Err(ah_account_limits::CollectError::transport("fixture"))
+    }
+}
+
+/// While a stale-triggered refresh is held open, `GET /api/v1/account-limits`
+/// answers at once and marks the account `refreshing` (trigger `stale`, the
+/// collector, a start time); once the refresh ends, the mark is gone. The
+/// list never waits for a refresh: REST serves the refresh in flight as the
+/// account's `refreshing` (spec § Staleness-triggered refresh and the
+/// setup-token probe, "In-flight refreshes").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_the_list_answers_at_once_while_a_stale_refresh_is_held_open() {
+    let provider = UsageProvider::start().await;
+    let (entered, mut entered_accounts) = tokio::sync::mpsc::unbounded_channel();
+    let held = Arc::new(HeldCollector {
+        gate: tokio::sync::Semaphore::new(0),
+        entered,
+    });
+    let server = start_server_full(
+        None,
+        None,
+        Some(RefreshSetup {
+            provider_url: &provider.url,
+            fallbacks: vec![held.clone()],
+            settings: AccountLimitsSettings::default(),
+        }),
+        None,
+        None,
+    )
+    .await;
+    let mut log = FailureLog::new("account_limits_api", "list_while_refresh_held");
+    let scheduler = server.scheduler.clone().expect("a scheduler is installed");
+    let tick = tokio::spawn(async move { scheduler.tick().await });
+    let account_id = tokio::time::timeout(Duration::from_secs(60), entered_accounts.recv())
+        .await
+        .expect("a stale account's refresh reaches the held collector")
+        .expect("the collector is alive");
+    log.record(format_args!("held: {account_id}"));
+
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+    // Generous: the refresh is held until released below, so a list that
+    // waited for it would never answer within any bound.
+    let started = std::time::Instant::now();
+    let list = tokio::time::timeout(
+        Duration::from_secs(30),
+        get_json(&http, &server.url(""), &gui),
+    )
+    .await
+    .expect("the list answers while the refresh is held open");
+    log.record(format_args!("list after {:?}: {list:#}", started.elapsed()));
+    let refreshing = &find(&list, &account_id)["refreshing"];
+    assert_eq!(refreshing["trigger"], "stale", "{list}");
+    assert_eq!(refreshing["collector"], "fixture.held", "{list}");
+    assert!(
+        refreshing["started_at_ms"].as_i64().is_some_and(|at| at >= server.seeded_at_ms),
+        "{list}"
+    );
+    // A fresh account is not marked (negative control).
+    assert!(
+        find(&list, "codex:work-b").get("refreshing").is_none(),
+        "{list}"
+    );
+
+    held.gate.add_permits(64);
+    let report = tokio::time::timeout(Duration::from_secs(60), tick)
+        .await
+        .expect("the tick ends once released")
+        .expect("no panic");
+    log.record(format_args!("tick: {report:?}"));
+    assert!(report.stale_calls >= 1, "{report:?}");
+    let after = get_json(&http, &server.url(""), &gui).await;
+    assert!(
+        find(&after, &account_id).get("refreshing").is_none(),
+        "the mark ends with the refresh: {after}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Milestone AL39: who may push facts, a roster and a device status
+// ---------------------------------------------------------------------------
+
+/// A batch carrying the members of milestone AL39 (with one window, unless
+/// `with_window` is false), for `account_id`, observed at `at`.
+fn members_batch(
+    account_id: &str,
+    at: i64,
+    local_seq: i64,
+    facts: bool,
+    roster: bool,
+    status: bool,
+    with_window: bool,
+) -> ah_rest_api_contract::AccountLimitObservationsBatch {
+    use ah_rest_api_contract::{
+        AccountCredentialFactsUpload, AccountLimitCollector, AccountLimitsDeviceCollector,
+        AccountLimitsDeviceStatus, AccountLimitsRoster, AccountLimitsRosterAccount,
+    };
+    let mut body = batch(
+        at,
+        if with_window {
+            vec![upload(account_id, local_seq, at, 41.0)]
+        } else {
+            Vec::new()
+        },
+    );
+    if facts {
+        body.facts = vec![AccountCredentialFactsUpload {
+            account_id: account_id.to_string(),
+            observation_id: ObservationId::generate(at).as_str().to_string(),
+            signed_in: "signed_in".to_string(),
+            credential_kind: Some("long-lived-issued-token".to_string()),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: Some(at + 300 * DAY_MS),
+            session_expires_at_ms: None,
+            plan_tier: Some("max".to_string()),
+            last_verified_at_ms: None,
+            last_verify_result: None,
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms: at,
+            source: "credential_metadata".to_string(),
+        }];
+    }
+    if roster {
+        body.roster = Some(AccountLimitsRoster {
+            accounts: vec![
+                AccountLimitsRosterAccount {
+                    account_id: account_id.to_string(),
+                    agent: "claude".to_string(),
+                    name: account_id
+                        .split_once(':')
+                        .map(|(_, name)| name)
+                        .unwrap_or_default()
+                        .to_string(),
+                    created_at_ms: Some(at - DAY_MS),
+                },
+                AccountLimitsRosterAccount {
+                    account_id: "claude:al39-roster-only".to_string(),
+                    agent: "claude".to_string(),
+                    name: "al39-roster-only".to_string(),
+                    created_at_ms: Some(at - 2 * DAY_MS),
+                },
+            ],
+        });
+    }
+    if status {
+        body.device_status = Some(AccountLimitsDeviceStatus {
+            collectors: vec![AccountLimitsDeviceCollector {
+                account_id: account_id.to_string(),
+                collector: AccountLimitCollector {
+                    collector: "anthropic.oauth_usage".to_string(),
+                    last_outcome: Some("ok".to_string()),
+                    last_success_at_ms: Some(at),
+                    next_due_at_ms: None,
+                    backoff_until_ms: None,
+                    refused_requests: Vec::new(),
+                    last_variant: Some("v1".to_string()),
+                    last_exercise_outcome: None,
+                    last_exercise_at_ms: None,
+                    disagrees_with: None,
+                    // A device id in the payload is ignored: the hub takes
+                    // the device from the credential.
+                    device_id: Some("a39f0000000000000000000000000099".to_string()),
+                },
+            }],
+            refreshing: Vec::new(),
+            last_refresh: Vec::new(),
+        });
+    }
+    body
+}
+
+/// What the store holds of `device`'s AL39 members and of the window
+/// observed at `at`: (facts rows, roster, status, window rows).
+async fn stored_members(
+    db: &Database,
+    device: &str,
+    at: i64,
+) -> (
+    usize,
+    Option<Vec<ah_local_db::DeviceRosterAccount>>,
+    usize,
+    usize,
+) {
+    let store = AccountLimitStore::new(db.pool());
+    let facts = store
+        .credential_facts(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("facts")
+        .iter()
+        .filter(|facts| facts.device_id == device)
+        .count();
+    let roster = store.device_roster(DEFAULT_TENANT_ID, device).await.expect("roster");
+    let statuses = store
+        .device_statuses(DEFAULT_TENANT_ID, now_ms())
+        .await
+        .expect("statuses")
+        .iter()
+        .filter(|status| status.device_id == device)
+        .count();
+    let windows = store
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("windows")
+        .iter()
+        .filter(|row| row.values.observed_at_ms == at)
+        .count();
+    (facts, roster, statuses, windows)
+}
+
+/// AL39 (spec § "Authorization and scope", "Who may push what"): a proxy
+/// service token's batch carrying credential facts, a roster or a device
+/// status is `403` and stores nothing, its window neither; a named key's is
+/// stored under the device its header binds, and the acknowledgement names
+/// the members; a GUI token and the WebUI cookie are refused as for windows.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_al39_only_a_device_credential_pushes_roster_facts_and_status() {
+    const KEY: &str = "al39-invented-named-key-c4d1";
+    const DEVICE: &str = "a39d0000000000000000000000000004";
+    let keys = ah_rest_server::auth::NamedApiKeys::new([(
+        "workstation-al39".to_string(),
+        KEY.to_string(),
+    )])
+    .expect("named keys");
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys), None).await;
+    let http = client();
+    let now = now_ms();
+
+    // A proxy service token with `account-limits:write`: windows yes,
+    // members no; each member alone is refused, and so is all of them.
+    let (token, token_id) = service_token(&server.proxy_db, "account-limits:write").await;
+    let proxy_device = format!("proxy:{token_id}");
+    let proxy = format!("Bearer {token}");
+    for (label, facts, roster, status) in [
+        ("facts", true, false, false),
+        ("roster", false, true, false),
+        ("device_status", false, false, true),
+        ("every member", true, true, true),
+    ] {
+        let at = now - 10_000;
+        let body = members_batch("claude:work-a", at, 1, facts, roster, status, true);
+        let (code, response, _) = post_batch(&server, &proxy, &body).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{label}: {response}");
+        assert_eq!(
+            stored_members(&server.proxy_db, &proxy_device, at).await,
+            (0, None, 0, 0),
+            "{label}: nothing of the batch is stored, its window neither"
+        );
+    }
+    assert_eq!(history_rows_of(&server.proxy_db, &proxy_device).await, 0);
+    // The same token's windows-only batch is stored: the refusal is about
+    // the members, not the credential.
+    let windows_only = members_batch("claude:work-a", now - 9_000, 1, false, false, false, true);
+    let (code, response, _) = post_batch(&server, &proxy, &windows_only).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert!(ack(&response).accepted.is_empty(), "{response}");
+    assert_eq!(history_rows_of(&server.proxy_db, &proxy_device).await, 1);
+
+    // A GUI token and the WebUI cookie: refused as a windows-only batch is.
+    let members = members_batch("claude:work-a", now - 8_000, 2, true, true, true, true);
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let (windows_code, _, _) = post_batch(&server, &gui, &windows_only).await;
+    let (members_code, response, _) = post_batch(&server, &gui, &members).await;
+    assert_eq!(windows_code, StatusCode::FORBIDDEN);
+    assert_eq!(members_code, windows_code, "GUI token: {response}");
+    let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
+    let cookie = format!(
+        "ah_ui_session={}",
+        server
+            .ui_auth
+            .exchange_login_code(&code)
+            .await
+            .expect("exchange")
+            .expect("a session")
+            .0
+    );
+    let post_with_cookie = |body: ah_rest_api_contract::AccountLimitObservationsBatch| {
+        let request = http
+            .post(server.url("/observations:batch"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .json(&body);
+        async move { read(request.send().await.expect("post")).await }
+    };
+    let (windows_code, _, _) = post_with_cookie(windows_only.clone()).await;
+    let (members_code, response, _) = post_with_cookie(members.clone()).await;
+    assert!(
+        matches!(
+            windows_code,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "{windows_code}"
+    );
+    assert_eq!(members_code, windows_code, "cookie: {response}");
+    assert_eq!(
+        stored_members(&server.proxy_db, DEVICE, now - 8_000).await,
+        (0, None, 0, 0)
+    );
+
+    // A named key with its device header: stored under that device.
+    let at = now - 7_000;
+    let body = members_batch("claude:work-a", at, 1, true, true, true, true);
+    let (code, response, _) = read(
+        http.post(server.url("/observations:batch"))
+            .header(header::AUTHORIZATION, format!("ApiKey {KEY}"))
+            .header(
+                ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+                DEVICE,
+            )
+            .json(&body)
+            .send()
+            .await
+            .expect("post"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(
+        ack(&response).accepted,
+        ["facts", "roster", "device_status"],
+        "the acknowledgement names every member it stored"
+    );
+    let (facts, roster, statuses, _) = stored_members(&server.proxy_db, DEVICE, at).await;
+    assert_eq!((facts, statuses), (1, 1));
+    assert_eq!(
+        roster
+            .expect("the device's roster")
+            .iter()
+            .map(|account| account.account_id.as_str())
+            .collect::<Vec<_>>(),
+        ["claude:work-a", "claude:al39-roster-only"]
+    );
+    // The hub's list serves them, each with the device its header bound
+    // (never the one the payload named).
+    let list = get_json(&http, &server.url(""), &format!("ApiKey {API_KEY}")).await;
+    let work_a = find(&list, "claude:work-a");
+    assert!(
+        work_a["credentials"]
+            .as_array()
+            .expect("credentials")
+            .iter()
+            .any(|facts| facts["device_id"] == DEVICE
+                && facts["credential_kind"] == "long-lived-issued-token"),
+        "{work_a}"
+    );
+    let collector = work_a["collectors"]
+        .as_array()
+        .expect("collectors")
+        .iter()
+        .find(|collector| collector["collector"] == "anthropic.oauth_usage")
+        .expect("the pushed collector");
+    assert_eq!(collector["device_id"], DEVICE, "{collector}");
+    let roster_only = find(&list, "claude:al39-roster-only");
+    assert_eq!(roster_only["windows"].as_array().map(Vec::len), Some(0));
+    assert_eq!(roster_only["created_at_ms"], at - 2 * DAY_MS);
+}
+
+/// AL39 (spec § "Push: every collection point to the hub", "As implemented",
+/// "What each sender may push"): a session token is the daemon's own
+/// proxies' credential (sink (b)), which report windows only. Its batch
+/// carrying credential facts, a roster or a device status is `403` and stores
+/// nothing, its window neither, although the account is one its session's
+/// ledger shows; the same token's windows-only batch is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al39_a_session_token_pushes_no_members() {
+    let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
+    launch_on_work_a_and_fail_over_to_work_b(&server.proxy_db, &server.agent_session_id).await;
+    let authorization = format!("AhSessionToken {}", server.session_token(&[]));
+    let now = now_ms();
+    for (label, facts, roster, status) in [
+        ("facts", true, false, false),
+        ("roster", false, true, false),
+        ("device_status", false, false, true),
+        ("every member", true, true, true),
+    ] {
+        let at = now - 10_000;
+        let body = members_batch("claude:work-a", at, 1, facts, roster, status, true);
+        let (code, response, _) = post_batch(&server, &authorization, &body).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{label}: {response}");
+        // The daemon derives facts of its own registry under this same
+        // device, so the pushed facts are told apart by their expiry.
+        let (_, roster, statuses, windows) =
+            stored_members(&server.proxy_db, INGEST_DAEMON_DEVICE, at).await;
+        assert_eq!(
+            (roster, statuses, windows),
+            (None, 0, 0),
+            "{label}: nothing of the batch is stored, its window neither"
+        );
+        let pushed_expiry = Some(at + 300 * DAY_MS);
+        assert!(
+            AccountLimitStore::new(server.proxy_db.pool())
+                .credential_facts(DEFAULT_TENANT_ID, None)
+                .await
+                .expect("facts")
+                .iter()
+                .all(|facts| facts.issued_token_expires_at_ms != pushed_expiry),
+            "{label}: the pushed facts are not stored"
+        );
+    }
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        0
+    );
+    let windows_only = members_batch("claude:work-a", now - 9_000, 1, false, false, false, true);
+    let (code, response, _) = post_batch(&server, &authorization, &windows_only).await;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert!(ack(&response).accepted.is_empty(), "{response}");
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        1
+    );
+}
+
+/// Record a usage-API 5-hour-limit marker (milestone AL48) for `account_id`
+/// from the proxy connection, observed at `observed_at_ms`.
+async fn record_five_hour_marker(
+    db: &Database,
+    account_id: &str,
+    verdict: &str,
+    observed_at_ms: i64,
+) {
+    let account = ah_account_limits::headers::ObservedAccount {
+        account_id: account_id.into(),
+        agent: "claude".into(),
+        limit_provider: LimitProvider::Anthropic,
+    };
+    let verdict = ah_account_limits::FiveHourVerdict::parse(verdict).expect("a verdict");
+    let marker = ah_account_limits::five_hour_marker_observation(
+        &account,
+        ah_account_limits::FiveHourSignal::UsageApi,
+        verdict,
+        LimitSource::ProxyBody,
+        Some("/api/oauth/usage".into()),
+        PROXY_DEVICE,
+        observed_at_ms,
+    );
+    AccountLimitStore::new(db.pool())
+        .record_observation(DEFAULT_TENANT_ID, &marker, None, now_ms())
+        .await
+        .expect("record the marker from the proxy connection");
+}
+
+/// Milestone AL48 over REST and SSE: a usage-API marker that says `absent`,
+/// newer than claude:work-a's seeded 5-hour reading, makes the account's
+/// served `five_hour_limit` absent and verified, with its evidence. The
+/// superseded 5-hour window is left out of `windows`, `pacing` (on the weekly
+/// window) and `limit_eta`, and the marker is never a served window. The
+/// stream carries the change on a `window_updated`. A newer 5-hour reading
+/// flips the state back to present. Accounts without evidence are `unknown`
+/// (Claude) or carry no `five_hour_limit` at all (Codex).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al48_an_absent_five_hour_limit_is_served_and_streamed() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "al48_no_five_hour_limit");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    // Before: the seeded 5-hour window is present.
+    let list = get_json(&http, &server.url(""), &auth).await;
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["five_hour_limit"]["state"], "present", "{work_a}");
+    assert_eq!(
+        work_a["five_hour_limit"]["evidence"]["signal"], "window",
+        "{work_a}"
+    );
+    assert_eq!(window(work_a, "rolling_5h")["used_percent"], 42.5);
+    let idle = find(&list, "claude:idle");
+    assert_eq!(idle["five_hour_limit"]["state"], "unknown", "{idle}");
+    assert_eq!(idle["five_hour_limit"]["reason"], "no_evidence", "{idle}");
+    assert!(find(&list, "codex:work-b").get("five_hour_limit").is_none());
+    assert!(find(&list, "codex:work-b").get("plan").is_none());
+    assert_eq!(work_a["plan"]["tier"], "unknown", "{work_a}");
+
+    let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+    let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+
+    // The usage API says the 5-hour limit is gone.
+    let observed = now_ms();
+    record_five_hour_marker(&server.proxy_db, "claude:work-a", "absent", observed).await;
+    let update = loop {
+        let frame = events
+            .next_event(Duration::from_secs(5))
+            .await
+            .expect("an event for the marker");
+        log.record(format_args!("event: {}", frame.raw));
+        if frame.event.as_deref() == Some("window_updated") {
+            let update = frame_json(&frame);
+            if update["account_id"] == "claude:work-a" {
+                break update;
+            }
+        }
+    };
+    assert_eq!(update["five_hour_limit"]["state"], "absent", "{update}");
+    assert_ne!(
+        update["window"]["window_kind"], "other",
+        "a marker is never a window"
+    );
+    assert_ne!(update["window"]["window_kind"], "rolling_5h", "{update}");
+
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let work_a = find(&list, "claude:work-a");
+    let limit = &work_a["five_hour_limit"];
+    assert_eq!(limit["state"], "absent", "{work_a}");
+    assert_eq!(limit["verified"], true, "{work_a}");
+    assert_eq!(limit["evidence"]["signal"], "usage_api", "{work_a}");
+    assert_eq!(limit["evidence"]["verdict"], "absent", "{work_a}");
+    assert_eq!(limit["evidence"]["source"], "proxy_body", "{work_a}");
+    assert_eq!(limit["evidence"]["observed_at_ms"], observed, "{work_a}");
+    let kinds: Vec<&str> = work_a["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .map(|window| window["window_kind"].as_str().expect("kind"))
+        .collect();
+    assert!(
+        !kinds.contains(&"rolling_5h"),
+        "the superseded window: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"other"),
+        "the marker is not a window: {kinds:?}"
+    );
+    assert_eq!(work_a["pacing"]["basis"], "weekly", "{work_a}");
+    assert_eq!(work_a["pacing"]["depleted_window"], "weekly", "{work_a}");
+    assert!(work_a["limit_eta"].get("rolling_5h").is_none(), "{work_a}");
+    assert_eq!(
+        work_a["limit_eta"]["weekly"]["state"], "limited",
+        "{work_a}"
+    );
+    // Every other account is served as before AL48.
+    assert!(find(&list, "codex:work-b")["pacing"].get("basis").is_none());
+    let one = get_json(&http, &server.url("/claude%3Awork-a"), &auth).await;
+    assert_eq!(one["five_hour_limit"]["state"], "absent", "{one}");
+
+    // A newer 5-hour reading from the unified headers (Open Question 25:
+    // they may keep coming on a verified account's responses) does not flip
+    // the usage API's verdict: the state stays absent, the row superseded.
+    let seeded = server.seeded_at_ms;
+    let five_hour = |used_percent: f64, status: WindowStatus, observed_at_ms: i64| WindowSpec {
+        account_id: "claude:work-a",
+        agent: "claude",
+        provider: LimitProvider::Anthropic,
+        kind: WindowKind::Rolling5h,
+        status,
+        used_percent: Some(used_percent),
+        reset_at_ms: Some(seeded + 3 * HOUR_MS),
+        observed_at_ms,
+    };
+    record(
+        &server.proxy_db,
+        five_hour(10.0, WindowStatus::Ok, observed + 1_000),
+    )
+    .await;
+    let list = get_json(&http, &server.url(""), &auth).await;
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["five_hour_limit"]["state"], "absent", "{work_a}");
+    assert!(
+        !work_a["windows"]
+            .as_array()
+            .expect("windows")
+            .iter()
+            .any(|window| window["window_kind"] == "rolling_5h"),
+        "a header reading is still superseded: {work_a}"
+    );
+
+    // A newer 5-hour reading from another source (a page meter: the cap is
+    // back): present again.
+    let mut meter = window_observation(&five_hour(12.0, WindowStatus::Ok, observed + 2_000));
+    meter.values.source = LimitSource::BrowserPage;
+    meter.values.source_detail = Some("claude.ai/settings/usage".into());
+    AccountLimitStore::new(server.proxy_db.pool())
+        .record_observation(DEFAULT_TENANT_ID, &meter, None, now_ms())
+        .await
+        .expect("record the page's 5-hour meter");
+    let list = get_json(&http, &server.url(""), &auth).await;
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["five_hour_limit"]["state"], "present", "{work_a}");
+    assert_eq!(
+        work_a["five_hour_limit"]["evidence"]["signal"], "window",
+        "{work_a}"
+    );
+    assert_eq!(window(work_a, "rolling_5h")["used_percent"], 12.0);
+    assert!(work_a["pacing"].get("basis").is_none(), "{work_a}");
+
+    // Absent again, then a header reading that the 5-hour window is
+    // limited: a limit that refuses requests exists, so present.
+    record_five_hour_marker(
+        &server.proxy_db,
+        "claude:work-a",
+        "absent",
+        observed + 3_000,
+    )
+    .await;
+    let list = get_json(&http, &server.url(""), &auth).await;
+    assert_eq!(
+        find(&list, "claude:work-a")["five_hour_limit"]["state"],
+        "absent"
+    );
+    record(
+        &server.proxy_db,
+        five_hour(100.0, WindowStatus::Limited, observed + 4_000),
+    )
+    .await;
+    let list = get_json(&http, &server.url(""), &auth).await;
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["five_hour_limit"]["state"], "present", "{work_a}");
+    assert_eq!(window(work_a, "rolling_5h")["status"], "limited");
 }

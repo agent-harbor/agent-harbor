@@ -115,6 +115,39 @@ mod tests {
         assert!(seen.insert((LogLevel::Warn, "message".to_string())));
     }
 
+    /// `oracle-consensus` forces `questions` into the answerable set and keeps
+    /// everything else; `manager` is the identity.
+    #[test]
+    fn question_automation_mode_compiles_into_the_auto_answer_set() {
+        use super::{AutoAnswerCategory as C, QuestionAutomationMode as M};
+        use std::str::FromStr as _;
+
+        assert_eq!(M::from_str("oracle_consensus"), Ok(M::OracleConsensus));
+        assert_eq!(M::from_str("manager"), Ok(M::Manager));
+        assert!(M::from_str("telepathy").is_err());
+        assert_eq!(M::default(), M::Manager);
+        assert_eq!(
+            serde_json::to_value(M::OracleConsensus).expect("serialize"),
+            serde_json::json!("oracle-consensus")
+        );
+
+        assert_eq!(M::Manager.apply_to(vec![C::None]), vec![C::None]);
+        assert_eq!(
+            M::OracleConsensus.apply_to(vec![C::None]),
+            vec![C::Questions]
+        );
+        assert_eq!(M::OracleConsensus.apply_to(vec![]), vec![C::Questions]);
+        assert_eq!(M::OracleConsensus.apply_to(vec![C::All]), vec![C::All]);
+        assert_eq!(
+            M::OracleConsensus.apply_to(vec![C::Feedback, C::SafetyPrompts]),
+            vec![C::Feedback, C::SafetyPrompts, C::Questions]
+        );
+        // Already covered: untouched (no duplicate).
+        assert_eq!(
+            M::OracleConsensus.apply_to(vec![C::Questions, C::Permissions]),
+            vec![C::Questions, C::Permissions]
+        );
+    }
     /// `safety-prompts` round-trips on every string surface and is reachable
     /// **only** by name: `all` does not grant it, and neither does any other
     /// category or the whole rest of the set together.
@@ -864,6 +897,90 @@ impl std::str::FromStr for AutoAnswerCategory {
 /// (`ah_recorder::safety_prompt_gate`).
 pub fn safety_prompts_enabled(categories: &[AutoAnswerCategory]) -> bool {
     categories.contains(&AutoAnswerCategory::SafetyPrompts)
+}
+
+/// Who answers a blocking clarifying question when its category is
+/// auto-answerable (`question_automation.mode`,
+/// `specs/Workspace-Templates.md` § "How `zero-human` Mode Adapts the Workspace
+/// Lifecycle").
+///
+/// This is orthogonal to the `--auto-answer` knob: the knob decides **whether**
+/// Agent Harbor may answer a category instead of a human
+/// ([`AutoAnswerCategory`]); the mode decides **who** answers when it may.
+///
+/// - [`Manager`](Self::Manager): the default. The Manager Agent answers when the
+///   knob allows it, otherwise the question waits in the human Inbox.
+/// - [`OracleConsensus`](Self::OracleConsensus): the zero-human mode. The
+///   question is answered from existing textual artifacts by the persistent
+///   oracles ([`ORACLE_CONSENSUS_ORACLES`]) and never waits in the human Inbox,
+///   so [`apply_to`](Self::apply_to) forces `questions` into the answerable set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum QuestionAutomationMode {
+    /// The Manager Agent answers when `--auto-answer` allows it.
+    #[default]
+    Manager,
+    /// Persistent oracles answer by multi-vendor consensus; no human Inbox.
+    OracleConsensus,
+}
+
+/// The persistent oracle agents forked to answer a question under
+/// [`QuestionAutomationMode::OracleConsensus`].
+pub const ORACLE_CONSENSUS_ORACLES: [&str; 2] = ["@spec-index", "@coordinator"];
+
+impl QuestionAutomationMode {
+    /// The configuration spelling (`"manager"` / `"oracle-consensus"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QuestionAutomationMode::Manager => "manager",
+            QuestionAutomationMode::OracleConsensus => "oracle-consensus",
+        }
+    }
+
+    /// Compile this mode into the effective auto-answer set.
+    ///
+    /// [`Manager`](Self::Manager) leaves `set` untouched. Under
+    /// [`OracleConsensus`](Self::OracleConsensus) a clarifying question must
+    /// never block in the human Inbox, so `questions` is added unless the set
+    /// already covers it (`all` or `questions`); an explicit `none` is
+    /// replaced, because the operator chose this mode by applying a zero-human
+    /// template. Every other category the caller named is preserved.
+    pub fn apply_to(&self, set: Vec<AutoAnswerCategory>) -> Vec<AutoAnswerCategory> {
+        if *self == QuestionAutomationMode::Manager {
+            return set;
+        }
+        if set
+            .iter()
+            .any(|c| matches!(c, AutoAnswerCategory::All | AutoAnswerCategory::Questions))
+        {
+            return set;
+        }
+        let mut out: Vec<AutoAnswerCategory> =
+            set.into_iter().filter(|c| *c != AutoAnswerCategory::None).collect();
+        out.push(AutoAnswerCategory::Questions);
+        out
+    }
+}
+
+impl std::fmt::Display for QuestionAutomationMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for QuestionAutomationMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_lowercase().replace('_', "-").as_str() {
+            "manager" => Ok(QuestionAutomationMode::Manager),
+            "oracle-consensus" => Ok(QuestionAutomationMode::OracleConsensus),
+            _ => Err(format!(
+                "Unknown question-automation mode: {s}. Expected 'manager' or 'oracle-consensus'"
+            )),
+        }
+    }
 }
 
 /// The mechanism used to intercept tool-command `execve`s from a **static**

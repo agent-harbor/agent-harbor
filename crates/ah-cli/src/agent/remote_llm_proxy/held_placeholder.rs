@@ -171,6 +171,59 @@ pub(crate) fn opencode_placeholder_env(
     )])
 }
 
+/// The environment of a device's Claude Code on a static subscription token
+/// the proxy presents ([`PlaceholderDescriptor::ClaudeOauthToken`]): the
+/// placeholder in `CLAUDE_CODE_OAUTH_TOKEN`. Claude Code 2.1.300 takes that
+/// variable as a claude.ai bearer with no refresh token, so it runs in
+/// subscription mode (no "API Usage Billing" label, no "claude.ai connectors
+/// are disabled because ANTHROPIC_API_KEY or another auth source is set"
+/// notice), never refreshes and writes nothing; the proxy replaces the
+/// bearer with the account's token. Nothing is written to any home, so a
+/// launch with the caller's own HOME leaves the user's `~/.claude` alone.
+/// Fails when the descriptor is not that shape.
+pub(crate) fn claude_oauth_token_env(
+    descriptor: &PlaceholderDescriptor,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    descriptor.validate_for(AgentSoftware::Claude).context(
+        "the remote LLM proxy described a login Claude Code cannot use; the launch is refused",
+    )?;
+    anyhow::ensure!(
+        matches!(descriptor, PlaceholderDescriptor::ClaudeOauthToken {}),
+        "the remote LLM proxy described a {} login, which Claude Code does not take in its \
+         environment",
+        descriptor.shape()
+    );
+    Ok(vec![(
+        ah_credentials::login_driver::CLAUDE_SETUP_TOKEN_ENV,
+        ah_credentials::held_placeholder::PLACEHOLDER_REFRESH_TOKEN.to_string(),
+    )])
+}
+
+/// Whether the agent of a session with `descriptor` takes its placeholder
+/// login in its environment rather than from a file: OpenCode's
+/// `OPENCODE_AUTH_CONTENT`, and Claude Code's `CLAUDE_CODE_OAUTH_TOKEN` on a
+/// static subscription token.
+pub(crate) fn login_is_environment_only(
+    agent: AgentSoftware,
+    descriptor: &PlaceholderDescriptor,
+) -> bool {
+    agent == AgentSoftware::Opencode
+        || matches!(descriptor, PlaceholderDescriptor::ClaudeOauthToken {})
+}
+
+/// The environment-only placeholder login of `agent` for `descriptor`, at
+/// `now` ([`login_is_environment_only`]).
+pub(crate) fn placeholder_login_env(
+    agent: AgentSoftware,
+    descriptor: &PlaceholderDescriptor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    match agent {
+        AgentSoftware::Opencode => opencode_placeholder_env(descriptor, now),
+        _ => claude_oauth_token_env(descriptor),
+    }
+}
+
 /// The placeholder login a devcontainer or VM guest's `agent` runs with for
 /// `descriptor`, at `now` (decision Q65,
 /// `specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests): the
@@ -356,6 +409,39 @@ pub(crate) fn write_placeholder_home(
         vars: vec![(var, dir.clone())],
         dir,
     })
+}
+
+/// The Codex arguments `args` of `prepared`, with the user's hook trust
+/// carried into the session-scoped directory `home` (decision Q101).
+///
+/// Codex keys a hook's trust by the path of the file declaring it
+/// (`$CODEX_HOME/hooks.json`, `$CODEX_HOME/config.toml`), and the linked
+/// files of `home` are new paths, so without this every hook the user
+/// trusted would be "new" and an interactive Codex would open its hooks
+/// review at start ([`ah_agents::codex_hook_trust`]). The trust recorded for
+/// the directory the links point into (the prepared configuration
+/// directory) and for the user's own `~/.codex` (whose `config.toml` an
+/// isolated session home copies) is re-keyed onto `home`, hashes unchanged,
+/// and travels in the session-flags layer; nothing is written.
+pub(crate) fn codex_args_with_carried_hook_trust(
+    prepared: &std::process::Command,
+    home: &PlaceholderHome,
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    #[cfg(unix)]
+    let origins: Vec<PathBuf> = prepared_config_dir(prepared, AgentSoftware::Codex)
+        .into_iter()
+        .chain(ah_core::resolve_real_user_home().map(|real| real.join(".codex")))
+        .collect();
+    // Nothing is linked into the directory on other platforms (see
+    // `write_placeholder_home`), so it holds no configuration to re-key.
+    #[cfg(not(unix))]
+    let origins: Vec<PathBuf> = {
+        let _ = prepared;
+        Vec::new()
+    };
+    let carried = ah_agents::codex_hook_trust::relocated_hook_states(&home.dir, &origins);
+    ah_agents::codex_hook_trust::merge_hook_states_into_args(args, &carried)
 }
 
 /// Goose's variable relocating its configuration, data and state directories
@@ -1832,5 +1918,43 @@ mod tests {
         )
         .expect_err("agy has no single-file guest login");
         assert!(error.to_string().contains("agy"), "{error}");
+    }
+
+    /// Decision Q99: Claude Code on a static subscription token takes the
+    /// placeholder in `CLAUDE_CODE_OAUTH_TOKEN` and nothing else, and the
+    /// launch removes every credential variable that would outrank it (the
+    /// remote-mode `ANTHROPIC_AUTH_TOKEN` placeholder above all) before it
+    /// sets it. No other agent or shape gets it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_oauth_token_is_an_environment_only_placeholder() {
+        let token = PlaceholderDescriptor::ClaudeOauthToken {};
+        assert!(login_is_environment_only(AgentSoftware::Claude, &token));
+        let env = placeholder_login_env(AgentSoftware::Claude, &token, now()).expect("env");
+        assert_eq!(
+            env,
+            vec![("CLAUDE_CODE_OAUTH_TOKEN", "ah-proxy-managed".to_string())]
+        );
+        let removals = held_login_environment_removals(AgentSoftware::Claude);
+        for outranking in [
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_SCOPES",
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        ] {
+            assert!(removals.contains(&outranking), "{outranking}");
+        }
+        // The held login is a file, never the environment.
+        let held = PlaceholderDescriptor::ClaudeAiOauth {
+            scopes: Vec::new(),
+            subscription_type: None,
+            rate_limit_tier: None,
+        };
+        assert!(!login_is_environment_only(AgentSoftware::Claude, &held));
+        assert!(claude_oauth_token_env(&held).is_err());
+        assert!(claude_oauth_token_env(&PlaceholderDescriptor::Copilot {}).is_err());
+        // No file form in a guest either: the guest gets the variable.
+        assert!(guest_login_file(AgentSoftware::Claude, &token, now()).is_err());
     }
 }

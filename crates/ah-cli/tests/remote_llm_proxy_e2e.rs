@@ -53,6 +53,17 @@
 //!   counted rather than leave the host. Justification: the properties under
 //!   test are what the agent process was given, and a real agent would need a
 //!   real provider.
+//! - **Replayed provider streams** (the usage-feed tests, LRC-AREQ1): the
+//!   simulated provider answers each scripted turn with the repository's
+//!   Anthropic Messages stream fixture, given the turn's ids and usage
+//!   (`Provider::start_with`); the probe agent plays the session's requests
+//!   and writes Claude Code's transcript entries for them (`--script`).
+//!   Justification: the usage counts asserted must be known in advance and
+//!   no metered provider call is made; the proxy, the recorder and the hub
+//!   that carry the records run for real. The live view is the real
+//!   recorder's live viewer in a pseudo-terminal; what its usage ledger
+//!   counted is read from the recorder's log line at the ledger (the status
+//!   row that will render the ledger's figures is a later milestone's).
 //! - **TTL 0** on the proxy's introspection cache: duration reduction, so a
 //!   revocation is seen on the next request.
 //!
@@ -182,8 +193,19 @@ impl Drop for Provider {
     }
 }
 
+/// The answers a replaying provider gives, by the `x-e2e-turn` header of the
+/// request: its extra response headers and its SSE body.
+type ReplayAnswers = Arc<HashMap<String, (Vec<(String, String)>, String)>>;
+
 impl Provider {
     async fn start(dir: &Path) -> Self {
+        Self::start_with(dir, None).await
+    }
+
+    /// A provider that answers a request naming one of `replay`'s turns in its
+    /// `x-e2e-turn` header with that turn's recorded stream, and every other
+    /// request as [`Provider::start`]'s does.
+    async fn start_with(dir: &Path, replay: Option<ReplayAnswers>) -> Self {
         let ca = generate_ca("agent-harbor-e2e-provider-ca").expect("provider CA");
         let leaf = issue_server_certificate(&ca.cert_pem, &ca.key_pem, &["localhost".to_string()])
             .expect("provider leaf");
@@ -213,6 +235,7 @@ impl Provider {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
+                let replay = replay.clone();
                 tokio::spawn(async move {
                     let Ok(mut stream) = acceptor.accept(stream).await else {
                         return;
@@ -220,7 +243,23 @@ impl Provider {
                     let Some(head) = read_head(&mut stream).await else {
                         return;
                     };
+                    let turn = Seen { head: head.clone() }.header_values("x-e2e-turn").pop();
                     let _ = tx.send(Seen { head });
+                    let replayed = turn.and_then(|turn| replay.as_ref()?.get(&turn).cloned());
+                    if let Some((headers, body)) = replayed {
+                        let extra: String = headers
+                            .iter()
+                            .map(|(name, value)| format!("{name}: {value}\r\n"))
+                            .collect();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{extra}\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
                          {}\r\nconnection: close\r\n\r\n{PROVIDER_BODY}",
@@ -282,6 +321,11 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with_scopes(&[]).await
+    }
+
+    /// [`Server::start`], with the proxy's service token minted with `scopes`.
+    async fn start_with_scopes(scopes: &[&str]) -> Self {
         let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
@@ -309,7 +353,7 @@ impl Server {
             .call(
                 reqwest::Method::POST,
                 "/service-tokens",
-                Some(json!({"name": "e2e-proxy"})),
+                Some(json!({"name": "e2e-proxy", "scopes": scopes})),
             )
             .await;
         assert_eq!(status, 201, "mint service token: {body}");
@@ -900,6 +944,213 @@ struct LaunchOptions<'a> {
     account: Option<&'static str>,
     /// Further `ah agent start` options (the plain launch only).
     extra_args: Vec<&'static str>,
+    /// The recorded launch keeps monitoring on (no `--no-monitoring`), so its
+    /// recorder watches the agent's transcript (LRC-AREQ1's fallback).
+    monitoring: bool,
+    /// The stand-in agent plays this session script (`--script`) instead of
+    /// its one request.
+    probe_script: Option<PathBuf>,
+    /// Record the launch with the headless passthrough recorder the REST
+    /// executor runs (`ah agent record --passthrough --headless -- ah agent
+    /// start ...`), writing the AHR recording here, instead of a direct
+    /// launcher.
+    passthrough_recording: Option<PathBuf>,
+    /// Run the recorded launch interactively, with its live viewer, in a
+    /// pseudo-terminal this test owns ([`LiveView`]), instead of
+    /// `--non-interactive --no-viewer`.
+    live_view: Option<LiveView>,
+}
+
+/// A recorded launch run with its live viewer (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ1: the records reach "the live viewer"). The live view counts each
+/// usage record in its usage ledger, the input of the status row's cost and
+/// context figures, and logs what it counted ("live view counted a usage
+/// record", `ah_tui::record::LIVE_USAGE_LOG_TARGET`) at the one place the
+/// ledger changes; the test reads those lines from the recorder's log. The
+/// stand-in agent stays running after its requests (`--wait-after`), as an
+/// interactive agent does between turns, until the live view counted
+/// `expect_counted` requests (or [`LIVE_VIEW_PATIENCE`] passed): the live
+/// viewer ends with its agent, so a record that arrives after the agent
+/// exited reaches the recording but no live view.
+struct LiveView {
+    /// The recorder's log (`AH_LOG_FILE`).
+    log_file: PathBuf,
+    /// The stand-in agent exits once this file exists.
+    release: PathBuf,
+    /// How many requests the live view must count before the agent is let go.
+    expect_counted: usize,
+}
+
+/// How long the live view may take to count every record of the session.
+/// The transcript fallback waits [`ah_tui::live_usage_feed::TRANSCRIPT_GRACE`]
+/// for a proxy's record first.
+const LIVE_VIEW_PATIENCE: Duration = Duration::from_secs(90);
+/// The live view's terminal size.
+const LIVE_VIEW_SIZE: (u16, u16) = (140, 40);
+
+/// One "live view counted a usage record" line of the recorder's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveCounted {
+    request_id: String,
+    role: String,
+    source: String,
+    /// How many requests the live view's ledger counted after this record.
+    counted: usize,
+    /// Whether the ledger's figures were then partial.
+    partial: bool,
+}
+
+/// `text` without its ANSI escape sequences (a plaintext log may carry
+/// them; `ah`'s log file is coloured).
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What the live view counted, by the recorder's log lines (plaintext or
+/// JSON).
+fn live_counted(log_file: &Path) -> Vec<LiveCounted> {
+    const MESSAGE: &str = "live view counted a usage record";
+    let text = std::fs::read_to_string(log_file).unwrap_or_default();
+    text.lines()
+        .filter(|line| line.contains(MESSAGE))
+        .filter_map(|line| {
+            let line = strip_ansi(line);
+            let field = |name: &str| -> Option<String> {
+                if let Ok(json) = serde_json::from_str::<Value>(&line) {
+                    let value = &json["fields"][name];
+                    return value
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| (!value.is_null()).then(|| value.to_string()));
+                }
+                line.split_whitespace()
+                    .find_map(|token| token.strip_prefix(&format!("{name}=")))
+                    .map(|value| value.trim_matches('"').to_string())
+            };
+            Some(LiveCounted {
+                request_id: field("request_id")?,
+                role: field("role")?,
+                source: field("source")?,
+                counted: field("counted")?.parse().ok()?,
+                partial: field("partial")? == "true",
+            })
+        })
+        .collect()
+}
+
+/// Run `command` (the recorded launch) in a pseudo-terminal this test owns,
+/// answering the terminal queries the live viewer makes, until it exits;
+/// the stand-in agent is let go once the live view counted what `live`
+/// expects. Returns the exit status and what the terminal received.
+async fn run_with_live_view(
+    command: tokio::process::Command,
+    live: &LiveView,
+    log: &mut TestLog,
+) -> (std::process::ExitStatus, String) {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::{Read as _, Write as _};
+    let std_command = command.as_std();
+    let mut builder = CommandBuilder::new(std_command.get_program());
+    builder.args(std_command.get_args());
+    for (name, value) in std_command.get_envs() {
+        match value {
+            Some(value) => builder.env(name, value),
+            None => builder.env_remove(name),
+        }
+    }
+    if let Some(dir) = std_command.get_current_dir() {
+        builder.cwd(dir);
+    }
+    builder.env("TERM", "xterm-256color");
+    let (cols, rows) = LIVE_VIEW_SIZE;
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open the live view's terminal");
+    let mut child = pair.slave.spawn_command(builder).expect("spawn the recorded launch");
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().expect("terminal reader");
+    let mut replies = pair.master.take_writer().expect("terminal writer");
+    let received = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let reader_received = Arc::clone(&received);
+    // The terminal: drain what the viewer draws, and answer its cursor
+    // position (`CSI 6 n`) and device attribute (`CSI c`) queries.
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 16 * 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let data = &buf[..n];
+            let text = String::from_utf8_lossy(data);
+            for _ in 0..text.matches("\x1b[6n").count() {
+                let _ = replies.write_all(b"\x1b[1;1R");
+            }
+            for _ in 0..(text.matches("\x1b[c").count() + text.matches("\x1b[0c").count()) {
+                let _ = replies.write_all(b"\x1b[?62;22c");
+            }
+            let _ = replies.flush();
+            if let Ok(mut received) = reader_received.lock() {
+                received.extend_from_slice(data);
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut released = false;
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            break status;
+        }
+        if !released {
+            let counted = live_counted(&live.log_file);
+            if counted.iter().map(|line| line.counted).max().unwrap_or(0) >= live.expect_counted
+                || started.elapsed() > LIVE_VIEW_PATIENCE
+            {
+                log.line(format!(
+                    "letting the agent go after {:?}: the live view counted {counted:?}",
+                    started.elapsed()
+                ));
+                std::fs::write(&live.release, b"go").expect("release the stand-in");
+                released = true;
+            }
+        }
+        if started.elapsed() > LAUNCH_DEADLINE {
+            let _ = child.kill();
+            panic!(
+                "the live launch did not finish (log {})",
+                log.path.display()
+            );
+        }
+        sleep(Duration::from_millis(200)).await;
+    };
+    drop(pair.master);
+    let output = String::from_utf8_lossy(&received.lock().expect("received")).into_owned();
+    let raw = if status.success() {
+        0
+    } else {
+        i32::try_from(status.exit_code()).unwrap_or(255).clamp(1, 255) << 8
+    };
+    (std::os::unix::process::ExitStatusExt::from_raw(raw), output)
 }
 
 /// `ah` as the device runs it: free of the test runner's own session,
@@ -925,7 +1176,10 @@ fn device_ah_with(device: &Device, host_names: Option<&HostNames>) -> tokio::pro
             .iter()
             .any(|prefix| name.starts_with(prefix))
             || name.to_ascii_lowercase().ends_with("_proxy")
-            || name == "LLM_API_PROXY";
+            || name == "LLM_API_PROXY"
+            // Claude Code's auto-updater switch: a remote-mode launch sets
+            // it itself (decision Q104), which a test must see.
+            || name == "DISABLE_AUTOUPDATER";
         if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
             command.env_remove(name);
         }
@@ -972,6 +1226,18 @@ async fn launch(
     for addr in &options.connect_probes {
         hold_args.push_str(&format!(" --connect-probe {addr}"));
     }
+    if let Some(script) = &options.probe_script {
+        hold_args.push_str(&format!(
+            " --script {}",
+            shell_words::quote(&script.to_string_lossy())
+        ));
+    }
+    if let Some(live) = &options.live_view {
+        hold_args.push_str(&format!(
+            " --wait-after {}",
+            shell_words::quote(&live.release.to_string_lossy())
+        ));
+    }
     // The stand-in for `claude`, pinned through `AH_CLAUDE_BINARY`.
     let claude = probe_dir.join(format!("claude-{run}"));
     ah_test_process_tree::write_executable(
@@ -991,6 +1257,40 @@ async fn launch(
     let account_args: Vec<&str> =
         options.account.map(|account| vec!["--account", account]).unwrap_or_default();
     match &options.recording {
+        None if options.passthrough_recording.is_some() => {
+            let recording = options.passthrough_recording.as_ref().expect("checked");
+            let session_id = format!("ses-remote-e2e-{run}");
+            // The REST executor's command line (`AgentExecutor::get_agent_command`).
+            command
+                // The recorder's log, which `usage_session` reports from.
+                .args(["--log-level", "info", "--log-file"])
+                .arg(device.dir.path().join("recorder.log"))
+                .args(["agent", "record", "--session-id", &session_id])
+                .args(["--agent-software", "claude", "--repo"])
+                .arg(&device.work)
+                .args(["--passthrough", "--session-socket"])
+                .arg(device.dir.path().join(format!("session-{run}.sock")))
+                .arg("--headless")
+                .arg("--out-file")
+                .arg(recording)
+                .args([
+                    "--",
+                    env!("CARGO_BIN_EXE_ah"),
+                    "agent",
+                    "start",
+                    "--agent",
+                    "claude",
+                ])
+                .args([
+                    "--no-record",
+                    "--non-interactive",
+                    "--working-copy",
+                    "in-place",
+                    "--cwd",
+                ])
+                .arg(&device.work)
+                .args(["--session-id", &session_id, "--prompt", "Say hello."]);
+        }
         None if options.sandboxed => {
             // The default launch: `ah claude` sandboxes by default on Linux.
             command
@@ -1032,17 +1332,21 @@ async fn launch(
         Some(recording) => {
             // Remote mode does not depend on monitoring: `--no-monitoring`
             // still routes the agent through the relay.
+            command.arg("claude");
+            match &options.live_view {
+                // Interactive, with the live viewer, whose log the test reads.
+                Some(live) => {
+                    command.env("AH_LOG_FILE", &live.log_file).env("RUST_LOG", "info");
+                }
+                None => {
+                    command.args(["--non-interactive", "--no-viewer"]);
+                }
+            }
+            if !options.monitoring {
+                command.arg("--no-monitoring");
+            }
             command
-                .args([
-                    "claude",
-                    "--non-interactive",
-                    "--no-viewer",
-                    "--no-monitoring",
-                    "--no-sandbox",
-                    "--working-copy",
-                    "in-place",
-                    "--cwd",
-                ])
+                .args(["--no-sandbox", "--working-copy", "in-place", "--cwd"])
                 .arg(&device.work)
                 .args(&account_args)
                 .arg("Say hello.")
@@ -1064,18 +1368,34 @@ async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = command.spawn().expect("spawn ah agent start");
-    let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
-        .await
-        .unwrap_or_else(|_| panic!("ah agent start did not finish (log {})", log.path.display()))
-        .expect("wait for ah");
+    let (status, stdout, stderr) = match &options.live_view {
+        Some(live) => {
+            let (status, terminal) = run_with_live_view(command, live, log).await;
+            // The terminal carries both of the launch's streams.
+            (status, String::new(), terminal)
+        }
+        None => {
+            let child = command.spawn().expect("spawn ah agent start");
+            let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("ah agent start did not finish (log {})", log.path.display())
+                })
+                .expect("wait for ah");
+            (
+                output.status,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        }
+    };
     let report = std::fs::read_to_string(&report_path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     let launch = Launch {
-        status: output.status,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        status,
+        stdout,
+        stderr,
         report_path,
         report,
     };
@@ -1176,8 +1496,10 @@ async fn e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated(
     let token = device.cached_token().expect("ah cached a device token");
     let env = report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "ANTHROPIC_AUTH_TOKEN is the placeholder (no ANTHROPIC_API_KEY, whose approval \
+         prompt would stop an interactive Claude Code)",
     );
     for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
         if let Some(value) = env.get(*name) {
@@ -1187,6 +1509,12 @@ async fn e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated(
             );
         }
     }
+    // Decision Q104: the launch keeps Claude Code at the version it
+    // started (the device's environment does not set the switch).
+    log.check(
+        env.get("DISABLE_AUTOUPDATER").and_then(Value::as_str) == Some("1"),
+        "Claude Code runs with its auto-updater disabled (DISABLE_AUTOUPDATER=1)",
+    );
     let ca_env = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
     let trusted = std::fs::read_to_string(ca_env).unwrap_or_default();
     log.check(
@@ -1473,6 +1801,12 @@ async fn e2e_remote_proxy_unreachable_fails_launch_without_fallback() {
         refused.stderr.contains(&proxy.url()) && refused.stderr.contains("unreachable"),
         "the diagnostic names the unreachable proxy",
     );
+    // Decision Q103: a refused connection is retried within the launch's
+    // budget before the launch is refused, and the diagnostic says so.
+    log.check(
+        refused.stderr.contains("retried 4 times over 3.75 s"),
+        "the diagnostic says the connection was retried",
+    );
     log.check(
         refused.report.is_none() && !refused.report_path.exists(),
         "the agent never started",
@@ -1490,6 +1824,51 @@ async fn e2e_remote_proxy_unreachable_fails_launch_without_fallback() {
             "the diagnostic carries no token or key",
         );
     }
+}
+
+/// Decision Q103: a proxy that is down when the launch starts and is back
+/// (restarted on the same port) within the launch's retry budget serves the
+/// launch; the agent's request is answered through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_rides_out_a_proxy_restart() {
+    let mut log = TestLog::new("e2e_remote_proxy_launch_rides_out_a_proxy_restart");
+    let (_work, server, provider, mut proxy, mut device) = topology(&mut log).await;
+
+    // A first launch caches the verified CA and the device token, so the
+    // next one reaches the proxy only for its capture session.
+    let ok = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        ok.status.success() && ok.report()["request"]["status"] == 200,
+        format!("the first launch succeeds: {}", ok.describe()),
+    );
+
+    proxy.stop();
+    let mut restart_log = TestLog::new("e2e_remote_proxy_launch_rides_out_a_proxy_restart-proxy");
+    let started = std::time::Instant::now();
+    let (relaunched, ()) = tokio::join!(
+        launch(&mut device, &provider, LaunchOptions::default(), &mut log),
+        async {
+            sleep(Duration::from_millis(900)).await;
+            proxy.spawn(&server, &provider, &mut restart_log).await;
+        }
+    );
+    log.line(format!("relaunched in {:?}", started.elapsed()));
+    log.check(
+        relaunched.status.success() && relaunched.report()["request"]["status"] == 200,
+        format!(
+            "the launch is served once the proxy is back: {}",
+            relaunched.describe()
+        ),
+    );
+    // Not vacuous: the launch reached the proxy while it was down, and its
+    // retries are in `ah`'s log (wherever under the device it writes it) or
+    // on its stderr.
+    let logged = relaunched.stderr.contains("transient connection failure; retrying")
+        || files_under(&[device.dir.path()]).iter().any(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|text| text.contains("transient connection failure; retrying"))
+        });
+    log.check(logged, "the launch's retries are logged");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1676,8 +2055,16 @@ async fn e2e_remote_proxy_invalid_config_layer_naming_llm_proxy_fails_closed() {
 /// repository's other sandboxed-launch tests do
 /// (`agent_launch_developer_caches.rs`).
 fn sandbox_available() -> Result<(), String> {
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = Command::new(env!("CARGO_BIN_EXE_ah"))
         .args(["sandbox", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
@@ -1808,8 +2195,10 @@ async fn e2e_remote_proxy_works_under_default_linux_sandbox() -> anyhow::Result<
     let token = device.cached_token().expect("ah cached a device token");
     let env = report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "ANTHROPIC_AUTH_TOKEN is the placeholder (no ANTHROPIC_API_KEY, whose approval \
+         prompt would stop an interactive Claude Code)",
     );
     for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
         if let Some(value) = env.get(*name) {
@@ -2128,7 +2517,7 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
     );
     let env = run.report()["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
             && env.values().all(|value| {
                 let value = value.as_str().unwrap_or_default();
                 !value.contains(HOST_TEAM_KEY) && !value.contains(HOST_CLAUDE_KEY)
@@ -2295,11 +2684,70 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
         format!("the persisted binding was not re-bound from the device's registry: {affinity:?}"),
     );
 
+    // ---- the device's log names the account each launch got ----
+    // Spec § Affinity, the operator's log: one line per launch, when its
+    // capture session is opened, joining the AH session id to the capture
+    // session and the account the proxy host chose, with why. The launch
+    // runs in the `ah` process, which logs to `agent-harbor.log`.
+    let device_log: String = files_under(&[&device.home])
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("agent-harbor") && name.contains(".log"))
+        })
+        .map(|path| strip_ansi(&std::fs::read_to_string(path).unwrap_or_default()))
+        .collect();
+    let issued: Vec<Value> = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "session.json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .collect();
+    log.check(
+        issued.len() == 3,
+        format!("three launches opened capture sessions: {issued:?}"),
+    );
+    for record in &issued {
+        let id = record["capture_session_id"].as_str().unwrap_or("<missing>");
+        // The account and reason as issued: `session.json` follows a later
+        // switch, the session's `account_selected` event does not.
+        let selected: Value = std::fs::read_to_string(
+            proxy.state_dir.join("capture-sessions").join(id).join("events.jsonl"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "account_selected")
+        .unwrap_or(Value::Null);
+        let field =
+            |name: &str, value: &Value| format!("{name}={}", value.as_str().unwrap_or("<missing>"));
+        let fields = [
+            field("ah_session_id", &record["ah_session_id"]),
+            format!("capture_session_id={id}"),
+            "agent=claude".to_string(),
+            field("account", &selected["account"]),
+            field("selection_reason", &selected["reason"]),
+        ];
+        let lines = device_log
+            .lines()
+            .filter(|line| line.contains("the remote LLM proxy bound the launch to an account"))
+            .filter(|line| fields.iter().all(|field| line.split(' ').any(|word| word == field)))
+            .count();
+        log.check(
+            lines == 1,
+            format!("the device's log has one launch line with {fields:?}"),
+        );
+    }
+    log.check(
+        !device_log.contains(HOST_CLAUDE_KEY) && !device_log.contains(HOST_TEAM_KEY),
+        "the device's log carries no account key",
+    );
+
     // ---- nothing of the device's account reached the agent or the relay ----
     for launched in [&named, &continued] {
         let env = launched.report()["env"].as_object().cloned().unwrap_or_default();
         log.check(
-            env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+            env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
                 && env
                     .values()
                     .all(|value| !value.as_str().unwrap_or_default().contains(DEVICE_TEAM_KEY)),
@@ -2655,7 +3103,7 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
     log.check(
         served.status.success()
             && served.report()["request"]["status"] == 200
-            && served.report()["env"]["ANTHROPIC_API_KEY"] == PLACEHOLDER,
+            && served.report()["env"]["ANTHROPIC_AUTH_TOKEN"] == PLACEHOLDER,
         format!(
             "a servable agent goes through the proxy: {}",
             served.describe()
@@ -3674,8 +4122,8 @@ fn assert_guest_served(
     // ---- the guest has the placeholder and the public CA only ----
     let env = guest.report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "the guest's ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER),
+        "the guest's ANTHROPIC_AUTH_TOKEN is the placeholder",
     );
     let ca_path = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
     let ca_relative = ca_path.strip_prefix(&format!("{GUEST_HOME}/")).unwrap_or_default();
@@ -4008,4 +4456,832 @@ async fn e2e_remote_proxy_serves_real_claude_code_in_a_devcontainer_guest() {
             log.check(!found, format!("{source} does not carry {label}"));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Decision Q96: the ACP client is served as its bridged agent
+// ---------------------------------------------------------------------------
+
+/// The prompt the ACP launches send and the `acp_echo` scenario's answer.
+const ACP_PROMPT: &str = "Hello from Scenario";
+const ACP_REPLY: &str = "Echo: Hello from Scenario";
+
+/// Write a stand-in bridged agent named `name` into `dir`: it sends one
+/// provider request the way the agent it stands in for would (the probe,
+/// whose own output goes to stderr so the ACP stream stays clean), then
+/// speaks ACP on its stdio as the repository's `mock-agent` with the
+/// `acp_echo` scenario. Returns its path and its probe report's path.
+fn write_stand_in_bridge(
+    dir: &Path,
+    name: &str,
+    provider: &Provider,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    let report = dir.join(format!("{name}-report.json"));
+    let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/scenarios/basic/acp_echo.yaml")
+        .canonicalize()?;
+    let quote = |path: &Path| shell_words::quote(&path.to_string_lossy()).into_owned();
+    let path = dir.join(name);
+    ah_test_process_tree::write_executable(
+        &path,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo '0.0.1'; exit 0 ;; esac\n\
+             {probe} --report {report} --direct-addr 127.0.0.1:{port} -- \"$@\" 1>&2\n\
+             exec {mock} --disable-follower --scenario {scenario}\n",
+            probe = quote(&ah_test_paths::require_executable(
+                "remote-proxy-probe-agent"
+            )),
+            report = quote(&report),
+            port = provider.addr.port(),
+            mock = quote(&ah_test_paths::require_executable("mock-agent")),
+            scenario = quote(&scenario),
+        ),
+    )?;
+    Ok((path, report))
+}
+
+/// Run `ah agent start --agent acp --acp-agent-cmd <bridge>` on `device`,
+/// with the operator's own Anthropic key exported (remote mode removes it).
+async fn launch_acp(device: &Device, bridge: &str, log: &mut TestLog) -> Launch {
+    let mut command = device_ah(device);
+    command
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            bridge,
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+        ])
+        .arg(&device.work)
+        .args(["--session-id", "ses-remote-e2e-acp", "--prompt", ACP_PROMPT])
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy"),
+        )
+        .env("AH_REQUEST_CAPTURE_OUT_DIR", &device.relay_out)
+        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000")
+        .env("ANTHROPIC_API_KEY", OPERATOR_KEY)
+        .env("AH_LOG_LEVEL", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn ah agent start --agent acp");
+    let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("the ACP launch did not finish (log {})", log.path.display()))
+        .expect("wait for ah");
+    let launch = Launch {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        report_path: PathBuf::new(),
+        report: None,
+    };
+    log.line(format!(
+        "acp launch `{bridge}`: {}\nstdout:\n{}\nstderr:\n{}",
+        launch.status, launch.stdout, launch.stderr
+    ));
+    launch
+}
+
+/// Decision Q96 (gap G10): `ah agent start --agent acp` in remote mode is
+/// served as the agent its `--acp-agent-cmd` bridges to. The real `ah`, the
+/// real relay, `serve-remote` and server; a stand-in `claude-code-acp` that
+/// makes one provider request and then speaks ACP:
+///
+/// - the ACP session completes (the bridged agent answered the client);
+/// - the bridged agent's request reached the provider through the loopback
+///   relay carrying the proxy host's Claude key: the capture session was
+///   Claude's (the proxy host has Claude accounts only, so a session opened
+///   for any other agent would have been refused);
+/// - the bridged agent ran under the ACP client under the relay, and held
+///   only the placeholder (`ANTHROPIC_AUTH_TOKEN`) and the verified CA;
+/// - neither the device token, the proxy host's key nor the operator's
+///   exported key is in its environment, argv, its ancestors' `/proc`, the
+///   files of the device or `ah`'s output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent() {
+    let mut log = TestLog::new("e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent");
+    let (_work, _server, mut provider, proxy, device) = topology(&mut log).await;
+    let (bridge, report_path) = write_stand_in_bridge(
+        &device.dir.path().join("acp-bridge"),
+        "claude-code-acp",
+        &provider,
+    )
+    .expect("stand-in bridge");
+
+    let run = launch_acp(&device, &bridge.to_string_lossy(), &mut log).await;
+    log.check(
+        run.status.success(),
+        format!("the ACP launch succeeds: {}", run.describe()),
+    );
+    log.check(
+        run.stdout.contains(ACP_REPLY),
+        "the bridged agent answered the ACP client",
+    );
+    let report: Value = std::fs::read_to_string(&report_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    log.line(format!("bridged agent report: {}", {
+        let mut shown = report.clone();
+        if let Some(object) = shown.as_object_mut() {
+            object.remove("ancestors");
+        }
+        shown
+    }));
+    log.check(
+        report["request"]["status"] == 200
+            && report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the bridged agent's request reached the provider: {}",
+            report["request"]
+        ),
+    );
+    log.check(
+        report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("proxy http://127.0.0.1:")),
+        "the bridged agent went through the loopback relay",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received exactly one request, carrying the proxy-host key: {seen:?}"),
+    );
+    log.check(
+        capture_session_count(&proxy) == 1,
+        "the launch opened exactly one capture session",
+    );
+
+    // ---- where the bridged agent ran, and what it held ----
+    let ancestors = report["ancestors"].as_array().cloned().unwrap_or_default();
+    let ancestor_running = |needles: &[&str]| {
+        ancestors.iter().any(|ancestor| {
+            let cmdline = ancestor["cmdline"].to_string();
+            needles.iter().all(|needle| cmdline.contains(needle))
+        })
+    };
+    log.check(
+        ancestor_running(&["tui", "acp-client"]),
+        "the bridged agent is the ACP client's child",
+    );
+    log.check(
+        ancestor_running(&["raw-tls-mitm-launch", "--remote-proxy"]),
+        "the ACP client runs under the device relay",
+    );
+    let env = report["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "the bridged agent holds Claude's placeholder, not the operator's key",
+    );
+    for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
+        if let Some(value) = env.get(*name) {
+            log.check(
+                value == PLACEHOLDER,
+                format!("credential variable {name} holds only the placeholder"),
+            );
+        }
+    }
+    let ca_env = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
+    log.check(
+        llm_api_proxy::remote::ca::inspect(&std::fs::read_to_string(ca_env).unwrap_or_default())
+            .ok()
+            .map(|ca| ca.sha256)
+            == Some(proxy.sha256()),
+        "the bridged agent's trust variable names the verified remote CA",
+    );
+    let token = device.cached_token().expect("ah cached a device token");
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+        ("the operator's exported key", OPERATOR_KEY),
+    ] {
+        for (name, value) in &env {
+            log.check(
+                !value.as_str().unwrap_or_default().contains(secret),
+                format!("environment variable {name} does not carry {label}"),
+            );
+        }
+        log.check(
+            !report["argv"].to_string().contains(secret),
+            format!("the bridged agent's argv does not carry {label}"),
+        );
+        if secret != OPERATOR_KEY {
+            // `ah` itself was given the operator's key; its descendants
+            // below the relay were not.
+            for ancestor in &ancestors {
+                let text = format!("{}{}", ancestor["cmdline"], ancestor["environ"]);
+                log.check(
+                    !text.contains(secret),
+                    format!(
+                        "ancestor {} does not carry {label} in its /proc cmdline or environ",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        } else {
+            for ancestor in ancestors.iter().filter(|ancestor| {
+                let cmdline = ancestor["cmdline"].to_string();
+                cmdline.contains("acp-client") || cmdline.contains("raw-tls-mitm-launch")
+            }) {
+                log.check(
+                    !ancestor["environ"].to_string().contains(secret),
+                    format!(
+                        "the relay and the ACP client ({}) do not carry {label}",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        }
+        let scanned = files_under(&[&device.home, &device.work, &device.relay_out]);
+        for file in &scanned {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned();
+            log.check(
+                !text.contains(secret),
+                format!("{} does not carry {label}", file.display()),
+            );
+        }
+        log.check(
+            !run.stdout.contains(secret) && !run.stderr.contains(secret),
+            format!("ah's output does not carry {label}"),
+        );
+    }
+}
+
+/// Decision Q96: an ACP client whose bridged command names no agent remote
+/// mode serves fails before anything starts, naming the command and the
+/// served bridges: an unknown command (the same stand-in under a name no
+/// agent has) and Goose's ACP mode, whose remote-mode launch needs Goose's
+/// own adapter. No capture session is opened and the provider is not
+/// contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge() {
+    let mut log = TestLog::new("e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge");
+    let (_work, _server, provider, proxy, device) = topology(&mut log).await;
+    let dir = device.dir.path().join("acp-bridge");
+    let (unknown, unknown_report) =
+        write_stand_in_bridge(&dir, "my-acp-wrapper", &provider).expect("stand-in");
+    let (goose, goose_report) = write_stand_in_bridge(&dir, "goose", &provider).expect("goose");
+
+    let unknown_cmd = unknown.to_string_lossy().into_owned();
+    let goose_cmd = format!("{} acp", goose.display());
+    for (bridge, report, names) in [
+        (&unknown_cmd, &unknown_report, vec!["names no agent"]),
+        (&goose_cmd, &goose_report, vec!["`goose`", "`ah goose`"]),
+    ] {
+        let run = launch_acp(&device, bridge, &mut log).await;
+        log.check(
+            !run.status.success(),
+            format!(
+                "the ACP launch bridged to `{bridge}` fails: {}",
+                run.describe()
+            ),
+        );
+        log.check(
+            run.stderr.contains("cannot launch the ACP client")
+                && run.stderr.contains(bridge.as_str())
+                && run.stderr.contains("claude-code-acp")
+                && run.stderr.contains("llm-proxy.direct-agents")
+                && names.iter().all(|name| run.stderr.contains(name)),
+            format!("the refusal names `{bridge}`, why and the served bridges"),
+        );
+        log.check(!report.exists(), "the bridged agent never started");
+    }
+    log.check(
+        capture_session_count(&proxy) == 0,
+        "no capture session was opened",
+    );
+    log.check(provider.accepted() == 0, "the provider was never contacted");
+}
+
+// ---------------------------------------------------------------------------
+// The usage feed in remote mode (`specs/LLM-Request-Capture.md` LRC-AREQ1;
+// milestone M2 of `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`)
+// ---------------------------------------------------------------------------
+//
+// The remote proxy holds the session's plaintext, emits one usage record per
+// request to the hub (`POST /api/v1/llm-proxy/usage`, its service token
+// scoped `llm-usage:write`), and the hub forwards it on the session's event
+// stream, where the recorder (the real `ah claude`, in-process recorder)
+// reads it and passes it through its live usage feed to the live view, the
+// recording and the daemon (one fan-out, `RecorderEventSinks`). The launch
+// runs interactively with its live viewer, in a pseudo-terminal the test
+// owns ([`LiveView`]): the test reads what the live view's usage ledger
+// counted from the line the recorder logs where the ledger changes, and the
+// recording separately.
+//
+// Only the provider is replayed (`Provider::start_with`): every turn is
+// answered with the repository's Anthropic Messages stream fixture
+// (`crates/ah-active-proxy/tests/fixtures/anthropic_messages_tools.sse`, the
+// documented wire shape: no live provider capture is checked into the
+// repository), with that turn's own message id, request id, usage counts and
+// usage-window header. Justification: no metered or credentialed provider
+// calls, and every count asserted is known in advance. The stand-in agent
+// (`remote-proxy-probe-agent --script`) sends the session's requests as
+// Claude Code does (the sub-agent's `x-claude-code-agent-id`, the compaction
+// prompt) and writes the transcript entries Claude Code writes, so the
+// recorder's transcript fallback has a real transcript to read.
+
+/// The recorded Anthropic stream every turn is answered with.
+const ANTHROPIC_STREAM: &str =
+    include_str!("../../ah-active-proxy/tests/fixtures/anthropic_messages_tools.sse");
+/// The fixture's own message id, replaced per turn.
+const FIXTURE_MESSAGE_ID: &str = "msg_01XyZ8kQ4mNpR7vT2wB5cD9f";
+
+/// The two-turn session: turn, role the proxy must classify it as, input
+/// tokens and output tokens of its answer.
+const USAGE_TURNS: &[(&str, &str, u64, u64)] = &[
+    ("main-1", "main", 101, 201),
+    ("sub-1", "subagent", 102, 202),
+    ("compact-1", "compaction", 103, 203),
+    ("main-2", "main", 104, 204),
+];
+
+fn turn_request_id(turn: &str) -> String {
+    format!("req_e2e_{turn}")
+}
+
+/// Each turn's answer: the fixture stream with the turn's message id and
+/// usage, and Anthropic's `request-id` and a usage-window header.
+fn usage_replay() -> ReplayAnswers {
+    let answers = USAGE_TURNS
+        .iter()
+        .enumerate()
+        .map(|(index, (turn, _, input, output))| {
+            let body = ANTHROPIC_STREAM
+                .replace(FIXTURE_MESSAGE_ID, &format!("msg_e2e_{turn}"))
+                .replace("\"input_tokens\":3,", &format!("\"input_tokens\":{input},"))
+                .replace(
+                    "\"output_tokens\":287",
+                    &format!("\"output_tokens\":{output}"),
+                );
+            let headers = vec![
+                ("request-id".to_string(), turn_request_id(turn)),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                    format!("0.{index}"),
+                ),
+            ];
+            (turn.to_string(), (headers, body))
+        })
+        .collect();
+    Arc::new(answers)
+}
+
+/// The probe's script: each turn's request as Claude Code sends it, and the
+/// transcript entries Claude Code writes for it (none for the compaction
+/// call: the transcript omits it, which is why figures from it are partial).
+fn usage_script(path: &Path) {
+    let tools = json!([{"name": "Bash", "description": "run", "input_schema": {"type": "object"}}]);
+    let requests: Vec<Value> = USAGE_TURNS
+        .iter()
+        .map(|(turn, role, input, output)| {
+            let mut headers = json!({"x-e2e-turn": turn, "anthropic-version": "2023-06-01"});
+            let last_user = match *role {
+                "compaction" => format!(
+                    "{}, paying close attention to the user's explicit requests.",
+                    ah_llm_usage::CLAUDE_SUMMARY_PROMPT
+                ),
+                _ => format!("TURN {turn}"),
+            };
+            if *role == "subagent" {
+                headers["x-claude-code-agent-id"] = json!("agent-e2e-1");
+            }
+            let usage = json!({"input_tokens": input, "cache_creation_input_tokens": 1847,
+                "cache_read_input_tokens": 21054, "output_tokens": output});
+            let entry = |block: Value| {
+                json!({"type": "assistant", "requestId": turn_request_id(turn),
+                    "isSidechain": *role == "subagent",
+                    "message": {"id": format!("msg_e2e_{turn}"), "model": "claude-sonnet-4-5-20250929",
+                        "role": "assistant", "content": [block], "usage": usage}})
+            };
+            let transcript = match *role {
+                // Claude Code writes one entry per content block, each with
+                // the request's usage.
+                "main" => vec![
+                    entry(json!({"type": "thinking", "thinking": "..."})),
+                    entry(json!({"type": "text", "text": "done"})),
+                ],
+                "subagent" => vec![entry(json!({"type": "text", "text": "found it"}))],
+                _ => Vec::new(),
+            };
+            json!({
+                "headers": headers,
+                "body": {"model": "claude-sonnet-4-5-20250929", "max_tokens": 1024, "stream": true,
+                    "tools": tools, "messages": [{"role": "user", "content": last_user}]},
+                "transcript": transcript,
+            })
+        })
+        .collect();
+    std::fs::write(path, json!({"requests": requests}).to_string()).expect("probe script");
+}
+
+/// The usage records the recorder passed on, in the order it wrote them.
+fn ledger_of(records: &[ah_rest_api_contract::SessionLlmUsageEvent]) -> ah_llm_usage::UsageLedger {
+    use ah_llm_usage::LedgerExt as _;
+    let mut ledger = ah_llm_usage::UsageLedger::new();
+    for record in records {
+        ledger.ingest_event(record);
+    }
+    ledger
+}
+
+fn recorded_usage(recording: &Path) -> Vec<ah_rest_api_contract::SessionLlmUsageEvent> {
+    use ah_recorder::{AhrEvent, AhrReader};
+    use ah_rest_api_contract::types::SessionEvent;
+    let mut reader = AhrReader::new(recording).expect("open the recording");
+    reader
+        .read_all_events()
+        .expect("read the recording")
+        .iter()
+        .filter_map(|event| match event {
+            AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<SessionEvent>(payload).ok()
+            }
+            _ => None,
+        })
+        .filter_map(|event| match event {
+            SessionEvent::LlmUsage(record) => Some(record),
+            _ => None,
+        })
+        .collect()
+}
+
+fn describe_usage(records: &[ah_rest_api_contract::SessionLlmUsageEvent]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| {
+            format!(
+                "{} {} {}",
+                record.request_id_str(),
+                String::from_utf8_lossy(&record.role),
+                String::from_utf8_lossy(&record.source)
+            )
+        })
+        .collect()
+}
+
+/// What one recorded usage session delivered.
+struct UsageSession {
+    log: TestLog,
+    server: Server,
+    /// The usage records in the recording, in the order written.
+    recorded: Vec<ah_rest_api_contract::SessionLlmUsageEvent>,
+    /// What the live view counted, in order.
+    live: Vec<LiveCounted>,
+    /// How many requests the provider served.
+    served: usize,
+    /// The AH session the capture session was opened for.
+    session_id: String,
+}
+
+/// `request_id role source` of each line the live view logged.
+fn describe_live(lines: &[LiveCounted]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| format!("{} {} {}", line.request_id, line.role, line.source))
+        .collect()
+}
+
+/// How [`usage_session`] records the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageRecorder {
+    /// The direct launcher's recorder, with its live viewer.
+    LiveView {
+        /// How many requests the live view must count before the stand-in
+        /// agent is let go.
+        expect_counted: usize,
+    },
+    /// The headless passthrough recorder the REST executor runs (no live
+    /// view).
+    HeadlessPassthrough,
+}
+
+/// The recorded session against a topology whose proxy service token has
+/// `scopes`: the provider replays [`usage_replay`], the probe plays
+/// [`usage_script`] with monitoring on, recorded as `recorder` says (with
+/// the live viewer, the probe stays running until the live view counted the
+/// requests it expects).
+async fn usage_session(test: &str, scopes: &[&str], recorder: UsageRecorder) -> UsageSession {
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start_with_scopes(scopes).await;
+    let mut provider = Provider::start_with(work.path(), Some(usage_replay())).await;
+    let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
+    let mut device = Device::new(&server);
+    device.write_config(&server, Some(&proxy.url()), None);
+    let script = device.dir.path().join("usage-script.json");
+    usage_script(&script);
+    let recording = device.dir.path().join("session.ahr");
+    let live_log = device.dir.path().join("recorder.log");
+    let release = device.dir.path().join("usage-release");
+    let options = match recorder {
+        UsageRecorder::LiveView { expect_counted } => LaunchOptions {
+            recording: Some(recording.clone()),
+            monitoring: true,
+            probe_script: Some(script),
+            live_view: Some(LiveView {
+                log_file: live_log.clone(),
+                release,
+                expect_counted,
+            }),
+            ..LaunchOptions::default()
+        },
+        UsageRecorder::HeadlessPassthrough => LaunchOptions {
+            passthrough_recording: Some(recording.clone()),
+            probe_script: Some(script),
+            ..LaunchOptions::default()
+        },
+    };
+    let run = launch(&mut device, &provider, options, &mut log).await;
+    log.check(
+        run.status.success(),
+        format!(
+            "the recorded launch's agent played its session: {}",
+            run.describe()
+        ),
+    );
+    let served = provider.seen().len();
+    let records = recorded_usage(&recording);
+    log.line(format!(
+        "recorded usage records: {:?}",
+        describe_usage(&records)
+    ));
+    let live = live_counted(&live_log);
+    log.line(format!("the live view counted: {live:?}"));
+    // The recorder's own account of its usage feed, for a failure's reader:
+    // its log and the device's standard log.
+    for path in files_under(&[device.dir.path()])
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "log"))
+    {
+        for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+            if line.contains("usage") || line.contains("hub") {
+                log.line(format!("{}: {line}", path.display()));
+            }
+        }
+    }
+    // The AH session the capture session was opened for (what the hub keys
+    // the records by).
+    let ah_session_id = std::fs::read_dir(proxy.state_dir.join("capture-sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|entry| {
+            let text = std::fs::read_to_string(entry.path().join("session.json")).ok()?;
+            serde_json::from_str::<Value>(&text).ok()?["ah_session_id"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    log.line(format!("capture session for AH session {ah_session_id:?}"));
+    for path in &proxy.output_paths {
+        log.line(format!(
+            "{}:\n{}",
+            path.display(),
+            std::fs::read_to_string(path).unwrap_or_default()
+        ));
+    }
+    drop(proxy);
+    UsageSession {
+        log,
+        server,
+        recorded: records,
+        live,
+        served,
+        session_id: ah_session_id,
+    }
+}
+
+/// LRC-AREQ1 in remote mode: a two-turn session with one sub-agent call and
+/// one compaction delivers exactly its four usage records, each once, with
+/// the request ids and roles of its requests, from the remote proxy through
+/// the hub to the live view (and the recording).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_usage_records_reach_the_live_view_through_the_hub_once_each() {
+    let UsageSession {
+        mut log,
+        server,
+        recorded,
+        live,
+        served,
+        session_id,
+    } = usage_session(
+        "e2e_remote_proxy_usage_records_reach_the_live_view_through_the_hub_once_each",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::LiveView {
+            expect_counted: USAGE_TURNS.len(),
+        },
+    )
+    .await;
+    log.check(
+        served == USAGE_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    let expected: Vec<String> = USAGE_TURNS
+        .iter()
+        .map(|(turn, role, _, _)| format!("{} {role} remote-proxy", turn_request_id(turn)))
+        .collect();
+    // The live view: what its usage ledger counted, as it counted it.
+    log.check(
+        describe_live(&live) == expected,
+        format!(
+            "the live view counted exactly the four records, each once, in order: {:?}",
+            describe_live(&live)
+        ),
+    );
+    log.check(
+        live.last()
+            .is_some_and(|line| line.counted == USAGE_TURNS.len() && !line.partial),
+        format!(
+            "the live figures count the four requests, from the proxy (not partial): {:?}",
+            live.last()
+        ),
+    );
+    // The recording: the same records, each once, with the provider's usage.
+    log.check(
+        describe_usage(&recorded) == expected,
+        format!(
+            "the recording has exactly the four records, each once, in order: {:?}",
+            describe_usage(&recorded)
+        ),
+    );
+    for ((turn, _, input, output), record) in USAGE_TURNS.iter().zip(&recorded) {
+        let usage = record.usage.as_deref();
+        log.check(
+            usage.and_then(|usage| usage.input_tokens) == Some(*input)
+                && usage.and_then(|usage| usage.output_tokens) == Some(*output)
+                && usage.and_then(|usage| usage.cache_read_input_tokens) == Some(21054)
+                && !record.estimated,
+            format!("{turn}: the provider's usage, exact: {usage:?}"),
+        );
+        log.check(
+            record.account.as_deref() == Some(HOST_CLAUDE_ACCOUNT.as_bytes())
+                && record.window_headers.as_deref().is_some_and(|json| {
+                    String::from_utf8_lossy(json)
+                        .contains("anthropic-ratelimit-unified-5h-utilization")
+                })
+                && record.model == b"claude-sonnet-4-5-20250929",
+            format!("{turn}: the serving account, the window header and the model"),
+        );
+    }
+    let ledger = ledger_of(&recorded);
+    log.check(
+        ledger.len() == USAGE_TURNS.len() && !ledger.figures_partial(),
+        "the recording's records count the four requests, from the proxy (not partial)",
+    );
+    // The hub holds them for the session (its backlog): the forwarding
+    // itself, observed at the hub.
+    let forwarded = hub_forwarded(&server, &session_id, &mut log).await;
+    log.check(
+        forwarded == USAGE_TURNS.iter().map(|(turn, ..)| turn_request_id(turn)).collect::<Vec<_>>(),
+        format!("the hub forwarded the four records on the session's stream: {forwarded:?}"),
+    );
+}
+
+/// The negative control: with the hub not forwarding (the proxy's service
+/// token lacks `llm-usage:write`, so the hub refuses its records), the live
+/// view falls back to the transcript: the main and sub-agent requests
+/// counted once each from Claude Code's entries, the compaction missing, and
+/// the figures marked partial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_usage_falls_back_to_the_transcript_without_hub_forwarding() {
+    let transcript_turns: Vec<&(&str, &str, u64, u64)> =
+        USAGE_TURNS.iter().filter(|(_, role, _, _)| *role != "compaction").collect();
+    let UsageSession {
+        mut log,
+        recorded,
+        live,
+        served,
+        ..
+    } = usage_session(
+        "e2e_remote_proxy_usage_falls_back_to_the_transcript_without_hub_forwarding",
+        &[],
+        UsageRecorder::LiveView {
+            expect_counted: transcript_turns.len(),
+        },
+    )
+    .await;
+    log.check(
+        served == USAGE_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    let expected: Vec<String> = transcript_turns
+        .iter()
+        .map(|(turn, role, _, _)| format!("{} {role} transcript", turn_request_id(turn)))
+        .collect();
+    log.check(
+        describe_live(&live) == expected,
+        format!(
+            "the live view counted the transcript's records, each request once, the compaction \
+             missing: {:?}",
+            describe_live(&live)
+        ),
+    );
+    log.check(
+        live.last()
+            .is_some_and(|line| line.counted == transcript_turns.len() && line.partial),
+        format!("the live figures are marked partial: {:?}", live.last()),
+    );
+    log.check(
+        describe_usage(&recorded) == expected,
+        format!(
+            "the recording has the same records: {:?}",
+            describe_usage(&recorded)
+        ),
+    );
+    log.check(
+        ledger_of(&recorded).figures_partial(),
+        "the recording's figures are marked partial",
+    );
+}
+
+/// LRC-AREQ1 in the headless passthrough recorder the REST executor runs
+/// (`ah agent record --passthrough --headless`): it resolves the hub's feed
+/// from the configuration its recorded `ah agent start` reads, and writes the
+/// session's four remote-proxy records, each once, to the recording (it has
+/// no live view; the session's event sink gets what the recording gets,
+/// `run_passthrough_usage_feed`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_usage_records_reach_the_headless_passthrough_recording() {
+    let UsageSession {
+        mut log,
+        server,
+        recorded,
+        served,
+        session_id,
+        ..
+    } = usage_session(
+        "e2e_remote_proxy_usage_records_reach_the_headless_passthrough_recording",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::HeadlessPassthrough,
+    )
+    .await;
+    log.check(
+        served == USAGE_TURNS.len(),
+        format!("the provider served the {served} requests"),
+    );
+    let expected: Vec<String> = USAGE_TURNS
+        .iter()
+        .map(|(turn, role, _, _)| format!("{} {role} remote-proxy", turn_request_id(turn)))
+        .collect();
+    let forwarded = hub_forwarded(&server, &session_id, &mut log).await;
+    log.check(
+        forwarded == USAGE_TURNS.iter().map(|(turn, ..)| turn_request_id(turn)).collect::<Vec<_>>(),
+        format!("the hub forwarded the four records on the session's stream: {forwarded:?}"),
+    );
+    log.check(
+        describe_usage(&recorded) == expected,
+        format!(
+            "the passthrough recording has exactly the four records, each once, in order: {:?}",
+            describe_usage(&recorded)
+        ),
+    );
+}
+
+/// The usage records the hub's event stream of `session_id` carries for its
+/// owner, by request id (what the hub forwards, read at the hub).
+async fn hub_forwarded(server: &Server, session_id: &str, log: &mut TestLog) -> Vec<String> {
+    use futures::StreamExt as _;
+    let client = ah_rest_client::RestClient::from_url(
+        &server.url(),
+        ah_rest_client::AuthConfig::with_api_key(server.owner_key.clone()),
+    )
+    .expect("hub client");
+    let mut forwarded = Vec::new();
+    let mut stream = match client.stream_session_events(session_id).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            log.line(format!("hub stream of {session_id:?} refused: {error}"));
+            return forwarded;
+        }
+    };
+    while forwarded.len() < USAGE_TURNS.len() {
+        match timeout(Duration::from_secs(10), stream.next()).await {
+            Ok(Some(Ok(ah_rest_api_contract::SessionEvent::LlmUsage(record)))) => {
+                forwarded.push(record.request_id_str().into_owned())
+            }
+            Ok(Some(Ok(other))) => log.line(format!("hub stream event: {other:?}")),
+            other => {
+                log.line(format!("hub stream ended: {other:?}"));
+                break;
+            }
+        }
+    }
+    log.line(format!("hub forwarded: {forwarded:?}"));
+    forwarded
 }

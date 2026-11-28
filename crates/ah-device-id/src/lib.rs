@@ -27,7 +27,7 @@
 //!
 //! # Device name is *not* an identity
 //!
-//! [`resolve_device_name`] produces the human-facing label (`ah enroll list`,
+//! [`resolve_device_name`] produces the human-facing label (`ah login list`,
 //! the WebUI fleet view, the tray tooltip). §2.4.3 is explicit that it "is
 //! never used as an identity" — it is display metadata only, it is
 //! user-settable via `ah login --device-name`, and nothing in this module
@@ -520,7 +520,7 @@ pub fn os_user_id() -> Result<String, DeviceIdError> {
 
 /// The human-facing device name (§2.4.3).
 ///
-/// This is **display metadata**: `ah enroll list`, the WebUI fleet view and the
+/// This is **display metadata**: `ah login list`, the WebUI fleet view and the
 /// tray tooltip render it, and nothing derives identity from it. An explicit
 /// `ah login --device-name` wins; otherwise the hostname is used; if even that
 /// is unavailable the caller gets a neutral placeholder rather than an error,
@@ -535,14 +535,34 @@ pub fn resolve_device_name(override_name: Option<&str>) -> String {
 /// Placeholder used when the host refuses to report a hostname.
 pub const UNKNOWN_DEVICE_NAME: &str = "unknown-device";
 
-/// The default human-facing device name: this host's name.
-pub fn default_device_name() -> String {
-    gethostname::gethostname()
-        .to_str()
-        .map(str::trim)
+/// The environment variable that names this machine in place of its host
+/// name: for a host whose name says nothing (a container's random one) and
+/// for tests, which must not depend on the build machine's name. Honoured
+/// wherever the device name is the default ([`default_device_name`]): the
+/// device name a login enrolls and the host a direct session's registration
+/// names (`specs/REST-Service/API.md` `PUT /api/v1/sessions/{id}/direct`).
+pub const DEVICE_NAME_ENV: &str = "AH_DEVICE_NAME";
+
+/// The name this machine reports for itself: [`DEVICE_NAME_ENV`] when set,
+/// else its host name; `None` when neither names it.
+pub fn reported_device_name() -> Option<String> {
+    std::env::var(DEVICE_NAME_ENV)
+        .ok()
+        .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
-        .unwrap_or(UNKNOWN_DEVICE_NAME)
-        .to_string()
+        .or_else(|| {
+            gethostname::gethostname()
+                .to_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// The default human-facing device name: [`reported_device_name`], or
+/// [`UNKNOWN_DEVICE_NAME`] when the machine reports none.
+pub fn default_device_name() -> String {
+    reported_device_name().unwrap_or_else(|| UNKNOWN_DEVICE_NAME.to_string())
 }
 
 #[cfg(test)]

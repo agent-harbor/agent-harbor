@@ -41,12 +41,31 @@ pub mod activate;
 #[cfg(unix)]
 pub mod agent_screen_collector;
 pub mod browser_page_collector;
+pub mod desktop_input;
+pub(crate) mod displacement;
+pub(crate) mod isolated;
+
+/// Declare that this process exits once the daemon it runs returns, so the
+/// shutdown watchdog also covers the runtime teardown after it. The `ah`
+/// binary calls it at startup; a process that runs a daemon and goes on (a
+/// test) must not (`shutdown::this_process_exits_after_the_daemon`).
+pub fn this_process_exits_after_the_daemon() {
+    shutdown::this_process_exits_after_the_daemon();
+}
 pub mod footprint;
+pub(crate) mod handover;
+pub mod idle;
+mod live_runners;
 pub mod modes;
+pub(crate) mod nofile;
+pub mod queue_writer;
 pub mod runtime;
 pub mod serve;
 pub mod server_pool;
+pub(crate) mod shutdown;
+pub(crate) mod startup_progress;
 pub mod status;
+pub mod test_run_binding;
 pub mod upgrade;
 pub mod vault_sync_startup;
 
@@ -117,6 +136,73 @@ pub fn payload_version_for_executable(executable: &Path) -> String {
         binary_identity,
         daemon_runtime_tool_fingerprint()
     )
+}
+
+/// The executable a process of this build identifies itself by: `AH_BIN`
+/// when it is set, else the running executable.
+///
+/// This is the rule every strict client applies to itself before it compares
+/// identities (`crate::rest_cli::local_daemon_ensure_options`), so a daemon
+/// must apply the same rule to be recognised. They differ under the Nix
+/// packages: the wrapper exports `AH_BIN=<pkg>/bin/ah`, a script, while the
+/// running executable is the `.ah-wrapped` binary it execs
+/// (`nix/lib/agent-harbor-wrapper.nix`).
+pub fn identity_executable() -> std::io::Result<PathBuf> {
+    match std::env::var_os("AH_BIN").filter(|value| !value.is_empty()) {
+        Some(bin) => Ok(PathBuf::from(bin)),
+        None => std::env::current_exe(),
+    }
+}
+
+/// The commit this build embeds, for a PID file's `commit`: `None` for a
+/// build given no `GIT_SHA` (a local `cargo build`, or a packaged build), which
+/// `ah daemon status` prints as `not reported` (specs/Fleet-Observability.md
+/// § 4.2).
+pub fn own_build_commit() -> Option<String> {
+    let commit = crate::version::GIT_SHA;
+    (!commit.is_empty()).then(|| commit.to_string())
+}
+
+/// The file this process logs to, for a PID file's `log_file`; `None` when it
+/// logs to stderr only, or when the path is not valid UTF-8 (the PID file is
+/// JSON, and a path that cannot be written there must not stop the daemon).
+pub fn own_log_file() -> Option<PathBuf> {
+    ah_logging::get_current_log_file_path().filter(|path| path.to_str().is_some())
+}
+
+/// The payload identity this daemon publishes as its PID file's `version`.
+///
+/// Every strict client compares that field with
+/// [`payload_version_for_executable`] of its [`identity_executable`] and
+/// replaces a daemon that differs (`ah_server::client::ensure_daemon_running`).
+/// So the daemon must publish exactly that identity, whoever started it:
+///
+/// * the CLI's own spawn computes it for the executable it starts and passes
+///   it in `AH_DAEMON_PAYLOAD_VERSION`, which is used as given (here an empty
+///   value counts as unset);
+/// * anything else that starts a daemon passes nothing, and the daemon
+///   computes it for its own [`identity_executable`]. That covers the daemon
+///   a recorder respawns (its spawn env is the recorder's environment) and
+///   the hot-upgrade successor, which used to be stamped with the
+///   installed-version directory's name, a value no client computes.
+///
+/// Either way, the next `ah <agent>` launch of the same build keeps the
+/// daemon instead of replacing it (issue
+/// `2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon`,
+/// `specs/Live-Upgrades.md` § Daemon identity).
+pub fn own_payload_version() -> String {
+    if let Some(stamped) = std::env::var("AH_DAEMON_PAYLOAD_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        return stamped;
+    }
+    match identity_executable() {
+        Ok(executable) => payload_version_for_executable(&executable),
+        // No way to name our own executable: the bare version is the best
+        // remaining identity, as before this function existed.
+        Err(_) => env!("CARGO_PKG_VERSION").to_string(),
+    }
 }
 
 fn daemon_runtime_tool_fingerprint() -> String {
@@ -209,7 +295,7 @@ pub enum InstalledVersionStorageMode {
 impl DaemonArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::Autostart(args) => args.run(config, json).await,
             DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,
@@ -239,18 +325,7 @@ pub fn resolve_pid_file_path(override_path: Option<&Path>) -> PathBuf {
 /// setups (and the auto-daemonization spawner that forwards env vars
 /// from caller to child) keep working unchanged.
 pub fn resolve_active_pid_file_path() -> PathBuf {
-    if let Ok(p) = std::env::var("AH_DAEMON_PID_FILE") {
-        return PathBuf::from(p);
-    }
-    let new_path = ah_server::paths::default_pid_file_path();
-    if new_path.exists() {
-        return new_path;
-    }
-    let legacy = ah_server::paths::legacy_default_pid_file_path();
-    if legacy.exists() {
-        return legacy;
-    }
-    new_path
+    ah_server::paths::resolve_active_pid_file_path()
 }
 
 /// Resolve the control socket path: explicit override > `AH_DAEMON_CONTROL_SOCK`

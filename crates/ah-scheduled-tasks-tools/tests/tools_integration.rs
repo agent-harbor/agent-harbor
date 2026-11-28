@@ -158,18 +158,31 @@ async fn create_from_marketing_hourly_example() {
     assert!(matches!(task.status, ScheduledTaskStatus::Enabled));
 
     // next_fire_at must be the next top-of-hour in UTC strictly after
-    // create time.
+    // create time, moved by the example's `jitter_secs = 60` (spec §
+    // "Jitter": an offset within ±30 s, deterministic per task and base).
     let next = task.next_fire_at.expect("next_fire_at populated");
-    assert_eq!(next.minute(), 0);
-    assert_eq!(next.second(), 0);
+    let base = (next + ChronoDuration::seconds(30))
+        .with_minute(0)
+        .and_then(|t| t.with_second(0))
+        .and_then(|t| t.with_nanosecond(0))
+        .expect("the top of the hour");
+    assert!(
+        (next - base).num_seconds().abs() <= 30,
+        "next_fire_at {next} is not the top of the hour {base} within its jitter"
+    );
+    assert_eq!(
+        next,
+        ah_scheduled_tasks_parser::next_fire_for_task(&task, before).expect("the next fire"),
+        "the stored first fire is the task's jittered fire"
+    );
     assert!(
         next > before,
         "next_fire_at must be strictly after create-call instant; next={next}, before={before}"
     );
-    // And no more than one hour out: the cron pattern matches the
-    // top-of-hour, so the next one is at most 60 minutes away.
+    // And no more than one hour out (plus the jitter): the cron pattern
+    // matches the top-of-hour, so the next one is at most 60 minutes away.
     assert!(
-        next - after <= ChronoDuration::hours(1),
+        next - after <= ChronoDuration::hours(1) + ChronoDuration::seconds(30),
         "next_fire_at should be within one hour, got delta={delta:?}",
         delta = next - after
     );

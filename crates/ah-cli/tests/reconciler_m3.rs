@@ -16,6 +16,12 @@
 //! - `reaper_idempotent_across_restarts`
 //! - `managed_executor_host_stop_start_reconciles`
 //! - plus a focused unknown-resource quarantine test.
+//! - the lease gate on an orchestrator inventoried only because of a built-in
+//!   default endpoint (`nomad-job` with `NOMAD_ADDR` unset; issue
+//!   `2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled`).
+//!   The mock's `unreachable` mode fails `list_tagged` exactly as the Nomad
+//!   adapter does when no agent listens on `127.0.0.1:4646`; a real unreachable
+//!   address would make the test depend on what the host has bound there.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -60,6 +66,9 @@ struct MockCloud {
     calls: Mutex<Vec<String>>,
     /// When true, `list_tagged` returns StateUnknown (adapter exit 47).
     unknown: Mutex<bool>,
+    /// When true, `list_tagged` fails the way the Nomad adapter does when no
+    /// agent listens on its default `http://127.0.0.1:4646`.
+    unreachable: Mutex<bool>,
     /// When true, this adapter models a TAGLESS, deterministic-naming provider
     /// (OVH): `idempotency_capability` advertises `deterministic_naming &&
     /// !lookup_by_tag`, and `list_tagged` returns resources with EMPTY tags
@@ -75,6 +84,7 @@ impl MockCloud {
             resources: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             unknown: Mutex::new(false),
+            unreachable: Mutex::new(false),
             tagless: false,
         })
     }
@@ -88,6 +98,7 @@ impl MockCloud {
             resources: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             unknown: Mutex::new(false),
+            unreachable: Mutex::new(false),
             tagless: true,
         })
     }
@@ -151,6 +162,14 @@ impl MockCloud {
 
     fn set_unknown(&self, v: bool) {
         *self.unknown.lock().unwrap() = v;
+    }
+
+    fn set_unreachable(&self, v: bool) {
+        *self.unreachable.lock().unwrap() = v;
+    }
+
+    fn list_tagged_calls(&self) -> usize {
+        self.calls().iter().filter(|c| *c == "list_tagged").count()
     }
 }
 
@@ -280,6 +299,13 @@ impl CloudOrchestrator for MockCloud {
                 "mock: state unknown (exit 47)".to_string(),
             ));
         }
+        if *self.unreachable.lock().unwrap() {
+            return Err(VmError::OperationFailed(
+                "nomad list jobs: error sending request for url \
+                 (http://127.0.0.1:4646/v1/jobs?meta=true)"
+                    .to_string(),
+            ));
+        }
         let tagless = self.tagless;
         Ok(self
             .resources
@@ -400,6 +426,7 @@ async fn intend_lease(store: &LeaseStore<'_>, lease_id: &str, kind: LeaseKind, o
             shard_id: None,
             region: Some("us-east-1".to_string()),
             attributes: None,
+            expires_at: None,
         })
         .await
         .expect("intend");
@@ -1118,4 +1145,438 @@ async fn terminal_set(store: &LeaseStore<'_>) -> Vec<(String, String)> {
     }
     out.sort();
     out
+}
+
+// ---------------------------------------------------------------------------
+// Lease-gated orchestrators (built-in default endpoint, no configuration)
+// ---------------------------------------------------------------------------
+
+/// A `tracing` writer that keeps everything written to it, so a test can
+/// assert on the log lines a pass emitted.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+        tracing_subscriber::fmt()
+            .with_writer(self.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish()
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+    type Writer = Self;
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The test's own log file; its path is printed only when the test fails.
+struct GateTestLog(std::path::PathBuf);
+
+impl GateTestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-cli-reconciler-m3");
+        std::fs::create_dir_all(&dir).expect("create the test log directory");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        Self(dir.join(format!("{name}-{}-{nanos}.log", std::process::id())))
+    }
+
+    fn write(&self, text: &str) {
+        std::fs::write(&self.0, text).expect("write the test log");
+    }
+}
+
+impl Drop for GateTestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0);
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.0.display()
+            );
+        }
+    }
+}
+
+/// A reconciler over an unreachable `nomad-job` whose inventory is gated on
+/// the lease store, as `spawn_reconciler` registers it when `NOMAD_ADDR` is
+/// unset.
+fn gated_nomad_reconciler(
+    pool: AnyPool,
+    cloud: Arc<MockCloud>,
+    config: ReconcileConfig,
+) -> Reconciler {
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    reconciler(pool, cloud, liveness, config)
+        .with_lease_gated_orchestrators(["nomad-job".to_string()])
+}
+
+/// With no `nomad-job` lease, a lease-gated Nomad is not inventoried at all:
+/// no `list` call, nothing deferred, no WARN — the 60-second
+/// "inventory list failed" loop of the issue. Once a lease for it exists, the
+/// next pass inventories it again, and an unreachable agent is then a real
+/// problem that still warns and defers. The lease turning terminal does not
+/// close the gate again: a `failed` create can still leave a job behind.
+#[tokio::test]
+async fn lease_gated_orchestrator_is_inventoried_only_while_it_holds_a_lease() {
+    use tracing::instrument::WithSubscriber as _;
+    let log = GateTestLog::new("lease-gated-nomad");
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("nomad-job");
+    cloud.set_unreachable(true);
+    let r = gated_nomad_reconciler(pool.clone(), cloud.clone(), config());
+
+    let captured = CapturedLog::default();
+    let quiet = r.reconcile_once().with_subscriber(captured.subscriber()).await;
+    let quiet_log = captured.text();
+    log.write(&format!(
+        "pass without leases: {quiet:?}\ncalls: {:?}\n--- log ---\n{quiet_log}",
+        cloud.calls()
+    ));
+    assert_eq!(
+        cloud.list_tagged_calls(),
+        0,
+        "no inventory without a lease; log={}",
+        log.0.display()
+    );
+    assert!(
+        quiet.deferred_orchestrators.is_empty(),
+        "a skipped orchestrator is not deferred; log={}",
+        log.0.display()
+    );
+    assert!(
+        !quiet_log.contains("WARN"),
+        "no warning without a lease; log={}",
+        log.0.display()
+    );
+
+    // A launch now writes a nomad-job lease; the next pass picks it up.
+    intend_lease(
+        &store,
+        "lease-nomad",
+        LeaseKind::SessionInstance,
+        "nomad-job",
+    )
+    .await;
+    let captured = CapturedLog::default();
+    let gated_in = r.reconcile_once().with_subscriber(captured.subscriber()).await;
+    let gated_in_log = captured.text();
+    log.write(&format!(
+        "pass without leases: {quiet:?}\n--- log ---\n{quiet_log}\n\
+         pass with a lease: {gated_in:?}\ncalls: {:?}\n--- log ---\n{gated_in_log}",
+        cloud.calls()
+    ));
+    assert_eq!(
+        cloud.list_tagged_calls(),
+        1,
+        "a lease brings the orchestrator back into the inventory; log={}",
+        log.0.display()
+    );
+    assert_eq!(
+        gated_in.deferred_orchestrators,
+        vec!["nomad-job".to_string()],
+        "an unreachable agent that holds a lease is deferred; log={}",
+        log.0.display()
+    );
+    assert!(
+        gated_in_log.contains("WARN") && gated_in_log.contains("M3: inventory list failed"),
+        "and it warns; log={}",
+        log.0.display()
+    );
+
+    // The create is given up on: the lease is now terminal, but the job may
+    // still come up, so Nomad stays in the inventory.
+    store.mark_failed("lease-nomad").await.expect("mark failed");
+    assert!(
+        store.list_active_by_orchestrator("nomad-job").await.expect("list").is_empty(),
+        "no active nomad-job lease remains"
+    );
+    let after_failed = r.reconcile_once().await;
+    log.write(&format!(
+        "pass without leases: {quiet:?}\n--- log ---\n{quiet_log}\n\
+         pass with a lease: {gated_in:?}\n--- log ---\n{gated_in_log}\n\
+         pass after the lease failed: {after_failed:?}\ncalls: {:?}",
+        cloud.calls()
+    ));
+    assert_eq!(
+        cloud.list_tagged_calls(),
+        2,
+        "a terminal lease keeps the orchestrator in the inventory; log={}",
+        log.0.display()
+    );
+    assert_eq!(
+        after_failed.deferred_orchestrators,
+        vec!["nomad-job".to_string()],
+        "log={}",
+        log.0.display()
+    );
+}
+
+/// The gate's purpose: a job a `failed` create left behind is still found.
+/// Its lease is terminal, so with an active-lease gate nothing would ever
+/// list Nomad again; with the any-lease gate the job is seen as an unknown
+/// resource and quarantined.
+#[tokio::test]
+async fn lease_gated_orchestrator_finds_a_job_left_by_a_failed_create() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("nomad-job");
+    intend_lease(
+        &store,
+        "lease-late",
+        LeaseKind::SessionInstance,
+        "nomad-job",
+    )
+    .await;
+    store.mark_failed("lease-late").await.expect("mark failed");
+    // The slow create completes after the lease was given up on.
+    cloud.seed_tagged("job-late", "lease-late", VmState::Running);
+    let r = gated_nomad_reconciler(pool, cloud.clone(), config());
+
+    let report = r.reconcile_once().await;
+    assert_eq!(cloud.list_tagged_calls(), 1, "{report:?}");
+    assert!(
+        report.quarantined.contains(&"job-late".to_string()),
+        "the leaked job is held as unknown: {report:?}"
+    );
+}
+
+/// An orchestrator that is NOT lease-gated (configured explicitly) is
+/// inventoried with no lease at all, as before: its inventory is how unknown
+/// resources are found.
+#[tokio::test]
+async fn ungated_orchestrator_is_inventoried_without_a_lease() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let cloud = MockCloud::new("nomad-job");
+    cloud.set_unreachable(true);
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let r = reconciler(pool, cloud.clone(), liveness, config());
+
+    let report = r.reconcile_once().await;
+    assert_eq!(cloud.list_tagged_calls(), 1);
+    assert_eq!(report.deferred_orchestrators, vec!["nomad-job".to_string()]);
+}
+
+/// The DB-restore runbook ignores the gate: a restored database lacks exactly
+/// the post-horizon leases the gate would consult, and the runbook must
+/// inventory every provider account (`Durable-Execution-State-and-HA.md` §3,
+/// "Database restore"). An unreachable gated endpoint therefore defers and
+/// blocks `reconciliation_complete`, as any un-inventoried account does.
+#[tokio::test]
+async fn restore_runbook_inventories_a_lease_gated_orchestrator_without_leases() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let cloud = MockCloud::new("nomad-job");
+    cloud.set_unreachable(true);
+    let restore = ah_cli::agent::reconciler::RestoreMode::new("2026-01-01T00:00:00.000Z");
+    let r = gated_nomad_reconciler(pool, cloud.clone(), config().with_restore_mode(restore));
+
+    let report = r.run_restore_runbook().await;
+    assert_eq!(cloud.list_tagged_calls(), 1, "inventoried with no lease");
+    assert_eq!(
+        report.deferred_orchestrators,
+        vec!["nomad-job".to_string()],
+        "{report:?}"
+    );
+    assert!(!report.reconciliation_complete, "{report:?}");
+}
+
+/// Record a session-scoped SVID issued for `lease_id` (what a per-session VM's
+/// redemption writes, Executor-Enrollment §3.1.1).
+async fn record_session_svid(pool: &AnyPool, serial: &str, lease_id: &str, session_id: &str) {
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::new(pool)
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: serial.to_string(),
+            tenant: "tenant-1".to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: format!("vm-of-{lease_id}"),
+            spiffe_id: format!("spiffe://ah.local/ah/executor/vm-of-{lease_id}"),
+            issued_at: now - 10,
+            expires_at: now + 3_000,
+            revoked_at: None,
+            session: Some(ah_local_db::SvidSessionScope {
+                session_id: session_id.to_string(),
+                lease_id: Some(lease_id.to_string()),
+                deadline: Some(now + 3_000),
+            }),
+            managed: None,
+        })
+        .await
+        .expect("record the session SVID");
+}
+
+async fn svid_revoked(pool: &AnyPool, serial: &str) -> bool {
+    ah_local_db::IssuedSvidStore::new(pool)
+        .get_by_serial(serial)
+        .await
+        .expect("read the SVID")
+        .expect("the SVID exists")
+        .revoked_at
+        .is_some()
+}
+
+/// K2b (Executor-Enrollment §3.1.1, decision D5): a `session_instance` lease
+/// ends at its hard deadline even while its executor is live. Past it the
+/// reaper sets the goal to `terminated`, reaps the resource and revokes every
+/// SVID issued for the lease. A lease recorded with a later deadline, and one
+/// recorded with none whose `created_at` plus the maximum session lifetime is
+/// still ahead, are left running; one with none whose `created_at` is past
+/// that lifetime is ended too. Its revocation does not wait for the provider:
+/// with the inventory unavailable (exit 47) the SVIDs are revoked anyway.
+#[tokio::test]
+async fn a_session_instance_ends_at_its_deadline_and_its_svids_are_revoked() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    let now = chrono::Utc::now().timestamp();
+
+    // Four live, enrolled session instances, each with its executor live.
+    let cases = [
+        ("lease-past", Some(now - 5), 0_i64),
+        ("lease-ahead", Some(now + 3_600), 0),
+        ("lease-legacy-fresh", None, 0),
+        ("lease-legacy-old", None, -2 * 3_600),
+    ];
+    for (lease_id, deadline, created_offset) in cases {
+        store
+            .intend(&IntendParams {
+                lease_id: lease_id.to_string(),
+                org_id: "tenant-1".to_string(),
+                team_id: None,
+                orchestrator: "aws-ec2".to_string(),
+                lease_kind: LeaseKind::SessionInstance,
+                session_id: Some(format!("session-{lease_id}")),
+                session_group_id: None,
+                shard_id: None,
+                region: None,
+                attributes: None,
+                expires_at: deadline.map(ah_local_db::unix_to_lease_timestamp),
+            })
+            .await
+            .expect("intend");
+        if created_offset != 0 {
+            store.set_created_at_for_test(lease_id, created_offset).await.expect("backdate");
+        }
+        store
+            .record_substrate_id(lease_id, Some(&format!("vm-{lease_id}")), None)
+            .await
+            .unwrap();
+        store.mark_running(lease_id, Some(&format!("exec-{lease_id}"))).await.unwrap();
+        cloud.seed_tagged(&format!("vm-{lease_id}"), lease_id, VmState::Running);
+        record_session_svid(
+            &pool,
+            &format!("serial-{lease_id}"),
+            lease_id,
+            &format!("session-{lease_id}"),
+        )
+        .await;
+    }
+    let live: Vec<String> = cases.iter().map(|(id, _, _)| format!("exec-{id}")).collect();
+    let live: Vec<&str> = live.iter().map(String::as_str).collect();
+    // A one-hour maximum lifetime: the legacy lease created two hours ago is
+    // past it, the fresh one is not.
+    let config = config().with_max_session_lifetime(Duration::from_secs(3_600));
+
+    // First pass with the inventory unavailable: the identities still end.
+    cloud.set_unknown(true);
+    let r = reconciler(
+        pool.clone(),
+        cloud.clone(),
+        StubLiveness::new(&live),
+        config.clone(),
+    );
+    let report = r.reconcile_once().await;
+    let mut expired = report.deadline_expired.clone();
+    expired.sort();
+    assert_eq!(
+        expired,
+        vec!["lease-legacy-old".to_string(), "lease-past".to_string()],
+        "exactly the leases past their deadline end; report={report:?}"
+    );
+    for lease_id in ["lease-past", "lease-legacy-old"] {
+        assert!(
+            svid_revoked(&pool, &format!("serial-{lease_id}")).await,
+            "{lease_id}'s SVID"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().desired.as_str(),
+            "terminated",
+            "{lease_id}'s goal"
+        );
+    }
+    for lease_id in ["lease-ahead", "lease-legacy-fresh"] {
+        assert!(
+            !svid_revoked(&pool, &format!("serial-{lease_id}")).await,
+            "{lease_id}'s SVID"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().desired.as_str(),
+            "running"
+        );
+    }
+
+    // With the inventory back, the ended instances are reaped and the others
+    // renewed, even though every executor is live.
+    cloud.set_unknown(false);
+    let r = reconciler(
+        pool.clone(),
+        cloud.clone(),
+        StubLiveness::new(&live),
+        config,
+    );
+    let report = r.reconcile_once().await;
+    for lease_id in ["lease-past", "lease-legacy-old"] {
+        assert!(
+            report.reaped.contains(&lease_id.to_string()),
+            "{lease_id}; report={report:?}"
+        );
+        assert!(
+            !cloud.present(&format!("vm-{lease_id}")),
+            "{lease_id}'s VM is gone"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().state,
+            LeaseState::Terminated
+        );
+    }
+    for lease_id in ["lease-ahead", "lease-legacy-fresh"] {
+        assert!(
+            cloud.present(&format!("vm-{lease_id}")),
+            "{lease_id}'s VM stays"
+        );
+        assert_eq!(
+            store.get(lease_id).await.unwrap().unwrap().state,
+            LeaseState::Running
+        );
+    }
 }

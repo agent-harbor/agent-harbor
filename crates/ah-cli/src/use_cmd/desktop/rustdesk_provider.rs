@@ -526,6 +526,7 @@
 //! `:1888`) before any of it reaches `HARD_SETTINGS` (`:1946`-`:1953`).
 
 use ah_domain_types::remote_view::*;
+use ah_proc_contain::ReapOnDrop;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -988,7 +989,12 @@ pub struct RustdeskProvider {
     /// must observe the "the host died" branch deterministically.
     startup_settle: Duration,
     state: RemoteViewConnectionState,
-    child: Option<Child>,
+    /// A reap-on-drop handle: once `session_remote_view::start_surface` lets
+    /// the provider go, the host is reaped when a pid-only teardown ends it
+    /// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+    /// spawns"). [`RemoteViewOperations::stop`] still reaps it through the
+    /// handle.
+    child: Option<ReapOnDrop>,
     host_pid: Option<u32>,
     state_dir: Option<PathBuf>,
     /// The display the owning desktop session runs on, when the caller could
@@ -1218,7 +1224,7 @@ impl RemoteViewOperations for RustdeskProvider {
         }
 
         self.host_pid = Some(child.id());
-        self.child = Some(child);
+        self.child = Some(ReapOnDrop::new(child));
         self.state_dir = Some(state_dir);
         self.config = Some(config.clone());
         self.state = RemoteViewConnectionState::Connected;
@@ -1755,8 +1761,8 @@ mod tests {
             let path = dir.join(name);
             let script = format!(
                 "#!/bin/sh\n\
-                 printf '%s\\n' \"$@\" > {marker}\n\
-                 env > {env}\n\
+                 printf '%s\\n' \"$@\" > {marker}.part && mv {marker}.part {marker}\n\
+                 env > {env}.part && mv {env}.part {env}\n\
                  {body}\n",
                 marker = marker.display(),
                 env = env_marker.display(),
@@ -1781,9 +1787,33 @@ mod tests {
         ///
         /// The deadline is deliberately far longer than the work. The fake
         /// host writes this marker as its very first action, so what is being
-        /// waited on is `fork`/`exec` of a `/bin/sh` script plus one `write` --
+        /// waited on is `fork`/`exec` of a `/bin/sh` script plus the dump --
         /// microseconds of work whose latency is set by how loaded the host is,
         /// not by anything the provider does.
+        ///
+        /// CAREFUL: "plus one `write`" is what this comment used to say about
+        /// the `env` marker, and it was wrong in the way that matters. `env`'s
+        /// stdout is a regular file, so it is fully buffered and emitted in
+        /// several `write`s: the dump is ~58 KB here, mostly `PATH`/`HOST_PATH`
+        /// under Nix. A reader that accepts the first non-empty content can
+        /// therefore observe a *prefix*. That is not hypothetical -- it is the
+        /// whole of this failure, on the aarch64-darwin leg of run 44031075022
+        /// (job 133863380621, head 04fff77e17):
+        ///
+        ///   host env missing the per-session state dir
+        ///   .../ah-rustdesk-session-env
+        ///
+        /// with 149 variables and 58,718 bytes captured and no
+        /// `XDG_CONFIG_HOME` among them, while [`rustdesk_env`] sets that
+        /// variable unconditionally -- so a complete env must contain it and
+        /// the dump provably was not complete. The identical test set passed on
+        /// the parent commit (146/146 and 21194/21194 on m3), which is what
+        /// rules out a code change and leaves the read.
+        ///
+        /// The writer now publishes each marker with `mv` from a `.part` file
+        /// beside it, i.e. one `rename(2)` in the same directory, so this
+        /// reader sees either no file at all or the finished one. Waiting on
+        /// non-empty content is sound only because of that.
         ///
         /// This used to poll 100 times at 20ms, i.e. it gave up after 2
         /// seconds, and that is the entire reason five of these tests failed on
@@ -2155,7 +2185,10 @@ mod tests {
                 .with_executable(host_with_get_id(
                     dir.path(),
                     "envidhost",
-                    &format!("env > {}; echo 199058877; exit 0", marker.display()),
+                    &format!(
+                        "env > {m}.part && mv {m}.part {m}; echo 199058877; exit 0",
+                        m = marker.display()
+                    ),
                 ))
                 .with_state_base(dir.path());
 

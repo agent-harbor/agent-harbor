@@ -6,20 +6,25 @@
 > model's extension points in manifests and enablement are implemented
 > (milestone EP1: categories, slots, `depends_on`/`conflicts`, the final
 > enablement step, `duration` options, built-in Extensions,
-> `ah extensions enable|disable` and `list --category`). ◐ Prompt assembly
-> is partially implemented (milestone EP2: base-prompt keys,
-> `[[prompt_fragments]]`, prompt programs, one assembly function and
-> per-session snapshots on the CLI launch paths and the open server's spawn
-> paths). Not yet: SDK spawns placed on a hosted deployment's organization
-> executors and `ah acp client` launches receive no assembled prompt, and a
-> local CLI launch refuses an admin `ah-db://` fragment (only the server's
-> spawn paths read one). The other consuming subsystems below are not
-> implemented.
+> `ah extensions enable|disable` and `list --category`). ✓ Prompt assembly
+> is implemented (milestone EP2: base-prompt keys, `[[prompt_fragments]]`,
+> prompt programs, one assembly function and per-session snapshots on every
+> launch path: the CLI launchers, `ah acp client`, the open server's spawn
+> paths and sessions placed on an organization's executors, assembled when
+> they are placed; resumes and continuations of archived sessions on enrolled
+> executors reuse the snapshot; admin `ah-db://` fragments on server sessions
+> and on local launches with no server configured). ✓ The standard practice
+> content is implemented (milestone EP3: the default-enabled
+> `spec-driven-development`, which carries the spec-driven guidance the base
+> and role prompts held before, and the opt-in `feature-branches`,
+> `agents-branch-workflow` and `reprobuild`, with the pinned branching-policy
+> snapshot their agreement test reads; the promotion schedule is planned in
+> EP9). The other consuming subsystems below are not implemented.
 
 ## Overview
 
 An enabled practice is a development convention a user opts into: spec-driven
-development, a branching model, a build tool, a persistent Coordinator. Turning
+development, a branching model, a build tool, a persistent Spec Index. Turning
 one on changes how Agent Harbor works for that scope — the instructions its agents
 receive, the schedules the server runs, the defaults its workflow commands use.
 
@@ -52,8 +57,9 @@ presentation label; it grants no additional authority.
 - Let practices own scheduled tasks and persistent agents that are created when
   the practice is enabled and reliably retired however it becomes disabled.
 - Ship a standard set: spec-driven development, feature branches, the agents
-  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, the
-  workspace Coordinator, and the Spec Index agent.
+  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, and
+  the Spec Index agent. (The workspace Coordinator was in this set; it is
+  superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager).)
 - Make `ah repo init` populate practice selections through the same model.
 
 ## User Experience
@@ -119,9 +125,9 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 ### Prompt assembly
 
-◐ Partially implemented (EP2). The assembly function is
+✓ Implemented (EP2). The assembly function is
 `ah_prompt_assembly::assemble` (`crates/ah-prompt-assembly`), shared by the CLI
-launchers and the REST server's task executor. The CLI assembles a `--role`
+launchers and the REST server's task executor and hosted dispatch. The CLI assembles a `--role`
 launch from its own configuration, once per launch: the refusal check before
 any side effect, the delivered prompt and an empty start's first follow-up
 read that one assembly, and a relaunch of the same launch (the delegated
@@ -140,21 +146,61 @@ task request's per-role selection (`extras.roles.<role>.with/without`) shapes
 that role's prompt as it shapes the role's materialized Extensions, its
 options layered over the task's.
 
-Not yet implemented: an SDK spawn placed on a hosted deployment's
-organization executor carries no system-prompt channel and gets no assembled
-prompt (`session_prompt_snapshots` is unserved on hosted PostgreSQL); an
-`ah acp client` launch, which starts an external ACP agent, gets none either.
-An admin `ah-db://` fragment is read by the server's spawn paths only; a local
-CLI launch, which has no organization context, refuses it.
+A session the server places on an organization's executor (a hosted
+deployment's sessions, and a single-user hub's sessions that name an enrolled
+executor) is assembled the same way when the server places it, from the
+request that creates it (a task request's per-role selections included), and
+its snapshot is recorded in the transaction that places it; every dispatch,
+including one recovered after a restart, sends that recorded snapshot in the
+executor command (`ExecuteAgent`'s `prompt_snapshot`) and assembles nothing.
+The executor delivers it unchanged, as `--prompt-snapshot` does. Such a
+session is placed only on an executor that advertises
+`sessions.prompt_snapshot`, because one built before the field would run the
+agent without its instructions
+([Hosted-Tenant-Isolation.md → Assembled prompts](Hosted-Tenant-Isolation.md#assembled-prompts)).
+On hosted PostgreSQL `session_prompt_snapshots` is a request-signed tenant
+relation.
+
+A resumed session reuses its snapshot on every resume path. The server's own
+executor re-applies a session's recorded snapshot when it resumes it. The
+continuation of an archived session that a hub places on an enrolled executor
+([Fleet-Session-Archive.md §5](Fleet-Session-Archive.md)) records its source's
+snapshot byte for byte, as a fork does, and its `ResumeAgent` carries it; the
+executor applies the system text again on the agent's own system-prompt
+channel, which the resumed transcript does not hold, while what rode the
+source's first user turn (the task fragments, and the system text of an agent
+without such a channel) is in the transcript already. Such a continuation is
+placed only on an executor that advertises `sessions.prompt_snapshot`. A
+native session resumed in place on an executor (FSA7b) is one Agent Harbor
+never recorded, so it has no snapshot: Agent Harbor adds no prompt to it, and
+the resumed run has only what the agent's own resume restores from its store.
+
+`ah acp client` takes the snapshot like every launcher, and assembles a
+`--role` launch itself. An external ACP agent has no system-prompt channel, so
+its delivery is `assembly`: the system text, then the task fragments, in front
+of the first user turn; a server session whose agent is an ACP launch command
+is assembled for that delivery.
+
+An admin `ah-db://` fragment is read from the virtual-files store at the
+session's scope. The server's spawn paths read it from the organization's
+`config_files`. A local CLI launch with no server configured runs in the local
+deployment, whose organization is tenant zero and whose database this
+machine's server shares, and reads the file there (`$org` is that
+organization; `$workspace` the enrolled workspace of the launch's DB workspace
+layer; the launch has no team or catalog repository). A local launch configured
+to use a remote server (`AH_REMOTE_SERVER`, a configured `remote-server`,
+`AH_API_BASE_URL`) cannot read that server's virtual files and refuses the
+fragment, naming `--server`, the route through which that server assembles
+the prompt.
 
 A launch that is a _sub-session launch_ (launched by another agent session)
 additionally receives the sub-session reporting fragment; which launches qualify
 and what it says are owned by [Sub-Session-Reporting.md](Sub-Session-Reporting.md).
 
 All launch paths that give an agent Agent Harbor instructions — `ah agent start
---role`, the `ah <agent>` and `ah session new` launchers, SDK and workflow
-spawns (including sub-sessions a session spawns for itself), and review agents —
-use one assembly function:
+--role`, the `ah <agent>`, `ah acp client` and `ah session new` launchers, SDK
+and workflow spawns (including sub-sessions a session spawns for itself,
+wherever they are placed), and review agents — use one assembly function:
 
 1. Resolve and validate the effective configuration, including the session's
    resolved Extension set (task set ∪ role set, minus the role's `without`, per
@@ -299,13 +345,20 @@ Agent Harbor ships these as built-in Extensions under `ah-lib/extensions/<name>/
 resolved as `ah-lib://extensions/<name>`, installed by default and replaceable
 through the ah-lib overlay mechanism like any other ah-lib asset.
 
+✓ `spec-driven-development`, `feature-branches`, `agents-branch-workflow` and
+`reprobuild` ship (EP3) with their options and prompt fragments; the promotion
+schedule of `agents-branch-workflow` is added with the promotion workflow (EP9),
+and so are its landing-branch rules, once EP6 adds the rule schema and the
+landing-branch validation. `spec-index`
+is planned (EP13).
+
 | Extension                 | Slot              | Default  | Contributes                                                                                                                      |
 | ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, and the `specs/` and `.milestones.org` authoring conventions.                         |
 | `feature-branches`        | `branching-model` | disabled | Prompt fragments for one named feature branch per change landing through review.                                                 |
 | `agents-branch-workflow`  | `branching-model` | disabled | Prompt fragments for repository-class mainlines and the shared `agents` branch; the promotion schedule; landing-branch defaults. |
 | `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
-| `coordinator`             | —                 | disabled | An accumulating `[[persistent_agents]]` part: the workspace Coordinator (`@coordinator`), with its `context-token-budget`.       |
+| ~~`coordinator`~~         | —                 | —        | Withdrawn (2026-10-21): superseded by the [fleet manager](Manager-Agent.md#the-fleet-manager). Not built.                        |
 | `spec-index`              | —                 | disabled | A maintainer schedule and a materialized `[[persistent_agents]]` part (`@spec-index`) answering `ah spec ask`.                   |
 
 `spec-driven-development` is enabled by default because the guidance it carries
@@ -317,7 +370,11 @@ selection, so users who never select them see no change.
 and are consulted or updated before code, specs describe target reality, specs and
 milestone files stay separate, plans carry greppable milestone IDs, the research →
 spec → plan workflow, and the
-`ah-lib/guides/Spec-Driven-Development.md` reference. The milestone closure gate
+`ah-lib/guides/Spec-Driven-Development.md` reference. Each piece of guidance
+keeps its position in the assembled prompt: what the base prompts carried is a
+`target = "base"` fragment of the same tier, and what the `implementation` and
+`planning` role prompts carried is a `target = "role"` fragment of that role
+and tier. The milestone closure gate
 is not part of it. It is a workflow protocol rule of Agent Harbor's own milestone
 tooling, so it stays in the base prompt (see
 [Prompt assembly](#prompt-assembly)). Disabling the practice removes the
@@ -352,22 +409,35 @@ provider that defines the class. `feature-branches` declares no rules.
 
 `agents-branch-workflow` adds `repository-class` (enum `product`,
 `specification`, `infrastructure`, `third-party-fork`; required) and
-`promotion-check-interval` (duration, default `30m`). Its landing-branch rules
+`promotion-check-interval` (duration, default `30m`). Its `landing-branch`
+defaults to `agents`, a product repository's agent landing branch; a repository
+of another class sets it to its mainline (a fork, to its product-named branch).
+`feature-branches` gives `landing-branch` no default, because the branch its
+reviews merge into differs between repositories, so a dispatch with no
+designation requests one. Both default `publish-landing-branch-on-start` to
+`false`. Both contribute their rules to the `implementation` and `reviewer`
+roles. Its landing-branch rules
 follow the branch rules listed below: `product` allows `agents` and the PR-gated
 `dev`; `specification` allows `latest`; `infrastructure` allows `live`;
 `third-party-fork` allows the branch its `landing-branch` option names. Every
 class denies `stable`, which changes only by promotion, and the
-`agents-to-dev-*` branches the promotion workflow owns. Its rules restate the
+`agents-to-dev-*` branches the promotion workflow owns. Every class but
+`product` also denies `agents`, which the policy forbids there, so the
+`agents` default of `landing-branch` is refused, not accepted, in a repository
+of another class that has not set the option (a `third-party-fork` rule allows
+the option's value, which would otherwise be that default). Its rules restate the
 Metacraft
 [branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
 and its
 [promotion procedure](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/how-to-promote-agents-to-dev.md).
 They are written by hand and tested for agreement with a pinned snapshot of both
 documents committed in the Agent Harbor repository, together with the source
-commit and a content hash per file. The test reads only the snapshot, so it needs
+commit and a content hash per file (`fixtures/metacraft-branching-policy/` and
+its `SOURCE.toml`). The test reads only the snapshot, so it needs
 no `metacraft-dev-guidelines` checkout and runs the same in CI. Refreshing the
-snapshot is an explicit, reviewed change: a recipe copies both files from a
-`metacraft-dev-guidelines` checkout on `latest` and rewrites the provenance, and
+snapshot is an explicit, reviewed change: `just refresh-branching-policy-snapshot
+[<checkout>]` (default `../metacraft-dev-guidelines`) refuses a checkout that is
+dirty or not on `latest`, copies both files and rewrites the provenance, and
 a policy change then fails the agreement test until the fragment follows it. The
 rules are:
 
@@ -381,7 +451,7 @@ rules are:
   merging the mainline, never by rebasing reviewed work. Direct-push branches
   land by fast-forward. No gate bypass, no destructive force-push.
 
-For a `product` repository the practice owns one schedule: every
+☐ Planned (EP9). For a `product` repository the practice owns one schedule: every
 `promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)
 if `agents` has commits that `dev` lacks or a promotion is unfinished. The
 schedule uses the `Forbid` concurrency policy, so a running promotion is never
@@ -390,11 +460,16 @@ harmless. Other repository classes own no schedule.
 
 ### The reprobuild practice
 
-Supplies environment, build, and verification instructions using `repro`. It is
+Supplies environment, build, and verification instructions using `repro` to the
+`implementation`, `reviewer` and `auditor` roles. It has no options. It is
 independent of the branching model. A project overlay may provide a different
 `build-tool` practice; two build-tool providers in one scope are a conflict.
 
 ### The Coordinator practice
+
+Withdrawn (2026-10-21) and not built: the [fleet manager](Manager-Agent.md#the-fleet-manager)
+consumes the [workspace feed](Workspace-Feed.md) and takes over this role. The text
+below records what the practice was to contribute.
 
 `coordinator` contributes one accumulating `[[persistent_agents]]` part,
 instantiated per workspace and aliased `@coordinator`: the

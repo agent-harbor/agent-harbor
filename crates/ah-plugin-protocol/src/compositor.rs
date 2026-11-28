@@ -33,6 +33,34 @@ fn map_bg(c: vt100::Color, default_bg: Color) -> Color {
     }
 }
 
+/// The ratatui modifiers for the text attributes of a vt100 cell: bold (SGR 1),
+/// dim (SGR 2), italic (SGR 3), underline (SGR 4) and reverse (SGR 7).
+///
+/// These are every attribute the vt100 parser tracks; it ignores blink (SGR 5),
+/// hidden (SGR 8) and strikethrough (SGR 9), so those never reach a cell. Each
+/// renderer that turns a parsed screen back into ratatui styles (plugin boxes
+/// here, the session viewer in `ah-tui`) uses this so they all keep the same
+/// attributes. See <https://en.wikipedia.org/wiki/ANSI_escape_code#SGR>.
+pub fn cell_modifiers(cell: &vt100::Cell) -> Modifier {
+    let mut modifiers = Modifier::empty();
+    if cell.bold() {
+        modifiers |= Modifier::BOLD;
+    }
+    if cell.dim() {
+        modifiers |= Modifier::DIM;
+    }
+    if cell.italic() {
+        modifiers |= Modifier::ITALIC;
+    }
+    if cell.underline() {
+        modifiers |= Modifier::UNDERLINED;
+    }
+    if cell.inverse() {
+        modifiers |= Modifier::REVERSED;
+    }
+    modifiers
+}
+
 /// VT-parse `ansi` sized to `area` and composite the resulting screen into the
 /// buffer, clipped to `area`. `default_bg` is the theme background used for cells
 /// that carry the terminal-default background.
@@ -62,21 +90,10 @@ pub fn composite_ansi_into_rect(ansi: &[u8], area: Rect, buf: &mut Buffer, defau
                 Some(c) if !c.is_control() => c,
                 _ => ' ',
             };
-            let mut style = Style::default()
+            let style = Style::default()
                 .fg(map_fg(cell.fgcolor()))
-                .bg(map_bg(cell.bgcolor(), default_bg));
-            if cell.bold() {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            if cell.italic() {
-                style = style.add_modifier(Modifier::ITALIC);
-            }
-            if cell.underline() {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            if cell.inverse() {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
+                .bg(map_bg(cell.bgcolor(), default_bg))
+                .add_modifier(cell_modifiers(cell));
             target.set_char(ch);
             target.set_style(style);
         }

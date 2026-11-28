@@ -2603,6 +2603,10 @@ controlling TTY is available for tmux.",
                 current_repository,
                 experimental_features,
                 terminal_config: None,
+                account_limits: account_limits_source(),
+                // The remote server's inbox, over the dashboard's own client.
+                inbox: Some(Arc::new(rest_client.clone())
+                    as ah_tui::view_model::dashboard_inbox::InboxSource),
             })
         } else {
             // Local mode
@@ -2792,6 +2796,8 @@ controlling TTY is available for tmux.",
                 current_repository,
                 experimental_features,
                 terminal_config: None,
+                account_limits: account_limits_source(),
+                inbox: local_daemon_inbox_source(),
             })
         };
         deps
@@ -2888,6 +2894,9 @@ controlling TTY is available for tmux.",
             current_repository,
             experimental_features,
             terminal_config: None,
+            // Headless recording shows no dashboard.
+            account_limits: None,
+            inbox: None,
         })
     }
 
@@ -2917,6 +2926,56 @@ controlling TTY is available for tmux.",
         )
         .await
     }
+}
+
+/// The local daemon's inbox for the dashboard (Inbox-Prioritization M7): its
+/// `GET /api/v1/inbox`, which merges the inboxes of the servers it is
+/// connected to into its own. The daemon is running by now (the dashboard's
+/// task manager just connected to it); `None`, and the dashboard's own order,
+/// when its REST address cannot be found.
+fn local_daemon_inbox_source() -> Option<ah_tui::view_model::dashboard_inbox::InboxSource> {
+    let base_url = match crate::rest_cli::discover_local_daemon_rest_base_url() {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            tracing::warn!(error = %error, "the dashboard shows no inbox order: no daemon REST address");
+            return None;
+        }
+    };
+    match ah_rest_client::RestClient::from_url(&base_url, AuthConfig::default()) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(error) => {
+            tracing::warn!(error = %error, "the dashboard shows no inbox order");
+            None
+        }
+    }
+}
+
+/// The dashboard's account limits source (milestone AL43;
+/// `specs/Account-Limits-Dashboard.md` § "TUI limits page"): the hub-view
+/// reader `ah account-limits` reads through
+/// ([`crate::credentials::hub_view::display_reader`]), the sort order kept
+/// in `tui-state.toml`. `None` (no "Limits" button) only when the
+/// configuration cannot be read, which is logged.
+fn account_limits_source() -> Option<ah_tui::account_limits::page::AccountLimitsSource> {
+    let reader = crate::config::load_config(None, None, None)
+        .and_then(|config| crate::credentials::commands::credentials_config_for(&config))
+        .and_then(|credentials| crate::credentials::hub_view::display_reader(&credentials));
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "account limits: the limits page has no source");
+            return None;
+        }
+    };
+    let prefs: Arc<dyn ah_tui::account_limits::prefs::OrderPreference> =
+        match ah_tui::account_limits::prefs::TuiStateFile::for_user() {
+            Some(file) => Arc::new(file),
+            None => Arc::new(ah_tui::account_limits::prefs::MemoryOrder::default()),
+        };
+    Some(ah_tui::account_limits::page::AccountLimitsSource::new(
+        Arc::new(ah_tui::account_limits::HubAccountLimitsApi::new(reader)),
+        prefs,
+    ))
 }
 
 #[cfg(test)]

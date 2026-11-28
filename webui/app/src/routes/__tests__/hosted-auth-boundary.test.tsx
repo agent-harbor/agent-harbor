@@ -23,6 +23,7 @@ vi.mock('@solidjs/router', () => ({
       return routerState.pathname;
     },
   }),
+  useNavigate: () => () => {},
 }));
 
 vi.mock('@solidjs/meta', () => ({
@@ -162,7 +163,14 @@ describe('hosted auth route boundary', () => {
     expect(await screen.findByTestId('app-content')).toBeTruthy();
     expect(screen.getByTestId('app-navbar')).toBeTruthy();
     expect(screen.getByTestId('app-footer')).toBeTruthy();
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    // The capabilities, whether the server requires sign-in (WSIGN-AREQ1), and
+    // the header's inbox (Inbox Prioritization M5); never the user session.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    const urls = fetchMock.mock.calls.map(call => String(call[0]));
+    expect(urls.filter(url => url.includes('/api/v1/user/me'))).toEqual([]);
+    expect(urls.every(url => /\/api\/v1\/(platform|inbox|auth\/webui\/sign-in)/.test(url))).toBe(
+      true,
+    );
   });
 
   it('blocks hosted unauthenticated sessions from rendering admin content or navigation', async () => {
@@ -214,14 +222,25 @@ describe('hosted auth route boundary', () => {
     expect(screen.queryByText('Administrator access required')).toBeNull();
   });
 
-  it('allows local mode admin routes without fetching a user session', async () => {
+  // Self-Hosted-Fleet M14: the admin plane is hosted-only. An open-source
+  // (local) deployment shows the not-available page, without fetching a user
+  // session and without rendering admin content or navigation.
+  it('shows local mode admin routes as not available without fetching a user session', async () => {
     const fetchMock = mockPlatformFetch(LOCAL_CAPABILITIES);
 
     renderAdmin();
 
-    expect(await screen.findByTestId('admin-content')).toBeTruthy();
-    expect(screen.getByText('Tenants')).toBeTruthy();
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId('hosted-route-unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('admin-content')).toBeNull();
+    expect(screen.queryByText('Tenants')).toBeNull();
+    // Local mode asks the server whether it requires sign-in (WSIGN-AREQ1), and
+    // never for a hosted user session.
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual([
+        '/api/v1/platform/capabilities',
+        '/api/v1/auth/webui/sign-in',
+      ]),
+    );
   });
 
   it('blocks hosted unauthenticated sessions from rendering portal content', async () => {

@@ -10,6 +10,10 @@
 //! [`ah_prompt_assembly::assemble`] the CLI launchers call. The snapshot is
 //! recorded once per session (`session_prompt_snapshots`) and handed to the
 //! launched `ah` process with `--prompt-snapshot`, which delivers it verbatim.
+//! A session placed on an organization's executor is assembled when it is
+//! placed, before its row exists ([`placement_prompt_snapshot`]), and its
+//! snapshot is recorded in the transaction that places it
+//! (`crate::hosted_placement::place_session`).
 //!
 //! Which snapshot a session gets:
 //!
@@ -62,7 +66,13 @@ pub(crate) const PROMPT_SNAPSHOT_FILE_NAME: &str = "prompt-snapshot.json";
 /// The role a session's labels name (`sdk.role`, else `role`), as the
 /// session row records it.
 fn session_role(session: &Session) -> Option<String> {
-    let labels = &session.task.labels;
+    role_from_labels(&session.task.labels)
+}
+
+/// The role `labels` name (`sdk.role`, else `role`).
+pub(crate) fn role_from_labels(
+    labels: &std::collections::HashMap<String, String>,
+) -> Option<String> {
     labels
         .get("sdk.role")
         .or_else(|| labels.get("role"))
@@ -70,8 +80,40 @@ fn session_role(session: &Session) -> Option<String> {
         .filter(|role| !role.is_empty())
 }
 
+/// Whether a session placed with `labels`, running `agent`, will certainly
+/// get an assembled prompt, as far as its creation can tell without its
+/// configuration: its role is a built-in one (`ah-lib/roles/`), it is not an
+/// execution session, and its agent is an agent rather than the manager
+/// harness (which orchestrates sub-sessions and receives no Agent Harbor
+/// instructions of its own). A deployment's own `[prompts.roles.<name>]` roles
+/// are known only once the session's configuration is resolved, at dispatch.
+pub(crate) fn certainly_assembles(
+    labels: &std::collections::HashMap<String, String>,
+    agent: &str,
+) -> bool {
+    agent != ah_executor_control_proto::MANAGER_HARNESS_AGENT
+        && role_from_labels(labels).is_some_and(|role| {
+            !crate::handlers::sdk::EXECUTION_ROLES.contains(&role.as_str())
+                && ah_prompt_assembly::role::BUILT_IN_ROLES.contains(&role.as_str())
+        })
+}
+
+/// The agent whose channels the session's prompt is delivered on: the ACP
+/// bridge when the session runs an external ACP agent (`ah acp client`, which
+/// has no system-prompt channel, so the snapshot records the `assembly`
+/// delivery: the system text rides the first user turn), else the session's
+/// agent.
+pub(crate) fn launched_agent(session: &Session) -> ah_domain_types::AgentSoftware {
+    if session.agent.acp_stdio_launch_command.is_some() {
+        ah_domain_types::AgentSoftware::Acp
+    } else {
+        session.agent.agent.software
+    }
+}
+
 /// Resolve, record and return the session's prompt snapshot, or `None` when
-/// the session gets no assembled prompt.
+/// the session gets no assembled prompt. The session's configuration scope
+/// is read from its row.
 ///
 /// # Errors
 ///
@@ -92,12 +134,112 @@ pub(crate) async fn session_prompt_snapshot(
         .org_id
         .clone()
         .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-    let store = PromptSnapshotStore::new(db.pool());
-    if let Some(recorded) = store.get(&org_id, session_id).await? {
-        return PromptSnapshot::from_json(&recorded.snapshot)
-            .map(Some)
-            .with_context(|| format!("the recorded prompt snapshot of session {session_id}"));
+    let Some((snapshot, recorded)) = resolve_session_prompt(
+        db,
+        &org_id,
+        session_id,
+        session,
+        ScopeSource::Recorded,
+        extras_request,
+        entitlement,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if !recorded {
+        record(
+            &PromptSnapshotStore::for_database(db),
+            &org_id,
+            session_id,
+            &snapshot,
+        )
+        .await?;
     }
+    Ok(Some(snapshot))
+}
+
+/// The prompt snapshot of a session that is about to be placed on an
+/// organization's executor (`crate::hosted_placement::place_session`), or
+/// `None` when it gets no assembled prompt: resolved exactly as
+/// [`session_prompt_snapshot`] resolves it, in organization `org_id`, at the
+/// configuration `scope` the session will have, but NOT recorded. The session
+/// has no row yet; the placement records the snapshot (with
+/// [`stored_snapshot`]) in the transaction that writes the session's row and
+/// its placement, so a placement never exists without the prompt it was
+/// assembled with and a dispatch — the first, or one recovered after a
+/// restart — reads it instead of assembling again.
+///
+/// # Errors
+///
+/// As [`session_prompt_snapshot`].
+pub(crate) async fn placement_prompt_snapshot(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+    session: &Session,
+    scope: ah_local_db::SessionConfigScope,
+    extras_request: Option<&ExtrasRequest>,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+) -> anyhow::Result<Option<PromptSnapshot>> {
+    Ok(resolve_session_prompt(
+        db,
+        org_id,
+        session_id,
+        session,
+        ScopeSource::Given(scope),
+        extras_request,
+        entitlement,
+    )
+    .await?
+    .map(|(snapshot, _recorded)| snapshot))
+}
+
+/// The recorded snapshot of `session_id` in `org_id`, if any, verified.
+///
+/// # Errors
+///
+/// A database failure, and a recorded document that does not verify.
+pub(crate) async fn recorded_prompt_snapshot(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+) -> anyhow::Result<Option<PromptSnapshot>> {
+    let Some(recorded) = PromptSnapshotStore::for_database(db).get(org_id, session_id).await?
+    else {
+        return Ok(None);
+    };
+    PromptSnapshot::from_json(&recorded.snapshot)
+        .map(Some)
+        .with_context(|| format!("the recorded prompt snapshot of session {session_id}"))
+}
+
+/// Where a session's configuration scope comes from.
+enum ScopeSource {
+    /// The session's row (`crate::config::session_config_scope`).
+    Recorded,
+    /// The scope the caller knows the session will have: a session that is
+    /// assembled before its row exists.
+    Given(ah_local_db::SessionConfigScope),
+}
+
+/// The session's prompt snapshot and whether it is already recorded, or
+/// `None` when the session gets no assembled prompt.
+async fn resolve_session_prompt(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+    session: &Session,
+    scope_source: ScopeSource,
+    extras_request: Option<&ExtrasRequest>,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+) -> anyhow::Result<Option<(PromptSnapshot, bool)>> {
+    let org_id = org_id.to_string();
+    let store = PromptSnapshotStore::for_database(db);
+    if let Some(recorded) = recorded_prompt_snapshot(db, &org_id, session_id).await? {
+        return Ok(Some((recorded, true)));
+    }
+
     let Some(role) = session_role(session) else {
         return Ok(None);
     };
@@ -115,8 +257,7 @@ pub(crate) async fn session_prompt_snapshot(
                     fork.parent_session_id
                 )
             })?;
-            record(&store, &org_id, session_id, &snapshot).await?;
-            return Ok(Some(snapshot));
+            return Ok(Some((snapshot, false)));
         }
     }
 
@@ -137,15 +278,18 @@ pub(crate) async fn session_prompt_snapshot(
     // The session's configuration scope: its own layers when it assembles
     // afresh, and in every case the scope its `ah-db://` virtual files are read
     // at.
-    let scope = crate::config::session_config_scope(db, &org_id, session_id)
-        .await
-        .context("reading the session's configuration scope")?
-        .unwrap_or_else(|| ah_local_db::SessionConfigScope {
-            org_id: org_id.clone(),
-            team_id: None,
-            workspace_uid: None,
-            repo_key: None,
-        });
+    let scope = match scope_source {
+        ScopeSource::Given(scope) => scope,
+        ScopeSource::Recorded => crate::config::session_config_scope(db, &org_id, session_id)
+            .await
+            .context("reading the session's configuration scope")?
+            .unwrap_or_else(|| ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: None,
+                workspace_uid: None,
+                repo_key: None,
+            }),
+    };
     let source = match parent_snapshot {
         Some((parent_id, parent)) => Source::Inherited {
             parent_id,
@@ -171,13 +315,13 @@ pub(crate) async fn session_prompt_snapshot(
     // programs: file and process work that blocks, so it runs on the blocking
     // pool, as Extension materialization's blocking work does, and never on an
     // async worker (a prompt program may take up to its deadline).
-    let agent = session.agent.agent.software;
+    let agent = launched_agent(session);
     let Some(prepared) = blocking(move || prepare(source, role)).await? else {
         return Ok(None);
     };
     let virtual_files = ah_prompt_assembly::resolve_virtual_fragments(
         prepared.extensions.iter().chain(prepared.task_extensions.iter()),
-        db.pool(),
+        db,
         ah_prompt_assembly::virtual_files::ScopeContext {
             org_id: scope.org_id.clone(),
             team_key: scope.team_id.clone(),
@@ -189,8 +333,7 @@ pub(crate) async fn session_prompt_snapshot(
     .await
     .context("reading the admin virtual files the session's prompt fragments name")?;
     let snapshot = blocking(move || prepared.assemble(agent, virtual_files)).await?;
-    record(&store, &org_id, session_id, &snapshot).await?;
-    Ok(Some(snapshot))
+    Ok(Some((snapshot, false)))
 }
 
 /// The Extension store sessions resolve Extension names in.
@@ -415,6 +558,26 @@ impl Prepared {
     }
 }
 
+/// The row that records `snapshot` for `session_id` of `org_id`.
+///
+/// # Errors
+///
+/// When the snapshot cannot be encoded.
+pub(crate) fn stored_snapshot(
+    org_id: &str,
+    session_id: &str,
+    snapshot: &PromptSnapshot,
+) -> anyhow::Result<StoredPromptSnapshot> {
+    Ok(StoredPromptSnapshot {
+        session_id: session_id.to_string(),
+        org_id: org_id.to_string(),
+        role: snapshot.role.clone(),
+        system_sha256: snapshot.system_sha256.clone(),
+        snapshot: snapshot.to_json()?,
+        created_at: chrono::Utc::now().timestamp_millis(),
+    })
+}
+
 /// Record `snapshot` for `session_id`, keeping a snapshot recorded first.
 async fn record(
     store: &PromptSnapshotStore<'_>,
@@ -423,14 +586,7 @@ async fn record(
     snapshot: &PromptSnapshot,
 ) -> anyhow::Result<()> {
     store
-        .record(&StoredPromptSnapshot {
-            session_id: session_id.to_string(),
-            org_id: org_id.to_string(),
-            role: snapshot.role.clone(),
-            system_sha256: snapshot.system_sha256.clone(),
-            snapshot: snapshot.to_json()?,
-            created_at: chrono::Utc::now().timestamp_millis(),
-        })
+        .record(&stored_snapshot(org_id, session_id, snapshot)?)
         .await
         .with_context(|| format!("recording the prompt snapshot of session {session_id}"))?;
     Ok(())

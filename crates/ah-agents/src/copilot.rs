@@ -23,7 +23,8 @@ impl CopilotAgent {
         // matrix pins a specific installed build this way, exactly like
         // claude/codex/opencode/goose/grok/gemini/qwen). Only when nothing is
         // resolved do we fall back to a plain `copilot` PATH lookup.
-        let resolved = binary_resolver::resolve_preferred_binary("copilot", "AH_COPILOT_BINARY");
+        let resolved =
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Copilot);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("copilot")
                 .ok()
@@ -830,6 +831,8 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -844,6 +847,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -1727,6 +1731,8 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1741,6 +1747,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1857,6 +1864,8 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1871,6 +1880,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1916,6 +1926,8 @@ mod tests {
             unrestricted: false,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1930,6 +1942,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         };
 
         let result = agent.prepare_launch(config).await;

@@ -2430,8 +2430,9 @@
       real per-user daemons on two real hosts (the second container-backed via
       `tests/fleet-container-harness/`), real enrollment channels, and real
       agent processes; the LLM is the only mocked component
-    - [ ] The harness asserts, by construction, that no `ah enroll` command and
-      no mocked executor participate in the acceptance path
+    - [ ] The harness asserts, by construction, that no operator enrollment
+      command (the unattended `ah login`, formerly `ah enroll`) and no mocked
+      executor participate in the acceptance path
     - [ ] Scripted acceptance walk: fresh install → onboarding with sign-in and
       both run modes left at their defaults → both machines appear in one fleet
       → start a task on machine B from machine A → tray on A reports both →
@@ -2449,7 +2450,7 @@
     The gate's guard and its entry point exist:
     `tests/fleet-connect-e2e/` refuses an acceptance path with a mocked
     executor, task manager or enrollment channel, and refuses a walk that
-    enrolls by hand — while allowing `ah enroll status`, which is how the walk
+    enrolls by hand — while allowing `ah login status`, which is how the walk
     observes what the daemon did on its own. `just test-fleet-connect-e2e`
     runs it.
 

@@ -111,6 +111,12 @@ pub fn veto_env_without_shim(socket: &Path) -> Result<Vec<(OsString, OsString)>,
             OsString::from("AH_CMDTRACE_SOCKET"),
             socket.as_os_str().to_os_string(),
         ),
+        // The veto asks its own endpoint, never the trace socket
+        // (specs/Command-Execution-Tracing.md § 8); here they are one server.
+        (
+            OsString::from(ah_command_trace_proto::exec_veto::EXEC_VETO_SOCKET_ENV),
+            socket.as_os_str().to_os_string(),
+        ),
         (OsString::from("AH_CMDTRACE_LOG"), OsString::from("0")),
         (
             OsString::from(ah_command_trace_proto::exec_veto::EXEC_VETO_ENV),
@@ -141,7 +147,9 @@ mod tests {
         let error = veto_env(&long, shim.path()).expect_err("accepted an over-long path");
         assert!(error.contains("over the 107"), "{error}");
         let ok = veto_env(Path::new("/tmp/v.sock"), shim.path()).expect("a short path");
-        assert_eq!(ok.len(), 4);
+        // The preload, the trace socket, the veto's own socket, the logging
+        // switch and the veto switch.
+        assert_eq!(ok.len(), 5);
         assert!(ok.iter().any(|(name, value)| name == preload_variable()
             && value == shim.path().as_os_str()));
     }

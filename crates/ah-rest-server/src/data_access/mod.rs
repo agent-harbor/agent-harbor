@@ -26,6 +26,7 @@
 
 pub mod audit;
 pub mod budget;
+pub mod clipboard;
 pub mod governance;
 pub mod handlers;
 pub mod masking;
@@ -64,6 +65,15 @@ pub enum ReadKind {
     Transcript,
     /// A list or search result with titles and snippets.
     List,
+    /// A metadata-only (titles-less) list row: ids, timestamps and counts,
+    /// with no content (no titles, snippets, previews or URLs). This is the
+    /// view a UI shows when the content budget is spent, alongside the step-up
+    /// prompt (`specs/Sensitive-Data-Sources.md` § "Display is disclosure":
+    /// "Over budget, the UI shows titles and metadata only"). Because it
+    /// carries no content it charges no content budget, exactly like the
+    /// facets and status endpoints, so a scripted loop cannot read content
+    /// through it — it reads none.
+    Metadata,
 }
 
 impl ReadKind {
@@ -71,6 +81,7 @@ impl ReadKind {
         match self {
             Self::Transcript => "transcript",
             Self::List => "list",
+            Self::Metadata => "metadata",
         }
     }
 
@@ -87,6 +98,9 @@ impl ReadKind {
                 snippets: 1,
                 bytes: 1,
             },
+            // A metadata-only read carries no content, so it touches no content
+            // dimension and is never refused for a spent content budget.
+            Self::Metadata => Charge::default(),
         }
     }
 }
@@ -280,6 +294,14 @@ pub struct DataAccess {
     endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge,
     /// SDS9: the runner of the history adapters.
     history_sync: Arc<crate::history_sync::HistorySync>,
+    /// SDS17: how the daemon opens the per-trust-mode screen-activity archive
+    /// indexes the history delivery surface searches.
+    screen_activity: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    /// SDS27: the clear-after-timeout scheduler for revealed values copied to
+    /// the clipboard. The daemon owns no clipboard, so its default sink reports
+    /// that no programmatic clear is possible; a GUI/TUI integration supplies a
+    /// real one.
+    clipboard: clipboard::ClipboardClears<Arc<dyn clipboard::ClipboardSink>>,
 }
 
 impl Default for DataAccess {
@@ -313,7 +335,49 @@ impl DataAccess {
             alerts,
             endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge::new(),
             history_sync: Arc::default(),
+            screen_activity: crate::screen_archive::default_archives(),
+            clipboard: clipboard::ClipboardClears::new(
+                Arc::new(clipboard::UnavailableClipboard) as Arc<dyn clipboard::ClipboardSink>,
+                clipboard::DEFAULT_CLEAR_AFTER,
+            ),
         }
+    }
+
+    /// The same state clearing copied-to-clipboard values through `sink` after
+    /// `timeout` (SDS27). A GUI/TUI that owns a clipboard installs a real sink;
+    /// without one the daemon only audits copies and reports the timeout.
+    pub fn with_clipboard(
+        mut self,
+        sink: Arc<dyn clipboard::ClipboardSink>,
+        timeout: std::time::Duration,
+    ) -> Self {
+        self.clipboard = clipboard::ClipboardClears::new(sink, timeout);
+        self
+    }
+
+    /// The same state serving screen-activity reads from `archives` (SDS17).
+    pub fn with_screen_activity_archives(
+        mut self,
+        archives: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    ) -> Self {
+        self.screen_activity = archives;
+        self
+    }
+
+    /// Install the screen-activity archive provider in place (SDS17), for the
+    /// daemon's wiring and for tests that mutate the state before serving.
+    pub fn set_screen_activity_archives(
+        &mut self,
+        archives: Arc<dyn crate::screen_archive::ScreenActivityArchives>,
+    ) {
+        self.screen_activity = archives;
+    }
+
+    /// How the daemon opens the screen-activity archive indexes (SDS17).
+    pub fn screen_activity_archives(
+        &self,
+    ) -> &Arc<dyn crate::screen_archive::ScreenActivityArchives> {
+        &self.screen_activity
     }
 
     /// The same state answering endpoint approvals through `bridge` (the one
@@ -467,7 +531,9 @@ impl DataAccess {
             grant: elevated_by.cloned(),
             agent_session: match principal {
                 DataPrincipal::AgentSession { session_id, .. } => Some(session_id.clone()),
-                DataPrincipal::HumanUi { .. } | DataPrincipal::RestCredential => None,
+                DataPrincipal::HumanUi { .. }
+                | DataPrincipal::RestCredential
+                | DataPrincipal::TenantRestCredential { .. } => None,
             },
         };
 
@@ -511,6 +577,7 @@ fn identify(principal: &DataPrincipal) -> (BudgetKey, AuditPrincipal, Option<UiC
                 kind: "human-ui",
                 session_id: None,
                 credential: Some(credential.short()),
+                user: None,
             },
             Some(*credential),
         ),
@@ -520,6 +587,7 @@ fn identify(principal: &DataPrincipal) -> (BudgetKey, AuditPrincipal, Option<UiC
                 kind: "agent-session",
                 session_id: Some(session_id.clone()),
                 credential: None,
+                user: None,
             },
             None,
         ),
@@ -529,6 +597,23 @@ fn identify(principal: &DataPrincipal) -> (BudgetKey, AuditPrincipal, Option<UiC
                 kind: "rest-credential",
                 session_id: None,
                 credential: None,
+                user: None,
+            },
+            None,
+        ),
+        // A multi-tenant server's REST caller: budgeted per (organization,
+        // user) and recorded under a per-user actor pseudonym in its
+        // organization's chain (the org is the chain itself).
+        DataPrincipal::TenantRestCredential { org_id, user_id } => (
+            BudgetKey::TenantUser {
+                org_id: org_id.clone(),
+                user_id: user_id.clone(),
+            },
+            AuditPrincipal {
+                kind: "rest-credential",
+                session_id: None,
+                credential: None,
+                user: user_id.clone(),
             },
             None,
         ),
@@ -559,13 +644,18 @@ impl ContentRead<'_> {
     /// Whether the response must be masked.
     ///
     /// Agent sessions always get masked content. A human gets masked content
-    /// unless the source's `masking = false`, or, as SDS6 implements the
-    /// milestone, the human's UI credential holds a live step-up grant.
+    /// unless the source's `masking = false`, or the human's UI credential
+    /// holds a live step-up grant.
     ///
-    /// The spec's newer "Display is disclosure" section (SDS-AREQ12, SDS27)
-    /// replaces the grant-wide lift with per-item unmask grants that have a
-    /// budget of their own. That change belongs here: this is the one place
-    /// that decides whether a response is masked.
+    /// This is the one place the masking decision is made, and it is
+    /// **grant-wide** (operator decision 2026-10-29, adopted by SDS27): a live
+    /// step-up grant lifts masking for the whole response — every item in the
+    /// conversation — for the grant's lifetime, re-masking automatically once
+    /// the grant expires or is revoked (`self.grant` is only `Some` while the
+    /// grant is live; see [`DataAccess::begin_read`]). The lift rides the
+    /// step-up grant: it is never separately budgeted, because a read's charge
+    /// does not depend on whether masking was lifted
+    /// (`specs/Sensitive-Data-Sources.md` § "Display is disclosure").
     pub fn masks(&self) -> bool {
         if !self.human {
             return true;
@@ -704,12 +794,35 @@ impl ContentRead<'_> {
         self.audit(PolicyDecisionOutcome::Deny, reason, &detail).await
     }
 
+    /// Raise a read alert about this read's principal.
+    ///
+    /// The alert sink addresses the deployment owner (tenant zero's owners,
+    /// [`NotificationAlerts`]). A multi-tenant server's caller
+    /// ([`BudgetKey::TenantUser`]) belongs to another organization, and its
+    /// alert names that organization and user, so it never goes to that sink:
+    /// it is written to the server log instead
+    /// (`specs/Sensitive-Data-Sources.md` § "Read budgets on a multi-tenant
+    /// server", "Alerts").
+    fn raise(&self, alert: DataAccessAlert) {
+        if matches!(self.key, BudgetKey::TenantUser { .. }) {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "data_access_alert",
+                org_id = %self.org_id,
+                alert = ?alert,
+                "data-source access alert for a tenant's caller"
+            );
+            return;
+        }
+        self.access.fire(alert);
+    }
+
     async fn refuse_over_budget(&self, refusal: BudgetRefusal) -> ServerError {
         if let Err(error) = self.audit_refusal("read-budget-exhausted", Charge::default()).await {
             return error;
         }
         if self.access.budgets.take_refusal_alert(&self.key, Instant::now()) {
-            self.access.fire(DataAccessAlert::ReadBudgetExhausted {
+            self.raise(DataAccessAlert::ReadBudgetExhausted {
                 principal: self.key.label(),
                 dimension: refusal.dimension.as_str(),
             });
@@ -774,7 +887,7 @@ impl ContentRead<'_> {
         // A burst after a step-up is the user reading on purpose; only an
         // un-elevated burst is worth an alert.
         if admitted.crossed_burst_threshold && self.grant.is_none() {
-            self.access.fire(DataAccessAlert::ReadBurst {
+            self.raise(DataAccessAlert::ReadBurst {
                 principal: self.key.label(),
                 used: admitted.used,
                 budget: self.policy.read_budget,

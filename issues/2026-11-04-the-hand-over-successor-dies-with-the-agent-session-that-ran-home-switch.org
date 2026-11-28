@@ -1,0 +1,49 @@
+#+TITLE: The hand-over successor is a plain child of the activation command, so it dies with the agent session that ran home-switch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agents 10426c5af (code reading, raised by the fleet manager's reviewer of the dotfiles activation change)
+  :area: crates/ah-cli/src/daemon/upgrade.rs (spawn_activation_successor), nix/home-manager-module.nix (activation), crates/ah-proc-contain/src/command_supervisor.rs
+  :related: [[file:2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends.org][2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends]]
+  :END:
+
+* Observed
+
+  =spawn_activation_successor= starts the successor daemon with a plain
+  =std::process::Command::spawn()=: no =setsid=, no double fork, no route out
+  of the caller's process tree. The successor is a child of
+  =ah server activate-installed-version=, which the Home Manager module runs
+  inside =home-switch=.
+
+  On the fleet a manager agent runs =home-switch= from its own shell, so the
+  activation and its successor are inside that agent's supervised command
+  tree (=__ah-supervise-command-tree=, a child subreaper). When the
+  =home-switch= command ends, the subreaper retires every descendant it
+  adopted, the successor included: the host's per-user daemon, which by then
+  serves every session, ends with one agent's tool call. The successor also
+  stays in the caller's terminal session, so a hangup of that terminal
+  reaches it.
+
+  This is the class of the related 2026-11-03 issue, which LU-M2 fixed for
+  daemons that client discovery starts (the session recorder starts them),
+  but not for the hand-over successor, which the activation starts itself.
+
+* Expected
+
+  specs/Live-Upgrades.md § Who starts the runner: a daemon is never a
+  descendant of a viewer, a pane or a session's supervised tree; inside one
+  it is started through the session's runner (OD-6). specs/Auto-Daemonization.md:
+  the daemon is a per-user singleton that outlives the clients that started
+  it. The successor is that daemon.
+
+* Direction
+
+  Start the successor detached (=setsid=, its own session), and inside a
+  supervised agent tree through the route LU-M2 added
+  (=crates/ah-server/src/daemon_spawn_route.rs=), extended to a successor
+  request, or through =systemd-run --user= as the runner start of § Who
+  starts the runner does. A test: run the activation under
+  =__ah-supervise-command-tree= and assert the successor survives the
+  supervised command's end.

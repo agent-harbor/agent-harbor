@@ -53,6 +53,10 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
+#[path = "common/source_chrome.rs"]
+mod source_chrome;
 use failure_log::FailureLog;
 
 #[path = "common/sync_host.rs"]
@@ -84,6 +88,9 @@ impl Device {
             key,
         };
         std::fs::create_dir_all(device.home()).expect("mkdir home");
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::create_dir_all(device.profiles_dir()).expect("mkdir profiles");
         std::fs::create_dir_all(device.root.path().join("run")).expect("mkdir runtime dir");
         std::fs::write(device.key_file(), device.key).expect("write chat history key");
@@ -2052,7 +2059,7 @@ fn e2e_replacing_a_session_clears_the_recorded_email() {
     let all = json!({ "chatgpt": AVERY, "claude": AVERY, "gemini": AVERY, "grok": AVERY });
 
     // import-cookies: the source browser holds a ChatGPT session only.
-    let source = device.home().join(".config/google-chrome/Default");
+    let source = source_chrome::default_profile(&device.home());
     std::fs::create_dir_all(&source).expect("mkdir source chrome");
     ChromiumCookieStore::new(&source)
         .write_cookies(&[cookie(".chatgpt.com", "__Secure-next-auth.session-token")])

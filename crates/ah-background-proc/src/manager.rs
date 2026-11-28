@@ -2628,11 +2628,13 @@ exit 0;
         let elapsed = started.elapsed();
         log.line(format!("startup-budget sweep took {elapsed:?}: {report:?}"));
 
-        let bound = ah_background_proc_startup_budget() + crate::lease::REAP_BUDGET_OVERRUN;
+        let promised = ah_background_proc_startup_budget() + crate::lease::REAP_BUDGET_OVERRUN;
+        let bound = promised + MEASUREMENT_NOISE;
         assert!(
             elapsed <= bound,
             "an `ah` invocation that finds a crashed session's lease must cost at most \
-             {bound:?}; this one cost {elapsed:?}: {report:?} {log}"
+             {promised:?} plus {MEASUREMENT_NOISE:?} of measurement noise; this one cost \
+             {elapsed:?}: {report:?} {log}"
         );
 
         // The tree is dead anyway: the clamp shortens the waiting, never the
@@ -2648,6 +2650,34 @@ exit 0;
             "the next sweep removes the lease of a tree that is now gone: {second:?} {log}"
         );
     }
+
+    /// What a wall-clock measurement of the sweep carries over the bound the
+    /// code promises, on a host that is also running something else.
+    ///
+    /// The promise is about the sweep: the budget plus the one step in flight
+    /// when it expires. The measurement is `Instant::now()` on either side of
+    /// that step, taken on a CI runner executing thousands of other tests, so
+    /// it also carries however long this thread waited to be scheduled back.
+    /// Without an allowance for that the test reports scheduler latency as a
+    /// budget violation: 2026-10-30, `Rust tests | aarch64-darwin`,
+    /// 1.001628709s against a 1s bound -- a 1.6ms overshoot of a budget the
+    /// restricted-`/proc` fix had just brought down from 25.001242198s. What
+    /// this test defends is that order of magnitude; a regression to waiting
+    /// out a grace period is seconds, not milliseconds, and still fails.
+    ///
+    /// 500ms was not enough once the shards began finishing on busy runners.
+    /// The same sweep, in one draw (run 44300242055): **1.752898869s** on
+    /// gpu-server-002-agent-harbor-002 and **2.450898292s** on
+    /// m3-agent-harbor-001, both against the 1.5s this allowance then gave,
+    /// with 21194 and 22142 tests running beside them. Taking the best of
+    /// several samples would not have helped -- the *floor* under sustained
+    /// load is above the old bound on both platforms, which is what those two
+    /// numbers are. So the allowance is 2s, and what it still catches is
+    /// unchanged in kind: the behaviour this test is really about is asserted
+    /// without a clock (the tree is dead, the lease is kept, the next sweep
+    /// removes it), and the regression that produced 25.001242198s fails this
+    /// bound by eight times over.
+    const MEASUREMENT_NOISE: Duration = Duration::from_secs(2);
 
     /// `ah_background_proc::STARTUP_REAP_BUDGET`, named here so the bound the
     /// test asserts is the one `ah` actually uses.

@@ -86,8 +86,8 @@ use tracing::{debug, error, info};
 pub use live_anti_halting::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
     CommandTakeover, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
-    ReportedAgent, agent_shim_incompatibility, env_script_launch, recorded_image_blocker,
-    recorded_image_blocker_in,
+    OpenStallIncident, OpenStallIncidents, ReportedAgent, agent_shim_incompatibility,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
 };
 #[cfg(unix)]
 pub use relay_takeover::{RelayTakeover, find_relay_binary};
@@ -114,6 +114,24 @@ pub struct CommandTraceBridgeConfig {
     /// **denied**, because a shim that asked has such a command in hand.
     /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
     pub exec_policy: Option<RemovalPolicy>,
+    /// Record the commits and pull/merge requests the traced commands create
+    /// as badge attribution events ([`Self::with_badge_attribution`]). When
+    /// unset, a bridge whose Anti-Halting Monitor records session events
+    /// attributes through the same sink.
+    pub badge_attribution: Option<BadgeAttributionSetup>,
+}
+
+/// Where a bridge records badge attribution events
+/// (`specs/Public-Telemetry-Badges.md` § "Command Trace & Ref Observation").
+#[derive(Debug, Clone)]
+pub struct BadgeAttributionSetup {
+    /// The Agent Harbor session the traced commands belong to.
+    pub session_id: String,
+    /// The session's workspace: the project its commits are attributed to.
+    pub workspace_root: Option<PathBuf>,
+    /// Where the attribution events go; the owner records them with the
+    /// session (its `events.ahr`, and the daemon that uploads it).
+    pub events: tokio::sync::mpsc::UnboundedSender<ah_rest_api_contract::SessionEvent>,
 }
 
 impl CommandTraceBridgeConfig {
@@ -125,7 +143,16 @@ impl CommandTraceBridgeConfig {
             anti_halting: None,
             upstream: None,
             exec_policy: None,
+            badge_attribution: None,
         }
+    }
+
+    /// Attribute the commits and pull/merge requests the traced commands
+    /// create, recording the events through `setup`.
+    #[must_use]
+    pub fn with_badge_attribution(mut self, setup: BadgeAttributionSetup) -> Self {
+        self.badge_attribution = Some(setup);
+        self
     }
 
     /// Also relay every trace notification (`CommandStart`, `CommandChunk`,
@@ -186,7 +213,17 @@ pub struct CommandTraceBridge {
 
     /// The live Anti-Halting Monitor, when the bridge runs one.
     anti_halting: Option<LiveAntiHalting>,
+
+    /// Badge attribution jobs still reading Git, awaited at shutdown so a
+    /// command that ended just before the session did is still recorded.
+    badge_jobs: BadgeJobs,
 }
+
+/// The running badge attribution jobs of one bridge.
+type BadgeJobs = Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
+/// How long shutdown waits for badge attribution jobs still reading Git.
+const BADGE_JOBS_SHUTDOWN_GRACE: tokio::time::Duration = tokio::time::Duration::from_secs(10);
 
 impl CommandTraceBridge {
     /// Start the command trace bridge.
@@ -226,6 +263,26 @@ impl CommandTraceBridge {
         let socket_path = config.socket_path.clone();
         let socket_path_for_task = socket_path.clone();
 
+        // Badge attribution records through the configured sink, else
+        // through the monitor's: both are the session's recorded events. The
+        // recorder runs in the session's workspace, which is the project.
+        let badge_attribution = config.badge_attribution.or_else(|| {
+            let (session_id, events) = config.anti_halting.as_ref()?.session_event_sink()?;
+            Some(BadgeAttributionSetup {
+                session_id,
+                workspace_root: std::env::current_dir().ok(),
+                events,
+            })
+        });
+        let badge_jobs = BadgeJobs::default();
+        let badge = badge_attribution.map(|setup| BadgeAttribution {
+            observer: Arc::new(ah_command_trace_server::BadgeAttributionObserver::new(
+                setup.session_id,
+                setup.workspace_root,
+            )),
+            events: setup.events,
+            jobs: Arc::clone(&badge_jobs),
+        });
         let anti_halting = config.anti_halting.and_then(LiveAntiHalting::start);
         let monitor_input = anti_halting.as_ref().map(LiveAntiHalting::input);
         let relay = config
@@ -242,6 +299,7 @@ impl CommandTraceBridge {
                 monitor_input,
                 relay,
                 exec_policy,
+                badge,
                 shutdown_rx,
             )
             .await
@@ -267,6 +325,7 @@ impl CommandTraceBridge {
             task_handle: Some(task_handle),
             socket_path,
             anti_halting,
+            badge_jobs,
         })
     }
 
@@ -300,6 +359,19 @@ impl CommandTraceBridge {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle).await;
         }
 
+        // Commands that ended just before the session did are still being
+        // attributed: let their Git reads finish so their events are sent.
+        let jobs: Vec<_> = std::mem::take(
+            &mut *self.badge_jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if !jobs.is_empty()
+            && tokio::time::timeout(BADGE_JOBS_SHUTDOWN_GRACE, futures::future::join_all(jobs))
+                .await
+                .is_err()
+        {
+            tracing::warn!("badge attribution jobs did not finish before the bridge stopped");
+        }
+
         // Session end for the monitor: every monitored command stops, and
         // each standing stall notification is retracted before this returns.
         if let Some(anti_halting) = self.anti_halting.take() {
@@ -324,6 +396,7 @@ impl CommandTraceBridge {
         monitor_input: Option<LiveAntiHaltingInput>,
         relay: Option<UpstreamRelay>,
         exec_policy: Option<RemovalPolicy>,
+        badge: Option<BadgeAttribution>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let mut server = CommandTraceServer::new(&socket_path);
@@ -337,11 +410,16 @@ impl CommandTraceBridge {
         // Create the event handler that converts protocol requests to SessionEvents
         let event_tx = Arc::new(event_tx);
         let relay = relay.map(Arc::new);
+        let badge = badge.map(Arc::new);
         let handler = move |request: Request| {
             let event_tx = Arc::clone(&event_tx);
             let monitor_input = monitor_input.clone();
             let relay = relay.clone();
+            let badge = badge.clone();
             async move {
+                if let Some(badge) = &badge {
+                    badge.observe(&request);
+                }
                 // The monitor sees the protocol request itself: it needs the
                 // process identity the shim sends as the command id.
                 if let Some(monitor_input) = &monitor_input {
@@ -389,6 +467,38 @@ impl CommandTraceBridge {
 
         // Run the server until shutdown
         server.run(handler, shutdown_rx).await.map_err(|e| anyhow::anyhow!("{}", e))
+    }
+}
+
+/// A bridge's badge attribution: the observer, where its events go, and its
+/// running jobs.
+struct BadgeAttribution {
+    observer: Arc<ah_command_trace_server::BadgeAttributionObserver>,
+    events: tokio::sync::mpsc::UnboundedSender<ah_rest_api_contract::SessionEvent>,
+    jobs: BadgeJobs,
+}
+
+impl BadgeAttribution {
+    /// Feed one trace notification; a qualifying command's end starts its
+    /// Git reads on the blocking pool, never on the handler's task (the shim
+    /// is waiting on this connection).
+    fn observe(&self, request: &Request) {
+        let Some(job) = self.observer.observe(request) else {
+            return;
+        };
+        let events = self.events.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            for event in job.run() {
+                // A closed receiver means the session stopped recording.
+                if events.send(event).is_err() {
+                    debug!("badge attribution event dropped: the session stopped recording");
+                    break;
+                }
+            }
+        });
+        let mut jobs = self.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        jobs.retain(|job| !job.is_finished());
+        jobs.push(handle);
     }
 }
 
@@ -1652,10 +1762,33 @@ mod tests {
             let socket = sockets.path().join("b.sock");
             let (recorded_tx, mut recorded) = mpsc::unbounded_channel::<RecordedSessionEvent>();
             let (event_tx, _) = broadcast::channel(256);
-            // Progress extends a deadline here (up to 100 times).
+            // Progress extends a deadline here (up to 100 times), and the
+            // diagnosis is given time to ask the progress question at all.
+            //
+            // `fast_config`'s 2 s diagnostic budget is what failed this test
+            // on the x86_64-linux shard of run 44948279554 (job
+            // 136998688276), and the bundle it left says so in one line:
+            // `"degradation_reasons": ["the 2000 ms diagnosis budget ran out
+            // at L0 (quick)"]`, beside `"L0 overran its 200ms budget before
+            // this reading was taken (host load)"`. The busy command -- a
+            // shell rewriting 64 KiB in a loop -- was concluded `BusyLoop` at
+            // L0 with confidence 0.5, so a SECOND line was published and the
+            // assertion below read `left: 2, right: 1`. The ladder never
+            // reached L1, where a process executing system calls is read as
+            // progressing and the deadline is extended instead.
+            //
+            // A budget is a cap, not a wait: the stalled `sleep 600` is still
+            // concluded as fast as its levels take, well inside the 40 s
+            // `eventually` below. What 20 s buys is that "no progress
+            // observed" means the engine looked, which is the premise of
+            // every assertion in this test.
             let config = fast_config(evidence.path())
                 .with_max_timeout_extensions(100)
-                .with_extension_increment(Duration::from_millis(500));
+                .with_extension_increment(Duration::from_millis(500))
+                .with_diagnostics(ah_command_trace_server::anti_halting::DiagnosticsConfig {
+                    budget: Duration::from_secs(20),
+                    ..Default::default()
+                });
             let setup = LiveAntiHaltingSetup::new(config, "ses_concurrent")
                 .with_channel(database.channel())
                 .with_session_events(recorded_tx);

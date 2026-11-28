@@ -44,6 +44,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
+
 /// A launch stands up a recorder and (the first time) a daemon. Generous, for
 /// a loaded host; the waits below poll and return as soon as the fact holds.
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -152,30 +155,114 @@ impl Fixture {
     }
 
     fn apply_env(&self, command: &mut Command) {
-        command
-            .env("HOME", self.root.path())
-            .env("AH_HOME", &self.ah_home)
-            .env("AH_CLAUDE_BINARY", self.bin.join("claude"))
-            .env("AH_LOG_FILE", &self.log)
-            .env("RUST_LOG", "ah_cli=debug,ah_tui=debug,ah_server=debug")
-            .env("XDG_RUNTIME_DIR", &self.runtime)
+        for (key, value) in self.environment() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+    }
+
+    /// What every `ah` of this fixture runs with: `Some` is set, `None` is
+    /// removed. One list, so a command run from a shell script in a tmux
+    /// pane gets exactly what a spawned [`Command`] does.
+    fn environment(&self) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+        let set = |path: &Path| Some(path.as_os_str().to_os_string());
+        vec![
+            ("HOME", set(self.root.path())),
+            // The password-database home, which `ah-agents` consults where
+            // `HOME` may have been rewritten for an agent
+            // (`common/scratch_home.rs`). A `--home-isolation host` launch
+            // resolves its home through `ah_core::resolve_real_user_home()`,
+            // which reads the passwd entry and deliberately not `HOME`, then
+            // creates the agent's native session root under it. Setting only
+            // `HOME` left the three host-home cells below writing into
+            // whatever the developer's own passwd home was -- the pollution
+            // that resolver's own comment warns about -- and on a runner
+            // whose account has `/var/empty` for a home they failed before
+            // the agent was spawned: "create native session root
+            // /var/empty/.claude/projects: Operation not permitted", on the
+            // launch's discarded stderr, surfacing only as "the fake agent
+            // never started".
+            ("_AH_TEST_HOME", set(self.root.path())),
+            ("AH_HOME", set(&self.ah_home)),
+            // The build under test, not whatever `ah` the environment names:
+            // `AH_BIN` picks the binary a launch starts as the daemon
+            // (`ah_cli::daemon::identity_executable`), and a run inside a
+            // developer's agent session inherits the installed one, so the
+            // daemon under test was not this build.
+            ("AH_BIN", set(&ah_bin())),
+            ("AH_CLAUDE_BINARY", set(&self.bin.join("claude"))),
+            ("AH_LOG_FILE", set(&self.log)),
+            (
+                "RUST_LOG",
+                Some("ah_cli=debug,ah_tui=debug,ah_server=debug".into()),
+            ),
+            // The cells below read what the agent drew in its pane, and a
+            // shim's diagnostics go to the standard error of the process it is
+            // loaded in -- the agent's, which is the pane. The suite turns
+            // every loaded interpose shim verbose so failures capture full
+            // traces (`scripts/run-test-suite.sh`: `STACKABLE_HOOKS_LOG=1`,
+            // `AGENTHARBORFS_INTERPOSE_LOG=1`, "only read at runtime by loaded
+            // shims"), and twenty lines of `[stackable-hooks] resolved write`
+            // scrolled `AREQ3-TOP-LEFT` off the top of the pane the assertion
+            // compares. Silenced for this fixture as
+            // `live_anti_halting_record.rs` silences it for its byte-for-byte
+            // command comparison.
+            ("STACKABLE_HOOKS_LOG", Some("0".into())),
+            ("AGENTHARBORFS_INTERPOSE_LOG", Some("0".into())),
+            ("XDG_RUNTIME_DIR", set(&self.runtime)),
+            // Workspaces the daemon prepares for this fixture's sessions (a
+            // delivered prompt's resume workspace among them) stay in it.
+            ("XDG_CACHE_HOME", set(&self.root.path().join("cache"))),
+            (
+                "AH_CACHE_HOME",
+                set(&self.root.path().join("cache").join("ah")),
+            ),
             // Repointed rather than removed, for the reasons
             // `session_forks_itself.rs` measured: the suite exports a shared
             // daemon identity, and inheriting it adopts a daemon this fixture
             // does not own.
-            .env("AH_SOCKET_DIR", &self.sockets)
-            .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
-            .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
-            .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
-            .env_remove("AH_SESSION_ID")
-            .env_remove("AH_DETACH_AGENTS")
-            .env_remove("AH_TASK_MANAGER_SOCKET")
-            .env_remove("AH_RECORDINGS_DIR")
-            .env_remove("AH_RECORD_OUT_FILE")
-            .env_remove("AH_REMOTE_SERVER")
-            .env_remove("AH_REST_BASE_URL")
-            .env_remove("AH_API_BASE_URL")
-            .env_remove("IN_AGENT_SHELL");
+            ("AH_SOCKET_DIR", set(&self.sockets)),
+            (
+                "AH_DAEMON_DB_PATH",
+                set(&self.ah_home.join("daemon.sqlite")),
+            ),
+            ("AH_DAEMON_PID_FILE", set(&self.ah_home.join("server.pid"))),
+            (
+                "AH_DAEMON_CONTROL_SOCK",
+                set(&self.ah_home.join("daemon.sock")),
+            ),
+            ("AH_SESSION_ID", None),
+            ("AH_DETACH_AGENTS", None),
+            ("AH_TASK_MANAGER_SOCKET", None),
+            ("AH_RECORDINGS_DIR", None),
+            ("AH_RECORD_OUT_FILE", None),
+            ("AH_REMOTE_SERVER", None),
+            ("AH_REST_BASE_URL", None),
+            ("AH_API_BASE_URL", None),
+            ("IN_AGENT_SHELL", None),
+            // A viewer in a tmux pane must not take this suite's private
+            // server for the user's multiplexer.
+            ("TMUX", None),
+            ("TMUX_PANE", None),
+        ]
+    }
+
+    /// [`Self::environment`] as POSIX shell statements, for a script run in a
+    /// tmux pane (whose shell otherwise inherits the tmux server's
+    /// environment).
+    fn environment_script(&self) -> String {
+        self.environment()
+            .into_iter()
+            .map(|(key, value)| match value {
+                Some(value) => format!(
+                    "export {key}={}\n",
+                    private_tmux::shell_quote(&value.to_string_lossy())
+                ),
+                None => format!("unset {key}\n"),
+            })
+            .collect()
     }
 
     /// The launch flags every cell shares: unsandboxed, in place, no viewer.
@@ -374,6 +461,41 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Run `command` for at most `within`, discarding its output, and kill it if
+/// it outstays that. `true` when it exited on its own.
+///
+/// For the teardown `ah session prompt <id> QUIT` calls, where the answer is
+/// discarded anyway and `Command::output()` is unbounded in two ways: it
+/// waits for the child AND reads its pipes to EOF, so a child that has
+/// already exited still blocks while anything else holds its stdout open.
+/// That is what cost `tmux_areq2_view_first_content_under_1s_private_tmux`
+/// its cell in run 45064123773 (job 137352720854), the first draw of this
+/// promotion whose Linux shard reached this suite at all: the measurement
+/// this test exists for had already been taken -- the viewer painted and the
+/// warm and measured views are both bounded at 30 s -- and the cell was then
+/// lost to `TIMEOUT [ 600.006s]` in the lines after it, with nextest's
+/// capture holding no reason at all because a timeout is not a panic. The
+/// daemon log in that run's artifact shows the daemon idling through it,
+/// one reconcile pass a minute from 23:47:17Z until a SIGTERM at 00:04:47Z.
+fn run_bounded(command: &mut Command, within: Duration) -> bool {
+    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                kill(&mut child);
+                return false;
+            }
+        }
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
@@ -480,9 +602,12 @@ fn follow_through_daemon(session_id: &str, origin: &str, needle: &str) -> String
                     transport,
                     ah_cli::show_execution::PredictionMode::Never,
                     Duration::from_millis(15),
-                    pty_tx,
-                    keystroke_rx,
-                    floor_tx,
+                    ah_cli::session_cmd::SessionViewChannels {
+                        pty_tx,
+                        keystroke_rx,
+                        backlog_floor_tx: floor_tx,
+                        updates_tx: None,
+                    },
                 ),
             )
             .await;
@@ -505,6 +630,213 @@ fn follow_through_daemon(session_id: &str, origin: &str, needle: &str) -> String
     drop(pty_rx);
     drop(follower);
     String::from_utf8_lossy(&seen).into_owned()
+}
+
+/// The key the viewer's footer offers for the Native ⇄ Agent Activity switch
+/// (`<key> Switch to <destination>`), as a tmux key name. Read off the screen
+/// rather than hard-coded, so the test follows the resolved
+/// `keys:toggle-agent-activity-ui` binding (`specs/ah-agent-record.md`
+/// §6.0.2: the affordance "is prefixed with the resolved key hint").
+fn switch_key(screen: &str, destination: &str) -> Option<String> {
+    let label = format!("Switch to {destination}");
+    let line = screen.lines().find(|line| line.contains(&label))?;
+    let before = &line[..line.find(&label)?];
+    let key = before.split_whitespace().last()?;
+    // `Ctrl+X` is `C-x` to tmux; function keys and plain keys are spelled the
+    // same by both.
+    Some(match key.strip_prefix("Ctrl+") {
+        Some(rest) => format!("C-{}", rest.to_lowercase()),
+        None => key.to_string(),
+    })
+}
+
+/// `ah session view <id> --server <daemon>` of a running `ah claude` session
+/// (the fleet's `ai --ah-lite` launch: unsandboxed, in place, no snapshots,
+/// the host home), in a 140x40 terminal of a private tmux server.
+///
+/// `specs/CLI/session.md` § "ah session view": the native viewer's byte
+/// source is the follower, "so live output is inherent". `specs/ah-agent-record.md`
+/// §6.0.2: the Agent Activity view "catches up by reconstructing the timeline
+/// from the recorded session events ..., then follows live", and its footer
+/// names the recorded agent (`<key> Switch to Claude TUI`).
+///
+/// `issues/2026-10-12-session-view-never-paints-follower-output.org`: the
+/// native view drew an empty terminal box under a `New Task` composer and
+/// never painted the session's output, and the Activity view was an empty
+/// `mock-agent session` offering `Switch to Native TUI` (drawn as
+/// `Switch to Na ive TUI`).
+#[test]
+fn session_view_paints_the_terminal_and_catches_up_the_activity_view() {
+    assert!(
+        private_tmux::tmux_available(),
+        "this test drives the viewer in a private tmux server; tmux is required"
+    );
+    let fixture = Fixture::new("view-paints");
+    let mut launch = fixture
+        .launch(&["--fs-snapshots", "disable", "--home-isolation", "host"])
+        .spawn()
+        .expect("spawn ah claude");
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let streaming = read_pty(&origin, &session_id, READY_MARKER, Duration::from_secs(60));
+    let prompt = |text: &str| {
+        fixture
+            .ah(&fixture.elsewhere)
+            .args(["session", "prompt", &session_id, text])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+
+    // Recorded before the viewer opens: the Activity view must catch up to it
+    // from the session's history.
+    const HISTORY: &str = "history-prompt-7d21";
+    let history_delivered = prompt(HISTORY);
+    fixture.wait_for_received(HISTORY, Duration::from_secs(20));
+
+    // The pane's primary screen holds the shell's output when the viewer
+    // takes over the alternate screen; here every cell of it is
+    // `SHELL_GLYPH`, so any cell the Activity view (on the primary screen)
+    // leaves undrawn after the switch shows up as one.
+    const SHELL_GLYPH: char = '¤';
+    let shell_line = SHELL_GLYPH.to_string().repeat(139);
+    let script = format!(
+        "{env}cd {cwd}\nfor _ in $(seq 40); do echo '{shell_line}'; done\n\
+         exec {ah} session view {id} --server {origin}\n",
+        env = fixture.environment_script(),
+        cwd = private_tmux::shell_quote(&fixture.elsewhere.display().to_string()),
+        ah = private_tmux::shell_quote(&ah_bin().display().to_string()),
+        id = private_tmux::shell_quote(&session_id),
+        origin = private_tmux::shell_quote(&origin),
+    );
+    let tmux = private_tmux::PrivateTmux::start(
+        &fixture.root.path().join("tmux"),
+        "view",
+        &script,
+        140,
+        40,
+    );
+    let wait = |done: &dyn Fn(&str) -> bool| tmux.wait_until(Duration::from_secs(60), |_| {}, done);
+
+    // (a) The native view paints the session's terminal and follows it: a
+    // line typed into it reaches the agent, whose answer is painted. Typed
+    // keys record no session event, so the Activity view sees only the two
+    // prompts. (Two on purpose: measured with a plain `curl` of `/events`, a
+    // session's third and later prompts are recorded in its history but not
+    // broadcast live.)
+    let last_marker = format!("{READY_MARKER} 39");
+    let native_painted = wait(&|screen: &str| screen.contains(&last_marker));
+    const TYPED: &str = "typed-in-view-3b8e";
+    tmux.type_text(TYPED);
+    tmux.keys(&["Enter"]);
+    let native_followed = wait(&|screen: &str| screen.contains(&format!("agent-got:{TYPED}")));
+
+    // (b) The switch shows the Agent Activity view, caught up from history.
+    let to_activity = switch_key(
+        native_followed.as_ref().unwrap_or_else(|screen| screen),
+        "AH TUI",
+    );
+    if let Some(key) = &to_activity {
+        tmux.keys(&[key]);
+    }
+    let activity_caught_up =
+        wait(&|screen: &str| screen.contains("Agent Activity") && screen.contains(HISTORY));
+    // ... and follows events recorded while it is shown.
+    const LIVE_EVENT: &str = "activity-live-c4a9";
+    let event_delivered = prompt(LIVE_EVENT);
+    let activity_followed = wait(&|screen: &str| screen.contains(LIVE_EVENT));
+    let activity_screen = activity_followed.clone().unwrap_or_else(|screen| screen);
+
+    // (d) Switching back shows the terminal, which kept following while
+    // hidden.
+    let to_native = switch_key(&activity_screen, "Claude TUI");
+    if let Some(key) = &to_native {
+        tmux.keys(&[key]);
+    }
+    let native_again = wait(&|screen: &str| {
+        screen.contains(&format!("agent-got:{LIVE_EVENT}")) && screen.contains("Switch to AH TUI")
+    });
+
+    drop(tmux);
+    let _ = prompt("QUIT");
+    kill(&mut launch);
+    fixture.stop_daemon();
+
+    assert!(
+        streaming.contains(READY_MARKER),
+        "precondition: the daemon must stream the session's terminal; got {streaming:?}; \
+         log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        history_delivered && event_delivered,
+        "precondition: `ah session prompt` must deliver (history {history_delivered}, \
+         activity {event_delivered}); log: {}",
+        fixture.log_ref()
+    );
+    let native_painted = native_painted.unwrap_or_else(|screen| {
+        panic!(
+            "(a) the native view must paint the session's terminal output ({last_marker:?}); \
+             screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    assert!(
+        !native_painted.contains("New Task"),
+        "(a) the native view of a live session shows its terminal, not a task composer; \
+         screen:\n{native_painted}"
+    );
+    native_followed.unwrap_or_else(|screen| {
+        panic!(
+            "(a) the native view must follow output the session prints after it opened; \
+             screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    let to_activity = to_activity.expect("(b) the native footer must offer `Switch to AH TUI`");
+    let activity = activity_caught_up.unwrap_or_else(|screen| {
+        panic!(
+            "(b) after {to_activity} the Agent Activity view must show the session's recorded \
+             events ({HISTORY:?}); screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    activity_followed.unwrap_or_else(|screen| {
+        panic!(
+            "(b) the Agent Activity view must follow events recorded after it opened \
+             ({LIVE_EVENT:?}); screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    // (c) The Activity view names the session's agent, in its title and in
+    // the footer's switch affordance (every glyph of it drawn).
+    let title = activity
+        .lines()
+        .find(|line| line.contains("Agent Activity"))
+        .unwrap_or_default();
+    assert!(
+        title.contains("Claude") && !activity.contains("mock-agent session"),
+        "(c) the Agent Activity title must name the session's agent; title line: {title:?}"
+    );
+    assert!(
+        activity_screen.contains("Switch to Claude TUI")
+            && !activity_screen.contains("Switch to Native TUI"),
+        "(c) the Agent Activity footer must offer `Switch to Claude TUI`; screen:\n\
+         {activity_screen}"
+    );
+    assert!(
+        !activity_screen.contains(SHELL_GLYPH),
+        "(c) the switch must draw the whole Agent Activity frame: cells showing the primary \
+         screen's old content ({SHELL_GLYPH:?}) were left undrawn; screen:\n{activity_screen}"
+    );
+    to_native.expect("(d) the Activity footer must offer the switch back");
+    native_again.unwrap_or_else(|screen| {
+        panic!(
+            "(d) switching back must show the terminal, followed while hidden \
+             (agent-got:{LIVE_EVENT}); screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
 }
 
 /// A session launched in the foreground of a terminal (`ah claude`, no
@@ -618,20 +950,19 @@ fn a_foreground_launch_is_streamed_attached_typed_into_and_viewed() {
         "`ah session view` in a terminal that reports 0x0 must not panic; transcript: \
          {unsized_view:?}"
     );
-    // What the viewer then PAINTS is not asserted here: measured over a plain
-    // recorder session socket too — no daemon, no WebSocket — it draws its
-    // first frame and never repaints with follower output, which is a viewer
-    // defect independent of this channel
-    // (`issues/2026-10-12-session-view-never-paints-follower-output.org`).
+    // The viewer is open when its footer offers the switch (a live terminal
+    // has no `Terminal (WxH)` frame). What it then PAINTS, and its Agent
+    // Activity view, are
+    // `session_view_paints_the_terminal_and_catches_up_the_activity_view`.
     assert!(
-        view.contains("Terminal (") && !view.contains("cannot view session"),
+        view.contains("Switch to AH TUI") && !view.contains("cannot view session"),
         "`ah session view` must open its viewer over the session; transcript: {view:?}; \
          log: {}",
         fixture.log_ref()
     );
     assert!(
         unreachable_view.contains("cannot view session")
-            && !unreachable_view.contains("Terminal ("),
+            && !unreachable_view.contains("Switch to AH TUI"),
         "`ah session view` of a session it cannot reach must fail with a reason instead of \
          opening an empty viewer; transcript: {unreachable_view:?}"
     );
@@ -671,11 +1002,13 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
         Duration::from_secs(15),
     );
 
-    // End the agent through the same route, then the daemon.
-    let _ = fixture
-        .ah(&fixture.work)
-        .args(["session", "prompt", &session_id, "QUIT"])
-        .output();
+    // End the agent through the same route, then the daemon. Bounded: the
+    // `wait_for_received` below is this step's real assertion, and an
+    // unbounded wait here reports a bare nextest timeout instead of it.
+    run_bounded(
+        fixture.ah(&fixture.work).args(["session", "prompt", &session_id, "QUIT"]),
+        Duration::from_secs(30),
+    );
     fixture.wait_for_received("QUIT", Duration::from_secs(10));
     // The detached child settles its session (row, report) after the agent
     // exits and removes its run's owner marker last; stopping before that
@@ -863,7 +1196,10 @@ time.sleep(8)
         Duration::from_secs(15),
     );
 
-    let _ = fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]).output();
+    run_bounded(
+        fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]),
+        Duration::from_secs(30),
+    );
     fixture.wait_for_received("QUIT", Duration::from_secs(10));
     std::thread::sleep(Duration::from_secs(2));
     fixture.stop_daemon();
@@ -912,5 +1248,471 @@ time.sleep(8)
     assert!(
         !terminal.contains(SPOOFED),
         "nothing A sent may appear in B's terminal; got {terminal:?}"
+    );
+}
+
+// ── TMUX-AREQ2 / TMUX-AREQ3 (`specs/Terminal-Multiplexers/tmux.md`): the
+// tmux "AH view" button's `ah session view` ─────────────────────────────────
+
+/// What [`write_drawing_agent`]'s agent draws, row by row (1-based), as a
+/// terminal of at least 60 columns shows it. Absolute and relative cursor
+/// moves, an erase, and a line whose end is drawn by moving back over it.
+const DRAWN_ROWS: &[(usize, &str)] = &[
+    (1, "AREQ3-TOP-LEFT"),
+    (3, "         ABS-3-10"),
+    (5, "   REL-DOWN2-LEFT"),
+    (8, "erase-   xy"),
+    (
+        10,
+        "0123456789012345678901234567890123456789012345678901234567",
+    ),
+];
+
+impl Fixture {
+    /// Replace the agent with one that draws [`DRAWN_ROWS`] once, through
+    /// absolute and relative cursor motion, then sits idle (no output), as
+    /// a session waiting for its user does.
+    fn write_drawing_agent(&self) {
+        let path = self.bin.join("claude");
+        ah_test_process_tree::write_executable(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+                 printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
+                 ( sleep 150; kill $$ 2>/dev/null ) &\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf 'AREQ3-TOP-LEFT'\n\
+                 printf '\\033[3;10HABS-3-10'\n\
+                 printf '\\033[2B\\033[14DREL-DOWN2-LEFT'\n\
+                 printf '\\033[8;1Herase-me-xy\\033[3D\\033[1K\\033[8;1Herase-'\n\
+                 printf '\\033[10;1H0123456789012345678901234567890123456789'\n\
+                 printf '\\033[10;41H01234567890123456\\033[10;58H7'\n\
+                 printf '\\033[12;1H'\n\
+                 exec sleep 140\n",
+                ids = self.session_ids.display(),
+            ),
+        )
+        .expect("write the drawing agent");
+    }
+
+    /// Replace the agent with a long-running session's: about 4 MB of
+    /// full-screen redraws (absolute cursor addressing, colour, the cursor
+    /// hidden and shown, as Claude Code draws), then the usual marker lines
+    /// and input loop. The moment index of such a recording is what kept the
+    /// view from opening for seconds (2026-11-05).
+    /// Its watchdog is longer than the other agents': on a loaded host,
+    /// printing 4 MB through the recorder and the test's waits after it can
+    /// outlast 150 s, and a view of a session that already ended shows
+    /// nothing.
+    fn write_long_session_agent(&self) {
+        let path = self.bin.join("claude");
+        ah_test_process_tree::write_executable(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+                 ( sleep 600; kill $$ 2>/dev/null ) &\n\
+                 awk 'BEGIN {{ for (f = 0; f < 1700; f++) {{ printf \"\\033[?25l\\033[H\"; \
+                 for (r = 1; r <= 40; r++) printf \"\\033[%d;1H\\033[2K\\033[38;5;%dm| frame %06d row %02d working on the task\\033[0m\", r, (f + r) % 256, f, r; \
+                 printf \"\\033[?25h\" }} }}'\n\
+                 printf '\\033[2J\\033[H'\n\
+                 printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
+                 i=0; while [ $i -lt 40 ]; do printf '%s %s\\n' {marker} $i; i=$((i+1)); done\n\
+                 while IFS= read -r line; do\n\
+                 [ \"$line\" = QUIT ] && exit 0\n\
+                 done\n",
+                ids = self.session_ids.display(),
+                marker = READY_MARKER,
+            ),
+        )
+        .expect("write the long-session agent");
+    }
+
+    /// Wait (bounded) for `session_id`'s recorder to exit, by the pid its
+    /// `recorder-process.json` records. A recorder stopped by closing its
+    /// pane reports the session's end on its way out and may start a daemon
+    /// to do so; stopping the daemon before it is gone leaks that one.
+    fn wait_for_recorder_exit(&self, session_id: &str) {
+        let record = self.ah_home.join("recordings").join(session_id).join("recorder-process.json");
+        let Some(pid) = std::fs::read_to_string(&record)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|json| json.get("pid").and_then(serde_json::Value::as_i64))
+        else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline
+            && Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A pane script running `ah session view` of `session_id` at `origin`.
+    fn view_script(&self, session_id: &str, origin: &str) -> String {
+        format!(
+            "{env}cd {cwd}\nexec {ah} session view {id} --server {origin}\n",
+            env = self.environment_script(),
+            cwd = private_tmux::shell_quote(&self.elsewhere.display().to_string()),
+            ah = private_tmux::shell_quote(&ah_bin().display().to_string()),
+            id = private_tmux::shell_quote(session_id),
+            origin = private_tmux::shell_quote(origin),
+        )
+    }
+}
+
+/// The screen's first `rows` lines, right-trimmed.
+fn top_rows(screen: &str, rows: usize) -> Vec<String> {
+    let mut lines: Vec<String> =
+        screen.lines().take(rows).map(|line| line.trim_end().to_string()).collect();
+    lines.resize(rows, String::new());
+    lines
+}
+
+/// Poll `tmux`'s screen every 25 ms until `done` holds or `timeout` passes;
+/// the time it took and the screen.
+fn time_until(
+    tmux: &private_tmux::PrivateTmux,
+    started: Instant,
+    timeout: Duration,
+    done: impl Fn(&str) -> bool,
+) -> Result<(Duration, String), String> {
+    loop {
+        let screen = tmux.screen();
+        if done(&screen) {
+            return Ok((started.elapsed(), screen));
+        }
+        if started.elapsed() > timeout {
+            return Err(screen);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A minimal REST + terminal-WebSocket stand-in for a daemon: the terminal
+/// stream paints `screen` on an 80x24 grid at once, and the moment index is
+/// answered only after `moments_delay`. Records when the moment index was
+/// asked for and answered.
+struct StubServer {
+    origin: String,
+    moments_answered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    moments_asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl StubServer {
+    fn start(session_id: &str, screen: &'static [u8], moments_delay: Duration) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("stub runtime");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("bind the stub");
+        let origin = format!("http://{}", listener.local_addr().expect("stub address"));
+        let moments_answered = Arc::new(AtomicBool::new(false));
+        let moments_asked = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (answered, asked, log) = (
+            moments_answered.clone(),
+            moments_asked.clone(),
+            requests.clone(),
+        );
+        let session_id = session_id.to_string();
+        runtime.spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let (answered, asked, log, session_id) =
+                    (answered.clone(), asked.clone(), log.clone(), session_id.clone());
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2048];
+                    let Ok(n) = stream.peek(&mut head).await else { return };
+                    let request_line = String::from_utf8_lossy(&head[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    log.lock().unwrap().push(request_line.clone());
+                    let path = request_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    if path.contains("/terminal") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        use futures_util::SinkExt;
+                        use tokio_tungstenite::tungstenite::Message;
+                        let frames = [
+                            ah_core::task_manager_wire::TaskManagerMessage::PtyResize((80, 24)),
+                            ah_core::task_manager_wire::TaskManagerMessage::PtyData(screen.to_vec()),
+                        ];
+                        for frame in frames {
+                            let bytes = frame.to_length_prefixed_bytes();
+                            if ws.send(Message::Binary(bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                        // Keep the stream open, quiet, as an idle session's.
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        return;
+                    }
+                    // Consume the request (heads only; no body is expected).
+                    let mut buf = vec![0u8; n];
+                    let _ = stream.read_exact(&mut buf).await;
+                    let (status, body) = if path.ends_with("/healthz") || path.ends_with("/readyz") {
+                        ("200 OK", r#"{"status":"ok"}"#.to_string())
+                    } else if path.contains("/recording/moments") {
+                        asked.store(true, Ordering::SeqCst);
+                        tokio::time::sleep(moments_delay).await;
+                        answered.store(true, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"sessionId":"{session_id}","initialCols":80,"initialRows":24,"totalBytes":0,"moments":[]}}"#
+                            ),
+                        )
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"type":"about:blank","title":"Not Found","status":404,"detail":"stub"}"#
+                                .to_string(),
+                        )
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Self {
+            origin,
+            moments_answered,
+            moments_asked,
+            requests,
+            _runtime: runtime,
+        }
+    }
+}
+
+/// TMUX-AREQ2: the view does not wait for the moment index. Against a
+/// server that holds its `recording/moments` answer for 5 s, `ah session
+/// view` opens the terminal stream and paints its first frame while that
+/// answer is still pending. (It used to fetch the index first and show only
+/// its footer until the server answered: 3-7 s for a long session,
+/// 2026-11-05.)
+#[test]
+fn tmux_areq2_view_paints_before_moments() {
+    assert!(
+        private_tmux::tmux_available(),
+        "this test drives the viewer in a private tmux server; tmux is required"
+    );
+    const MARKER: &str = "AREQ2-STUB-SCREEN";
+    let fixture = Fixture::new("areq2-before-moments");
+    let session_id = "0e2a6c51-3f1d-4c9e-9a37-5d1b0c2f7e11";
+    let stub = StubServer::start(
+        session_id,
+        b"\x1b[2J\x1b[HAREQ2-STUB-SCREEN",
+        Duration::from_secs(5),
+    );
+    let tmux = private_tmux::PrivateTmux::start(
+        &fixture.root.path().join("tmux"),
+        "areq2b",
+        &fixture.view_script(session_id, &stub.origin),
+        100,
+        30,
+    );
+    let painted = time_until(&tmux, Instant::now(), Duration::from_secs(15), |screen| {
+        screen.contains(MARKER)
+    });
+    let answered_when_painted = stub.moments_answered.load(std::sync::atomic::Ordering::SeqCst);
+    let asked = stub.moments_asked.load(std::sync::atomic::Ordering::SeqCst);
+    drop(tmux);
+    let requests = stub.requests.lock().unwrap().clone();
+    let (took, _) = painted.unwrap_or_else(|screen| {
+        panic!(
+            "the view must paint the terminal stream's first frame ({MARKER}); screen:\n{screen}\n\
+             requests: {requests:#?}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    assert!(
+        !answered_when_painted,
+        "the first frame must be painted before the moment index is answered (painted after \
+         {took:?}; the index was asked for: {asked}); requests: {requests:#?}"
+    );
+}
+
+/// TMUX-AREQ2 end to end: from launch, `ah session view` of a running
+/// session shows the session's terminal within a second.
+#[test]
+fn tmux_areq2_view_first_content_under_1s_private_tmux() {
+    assert!(
+        private_tmux::tmux_available(),
+        "this test drives the viewer in a private tmux server; tmux is required"
+    );
+    let fixture = Fixture::new("areq2-first-content");
+    fixture.write_long_session_agent();
+    let mut launch = fixture
+        .launch(&["--fs-snapshots", "disable", "--home-isolation", "host"])
+        .spawn()
+        .expect("spawn ah claude");
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let last_marker = format!("{READY_MARKER} 39");
+    let streaming = read_pty(&origin, &session_id, &last_marker, Duration::from_secs(60));
+
+    // Warm: one view, so the measured one pays for no first-run setup
+    // (binary page-in, the daemon's first attach).
+    let script = fixture.view_script(&session_id, &origin);
+    let tmux_dir = fixture.root.path().join("tmux");
+    {
+        let warm = private_tmux::PrivateTmux::start(&tmux_dir, "areq2w", &script, 120, 40);
+        let _ = time_until(&warm, Instant::now(), Duration::from_secs(30), |screen| {
+            screen.contains(&last_marker)
+        });
+    }
+    let started = Instant::now();
+    let tmux = private_tmux::PrivateTmux::start(&tmux_dir, "areq2f", &script, 120, 40);
+    let first = time_until(&tmux, started, Duration::from_secs(30), |screen| {
+        screen.contains(&last_marker)
+    });
+    drop(tmux);
+
+    // The verdict is read here, BEFORE the teardown, because the teardown is
+    // where this cell was lost in run 45064123773: everything this test
+    // measures was already measured, and the timeout came out of the lines
+    // below. A panic says what went wrong; `TIMEOUT [ 600.006s]` says
+    // nothing. The teardown is bounded too (see `run_bounded`), so a daemon
+    // that will not go quietly costs a message rather than the cell.
+    assert!(
+        streaming.contains(&last_marker),
+        "precondition: the daemon must stream the session's terminal; log: {}",
+        fixture.log_ref()
+    );
+    let (took, _) = first.unwrap_or_else(|screen| {
+        panic!(
+            "the view must show the session's terminal ({last_marker}); screen:\n{screen}\n\
+             log: {}",
+            fixture.log_ref()
+        )
+    });
+    std::fs::write(
+        fixture.log.with_extension("timing"),
+        format!("first content after {took:?}\n"),
+    )
+    .ok();
+    let under_a_second = took < Duration::from_secs(1);
+
+    let quit = run_bounded(
+        fixture.ah(&fixture.elsewhere).args(["session", "prompt", &session_id, "QUIT"]),
+        Duration::from_secs(30),
+    );
+    kill(&mut launch);
+    fixture.stop_daemon();
+
+    assert!(
+        under_a_second,
+        "the view's first content took {took:?}; log: {}",
+        fixture.log_ref()
+    );
+    assert!(
+        quit,
+        "the teardown's `session prompt QUIT` did not return within 30 s; log: {}",
+        fixture.log_ref()
+    );
+}
+
+/// TMUX-AREQ3 end to end: the view of an idle session shows what the
+/// agent's own pane shows. An agent draws one frame with absolute and
+/// relative cursor moves and an erase, then sits idle; `ah session view` of
+/// it, opened afterwards, shows the same text over the session's grid. (It
+/// showed a scrambled byte tail, or for an idle session nothing, on a fixed
+/// 120-column grid, 2026-11-05.)
+#[test]
+fn tmux_areq3_view_matches_pane_private_tmux() {
+    assert!(
+        private_tmux::tmux_available(),
+        "this test drives the viewer in a private tmux server; tmux is required"
+    );
+    let fixture = Fixture::new("areq3-matches-pane");
+    fixture.write_drawing_agent();
+    let tmux_dir = fixture.root.path().join("tmux");
+    // The agent's own pane: the recorder with its viewer, as a person runs it.
+    let agent_script = format!(
+        "{env}cd {work}\nexec {ah} claude --no-sandbox --working-copy in-place --fs-snapshots \
+         disable --home-isolation host --cwd {work}\n",
+        env = fixture.environment_script(),
+        work = private_tmux::shell_quote(&fixture.work.display().to_string()),
+        ah = private_tmux::shell_quote(&ah_bin().display().to_string()),
+    );
+    let agent_pane = private_tmux::PrivateTmux::start(&tmux_dir, "areq3a", &agent_script, 100, 30);
+    let session_id = fixture.wait_for_session_id();
+    let origin = fixture.rest_origin();
+    let drawn = |screen: &str| DRAWN_ROWS.iter().all(|(_, text)| screen.contains(text.trim()));
+    let agent_screen = agent_pane.wait_until(Duration::from_secs(60), |_| {}, drawn);
+    // The agent is idle from here on.
+    std::thread::sleep(Duration::from_secs(2));
+    let agent_screen = agent_screen.map(|_| agent_pane.screen());
+
+    let view = private_tmux::PrivateTmux::start(
+        &tmux_dir,
+        "areq3v",
+        &fixture.view_script(&session_id, &origin),
+        100,
+        30,
+    );
+    let view_screen = view.wait_until(Duration::from_secs(30), |_| {}, drawn);
+    drop(view);
+    drop(agent_pane);
+    fixture.wait_for_recorder_exit(&session_id);
+    fixture.stop_daemon();
+
+    let agent_screen = agent_screen.unwrap_or_else(|screen| {
+        panic!(
+            "precondition: the agent's pane must show its frame; screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    let view_screen = view_screen.unwrap_or_else(|screen| {
+        panic!(
+            "the view must show the agent's frame; screen:\n{screen}\nlog: {}",
+            fixture.log_ref()
+        )
+    });
+    // The rows the agent drew on (its grid holds them all; the panes' own
+    // chrome is below them).
+    let rows = DRAWN_ROWS.iter().map(|(row, _)| *row).max().unwrap_or(0) + 2;
+    let expected: Vec<String> = {
+        let mut lines = vec![String::new(); rows];
+        for (row, text) in DRAWN_ROWS {
+            lines[row - 1] = text.to_string();
+        }
+        lines
+    };
+    assert_eq!(
+        top_rows(&agent_screen, rows),
+        expected,
+        "precondition: the agent's pane shows what it drew; pane:\n{agent_screen}"
+    );
+    assert_eq!(
+        top_rows(&view_screen, rows),
+        top_rows(&agent_screen, rows),
+        "the view must show the agent pane's text over the session's grid;\nview:\n{view_screen}\n\
+         agent pane:\n{agent_screen}\nlog: {}",
+        fixture.log_ref()
     );
 }

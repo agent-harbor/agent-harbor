@@ -216,15 +216,22 @@ fn recorder_metadata_args_from_env(env_vars: &[(String, String)]) -> Vec<String>
     args
 }
 
-fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
-    let metadata_args = recorder_metadata_args_from_env(env_vars);
-    if metadata_args.is_empty() {
+/// Splice `extra` into the **outer** `ah agent record` portion of a recorded
+/// launch, before the `--` that introduces the inner agent command.
+///
+/// A no-op when there is no separator, which is a launch that is not being
+/// recorded: there is no outer recorder to tell.
+fn insert_outer_recorder_args(args: &mut Vec<String>, extra: Vec<String>) {
+    if extra.is_empty() {
         return;
     }
-
     if let Some(separator) = args.iter().position(|arg| arg == "--") {
-        args.splice(separator..separator, metadata_args);
+        args.splice(separator..separator, extra);
     }
+}
+
+fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
+    insert_outer_recorder_args(args, recorder_metadata_args_from_env(env_vars));
 }
 
 /// Native-session location overrides that the outer recorder must see as
@@ -862,6 +869,16 @@ impl AgentExecutor {
             }
         }
 
+        // Extensions (`--with`): handed to the launched agent verbatim, so the
+        // launch resolves them in its own configuration: a connector or
+        // department preset expands to its `depends_on` stack, an unknown name
+        // fails closed before the agent starts, and a per-task
+        // `name:key=value` option override reaches the Extension.
+        for selection in params.with_extensions() {
+            agent_args.push("--with".to_string());
+            agent_args.push(selection.clone());
+        }
+
         // Add advanced launch options that are actually supported by the CLI
 
         // Web search capability
@@ -918,6 +935,25 @@ impl AgentExecutor {
                 agent_args.push("--llm-api".to_string());
                 agent_args.push(llm_provider.to_string());
             }
+        }
+
+        // HD-AREQ2: tell the RECORDER, not only the agent, that this launch
+        // is unattended.
+        //
+        // `--non-interactive` above goes to the inner `ah agent start` and
+        // configures the agent. The recorder needs the same fact for a
+        // different decision — whether a `turn_ended` silence is a halt
+        // (`specs/Halt-Discovery.md` § "Session silence detection": "a halt
+        // only in an unattended session") — and nothing else in a REST,
+        // fleet or `ah task` launch gives it to the recorder:
+        // `--task-prompt` is set only by the direct launchers, and the
+        // CI-environment fallback does not fire on a fleet host.
+        //
+        // A flag of its own rather than the recorder's own
+        // `--non-interactive`: that one also drives the PTY child's
+        // environment, and this must change nothing but the silence rule.
+        if params.record() && non_interactive_requested {
+            insert_outer_recorder_args(&mut agent_args, vec!["--unattended-launch".to_string()]);
         }
 
         // Environment variables (passed via --agent-flags as KEY=VALUE)
@@ -1464,7 +1500,7 @@ mod tests {
         impl Drop for FixtureStop {
             fn drop(&mut self) {
                 let _ = std::fs::write(self.0.join("stop"), b"stop");
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 while self.0.join("ready").exists()
                     && !self.0.join("exited").exists()
                     && std::time::Instant::now() < deadline
@@ -1558,7 +1594,21 @@ else:
                 true,
             )
             .await?;
-        let readiness = tokio::time::timeout(Duration::from_secs(5), async {
+        // The waits in this fixture bound "did it happen at all", not how
+        // fast it happened. Getting to `ready` starts two python
+        // interpreters, forks between them, binds a socket and writes three
+        // files; retiring the tree then signals and joins. On the
+        // x86_64-linux shard of 0e65b8fd1b the `cancel-live` and
+        // `late-output` modes both failed on this readiness wait -- `Error:
+        // deadline has elapsed` at 5.276 s and 5.575 s -- on a runner that
+        // finished the same 22142 tests in 1373 s where a quiet one takes
+        // 678 s. No assertion below reads a clock: each one reads what was
+        // observed, so a generous bound costs nothing whenever the fixture
+        // does start, and still ends a run where it never will. Each one is
+        // also kept well inside nextest's own 60 s kill, so a fixture that
+        // never arrives fails here, with the log's path, instead of being
+        // terminated mid-wait with nothing to read.
+        let readiness = tokio::time::timeout(Duration::from_secs(30), async {
             while !log_dir.join("root-exited").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1573,7 +1623,7 @@ else:
             .and_then(|port| port.as_ref().ok())
             .is_some_and(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok());
         let expected_phase = if mode == "cancel-live" { 1 } else { 2 };
-        let owner_phase = tokio::time::timeout(Duration::from_secs(1), async {
+        let owner_phase = tokio::time::timeout(Duration::from_secs(10), async {
             while handle.phase() != expected_phase {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -1590,7 +1640,7 @@ else:
         if mode == "late-output" {
             std::fs::write(log_dir.join("finish"), b"finish")?;
         }
-        let outcome = tokio::time::timeout(Duration::from_secs(7), &mut handle).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(20), &mut handle).await;
         let still_listening = readiness
             .as_ref()
             .ok()
@@ -2100,6 +2150,158 @@ else:
         );
     }
 
+    /// `ah task create --with <connector>` reaches the launched agent command:
+    /// each selection becomes a `--with <selection>` pair on the launcher, in
+    /// order, with any per-task `:key=value` option suffix intact. Without a
+    /// selection the command carries no `--with` at all.
+    #[test]
+    #[serial_test::serial(env)]
+    fn task_with_extensions_become_with_flags_on_the_launched_agent() {
+        use crate::task_manager::TaskLaunchParams;
+        use ah_domain_types::{
+            AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild, AgentUiStyle,
+            OutputFormat,
+        };
+
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let build = |selections: Option<Vec<String>>| {
+            let mut builder = TaskLaunchParams::builder()
+                .repository("https://github.com/test/repo".to_string())
+                .branch("main".to_string())
+                .working_copy_mode(WorkingCopyMode::InPlace)
+                .description("reconcile the ledger".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Codex,
+                        version: "latest".to_string(),
+                    },
+                    model: "gpt-5-codex".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                }])
+                .agent_type(AgentSoftware::Codex)
+                .task_id("test-task-id".to_string())
+                .record(false)
+                .output_config(AgentOutputConfig {
+                    output_format: OutputFormat::Text,
+                    agent_ui_style: AgentUiStyle::Native,
+                    non_interactive: false,
+                });
+            if let Some(selections) = selections {
+                builder = builder.with_extensions(selections);
+            }
+            builder.build().expect("params build")
+        };
+        let command_for = |params: &TaskLaunchParams| {
+            let model = params.models()[0].clone();
+            executor
+                .get_agent_command_with_options(
+                    params,
+                    &model,
+                    AgentCommandContext {
+                        session_id: "sess",
+                        cwd: Some(temp.path()),
+                        snapshot_id: None,
+                        task_manager_socket_path: None,
+                        session_socket_path: None,
+                    },
+                )
+                .expect("command args")
+        };
+
+        let none = build(None);
+        assert!(none.with_extensions().is_empty());
+        assert!(!command_for(&none).iter().any(|arg| arg == "--with"));
+
+        let some = build(Some(vec![
+            "finance-suite".to_string(),
+            "stripe-finance:access_mode=read-only".to_string(),
+        ]));
+        assert_eq!(
+            some.with_extensions(),
+            ["finance-suite", "stripe-finance:access_mode=read-only"]
+        );
+        let args = command_for(&some);
+        let pairs: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--with")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            pairs,
+            ["finance-suite", "stripe-finance:access_mode=read-only"],
+            "{args:?}"
+        );
+
+        // The selections survive the daemon control-plane's JSON hop, and a
+        // payload from before the field existed still deserializes.
+        let round_trip: TaskLaunchParams =
+            serde_json::from_str(&serde_json::to_string(&some).unwrap()).unwrap();
+        assert_eq!(round_trip.with_extensions(), some.with_extensions());
+        let mut legacy: serde_json::Value = serde_json::to_value(&none).unwrap();
+        legacy.as_object_mut().unwrap().remove("with_extensions");
+        let legacy: TaskLaunchParams = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.with_extensions().is_empty());
+    }
+
+    /// Muse campaign M4: with `ah muse` in place, `has_direct_launcher()` is
+    /// true for Muse, so a daemon/TUI launch runs `ah muse …` rather than the
+    /// generic `ah agent start --agent muse`.
+    #[test]
+    #[serial_test::serial(env)]
+    fn muse_launcher_command_uses_direct_launcher_shape() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "muse",
+                "muse-invented-model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                false,
+                false,
+                Some("/tmp/task-manager.sock"),
+                None,
+                true,
+            )
+            .expect("command args");
+
+        assert_eq!(args.get(1).map(String::as_str), Some("muse"), "{args:?}");
+        assert!(
+            !args.windows(4).any(|w| w == ["agent", "start", "--agent", "muse"]),
+            "muse must use the direct launcher path, got args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--model", "muse-invented-model"]),
+            "the muse launcher should receive the selected model, got args={args:?}"
+        );
+    }
+
     #[test]
     #[serial_test::serial(env)]
     fn grok_launcher_command_uses_direct_launcher_shape() {
@@ -2288,6 +2490,127 @@ else:
         assert!(
             !inner.windows(4).any(|w| w == ["agent", "start", "--agent", "grok"]),
             "recorded grok launcher must not fall back to ah agent start, got args={args:?}"
+        );
+    }
+
+    /// Where `--non-interactive` lands in a recorded launch, and therefore
+    /// whether the **recorder** knows the session is unattended.
+    ///
+    /// Settles a disagreement rather than restating the code: HD-AREQ2's
+    /// `turn_ended` rule is "a halt only in an unattended session", and the
+    /// recorder decides that from its own `RecordArgs`. A flag that lands
+    /// after the `--` configures the inner `ah agent start` and is invisible
+    /// to `ah agent record`, so a REST-, fleet- or `ah task`-launched
+    /// session would look attended and have every `turn_ended` silence
+    /// suppressed.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_non_interactive_launch_tells_the_outer_recorder_it_is_unattended() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let model = ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        };
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: temp.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("An unattended launch".to_string())
+            .agents(vec![model.clone()])
+            .task_id("task-unattended".to_string())
+            .record(true)
+            .record_output(false)
+            .headless(true)
+            // What a delegated `CreateTaskRequest` carries
+            // (`ah_rest_server::executor`'s `OutputConfig { non_interactive:
+            // true, .. }`), and what `ah task --non-interactive` carries.
+            .output_config(ah_domain_types::AgentOutputConfig {
+                non_interactive: true,
+                ..Default::default()
+            })
+            .build()
+            .expect("task launch params");
+
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess-unattended",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let outer = &args[..separator];
+        let inner = &args[separator + 1..];
+
+        assert!(
+            inner.iter().any(|arg| arg == "--non-interactive"),
+            "the inner agent is told, as it always was; args={args:?}"
+        );
+        assert!(
+            outer.iter().any(|arg| arg == "--unattended-launch"),
+            "and the OUTER recorder is told too, because the attended/unattended rule for a \
+             `turn_ended` silence (HD-AREQ2) is decided in the recorder and nothing else in a \
+             REST, fleet or `ah task` launch tells it: `--non-interactive` goes to the inner \
+             command and `--task-prompt` is set only by the direct launchers. args={args:?}"
+        );
+
+        // The control: an interactive launch says nothing, so a session a
+        // person is driving is never treated as unattended.
+        let interactive = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: temp.path().to_string_lossy().to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("An attended launch".to_string())
+            .agents(vec![model.clone()])
+            .task_id("task-attended".to_string())
+            .record(true)
+            .record_output(false)
+            .build()
+            .expect("task launch params");
+        let args = executor
+            .get_agent_command_with_options(
+                &interactive,
+                &model,
+                AgentCommandContext {
+                    session_id: "sess-attended",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+        assert!(
+            !args.iter().any(|arg| arg == "--unattended-launch"),
+            "an interactive launch is not unattended; args={args:?}"
         );
     }
 
@@ -2496,24 +2819,14 @@ else:
             .await
             .expect("spawn fake agent process");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !child_pid_file.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "fake agent did not report its grandchild pid"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
-            .expect("read grandchild pid")
-            .trim()
-            .parse()
-            .expect("parse grandchild pid");
+        let child_pid = pid_written_to(&child_pid_file)
+            .await
+            .expect("fake agent reports its grandchild pid");
 
         handle.abort();
         let _ = handle.await;
 
-        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(30)).await;
         if !killed {
             // SAFETY: this is test cleanup for a known child PID written by the
             // fake launcher.
@@ -2600,30 +2913,23 @@ else:
             .await
             .expect("spawn fake agent process");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !parent_pid_file.exists() || !child_pid_file.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "fake agent did not report its process ids; log={}",
+        let parent_pid = pid_written_to(&parent_pid_file).await.unwrap_or_else(|| {
+            panic!(
+                "fake agent did not report its launcher pid; log={}",
                 log_path.display()
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let parent_pid: i32 = std::fs::read_to_string(&parent_pid_file)
-            .expect("read launcher pid")
-            .trim()
-            .parse()
-            .expect("parse launcher pid");
-        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
-            .expect("read grandchild pid")
-            .trim()
-            .parse()
-            .expect("parse grandchild pid");
+            )
+        });
+        let child_pid = pid_written_to(&child_pid_file).await.unwrap_or_else(|| {
+            panic!(
+                "fake agent did not report its grandchild pid; log={}",
+                log_path.display()
+            )
+        });
 
         // The owner retains the exited root's PID until retirement so group
         // signalling cannot target a recycled PID. Observe root exit, not reap:
         // kill(pid, 0) only becomes false after the drain timeout has finished.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             while handle.phase() != 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
@@ -2644,7 +2950,7 @@ else:
         handle.abort();
         let _ = handle.await;
 
-        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(2)).await;
+        let killed = wait_until_process_exits(child_pid, std::time::Duration::from_secs(30)).await;
         if !killed {
             // SAFETY: this is test cleanup for the dedicated process group whose
             // leader PID was written by the fake launcher.
@@ -2665,6 +2971,33 @@ else:
             "aborting output drain must kill the launched process group; log={}",
             log_path.display()
         );
+    }
+
+    /// The pid a fake launcher writes to `path`, or `None` if it never does.
+    ///
+    /// The bound is on "did the launcher run at all", not on how fast it ran:
+    /// `/bin/sh` starting, writing a file and forking can take seconds on a
+    /// host running the whole suite in parallel, and a darwin CI draw reached
+    /// a two-second deadline with nothing written at all. A bound this
+    /// generous costs nothing whenever the launcher does start.
+    ///
+    /// `echo $$ > file` creates the file before it writes it, so wait for a
+    /// pid that parses rather than for a path that exists.
+    #[cfg(unix)]
+    async fn pid_written_to(path: &std::path::Path) -> Option<i32> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let pid = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            if pid.is_some() {
+                return pid;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[cfg(unix)]
@@ -2932,6 +3265,7 @@ else:
             mmap_exec_allowlist: Vec::new(),
             allow_escape: None,
             sudo: None,
+            read_only_workspace: None,
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
 

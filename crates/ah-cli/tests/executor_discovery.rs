@@ -105,6 +105,7 @@ fn executor(id: &str, capabilities: ExecutorCapabilities) -> Executor {
         org_id: None,
         source: None,
         capabilities,
+        session_root: Default::default(),
     }
 }
 
@@ -214,6 +215,7 @@ impl Stub {
                 phase: None,
                 executive_summary: None,
                 elapsed_ms: None,
+                origins: Vec::new(),
             })
         }
         async fn healthz() -> &'static str {
@@ -843,7 +845,8 @@ async fn test_no_executors_is_distinguishable_from_no_entitlement() {
         "an empty fleet and a forbidden one must not print the same sentence"
     );
     assert!(
-        empty_text.contains("no executors") && empty_text.contains("ah enroll install"),
+        empty_text.contains("no executors")
+            && empty_text.contains("ah login --bootstrap-token-file"),
         "an empty fleet must send the reader to enrollment: {empty_text}"
     );
     assert!(
@@ -857,7 +860,7 @@ async fn test_no_executors_is_distinguishable_from_no_entitlement() {
         "a refusal must name the role and disclaim the count: {forbidden_text}"
     );
     assert!(
-        !forbidden_text.contains("ah enroll install"),
+        !forbidden_text.contains("ah login --bootstrap-token-file"),
         "a refusal must not send the reader to enrollment: {forbidden_text}"
     );
 

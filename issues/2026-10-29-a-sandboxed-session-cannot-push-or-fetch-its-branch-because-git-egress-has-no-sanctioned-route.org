@@ -1,0 +1,232 @@
+#+TITLE: A default-sandboxed session cannot =git push= or =git fetch= its own branch: the relay answers =502= for =github.com= because the sandbox admits no route to the remote and carries no git credential, and no spec says how a session publishes its work
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 647c32bc28a (code read there; the running build was =ah 0.6.16-dev=, checkout =dd58b402a338=)
+  :area: crates/ah-cli/src/agent/start.rs, crates/ah-cli/src/agent/remote_llm_proxy.rs, crates/llm-api-proxy/src/remote/relay.rs, specs/Sandboxing/Local-Sandboxing-on-Linux.md, specs/Remote-LLM-Proxy-Launch.md, specs/Sandbox-Profiles.md, specs/CLI/task.md
+  :END:
+
+* Observed
+
+  Session =30c5093f= (=ah claude=, the default launch: Linux namespace sandbox,
+  remote LLM proxy mode, ZFS branch working copy) could not reach its =origin=
+  at all. Every attempt returned the same error, so the coordinator has been
+  harvesting each session's branch from the host and pushing it there, and a
+  session that wants to sync to the mainline before filing an issue cannot.
+
+  #+begin_example
+  $ git remote -v
+  origin	https://github.com/agent-harbor/agent-harbor (fetch)
+  origin	https://github.com/agent-harbor/agent-harbor (push)
+  $ git fetch origin
+  fatal: unable to access 'https://github.com/agent-harbor/agent-harbor/': CONNECT tunnel failed, response 502
+  (exit 128)
+  $ GIT_CURL_VERBOSE=1 git ls-remote origin 2>&1 | grep -E 'Trying|CONNECT|502'
+  == Info:   Trying 127.0.0.1:37079...
+  == Info: Establish HTTP proxy tunnel to github.com:443
+  => Send header: CONNECT github.com:443 HTTP/1.1
+  <= Recv header: HTTP/1.1 502 Bad Gateway
+  == Info: CONNECT tunnel failed, response 502
+  #+end_example
+
+  *Who answers the 502.* Not GitHub, and not the remote proxy: the device
+  relay on the sandbox's loopback mints it itself. The agent's environment
+  points every HTTPS client at the relay, with no exemption for the remote:
+
+  #+begin_example
+  https_proxy=http://127.0.0.1:37079   HTTPS_PROXY=http://127.0.0.1:37079
+  no_proxy=localhost,127.0.0.1,::1      NO_PROXY=localhost,127.0.0.1,::1
+  $ ss -ltnp | grep 37079
+  LISTEN 127.0.0.1:37079  users:(("llm-api-proxy",pid=7,fd=9))
+  (pid 7: llm-api-proxy raw-tls-mitm-launch --remote-proxy https://high-mem-server.local:18443
+          --remote-proxy-dial 192.168.100.171:18443 ...)
+  $ printf 'CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n' | nc 127.0.0.1 37079
+  HTTP/1.1 502 Bad Gateway
+  {"error":"remote_relay_tunnel_failed","message":"the CONNECT target could not be reached"}
+  $ printf 'CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n' | nc 127.0.0.1 37079
+  HTTP/1.1 200 Connection Established
+  $ printf 'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n' | nc 127.0.0.1 37079
+  HTTP/1.1 502 Bad Gateway   {"error":"remote_relay_tunnel_failed", ...}
+  #+end_example
+
+  =remote_relay_tunnel_failed= is the relay's answer in =tunnel_locally=
+  (=crates/llm-api-proxy/src/remote/relay.rs=) when its own
+  =TcpStream::connect((host, port))= fails. Per its module documentation the
+  relay forwards only the provider hosts of =remote_proxy_intercept_hosts= to
+  the remote proxy and "tunnels every other =CONNECT= target locally (Q8)",
+  so a =github.com= tunnel is a plain TCP connection opened from inside the
+  sandbox, and the sandbox has no route for it:
+
+  #+begin_example
+  $ cat /etc/resolv.conf            -> nameserver 127.0.0.1   (the filtering resolver)
+  $ getent hosts github.com         -> (nothing, exit 2)
+  $ getent hosts api.anthropic.com  -> (nothing, exit 2)
+  $ ip route                        -> default via 10.0.2.2 dev tap0   (slirp uplink)
+  $ bash -c 'echo > /dev/tcp/192.168.100.171/18443'  -> connects   (the proxy's one admitted address)
+  $ bash -c 'echo > /dev/tcp/140.82.121.4/443'       -> times out  (a GitHub address)
+  $ curl --noproxy '*' https://github.com            -> curl: (6) Could not resolve host: github.com
+  #+end_example
+
+  That is the sandbox working as built. The launch was made without
+  =--allow-network=, so in =ah agent start='s Linux sandbox arm
+  (=crates/ah-cli/src/agent/start.rs=) =egress_firewall_requested= is true and
+  =sandbox_egress_plan= seeds the deny-by-default allowlist from
+  =assemble_base_egress_allowlist= with exactly two inputs: the hosts
+  third-party Extras declare (=extras_launch::declared_egress_hosts=, none
+  here) and the agent's LLM endpoint (EG3). In remote mode that endpoint is
+  =RemoteLlmProxyLaunch::linux_sandbox_route= (=remote_llm_proxy.rs=): the
+  proxy's resolved address, narrowed to its port by
+  =Sandbox::with_egress_port_restrictions=, and the proxy's name. Nothing
+  reads the workspace's git remotes, so =github.com= is on no list, the
+  filtering resolver answers nothing for it, and the relay's local dial fails.
+
+  *Credentials are absent too.* Even with a route, the push could not
+  authenticate. The managed home =$AH_HOME/agents/claude= has no
+  =credential.helper=, no =~/.git-credentials= and no =~/.config/gh=; =gh auth
+  status= reports "You are not logged into any GitHub hosts"; =SSH_AUTH_SOCK=,
+  =GH_TOKEN=, =GITHUB_TOKEN= and =GIT_ASKPASS= are absent from the sandbox
+  environment, because =build_sandbox_process_environment= keeps only the
+  variables =sandbox_parent_env_is_allowed= admits
+  (=SANDBOX_RUNTIME_PARENT_ENV_VARS=). This half is already recorded in
+  [[file:2026-10-12-an-agent-in-an-ah-managed-home-cannot-authenticate-git-to-private-remotes.org]];
+  that record observed a session whose network *was* reachable and so saw the
+  credential prompt. Under the default sandbox the egress failure hides it.
+
+  The push of this very record is the reproduction: on branch
+  =docs/ah-session-git-egress= the =git push= attempt fails with the same
+  =CONNECT tunnel failed, response 502=.
+
+* Expected
+
+  Egress being closed is specified; a session being able to publish its
+  branch is specified as a goal elsewhere; how the two meet is not.
+
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § "7) Networking
+    requirements": "*Default:* loopback only; *no egress* and *no inbound*",
+    and "Policy must allow per-session enabling/disabling and optional
+    egress filtering (domain/IP allow-lists)". § "A remote LLM proxy is
+    admitted at the address the host resolves": "No blanket loopback or
+    outbound access is opened (decision Q93 …)".
+  - =specs/Remote-LLM-Proxy-Launch.md= § "The default Linux sandbox
+    (decision Q93)": "Nothing else changes: no other host loopback port, no
+    other destination, and no direct route to a provider host is opened."
+    So the observed 502 for a non-provider host is the design, not a
+    misrouting: the relay is not sending GitHub through the LLM proxy, it is
+    the only process allowed to dial out, and it may dial one address.
+  - =specs/CLI/direct-launchers.md= and =specs/CLI/sandbox.md=:
+    "=--allow-network <BOOL>= Allow network access in sandbox (default:
+    false)" — the one switch that opens egress today, and it opens all of it
+    (=sandbox_egress_plan(unrestricted_network = true, …)= installs no
+    firewall).
+  - =specs/Sandboxing/Sandbox-Profile-Catalog.md= § "Configuration
+    representation" specifies the narrow switch: =network = "allowlist"= with
+    =egress-allowlist = ["api.github.com", "*.githubusercontent.com"]= is its
+    own worked example, and "A non-empty =egress-allowlist= requires =network
+    = "allowlist"=". =specs/Sandbox-Profiles.md= § "Implementation Status"
+    marks it configuration-only: "(SBP-M1, SBP-M2); no launch path calls the
+    resolver yet".
+  - =specs/CLI/task.md= § invariants of =BRANCH_NAME=: "=--push-to-remote=
+    publishes =BRANCH_NAME= *only after* it carries the work", with the
+    status note "unimplemented, and the gap is load-bearing … Until this is
+    settled, =--push-to-remote= is unreliable". This is the host-side
+    publication path, and it does not exist yet either.
+  - =specs/TUI-Dashboard-Test-Scenarios.md= DS-150/DS-151 (=MANUAL-PENDING=):
+    "HTTPS git push succeeds without prompting for username/password" — an
+    expectation written for agent panes without the sandbox in view.
+
+  Not specified: whether a *default-sandboxed* session may reach the
+  workspace's git remote, with what credential, and failing that how its
+  branch leaves the sandbox. Proposed: a session that produced a branch can
+  publish it and can fetch its mainline without a human copying the branch
+  out by hand, and the mechanism is written into
+  =specs/Sandboxing/Local-Sandboxing-on-Linux.md= (the egress side) and
+  =specs/Credentials-Management.md= § "Git Identity In An AH-Managed Home"
+  (the credential side) so the next launch does not rediscover it.
+
+* Evidence
+
+  All measured on 2026-10-29 inside session =30c5093f= on a Linux host with
+  the default sandbox (=/proc/1/cmdline= is =agent-harbor-sandbox-setup=;
+  the relay's =launcher.json= under
+  =/tmp/agent-harbor/request-capture/claude/<session>/= reads
+  ={"mode":"remote-relay","relay_listener":"127.0.0.1:37079","remote_proxy":"https://high-mem-server.local:18443","remote_proxy_dial":"192.168.100.171:18443", …}=).
+  The commands and their output are quoted above; =env | grep -iE
+  'proxy|ah_'= and =git config --show-origin -l= showed no =http.proxy= and
+  no =url.*.insteadOf= rewrite — git reaches the relay only through the
+  =https_proxy= variables the relay exports to the agent. =nft list ruleset=
+  could not be run inside the sandbox (not root), so the firewall's
+  allowlist is inferred from the code path named above and from the two TCP
+  probes, not read back from the kernel.
+
+  Code read at =647c32bc28a=: =tunnel_locally= and the dispatch on
+  =intercept_hosts= in =relay.rs=; =sandbox_egress_plan=,
+  =assemble_base_egress_allowlist=, =llm_endpoint_egress_hosts=,
+  =SANDBOX_RUNTIME_PARENT_ENV_VARS= in =start.rs=; =linux_sandbox_route_for=
+  in =remote_llm_proxy.rs=. The unit tests
+  =linux_sandbox_route_admits_only_the_proxy= and the =sandbox_egress_plan=
+  tests in =start_tests.rs= pin the current, remote-less allowlist.
+
+  Search before filing: the mainline could not be synced (the =git fetch=
+  above is the failure being recorded; the tree is =agents= @ =631577865d7=
+  plus local work). =issues/= open and =git log -i -S'git push' -- issues/=
+  find one record, the credential half above. The resolved
+  [[file:2026-10-26-a-sandboxed-agent-cannot-tunnel-through-ahs-llm-proxy.org]]
+  is the *provider* tunnel through the same relay, fixed by Q93; it did not
+  touch non-provider targets. No milestone plans git egress or a publication
+  path: =milestones/2026-09-29-Sandbox-Profiles.milestones.org= wires the
+  profile resolver into the launchers (SBP-M3) but names no git remote, and
+  =milestones/2026-10-12-cli-task-status-and-session-diff.milestones.org=
+  records the credential prompt only as an observation.
+
+* Suggested direction
+
+  Two routes give a session a way to publish; they differ in who holds the
+  credential and how wide the hole in the sandbox is.
+
+  1. *Direct git egress with a scoped credential.* When the launch has a
+     workspace, derive the hosts of its =git remote= URLs and admit them the
+     way Extras' MCP hosts are admitted today (=declared_egress_hosts= →
+     =assemble_base_egress_allowlist=), or let the SBP-M3 wiring do it
+     through a profile with =network = "allowlist"=. Pair it with the
+     narrowest credential the sibling issue proposes: a per-session helper
+     written into the managed home's git config that answers only for those
+     hosts, minted from the caller's =gh auth token= or the credential
+     registry, with a lifetime bounded by the session. Cost: =github.com= is
+     also where an agent can exfiltrate to (a public gist or another
+     repository the token reaches), so the token's scope (one repository,
+     contents write, no gist) is the actual boundary, and the filtering
+     resolver admits a host, not a repository. A fetch-only credential plus
+     route would close the "sync before filing" half with far less blast
+     radius and could ship first.
+  2. *Host-mediated publication.* Keep the sandbox closed and give the
+     session a push service over the Agent Harbor socket it already has
+     (the task-manager or notification socket in =AH_*_SOCKET=): the agent
+     asks for =<branch>= to be published, the host validates that the branch
+     is a fast-forward of the session's own branch and pushes with the
+     host's credential, which never enters the sandbox. =specs/CLI/task.md='s
+     delivery-on-completion =--push-to-remote= is the same operation at
+     session end; this makes it callable mid-session. Cost: a new request
+     type and approval surface (the sudo/egress brokers are the precedent),
+     the host now decides what a session may publish, and =git fetch= still
+     needs its own answer (a mirror the host refreshes into the branch's
+     working copy, or route 1's fetch-only half).
+
+  Either way the relay's =502= should name the cause. Today
+  =remote_relay_tunnel_failed= reads as a proxy fault, and the operator
+  spent time on the proxy before finding the firewall. A message such as
+  "=github.com= is not on this sandbox's egress allowlist; see
+  =--allow-network= or a sandbox profile" would have pointed at the switch.
+
+* Related
+
+  - [[file:2026-10-12-an-agent-in-an-ah-managed-home-cannot-authenticate-git-to-private-remotes.org]]
+    — the credential half, observed with the network open.
+  - [[file:2026-09-26-sandboxed-reviewers-have-no-network-despite-allow-network-true.org]]
+    — the one switch that opens egress today not taking effect for =ah review=.
+  - =specs/Sandboxing/Egress-Broker.md= — the human-approved per-domain
+    grant that could admit a remote host on request (not armed by default).
+  - =specs/Sandbox-Profiles.md= (SBP-M3), =specs/CLI/task.md=
+    § =--push-to-remote=, =specs/Credentials-Management.md= § "Git Identity
+    In An AH-Managed Home".

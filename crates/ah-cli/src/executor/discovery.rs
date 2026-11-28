@@ -174,7 +174,7 @@ pub fn fleet_entitlement_message(entitlement: &FleetEntitlement) -> Option<Strin
 #[must_use]
 pub fn empty_fleet_message() -> String {
     "no executors: this fleet has none enrolled. You are entitled to see them, so this is the \
-     whole fleet and not a filtered view. Enroll a machine with `ah enroll install` on it, or \
+     whole fleet and not a filtered view. Enroll a machine with `ah login --bootstrap-token-file` on it, or \
      `ah executor provision --host <user@host> --enroll`."
         .to_string()
 }
@@ -216,14 +216,27 @@ fn render_executor(executor: &Executor) -> String {
         (false, None) => "not usable".to_string(),
     };
     format!(
-        "{}\t{}/{}\tsnapshots={}\tsandbox={}\t{}",
+        "{}\t{}/{}\tsnapshots={}\tsandbox={}\t{}\t{}",
         executor.id,
         capabilities.os.as_ref().unwrap_or(&unknown),
         capabilities.arch.as_ref().unwrap_or(&unknown),
         providers,
         capabilities.sandbox_profiles.join(","),
         entitlement,
+        session_root_label(&executor.session_root),
     )
+}
+
+/// The `session-root=` column: whether the account the executor runs agent
+/// sessions as can become root (Executor-Enrollment §3.1.1), and how. An
+/// informational label: it changes nothing about where work is placed.
+fn session_root_label(
+    report: &ah_domain_types::executor_features::session_root::SessionRootReport,
+) -> String {
+    match report.via.as_deref() {
+        Some(via) => format!("session-root={}({via})", report.access.as_str()),
+        None => format!("session-root={}", report.access.as_str()),
+    }
 }
 
 /// The stable token for a per-executor denial, as the wire spells it.
@@ -456,7 +469,37 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+            session_root: Default::default(),
         }
+    }
+
+    /// K2a: the listing says whether each executor's session account can
+    /// become root, and an executor that does not report it reads unknown.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_render_executor_reports_the_session_root_label() {
+        use ah_domain_types::executor_features::session_root::{
+            SessionRootAccess, SessionRootReport,
+        };
+        let capabilities = || ExecutorCapabilities {
+            os: Some("linux".to_string()),
+            arch: None,
+            snapshot_providers: Vec::new(),
+            sandbox_profiles: Vec::new(),
+            entitled: true,
+            entitlement_reason: None,
+        };
+        let mut reported = executor("exec-root", capabilities());
+        reported.session_root = SessionRootReport {
+            access: SessionRootAccess::Yes,
+            account: Some("agent".to_string()),
+            via: Some("sudo".to_string()),
+            detail: None,
+        };
+        let line = render_executor(&reported);
+        assert!(line.ends_with("\tsession-root=yes(sudo)"), "{line}");
+        let line = render_executor(&executor("exec-old", capabilities()));
+        assert!(line.ends_with("\tsession-root=unknown"), "{line}");
     }
 
     /// Self-Hosted-Fleet M4: `--requires` accepts a catalog name with an
@@ -525,7 +568,8 @@ mod tests {
         let forbidden_error = find_executor(&forbidden, "exec-1").unwrap_err().to_string();
 
         assert!(
-            empty_error.contains("has none enrolled") && empty_error.contains("ah enroll install"),
+            empty_error.contains("has none enrolled")
+                && empty_error.contains("ah login --bootstrap-token-file"),
             "an empty fleet must send the reader to enrollment: {empty_error}"
         );
         assert!(
@@ -535,7 +579,7 @@ mod tests {
             "a refusal must name the role and disclaim the count: {forbidden_error}"
         );
         assert!(
-            !forbidden_error.contains("ah enroll install"),
+            !forbidden_error.contains("ah login --bootstrap-token-file"),
             "a refusal must NOT send the reader to enrollment: {forbidden_error}"
         );
         assert!(

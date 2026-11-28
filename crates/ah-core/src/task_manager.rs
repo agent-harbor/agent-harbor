@@ -158,6 +158,9 @@ pub struct TaskLaunchParams {
     labels: Option<Vec<(String, String)>>,
     fleet: Option<String>,
     mcp_servers: Option<Vec<McpServerConfig>>,
+    /// Extensions (`name[@version][:key=value…]`, a SaaS connector or
+    /// department preset among them) the launched agent enables with `--with`.
+    with_extensions: Option<Vec<String>>,
     /// Run in headless mode (no TTY required, useful for tests)
     headless: bool,
     /// Human-readable title for the task, used for tmux window names.
@@ -208,6 +211,9 @@ pub struct TaskLaunchParamsBuilder {
     labels: Option<Vec<(String, String)>>,
     fleet: Option<String>,
     mcp_servers: Option<Vec<McpServerConfig>>,
+    /// Extensions (`name[@version][:key=value…]`, a SaaS connector or
+    /// department preset among them) the launched agent enables with `--with`.
+    with_extensions: Option<Vec<String>>,
     /// Run in headless mode (no TTY required, useful for tests)
     headless: Option<bool>,
     /// Human-readable title for tmux window naming
@@ -380,6 +386,12 @@ impl TaskLaunchParams {
         self.mcp_servers.as_ref()
     }
 
+    /// The `--with` selections the launched agent command carries: empty when
+    /// the task asked for none.
+    pub fn with_extensions(&self) -> &[String] {
+        self.with_extensions.as_deref().unwrap_or_default()
+    }
+
     /// Get headless setting (useful for tests without TTY)
     pub fn headless(&self) -> bool {
         self.headless
@@ -459,6 +471,7 @@ impl TaskLaunchParamsBuilder {
             labels: None,
             fleet: None,
             mcp_servers: None,
+            with_extensions: None,
             headless: None,
             title: None,
             arena_workspace_mode: None,
@@ -677,6 +690,14 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Set the Extensions the launched agent enables with `--with` (each
+    /// `name[@version][:key=value…]`). Resolved by the agent launch itself, so a
+    /// connector or preset expands there and an unknown name fails closed.
+    pub fn with_extensions(mut self, selections: Vec<String>) -> Self {
+        self.with_extensions = Some(selections);
+        self
+    }
+
     /// Set headless mode (no TTY required, useful for tests)
     ///
     /// When headless is true, the `ah agent record` command will be passed `--headless`
@@ -837,6 +858,7 @@ impl TaskLaunchParamsBuilder {
             labels: self.labels,
             fleet: self.fleet,
             mcp_servers: self.mcp_servers,
+            with_extensions: self.with_extensions,
             headless: self.headless.unwrap_or(false),
             title: self.title,
             arena_workspace_mode: self.arena_workspace_mode,
@@ -993,6 +1015,15 @@ pub trait TaskManager: Send + Sync {
     /// where the task should start from (repository branch, commit, or snapshot).
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult;
 
+    /// The Fleet choices a launch may name ([`crate::fleet_target`],
+    /// Self-Hosted-Fleet M14): the workstation, then each connected server of
+    /// the daemon and each of its executors. Only the daemon's task manager
+    /// (over the control socket) knows any servers; every other one offers
+    /// the workstation alone.
+    async fn fleet_target_choices(&self) -> Vec<String> {
+        vec![crate::fleet_target::LOCAL_FLEET_CHOICE.to_string()]
+    }
+
     /// Prepare a session without spawning the agent process.
     ///
     /// This is the M13c "prepare/register" split: the daemon's headless
@@ -1117,6 +1148,20 @@ pub trait TaskManager: Send + Sync {
     /// that don't support workspace isolation.
     async fn cleanup_arena_workspace(&self, _session_id: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Finish the workspace removals a previous task-manager process recorded
+    /// and did not complete: remove the recorded workspace of every session
+    /// that is not in `live_sessions` (Git-Based-Snapshots.md § Cleanup, "Task
+    /// session worktrees"). The daemon calls this on startup, once its
+    /// stale-recording reconciliation has decided which sessions still have a
+    /// live recorder. Returns how many workspaces were removed. The default,
+    /// for implementations that prepare no workspaces, removes nothing.
+    async fn reconcile_session_workspaces(
+        &self,
+        _live_sessions: &std::collections::HashSet<String>,
+    ) -> Result<usize, String> {
+        Ok(0)
     }
 
     /// M13d (N4a): prepare a writable workspace ahead of session launch.

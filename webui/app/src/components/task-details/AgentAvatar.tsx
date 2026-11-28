@@ -68,7 +68,7 @@ export function AgentAvatar(props: AgentAvatarProps): JSX.Element {
         <span
           class={`
             absolute -bottom-0.5 -right-0.5 rounded-full border border-surface-page
-            ${isRunning() ? 'animate-pulse' : ''}
+            ${isRunning() ? 'animate-pulse motion-running' : ''}
           `}
           style={{
             width: `${Math.max(6, Math.round(px() * 0.28))}px`,

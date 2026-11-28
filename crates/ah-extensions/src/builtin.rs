@@ -50,7 +50,7 @@ use ah_lib_loader::{AhLib, AssetDir, AssetTier};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value as J};
 
-use crate::schema::ExtraManifest;
+use crate::schema::{ExtraManifest, WORKSPACE_TEMPLATE_CATEGORY};
 use crate::store::ExtensionStore;
 
 /// The ah-lib category built-in Extensions live under.
@@ -164,6 +164,14 @@ impl BuiltinCatalog {
         self.entries.get(name)
     }
 
+    /// The built-in Workspace Templates (`categories = ["workspace-template"]`),
+    /// by name. Ignores installed Extensions; use
+    /// [`LayeredExtensionStore::list_by_category`] for the shadowed view.
+    pub fn workspace_templates(&self) -> impl Iterator<Item = &BuiltinExtension> {
+        self.entries()
+            .filter(|entry| entry.manifest.has_category(WORKSPACE_TEMPLATE_CATEGORY))
+    }
+
     /// The built-ins that could not be read, one line each.
     pub fn problems(&self) -> &[String] {
         &self.problems
@@ -172,15 +180,73 @@ impl BuiltinCatalog {
     /// The directory of built-in `name` for the payload loader, materializing
     /// an embedded one on first use. `Ok(None)` when there is no such
     /// built-in.
+    ///
+    /// An embedded built-in is written under the cache root
+    /// (`$AH_HOME/cache/builtin-extensions`). Where that cannot be written —
+    /// `ah agent start` run inside `ah sandbox --mode static`, whose
+    /// `$AH_HOME` is read-only — it is written under the user's private
+    /// temporary root instead ([`private_temp_cache_root`]). A default-enabled
+    /// built-in is in every launch's Extension set, so without the fallback
+    /// such a launch would be refused for an Extension the user never chose.
     pub fn materialized_dir(&self, name: &str) -> Result<Option<PathBuf>> {
         let Some(entry) = self.entries.get(name) else {
             return Ok(None);
         };
-        let root = self
-            .cache_root
-            .clone()
-            .context("no Agent Harbor configuration directory to hold built-in Extensions")?;
-        entry.materialize(&root).map(Some)
+        if matches!(entry.location, Location::Directory(_)) {
+            return entry.materialize(Path::new("")).map(Some);
+        }
+        let primary = match &self.cache_root {
+            Some(root) => match entry.materialize(root) {
+                Ok(dir) => return Ok(Some(dir)),
+                Err(error) => error,
+            },
+            None => anyhow::anyhow!(
+                "no Agent Harbor configuration directory to hold built-in Extensions"
+            ),
+        };
+        let fallback = private_temp_cache_root()
+            .and_then(|root| entry.materialize(&root))
+            .with_context(|| {
+                format!(
+                    "built-in Extension {}: the cache could not be written ({primary:#}), nor \
+                     the private temporary fallback",
+                    builtin_reference(name)
+                )
+            })?;
+        tracing::debug!(
+            extension = name,
+            cache_error = %format!("{primary:#}"),
+            dir = %fallback.display(),
+            "built-in Extension materialized in the private temporary fallback"
+        );
+        Ok(Some(fallback))
+    }
+
+    /// Write every embedded built-in's on-disk copy into the cache root now,
+    /// answering one line per built-in that could not be written. A launcher
+    /// about to run a workload whose `$AH_HOME` will be read-only (`ah sandbox
+    /// --mode static -- ah agent start`) calls this from the trusted side, so
+    /// the sandboxed `ah` finds the copies its launch resolves instead of
+    /// failing to write them. Built-ins that resolve to a directory need no
+    /// copy.
+    pub fn materialize_embedded(&self) -> Vec<String> {
+        let Some(root) = &self.cache_root else {
+            return vec![
+                "no Agent Harbor configuration directory to hold built-in Extensions".to_string(),
+            ];
+        };
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry.location, Location::Embedded(_)))
+            .filter_map(|entry| {
+                entry.materialize(root).err().map(|error| {
+                    format!(
+                        "built-in Extension {}: {error:#}",
+                        builtin_reference(&entry.name)
+                    )
+                })
+            })
+            .collect()
     }
 
     /// The default-enablement document: `extensions.<name>.enabled` for every
@@ -243,7 +309,125 @@ impl<'a> LayeredExtensionStore<'a> {
     }
 }
 
+/// Where an Extension found by [`LayeredExtensionStore::list_by_category`]
+/// came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionSource {
+    /// Installed in the store, at this directory (shadows any built-in).
+    Installed(PathBuf),
+    /// A built-in resolved from this overlay-chain tier.
+    Builtin(AssetTier),
+}
+
+/// One Extension carrying a category, with its validated manifest.
+#[derive(Debug, Clone)]
+pub struct CategorizedExtension {
+    /// The Extension name.
+    pub name: String,
+    /// The parsed, validated manifest.
+    pub manifest: ExtraManifest,
+    /// Whether it is installed or built in.
+    pub source: ExtensionSource,
+}
+
+/// The result of listing a category: the Extensions found, plus every
+/// installed or built-in Extension whose manifest could not be read (reported,
+/// never silently dropped).
+#[derive(Debug, Clone, Default)]
+pub struct CategoryListing {
+    /// The matching Extensions, sorted by name.
+    pub entries: Vec<CategorizedExtension>,
+    /// One line per unreadable Extension.
+    pub problems: Vec<String>,
+}
+
+impl LayeredExtensionStore<'_> {
+    /// Every Extension carrying `category`, installed ones first by shadowing:
+    /// an installed Extension replaces a built-in of the same name *whether or
+    /// not it carries the category* (it is what the name resolves to), so a
+    /// shadowed built-in never appears. An installed manifest that cannot be
+    /// read still shadows the built-in and is reported in
+    /// [`CategoryListing::problems`].
+    pub fn list_by_category(&self, category: &str) -> CategoryListing {
+        let mut listing = CategoryListing::default();
+        let installed_names = self.installed.extension_names();
+        for name in &installed_names {
+            let Some(dir) = self.installed.extension_dir(name) else {
+                continue;
+            };
+            match read_installed_manifest(&dir) {
+                Ok(manifest) if manifest.has_category(category) => {
+                    listing.entries.push(CategorizedExtension {
+                        name: name.clone(),
+                        manifest,
+                        source: ExtensionSource::Installed(dir),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => listing.problems.push(format!(
+                    "installed Extension {name} ({}): {error:#}",
+                    dir.display()
+                )),
+            }
+        }
+        for entry in self.builtins.entries() {
+            if installed_names.contains(&entry.name) || !entry.manifest.has_category(category) {
+                continue;
+            }
+            listing.entries.push(CategorizedExtension {
+                name: entry.name.clone(),
+                manifest: entry.manifest.clone(),
+                source: ExtensionSource::Builtin(entry.tier),
+            });
+        }
+        // A built-in that failed discovery is surfaced here too, so a broken
+        // template is visible to a `templates list`, not only to `discover`.
+        listing.problems.extend(self.builtins.problems().iter().cloned());
+        listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        listing
+    }
+}
+
+impl LayeredExtensionStore<'_> {
+    /// The validated manifest `name` resolves to: the installed Extension's
+    /// when the store holds one (it shadows a built-in of the same name,
+    /// whatever its category), else the built-in's, else `None`.
+    ///
+    /// An installed manifest that cannot be read is an error rather than a
+    /// fall-through to the built-in it shadows, so a broken override is never
+    /// mistaken for the Extension it replaced. Unlike
+    /// [`ExtensionStore::extension_dir`] this never writes an embedded
+    /// built-in's payload to disk.
+    pub fn manifest(&self, name: &str) -> Result<Option<ExtraManifest>> {
+        if let Some(dir) = self.installed.extension_dir(name) {
+            return read_installed_manifest(&dir)
+                .map(Some)
+                .with_context(|| format!("installed Extension {name} ({})", dir.display()));
+        }
+        Ok(self.builtins.get(name).map(|entry| entry.manifest.clone()))
+    }
+}
+
+/// Read and validate an installed Extension's manifest.
+fn read_installed_manifest(dir: &Path) -> Result<ExtraManifest> {
+    let path = ah_config_types::extensions::discover_manifest_in(dir)
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .with_context(|| format!("no manifest in {}", dir.display()))?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let manifest: ExtraManifest = toml::from_str(&text).context("parse the manifest")?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
 impl ExtensionStore for LayeredExtensionStore<'_> {
+    fn extension_names(&self) -> Vec<String> {
+        let mut names: std::collections::BTreeSet<String> =
+            self.installed.extension_names().into_iter().collect();
+        names.extend(self.builtins.entries().map(|entry| entry.name.clone()));
+        names.into_iter().collect()
+    }
+
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
         if let Some(dir) = self.installed.extension_dir(name) {
             return Some(dir);
@@ -299,6 +483,14 @@ impl InstalledWithBuiltins {
         &self.builtins
     }
 
+    /// The installed store with the built-ins beneath it, as a
+    /// [`LayeredExtensionStore`]: the view that lists a category
+    /// ([`LayeredExtensionStore::list_by_category`]) and answers a name's
+    /// manifest ([`LayeredExtensionStore::manifest`]).
+    pub fn layered(&self) -> LayeredExtensionStore<'_> {
+        LayeredExtensionStore::new(&self.installed, &self.builtins)
+    }
+
     /// The default-enablement layer of the built-ins not shadowed by an
     /// installed Extension ([`BuiltinCatalog::default_enablement_layer`]).
     pub fn default_enablement_layer(&self) -> Option<config_core::InjectedLayer> {
@@ -307,6 +499,10 @@ impl InstalledWithBuiltins {
 }
 
 impl ExtensionStore for InstalledWithBuiltins {
+    fn extension_names(&self) -> Vec<String> {
+        LayeredExtensionStore::new(&self.installed, &self.builtins).extension_names()
+    }
+
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
         LayeredExtensionStore::new(&self.installed, &self.builtins).extension_dir(name)
     }
@@ -349,6 +545,56 @@ pub fn trusted_ah_lib(resolved: &J, provenance: &config_core::provenance::Proven
 /// directory.
 fn default_cache_root() -> Option<PathBuf> {
     ah_core::ah_base_config_dir().map(|base| base.join("cache").join("builtin-extensions"))
+}
+
+/// The fallback cache root for embedded built-ins: a directory of the current
+/// user's own under the temporary directory (`TMPDIR`, which a sandbox points
+/// at a directory it can write), `ah-builtin-extensions-<uid>`.
+///
+/// The temporary directory is shared with other users, so on Unix the
+/// directory is created `0700` and an existing one is used only when it is a
+/// real directory (not a symbolic link) owned by this user and closed to
+/// everyone else; anything else is refused rather than trusted to hold the
+/// built-in a launch will run with. Its content is content-addressed like the
+/// primary cache's, so concurrent launches share it.
+fn private_temp_cache_root() -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        // This process's effective uid, without `unsafe` (the crate forbids
+        // it): the owner of an anonymous file it creates in the same directory.
+        let uid = tempfile::tempfile_in(&base)
+            .and_then(|probe| probe.metadata())
+            .with_context(|| format!("create a file in {}", base.display()))?
+            .uid();
+        let root = base.join(format!("ah-builtin-extensions-{uid}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("create {}", root.display()));
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&root)
+            .with_context(|| format!("inspect {}", root.display()))?;
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0
+        {
+            bail!(
+                "{} is not a private directory of this user (it must be a directory owned by \
+                 uid {uid} with mode 0700), so built-in Extensions are not materialized there",
+                root.display()
+            );
+        }
+        Ok(root)
+    }
+    #[cfg(not(unix))]
+    {
+        // The Windows temporary directory is per user.
+        let root = base.join("ah-builtin-extensions");
+        std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+        Ok(root)
+    }
 }
 
 /// Read and validate one built-in's manifest from wherever it resolved.
@@ -481,6 +727,45 @@ mod tests {
         std::fs::write(dir.join("skills").join(format!("{name}.md")), "# skill\n").unwrap();
     }
 
+    /// An embedded built-in whose cache root cannot be written (a read-only
+    /// `$AH_HOME`, as inside `ah sandbox --mode static`) is materialized in the
+    /// user's private temporary fallback instead of being reported missing, and
+    /// the copy carries the built-in's manifest.
+    #[test]
+    fn test_unwritable_cache_root_falls_back_to_the_private_temporary_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        // A regular file where the cache's parent directory would be: creating
+        // the cache fails whoever runs the test (root included).
+        let blocker = scratch.path().join("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(blocker.join("builtin-extensions"));
+        let dir = catalog
+            .materialized_dir("spec-driven-development")
+            .expect("the fallback materializes the built-in")
+            .expect("the built-in exists");
+        let fallback = private_temp_cache_root().unwrap();
+        assert!(
+            dir.starts_with(&fallback),
+            "{} under {}",
+            dir.display(),
+            fallback.display()
+        );
+        assert!(dir.join(EXTENSION_MANIFEST_FILENAME).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&fallback).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "the fallback root is private: {mode:o}");
+        }
+        // With a writable cache root the primary cache is used.
+        let writable = scratch.path().join("cache");
+        let catalog =
+            BuiltinCatalog::discover(&AhLib::embedded()).with_cache_root(writable.clone());
+        let dir = catalog.materialized_dir("spec-driven-development").unwrap().unwrap();
+        assert!(dir.starts_with(&writable), "{}", dir.display());
+    }
+
     #[test]
     fn test_overlay_builtins_contribute_declared_defaults_unless_shadowed() {
         let overlay = tempfile::tempdir().unwrap();
@@ -494,13 +779,17 @@ mod tests {
             AssetTier::Overlay
         );
 
+        // The overlay sits over the embedded ah-lib, whose built-ins contribute
+        // their own declared defaults beside the overlay's: the default-enabled
+        // `spec-driven-development` practice (Enabled-Practices EP3).
         let empty = tempfile::tempdir().unwrap();
         let none_installed = DirExtensionStore::new(vec![empty.path().to_path_buf()]);
         assert_eq!(
             catalog.default_enablement_document(&none_installed),
             Some(serde_json::json!({ "extensions": {
                 "on-by-default": { "enabled": true },
-                "off-by-default": { "enabled": false }
+                "off-by-default": { "enabled": false },
+                "spec-driven-development": { "enabled": true }
             }}))
         );
 
@@ -510,7 +799,10 @@ mod tests {
         let store = DirExtensionStore::new(vec![installed.path().join(BUILTIN_CATEGORY)]);
         assert_eq!(
             catalog.default_enablement_document(&store),
-            Some(serde_json::json!({ "extensions": { "off-by-default": { "enabled": false } } }))
+            Some(serde_json::json!({ "extensions": {
+                "off-by-default": { "enabled": false },
+                "spec-driven-development": { "enabled": true }
+            }}))
         );
         let layered = LayeredExtensionStore::new(&store, &catalog);
         assert_eq!(
@@ -524,6 +816,113 @@ mod tests {
         assert_eq!(layered.extension_dir("nowhere"), None);
     }
 
+    /// Writes a minimal valid Workspace Template Extension `name` under
+    /// `<dir>/<name>` (`dir` is an ah-lib `extensions/` directory or an
+    /// installed-store root).
+    fn write_template(dir: &Path, name: &str, title: &str) {
+        let dir = dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(EXTENSION_MANIFEST_FILENAME),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{title}\"\n\
+                 categories = [\"workspace-template\"]\n\
+                 [workspace_template]\nautonomy_mode = \"department-owner\"\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    // No mocks: real directories, the real overlay chain and the real stores.
+    #[test]
+    fn test_layered_store_filters_workspace_template_category() {
+        let overlay = tempfile::tempdir().unwrap();
+        let ext = overlay.path().join(BUILTIN_CATEGORY);
+        write_template(&ext, "tpl-a", "built-in a");
+        write_template(&ext, "tpl-b", "built-in b");
+        // Same overlay, a non-template built-in: must not be listed.
+        write_builtin(overlay.path(), "plain", None);
+        let catalog = BuiltinCatalog::discover(&AhLib::new(None, Some(overlay.path().into())));
+        assert!(catalog.problems().is_empty(), "{:?}", catalog.problems());
+        // The embedded base now ships the six real templates too; this test is about
+        // the overlay fixtures, so it looks only at those.
+        let names: Vec<_> = catalog
+            .workspace_templates()
+            .map(|e| e.name.as_str())
+            .filter(|n| n.starts_with("tpl-"))
+            .collect();
+        assert_eq!(names, ["tpl-a", "tpl-b"]);
+
+        // Installed: a new template, an override of tpl-b,
+        // and one with a broken manifest.
+        let installed = tempfile::tempdir().unwrap();
+        write_template(installed.path(), "tpl-b", "installed b");
+        write_template(installed.path(), "tpl-c", "installed c");
+        std::fs::create_dir_all(installed.path().join("tpl-bad")).unwrap();
+        std::fs::write(
+            installed.path().join("tpl-bad").join(EXTENSION_MANIFEST_FILENAME),
+            "name = \"tpl-bad\"\nversion = \"1\"\ndescription = \"d\"\n\
+             categories = [\"workspace-template\"]\n",
+        )
+        .unwrap();
+        let store = DirExtensionStore::new(vec![installed.path().to_path_buf()]);
+        let layered = LayeredExtensionStore::new(&store, &catalog);
+        let listing = layered.list_by_category("workspace-template");
+
+        let fixtures: Vec<_> =
+            listing.entries.iter().filter(|e| e.name.starts_with("tpl-")).collect();
+        let seen: Vec<_> = fixtures
+            .iter()
+            .map(|e| (e.name.as_str(), e.manifest.description.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("tpl-a", "built-in a"),
+                ("tpl-b", "installed b"),
+                ("tpl-c", "installed c"),
+            ],
+            "built-ins listed, installed tpl-b shadows the built-in, tpl-c is added"
+        );
+        assert_eq!(
+            fixtures[0].source,
+            ExtensionSource::Builtin(AssetTier::Overlay)
+        );
+        assert!(matches!(fixtures[1].source, ExtensionSource::Installed(_)));
+        // The broken installed manifest is reported, not dropped silently.
+        assert!(
+            listing.problems.iter().any(|p| p.contains("tpl-bad")),
+            "{:?}",
+            listing.problems
+        );
+        // Another category lists none of these fixtures (`plain` has no
+        // category at all), only Extensions of that category: here the
+        // embedded ah-lib's built-in practices.
+        let practices = layered.list_by_category("practice");
+        assert!(
+            practices.entries.iter().all(|entry| entry.manifest.has_category("practice")
+                && !entry.name.starts_with("tpl-")
+                && entry.name != "plain"),
+            "{:?}",
+            practices.entries.iter().map(|entry| &entry.name).collect::<Vec<_>>()
+        );
+        assert!(practices.entries.iter().any(|entry| entry.name == "spec-driven-development"));
+        // The layered store resolves both layers by name.
+        assert!(layered.extension_names().contains(&"plain".to_string()));
+        assert!(layered.extension_names().contains(&"tpl-c".to_string()));
+
+        // `manifest` answers a name from the same layers: the installed copy
+        // shadows the built-in, a built-in answers alone, an unknown name is
+        // `None`, and an installed manifest that cannot be read is an error
+        // naming it rather than a fall-through to a built-in.
+        let description =
+            |name: &str| layered.manifest(name).unwrap().map(|manifest| manifest.description);
+        assert_eq!(description("tpl-b").as_deref(), Some("installed b"));
+        assert_eq!(description("tpl-a").as_deref(), Some("built-in a"));
+        assert_eq!(description("no-such-extension"), None);
+        let error = layered.manifest("tpl-bad").unwrap_err();
+        assert!(format!("{error:#}").contains("tpl-bad"), "{error:#}");
+    }
     #[test]
     fn test_embedded_builtin_materializes_once_into_a_content_addressed_copy() {
         let cache = tempfile::tempdir().unwrap();
@@ -576,5 +975,361 @@ mod tests {
             "{problems}"
         );
         assert!(problems.contains("reserved"), "{problems}");
+    }
+
+    // ---- The six shipped Workspace Templates (M2) ---------------------------
+    //
+    // These tests use no mocks: they run the real embedded ah-lib tier through
+    // `BuiltinCatalog::discover`, the manifest validator, the option resolver
+    // and the real `ah-org-context` parser, because the property under test is
+    // that the files shipped in the binary are valid as shipped.
+
+    use crate::schema::{AutonomyMode, OptionValue};
+
+    /// The six template ids of `specs/Workspace-Templates.md` "The Six Built-In
+    /// Workspace Templates", in specification order.
+    const SIX_TEMPLATES: [&str; 6] = [
+        "solo-full-company",
+        "engineering-department",
+        "marketing-and-docs",
+        "finance-and-legal",
+        "zero-human-company",
+        "zero-human-maintainer",
+    ];
+
+    /// The connector ids of `specs/Department-SaaS-Connectors.md` "Catalog of
+    /// Built-In Department SaaS Connectors".
+    const CONNECTOR_CATALOG: [&str; 11] = [
+        "stripe-finance",
+        "quickbooks-accounting",
+        "xero-accounting",
+        "mercury-brex-treasury",
+        "hubspot-crm",
+        "salesforce-crm",
+        "google-analytics-search-console",
+        "cms-social-publisher",
+        "google-workspace-docs",
+        "notion-knowledge",
+        "docusign-pandadoc-legal",
+    ];
+
+    fn embedded_catalog() -> BuiltinCatalog {
+        BuiltinCatalog::discover(&AhLib::embedded())
+    }
+
+    fn resolved_template(
+        catalog: &BuiltinCatalog,
+        name: &str,
+    ) -> crate::schema::WorkspaceTemplateSpec {
+        catalog
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} resolves"))
+            .manifest
+            .resolve_workspace_template(&BTreeMap::new())
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_all_six_builtin_workspace_templates_load_and_validate() {
+        let catalog = embedded_catalog();
+        assert_eq!(
+            catalog.problems(),
+            &[] as &[String],
+            "no embedded built-in may be reported as a problem"
+        );
+        let mut listed: Vec<&str> =
+            catalog.workspace_templates().map(|e| e.name.as_str()).collect();
+        listed.sort_unstable();
+        let mut expected = SIX_TEMPLATES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "exactly the six built-in templates");
+
+        let cache = tempfile::tempdir().unwrap();
+        let catalog = catalog.with_cache_root(cache.path().to_path_buf());
+        for name in SIX_TEMPLATES {
+            let entry = catalog.get(name).unwrap();
+            assert_eq!(entry.tier, AssetTier::Embedded, "{name}");
+            // Zero validation problems, as shipped and with defaults resolved
+            // (interpolation, cron and spend-cap re-checks).
+            entry.manifest.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            let resolved = resolved_template(&catalog, name);
+            assert!(
+                !resolved.directories.is_empty(),
+                "{name} scaffolds directories"
+            );
+            // The payload loader accepts the materialized copy and finds its README.
+            let dir = catalog.materialized_dir(name).unwrap().unwrap();
+            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(loaded.name(), name);
+            assert!(
+                dir.join("README.md").is_file(),
+                "{name} ships its README.md payload"
+            );
+            // Every directory carries a starter README payload.
+            for directory in &resolved.directories {
+                let readme = directory.readme.as_deref().unwrap_or_default();
+                assert!(
+                    readme.trim_start().starts_with('#') && readme.trim().len() > 10,
+                    "{name}: directory '{}' needs a starter README payload",
+                    directory.path
+                );
+            }
+            // Every recommended connector is a catalog id, never an invented one.
+            for connector in &resolved.recommended_connectors {
+                assert!(
+                    CONNECTOR_CATALOG.contains(&connector.as_str()),
+                    "{name}: '{connector}' is not in the Department-SaaS-Connectors catalog"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_builtin_templates_declare_expected_autonomy_modes_and_roles() {
+        let catalog = embedded_catalog();
+        let spec = |name: &str| resolved_template(&catalog, name);
+
+        for name in &SIX_TEMPLATES[..4] {
+            assert_eq!(
+                spec(name).autonomy_mode,
+                AutonomyMode::DepartmentOwner,
+                "{name}"
+            );
+        }
+        for name in &SIX_TEMPLATES[4..] {
+            let template = spec(name);
+            assert_eq!(template.autonomy_mode, AutonomyMode::ZeroHuman, "{name}");
+            // A human is the last link of the default chain, so nothing is
+            // ever left without somebody accountable.
+            let default = &template.escalation["default"];
+            assert!(default.len() >= 2, "{name}: default chain {default:?}");
+        }
+        for name in SIX_TEMPLATES {
+            let template = spec(name);
+            assert!(!template.roles.is_empty(), "{name} declares roles");
+            assert!(template.escalation.contains_key("default"), "{name}");
+            assert!(template.escalation.len() > 1, "{name} routes categories");
+            assert!(!template.schedules.is_empty(), "{name} declares schedules");
+            // The resolved vocabulary: the retired draft names are never routed.
+            let keys: Vec<&String> = template.escalation.keys().collect();
+            assert!(
+                !keys.iter().any(|k| *k == "requirements.approve" || *k == "release.approve"),
+                "{name}: {keys:?}"
+            );
+        }
+
+        // Role ids, per the table in specs/Workspace-Templates.md.
+        let role_ids = |name: &str| spec(name).roles.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(
+            role_ids("solo-full-company"),
+            strings(&[
+                "founder_owner",
+                "engineering_owner",
+                "marketing_owner",
+                "finance_legal_owner"
+            ])
+        );
+        assert_eq!(
+            role_ids("engineering-department"),
+            strings(&["engineering_owner"])
+        );
+        assert_eq!(
+            role_ids("marketing-and-docs"),
+            strings(&["marketing_owner"])
+        );
+        assert_eq!(
+            role_ids("finance-and-legal"),
+            strings(&["finance_legal_owner"])
+        );
+        assert_eq!(
+            role_ids("zero-human-company"),
+            strings(&["autonomous_governor", "human_trustee"])
+        );
+        assert_eq!(
+            role_ids("zero-human-maintainer"),
+            strings(&["autonomous_maintainer", "human_maintainer"])
+        );
+
+        // Grants, per the table: the founder holds everything; each department
+        // owner holds exactly the categories the specification lists.
+        let grants = |name: &str, role: &str| {
+            let mut g = spec(name).roles.into_iter().find(|r| r.id == role).unwrap().grants;
+            g.sort();
+            g
+        };
+        let sorted = |items: &[&str]| {
+            let mut v = strings(items);
+            v.sort();
+            v
+        };
+        assert_eq!(
+            grants("solo-full-company", "founder_owner"),
+            strings(&["*"])
+        );
+        assert_eq!(
+            grants("engineering-department", "engineering_owner"),
+            sorted(&[
+                "requirements.change",
+                "task.create",
+                "task.steer",
+                "publication.approve",
+                "spend.approve"
+            ])
+        );
+        assert_eq!(
+            grants("marketing-and-docs", "marketing_owner"),
+            sorted(&[
+                "publication.approve",
+                "task.create",
+                "task.steer",
+                "requirements.change"
+            ])
+        );
+        assert_eq!(
+            grants("finance-and-legal", "finance_legal_owner"),
+            sorted(&[
+                "spend.approve",
+                "legal.approve",
+                "task.create",
+                "task.steer"
+            ])
+        );
+        assert!(spec("solo-full-company").escalation.contains_key("legal.approve"));
+        assert!(spec("finance-and-legal").escalation.contains_key("legal.approve"));
+        // The zero-human governor does not decide the categories that bind the
+        // organization beyond its envelope; the human does.
+        for category in ["requirements.change", "legal.approve", "org.change"] {
+            assert_eq!(
+                spec("zero-human-company").escalation[category],
+                strings(&["human_trustee"]),
+                "{category}"
+            );
+        }
+
+        // Schedules (id, cron), per the table in the specification.
+        let schedules = |name: &str| {
+            spec(name).schedules.into_iter().map(|s| (s.id, s.cron)).collect::<Vec<_>>()
+        };
+        let pairs = |v: &[(&str, &str)]| {
+            v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            schedules("solo-full-company"),
+            pairs(&[
+                ("daily-cross-department-briefing", "0 8 * * *"),
+                ("weekly-unit-economics-audit", "0 9 * * 1"),
+                ("weekly-marketing-ops-cycle", "0 10 * * 1"),
+            ])
+        );
+        assert_eq!(
+            schedules("engineering-department"),
+            pairs(&[
+                ("continuous-branch-promotion", "*/15 * * * *"),
+                ("daily-engineering-digest", "0 8 * * 1-5"),
+                ("nightly-test-debt-sweep", "0 2 * * *"),
+            ])
+        );
+        assert_eq!(
+            schedules("marketing-and-docs"),
+            pairs(&[
+                ("daily-channel-monitor-and-draft", "0 7 * * *"),
+                ("weekly-seo-geo-llms-audit", "0 9 * * 2"),
+                ("competitor-matrix-refresh", "0 6 * * 4"),
+            ])
+        );
+        assert_eq!(
+            schedules("finance-and-legal"),
+            pairs(&[
+                ("daily-ledger-and-token-reconciliation", "0 6 * * *"),
+                ("weekly-msa-dpa-redline-triage", "0 8 * * 1"),
+                ("monthly-close-and-compliance-pack", "0 7 1 * *"),
+            ])
+        );
+        assert_eq!(
+            schedules("zero-human-company"),
+            pairs(&[
+                ("autonomous-goal-dispatch", "*/30 * * * *"),
+                ("hourly-spend-and-policy-watchdog", "0 * * * *"),
+                ("daily-trustee-audit-digest", "0 8 * * *"),
+            ])
+        );
+        assert_eq!(
+            schedules("zero-human-maintainer"),
+            pairs(&[
+                ("issue-and-pr-webhook-triage-sweep", "*/20 * * * *"),
+                ("daily-dependency-and-security-audit", "0 4 * * *"),
+            ])
+        );
+        let maintainer = spec("zero-human-maintainer");
+        assert_eq!(maintainer.triggers.len(), 1);
+        assert_eq!(maintainer.triggers[0].id, "issue-and-pr-webhook-triage");
+
+        // The zero-human mechanisms of "How zero-human Mode Adapts the
+        // Workspace Lifecycle" are declared options with the specified defaults.
+        let option_default = |name: &str, key: &str| {
+            let values = catalog.get(name).unwrap().manifest.resolve_options(&BTreeMap::new());
+            let values = values.unwrap_or_else(|e| panic!("{name}: {e}"));
+            values[key].clone()
+        };
+        for name in &SIX_TEMPLATES[4..] {
+            assert_eq!(option_default(name, "min_review_vendors"), "3", "{name}");
+            assert_eq!(
+                option_default(name, "question_automation_mode"),
+                "oracle-consensus",
+                "{name}"
+            );
+        }
+        assert_eq!(
+            option_default("zero-human-maintainer", "daily_spend_cap_usd"),
+            "50"
+        );
+    }
+
+    /// The roles, escalation and spend of every shipped template are accepted
+    /// by the real `ah-org-context` parser (closed `RequestCategory`
+    /// vocabulary, no dangling roles).
+    #[test]
+    fn test_builtin_templates_org_blocks_pass_ah_org_context_validation() {
+        let catalog = embedded_catalog();
+        let quoted = |items: &[String]| {
+            items.iter().map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(", ")
+        };
+        for name in SIX_TEMPLATES {
+            let template = resolved_template(&catalog, name);
+            let mut doc = String::from("schema = \"ah.org-context.v1\"\n");
+            for role in &template.roles {
+                doc.push_str(&format!(
+                    "[[roles]]\nid = \"{}\"\ngrants = [{}]\n",
+                    role.id,
+                    quoted(&role.grants)
+                ));
+            }
+            doc.push_str("[escalation]\n");
+            for (category, chain) in &template.escalation {
+                doc.push_str(&format!("\"{category}\" = [{}]\n", quoted(chain)));
+            }
+            doc.push_str("[spend]\n");
+            for role in &template.roles {
+                let monthly = match &role.monthly_spend_usd {
+                    Some(OptionValue::Int(n)) => n.to_string(),
+                    Some(OptionValue::Str(s)) => format!("\"{s}\""),
+                    _ => continue,
+                };
+                doc.push_str(&format!("{} = {{ monthly_usd = {monthly} }}\n", role.id));
+            }
+            let org = ah_org_context::parse(&doc)
+                .unwrap_or_else(|e| panic!("{name}: ah-org-context rejects it: {e}\n{doc}"));
+            let escalation = org.escalation.as_ref().expect("escalation parsed");
+            assert!(!escalation.default.is_empty(), "{name}");
+            assert_eq!(
+                escalation.by_category.len(),
+                template.escalation.len() - 1,
+                "{name}"
+            );
+        }
     }
 }

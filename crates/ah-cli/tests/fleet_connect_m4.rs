@@ -379,7 +379,10 @@ fn test_resident_mode_toggles_never_elevate() {
     let registration_dir = if cfg!(target_os = "macos") {
         home.join("Library").join("LaunchAgents")
     } else {
-        root.join("config").join("systemd").join("user")
+        // Under `_AH_TEST_HOME` the unit follows the test home; the
+        // `XDG_CONFIG_HOME` exported above is the kind of inherited value the
+        // engine must ignore there.
+        home.join(".config").join("systemd").join("user")
     };
     log.record(format!(
         "registration dir after enable+disable: {:?}",
@@ -762,8 +765,10 @@ fn test_package_postinstall_activates_no_resident_mode() {
         r"CurrentVersion\Run",
         "CurrentVersion\\\\Run",
         ".config/autostart",
-        "ah enroll install",
+        // Every enrollment form (signing in, the unattended operator form),
+        // and the retired command that made operator enrollments.
         "ah login",
+        "ah enroll install",
         // Both spellings: `ah server autostart` is the documented surface and
         // `ah daemon autostart` the legacy alias, and a package activating a
         // mode behind the user's back is equally forbidden through either.

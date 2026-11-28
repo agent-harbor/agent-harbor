@@ -1721,6 +1721,16 @@ impl EncryptedChatHistoryStore {
             // one-time migration appends it, so a new and a migrated store
             // have the same column order.
             "ALTER TABLE chat_sessions ADD COLUMN account_key TEXT",
+            // FSA5: the tenant and the recording sequence of the session
+            // index (`specs/Fleet-Session-Archive.md` §4). A migrated
+            // database has them from migration
+            // `20261028000100_chat_history_session_index`, in this order; a
+            // store opened on an unmigrated pool gets them here.
+            "ALTER TABLE chat_sessions ADD COLUMN org_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'",
+            "ALTER TABLE chat_sessions ADD COLUMN index_source_seq INTEGER",
+            "ALTER TABLE chat_blind_index ADD COLUMN org_id TEXT NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000'",
+            "CREATE INDEX IF NOT EXISTS idx_chat_sessions_org_updated ON chat_sessions (org_id, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_chat_blind_index_org_token ON chat_blind_index (org_id, token_kind, token_hmac, session_id)",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
         }
@@ -3469,6 +3479,9 @@ pub use status::{
 // browser collector (AL13), kept in its own file.
 mod profile_throttle;
 pub use profile_throttle::{BrowserProfileThrottle, ensure_backfill_cursor_schema};
+
+// The server's index of recorded sessions (FSA5), kept in its own file.
+pub mod session_index;
 
 // `AHH1` export/import bundles (HBR4), kept in their own file.
 mod bundle;

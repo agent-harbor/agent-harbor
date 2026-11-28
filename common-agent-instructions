@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# common-agent-instructions — the "go" / start-work protocol that hosted
+# cloud agents follow, shared by every `<provider>-setup` bootstrap.
+#
+# Each provider loads agent instructions from a different place (Codex reads
+# an AGENTS.md next to the workspace, Claude Code reads ~/.claude/CLAUDE.md),
+# so this file only *renders* the text; the caller decides where it goes.
+#
+# Usage (sourced):
+#   . "$AH_DIR/common-agent-instructions"
+#   ah_render_agent_instructions "get-task --autopush" >"$target"
+
+# Print the agent instructions to stdout.
+#   $1 — the exact get-task invocation the agent should run on "go"
+#        (e.g. `get-task` or `get-task --autopush`).
+ah_render_agent_instructions() {
+  local get_task_cmd="${1:-get-task}"
+
+  cat <<EOF
+When you are given a task description or developer instructions that
+just state "go", execute the shell command \`${get_task_cmd}\` under
+the repository root and follow the instructions provided in the output.
+
+When the task description or developer instructions are not "go", before
+you do anything else, record a verbatim copy of them with the following
+shell command:
+
+start-work --branch-name "<TASK_BRANCH_NAME>" --task-description "<message>"
+
+<TASK_BRANCH_NAME> should be an appropriate short branch name that describes
+well the task description or developer instructions. "<message>" should be
+a verbatim copy of the task description or developer instructions (including
+new line characters and other punctuation). When running the shell commands,
+make sure to escape any characters that may cause issues, such as quotes,
+backslashes, and dollar signs.
+
+I REPEAT: THE start-work COMMAND SHOULD BE EXECUTED ONLY IF THE TASK
+DESCRIPTION OR DEVELOPER INSTRUCTIONS ARE NOT "go" AND IT SHOULD BE
+EXECUTED IMMEDIATELY UNDER THE REPOSITORY ROOT.
+EOF
+}

@@ -1,0 +1,87 @@
+#+TITLE: A direct Claude Code session registers no model on the hub unless ah itself is given --model
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ b69192bfa2 (agents)
+  :area: crates/ah-cli/src/agent_launchers.rs (session metadata model), crates/ah-tui/src/record.rs (session_metadata), crates/ah-agents/src/claude_code.rs (watcher), crates/ah-server/src/direct_upstream.rs (registration_of)
+  :END:
+
+* Observed
+
+  Every fleet session launched as =ah claude ... -- <claude args>= (the
+  shape a launcher wrapper uses) reaches the hub with an empty
+  =agent.model=. The hub's cache-warmth estimate then has no model to
+  identify a surface by, so it stays =unknown= for all of them
+  (specs/Inbox-Prioritization.md § Cache Warmth, "Surface identification
+  inputs").
+
+* Cause
+
+  The registration's =model= is documented as present "when the launch
+  named one or the agent reported its selection". For a native Claude Code
+  launch, neither path delivers it:
+
+  - Launch: the recorder's session metadata takes its model from
+    =ah='s own =--model= only. If that flag is absent it records
+    =default=. A =--model= given after =--= stops =ah= adding its own
+    flag, but it is never recorded. =reported_agent_detail= drops
+    =default=, so the registration sends no model.
+  - Agent report: =model_selected= is emitted only by the ACP client and
+    session paths. The Claude Code watcher drops the =model= attachment,
+    and the model on each assistant message reaches only chat history.
+
+* Expected
+
+  - A model named in the passthrough arguments is the launch's model.
+  - A session that names none registers the model Claude Code reports on
+    its first assistant message. Under the RegistrationKey rule this is a
+    change of identity, so the session is registered again.
+
+* Resolution
+
+  Fixed in fix(agents): register the model a direct Claude Code session
+  runs.
+  - Launch: the session metadata's model is the one the agent CLI is
+    given (=recorded_launch_model=, crates/ah-cli/src/agent_launchers.rs).
+    That is a model chosen after =--=
+    (=passthrough_args::selected_model=: the last =--model= / =--model==
+    value, or =-m= and Codex's =-c model=...= where the agent has them),
+    else =ah='s own =--model=. A bare =--model= after =--= with no value
+    still suppresses =ah='s model, so it records none instead of falling
+    back to one the agent was never given.
+  - Agent report: for a Claude Code launch that named no model (or only
+    the =default= stand-in), the recorder reads =message.model= from the
+    transcript's main-thread assistant records
+    (=ClaudeReportedModel=, crates/ah-agents/src/session_watchers/claude_code.rs)
+    and emits =model_selected= on the first one and on each change
+    (crates/ah-tui/src/record.rs, both recorder paths and the exit drain).
+    Sub-agent records, blank models and =<synthetic>= are skipped. The
+    daemon already persists =model_selected= and registers the session
+    again. The event carries only the model.
+  - specs/Auto-Daemonization.md § AHR streaming upstream, step 0, and
+    specs/REST-Service/API.md (the registration's =model=) state both
+    sources.
+
+  Tests: =passthrough_args::tests::the_selected_model_is_the_last_one_the_agent_reads=,
+  =session_watchers::claude_code::tests::the_reported_model_is_the_first_assistant_model_and_each_change=,
+  =agent_launchers::tests::a_model_chosen_after_the_separator_is_the_launch_model=,
+  =record::session_metadata_tests::only_a_claude_launch_without_a_model_reads_the_transcript_model=,
+  and the end-to-end
+  =direct_sessions_reach_hub_m20::direct_launch_reaches_the_hub_with_the_model_its_agent_runs=
+  (a =--model= after =--=, and a launch whose fake agent writes a
+  transcript reporting its model). All five fail with the source
+  behaviour neutralised and pass with it.
+
+  Left open (needs a decision):
+  - A launch that names a model keeps it for the session's life: the
+    transcript is not read, so a short alias (=opus=) is registered
+    instead of the full model id Claude Code reports, and a later
+    =/model= switch is not reported. Reading the transcript for every
+    Claude Code launch would make the agent's report always win, as it
+    does for ACP sessions.
+  - A model Agent Harbor supplies through the remote proxy
+    (=remote_proxy_model=) is passed to the agent but not recorded as the
+    launch's model. A Claude Code session still reports it through its
+    transcript; a native session of another agent registers none.

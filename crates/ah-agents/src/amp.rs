@@ -177,7 +177,7 @@ impl AmpAgent {
         // pins a specific installed build this way, exactly like
         // claude/codex/opencode/goose/grok/gemini/qwen/copilot). Only when
         // nothing is resolved do we fall back to a plain `amp` PATH lookup.
-        let resolved = binary_resolver::resolve_preferred_binary("amp", "AH_AMP_BINARY");
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Amp);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("amp")
                 .ok()
@@ -911,6 +911,8 @@ mod tests {
             copy_credentials: false,
             env_vars: vec![],
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -924,6 +926,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 

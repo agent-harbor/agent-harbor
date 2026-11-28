@@ -88,8 +88,20 @@ fn locate_shim_artifact(profile: &str) -> PathBuf {
     );
 }
 
-/// Find the path to the built shim library
+/// Find the path to the built shim library.
+///
+/// `AH_CMDTRACE_SHIM` first: the nextest setup script
+/// `scripts/build-cmdtrace-shim-for-tests.sh` builds the shim for every test
+/// of this package (`.config/nextest.toml`) and exports its path. The shim
+/// is another package's cdylib, which `cargo nextest run -p` of this crate
+/// does not rebuild, so the search of the target directory below may find an
+/// artifact older than the shim's sources; it remains only for runs without
+/// the setup script (a plain `cargo test`, or Windows, where the script does
+/// not run).
 pub fn find_shim_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("AH_CMDTRACE_SHIM").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     locate_shim_artifact(&profile)
 }

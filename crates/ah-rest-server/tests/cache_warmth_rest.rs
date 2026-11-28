@@ -192,6 +192,7 @@ fn captured_request(at: DateTime<Utc>) -> SessionEvent {
             task_id: None,
             provider_host: Some(b"api.anthropic.com".to_vec()),
             cache_observation: None,
+            exchange_id: None,
         })),
     })
 }

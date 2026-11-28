@@ -10,12 +10,12 @@ use crate::core::{self, ShimState};
 #[cfg(target_os = "macos")]
 use crate::hook_safe_io::HookSafeIO;
 use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
+use crate::signal_safe::{self, ChildTable, FrameWriteError, PendingEnds};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::{
     CommandChunk, CommandEnd, CommandStart, UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
 };
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, OsString, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
@@ -84,8 +84,17 @@ thread_local! {
     ///    without serialization. One connection per thread means exactly
     ///    one writer per fd, so serialization is implicit.
     static CLIENT: RefCell<ThreadClient> = const {
-        RefCell::new(ThreadClient { owner_pid: 0, client: None })
+        RefCell::new(ThreadClient { owner_pid: 0, client: None, broken: false })
     };
+
+    /// Whether this thread has accessed [`CLIENT`] from [`with_client`].
+    ///
+    /// `CLIENT` has a destructor, so the first access on a thread registers
+    /// it with the C library (`__cxa_thread_atexit_impl`), which allocates.
+    /// A hook that may run in a signal handler touches `CLIENT` only once
+    /// this is set, i.e. once that registration is behind it. A `Cell<bool>`
+    /// with a constant initialiser needs no registration of its own.
+    static CLIENT_TOUCHED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct ThreadClient {
@@ -95,6 +104,61 @@ struct ThreadClient {
     /// to write to, so we drop it and reconnect from scratch.
     owner_pid: u32,
     client: Option<CommandTraceClient<ShimIO>>,
+    /// A frame went out only in part (see [`FrameWriteError::Torn`]): the
+    /// stream's framing is lost, so the connection must not carry anything
+    /// more. Set where dropping the client is not allowed (a signal
+    /// handler); the next [`with_client`] drops it and reconnects.
+    broken: bool,
+}
+
+/// Where the recorder connection is moved once it is open, so that a
+/// program's own descriptors (`exec 3>file`, the socket ssh opens right after
+/// `closefrom(3)`) rarely land on it. Ownership does not rest on this: the
+/// client checks what its descriptor names before every use.
+const RECORDER_FD_FLOOR: i32 = 1000;
+
+/// The program closed or replaced descriptors `first..=last` through a hooked
+/// call. If this thread's recorder connection is among them, forget it: the
+/// descriptor is already gone or the program's, so the client must not close
+/// it (its `Drop` checks), and the next event reconnects. Other threads'
+/// connections are caught by the same check when they next use them.
+///
+/// Only in the process that opened the connection. In a child forked or
+/// vforked from it (CPython's `subprocess` closes inherited descriptors with
+/// `close_range` in a `vfork` child) the client is the parent's: a vforked
+/// child runs on the parent's memory, so dropping it there would take the
+/// parent's connection away and leak its descriptor. A forked child's copy
+/// is dropped by its first `with_client`, whose `Drop` checks the identity
+/// first. What runs here is `getpid`, and at most `fstat` and `close` from
+/// that `Drop`: nothing that locks or allocates.
+fn forget_client_in(first: i32, last: i32) {
+    let me = unsafe { libc::getpid() } as u32;
+    let _ = CLIENT.try_with(|cell| {
+        // Borrowed further up this thread's stack means the call came from
+        // the client itself (closing its own descriptor); nothing to forget.
+        if let Ok(mut tc) = cell.try_borrow_mut() {
+            if tc.owner_pid == me
+                && tc.client.as_ref().is_some_and(|c| (first..=last).contains(&c.raw_handle()))
+            {
+                tc.client = None;
+            }
+        }
+    });
+}
+
+/// `false` in a child forked or vforked from the process this thread's
+/// connection belongs to, before the child connected itself. Such a child
+/// must not change the shim's state: after `vfork` it is the parent's.
+#[cfg(target_os = "linux")]
+fn in_connection_owning_process() -> bool {
+    let me = unsafe { libc::getpid() } as u32;
+    CLIENT
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map(|tc| tc.owner_pid == 0 || tc.owner_pid == me)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 /// PID of the process that already self-reported. Lets us send exactly
@@ -131,28 +195,29 @@ impl Drop for TraceGuard {
     }
 }
 
-/// Tracks spawned child processes for CommandEnd event correlation.
+/// The children this process started (by `fork`, `posix_spawn` or
+/// `posix_spawnp`) and has not reaped, with their start times, so the wait
+/// hooks report the end of those only.
 ///
-/// Maps child PID to the timestamp (in nanoseconds since Unix epoch) when
-/// the process was spawned. This is used to calculate duration when the
-/// process exits.
-///
-/// Access always goes through `try_lock` so a fork-inherited locked state
-/// fails open instead of deadlocking. The data is diagnostic — losing the
-/// occasional duration is acceptable; permanently blocking the shim is not.
-static SPAWNED_CHILDREN: Mutex<Option<HashMap<libc::pid_t, u64>>> = Mutex::new(None);
+/// Lock-free and fixed-size (see [`ChildTable`]): the wait hooks run inside
+/// `SIGCHLD` handlers, where neither a lock nor an allocation is allowed, and
+/// the `fork` hook's child must not inherit a lock in a locked state.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+static SPAWNED_CHILDREN: ChildTable = ChildTable::new();
 
-/// Read `socket_path` from the shim state. Uses `try_lock` so a fork-
-/// inherited locked state on the shim-state mutex cannot stall us; returns
-/// `None` if the shim is not Ready or the lock cannot be acquired.
-fn shim_socket_path() -> Option<String> {
-    let state_mutex = crate::core::get_or_initialize_shim_state()?;
-    let state = state_mutex.try_lock().ok()?;
-    if let ShimState::Ready { socket_path, .. } = &*state {
-        Some(socket_path.clone())
-    } else {
-        None
-    }
+/// `CommandEnd`s produced where they could not be sent: a wait hook on a
+/// thread with no connection of its own, or one that interrupted this
+/// thread's own trace traffic. Drained by the next hook that holds a usable
+/// connection (see [`drain_pending_ends`]).
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+static PENDING_ENDS: PendingEnds = PendingEnds::new();
+
+/// The recorder's socket path, or `None` if the shim is not Ready. Takes no
+/// lock (`core::ready_socket_path`), so neither a state mutex left locked in
+/// a forked child nor another thread's `fork` holding it keeps a thread from
+/// connecting.
+fn shim_socket_path() -> Option<&'static str> {
+    crate::core::ready_socket_path()
 }
 
 /// Look up the stream type (stdout/stderr) for an fd. Returns `None` when
@@ -202,6 +267,9 @@ where
             Ok(tc) => tc,
             Err(_) => return,
         };
+        // From here on a hook in a signal handler on this thread may borrow
+        // `CLIENT` without allocating (see `CLIENT_TOUCHED`).
+        let _ = CLIENT_TOUCHED.try_with(|touched| touched.set(true));
 
         // Detect post-fork. The inherited fd is shared with the parent;
         // writing to it would interleave with the parent's traffic at byte
@@ -213,6 +281,33 @@ where
             tc.owner_pid = me;
         }
 
+        // The program may have closed the connection behind our back
+        // (`closefrom`/`close_range`, which ssh and most daemons call at
+        // startup, a raw syscall, a `dup2` over it) and reused the number
+        // for its own socket. The client checks what the descriptor names;
+        // a detached one is dropped without being touched, and the event
+        // goes out on a fresh connection instead.
+        if tc.client.as_mut().is_some_and(|c| !c.owns_connection()) {
+            tc.client = None;
+        }
+        // A frame torn by a signal-context send (see `ThreadClient::broken`)
+        // ended this connection's usefulness; drop it here, where that may
+        // allocate and close.
+        if tc.broken {
+            tc.client = None;
+            tc.broken = false;
+        }
+
+        // A child forked from a multithreaded process, before it execs, does
+        // not connect: connecting builds a configuration and a self-report
+        // from the environment, which is no place for a process that may have
+        // inherited locks nothing will release. It uses the connection its
+        // parent opened for it in `my_fork`, or sends nothing.
+        // @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+        if tc.client.is_none() && crate::fork_window::in_child_of_threaded_parent() {
+            return;
+        }
+
         if tc.client.is_none() {
             let socket_path = match shim_socket_path() {
                 Some(p) => p,
@@ -220,25 +315,28 @@ where
             };
             let config =
                 match ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
+                    .descriptor_floor(RECORDER_FD_FLOOR)
                     .build()
                 {
                     Ok(c) => c,
                     Err(_) => return,
                 };
-            let mut client =
-                match CommandTraceClient::connect(Path::new(&socket_path), &config, make_shim_io())
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(state) = current_shim_state() {
-                            core::log_message(
-                                &state,
-                                &format!("Connection attempt failed (will retry): {}", e),
-                            );
-                        }
-                        return;
+            let mut client = match CommandTraceClient::connect(
+                Path::new(socket_path),
+                &config,
+                make_shim_io(),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(state) = current_shim_state() {
+                        core::log_message(
+                            &state,
+                            &format!("Connection attempt failed (will retry): {}", e),
+                        );
                     }
-                };
+                    return;
+                }
+            };
 
             // Self-report exactly once per process. Loser of the CAS
             // observes its own pid and skips. After fork, the inherited
@@ -262,37 +360,132 @@ where
             tc.client = Some(client);
         }
 
+        // Ends a wait hook could not send where it ran go out first, on
+        // whichever thread next holds a connection.
+        drain_pending_ends(&mut tc, me);
+        if tc.broken {
+            tc.client = None;
+            tc.broken = false;
+            return;
+        }
+
         if let Some(client) = tc.client.as_mut() {
             f(client);
         }
     });
 }
 
-/// Register a spawned child process for later CommandEnd tracking.
+/// Send every `CommandEnd` this process has queued in [`PENDING_ENDS`] over
+/// `tc`'s connection, as stack-built frames written with a raw `write(2)`.
 ///
-/// Called from posix_spawn/posix_spawnp hooks after a successful spawn.
-fn register_spawned_child(pid: libc::pid_t) {
-    let start_time_ns = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-
-    if let Ok(mut guard) = SPAWNED_CHILDREN.try_lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        map.insert(pid, start_time_ns);
+/// Async-signal-safe: it allocates nothing, takes no lock and never connects
+/// (`owns_connection` is an `fstat`). The caller holds `tc` mutably and is
+/// inside a [`TraceGuard`], so no other frame on this connection is in
+/// flight. A frame that went out only in part marks the connection broken;
+/// its end stays queued and is sent again on the next connection.
+fn drain_pending_ends(tc: &mut ThreadClient, me: u32) {
+    if !PENDING_ENDS.any() || tc.broken || tc.owner_pid != me {
+        return;
+    }
+    let Some(client) = tc.client.as_mut() else {
+        return;
+    };
+    if !client.owns_connection() {
+        return;
+    }
+    let fd = client.raw_handle();
+    let mut torn = false;
+    PENDING_ENDS.drain(me, |end| match signal_safe::write_frame(fd, end) {
+        Ok(()) => true,
+        Err(FrameWriteError::NothingWritten) => false,
+        Err(FrameWriteError::Torn) => {
+            torn = true;
+            false
+        }
+    });
+    if torn {
+        tc.broken = true;
     }
 }
 
-/// Unregister a spawned child and return its start time if it was tracked.
-///
-/// Called from wait/waitpid hooks when a child process exits.
-fn unregister_spawned_child(pid: libc::pid_t) -> Option<u64> {
-    if let Ok(mut guard) = SPAWNED_CHILDREN.try_lock() {
-        if let Some(map) = guard.as_mut() {
-            return map.remove(&pid);
-        }
+/// Run `f` with this thread's [`ThreadClient`], if a hook that may be running
+/// in a signal handler may use it: never as the first access to `CLIENT`, and
+/// never inside a trace operation on this thread. The signal-context
+/// counterpart of [`with_client`]: it never connects, allocates, locks or
+/// reads the environment. `f` gets the calling process's pid too.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+fn with_client_signal_safe(f: impl FnOnce(&mut ThreadClient, u32)) {
+    // Never the first access to `CLIENT` on this thread (it would register
+    // the slot's destructor, which allocates).
+    if !CLIENT_TOUCHED.try_with(|touched| touched.get()).unwrap_or(false) {
+        return;
     }
-    None
+    // Inside a trace operation on this thread (the signal interrupted one, or
+    // this is a nested hook), a frame may be half-written on this thread's
+    // connection: leave the queue to the next trace operation, on any thread,
+    // which drains it before its own event.
+    let Some(_trace_guard) = TraceGuard::try_enter() else {
+        return;
+    };
+    let me = unsafe { libc::getpid() } as u32;
+    let _ = CLIENT.try_with(|cell| {
+        if let Ok(mut tc) = cell.try_borrow_mut() {
+            f(&mut tc, me);
+        }
+    });
+}
+
+/// Send the queued `CommandEnd`s over this thread's existing connection, if
+/// it has a usable one (see [`with_client_signal_safe`]), so the hooks of
+/// async-signal-safe functions (the wait family, `_exit`) may call it from a
+/// signal handler. Ends it cannot send stay queued for the next
+/// [`with_client`] on any thread of this process.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+fn flush_pending_ends_signal_safe() {
+    if !PENDING_ENDS.any() {
+        return;
+    }
+    with_client_signal_safe(drain_pending_ends);
+}
+
+/// Queue the end of process `pid` with wait status `status` and send it if
+/// this thread can do so safely. Stopped/continued statuses are ignored.
+/// Async-signal-safe.
+fn queue_command_end(pid: libc::pid_t, status: libc::c_int) {
+    let Some((exit_code, signal)) = decode_terminal_status(status) else {
+        return;
+    };
+    let end = CommandEnd {
+        command_id: u32::try_from(pid).map_or(UNATTRIBUTED_COMMAND_ID, command_id_for_pid),
+        exit_code,
+        signal,
+        end_time_ns: signal_safe::now_ns(),
+    };
+    let me = unsafe { libc::getpid() } as u32;
+    // Lost only when the queue is full; `PendingEnds` counts the drop.
+    let _ = PENDING_ENDS.push(me, &end);
+    flush_pending_ends_signal_safe();
+}
+
+/// `(exit_code, signal)` of a terminal wait status, `None` for a stopped or
+/// continued one.
+fn decode_terminal_status(status: libc::c_int) -> Option<(u32, u32)> {
+    if libc::WIFEXITED(status) {
+        Some((libc::WEXITSTATUS(status) as u32, 0))
+    } else if libc::WIFSIGNALED(status) {
+        Some((0, libc::WTERMSIG(status) as u32))
+    } else {
+        None
+    }
+}
+
+/// Register a spawned child process for later CommandEnd tracking.
+///
+/// Called from the `fork`, `posix_spawn` and `posix_spawnp` hooks after a
+/// successful spawn. Async-signal-safe.
+fn register_spawned_child(pid: libc::pid_t) {
+    // A full table leaves this child's end unreported; nothing else breaks.
+    let _ = SPAWNED_CHILDREN.register(pid, signal_safe::now_ns());
 }
 
 /// Eagerly establish the calling thread's connection to the trace server.
@@ -372,42 +565,27 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
     });
 }
 
-/// Send a CommandEnd message for a terminated child process.
+/// Send a CommandEnd message for process `pid`, connecting if needed.
 ///
-/// Called from wait/waitpid/wait4 hooks when a child exits. Decodes the
-/// wait status into exit code or termination signal; processes that were
-/// merely stopped/continued are skipped (we only report terminal states).
-///
-/// # Arguments
-///
-/// * `pid` - The PID of the terminated child process.
-/// * `status` - The wait status as returned by wait/waitpid.
-/// * `start_time_ns` - Optional start time from our tracking. Unused on
-///   the wire today; the server resolves CommandStart→CommandEnd by pid.
-pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: Option<u64>) {
-    // Extract exit code or signal from wait status. Skip stopped/continued.
-    let (exit_code, signal) = if libc::WIFEXITED(status) {
-        (libc::WEXITSTATUS(status) as u32, 0u32)
-    } else if libc::WIFSIGNALED(status) {
-        (0u32, libc::WTERMSIG(status) as u32)
-    } else {
+/// Called from the `exit` hook (see [`send_self_command_end`]); `exit` is not
+/// async-signal-safe, so this may allocate and connect like every other
+/// event. The wait hooks and `_exit`, which a program may call from a signal
+/// handler, use [`queue_command_end`] and [`send_self_end_signal_safe`]
+/// instead. Decodes the wait status into
+/// exit code or termination signal; stopped/continued statuses are skipped.
+pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
+    let Some((exit_code, signal)) = decode_terminal_status(status) else {
         return;
     };
 
     with_client(|client| {
-        let end_time_ns = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-
         let command_end = CommandEnd {
             // The message carries no pid; the id is what names the process
-            // that ended (this process from an exit hook, the reaped child
-            // from a wait hook).
+            // that ended.
             command_id: u32::try_from(pid).map_or(UNATTRIBUTED_COMMAND_ID, command_id_for_pid),
             exit_code,
             signal,
-            end_time_ns,
+            end_time_ns: signal_safe::now_ns(),
         };
 
         if let Err(e) = client.send_command_end(command_end) {
@@ -422,26 +600,78 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: O
     });
 }
 
-/// Update FD mapping when a new FD is created from an old one
+/// The shim state for a change to the stdout/stderr map, never waited on
+/// without a bound.
+///
+/// Tried once when the call came from inside the shim itself (a hooked
+/// `close` made by the client, or by another library's fork handler while
+/// `my_fork` holds the state across `fork`), so a hook never waits on a lock
+/// its own thread holds, and in a forked child before it execs, in case
+/// `my_fork` could not take the lock before forking ([`lock_for_fork`]).
+/// Otherwise tried, sleeping between tries, for [`FORK_LOCK_PATIENCE`], the
+/// same bound `my_fork` uses: `close`, `dup2` and `fcntl` are
+/// async-signal-safe, so this may run in a signal handler that interrupted a
+/// holder on its own thread, and a blocking `lock` would never return there.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimState>> {
+    let state = crate::core::get_or_initialize_shim_state()?;
+    let patient =
+        !(IN_TRACE.try_with(|c| c.get()).unwrap_or(true) || crate::fork_window::in_fork_window());
+    lock_for_fork(state, patient)
+}
+
+/// Update FD mapping when a new FD is created from an old one.
+///
+/// May run in a signal handler (see [`lock_shim_state_for_update`]), so no
+/// insertion that would grow the table either (the table is created with
+/// spare capacity, `core::FD_TABLE_CAPACITY`). A mapping skipped either way
+/// only leaves a duplicated stdout/stderr descriptor untraced.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
 fn update_fd_mapping(oldfd: i32, newfd: i32) {
-    if let Some(ref mut state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
+    if let Some(ref mut state_guard) = lock_shim_state_for_update() {
         if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
             if let Some(&stream_type) = fd_table.get(&oldfd) {
-                fd_table.insert(newfd, stream_type);
+                if fd_table.len() < fd_table.capacity() || fd_table.contains_key(&newfd) {
+                    fd_table.insert(newfd, stream_type);
+                }
             }
         }
     }
 }
 
-/// Remove FD mapping when FD is closed
+/// Remove FD mapping when FD is closed. `close` is async-signal-safe:
+/// `try_lock`, as in [`update_fd_mapping`]; removal never allocates. A
+/// removal skipped leaves a stale entry, so a later descriptor at that number
+/// may be traced as stdout or stderr.
 fn remove_fd_mapping(fd: i32) {
-    if let Some(ref mut state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
+    if let Some(ref mut state_guard) = lock_shim_state_for_update() {
         if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
             fd_table.remove(&fd);
+        }
+    }
+}
+
+/// Remove the mappings of every FD in `first..=last` (`close_range`,
+/// `closefrom`), so a descriptor the program opens at one of those numbers
+/// later is not traced as stdout or stderr.
+///
+/// `try_lock`, not `lock`: these calls are typical in a forked child before
+/// `exec` (Python's `subprocess` closes inherited descriptors with
+/// `close_range`), where a state mutex another parent thread held at the fork
+/// stays locked forever. A missed removal only leaves a stale entry. Skipped
+/// in a child that shares or copies its parent's state (see
+/// [`in_connection_owning_process`]): CPython calls `close_range` in a
+/// `vfork` child, where removing entries would remove the parent's.
+#[cfg(target_os = "linux")]
+fn remove_fd_mappings_in(first: i32, last: i32) {
+    if !in_connection_owning_process() {
+        return;
+    }
+    if let Some(ref mut state_guard) =
+        crate::core::get_or_initialize_shim_state().and_then(|s| s.try_lock().ok())
+    {
+        if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
+            fd_table.retain(|fd, _| !(first..=last).contains(fd));
         }
     }
 }
@@ -578,15 +808,157 @@ pub unsafe fn extract_command_info(
 
 // Common POSIX hooks using stackable-hooks
 
+/// How long [`lock_for_fork`] keeps trying for a lock another thread holds.
+/// The hooks hold the state mutex for microseconds and `my_fork` for one
+/// `fork`; waiting longer means this thread holds the lock itself.
+const FORK_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The first and the longest pause between two tries of [`lock_for_fork`].
+/// The pause doubles from the first to the longest, so a lock held for
+/// microseconds is had almost at once and one held across a `fork` costs a
+/// waiter a few dozen wake-ups, not a spin.
+const FORK_LOCK_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_micros(10);
+const FORK_LOCK_LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// `mutex`, for [`my_fork`] to hold across the real `fork`.
+///
+/// Not a blocking `lock`: it would wait forever when this thread already
+/// holds the lock, which happens when `fork` is called from a signal handler
+/// that interrupted a hook, or from inside the shim (`patient` is then
+/// `false` and the lock is tried once). Otherwise it is tried, sleeping
+/// between tries, for [`FORK_LOCK_PATIENCE`]. `None` (also for a poisoned
+/// lock) means the fork goes ahead without it, and the child's hooks only try
+/// it (`crate::fork_window::in_fork_window`).
+///
+/// The waiter sleeps (`nanosleep`, async-signal-safe like the rest of this
+/// path) rather than `sched_yield`s. The holder may be `my_fork` in the real
+/// `fork`, which in a multithreaded process takes as long as copying its
+/// address space; every other thread that closes or duplicates a descriptor
+/// meanwhile waits here. Yielding kept each of them runnable, so on a host
+/// with no idle CPU they took CPU time from the forking thread and made every
+/// `fork` slower: a multithreaded program forking in a loop under the shim
+/// (`tests/fork_exec_window.rs`) took 18 to 20 s on a busy 8-CPU Linux VM
+/// with yielding waiters and 10 to 11 s with sleeping ones.
+fn lock_for_fork<T>(mutex: &Mutex<T>, patient: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + FORK_LOCK_PATIENCE;
+    let mut pause = FORK_LOCK_FIRST_PAUSE;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let now = std::time::Instant::now();
+        if !patient || now >= deadline {
+            return None;
+        }
+        let nap = pause.min(deadline - now);
+        let request = libc::timespec {
+            tv_sec: 0,
+            // Below a second (`FORK_LOCK_LONGEST_PAUSE`), so it fits.
+            tv_nsec: nap.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: `request` is a valid timespec and the remainder is not
+        // asked for. An early wake-up (a signal) only means an earlier try.
+        unsafe {
+            libc::nanosleep(&request, std::ptr::null_mut());
+        }
+        pause = (pause * 2).min(FORK_LOCK_LONGEST_PAUSE);
+    }
+}
+
+/// Open a recorder connection for a child about to be forked from a
+/// multithreaded process, so that the child reports its exec without
+/// connecting (see [`my_fork`]). `None` when the shim is not Ready or the
+/// recorder cannot be reached; the child then reports nothing itself.
+fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
+    let _guard = TraceGuard::try_enter()?;
+    // No lock: another thread's `fork` holds the state mutex for as long as
+    // its `fork` takes, which on a loaded host outlasts any bounded wait, and
+    // a child without this connection cannot report its exec.
+    let socket_path = shim_socket_path()?;
+    // Bounded, unlike the per-thread connection: the parent waits for this
+    // handshake before every fork, and the child keeps the timeouts for the
+    // one start it sends.
+    let config = ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
+        .descriptor_floor(RECORDER_FD_FLOOR)
+        .read_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
+        .write_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
+        .build()
+        .ok()?;
+    CommandTraceClient::connect(Path::new(socket_path), &config, make_shim_io()).ok()
+}
+
+/// How long the connection [`connection_for_forked_child`] opens may wait on
+/// the recorder for its handshake, or for a write.
+const FORKED_CHILD_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// In the child of [`my_fork`]: make `client` (opened by the parent for this
+/// child, or `None`) this thread's connection, and mark the process as
+/// already reported, so nothing between here and the exec connects or reads
+/// the environment for a self-report. The connection the parent's thread had
+/// is the parent's; dropping the child's copy closes only the child's
+/// descriptor.
+fn adopt_connection_in_forked_child(client: Option<CommandTraceClient<ShimIO>>) {
+    let me = unsafe { libc::getpid() } as u32;
+    SELF_REPORTED_PID.store(me, Ordering::Relaxed);
+    let _ = CLIENT.try_with(|cell| {
+        if let Ok(mut tc) = cell.try_borrow_mut() {
+            tc.client = client;
+            tc.owner_pid = me;
+        }
+    });
+}
+
 stackable_hooks::hook! {
     unsafe fn fork() -> libc::pid_t => my_fork {
-        // Post-fork mutex hygiene is handled by the `pthread_atfork` child
-        // handler registered in `ensure_atfork_installed`: it resets the
-        // inherited static mutexes to a fresh, unlocked state and stamps
-        // the new owner PID. We deliberately do no extra work in the child
-        // — any blocking lock there could deadlock on a mutex held by a
-        // non-forking thread in the parent at the moment of fork().
+        // A child forked from a multithreaded process has only the forking
+        // thread: a lock another thread held at the fork is never released
+        // there, and the child keeps every descriptor it inherited (a build
+        // lock among them) until it execs. cargo forks every rustc this way
+        // (the jobserver's `pre_exec` closure rules out `posix_spawn`), and
+        // the child then runs the `close`, `dup2` and exec hooks. So, as a
+        // `pthread_atfork` prepare/parent/child triple would:
+        //
+        // - the shim's state mutex (the stdout/stderr map) is held across the
+        //   real `fork` and released on both sides, so the child inherits it
+        //   unlocked. It is taken without a blocking wait (`lock_for_fork`),
+        //   since this thread may hold it itself (a `fork` from a signal
+        //   handler); if it cannot be had, the child's hooks only try it.
+        //   The spawned-child table and the pending-end queue have no lock
+        //   (`signal_safe`); the child clears its copies below;
+        // - for a multithreaded parent, the recorder connection the child
+        //   will report its exec on is opened here, before the fork, so the
+        //   child never connects, builds a configuration or reads the
+        //   environment through the standard library (`fork_window`).
+        //
+        // Issue: issues/2026-11-04-a-cargo-child-deadlocks-under-the-command-trace-shim-while-holding-the-target-cargo-lock.org
+        // @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+        let threaded = crate::fork_window::process_is_multithreaded();
+        let mut for_child = if threaded { connection_for_forked_child() } else { None };
+        // Re-entry through another library's fork handlers must not wait on
+        // the locks held here (`lock_shim_state_for_update`).
+        let trace_guard = TraceGuard::try_enter();
+        let patient = trace_guard.is_some();
+        let state_guard =
+            crate::core::get_or_initialize_shim_state().and_then(|s| lock_for_fork(s, patient));
         let pid = stackable_hooks::call_next!();
+        drop(state_guard);
+        drop(trace_guard);
+        if pid == 0 {
+            // The copies of the parent's children and queued ends are the
+            // parent's to reap and send. Atomic stores only, which is all a
+            // child of a multithreaded parent may do here.
+            SPAWNED_CHILDREN.clear();
+            PENDING_ENDS.clear();
+            crate::fork_window::note_forked_child(threaded);
+            if threaded {
+                adopt_connection_in_forked_child(for_child.take());
+            }
+            return pid;
+        }
+        // The parent's copy of the child's connection.
+        drop(for_child);
         // In the parent: the child is a process this one will reap, so its
         // end (and exit code) is reported from the wait hooks, as for a
         // `posix_spawn`ed child. That is the only report of it when the image
@@ -594,7 +966,7 @@ stackable_hooks::hook! {
         // SIP-enabled Mac (dyld ignores `DYLD_*` there), or an image the
         // shim is withheld from — and the only way a command started with
         // fork+exec can be seen to end with its exit code.
-        // `register_spawned_child` never blocks (`try_lock`).
+        // `register_spawned_child` is lock- and allocation-free.
         if pid > 0 {
             register_spawned_child(pid);
         }
@@ -638,7 +1010,7 @@ unsafe fn emit_exec_command_start(
 /// Without remote routing the historical consuming behaviour is preserved
 /// byte-for-byte. @spec specs/SSH-Remote-Sessions.md §4.5
 fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
-    if std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some() {
+    if crate::fork_window::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some() {
         PassthroughConfig::from_env_keep_marker()
     } else {
         PassthroughConfig::from_env()
@@ -651,7 +1023,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(path, argv, crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -702,7 +1074,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -750,7 +1122,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::AsGiven) } {
             return crate::exec_veto::eperm();
         }
         let envp_ptr = environ as *const *mut libc::c_char;
@@ -799,7 +1171,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(pathname, argv, crate::exec_veto::Lookup::At { dirfd, flags }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -841,7 +1213,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_exec(file, argv, crate::exec_veto::Lookup::Search { shell_fallback: true }) } {
             return crate::exec_veto::eperm();
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -888,7 +1260,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(path, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1017,7 +1389,7 @@ stackable_hooks::hook! {
         // destructive-class command must not be rewritten, reported or
         // executed when the policy refuses it.
         // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-        if unsafe { crate::exec_veto::refuse_before_exec(file, argv) } {
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
             return libc::EPERM;
         }
         // Sudo-Broker M7: route an absolute-path/bare elevation binary to the broker.
@@ -1201,6 +1573,9 @@ stackable_hooks::hook! {
         let result = stackable_hooks::call_next!(oldfd, newfd);
         if result >= 0 {
             update_fd_mapping(oldfd, newfd);
+            if oldfd != newfd {
+                forget_client_in(newfd, newfd);
+            }
         }
         result
     }
@@ -1212,6 +1587,7 @@ stackable_hooks::hook! {
         let result = stackable_hooks::call_next!(oldfd, newfd, flags);
         if result >= 0 {
             update_fd_mapping(oldfd, newfd);
+            forget_client_in(newfd, newfd);
         }
         result
     }
@@ -1222,6 +1598,42 @@ stackable_hooks::hook! {
         let result = stackable_hooks::call_next!(fd);
         if result == 0 {
             remove_fd_mapping(fd);
+            forget_client_in(fd, fd);
+        }
+        result
+    }
+}
+
+/// Clamp a `close_range` bound (an `unsigned int`, `~0U` meaning "to the
+/// end") to the descriptor range.
+#[cfg(target_os = "linux")]
+fn fd_bound(bound: libc::c_uint) -> i32 {
+    i32::try_from(bound).unwrap_or(i32::MAX)
+}
+
+// glibc's `closefrom` calls the `close_range` syscall directly, not through
+// this hook, so each needs its own. Neither tells the recorder connection
+// apart from the program's descriptors (ssh's `closefrom(STDERR_FILENO + 1)`
+// closes it); these keep the stdout/stderr map and this thread's connection
+// in step with what was closed.
+//
+// Exporting both means a program that probes for them at run time (a weak
+// reference, `dlsym`) finds them even on a glibc older than 2.34, which has
+// neither; forwarding there would abort the program, so the hooks forward
+// only when a next definition exists and otherwise fall back to the system
+// calls (`crate::fd_range_close`).
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn close_range(first: libc::c_uint, last: libc::c_uint, flags: libc::c_int) -> libc::c_int => my_close_range {
+        let result = if crate::fd_range_close::NEXT_CLOSE_RANGE.present() {
+            stackable_hooks::call_next!(first, last, flags)
+        } else {
+            crate::fd_range_close::close_range_syscall(first, last, flags)
+        };
+        // CLOSE_RANGE_CLOEXEC only marks the range close-on-exec.
+        if result == 0 && (flags as libc::c_uint & libc::CLOSE_RANGE_CLOEXEC) == 0 {
+            remove_fd_mappings_in(fd_bound(first), fd_bound(last));
+            forget_client_in(fd_bound(first), fd_bound(last));
         }
         result
     }
@@ -1229,7 +1641,25 @@ stackable_hooks::hook! {
 
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
-    unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int => my_fcntl {
+    unsafe fn closefrom(lowfd: libc::c_int) -> () => my_closefrom {
+        if crate::fd_range_close::NEXT_CLOSEFROM.present() {
+            stackable_hooks::call_next!(lowfd);
+        } else {
+            crate::fd_range_close::closefrom_fallback(lowfd);
+        }
+        remove_fd_mappings_in(lowfd.max(0), i32::MAX);
+        forget_client_in(lowfd.max(0), i32::MAX);
+    }
+}
+
+// `fcntl` is variadic, and its third argument is a pointer for the record
+// lock commands (`F_SETLK`, `F_GETLK`, `F_OFD_*`) and `F_GETOWN_EX`: glibc
+// reads it as `void *` (sysdeps/unix/sysv/linux/fcntl64.c). It is taken and
+// forwarded pointer-sized, so a pointer reaches the next `fcntl` whole; an
+// `int` argument travels in the same register.
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_ulong) -> libc::c_int => my_fcntl {
         let result = stackable_hooks::call_next!(fd, cmd, arg);
         if result >= 0 && (cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC) {
             update_fd_mapping(fd, result);
@@ -1353,29 +1783,30 @@ stackable_hooks::hook! {
 // exit and send CommandEnd events with exit code and signal information.
 //
 // Notes:
-// - Only processes we explicitly track (via posix_spawn/posix_spawnp) will trigger
+// - Only processes we explicitly track (via fork/posix_spawn/posix_spawnp) will trigger
 //   CommandEnd events to avoid noise from unrelated wait calls
 // - WNOHANG option is respected - if the call would not block, we still report if
 //   a tracked process exited
 // - Stopped/continued processes (WIFSTOPPED, WIFCONTINUED) are not reported
 
-/// Helper function to process wait result and send CommandEnd if appropriate.
+/// Report the end of a reaped child, if this process started it.
 ///
-/// Called from waitpid/wait4 hooks after a successful wait.
+/// Called from every wait hook after a successful wait. The wait family is
+/// async-signal-safe and bash calls `waitpid` from its `SIGCHLD` handler, so
+/// this is too: the child table and the queue are lock-free atomics, the
+/// frame is built on the stack, and it goes out only over a connection this
+/// thread already has ([`queue_command_end`]). It never connects, allocates,
+/// locks or reads the environment.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
 fn process_wait_result(pid: libc::pid_t, status: libc::c_int) {
-    // Only process actual terminations, not stops/continues
-    let is_terminated = libc::WIFEXITED(status) || libc::WIFSIGNALED(status);
-
-    if !is_terminated {
+    // Only actual terminations: a stopped child is still running and stays
+    // tracked.
+    if decode_terminal_status(status).is_none() {
         return;
     }
-
-    // Check if this was a process we tracked
-    let start_time = unregister_spawned_child(pid);
-
-    // If we tracked this child, send CommandEnd
-    if start_time.is_some() {
-        send_command_end(pid, status, start_time);
+    let _errno = signal_safe::ErrnoGuard::save();
+    if SPAWNED_CHILDREN.take(pid).is_some() {
+        queue_command_end(pid, status);
     }
 }
 
@@ -1488,10 +1919,7 @@ stackable_hooks::hook! {
                     info.si_status() & 0x7f
                 };
 
-                let start_time = unregister_spawned_child(pid);
-                if start_time.is_some() {
-                    send_command_end(pid, status, start_time);
-                }
+                process_wait_result(pid, status);
             }
         }
 
@@ -1510,15 +1938,52 @@ stackable_hooks::hook! {
 // By hooking exit, we can send CommandEnd for ourselves before termination.
 
 /// Send a CommandEnd event for the current process with the given exit code.
+///
+/// From `exit`, which is not async-signal-safe: it may connect, like any
+/// ordinary event.
 fn send_self_command_end(exit_code: i32) {
     // The end is about this process: `send_command_end` names it by its pid.
     let pid = unsafe { libc::getpid() };
+    send_command_end(pid, exit_status(exit_code));
+}
 
-    // Construct a wait-style status value where WIFEXITED is true
-    // Status format: (exit_code << 8) | 0 (no signal, normal exit)
-    let status = (exit_code << 8) & 0xff00;
+/// The `_exit` hook's self-report: this process's queued ends, then its own,
+/// over this thread's existing connection, or not at all. Async-signal-safe.
+///
+/// The own end is never queued: the process is about to end, so nothing would
+/// drain it, and in a `vfork` child (CPython's `subprocess` calls `_exit` there
+/// when `exec` fails) the queue is the parent's memory, where an entry owned
+/// by the child would hold a slot for good.
+/// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+fn send_self_end_signal_safe(exit_code: libc::c_int) {
+    let _errno = signal_safe::ErrnoGuard::save();
+    let pid = unsafe { libc::getpid() };
+    let Some((exit_code, signal)) = decode_terminal_status(exit_status(exit_code)) else {
+        return;
+    };
+    let end = CommandEnd {
+        command_id: command_id_for_pid(pid as u32),
+        exit_code,
+        signal,
+        end_time_ns: signal_safe::now_ns(),
+    };
+    with_client_signal_safe(|tc, me| {
+        drain_pending_ends(tc, me);
+        if tc.broken || tc.owner_pid != me {
+            return;
+        }
+        let Some(client) = tc.client.as_mut() else {
+            return;
+        };
+        if client.owns_connection() {
+            let _ = signal_safe::write_frame(client.raw_handle(), &end);
+        }
+    });
+}
 
-    send_command_end(pid, status, None);
+/// A wait-style status in which `WIFEXITED` holds: `(exit_code << 8)`.
+fn exit_status(exit_code: i32) -> libc::c_int {
+    (exit_code << 8) & 0xff00
 }
 
 // Hook for exit() - standard library exit function
@@ -1535,12 +2000,146 @@ stackable_hooks::hook! {
 
 // Hook for _exit() - direct syscall exit (used by _Exit and some low-level code)
 // This bypasses atexit handlers and is used by _Exit (C11) and _exit (POSIX).
+//
+// `_exit` is async-signal-safe, and programs call it from signal handlers
+// (to end on SIGTERM) and in forked and vforked children: the self-report
+// goes out only over this thread's existing connection, as the wait hooks'
+// reports do (see `send_self_end_signal_safe`). A process with none (a forked
+// child that never traced anything) is reported by its parent's wait hook
+// instead.
+// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
 stackable_hooks::hook! {
     unsafe fn _exit(status: libc::c_int) -> ! => my_underscore_exit {
-        // Send CommandEnd for ourselves before exiting
-        send_self_command_end(status);
+        send_self_end_signal_safe(status);
 
         // Continue with the real _exit
         stackable_hooks::call_next!(status)
+    }
+}
+
+// ── The directory a spawn changes into (Linux) ────────────────────────────
+//
+// Recorded against the file-actions object so the veto judges the spawn's
+// relative operands where the child will run (`crate::spawn_chdir`,
+// specs/Command-Execution-Tracing.md § 8).
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addchdir_np(file_actions: *mut libc::posix_spawn_file_actions_t, path: *const libc::c_char) -> libc::c_int => my_posix_spawn_file_actions_addchdir_np {
+        let result = stackable_hooks::call_next!(file_actions, path);
+        if result == 0 && !path.is_null() {
+            // SAFETY: the caller passed a C string, which the real call accepted.
+            let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+            crate::spawn_chdir::record_chdir(file_actions, bytes);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addfchdir_np(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_addfchdir_np {
+        let result = stackable_hooks::call_next!(file_actions, fd);
+        if result == 0 {
+            crate::spawn_chdir::record_fchdir(file_actions, fd);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_init(file_actions: *mut libc::posix_spawn_file_actions_t) -> libc::c_int => my_posix_spawn_file_actions_init {
+        // Storage reused for a new object starts with no directory change.
+        crate::spawn_chdir::forget(file_actions);
+        stackable_hooks::call_next!(file_actions)
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_destroy(file_actions: *mut libc::posix_spawn_file_actions_t) -> libc::c_int => my_posix_spawn_file_actions_destroy {
+        crate::spawn_chdir::forget(file_actions);
+        stackable_hooks::call_next!(file_actions)
+    }
+}
+
+// The file actions an `addfchdir_np` descriptor may have been given another
+// file by, recorded in order with the directory changes above.
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addopen(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int, path: *const libc::c_char, oflag: libc::c_int, mode: libc::mode_t) -> libc::c_int => my_posix_spawn_file_actions_addopen {
+        let result = stackable_hooks::call_next!(file_actions, fd, path, oflag, mode);
+        if result == 0 && !path.is_null() {
+            // SAFETY: the caller passed a C string, which the real call accepted.
+            let bytes = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
+            crate::spawn_chdir::record_open(file_actions, fd, bytes);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_adddup2(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int, newfd: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_adddup2 {
+        let result = stackable_hooks::call_next!(file_actions, fd, newfd);
+        if result == 0 {
+            crate::spawn_chdir::record_dup2(file_actions, fd, newfd);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addclose(file_actions: *mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_addclose {
+        let result = stackable_hooks::call_next!(file_actions, fd);
+        if result == 0 {
+            crate::spawn_chdir::record_close(file_actions, fd);
+        }
+        result
+    }
+}
+
+// glibc 2.34: https://man7.org/linux/man-pages/man3/posix_spawn_file_actions_addclosefrom_np.3.html
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn posix_spawn_file_actions_addclosefrom_np(file_actions: *mut libc::posix_spawn_file_actions_t, from: libc::c_int) -> libc::c_int => my_posix_spawn_file_actions_addclosefrom_np {
+        let result = stackable_hooks::call_next!(file_actions, from);
+        if result == 0 {
+            crate::spawn_chdir::record_close_from(file_actions, from);
+        }
+        result
+    }
+}
+
+// ── pidfd_spawn / pidfd_spawnp (Linux, glibc 2.39) ────────────────────────
+//
+// https://man7.org/linux/man-pages/man3/pidfd_spawn.3.html: glibc runs them
+// through its internal `__spawni`, which no `posix_spawn` hook sees, so the
+// exec-time veto is applied here; the propagation layer supplies the rebuilt
+// environment (Command-Execution-Tracing.md § 8). The started child is not
+// reported as a `CommandStart` from here: it is hooked, and reports itself.
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn pidfd_spawn(pidfd: *mut libc::c_int, path: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_pidfd_spawn {
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_spawn(path, argv, file_actions, crate::exec_veto::Lookup::AsGiven) } {
+            return libc::EPERM;
+        }
+        stackable_hooks::call_next!(pidfd, path, file_actions, attrp, argv, envp)
+    }
+}
+
+#[cfg(target_os = "linux")]
+stackable_hooks::hook! {
+    unsafe fn pidfd_spawnp(pidfd: *mut libc::c_int, file: *const libc::c_char, file_actions: *const libc::posix_spawn_file_actions_t, attrp: *const libc::posix_spawnattr_t, argv: *const *mut libc::c_char, envp: *const *mut libc::c_char) -> libc::c_int => my_pidfd_spawnp {
+        // @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+        if unsafe { crate::exec_veto::refuse_before_spawn(file, argv, file_actions, crate::exec_veto::Lookup::Search { shell_fallback: false }) } {
+            return libc::EPERM;
+        }
+        stackable_hooks::call_next!(pidfd, file, file_actions, attrp, argv, envp)
     }
 }

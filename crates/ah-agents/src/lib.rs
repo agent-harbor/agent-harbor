@@ -200,8 +200,17 @@ pub mod tui_session;
 // `ah agent start` inside this crate, and the `ah agent record` recorder outside
 // it — must reach the same launchable program, or an agent that is installed
 // only as a launcher shim works through one and not the other. Its
-// preferred-binary selection stays crate-private.
+// preferred-binary selection is public only as `launch_resolution` and
+// `resolve_launch_executable`, from given inputs: a daemon asks what a new
+// launch of a running session's agent would resolve now
+// (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
 pub mod binary_resolver;
+// What a running session's agent runs, for pending-upgrade detection
+// (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
+pub mod agent_record;
+// The file a runner leaves for its replacement (`specs/Live-Upgrades.md` §
+// Stop and resume).
+pub mod runner_handoff;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping
@@ -228,6 +237,10 @@ pub mod session_live_state;
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
 
+// The ledger of native sessions Agent Harbor recorded, which the import skips
+// (specs/Fleet-Session-Archive.md §3 "Exclusions", FSA6)
+pub mod recorded_native_sessions;
+
 // Whether a live process owns a native session, before it is resumed in place
 // (specs/Fleet-Session-Archive.md §5, FSA7b)
 pub mod native_session_owner;
@@ -241,6 +254,7 @@ pub mod claude;
 
 #[cfg(feature = "codex")]
 pub mod codex;
+pub mod codex_hook_trust;
 
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
@@ -312,9 +326,10 @@ pub use extras_install::{
 
 // Re-export the Extras per-agent translation layer (EX2)
 pub use extras_translate::{
-    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, PlannedCredential,
-    PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece, UnsupportedReason,
-    apply_to_launch_config, materialize, teardown, translate,
+    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, McpDelivery,
+    PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
+    UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
+    translate,
 };
 pub use extras_translate::{ExtraPieceKind as ExtensionPieceKind, ExtraSource as ExtensionSource};
 
@@ -391,10 +406,11 @@ pub use terminal_interceptor::{
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
-    CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
-    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
-    convert_command_end, convert_request_to_session_event, env_script_launch,
-    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    BadgeAttributionSetup, CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig,
+    EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
+    OpenStallIncident, OpenStallIncidents, agent_shim_incompatibility, convert_command_end,
+    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in, shim_environment_vars,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};
@@ -410,10 +426,10 @@ pub use message_detector_integration::{
 
 // Re-export session watcher types
 pub use session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
-    infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, ClaudeReportedModel, CodexSessionWatcher, CopilotSessionWatcher,
+    GooseSessionWatcher, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult, WatchStart, content_hash,
+    create_watcher_for_path, infer_agent_type_from_path,
 };
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).
@@ -682,6 +698,8 @@ mod tests {
             unrestricted: true,
             web_search: false,
             snapshot_cmd: None,
+            activity_cmd: None,
+            status_line_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -700,6 +718,7 @@ mod tests {
             passthrough_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
+            allowed_tools: None,
         }
     }
 
@@ -1176,4 +1195,4 @@ mod tests {
 }
 
 mod native_model_policy;
-pub use native_model_policy::native_policy_model;
+pub use native_model_policy::opencode_model_for_provider;

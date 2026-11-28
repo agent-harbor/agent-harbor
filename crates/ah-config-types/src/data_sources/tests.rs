@@ -796,3 +796,76 @@ fn invalid_endpoint_definitions_are_rejected() {
     assert!(!partial.offers_to_agents("endpoint:db"));
     assert!(partial.ignored_relaxations().join("\n").contains("endpoint:db"));
 }
+
+/// SDS16: `screen-activity` is a recognised, trust-mode-partitioned source,
+/// governed exactly like a history kind — granted only by a widening layer,
+/// narrow-only below, and never offered by default.
+#[test]
+fn screen_activity_is_a_trust_mode_partitioned_source() {
+    // A trust-mode partition parses; a non-trust-mode partition is rejected.
+    for mode in SCREEN_ACTIVITY_TRUST_MODES {
+        assert!(DataSourceName::parse(&format!("screen-activity:{mode}")).is_ok());
+    }
+    assert!(DataSourceName::parse("screen-activity:bogus").is_err());
+    assert!(DataSourceName::parse("screen-activity").is_ok());
+
+    // Default: open/masked/budgeted for humans, never offered to agents.
+    let defaults = DataAccessPolicy::from_resolved(&json!({})).unwrap();
+    assert!(!defaults.offers_to_agents("screen-activity"));
+    assert!(!defaults.offers_to_agents("screen-activity:personal"));
+
+    // The user's layer grants the personal archive to agents; a repository
+    // layer may only narrow it (here it cannot re-grant what it set to never).
+    let policy = DataAccessPolicy::from_layers([
+        (
+            "user",
+            ConfigScopeTier::InvokingUser,
+            &json!({"data-sources": {"screen-activity:personal": {
+                "agent-access": "granted",
+                "human-access": "step-up"
+            }}}),
+        ),
+        (
+            "repo",
+            ConfigScopeTier::Untrusted,
+            &json!({"data-sources": {"screen-activity:personal": {"agent-access": "never"}}}),
+        ),
+    ])
+    .unwrap();
+    // The repository narrowed the grant away.
+    assert!(!policy.offers_to_agents("screen-activity:personal"));
+    assert_eq!(
+        policy.source("screen-activity:personal").human_access,
+        HumanAccess::StepUp
+    );
+
+    // The reverse: a repository layer cannot widen a user grant.
+    let widen_attempt = DataAccessPolicy::from_layers([
+        (
+            "user",
+            ConfigScopeTier::InvokingUser,
+            &json!({"data-sources": {"screen-activity:personal": {"agent-access": "never"}}}),
+        ),
+        (
+            "repo",
+            ConfigScopeTier::Untrusted,
+            &json!({"data-sources": {"screen-activity:personal": {"agent-access": "granted"}}}),
+        ),
+    ])
+    .unwrap();
+    assert!(!widen_attempt.offers_to_agents("screen-activity:personal"));
+    assert!(
+        widen_attempt
+            .ignored_relaxations()
+            .iter()
+            .any(|line| line.contains("screen-activity:personal"))
+    );
+
+    // fail-closed covers it: step-up and not offered.
+    let fail = DataAccessPolicy::fail_closed();
+    assert_eq!(
+        fail.source("screen-activity").human_access,
+        HumanAccess::StepUp
+    );
+    assert!(!fail.offers_to_agents("screen-activity"));
+}

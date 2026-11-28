@@ -1,0 +1,130 @@
+#+TITLE: An OSS hub started with =ah server start --db-path= refuses every placement on a connected, login-enrolled executor ("not connected to this server"): the fleet gateway's leases go to =--db-path=, while issued SVIDs and placement use the REST stack's own database
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 0f027da0c (agents, debug build) and released ah 0.6.16
+  :area: crates/ah-cli/src/agent/access_point.rs (open_fleet_database, --db-path), crates/ah-rest-server/src/hosted_placement.rs (connected_admitted_executors_on), crates/ah-local-db/src/executor_gateways.rs (query_active_for_team_on), crates/ah-cli/tests/common/oss_hub_harness.rs
+  :END:
+
+* Observed
+
+  A single-user hub started the way the fleet hub is deployed: =ah server
+  start --rest-port P --fleet-listen …:P+1 --server-identity dev
+  --server-ca-cert … --server-ca-key … --server-token-key …
+  --db-path <hub>/db.sqlite=, with =AH_API_KEY=, =AH_BYO_EXECUTOR_ENABLED=1=
+  and =AH_EXECUTOR_GATEWAY_URL=. A second machine (separate HOME, XDG and
+  AH_HOME) runs =ah login --server <hub>=; its daemon self-enrolls, connects
+  and gets =HelloAck=. The hub logs:
+
+  #+begin_example
+  Executor enrolled successfully executor_id=byo-304700aefe91e7b7-…
+  claimed executor-gateway ownership before HelloAck executor_id=byo-304700aefe91e7b7-… epoch=1
+  registered executor as an assignable fleet host executor_id=byo-304700aefe91e7b7-… os=Linux
+  #+end_example
+
+  =ah executor list= calls it =usable= and the JSON says =health: healthy=.
+  Placing a session on it is refused:
+
+  #+begin_example
+  $ ah agent start --server lab --executor byo-304700aefe91e7b7-… --agent claude --cwd … --prompt hi --json
+  Error: creating task on remote server lab
+  Caused by:
+      409 Conflict: Cannot place this session: executor 'byo-304700aefe91e7b7-…' is not connected to this server. No executor is connected to this server; enroll one (`ah login` on the machine, or `ah enroll install` with a token from `ah executors mint-token`).
+  #+end_example
+
+  The two databases of the hub:
+
+  #+begin_example
+  <hub>/db.sqlite            executor_gateways=1  issued_svids=0
+  <AH_HOME>/daemon.sqlite    executor_gateways=0  issued_svids=1
+  #+end_example
+
+  =--db-path= is the access point's fleet database (=open_fleet_database=):
+  the gateway lease and the executor features go there. The REST stack,
+  which redeems the enrollment (=record_issued_unless_scope_conflict=) and
+  runs placement, uses its own database (=AH_HOME/daemon.sqlite= unless
+  =AH_DAEMON_DB_PATH= is set). Placement's =query_active_for_team_on=
+  joins =executor_gateways= with =issued_svids= in one database, so it
+  matches nothing. Without =--db-path=, the gateway has no database at all
+  (=No fleet database supplied; durable fleet state is disabled=). It
+  never claims a lease, so placement fails the same way.
+
+  The executor listing shows the same split. Its features, persisted at
+  Hello, also go to =--db-path=, so the REST stack's listing knows no
+  architecture and only the probed sandboxes:
+
+  #+begin_example
+  byo-304700aefe91e7b7-…	linux/unknown	snapshots=none advertised	sandbox=disabled,local	usable	…
+  #+end_example
+
+  With =AH_DAEMON_DB_PATH= set to the same file, the same executor reads
+  =linux/x86_64 … sandbox=devcontainer,disabled,local,vm=, and placement
+  succeeds.
+
+  The M4 placement test does not see this because its harness sets
+  =AH_DAEMON_DB_PATH= to the same file as =--db-path=
+  (=oss_hub_harness.rs=). The deployed hub (metacraft-labs/infra
+  =machines/server/macbook-2012/configuration.nix=) does not, so
+  launching on the fleet (SHF M14) cannot work against it.
+
+* Expected
+
+  Self-Hosted-Fleet.md §3.4: "On a SingleUser server =ah agent start
+  --executor <id>= places the session on that executor … an unsatisfiable
+  request fails listing the connected executors." A connected executor is
+  placeable, and the refusal's list of connected executors includes it.
+  Executor-Enrollment.md §2.4: a login-enrolled host is a fleet executor.
+  CLI/server.md documents =--db-path= only as "SQLite file for fleet state
+  persistence". Nothing says it must match a second, undocumented
+  environment variable for placement to work. Not specified which database
+  wins when they differ. Proposed: one =ah server start= process keeps
+  fleet state and REST state in one database. Either =--db-path= is that
+  database, or the in-process gateway uses the REST stack's database and
+  =--db-path= is refused or deprecated for it. A combination that cannot
+  place is refused at startup, with the reason.
+
+* Evidence
+
+  Loopback lab with two isolated environments (hub and client), both on
+  the =agents= debug build (=ah 0.6.16-dev (channel dev, checkout
+  5dce6f09aeb4)=) and both on the released 0.6.16. The table above comes
+  from =sqlite3 -readonly= on both files after the refusal. The hub's
+  =--log-file= shows the gateway claim. The client daemon's log shows
+  =Hello acknowledged; entering heartbeat loop … executor_id=byo-…=.
+
+  A deployment can avoid the split without code changes by naming one file
+  for both. Either set =AH_DAEMON_DB_PATH= to the =--db-path= file (what the
+  harness does; this moves the REST stack's data), or point =--db-path= at
+  the REST stack's own database (=AH_HOME/daemon.sqlite= by default; this
+  moves only the fleet tables, which a hub with no executors does not
+  need). The second was verified in the lab: placement succeeds and the
+  listing reads =linux/x86_64=.
+
+* Suggested direction
+
+  Have the in-process gateway of =ah server start= share the REST stack's
+  =Database= handle. Keep =--db-path= / =--db-url= for the dedicated
+  =ah server executor-gateway= role. Then either deprecate =--db-path= on
+  =ah server start= or treat it as the daemon DB path. Either way, data an
+  existing deployment keeps in one of the two files has to be migrated or
+  named in the release notes. The deployed hub has both files today, so
+  that choice needs a human decision. The regression test is the M4
+  harness without =AH_DAEMON_DB_PATH=, enrolling by =ah login= rather
+  than =ah enroll install=.
+
+* Related
+
+  issues/2026-11-02-ah-login-hides-why-an-oss-hub-cannot-sign-sessions.org
+  (the step before this one on the same path). The dotfiles plan
+  =milestones/2026-11-02-Hub-Launched-Fleet-Sessions.milestones.org= (HL2)
+  is blocked on this.
+
+* Note (2026-11-08): =ah enroll= was removed
+
+  Login-First-Onboarding M6 folded =ah enroll= into =ah login=, and every
+  form of =ah enroll= is now an unknown command. Read the commands above,
+  which record what was observed at the time, as their =ah login= forms
+  (CLI/login.md § Planned Changes maps each one):
+  =ah enroll install= is the unattended =ah login --bootstrap-token[-file]=.

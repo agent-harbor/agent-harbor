@@ -44,6 +44,7 @@ import type { DraftRepository } from '../components/task-feed/draft/draftCardUti
 import type {
   LaunchExtraOption,
   LaunchOptions,
+  LaunchFleetSource,
 } from '../components/task-feed/draft/LaunchOptionsModal.js';
 import type { DraftSaveState } from '../state/types/index.js';
 import type { SpecSuggestionItem } from './spec-suggestions-vm.js';
@@ -419,6 +420,12 @@ export interface DraftCardViewProps {
   launchExtras: LaunchExtraOption[];
 
   /**
+   * The fleet targets the launch dialog offers (Self-Hosted-Fleet M14);
+   * absent when this machine is the only target.
+   */
+  launchFleet?: LaunchFleetSource;
+
+  /**
    * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
    * carry the structured per-task `extras` request the consumer threads onto the
    * `CreateTaskRequest` for this task.
@@ -434,6 +441,18 @@ export interface DraftCardViewProps {
 // =============================================================================
 // ViewModel Configuration (input)
 // =============================================================================
+
+/**
+ * How far the user has engaged with one draft form. It decides when the
+ * form's validation messages show (specs/WebUI-PRD.md "Task Entry Card"):
+ * an untouched form shows none.
+ */
+export interface DraftCardInteraction {
+  /** The user edited the prompt, the models or the repository of this draft. */
+  edited?: boolean;
+  /** The user tried to launch the draft while it could not be submitted. */
+  submitAttempted?: boolean;
+}
 
 /**
  * Configuration for constructing a DraftCardVM.
@@ -478,6 +497,12 @@ export interface DraftCardVMConfig {
   /** Whether a submission is currently in progress */
   isSubmitting: boolean;
 
+  /**
+   * How far the user has engaged with this form. Absent means untouched, which
+   * shows no validation messages.
+   */
+  interaction?: DraftCardInteraction;
+
   // -- Callbacks --
 
   /** Called when the prompt textarea value changes */
@@ -515,6 +540,9 @@ export interface DraftCardVMConfig {
    * section) so a caller that does not surface Extras keeps working unchanged.
    */
   launchExtras?: LaunchExtraOption[];
+
+  /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
+  launchFleet?: LaunchFleetSource;
 
   /**
    * Called when the launch dialog is applied (carries the per-task Extras).
@@ -668,8 +696,20 @@ export class DraftCardVM {
 
   // -- Validation --
 
-  /** Validation error messages to display. */
+  /**
+   * Whether validation messages show: only once the user has edited the form
+   * or tried to launch it. A freshly opened form is not in error.
+   */
+  get showsValidation(): boolean {
+    const interaction = this.config.interaction;
+    return Boolean(interaction?.edited || interaction?.submitAttempted);
+  }
+
+  /** Validation error messages to display (empty until {@link showsValidation}). */
   get validationErrors(): string[] {
+    if (!this.showsValidation) {
+      return [];
+    }
     const errors: string[] = [];
     if (this.isPromptEmpty) {
       errors.push('Prompt is required');
@@ -744,6 +784,11 @@ export class DraftCardVM {
     return this.config.launchExtras ?? [];
   }
 
+  /** The fleet targets the launch dialog offers, if any. */
+  get launchFleet(): LaunchFleetSource | undefined {
+    return this.config.launchFleet;
+  }
+
   /** Launch-dialog apply handler (carries the per-task Extras). Defaults no-op. */
   get onApplyLaunchOptions(): (options: LaunchOptions) => void {
     return this.config.onApplyLaunchOptions ?? (() => {});
@@ -796,6 +841,7 @@ export class DraftCardVM {
       onRemove: this.onRemove,
       validationErrors: this.validationErrors,
       launchExtras: this.launchExtras,
+      ...(this.launchFleet !== undefined ? { launchFleet: this.launchFleet } : {}),
       onApplyLaunchOptions: this.onApplyLaunchOptions,
       specSuggestions: this.specSuggestions,
     };
@@ -831,6 +877,9 @@ export interface DraftCardVMFactoryOptions {
 
   /** Whether submission is in progress */
   isSubmitting: boolean;
+
+  /** How far the user has engaged with this form; absent means untouched. */
+  interaction?: DraftCardInteraction;
 
   // Callbacks
   onPromptInput: (value: string) => void;
@@ -912,6 +961,7 @@ export function createDraftCardVMFromState(
     agentSelections: options.agentSelections,
     canSubmit: options.canSubmit,
     isSubmitting: options.isSubmitting,
+    ...(options.interaction !== undefined ? { interaction: options.interaction } : {}),
     onPromptInput: options.onPromptInput,
     onPromptKeyDown: options.onPromptKeyDown,
     onPromptFocus: options.onPromptFocus,

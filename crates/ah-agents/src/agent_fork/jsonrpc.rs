@@ -767,9 +767,17 @@ exit 0"#,
             matches!(&outcome, Err(PeerError::Timeout { method, .. }) if method == "flood"),
             "{outcome:?}"
         );
+        // The regression this guards was a write that blocked *forever*: the
+        // test hung until nextest killed it. So the slack over the timeout is
+        // generous on purpose -- it separates "bounded" from "unbounded", not
+        // 300ms from 400ms. On a runner finishing 22142 tests the same
+        // bounded write measured 3.613803712s against a 2.3s bound (run
+        // 44300242055, job 134807678854), which is scheduler latency plus a
+        // multi-megabyte write, not a regression.
+        let slack = Duration::from_secs(10);
         assert!(
-            elapsed < timeout + Duration::from_secs(2),
-            "the request took {elapsed:?} against its {timeout:?} timeout"
+            elapsed < timeout + slack,
+            "the request took {elapsed:?} against its {timeout:?} timeout plus {slack:?}"
         );
         // Part of the line may be on the wire, so nothing more may follow it.
         assert!(

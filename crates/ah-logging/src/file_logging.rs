@@ -267,11 +267,18 @@ impl ManagedLog {
         Ok(())
     }
 
+    /// Append one record, rotating first when it would not fit.
+    ///
+    /// Runs once per log line on the log-writer thread, so it does only what
+    /// one record needs: the lock and directory revalidation of
+    /// [`Self::with_exclusive_lock`], and the private open of the active file,
+    /// which also repairs the active file's mode. The retention passes
+    /// ([`Self::prune_extra_rotations_locked`] and the repair of every
+    /// retained rotation) run in [`Self::prepare_locked`] and
+    /// [`Self::rotate_locked`] only, the two places the retained set changes
+    /// (Logging-Guidelines.md § "File Security and Retention").
     fn write_record_bounded(&self, record: &[u8]) -> io::Result<()> {
         self.with_exclusive_lock(|| {
-            self.prune_extra_rotations_locked()?;
-            self.harden_retained_files_locked()?;
-
             let record_size = u64::try_from(record.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "log record size exceeds u64")
             })?;
@@ -299,7 +306,16 @@ impl ManagedLog {
         })
     }
 
+    /// Shift the retained files up by one and start an empty active file.
+    ///
+    /// Also the retention pass for a long-running writer: it removes
+    /// rotations beyond the configured count (another process sharing the
+    /// log may retain more), and every file it keeps is opened through
+    /// [`ManagedDirectory::open_private_regular`] before and after its rename,
+    /// which repairs it to `0600` and refuses a symlinked or multiply linked
+    /// one. After a rotation every retained file is therefore hardened.
     fn rotate_locked(&self) -> io::Result<()> {
+        self.prune_extra_rotations_locked()?;
         let oldest = rotated_name(&self.file_name, self.config.retained_files - 1);
         self.directory.remove_file_if_present(&oldest)?;
 
@@ -422,32 +438,15 @@ impl ManagedDirectory {
         use std::os::unix::fs::OpenOptionsExt;
         use std::path::Component;
 
-        // On macOS, /tmp, /var, and /etc are root symlinks to /private/tmp,
-        // /private/var, and /private/etc. Resolve the system prefix so
-        // openat's O_NOFOLLOW directory walk does not fail with ENOTDIR on
-        // standard system locations.
+        // On macOS, /tmp, /var, and /etc are root symlinks into /private;
+        // see `macos_private_spelling` for why they are rewritten rather than
+        // followed. Link targets the walk meets get the same rewrite.
         #[cfg(target_os = "macos")]
-        let resolved_path;
+        let resolved_path = macos_private_spelling(path);
         #[cfg(target_os = "macos")]
-        let path =
-            if path.starts_with("/tmp") || path.starts_with("/var") || path.starts_with("/etc") {
-                let mut prefix = PathBuf::from("/private");
-                if let Ok(rel) = path.strip_prefix("/") {
-                    prefix.push(rel);
-                    resolved_path = prefix;
-                    &resolved_path
-                } else {
-                    path
-                }
-            } else {
-                path
-            };
+        let path = resolved_path.as_deref().unwrap_or(path);
 
-        let anchor_path = if path.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        };
+        let anchor_path = walk_start(path);
         let anchor = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -466,7 +465,7 @@ impl ManagedDirectory {
                 }
             }
         }
-        let descriptor = walk_directory(&anchor, &components, true)?;
+        let descriptor = walk_directory(&anchor, anchor_path, &components, true)?;
         let directory = Self {
             path: path.to_path_buf(),
             anchor,
@@ -495,7 +494,12 @@ impl ManagedDirectory {
     fn validate_directory_identity(&self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let current = walk_directory(&self.anchor, &self.components, false)?;
+        let current = walk_directory(
+            &self.anchor,
+            walk_start(&self.path),
+            &self.components,
+            false,
+        )?;
         let opened = self.descriptor.metadata()?;
         let current = current.metadata()?;
         if !opened.file_type().is_dir()
@@ -527,22 +531,18 @@ impl ManagedDirectory {
     fn entry_kind(&self, name: &OsStr) -> io::Result<EntryKind> {
         use nix::errno::Errno;
         use nix::fcntl::AtFlags;
-        use nix::sys::stat::{SFlag, fstatat};
+        use nix::sys::stat::fstatat;
 
         let metadata = match fstatat(&self.descriptor, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(metadata) => metadata,
             Err(Errno::ENOENT) => return Ok(EntryKind::Missing),
             Err(error) => return Err(nix_error(error)),
         };
-        let file_type = SFlag::from_bits_truncate(metadata.st_mode);
-        Ok(if file_type.contains(SFlag::S_IFREG) {
-            EntryKind::Regular
-        } else if file_type.contains(SFlag::S_IFCHR) {
-            EntryKind::CharacterDevice
-        } else if file_type.contains(SFlag::S_IFLNK) {
-            EntryKind::Symlink
-        } else {
-            EntryKind::Other
+        Ok(match file_type_of(metadata.st_mode) {
+            libc::S_IFREG => EntryKind::Regular,
+            libc::S_IFCHR => EntryKind::CharacterDevice,
+            libc::S_IFLNK => EntryKind::Symlink,
+            _ => EntryKind::Other,
         })
     }
 
@@ -700,13 +700,13 @@ impl ManagedDirectory {
     #[cfg(unix)]
     fn validate_file_identity(&self, name: &OsStr, file: &File) -> io::Result<()> {
         use nix::fcntl::AtFlags;
-        use nix::sys::stat::{SFlag, fstatat};
+        use nix::sys::stat::fstatat;
         use std::os::unix::fs::MetadataExt;
 
         let opened = file.metadata()?;
         let current =
             fstatat(&self.descriptor, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(nix_error)?;
-        if !SFlag::from_bits_truncate(current.st_mode).contains(SFlag::S_IFREG)
+        if file_type_of(current.st_mode) != libc::S_IFREG
             || opened.nlink() != 1
             || current.st_nlink != 1
             || opened.dev() != stat_id(current.st_dev)
@@ -779,7 +779,7 @@ impl ManagedDirectory {
     fn remove_file_if_present(&self, name: &OsStr) -> io::Result<()> {
         use nix::errno::Errno;
         use nix::fcntl::AtFlags;
-        use nix::sys::stat::{SFlag, fstatat};
+        use nix::sys::stat::fstatat;
         use nix::unistd::{UnlinkatFlags, unlinkat};
 
         let metadata = match fstatat(&self.descriptor, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
@@ -787,16 +787,14 @@ impl ManagedDirectory {
             Err(Errno::ENOENT) => return Ok(()),
             Err(error) => return Err(nix_error(error)),
         };
-        if SFlag::from_bits_truncate(metadata.st_mode).contains(SFlag::S_IFDIR) {
+        if file_type_of(metadata.st_mode) == libc::S_IFDIR {
             let path = self.display_path(name);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("rotation path {} is a directory", path.display()),
             ));
         }
-        if !SFlag::from_bits_truncate(metadata.st_mode).contains(SFlag::S_IFREG)
-            || metadata.st_nlink != 1
-        {
+        if file_type_of(metadata.st_mode) != libc::S_IFREG || metadata.st_nlink != 1 {
             let path = self.display_path(name);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -913,21 +911,391 @@ fn stat_id(value: impl Into<i128>) -> u64 {
     value as u64
 }
 
+/// The directory a log-directory walk starts from: `/` for an absolute path,
+/// the working directory otherwise.
 #[cfg(unix)]
-fn walk_directory(anchor: &File, components: &[OsString], create: bool) -> io::Result<File> {
+fn walk_start(path: &Path) -> &'static Path {
+    if path.is_absolute() {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    }
+}
+
+/// Symlinks followed while resolving one log directory at most: the Linux
+/// kernel's own `MAXSYMLINKS`, so a chain the kernel would resolve is not
+/// refused here and a link cycle still terminates.
+#[cfg(unix)]
+const MAX_FOLLOWED_SYMLINKS: usize = 40;
+
+/// The `S_IFMT` file type of a raw `st_mode`.
+///
+/// `SFlag::contains` is not a type test: `S_IFLNK` (0o120000) contains the
+/// bits of `S_IFREG` (0o100000), so the type must be masked and compared.
+#[cfg(unix)]
+fn file_type_of(mode: libc::mode_t) -> libc::mode_t {
+    mode & libc::S_IFMT
+}
+
+/// The owner and permission bits the symlink trust rule inspects.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+struct Ownership {
+    uid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+const GROUP_OR_OTHER_WRITABLE: u32 = 0o022;
+
+/// `S_ISVTX`, fixed by POSIX; spelled out because `libc` types it as `mode_t`,
+/// which is narrower than the `u32` `PermissionsExt::mode` returns on macOS.
+#[cfg(unix)]
+const STICKY_BIT: u32 = 0o1000;
+
+/// Whether `uid` may own something the walk trusts: the process itself or
+/// root, as in sshd's `StrictModes`.
+#[cfg(unix)]
+fn is_trusted_owner(uid: u32, current_uid: u32) -> bool {
+    uid == current_uid || uid == 0
+}
+
+/// Checks that nobody but `current_uid` or root can replace the link: rules 1
+/// and 2 of specs/Logging-Guidelines.md, File Security and Retention.
+///
+/// Returns the reason the link is untrusted, worded for the refusal message.
+#[cfg(unix)]
+fn symlink_location_problem(current_uid: u32, link_uid: u32, holder: Ownership) -> Option<String> {
+    if !is_trusted_owner(link_uid, current_uid) {
+        return Some(format!(
+            "the link is owned by uid {link_uid}, not by uid {current_uid} or root"
+        ));
+    }
+    if !is_trusted_owner(holder.uid, current_uid) {
+        return Some(format!(
+            "the directory holding the link is owned by uid {}, not by uid {current_uid} or \
+             root, so that user can replace the link",
+            holder.uid
+        ));
+    }
+    // With the sticky bit only a link's owner (or the directory's owner,
+    // checked above) may remove or rename it, and the link's owner is trusted.
+    let sticky = holder.mode & STICKY_BIT != 0;
+    if holder.mode & GROUP_OR_OTHER_WRITABLE != 0 && !sticky {
+        return Some(format!(
+            "the directory holding the link has mode {:04o}: it is group- or other-writable \
+             without the sticky bit, so another user can replace the link",
+            holder.mode & 0o7777
+        ));
+    }
+    None
+}
+
+/// Checks the directory a link resolves to: rule 3 of
+/// specs/Logging-Guidelines.md, File Security and Retention. The sticky bit
+/// does not exempt a target, because the log directory is created inside it.
+#[cfg(unix)]
+fn symlink_target_problem(current_uid: u32, target: Ownership) -> Option<String> {
+    if !is_trusted_owner(target.uid, current_uid) {
+        return Some(format!(
+            "the link target is owned by uid {}, not by uid {current_uid} or root",
+            target.uid
+        ));
+    }
+    if target.mode & GROUP_OR_OTHER_WRITABLE != 0 {
+        return Some(format!(
+            "the link target has mode {:04o}, so another user can replace the log directory \
+             inside it",
+            target.mode & 0o7777
+        ));
+    }
+    None
+}
+
+/// One pending step of [`walk_directory`].
+#[cfg(unix)]
+enum WalkStep {
+    /// Open (or, when `create`, create) the named directory under the
+    /// current descriptor.
+    Component { name: OsString, create: bool },
+    /// The components of a followed link's target have all been walked: the
+    /// current descriptor is that target, and must pass rule 3.
+    LinkTargetReached { link: PathBuf, target: PathBuf },
+}
+
+/// The remedy for a link that fails the trust rule.
+#[cfg(unix)]
+const FIX_LINK_OWNERSHIP: &str = "fix the owner or permissions named above";
+
+/// The refusal for an untrusted or unusable link, naming the link, its
+/// target, the failed check, and the remedy: `fix` repairs the link itself,
+/// and the log can always be moved off it instead. `AH_LOG_FILE` is named
+/// because an auto-started daemon takes no command-line log options from its
+/// client but inherits that variable.
+#[cfg(unix)]
+fn symlink_refusal(link: &Path, target: &Path, problem: &str, fix: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "refusing symlink {} -> {} in the log directory path: {problem}; {fix}, or put the \
+             log on a path without this link (--log-file or --log-dir, or the AH_LOG_FILE \
+             environment variable, which an auto-started daemon inherits)",
+            link.display(),
+            target.display()
+        ),
+    )
+}
+
+/// Opens the directory `components` names under `anchor`, one component at a
+/// time and never following a symlink implicitly.
+///
+/// A component that is a symlink is followed only after it passes the trust
+/// rule in specs/Logging-Guidelines.md (File Security and Retention): its
+/// target text is spliced in front of the remaining components, walked by
+/// these same rules, and the descriptor it finally resolves to is checked
+/// with `fstat` before the walk continues from it. `start` is the display
+/// path of `anchor`, used only in error messages.
+#[cfg(unix)]
+fn walk_directory(
+    anchor: &File,
+    start: &Path,
+    components: &[OsString],
+    create: bool,
+) -> io::Result<File> {
+    use std::collections::VecDeque;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let current_uid = nix::unistd::geteuid().as_raw();
+    let mut steps: VecDeque<WalkStep> = components
+        .iter()
+        .map(|name| WalkStep::Component {
+            create: create && name != OsStr::new(".."),
+            name: name.clone(),
+        })
+        .collect();
     let mut current = anchor.try_clone()?;
-    for component in components {
-        let may_create = create && component != OsStr::new("..");
-        current = open_directory_component(&current, component, may_create)?;
+    let mut shown = start.to_path_buf();
+    let mut followed = 0;
+    // The links whose targets are being walked, innermost last: a component
+    // of a target that cannot be opened is reported against the link that
+    // named it, since that link is what the user has to repair.
+    let mut resolving: Vec<(PathBuf, PathBuf)> = Vec::new();
+    while let Some(step) = steps.pop_front() {
+        let (name, may_create) = match step {
+            WalkStep::Component { name, create } => (name, create),
+            WalkStep::LinkTargetReached { link, target } => {
+                resolving.pop();
+                let metadata = current.metadata()?;
+                let ownership = Ownership {
+                    uid: metadata.uid(),
+                    mode: metadata.permissions().mode(),
+                };
+                if let Some(problem) = symlink_target_problem(current_uid, ownership) {
+                    return Err(symlink_refusal(
+                        &link,
+                        &target,
+                        &problem,
+                        FIX_LINK_OWNERSHIP,
+                    ));
+                }
+                continue;
+            }
+        };
+        let component = displayed_child(&shown, &name);
+        let opened = open_directory_component(&current, &name, may_create).map_err(|error| {
+            let errno = error.raw_os_error();
+            let error = component_error(&component, error);
+            match (resolving.last(), errno) {
+                (Some((link, target)), Some(errno)) => symlink_refusal(
+                    link,
+                    target,
+                    &format!("its target cannot be opened: {error}"),
+                    if errno == libc::ENOENT {
+                        "create the target directory or repoint the link"
+                    } else {
+                        "make the target an accessible directory or repoint the link"
+                    },
+                ),
+                _ => error,
+            }
+        })?;
+        match opened {
+            DirectoryComponent::Directory(directory) => {
+                current = directory;
+                shown = component;
+            }
+            DirectoryComponent::Symlink { owner } => {
+                let link = component;
+                let target = PathBuf::from(
+                    nix::fcntl::readlinkat(&current, name.as_os_str())
+                        .map_err(|error| component_error(&link, nix_error(error)))?,
+                );
+                followed += 1;
+                if followed > MAX_FOLLOWED_SYMLINKS {
+                    return Err(symlink_refusal(
+                        &link,
+                        &target,
+                        &format!(
+                            "more than {MAX_FOLLOWED_SYMLINKS} links were followed, so the \
+                             links form a loop or too long a chain"
+                        ),
+                        "shorten the chain of links",
+                    ));
+                }
+                let holder = current.metadata()?;
+                let holder = Ownership {
+                    uid: holder.uid(),
+                    mode: holder.permissions().mode(),
+                };
+                if let Some(problem) = symlink_location_problem(current_uid, owner, holder) {
+                    return Err(symlink_refusal(
+                        &link,
+                        &target,
+                        &problem,
+                        FIX_LINK_OWNERSHIP,
+                    ));
+                }
+                let restart_at_root = follow_symlink_target(&mut steps, &link, &target)?;
+                if restart_at_root {
+                    current = open_root_directory()?;
+                    shown = PathBuf::from("/");
+                }
+                // A relative target continues from the link's own directory,
+                // which `current` and `shown` still are.
+                resolving.push((link, target));
+            }
+        }
     }
     Ok(current)
 }
 
+/// The display path of `name` under `parent`. `shown` always spells the
+/// directory the walk actually holds (links are replaced by their targets),
+/// so `..` can be applied lexically and messages name real paths.
 #[cfg(unix)]
-fn open_directory_component(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
+fn displayed_child(parent: &Path, name: &OsStr) -> PathBuf {
+    use std::path::Component;
+
+    if name == OsStr::new("..")
+        && matches!(parent.components().next_back(), Some(Component::Normal(_)))
+    {
+        return parent.parent().map_or_else(|| parent.join(name), Path::to_path_buf);
+    }
+    parent.join(name)
+}
+
+/// Queues a validated link's target ahead of the remaining components, and
+/// returns whether the target is absolute, so the walk restarts from `/`.
+///
+/// The target's components never create directories: a link whose target is
+/// missing is refused instead of materializing a path the user did not make.
+#[cfg(unix)]
+fn follow_symlink_target(
+    steps: &mut std::collections::VecDeque<WalkStep>,
+    link: &Path,
+    target: &Path,
+) -> io::Result<bool> {
+    use std::path::Component;
+
+    // A target under macOS's `/tmp` gets the same `/private` spelling as a
+    // log path does, so a trusted link into `/tmp/...` is not refused for
+    // the OS-owned `/tmp -> private/tmp` link it would otherwise pass through.
+    #[cfg(target_os = "macos")]
+    let private_spelling = macos_private_spelling(target);
+    #[cfg(target_os = "macos")]
+    let walked = private_spelling.as_deref().unwrap_or(target);
+    #[cfg(not(target_os = "macos"))]
+    let walked = target;
+
+    let mut target_steps = Vec::new();
+    for component in walked.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => target_steps.push(OsString::from("..")),
+            Component::Normal(name) => target_steps.push(name.to_owned()),
+            Component::Prefix(_) => {
+                return Err(symlink_refusal(
+                    link,
+                    target,
+                    "the target is not a Unix path",
+                    "repoint the link",
+                ));
+            }
+        }
+    }
+    steps.push_front(WalkStep::LinkTargetReached {
+        link: link.to_path_buf(),
+        target: target.to_path_buf(),
+    });
+    for name in target_steps.into_iter().rev() {
+        steps.push_front(WalkStep::Component {
+            name,
+            create: false,
+        });
+    }
+    Ok(walked.is_absolute())
+}
+
+/// The `/private/...` spelling of a path under macOS's `/tmp`, `/var`, or
+/// `/etc`, which are root-owned links into `/private` that belong to the OS
+/// layout. The walk takes these prefixes as rewritten, not as links to
+/// validate: `/private/tmp` is world-writable (sticky), which the rule for
+/// link targets refuses.
+#[cfg(target_os = "macos")]
+fn macos_private_spelling(path: &Path) -> Option<PathBuf> {
+    let under_system_link = ["/tmp", "/var", "/etc"].iter().any(|prefix| path.starts_with(prefix));
+    let relative = path.strip_prefix("/").ok().filter(|_| under_system_link)?;
+    Some(Path::new("/private").join(relative))
+}
+
+#[cfg(unix)]
+fn open_root_directory() -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open("/")
+}
+
+/// Prefixes a component failure with the path walked so far, so a missing or
+/// unusable component is named instead of reported as a bare OS error. Our own
+/// refusals already name their component and pass through unchanged.
+#[cfg(unix)]
+fn component_error(path: &Path, error: io::Error) -> io::Error {
+    if error.raw_os_error().is_none() {
+        return error;
+    }
+    let what = match error.raw_os_error() {
+        Some(libc::ENOTDIR) => "is not a directory".to_owned(),
+        Some(libc::ENOENT) => "does not exist".to_owned(),
+        _ => format!("cannot be opened: {error}"),
+    };
+    io::Error::new(
+        error.kind(),
+        format!("log directory component {} {what}", path.display()),
+    )
+}
+
+/// What [`open_directory_component`] found under the requested name.
+#[cfg(unix)]
+enum DirectoryComponent {
+    Directory(File),
+    /// A symlink, not opened; `owner` is the link's own uid (`lstat`).
+    Symlink {
+        owner: u32,
+    },
+}
+
+#[cfg(unix)]
+fn open_directory_component(
+    parent: &File,
+    name: &OsStr,
+    create: bool,
+) -> io::Result<DirectoryComponent> {
     use nix::errno::Errno;
     use nix::fcntl::{AtFlags, OFlag, openat};
-    use nix::sys::stat::{Mode, SFlag, fstatat, mkdirat};
+    use nix::sys::stat::{Mode, fstatat, mkdirat};
     use std::os::unix::fs::MetadataExt;
 
     let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW;
@@ -941,13 +1309,25 @@ fn open_directory_component(parent: &File, name: &OsStr, create: bool) -> io::Re
             }
             open().map_err(nix_error)?
         }
-        Err(error) => return Err(nix_error(error)),
+        // `O_NOFOLLOW` on a symlink fails with `ENOTDIR` (with `O_DIRECTORY`
+        // on Linux), `ELOOP` (POSIX) or `EMLINK` (FreeBSD); whichever it is,
+        // `lstat` tells a link apart from a genuine non-directory.
+        Err(error) => {
+            return match fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(metadata) if file_type_of(metadata.st_mode) == libc::S_IFLNK => {
+                    Ok(DirectoryComponent::Symlink {
+                        owner: metadata.st_uid,
+                    })
+                }
+                _ => Err(nix_error(error)),
+            };
+        }
     };
     let directory = File::from(descriptor);
     let opened = directory.metadata()?;
     let current = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(nix_error)?;
     if !opened.file_type().is_dir()
-        || !SFlag::from_bits_truncate(current.st_mode).contains(SFlag::S_IFDIR)
+        || file_type_of(current.st_mode) != libc::S_IFDIR
         || opened.dev() != stat_id(current.st_dev)
         || opened.ino() != stat_id(current.st_ino)
     {
@@ -959,7 +1339,7 @@ fn open_directory_component(parent: &File, name: &OsStr, create: bool) -> io::Re
             ),
         ));
     }
-    Ok(directory)
+    Ok(DirectoryComponent::Directory(directory))
 }
 
 #[cfg(all(test, windows))]
@@ -1046,6 +1426,108 @@ mod tests {
         );
     }
 
+    /// A plain (non-rotating) write does only the work one record needs: it
+    /// does not scan the directory for out-of-policy rotations nor re-harden
+    /// every retained file, which made the log-writer thread the busiest
+    /// thread of a long-running daemon. Those passes run when the log is
+    /// prepared and when it rotates, so the retained set still converges to
+    /// the policy: the rotation hardens every file it keeps to `0600` and
+    /// removes rotations beyond `retained_files`. The active file itself is
+    /// still hardened by every write, which opens it through the same
+    /// private open.
+    ///
+    /// The pass counts are observed through the files themselves: a retained
+    /// rotation loosened to `0644` and a stray `.9` rotation planted after
+    /// initialization survive plain writes, and are repaired by the next
+    /// rotation.
+    #[test]
+    fn plain_writes_skip_the_retention_passes_that_rotation_runs() {
+        use super::{FileLoggingConfig, SecureFileWriter};
+        use crate::LogFormat;
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock predates Unix epoch")
+            .as_nanos();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-logging")
+            .join(format!("retention-passes-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&root).expect("create test log directory");
+        let output_path = root.join("test-output.log");
+        let mut output = fs::File::create(&output_path).expect("create unique test log");
+        let log_path = root.join("managed").join("application.log");
+        let rotated = |index: usize| root.join("managed").join(format!("application.log.{index}"));
+        let mode = |path: &PathBuf| {
+            fs::metadata(path).expect("stat log file").permissions().mode() & 0o7777
+        };
+
+        let config = FileLoggingConfig {
+            max_file_size_bytes: 256,
+            retained_files: 3,
+        };
+        let mut writer = SecureFileWriter::new(&log_path, config, LogFormat::Plaintext)
+            .expect("create the managed log");
+        // 100-byte records: two fit in 256 bytes, the third rotates.
+        let record = [b'x'; 99].iter().copied().chain([b'\n']).collect::<Vec<u8>>();
+        writer.write_all(&record).expect("first record");
+        writer.write_all(&record).expect("second record");
+        writer.write_all(&record).expect("third record rotates");
+        assert!(rotated(1).is_file(), "see {}", output_path.display());
+
+        fs::set_permissions(rotated(1), fs::Permissions::from_mode(0o644))
+            .expect("loosen the retained rotation");
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644))
+            .expect("loosen the active file");
+        fs::write(rotated(9), b"stray").expect("plant an out-of-policy rotation");
+
+        writer.write_all(&record).expect("plain write");
+        let after_plain = (mode(&log_path), mode(&rotated(1)), rotated(9).exists());
+        writeln!(
+            output,
+            "after plain write: active={:o} .1={:o} .9 exists={}",
+            after_plain.0, after_plain.1, after_plain.2
+        )
+        .expect("write observation");
+        assert_eq!(
+            after_plain.0,
+            0o600,
+            "the active file is hardened by every write; see {}",
+            output_path.display()
+        );
+        assert_eq!(
+            after_plain.1,
+            0o644,
+            "a plain write must not re-harden retained rotations; see {}",
+            output_path.display()
+        );
+        assert!(
+            after_plain.2,
+            "a plain write must not scan for out-of-policy rotations; see {}",
+            output_path.display()
+        );
+
+        writer.write_all(&record).expect("this record rotates");
+        let after_rotation = (mode(&rotated(1)), mode(&rotated(2)), rotated(9).exists());
+        writeln!(
+            output,
+            "after rotation: .1={:o} .2={:o} .9 exists={}",
+            after_rotation.0, after_rotation.1, after_rotation.2
+        )
+        .expect("write observation");
+        assert_eq!(
+            (after_rotation.0, after_rotation.1),
+            (0o600, 0o600),
+            "rotation hardens every retained file; see {}",
+            output_path.display()
+        );
+        assert!(
+            !after_rotation.2,
+            "rotation removes out-of-policy rotations; see {}",
+            output_path.display()
+        );
+    }
+
     /// REGRESSION: concurrent writers must all be able to create the managed
     /// log, even when they race on the very first create of a given name.
     ///
@@ -1114,5 +1596,326 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The symlink trust rule as a pure function of (uid, mode), including the
+    /// root-owned cases a test process cannot create on disk.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn symlink_trust_rule_accepts_only_user_or_root_owned_unshared_paths() {
+        use super::{Ownership, symlink_location_problem, symlink_target_problem};
+
+        const USER: u32 = 1000;
+        const OTHER: u32 = 1001;
+        let at = |uid, mode| Ownership { uid, mode };
+
+        // Rules 1 and 2: who can replace the link.
+        for (link_uid, holder, accepted) in [
+            (USER, at(USER, 0o40755), true),
+            (0, at(0, 0o40755), true),
+            (USER, at(0, 0o41777), true), // sticky /tmp, own link
+            (0, at(0, 0o41777), true),
+            (OTHER, at(USER, 0o40755), false), // link owned by someone else
+            (OTHER, at(0, 0o41777), false),    // sticky does not cover others' links
+            (USER, at(OTHER, 0o40755), false), // holder owned by someone else
+            (USER, at(USER, 0o40775), false),  // group-writable holder
+            (USER, at(USER, 0o40757), false),  // other-writable holder
+            (USER, at(USER, 0o40777), false),
+        ] {
+            let problem = symlink_location_problem(USER, link_uid, holder);
+            assert_eq!(
+                problem.is_none(),
+                accepted,
+                "link uid {link_uid}, holder {holder:?}: {problem:?}"
+            );
+        }
+
+        // Rule 3: the resolved target; the sticky bit is no exemption.
+        for (target, accepted) in [
+            (at(USER, 0o40755), true),
+            (at(USER, 0o40700), true),
+            (at(0, 0o40755), true),
+            (at(OTHER, 0o40755), false),
+            (at(USER, 0o40775), false),
+            (at(USER, 0o40757), false),
+            (at(0, 0o41777), false),
+        ] {
+            let problem = symlink_target_problem(USER, target);
+            assert_eq!(
+                problem.is_none(),
+                accepted,
+                "target {target:?}: {problem:?}"
+            );
+        }
+
+        // The refusal reasons carry the offending uid or mode.
+        let mode = symlink_target_problem(USER, at(USER, 0o40777)).expect("refused");
+        assert!(mode.contains("0777"), "{mode}");
+        let owner = symlink_location_problem(USER, OTHER, at(USER, 0o40755)).expect("refused");
+        assert!(owner.contains("uid 1001"), "{owner}");
+    }
+
+    /// A temporary directory tree for the symlinked-log-directory tests, plus
+    /// the unique per-test output log the test guidelines require.
+    struct SymlinkFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        output_path: PathBuf,
+        output: fs::File,
+    }
+
+    impl SymlinkFixture {
+        /// Creates `<tmp>/root` (mode 0700) holding `real`, a 0755 directory
+        /// the links in each test point at.
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock predates Unix epoch")
+                .as_nanos();
+            let output_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-logging")
+                .join(format!("{name}-{}-{nonce}.log", std::process::id()));
+            fs::create_dir_all(output_path.parent().expect("test log has parent"))
+                .expect("create test log directory");
+            let output = fs::File::create(&output_path).expect("create unique test log");
+            let temp = tempfile::Builder::new()
+                .prefix("ah-logging-symlink-")
+                .tempdir()
+                .expect("create temp dir");
+            let root = temp.path().join("root");
+            fs::create_dir(&root).expect("create fixture root");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("chmod root");
+            let fixture = Self {
+                _temp: temp,
+                root,
+                output_path,
+                output,
+            };
+            fixture.directory("real", 0o755);
+            fixture
+        }
+
+        fn directory(&self, relative: &str, mode: u32) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+
+            let path = self.root.join(relative);
+            fs::create_dir_all(&path).expect("create fixture directory");
+            // An explicit chmod, because create_dir honours the umask.
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                .expect("chmod fixture directory");
+            path
+        }
+
+        fn link(&self, relative: &str, target: impl AsRef<std::path::Path>) -> PathBuf {
+            let path = self.root.join(relative);
+            std::os::unix::fs::symlink(target, &path).expect("create fixture symlink");
+            path
+        }
+
+        /// Opens a log at `log_path` and writes one record, returning the
+        /// initialization error rendered with its full cause chain.
+        fn open_log(&mut self, log_path: &std::path::Path) -> Result<(), String> {
+            use super::{FileLoggingConfig, SecureFileWriter};
+            use crate::LogFormat;
+
+            let result =
+                SecureFileWriter::new(log_path, FileLoggingConfig::default(), LogFormat::Plaintext)
+                    .map_err(|error| format!("{error:#}"))
+                    .and_then(|mut writer| {
+                        writer
+                            .write_all(b"record through the link\n")
+                            .map_err(|error| error.to_string())
+                    });
+            writeln!(self.output, "open {}: {result:?}", log_path.display())
+                .expect("write test output");
+            result
+        }
+
+        fn fail(&self, message: impl std::fmt::Display) -> ! {
+            panic!("{message}; see {}", self.output_path.display());
+        }
+
+        /// Asserts the refusal names `link`, says how to proceed, and does not
+        /// surface the raw `ENOTDIR` the unfixed walk produced.
+        fn assert_refusal_names(&self, error: &str, link: &std::path::Path, check: &str) {
+            for needle in [
+                link.to_str().expect("UTF-8 fixture path"),
+                check,
+                "--log-dir",
+            ] {
+                if !error.contains(needle) {
+                    self.fail(format!("refusal {error:?} does not mention {needle:?}"));
+                }
+            }
+            if error.contains("os error") {
+                self.fail(format!("refusal {error:?} is a raw OS error"));
+            }
+        }
+    }
+
+    /// A symlinked log-directory ancestor that the user owns, whose target is
+    /// not writable by anyone else, is followed: the log lands under the
+    /// resolved target. This is the Stow/home-manager `~/.local/share` case.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn trusted_symlinked_ancestor_is_followed() {
+        let mut fixture = SymlinkFixture::new("symlink-trusted-ancestor");
+        let link = fixture.link("data", fixture.root.join("real"));
+        let log_path = link.join("agent-harbor/daemon.log");
+
+        if let Err(error) = fixture.open_log(&log_path) {
+            fixture.fail(format!("a trusted symlinked ancestor was refused: {error}"));
+        }
+        let written = fixture.root.join("real/agent-harbor/daemon.log");
+        match fs::read_to_string(&written) {
+            Ok(content) if content.contains("record through the link") => {}
+            other => fixture.fail(format!("{} holds {other:?}", written.display())),
+        }
+    }
+
+    /// Relative link targets and chains of links resolve the same way, and a
+    /// sticky shared directory may hold a link the user owns.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn trusted_relative_and_chained_symlinks_are_followed() {
+        let mut fixture = SymlinkFixture::new("symlink-trusted-chain");
+        fixture.link("first", "real");
+        let sticky = fixture.directory("sticky", 0o1777);
+        std::os::unix::fs::symlink("../first", sticky.join("second"))
+            .expect("create chained symlink");
+        let log_path = sticky.join("second/nested/application.log");
+
+        if let Err(error) = fixture.open_log(&log_path) {
+            fixture.fail(format!("a trusted symlink chain was refused: {error}"));
+        }
+        if !fixture.root.join("real/nested/application.log").is_file() {
+            fixture.fail("the log was not created under the chain's final target");
+        }
+    }
+
+    /// A link whose target another user can write is refused: whoever can
+    /// write the target can replace the log directory inside it.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn symlink_to_group_or_other_writable_target_is_refused() {
+        let mut fixture = SymlinkFixture::new("symlink-writable-target");
+        let target = fixture.directory("real", 0o777);
+        let link = fixture.link("data", &target);
+        let log_path = link.join("agent-harbor/daemon.log");
+
+        let error = match fixture.open_log(&log_path) {
+            Ok(()) => fixture.fail("a link to a world-writable target was accepted"),
+            Err(error) => error,
+        };
+        fixture.assert_refusal_names(&error, &link, "0777");
+        if target.join("agent-harbor").exists() {
+            fixture.fail("the refused walk created a directory through the link");
+        }
+    }
+
+    /// A link inside a directory another user can write is refused, because
+    /// that user could replace the link itself; the sticky bit is what makes
+    /// such a directory safe (see the chained test above).
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn symlink_in_group_or_other_writable_directory_is_refused() {
+        let mut fixture = SymlinkFixture::new("symlink-writable-parent");
+        let shared = fixture.directory("shared", 0o777);
+        let link = shared.join("data");
+        std::os::unix::fs::symlink(fixture.root.join("real"), &link).expect("create symlink");
+        let log_path = link.join("agent-harbor/daemon.log");
+
+        let error = match fixture.open_log(&log_path) {
+            Ok(()) => fixture.fail("a link in a world-writable directory was accepted"),
+            Err(error) => error,
+        };
+        fixture.assert_refusal_names(&error, &link, "0777");
+        if fixture.root.join("real/agent-harbor").exists() {
+            fixture.fail("the refused walk created a directory through the link");
+        }
+    }
+
+    /// A link whose target does not exist is refused by naming the link and
+    /// the missing component, and the walk does not create the target.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn dangling_symlinked_ancestor_is_refused_naming_the_link() {
+        let mut fixture = SymlinkFixture::new("symlink-dangling");
+        let missing = fixture.root.join("missing");
+        let link = fixture.link("data", &missing);
+        let log_path = link.join("agent-harbor/daemon.log");
+
+        let error = match fixture.open_log(&log_path) {
+            Ok(()) => fixture.fail("a dangling link was followed"),
+            Err(error) => error,
+        };
+        fixture.assert_refusal_names(&error, &link, "does not exist");
+        for needle in [
+            missing.to_str().expect("UTF-8 fixture path"),
+            "create the target directory",
+        ] {
+            if !error.contains(needle) {
+                fixture.fail(format!("refusal {error:?} does not mention {needle:?}"));
+            }
+        }
+        if missing.exists() {
+            fixture.fail("the walk created the dangling link's target");
+        }
+    }
+
+    /// Links that point at each other are refused once the follow limit is
+    /// reached, instead of looping.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn symlink_loop_is_refused() {
+        let mut fixture = SymlinkFixture::new("symlink-loop");
+        fixture.link("first", "second");
+        fixture.link("second", "first");
+        let link = fixture.root.join("first");
+        let log_path = link.join("application.log");
+
+        let error = match fixture.open_log(&log_path) {
+            Ok(()) => fixture.fail("a symlink loop was accepted"),
+            Err(error) => error,
+        };
+        if !error.contains("more than 40 links were followed") || !error.contains("--log-dir") {
+            fixture.fail(format!("refusal {error:?} does not report the loop"));
+        }
+    }
+
+    /// A relative target that climbs with `..` is reported by the directory
+    /// it reaches, not by a path spelled with `..`.
+    ///
+    /// @tag logging
+    /// @spec specs/Logging-Guidelines.md#file-security-and-retention
+    #[test]
+    fn dangling_relative_target_names_the_resolved_path() {
+        let mut fixture = SymlinkFixture::new("symlink-dangling-relative");
+        fixture.directory("nested", 0o755);
+        let link = fixture.link("nested/data", "../absent");
+        let log_path = link.join("application.log");
+
+        let error = match fixture.open_log(&log_path) {
+            Ok(()) => fixture.fail("a dangling relative link was followed"),
+            Err(error) => error,
+        };
+        let resolved = format!("{} does not exist", fixture.root.join("absent").display());
+        fixture.assert_refusal_names(&error, &link, &resolved);
     }
 }

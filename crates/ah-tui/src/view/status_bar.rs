@@ -1,43 +1,68 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Unified session-viewer status bar (footer) shared by the native
-//! `SessionViewer` view (`view/session_viewer.rs`) and the Agent Activity view
-//! (`view/agent_session_view.rs`).
+//! The session viewer's status row, one renderer for every view: the native
+//! live recorder and post-record viewer (`view/session_viewer.rs`) and the
+//! Agent Activity view (`view/agent_session_view.rs`), so the row stays put
+//! across a runtime UI switch (`specs/Session-Viewer-Status-Bar.md`).
 //!
-//! Both views render the *identical* spine so the footer is stable across a
-//! runtime UI switch (Session-Viewer-UI-Extensions M2):
+//! A view describes its row as a [`StatusRow`]: its widgets in template order
+//! with the point where the right-aligned group starts (the template's
+//! `{spacer}`, § Layout), and the gutter its agent uses ([`status_row_inset`],
+//! § Gutters). [`render_status_row`] lays it out at the row's width, giving
+//! up whole widgets in the order of § "When the row is too narrow"
+//! ([`NARROWING_STEPS`], [`GIVE_UP_ORDER`]), so no label is ever cut
+//! mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!  ⛨ N halts prevented • ◳ N changes recorded · S MB          Context: N%   <slot>
+//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      Context: 34%  Ctrl+^ to execute AH commands
 //! ```
 //!
-//! - **Left-docked** — the session-health indicators
-//!   ([`SessionIndicatorsViewModel`]): prevented-halts and recorded-changes+disk.
-//! - **Right-docked** — the live `Context: N%` token-usage metric, then the
-//!   switch-affordance *slot* (the clickable "Switch to <Agent> TUI" label, the
-//!   passive ` <Agent> (ACP) ` label, or nothing).
+//! View-specific overlays that replace the row (the native exit-confirmation
+//! prompt, the Activity search footer, the fork tooltip, the live recorder's
+//! leader-mode row) are handled by the callers; the relay notice takes the
+//! row's left edge ([`render_relay_notice`]) before the row is laid out in
+//! the rest.
 //!
-//! View-specific overlays that replace this base state (the native
-//! exit-confirmation prompt, the Activity search footer, the fork tooltip) are
-//! handled by the callers; this module renders the default/base bar only.
-//!
-//! The vi-style `EDITING`/`SEARCH`/`NORMAL` mode text and the inline shortcut
-//! chips (`F1 Dashboard  F2 Context  Alt+↑↓ Select  Ctrl+↑↓ Fork`) were removed
-//! from the bar; the shortcuts now live in the `?` help modal.
+//! The vi-style `EDITING`/`SEARCH`/`NORMAL` mode text, the inline shortcut
+//! chips and the scroll position are not in the row (§ Not in the row).
 
+use ah_domain_types::AgentSoftware;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
 
-/// Single-column gutter kept on both edges of the footer (matches the Agent
-/// Activity view's `CONTENT_MARGIN_X`).
-pub const FOOTER_MARGIN_X: u16 = 1;
+/// The gutter of a session whose agent is not in [`STATUS_ROW_INSETS`], and
+/// of the Agent Activity view and structured sessions
+/// (`specs/Session-Viewer-Status-Bar.md` § Gutters).
+pub const DEFAULT_STATUS_ROW_INSET: u16 = 1;
+
+/// The gutter table (`specs/Session-Viewer-Status-Bar.md` § Gutters,
+/// SVSB-AREQ5): the blank columns each third-party agent keeps at the edges of
+/// its own rows, which the native views' status row matches at both ends so
+/// it lines up with the agent's footer. Claude Code starts its rows (its
+/// `⏵⏵ bypass permissions` line, its prompt box) at the third column.
+pub const STATUS_ROW_INSETS: &[(AgentSoftware, u16)] = &[(AgentSoftware::Claude, 2)];
+
+/// The gutter of a native view of a session of `agent`, from
+/// [`STATUS_ROW_INSETS`]; [`DEFAULT_STATUS_ROW_INSET`] for an agent not in it
+/// or an unknown one.
+pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
+    agent
+        .and_then(|agent| {
+            STATUS_ROW_INSETS
+                .iter()
+                .find(|(software, _)| *software == agent)
+                .map(|&(_, inset)| inset)
+        })
+        .unwrap_or(DEFAULT_STATUS_ROW_INSET)
+}
 
 /// Threshold-based color for the `Context: N%` figure, shared with the context
 /// sidebar's usage line:
@@ -52,108 +77,838 @@ pub fn context_color(pct: u8, theme: &Theme) -> Color {
     }
 }
 
-/// Render the unified footer spine into `area`.
+/// Separator between adjacent widgets of a group.
+const WIDGET_SEPARATOR: &str = " \u{2022} ";
+/// Separator before and between docked widgets (`switch`, `acp`, `leader`).
+const DOCKED_SEPARATOR: &str = "  ";
+/// The narrowest the spacer between the left and the right group gets, so
+/// the two groups never read as one.
+const MIN_SPACER: usize = 2;
+
+/// The built-in widgets (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration, the widget table) that exist so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetKind {
+    /// `‹ N ›` (LRK-AREQ7).
+    Inbox,
+    /// `⛨ N halts prevented`.
+    Halts,
+    /// `◳ N changes recorded · S MB` (SVSB-AREQ1).
+    Changes,
+    /// `Context: N%`.
+    Context,
+    /// `<key> Switch to <destination> TUI` (SVSB-AREQ4).
+    Switch,
+    /// `<agent> (ACP)`, or the read-only banner of a joined shared session.
+    Acp,
+    /// `<leader> to execute AH commands` (LRK-AREQ5).
+    Leader,
+}
+
+impl WidgetKind {
+    /// Docked widgets are set off from their neighbours by two spaces instead
+    /// of `•` (§ Layout).
+    fn is_docked(self) -> bool {
+        matches!(self, Self::Switch | Self::Acp | Self::Leader)
+    }
+}
+
+/// One run of a widget's text, in one style, with the hit zone the caller
+/// registers for exactly the cells it is drawn in (`None`: passive).
+#[derive(Debug, Clone)]
+pub struct Piece<K> {
+    pub text: String,
+    pub style: Style,
+    pub hit: Option<K>,
+}
+
+impl<K> Piece<K> {
+    fn new(text: impl Into<String>, style: Style, hit: Option<K>) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            hit,
+        }
+    }
+}
+
+/// A widget of the row: its forms, widest first, each the pieces it is drawn
+/// as left to right.
+#[derive(Debug, Clone)]
+pub struct StatusWidget<K> {
+    kind: WidgetKind,
+    forms: Vec<Vec<Piece<K>>>,
+}
+
+impl<K> StatusWidget<K> {
+    /// The widget's kind.
+    pub fn kind(&self) -> WidgetKind {
+        self.kind
+    }
+
+    /// Display columns of form `form` (the last form when past it).
+    fn width(&self, form: usize) -> usize {
+        self.form(form).iter().map(|piece| piece.text.width()).sum()
+    }
+
+    fn form(&self, form: usize) -> &[Piece<K>] {
+        let last = self.forms.len().saturating_sub(1);
+        self.forms.get(form.min(last)).map_or(&[], Vec::as_slice)
+    }
+
+    /// `⛨ N halts prevented`, then `⛨ N`; the count in the success color once
+    /// any halt was prevented, muted before.
+    pub fn halts(indicators: &SessionIndicatorsViewModel, theme: &Theme) -> Self {
+        let color = if indicators.halts_prevented > 0 {
+            theme.success
+        } else {
+            theme.muted
+        };
+        let style = Style::default().fg(color);
+        Self {
+            kind: WidgetKind::Halts,
+            forms: vec![
+                vec![Piece::new(indicators.halts_label(), style, None)],
+                vec![Piece::new(indicators.halts_label_compact(), style, None)],
+            ],
+        }
+    }
+
+    /// `◳ N changes recorded · S MB`, then `◳ N · S MB`, then `◳ N`; `None`
+    /// when the session takes no snapshots (SVSB-AREQ1).
+    pub fn changes(indicators: &SessionIndicatorsViewModel, theme: &Theme) -> Option<Self> {
+        if !indicators.shows_changes() {
+            return None;
+        }
+        let style = Style::default().fg(theme.text);
+        Some(Self {
+            kind: WidgetKind::Changes,
+            forms: vec![
+                vec![Piece::new(indicators.changes_label(), style, None)],
+                vec![Piece::new(
+                    indicators.changes_label_compact(true),
+                    style,
+                    None,
+                )],
+                vec![Piece::new(
+                    indicators.changes_label_compact(false),
+                    style,
+                    None,
+                )],
+            ],
+        })
+    }
+
+    /// `Context: N%`, colored by [`context_color`].
+    pub fn context(percent: u8, theme: &Theme) -> Self {
+        Self {
+            kind: WidgetKind::Context,
+            forms: vec![vec![Piece::new(
+                format!("Context: {percent}%"),
+                Style::default().fg(context_color(percent, theme)),
+                None,
+            )]],
+        }
+    }
+
+    /// The switch affordance `full`, then its short form `short`
+    /// (`<destination> TUI`), in the accent color; a click on it flips views.
+    /// `None` for an empty label.
+    pub fn switch(full: &str, short: &str, theme: &Theme, hit: K) -> Option<Self>
+    where
+        K: Clone,
+    {
+        let full = full.trim();
+        if full.is_empty() {
+            return None;
+        }
+        let style = Style::default().fg(theme.accent);
+        let mut forms = vec![vec![Piece::new(full, style, Some(hit.clone()))]];
+        let short = short.trim();
+        if !short.is_empty() && short != full {
+            forms.push(vec![Piece::new(short, style, Some(hit))]);
+        }
+        Some(Self {
+            kind: WidgetKind::Switch,
+            forms,
+        })
+    }
+
+    /// The passive ACP label (or a joined session's read-only banner), muted
+    /// and without a hit zone. `None` for an empty label.
+    pub fn acp(label: &str, theme: &Theme) -> Option<Self> {
+        let label = label.trim();
+        (!label.is_empty()).then(|| Self {
+            kind: WidgetKind::Acp,
+            forms: vec![vec![Piece::new(
+                label,
+                Style::default().fg(theme.muted),
+                None,
+            )]],
+        })
+    }
+
+    /// The leader caption's forms, widest first — `<leader> to execute AH
+    /// commands`, `<leader> AH commands`, `<leader>` — in the accent color; a
+    /// click on it enters leader mode. Empty forms are skipped; `None` when
+    /// every form is empty (the leader has no binding).
+    pub fn leader(forms: &[&str], theme: &Theme, hit: K) -> Option<Self>
+    where
+        K: Clone,
+    {
+        let style = Style::default().fg(theme.accent);
+        let forms: Vec<Vec<Piece<K>>> = forms
+            .iter()
+            .map(|form| form.trim())
+            .filter(|form| !form.is_empty())
+            .map(|form| vec![Piece::new(form, style, Some(hit.clone()))])
+            .collect();
+        (!forms.is_empty()).then_some(Self {
+            kind: WidgetKind::Leader,
+            forms,
+        })
+    }
+
+    /// The inbox segment `‹ N ›`: `‹` and `›` are click targets for the
+    /// previous and next item (LRK-AREQ7).
+    pub fn inbox(count: usize, theme: &Theme, prev: K, next: K) -> Self {
+        let style = Style::default().fg(theme.text);
+        Self {
+            kind: WidgetKind::Inbox,
+            forms: vec![vec![
+                Piece::new("\u{2039}", style, Some(prev)),
+                Piece::new(format!(" {count} "), style, None),
+                Piece::new("\u{203a}", style, Some(next)),
+            ]],
+        }
+    }
+}
+
+/// A view's status row: its widgets in template order, the first `spacer`
+/// of them forming the left group and the rest the right-aligned group
+/// (§ Layout), with `inset` blank columns at both ends (§ Gutters).
+#[derive(Debug, Clone)]
+pub struct StatusRow<K> {
+    pub inset: u16,
+    pub widgets: Vec<StatusWidget<K>>,
+    pub spacer: usize,
+}
+
+impl<K> StatusRow<K> {
+    /// A row of `left` and `right`, each in template order, with `inset`.
+    /// Widgets that are not shown at the moment are simply left out (`None`),
+    /// taking no space and no separator.
+    pub fn new(
+        inset: u16,
+        left: impl IntoIterator<Item = Option<StatusWidget<K>>>,
+        right: impl IntoIterator<Item = Option<StatusWidget<K>>>,
+    ) -> Self {
+        let mut widgets: Vec<_> = left.into_iter().flatten().collect();
+        let spacer = widgets.len();
+        widgets.extend(right.into_iter().flatten());
+        Self {
+            inset,
+            widgets,
+            spacer,
+        }
+    }
+}
+
+/// How far a narrowing step takes a widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// To its form at this index (its last form when it has fewer).
+    Form(usize),
+    /// Off the row.
+    Dropped,
+}
+
+/// The order in which a row too narrow for everything gives its widgets up,
+/// one step at a time, each step keeping every earlier one
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow",
+/// steps 1 to 12). Steps 6 to 9 and 11 (contributed widgets, the spending
+/// rate, the runway, the shared badge and the cost) belong to widgets the
+/// row does not have yet.
+const NARROWING_STEPS: &[&[(WidgetKind, Level)]] = &[
+    // 1. The leader caption shortens to `<leader> AH commands`.
+    &[(WidgetKind::Leader, Level::Form(1))],
+    // 2. The switch affordance shortens to `<destination> TUI`.
+    &[(WidgetKind::Switch, Level::Form(1))],
+    // 3. The halts and changes labels take their compact forms.
+    &[
+        (WidgetKind::Halts, Level::Form(1)),
+        (WidgetKind::Changes, Level::Form(1)),
+    ],
+    // 4. The changes segment drops its disk size.
+    &[(WidgetKind::Changes, Level::Form(2))],
+    // 5. The leader caption shortens to `<leader>`.
+    &[(WidgetKind::Leader, Level::Form(2))],
+    // 10. The changes segment, then the halts segment.
+    &[(WidgetKind::Changes, Level::Dropped)],
+    &[(WidgetKind::Halts, Level::Dropped)],
+    // 12. `Context: N%`, last of all.
+    &[(WidgetKind::Context, Level::Dropped)],
+];
+
+/// The widgets a row too narrow for the shortest forms with no indicator at
+/// all gives up, in order, each time laying the rest out afresh in the room
+/// left (§ "When the row is too narrow").
+const GIVE_UP_ORDER: [WidgetKind; 3] = [WidgetKind::Switch, WidgetKind::Inbox, WidgetKind::Leader];
+
+/// The form each widget of a row is drawn in; `None` for a widget given up.
+type Plan = Vec<Option<usize>>;
+
+/// The separator drawn between two adjacent widgets of a group.
+fn separator(left: WidgetKind, right: WidgetKind) -> &'static str {
+    if left.is_docked() || right.is_docked() {
+        DOCKED_SEPARATOR
+    } else {
+        WIDGET_SEPARATOR
+    }
+}
+
+/// The shown widgets of `group` with the form each is drawn in.
+fn shown<'r, K>(
+    widgets: &'r [StatusWidget<K>],
+    plan: &'r [Option<usize>],
+) -> impl Iterator<Item = (&'r StatusWidget<K>, usize)> + 'r {
+    widgets
+        .iter()
+        .zip(plan)
+        .filter_map(|(widget, form)| form.map(|form| (widget, form)))
+}
+
+/// Display columns a group takes, separators included.
+fn group_width<K>(widgets: &[StatusWidget<K>], plan: &[Option<usize>]) -> usize {
+    let mut width = 0;
+    let mut previous: Option<WidgetKind> = None;
+    for (widget, form) in shown(widgets, plan) {
+        if let Some(previous) = previous {
+            width += separator(previous, widget.kind).width();
+        }
+        width += widget.width(form);
+        previous = Some(widget.kind);
+    }
+    width
+}
+
+/// Display columns the row takes under `plan`: both gutters, both groups and
+/// the narrowest spacer when both groups show something.
+fn row_width<K>(row: &StatusRow<K>, plan: &[Option<usize>]) -> usize {
+    let (left, right) = row.widgets.split_at(row.spacer);
+    let (left_plan, right_plan) = plan.split_at(row.spacer);
+    let left = group_width(left, left_plan);
+    let right = group_width(right, right_plan);
+    let spacer = if left > 0 && right > 0 { MIN_SPACER } else { 0 };
+    2 * usize::from(row.inset) + left + spacer + right
+}
+
+/// Apply one narrowing step to `plan`.
+fn narrow<K>(row: &StatusRow<K>, plan: &mut Plan, step: &[(WidgetKind, Level)]) {
+    for &(kind, level) in step {
+        for (widget, form) in row.widgets.iter().zip(plan.iter_mut()) {
+            if widget.kind != kind {
+                continue;
+            }
+            *form = match (level, *form) {
+                (_, None) | (Level::Dropped, _) => None,
+                // A step never widens a widget an earlier step narrowed.
+                (Level::Form(next), Some(current)) => {
+                    Some(current.max(next.min(widget.forms.len().saturating_sub(1))))
+                }
+            };
+        }
+    }
+}
+
+/// The widest plan for `row` that fits `width` columns: every widget in its
+/// widest form, then each narrowing step in turn; when even the last step
+/// does not fit, the next widget of [`GIVE_UP_ORDER`] is given up and the
+/// steps run again for the rest. A row too narrow for anything shows nothing.
+fn plan_row<K>(row: &StatusRow<K>, width: usize) -> Plan {
+    let mut present = vec![true; row.widgets.len()];
+    for give_up in std::iter::once(None).chain(GIVE_UP_ORDER.iter().copied().map(Some)) {
+        if let Some(kind) = give_up {
+            for (widget, present) in row.widgets.iter().zip(present.iter_mut()) {
+                if widget.kind == kind {
+                    *present = false;
+                }
+            }
+        }
+        let mut plan: Plan = present.iter().map(|&present| present.then_some(0)).collect();
+        if row_width(row, &plan) <= width {
+            return plan;
+        }
+        for step in NARROWING_STEPS {
+            narrow(row, &mut plan, step);
+            if row_width(row, &plan) <= width {
+                return plan;
+            }
+        }
+    }
+    vec![None; row.widgets.len()]
+}
+
+/// Lay a group's shown widgets out as spans starting at column `x`, pushing
+/// the hit zone of every piece that has one with the rect it is drawn in.
+fn push_group<K: Clone>(
+    spans: &mut Vec<Span<'static>>,
+    hits: &mut Vec<(K, Rect)>,
+    widgets: &[StatusWidget<K>],
+    plan: &[Option<usize>],
+    mut x: u16,
+    y: u16,
+    theme: &Theme,
+) {
+    let mut previous: Option<WidgetKind> = None;
+    for (widget, form) in shown(widgets, plan) {
+        if let Some(previous) = previous {
+            let sep = separator(previous, widget.kind);
+            spans.push(Span::styled(sep, Style::default().fg(theme.border)));
+            x = x.saturating_add(columns(sep));
+        }
+        for piece in widget.form(form) {
+            let width = columns(&piece.text);
+            if let Some(hit) = &piece.hit {
+                hits.push((
+                    hit.clone(),
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height: 1,
+                    },
+                ));
+            }
+            spans.push(Span::styled(piece.text.clone(), piece.style));
+            x = x.saturating_add(width);
+        }
+        previous = Some(widget.kind);
+    }
+}
+
+fn columns(text: &str) -> u16 {
+    u16::try_from(text.width()).unwrap_or(u16::MAX)
+}
+
+/// Render `row` into `area` (one row): the left group after the left gutter,
+/// the right group right-aligned before the right gutter, each widget in the
+/// widest form that lets the row fit (see [`plan_row`]). Every label is drawn
+/// whole or not at all.
 ///
-/// Draws the left health group and the right `Context: N%` + affordance slot,
-/// reserving the slot's width up-front so the health/context text never overlaps
-/// it. A conditional scroll indicator (from `indicators.scroll`) is docked just
-/// left of `Context: N%`.
-///
-/// Returns the slot [`Rect`] **only when it is clickable** (the interactive
-/// switch affordance), so the caller can register its view-specific `SwitchUi`
-/// hit zone. The passive ACP label is drawn but returns `None` (no hit zone),
-/// exactly as before.
-pub fn render_unified_status_bar(
+/// Returns the hit zone and drawn rect of every shown piece that carries
+/// one, left to right, for the caller to register.
+pub fn render_status_row<K: Clone>(
     frame: &mut Frame<'_>,
     area: Rect,
     theme: &Theme,
-    indicators: &SessionIndicatorsViewModel,
-    context_percent: Option<u8>,
-    slot_label: &str,
-    slot_clickable: bool,
-) -> Option<Rect> {
-    let margin = FOOTER_MARGIN_X;
+    row: &StatusRow<K>,
+) -> Vec<(K, Rect)> {
+    let width = usize::from(area.width);
+    let plan = plan_row(row, width);
+    let (left, right) = row.widgets.split_at(row.spacer);
+    let (left_plan, right_plan) = plan.split_at(row.spacer);
+    let left_width = group_width(left, left_plan);
+    let right_width = group_width(right, right_plan);
+    let inset = usize::from(row.inset);
 
-    // Reserve the right-docked affordance slot (switch label / passive ACP
-    // label). Its width plus a one-column gutter is carved off the far-right
-    // edge before the spine is laid out.
-    let mut footer_area = area;
-    let slot_width = slot_label.chars().count() as u16;
-    let slot_rect = if !slot_label.is_empty() && footer_area.width > slot_width + margin + 1 {
-        let rect = Rect {
-            x: footer_area.x + footer_area.width - slot_width - margin,
-            y: footer_area.y,
-            width: slot_width,
-            height: 1,
-        };
-        footer_area.width -= slot_width + margin;
-        Some(rect)
-    } else {
-        None
-    };
-
-    let inner = footer_area.width as usize;
-
-    // Left health group: ⛨ halts • ◳ changes · disk.
-    let halts_color = if indicators.halts_prevented > 0 {
-        theme.success
-    } else {
-        theme.muted
-    };
-    let bullet = " \u{2022} ";
-    let left: Vec<Span> = vec![
-        Span::raw(" ".repeat(margin as usize)),
-        Span::styled(indicators.halts_label(), Style::default().fg(halts_color)),
-        Span::styled(bullet.to_string(), Style::default().fg(theme.border)),
-        Span::styled(indicators.changes_label(), Style::default().fg(theme.text)),
-    ];
-    let left_width = Line::from(left.clone()).width();
-
-    // Right group: optional scroll indicator, then Context: N%.
-    let mut right: Vec<Span> = Vec::new();
-    if let Some(scroll) = indicators.scroll {
-        right.push(Span::styled(
-            scroll.label(),
-            Style::default().fg(theme.muted),
-        ));
-        right.push(Span::raw("   "));
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    // `plan_row` guarantees the groups fit beside both gutters; on a row too
+    // narrow for the gutters themselves nothing is shown and it stays blank.
+    if left_width + right_width > 0 {
+        spans.push(Span::raw(" ".repeat(inset)));
+        push_group(
+            &mut spans,
+            &mut hits,
+            left,
+            left_plan,
+            area.x.saturating_add(row.inset),
+            area.y,
+            theme,
+        );
+        let spacer = width.saturating_sub(2 * inset + left_width + right_width);
+        spans.push(Span::raw(" ".repeat(spacer)));
+        let right_x = area
+            .x
+            .saturating_add(u16::try_from(inset + left_width + spacer).unwrap_or(u16::MAX));
+        push_group(
+            &mut spans, &mut hits, right, right_plan, right_x, area.y, theme,
+        );
+        spans.push(Span::raw(" ".repeat(inset)));
     }
-    if let Some(pct) = context_percent {
-        right.push(Span::styled(
-            format!("Context: {pct}%"),
-            Style::default().fg(context_color(pct, theme)),
-        ));
-    }
-    let right_width = Line::from(right.clone()).width();
-
-    // Flexible spacer right-aligns the right group, leaving a trailing gutter.
-    let content = left_width + right_width + margin as usize;
-    let spacer = inner.saturating_sub(content).max(1);
-
-    let mut spans = left;
-    spans.push(Span::raw(" ".repeat(spacer)));
-    spans.extend(right);
-    spans.push(Span::raw(" ".repeat(margin as usize)));
-
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
-        footer_area,
+        area,
     );
+    hits
+}
 
-    // Draw the affordance slot. The interactive switch affordance uses the accent
-    // color; the passive ACP label is muted so it reads as informational.
-    if let Some(rect) = slot_rect {
-        let style = if slot_clickable {
-            Style::default().fg(theme.accent).bg(theme.bg)
-        } else {
-            Style::default().fg(theme.muted).bg(theme.bg)
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(slot_label.to_string(), style))),
-            rect,
+/// The left group of `widgets` (no gutter) as styled spans, narrowed by the
+/// same steps as the row until it is at most `max_width` columns wide; empty
+/// when nothing fits. For overlays that keep the row's left group beside text
+/// of their own, such as the native exit-confirmation prompt (§ Overlays that
+/// replace the row).
+pub fn fitted_left_group_spans<K: Clone>(
+    widgets: Vec<StatusWidget<K>>,
+    theme: &Theme,
+    max_width: usize,
+) -> Vec<Span<'static>> {
+    let row = StatusRow {
+        inset: 0,
+        spacer: widgets.len(),
+        widgets,
+    };
+    let plan = plan_row(&row, max_width);
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    push_group(&mut spans, &mut hits, &row.widgets, &plan, 0, 0, theme);
+    spans
+}
+
+/// Draw the live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
+/// guarantees"), `⚠ <notice>`, at the left edge of the status row `area`
+/// after the row's `inset`, in the warning color, and return the rest of the
+/// row for the widgets. The notice has priority over every widget: on a row
+/// too narrow for both it keeps the whole row, clipped at its end
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+pub fn render_relay_notice(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    notice: &str,
+    theme: &Theme,
+    inset: u16,
+) -> Rect {
+    let text = format!("{}\u{26a0} {notice}", " ".repeat(usize::from(inset)));
+    let width = columns(&text).min(area.width);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.warning).add_modifier(ratatui::style::Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme.bg)),
+        Rect { width, ..area },
+    );
+    // The row laid out in the rest keeps its own gutter, which sets its
+    // widgets off from the notice.
+    Rect {
+        x: area.x + width,
+        width: area.width - width,
+        ..area
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Render tests of the status row's layout and narrow-width degradation
+    //! (`specs/Session-Viewer-Status-Bar.md` § Layout, § "When the row is too
+    //! narrow"). Each test draws the row alone into a one-row `TestBackend`;
+    //! the views' own rows are covered by `tests/status_row_layout.rs`.
+
+    use super::*;
+    use crate::view_model::session_indicators::FsSnapshotMode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    const MIB: u64 = 1024 * 1024;
+    const CAPTION: &str = "Ctrl+^ to execute AH commands";
+    const CAPTION_SHORT: &str = "Ctrl+^ AH commands";
+    const CAPTION_KEY: &str = "Ctrl+^";
+    const SWITCH: &str = "F4 Switch to AH TUI";
+    const SWITCH_SHORT: &str = "AH TUI";
+
+    /// 3 halts, 5 changes / 412 MB.
+    fn indicators(snapshots: FsSnapshotMode) -> SessionIndicatorsViewModel {
+        SessionIndicatorsViewModel::derive(3, 5, 412 * MIB, snapshots)
+    }
+
+    /// A row of every widget the views use: inbox (optional), halts, changes,
+    /// then `Context: 45%`, the switch affordance and the leader caption.
+    fn full_row(inset: u16, inbox: bool, snapshots: FsSnapshotMode) -> StatusRow<&'static str> {
+        let theme = Theme::default();
+        let vm = indicators(snapshots);
+        StatusRow::new(
+            inset,
+            [
+                inbox.then(|| StatusWidget::inbox(3, &theme, "prev", "next")),
+                Some(StatusWidget::halts(&vm, &theme)),
+                StatusWidget::changes(&vm, &theme),
+            ],
+            [
+                Some(StatusWidget::context(45, &theme)),
+                StatusWidget::switch(SWITCH, SWITCH_SHORT, &theme, "switch"),
+                StatusWidget::leader(&[CAPTION, CAPTION_SHORT, CAPTION_KEY], &theme, "leader"),
+            ],
+        )
+    }
+
+    /// Render `row` at `width`; the row as display cells (one `String` per
+    /// buffer cell, so wide glyphs keep their column) and the hit zones.
+    fn render(
+        width: u16,
+        row: &StatusRow<&'static str>,
+    ) -> (Vec<String>, Vec<(&'static str, Rect)>) {
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).expect("terminal");
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| hits = render_status_row(f, f.area(), &Theme::default(), row))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells = (0..width).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        (cells, hits)
+    }
+
+    fn text(cells: &[String]) -> String {
+        cells.concat()
+    }
+
+    /// The row with runs of spaces collapsed, for order-of-widgets checks.
+    fn words(cells: &[String]) -> String {
+        text(cells).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn text_at(cells: &[String], rect: Rect) -> String {
+        cells[rect.x as usize..(rect.x + rect.width) as usize].concat()
+    }
+
+    /// Every word the row may legitimately show. A word that is not in this
+    /// set is a label cut mid-way (e.g. `recor`, `Cont`, `halt`).
+    fn vocabulary() -> Vec<String> {
+        let vm = indicators(FsSnapshotMode::Enabled);
+        let all = format!(
+            "{} {} Context: 45% {SWITCH} {CAPTION} \u{2022} \u{2039} 3 \u{203a}",
+            vm.halts_label(),
+            vm.changes_label(),
+        );
+        all.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// At every width from 1 to 210 columns, for both gutters, with and
+    /// without the inbox and snapshots: no word is cut, the gutters stay
+    /// blank, and every hit zone covers exactly its piece's text.
+    #[test]
+    fn status_row_never_cuts_a_word_and_keeps_its_gutters() {
+        let vocab = vocabulary();
+        for inset in [1u16, 2] {
+            for inbox in [false, true] {
+                for snapshots in [FsSnapshotMode::Enabled, FsSnapshotMode::Disabled] {
+                    let row = full_row(inset, inbox, snapshots);
+                    for width in 1..=210u16 {
+                        let (cells, hits) = render(width, &row);
+                        for word in text(&cells).split_whitespace() {
+                            assert!(
+                                vocab.iter().any(|v| v == word),
+                                "width {width}: word {word:?} cut: {:?}",
+                                words(&cells)
+                            );
+                        }
+                        let inset = usize::from(inset).min(cells.len());
+                        assert!(
+                            cells[..inset].iter().all(|c| c == " ")
+                                && cells[cells.len() - inset..].iter().all(|c| c == " "),
+                            "width {width}: the gutters stay blank: {:?}",
+                            text(&cells)
+                        );
+                        for (hit, rect) in &hits {
+                            let expected: &[&str] = match *hit {
+                                "switch" => &[SWITCH, SWITCH_SHORT],
+                                "leader" => &[CAPTION, CAPTION_SHORT, CAPTION_KEY],
+                                "prev" => &["\u{2039}"],
+                                "next" => &["\u{203a}"],
+                                other => panic!("unexpected hit zone {other}"),
+                            };
+                            assert!(
+                                expected.contains(&text_at(&cells, *rect).as_str()),
+                                "width {width}: hit zone {hit} covers {:?}",
+                                text_at(&cells, *rect)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The narrowing order of § "When the row is too narrow", widest to
+    /// narrowest, with a gutter of 1 and no inbox: the leader caption
+    /// shortens, then the switch affordance, then the halts and changes take
+    /// their compact forms, the changes its disk size off, the caption its
+    /// key-only form; then the changes and halts segments drop and
+    /// `Context: N%` last. A row too narrow for that gives up the switch
+    /// affordance and lays the rest out afresh, then the caption.
+    #[test]
+    fn status_row_narrows_in_the_specified_order() {
+        let row = full_row(1, false, FsSnapshotMode::Enabled);
+        let halts = "\u{26E8} 3 halts prevented";
+        let changes = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
+        let compact = "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB";
+        let cases: &[(u16, String)] = &[
+            (
+                130,
+                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH} {CAPTION}"),
+            ),
+            (
+                115,
+                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH} {CAPTION_SHORT}"),
+            ),
+            (
+                102,
+                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"),
+            ),
+            (
+                70,
+                format!("{compact} Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"),
+            ),
+            (
+                60,
+                format!(
+                    "\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"
+                ),
+            ),
+            (
+                45,
+                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% {SWITCH_SHORT} {CAPTION_KEY}"),
+            ),
+            (
+                38,
+                format!("\u{26E8} 3 Context: 45% {SWITCH_SHORT} {CAPTION_KEY}"),
+            ),
+            (32, format!("Context: 45% {SWITCH_SHORT} {CAPTION_KEY}")),
+            (16, format!("{SWITCH_SHORT} {CAPTION_KEY}")),
+            // Too narrow for the switch affordance: it is given up and the
+            // rest lays out afresh in the room left.
+            (15, CAPTION_KEY.to_string()),
+            (8, CAPTION_KEY.to_string()),
+            // Too narrow for the caption too: given up as well.
+            (7, String::new()),
+        ];
+        for (width, expected) in cases {
+            let (cells, _) = render(*width, &row);
+            assert_eq!(&words(&cells), expected, "width {width}");
+        }
+    }
+
+    /// Without snapshots there is no changes segment at any width
+    /// (SVSB-AREQ1), and the halts segment narrows as before.
+    #[test]
+    fn status_row_without_snapshots_shows_no_changes_segment() {
+        let row = full_row(1, false, FsSnapshotMode::Disabled);
+        for width in 1..=210u16 {
+            let (cells, _) = render(width, &row);
+            let text = text(&cells);
+            assert!(!text.contains('\u{25F3}'), "width {width}: {text:?}");
+            assert!(
+                !text.contains("changes recorded"),
+                "width {width}: {text:?}"
+            );
+        }
+        let (cells, _) = render(130, &row);
+        assert_eq!(
+            words(&cells),
+            format!("\u{26E8} 3 halts prevented Context: 45% {SWITCH} {CAPTION}")
         );
     }
 
-    // Only the interactive switch affordance registers a hit zone.
-    if slot_clickable { slot_rect } else { None }
+    /// The groups' exact geometry: the left group starts after the gutter,
+    /// the last docked widget ends before the gutter, widgets of a group are
+    /// separated by ` • `, docked ones by two spaces.
+    #[test]
+    fn status_row_places_groups_and_separators_exactly() {
+        for inset in [1u16, 2] {
+            let row = full_row(inset, true, FsSnapshotMode::Enabled);
+            let (cells, _) = render(160, &row);
+            let pad = " ".repeat(usize::from(inset));
+            let left = format!(
+                "{pad}\u{2039} 3 \u{203a} \u{2022} \u{26E8} 3 halts prevented \u{2022} \
+                 \u{25F3} 5 changes recorded \u{00B7} 412 MB"
+            );
+            let right = format!("Context: 45%  {SWITCH}  {CAPTION}{pad}");
+            let spacer = 160 - left.width() - right.width();
+            assert_eq!(
+                text(&cells),
+                format!("{left}{}{right}", " ".repeat(spacer)),
+                "inset {inset}"
+            );
+        }
+    }
+
+    /// The gutter table: Claude Code 2, every other agent and an unknown one 1.
+    #[test]
+    fn the_gutter_table_gives_claude_code_two_columns() {
+        assert_eq!(status_row_inset(Some(AgentSoftware::Claude)), 2);
+        for other in [
+            AgentSoftware::Codex,
+            AgentSoftware::Gemini,
+            AgentSoftware::Opencode,
+        ] {
+            assert_eq!(status_row_inset(Some(other)), 1, "{other:?}");
+        }
+        assert_eq!(status_row_inset(None), DEFAULT_STATUS_ROW_INSET);
+    }
+
+    /// `fitted_left_group_spans` (used by the exit-confirmation prompt) never
+    /// exceeds its budget and gives up whole widgets in the row's order.
+    #[test]
+    fn fitted_left_group_spans_fit_their_budget_by_whole_widgets() {
+        let theme = Theme::default();
+        let vm = indicators(FsSnapshotMode::Enabled);
+        let text = |budget: usize| -> String {
+            let widgets: Vec<StatusWidget<()>> = [
+                Some(StatusWidget::halts(&vm, &theme)),
+                StatusWidget::changes(&vm, &theme),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let line = Line::from(fitted_left_group_spans(widgets, &theme, budget));
+            assert!(
+                line.width() <= budget,
+                "budget {budget}: {} columns",
+                line.width()
+            );
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+        for budget in 0..=80 {
+            text(budget);
+        }
+        let cases: &[(usize, &str)] = &[
+            (
+                80,
+                "\u{26E8} 3 halts prevented \u{2022} \u{25F3} 5 changes recorded \u{00B7} 412 MB",
+            ),
+            (40, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB"),
+            (12, "\u{26E8} 3 \u{2022} \u{25F3} 5"),
+            (5, "\u{26E8} 3"),
+            (2, ""),
+        ];
+        for &(budget, expected) in cases {
+            assert_eq!(text(budget), expected, "budget {budget}");
+        }
+    }
+
+    /// The live recorder's relay notice takes the left edge after the gutter
+    /// and leaves the rest of the row to the widgets, which still show
+    /// `Context: N%`.
+    #[test]
+    fn the_relay_notice_takes_the_left_edge_and_keeps_the_row() {
+        let row = full_row(2, false, FsSnapshotMode::Enabled);
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).expect("terminal");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let theme = Theme::default();
+                let rest = render_relay_notice(f, area, "terminal not draining", &theme, 2);
+                assert!(rest.x > area.x && rest.right() == area.right(), "{rest:?}");
+                render_status_row(f, rest, &theme, &row);
+            })
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<String> = (0..120).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        let text = text(&cells);
+        assert!(
+            text.starts_with("  \u{26a0} terminal not draining "),
+            "{text}"
+        );
+        assert!(words(&cells).contains("Context: 45%"), "{text}");
+    }
 }

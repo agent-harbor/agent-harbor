@@ -77,6 +77,12 @@ HOSTED_RUN = (
     "trap 'rm -rf \"$AH_HOME\"' EXIT\n"
     "just test-ah-cli-integration-linux --locked --retries 0\n"
 )
+# The per-suite disk guard, scoped to what this step does. ci.yml carries the
+# measurement: the shard before it leaves ~15 GiB of the 71 GiB the job
+# started with, and the guard's 20 GiB default -- sized for that shard's
+# whole-workspace build -- then refused this step although every one of the
+# 22147 tests before it had passed (run 44164801831, job 134368303809).
+HOSTED_ENV = {"AH_TEST_MIN_FREE_DISK_GB": "8"}
 HOSTED_SUITES = (
     "session_report",
     "supervisor_notify_endpoint",
@@ -337,7 +343,13 @@ class Contract:
             require(entry.get("total") == len(linux), f"test-matrix: shard total must equal the shard count: {entry}")
         hosted = step(test, HOSTED_STEP)
         require(
-            hosted == {"name": HOSTED_STEP, "if": HOSTED_IF, "run": HOSTED_RUN},
+            hosted
+            == {
+                "name": HOSTED_STEP,
+                "if": HOSTED_IF,
+                "env": HOSTED_ENV,
+                "run": HOSTED_RUN,
+            },
             f"hosted integration step must be Linux-only, unmasked and exact:\n{hosted!r}",
         )
         hosts = [entry for entry in entries if self.matches(HOSTED_IF, entry)]
@@ -369,7 +381,12 @@ class Contract:
             "annotations, selected by the recipe's prefix (the recipe shell prints the dev-shell banner on stdout)",
         )
         upload = step(isolation, ISOLATION_UPLOAD_STEP)
-        require(upload.get("if") == "failure()", "isolation logs upload on failure")
+        require(
+            upload.get("if") == "failure() || cancelled()",
+            "isolation logs upload on failure AND on cancellation: a `timeout-minutes` expiry is reported as "
+            "`cancelled`, for which `failure()` is false, and that is how the aarch64-darwin shard of run "
+            "44907997394 uploaded none of the 44 per-test logs it had already written",
+        )
         paths = upload["with"]["path"].split()
         for junit in ISOLATION_JUNIT:
             require(junit in paths, f"isolation logs upload must collect {junit} (the sandboxed session suites write the `single` profile)")

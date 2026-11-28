@@ -37,8 +37,8 @@ use ah_cloud_bootstrap::{
 };
 use ah_cloud_vm::CloudOrchestrator;
 use ah_local_db::{
-    AnyPool, ClaimedOp, ConnectionBudget, LeaseStore, OperationsStore, ShardStore, Workload,
-    lease_tags,
+    AnyPool, ClaimedOp, ConnectionBudget, DesiredState, LeaseState, LeaseStore, OperationsStore,
+    ShardStore, Workload, lease_tags,
 };
 use ah_vm::{VmCreateOptions, VmError};
 use tracing::{info, warn};
@@ -198,6 +198,36 @@ async fn process_create(
             .await;
         return;
     };
+    // A create runs only under a lease that is still waiting for it:
+    // `creating` (or `intended`) with goal `running`. The REST handler reserves
+    // a session's lease before it mints the token (Batch K2a), so a concurrent
+    // stop can flip the goal to `terminated` after the launch checked its
+    // reservation but before the launch enqueued this op. That stop's delete
+    // op may already have run and found no resource to delete, and the
+    // launch's own second teardown is the same (deduplicated) delete op, so a
+    // resource created now would be left for the reconciler. A lease that is
+    // torn down, failed or already adopted never gets a resource from here
+    // (Durable-Execution-State-and-HA §2 I1, I3).
+    let awaits_create = matches!(lease.state, LeaseState::Creating | LeaseState::Intended)
+        && lease.desired == DesiredState::Running;
+    if !awaits_create {
+        warn!(
+            operation_id = %op.operation_id,
+            lease_id = %lease_id,
+            state = lease.state.as_str(),
+            desired = lease.desired.as_str(),
+            "M4: the lease no longer awaits its create (torn down before the create ran); \
+             failing the op without touching the provider"
+        );
+        let _ = ops
+            .mark_failed(
+                &op.operation_id,
+                Some(r#"{"refused":"lease no longer awaits its create"}"#),
+                Some(worker_node),
+            )
+            .await;
+        return;
+    }
     let Some(adapter) = orchestrators.get(&lease.orchestrator).cloned() else {
         warn!(operation_id = %op.operation_id, orchestrator = %lease.orchestrator, "M4: no adapter for orchestrator; requeueing");
         let _ = ops.requeue(&op.operation_id, 30, Some(worker_node)).await;
@@ -215,7 +245,7 @@ async fn process_create(
     // The STABLE provider idempotency token derived from operation_id — a retry
     // (even from another replica) is a provider no-op.
     let token = op.provider_idempotency_key.clone();
-    let vm_name = lease.session_id.clone().unwrap_or_else(|| lease_id.clone());
+    let vm_name = vm_name_for_lease(&lease);
     // The base image to boot. The launcher records it on the lease
     // `attributes` (`{"base_image": ...}`); when absent we pass the `"default"`
     // sentinel so the adapter resolves its own base image (e.g. AWS
@@ -423,11 +453,32 @@ fn labeling_tags_from_attributes(attributes: Option<&str>) -> BTreeMap<String, S
     tags
 }
 
+/// The substrate resource name of `lease`'s VM: the launch's VM name the
+/// cloud launcher records on the lease attributes
+/// ([`crate::agent::cloud_vm_session_launcher::VM_NAME_ATTRIBUTE`]); for a
+/// lease recorded before that attribute existed, its `session_id`, which the
+/// launcher then set to the VM name; and the lease id when neither is known.
+pub(crate) fn vm_name_for_lease(lease: &ah_local_db::InstanceLease) -> String {
+    lease
+        .attributes
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get(crate::agent::cloud_vm_session_launcher::VM_NAME_ATTRIBUTE)
+                .and_then(|name| name.as_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| lease.session_id.clone().filter(|id| !id.is_empty()))
+        .unwrap_or_else(|| lease.lease_id.clone())
+}
+
 /// Recover the optional base-image reference the launcher recorded on the lease
 /// `attributes` JSON (`{"base_image": "<ref>", ...}`). Returns `None` when the
 /// attributes carry no `base_image` (or are absent/unparseable), in which case
 /// the worker falls back to the `"default"` sentinel so the adapter resolves its
-/// own base image — never the session id.
+/// own base image — never the VM name.
 fn base_image_from_attributes(attributes: Option<&str>) -> Option<String> {
     let raw = attributes?;
     let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
@@ -493,4 +544,59 @@ pub fn spawn_operations_worker(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vm_name_for_lease;
+    use ah_local_db::{DesiredState, InstanceLease, LeaseKind, LeaseState};
+
+    fn lease(session_id: Option<&str>, attributes: Option<&str>) -> InstanceLease {
+        InstanceLease {
+            lease_id: "lease-jti".to_string(),
+            org_id: "tenant-1".to_string(),
+            session_id: session_id.map(str::to_string),
+            session_group_id: None,
+            orchestrator: "aws-ec2".to_string(),
+            lease_kind: LeaseKind::SessionInstance,
+            state: LeaseState::Creating,
+            desired: DesiredState::Running,
+            cloud_resource_uri: None,
+            vm_id: None,
+            executor_id: None,
+            region: None,
+            team_id: None,
+            shard_id: None,
+            last_seen_at: None,
+            attributes: attributes.map(str::to_string),
+            created_at: "2026-10-29T00:00:00.000Z".to_string(),
+            updated_at: "2026-10-29T00:00:00.000Z".to_string(),
+            expires_at: None,
+        }
+    }
+
+    /// K2b: a lease names its session, and the VM's resource name comes from
+    /// `attributes.vm_name`. A lease recorded before K2b put the VM name in
+    /// `session_id`, and it still creates the VM under that name; a lease
+    /// with neither falls back to its id.
+    #[test]
+    fn a_create_names_the_vm_by_its_attribute_then_its_legacy_session_id() {
+        assert_eq!(
+            vm_name_for_lease(&lease(
+                Some("vm-session-the-vm-jti"),
+                Some(r#"{"vm_name":"the-vm","isolation":"x"}"#)
+            )),
+            "the-vm"
+        );
+        assert_eq!(
+            vm_name_for_lease(&lease(Some("legacy-vm-name"), Some(r#"{"isolation":"x"}"#))),
+            "legacy-vm-name"
+        );
+        assert_eq!(vm_name_for_lease(&lease(None, None)), "lease-jti");
+        assert_eq!(
+            vm_name_for_lease(&lease(None, Some(r#"{"vm_name":""}"#))),
+            "lease-jti",
+            "an empty name is no name"
+        );
+    }
 }

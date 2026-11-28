@@ -1,0 +1,68 @@
+#+TITLE: A session placed on an enrolled executor always runs its agent non-interactively (single-turn, =claude -p=-style), whatever the launch asked for, so there is no live TUI for =ah session attach= to drive
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 4b974749f (agents, debug build)
+  :area: crates/ah-rest-server/src/hosted_placement.rs (execute_agent_request), crates/ah-cli/src/server/in_vm_local_services.rs (execute_agent)
+  :END:
+
+* Observed
+
+  =ah agent start --server lab --executor <id> --agent claude --cwd <ws>
+  --prompt hi --home-isolation host --working-copy in-place --fs-snapshots
+  disable --json=, with no =--non-interactive=, against a single-user hub
+  whose executor is connected. The executor's log for the placed session:
+
+  #+begin_example
+  SC8: execute_agent — spawning agent under PassthroughRecorder … agent=claude session_id=63174e33-… non_interactive=true has_prompt=true …
+  #+end_example
+
+  On that machine (no Claude login) the session ends at once:
+
+  #+begin_example
+  Status:    failed
+  Failure:   agent 'claude' exited with status 1; PTY output tail:
+  Not logged in · Please run /login
+  #+end_example
+
+  An interactive Claude Code would show its login screen and wait. The
+  placement request is built by =execute_agent_request= with
+  =non_interactive: true= hard-coded, and the task's own setting (=ah agent
+  start= sends =non_interactive=, false unless =--non-interactive= is given)
+  is not consulted. Every placed session is therefore a single turn.
+  Attaching shows a process that is finishing or finished, not an agent to
+  steer. A second prompt (=ah session prompt=) has no TUI to type into.
+
+* Expected
+
+  Self-Hosted-Fleet.md §3.5: "Attach is the primary way to observe and drive
+  a session. Agent Harbor runs the third-party agent under a PTY it
+  controls, so =ah session attach= connects to that PTY … the agent's own
+  full-screen TUI is repainted in the attaching terminal and keystrokes go to
+  the agent." CLI/direct-launchers.md: =--non-interactive= is "Single-turn
+  execution mode", opt-in. SHF M14 makes the launchers' own flags apply to a
+  fleet launch. A placed session without =--non-interactive= therefore runs
+  the agent's interactive TUI, and one with it runs single-turn.
+
+* Evidence
+
+  The loopback lab of
+  issues/2026-11-02-oss-hub-with-db-path-never-places-on-a-connected-executor.org,
+  with =AH_DAEMON_DB_PATH= set to the hub's =--db-path= so that placement
+  works at all. Session =63174e33-…=, =ah session show= output and the
+  executor daemon's log line above. The code path is read from
+  =hosted_placement.rs= at =4b974749f=.
+
+* Suggested direction
+
+  Carry the task's =non_interactive= into =execute_agent_request= (and the
+  other places that build an =ExecuteAgent= for a placed or hub-run native
+  session with a literal =true=, after checking that each one is meant to
+  be single-turn). A scenario test places an interactive session and
+  attaches, seeing the agent's prompt.
+
+* Related
+
+  issues/2026-11-02-oss-hub-with-db-path-never-places-on-a-connected-executor.org

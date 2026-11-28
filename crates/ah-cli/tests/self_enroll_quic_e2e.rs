@@ -369,17 +369,16 @@ async fn e2e_self_enroll_token_redeems_over_real_quic() -> Result<()> {
     //     daemon redeems the token itself.
     // ---------------------------------------------------------------------
     let install = Command::new(ah_bin())
-        .arg("enroll")
+        .arg("login")
         .arg("--state-dir")
         .arg(&enroll_state)
         .arg("--control-socket")
         .arg(&enroll_control_sock)
-        .arg("install")
-        .arg("--remote-server")
+        .arg("--server")
         .arg(&rest_base)
         .arg("--fleet-url")
         .arg(&fleet_url)
-        .arg("--name")
+        .arg("--enrollment")
         .arg("selfenroll")
         .arg("--identity-provider")
         .arg("spiffe")
@@ -391,10 +390,10 @@ async fn e2e_self_enroll_token_redeems_over_real_quic() -> Result<()> {
         .stdout(log.stdio()?)
         .stderr(log.stdio()?)
         .status()
-        .with_context(|| format!("run ah enroll install; {}", log.context()))?;
+        .with_context(|| format!("run ah login --bootstrap-token-file; {}", log.context()))?;
     assert!(
         install.success(),
-        "ah enroll install must succeed; {}",
+        "ah login --bootstrap-token-file must succeed; {}",
         log.context()
     );
 

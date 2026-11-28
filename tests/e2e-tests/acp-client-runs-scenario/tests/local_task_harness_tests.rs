@@ -329,6 +329,170 @@ async fn local_task_harness_cleanup_records_orderly_cancellation_before_reap() -
     Ok(())
 }
 
+/// The worktrees `repo` registers (`git worktree list --porcelain`): its main
+/// one, plus one per session worktree still attached to it.
+fn registered_worktrees(repo: &std::path::Path) -> Vec<String> {
+    let output = std::process::Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(repo)
+        .output()
+        .expect("run git worktree list");
+    assert!(output.status.success(), "git worktree list failed");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The entries of a cache's `ah/git-worktrees` directory (none when the
+/// directory was never created).
+fn cached_worktree_entries(worktrees_dir: &std::path::Path) -> Vec<String> {
+    match std::fs::read_dir(worktrees_dir) {
+        Ok(entries) => entries
+            .map(|entry| {
+                entry.expect("read cache entry").file_name().to_string_lossy().into_owned()
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("read {}: {error}", worktrees_dir.display()),
+    }
+}
+
+/// Git-Based-Snapshots.md § Cleanup: a task session launched in a Git worktree
+/// (`--working-copy worktree --fs-snapshots git`, the shape `ah task` hands
+/// `SessionLauncher::launch_via_task_manager`) leaves no worktree behind once
+/// the session has reached a terminal state. The real `ah` prepares the
+/// worktree under the scratch cache and the real `mock-agent` runs one turn in
+/// it; the harness's orderly cleanup then ends the session the way a stop
+/// does (a terminal state observed through the task manager's status
+/// watcher), and afterwards the scratch cache holds no worktree and the
+/// scratch repository registers only its main one.
+///
+/// Issue `2026-10-31-the-local-task-manager-never-removes-a-git-task-sessions-worktree`.
+///
+/// @tag e2e
+/// @tag workspace
+#[tokio::test]
+#[serial]
+async fn local_task_session_git_worktree_is_removed_when_the_session_ends() -> Result<()> {
+    let mut log = FailureLog::new("local-task-session-git-worktree-removed");
+    init_logging();
+
+    let temp_dir = TempDir::new()?;
+    let repo = temp_dir.path().join("repo");
+    // Laid out like the production cache home (`~/.cache`): the `ah acp client`
+    // the task manager launches inside the worktree receives the launch's own
+    // `--working-copy worktree`, and recognizes the prepared worktree as an
+    // isolated workspace — rather than preparing a second one — only by the
+    // `/.cache/ah/git-worktrees/` path pattern (`is_already_isolated_workspace`
+    // in `crates/ah-cli/src/agent/start.rs`).
+    let cache_root = temp_dir.path().join(".cache");
+    std::fs::create_dir_all(&repo)?;
+    let worktrees_dir = cache_root.join("ah").join("git-worktrees");
+    let scenario_path = scenarios_dir().join("event-types").join("llm-response-text.yaml");
+    assert!(
+        scenario_path.exists(),
+        "scenario file should exist: {}",
+        scenario_path.display()
+    );
+
+    let mut harness = LocalTaskHarnessBuilder::new(scenario_path)
+        .working_dir(repo.clone())
+        .isolated_workspace(
+            ah_core::WorkingCopyMode::Worktree,
+            Some("git".to_string()),
+            cache_root.clone(),
+        )
+        // The subject is the worktree's lifecycle, not model selection; a
+        // named model cannot be selected on `mock-agent` (see the harness's
+        // `agent_model`).
+        .agent_model(None)
+        .timeout(Duration::from_secs(30))
+        .idle_timeout(Duration::from_secs(2))
+        .build()
+        .await?;
+
+    // One turn in the worktree, so the session is a running one when it ends.
+    let events = harness.send_prompt("Say hello").await?;
+    writeln!(log.file, "events={events:#?}")?;
+    assert!(
+        events.iter().any(|e| matches!(e.event_type(), "text")),
+        "the agent must have answered from inside the worktree; got {:?}",
+        events.iter().map(|e| e.event_type()).collect::<Vec<_>>()
+    );
+
+    let session_dir = harness
+        .session_working_dir()
+        .expect("an isolated launch reports where the session runs")
+        .to_path_buf();
+    let registered_before = registered_worktrees(&repo);
+    writeln!(
+        log.file,
+        "session_dir={}\nregistered_before={registered_before:?}",
+        session_dir.display()
+    )?;
+    assert!(
+        dunce::canonicalize(&session_dir)?.starts_with(dunce::canonicalize(&worktrees_dir)?),
+        "the session must run in a worktree under the scratch cache, not in {}",
+        session_dir.display()
+    );
+    assert_eq!(
+        registered_before.len(),
+        2,
+        "the scratch repository registers its main worktree and the session's: {registered_before:?}"
+    );
+
+    // The session ends: the harness's cleanup travels through the task
+    // manager's stop protocol and returns once a terminal state is published.
+    // Which terminal state is not the subject here: a stop races the ACP
+    // client's agent-exit watcher (which reports the killed agent as `Failed`
+    // and closes the client's event stream) against the recorder's exit report
+    // (which the stop request maps to `Cancelled`); the harness reports the
+    // former variant as an error. The worktree contract holds for every
+    // terminal state, so the outcome is asserted after either.
+    let cleanup = harness.cleanup().await;
+    let terminal = harness.cleanup_terminal_state();
+    writeln!(log.file, "cleanup={cleanup:?}\nterminal={terminal:?}")?;
+    assert!(
+        matches!(
+            terminal,
+            Some(
+                ah_domain_types::TaskState::Cancelled
+                    | ah_domain_types::TaskState::Failed
+                    | ah_domain_types::TaskState::Completed
+            )
+        ),
+        "the session must have reached a terminal state; got {terminal:?}, cleanup={cleanup:?}; log={}",
+        log.path.display()
+    );
+
+    let cached = cached_worktree_entries(&worktrees_dir);
+    let registered_after = registered_worktrees(&repo);
+    writeln!(
+        log.file,
+        "cached_after={cached:?}\nregistered_after={registered_after:?}"
+    )?;
+    assert!(
+        cached.is_empty(),
+        "the session's worktree must be removed from the cache when the session ends; \
+         still present: {cached:?}; log={}",
+        log.path.display()
+    );
+    assert_eq!(
+        registered_after.len(),
+        1,
+        "only the main worktree may stay registered after the session ends: {registered_after:?}; log={}",
+        log.path.display()
+    );
+    assert!(
+        !session_dir.exists(),
+        "the session worktree directory must be gone: {}",
+        session_dir.display()
+    );
+    Ok(())
+}
+
 /// Test: LocalTaskHarness cleanup() succeeds
 ///
 /// This test verifies that cleanup can be called multiple times without error.

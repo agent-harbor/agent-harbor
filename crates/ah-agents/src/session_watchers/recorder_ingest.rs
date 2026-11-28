@@ -40,6 +40,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::recorded_native_sessions::RecordedNativeSessionsLedger;
 use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
@@ -168,6 +169,57 @@ pub struct NativeSessionWatchPlan {
     /// The one pre-spawn transcript the launcher named as the session the
     /// child resumes ([`prepare_recorder_session_watcher_resuming`]).
     resumed: Option<ResumedNativeSource>,
+    /// Where each native session file this launch pins is listed, so that
+    /// `ah session import --upload` does not upload it a second time
+    /// ([`Self::listing_sessions_in`]).
+    ledger: Option<RecordedNativeSessionsLedger>,
+    /// The resumed transcript is a native session resumed in place, whose
+    /// history before the resume this recording does not hold: it is not
+    /// listed.
+    resumed_in_place: bool,
+}
+
+impl NativeSessionWatchPlan {
+    /// List every native session file the watcher pins in `ledger`
+    /// (`specs/Fleet-Session-Archive.md` §3 "Exclusions"): each discovered
+    /// file, and the resumed transcript unless `resumed_in_place`.
+    ///
+    /// A transcript the launcher installed from an archived recording is all
+    /// on the server already, so it is listed; a native session resumed in
+    /// place (`resumed_in_place`, FSA7b) holds history this recording never
+    /// saw, which only the import uploads, so it is not.
+    #[must_use]
+    pub fn listing_sessions_in(
+        mut self,
+        ledger: RecordedNativeSessionsLedger,
+        resumed_in_place: bool,
+    ) -> Self {
+        self.ledger = Some(ledger);
+        self.resumed_in_place = resumed_in_place;
+        self
+    }
+}
+
+/// List the native session file a launch pinned in its ledger, if it has one.
+/// A failure is logged, never fatal: it costs a duplicate upload later.
+fn list_pinned_session(
+    ledger: Option<&RecordedNativeSessionsLedger>,
+    agent: &AgentType,
+    native_session_id: &str,
+    session_file: &Path,
+) {
+    let Some(ledger) = ledger else {
+        return;
+    };
+    if let Err(error) = ledger.record(agent, native_session_id, session_file) {
+        warn!(
+            ?agent,
+            %error,
+            ledger = %ledger.path().display(),
+            "recorder session watcher: could not list the pinned native session; a later \
+             import may upload it a second time"
+        );
+    }
 }
 
 /// A native transcript that existed before the child started and that the
@@ -1244,6 +1296,8 @@ pub fn prepare_recorder_session_watcher_resuming(
         launch_started_at: SystemTime::now(),
         ownership_locks: Arc::new(ownership_locks),
         resumed,
+        ledger: None,
+        resumed_in_place: false,
     })
 }
 
@@ -3207,6 +3261,14 @@ async fn run_watch_loop(
             _inode_pin: resumed.inode_pin,
             resumed_from: Some(resumed.start_offset),
         };
+        if !plan.resumed_in_place {
+            list_pinned_session(
+                plan.ledger.as_ref(),
+                &agent,
+                &resumed.session_id,
+                &resumed.path,
+            );
+        }
         pinned_session_id = Some(resumed.session_id);
         watched_sources.insert(resumed.path.clone(), source_proof.clone());
         forwarders.push(tokio::spawn(forward_events(
@@ -3471,6 +3533,7 @@ async fn run_watch_loop(
                 }
             };
             pending_sources.remove(&session_file);
+            list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
             pinned_session_id.get_or_insert_with(|| session_id.clone());
             let session_file_for_forwarder = session_file.clone();
             watched_sources.insert(session_file, source_proof.clone());

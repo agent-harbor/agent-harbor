@@ -22,7 +22,14 @@
 //!   Any other binary that asks gets a visible prompt.
 //! - **Reading that access list back** ([`Keychain::generic_password_access`]),
 //!   so `ah health` can tell an item another build created, or one any
-//!   application may read, from a correct one.
+//!   application may read, from a correct one. Each entry is also checked
+//!   against the binaries the caller expects by its code requirement, as
+//!   the Keychain matches it, so that a later build signed by the same
+//!   Apple team is not taken for a foreign one.
+//! - **This process's Keychain partition** ([`own_keychain_team`]): whether
+//!   items it creates land in the partition of an Apple team
+//!   (`teamid:<team>`), which later builds of the team share, or in a
+//!   per-build `cdhash:` one (decision Q108).
 //! - **A Keychain at a path** ([`Keychain::create_unlocked`]), so the tests
 //!   run against a throwaway keychain and never against the login keychain.
 //! - **The SSL trust setting of a certificate** in the user or admin trust
@@ -93,10 +100,60 @@ pub enum ItemAccess {
     /// Any application may read it: the access list does not restrict
     /// decryption at all.
     AnyApplication,
-    /// Exactly these applications (by the path recorded in the access list;
-    /// macOS matches them by code signature).
-    TrustedApplications(Vec<PathBuf>),
+    /// Exactly these applications.
+    TrustedApplications(Vec<TrustedApplication>),
 }
+
+/// One application on an item's access list.
+///
+/// The Keychain records an application by its path (what Keychain Access
+/// shows) and its designated code requirement, and admits a caller by the
+/// requirement, not by the path
+/// ([`SecTrustedApplicationCreateFromPath`](https://developer.apple.com/documentation/security/1400337-sectrustedapplicationcreatefrompath)).
+/// The requirement of an ad-hoc-signed binary is its cdhash, so it admits
+/// that build alone; that of a binary signed by an Apple team names the team
+/// and the signing identifier, so it also admits every later build signed
+/// the same way, at any path (decision Q108,
+/// `specs/Remote-LLM-Proxy-Trust.md` § Keychain access after an upgrade).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedApplication {
+    /// The path recorded with the application.
+    pub path: PathBuf,
+    /// Which of the candidate binaries the caller asked about satisfy the
+    /// entry's code requirement (the entry admits them, wherever they are).
+    /// Empty when none does, or when the entry's requirement cannot be read.
+    pub admits: Vec<PathBuf>,
+}
+
+/// The code requirement under which `securityd` gives a process the
+/// partition `teamid:<team>` (development and Developer ID code), copied
+/// from `ClientIdentification::partitionIdForProcess`
+/// (<https://github.com/apple-oss-distributions/Security/blob/main/securityd/src/clientid.cpp>,
+/// `developmentOrDevIDReq`): a Developer ID Application leaf under the
+/// Developer ID CA, or a Mac Development or Mac Distribution leaf under the
+/// WWDR CA. Code that satisfies it (and is neither Apple's nor the Mac App
+/// Store's) creates Keychain items in the partition of its team, and
+/// `securityd` takes the team from the signing certificate's OU. Anything
+/// else that is signed, ad hoc or with a self-signed certificate, gets
+/// `cdhash:<cdhash>`, which every rebuild changes.
+// The literals break after Apple's OID arc because the identifier check run
+// before landing reads a longer run of it as a private network address.
+pub const TEAM_PARTITION_REQUIREMENT: &str = concat!(
+    "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.",
+    "2.6] and certificate ",
+    "leaf[field.1.2.840.113635.100.6.",
+    "1.13]",
+    " or ",
+    "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.",
+    "2.1] and certificate ",
+    "leaf[field.1.2.840.113635.100.6.",
+    "1.12]",
+    " or ",
+    "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.",
+    "2.1] and certificate ",
+    "leaf[field.1.2.840.113635.100.6.",
+    "1.7]",
+);
 
 /// A certificate's SSL trust setting in one trust domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,4 +180,4 @@ pub enum TrustDomain {
 #[cfg(target_os = "macos")]
 mod imp;
 #[cfg(target_os = "macos")]
-pub use imp::{Keychain, ssl_trust, without_user_interaction};
+pub use imp::{Keychain, own_keychain_team, ssl_trust, without_user_interaction};

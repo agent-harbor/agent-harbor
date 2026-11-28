@@ -640,19 +640,19 @@
     - test_name: ui_automation_adapter_binds_browser_profile
       file: crates/ah-ampa-ui-adapter-sdk/tests/browser_binding.rs
       description: At session start the adapter resolves the bound agent_browser_profile_id via the host's binding-lookup helper.  Requires the live BrowserPrimitive runtime (AH-Browser M1-M3); deferred until the runtime materializes so the test exercises real session binding rather than the NotAvailable stub.
-      status: deferred
+      status: pending
     - test_name: manifest_discovery_loads_all_search_paths
       file: crates/ah-ampa-ui-adapter-sdk/tests/discovery.rs
       description: Loader scans /etc/ah/adapters/, $XDG_CONFIG_HOME/ah/adapters/, and AH_ADAPTER_PATH.  Discovery composes on ManifestStore::load_directory (E.1 verification entry) so the primitive is already in-tree; the discovery loader is deferred to E.4b alongside the reference adapter so the operator-runbook + path-scoping story lands together.
-      status: deferred
+      status: pending
     - test_name: manifest_discovery_hot_reloads_on_sighup
       file: crates/ah-ampa-ui-adapter-sdk/tests/discovery.rs
       description: SIGHUP re-scans the manifest paths.  Deferred to E.4b alongside the loader.
-      status: deferred
+      status: pending
     - test_name: reference_mastodon_ui_adapter_runs_against_mock_instance
       file: crates/ah-adapter-mastodon-ui-example/tests/reference_smoke.rs
       description: Reference adapter binds to a mock browser profile + stub Mastodon instance.  Deferred to E.4b -- requires the live BrowserPrimitive runtime to be useful end-to-end; stubbing it would invite test coverage that doesn't exercise the wire.
-      status: deferred
+      status: pending
 
 * References
 - [[file:../specs/Agent-Messaging-and-Presence-Adapters.md][AMPA spec]]

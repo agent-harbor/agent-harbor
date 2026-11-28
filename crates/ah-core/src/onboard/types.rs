@@ -18,8 +18,26 @@ pub struct DetectedMultiplexer {
     pub available: bool,
 }
 
+/// How an agent's authentication state was satisfied, which decides whether
+/// onboarding may skip importing or signing in to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialSource {
+    /// Credential was already imported and synced from the user's E2E vault.
+    /// Onboarding pre-selects the agent and skips importing local credentials.
+    VaultSynced,
+    /// Credential is already present in the local Agent Harbor registry
+    /// (`accounts.toml`). Onboarding pre-selects the agent and skips importing.
+    LocalRegistry,
+    /// Not in Agent Harbor's registry, but importable from a local system path
+    /// (e.g. `~/.codex/auth.json`).
+    SystemImportable,
+    /// No credential found locally or in the vault; needs a provider sign-in.
+    None,
+}
+
 /// An agent tool detected on the local system.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedAgent {
     /// Canonical identifier stored in configuration (e.g. "claude-code", "codex").
     pub id: String,
@@ -31,10 +49,15 @@ pub struct DetectedAgent {
     pub available: bool,
     /// Whether the agent is authenticated (has valid credentials).
     pub authenticated: bool,
+    /// Whether the credential is already satisfied by Agent Harbor's own
+    /// store (vault sync or local registry), so no import is needed.
+    pub already_synced: bool,
+    /// Provenance of the credential, used for smart-skipping.
+    pub credential_source: CredentialSource,
 }
 
 /// A browser profile discovered on the local system with cookie status for AI services.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedBrowserProfile {
     /// Browser name (e.g. "Google Chrome", "Firefox").
     pub browser_name: String,
@@ -46,13 +69,25 @@ pub struct DetectedBrowserProfile {
     pub services: Vec<ServiceCookieStatus>,
 }
 
+impl DetectedBrowserProfile {
+    /// Whether this profile offers anything to migrate: at least one AI
+    /// service has session cookies that Agent Harbor's managed profile does
+    /// not already hold. The migration step is skipped when this is false.
+    pub fn has_unsynced_services(&self) -> bool {
+        self.services.iter().any(|s| s.has_cookies && !s.already_synced)
+    }
+}
+
 /// Cookie presence status for one AI service within a browser profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceCookieStatus {
     /// Service name (e.g. "ChatGPT", "Claude", "Gemini", "Grok").
     pub service: String,
     /// Whether active session cookies were found for this service.
     pub has_cookies: bool,
+    /// Whether Agent Harbor's managed browser profile already holds session
+    /// cookies for this service (from a vault sync), so it need not be migrated.
+    pub already_synced: bool,
 }
 
 /// Result of migrating cookies from a single browser profile.
@@ -128,10 +163,13 @@ impl OnboardingState {
         })
     }
 
-    /// Persist user selections to the configuration file.
-    pub fn persist_selections(&self, selections: &UserSelections) -> anyhow::Result<()> {
-        super::persist_selections(selections)?;
-        Ok(())
+    /// Persist user selections to the configuration file. A selection a pin
+    /// covers is not written; it is reported in the result.
+    pub fn persist_selections(
+        &self,
+        selections: &UserSelections,
+    ) -> anyhow::Result<super::config::PersistedSelections> {
+        Ok(super::persist_selections(selections)?)
     }
 
     /// Detect macOS-specific system state: daemon, CLI symlink, and FSKit extension.

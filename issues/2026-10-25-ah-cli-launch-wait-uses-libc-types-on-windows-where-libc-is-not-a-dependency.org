@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-25
+  :resolved: 2026-11-05
   :observed_in: agent-harbor @ 19397038a5b (origin/agents); present since 7f6b51a82d9
   :area: crates/ah-cli/src/agent/launch_wait.rs (=ReceivedSignal=, =LaunchPosition=); crates/ah-cli/Cargo.toml
   :END:
@@ -40,6 +41,15 @@
   - =grep -n libc crates/ah-cli/Cargo.toml= prints only the =cfg(unix)=
     entry (line 90).
   - =git show origin/agents:crates/ah-cli/src/agent/launch_wait.rs | grep -n 'libc\|cfg('=.
+
+* Resolution
+
+  Fixed by 9a1e79456 (=fix(windows): restore the hook-exact clippy on Windows
+  again=): =launch_wait.rs= declares a private =cfg(not(unix))= =libc=
+  stand-in (=c_int=, =pid_t = i32=, =SIGINT = 2=, as in the Windows CRT) that
+  types the portable parts, and the stop-signal handling is =cfg(unix)=.
+  Verified on 2026-11-05: =cargo check --workspace --all-targets= on native
+  Windows reports no error in =launch_wait.rs=.
 
 * Related
 
