@@ -285,7 +285,22 @@ impl BasicNotificationRouter {
         notif: &Notification,
     ) -> Result<Vec<(Arc<dyn Sink>, serde_json::Value)>, RouterError> {
         let routes = self.resolver.resolve(notif).await?;
-        let mut chosen = self.apply_fanout(&routes).await;
+        // A.10b: a presence-aware driver route walks the user's reach order
+        // (one target at a time, persisted); any other response-required
+        // driver route with a failover chain arms it. Both need the
+        // escalation engine; without one the A.3 behaviour stands.
+        let escalator = self.registry.escalator();
+        let mut chosen = match (escalator.as_ref(), routes.first()) {
+            (Some(esc), Some(driver)) if driver.sink_kind == SinkKind::PresenceAware => {
+                esc.start_walk(notif, driver).await?
+            }
+            (esc, driver) => {
+                if let (Some(esc), Some(driver)) = (esc, driver) {
+                    esc.arm_failover(notif, driver).await?;
+                }
+                self.apply_fanout(&routes).await
+            }
+        };
         // A request only the person answers (a browser handoff) always
         // reaches the person's inbox, whatever the routes say: they are
         // written without the person's credential on a single-user daemon,
@@ -886,6 +901,48 @@ fn classify_sink_error_to_state(err: &SinkError) -> DeliveryState {
         | SinkError::Rejected(_)
         | SinkError::Transient(_)
         | SinkError::Internal(_) => DeliveryState::Failed,
+    }
+}
+
+/// Deliver one notification to one more sink after publish: the next
+/// target of a reach-order walk, or a failover hop (A.10b,
+/// `crate::escalation`). The same delivery bookkeeping the publish loop
+/// does — a `Delivery` row, `Delivering`, then `Delivered` with the sink's
+/// receipt or the classified failure — without touching the parent's state,
+/// which stays `AwaitingResponse`. Returns whether the sink accepted it.
+pub(crate) async fn deliver_to_sink(
+    store: &NotificationStore,
+    notif: &Notification,
+    sink: &Arc<dyn Sink>,
+    sink_config: &serde_json::Value,
+) -> Result<bool, StoreError> {
+    let delivery = store.create_delivery(notif.id, sink.sink_id()).await?;
+    store
+        .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
+        .await?;
+    let for_sink = crate::person_answer::notification_for_sink(notif, sink.sink_id());
+    match sink.deliver(&for_sink, &delivery, sink_config).await {
+        Ok(receipt) => {
+            store
+                .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
+                .await?;
+            store.update_delivery_state(delivery.id, DeliveryState::Delivered, None).await?;
+            Ok(true)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(
+                sink_id = sink.sink_id(),
+                notification_id = %notif.id,
+                error = %msg,
+                "escalated delivery failed",
+            );
+            let _ = store.set_delivery_last_error(delivery.id, Some(&msg)).await;
+            let _ = store
+                .update_delivery_state(delivery.id, classify_sink_error_to_state(&err), None)
+                .await;
+            Ok(false)
+        }
     }
 }
 

@@ -3574,6 +3574,7 @@ dependencies = [
 name = "ah-notification-routing"
 version = "0.6.17"
 dependencies = [
+ "aes-gcm",
  "ah-command-trace-server",
  "ah-db-migrations",
  "ah-domain-types",
@@ -3586,9 +3587,12 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
+ "hkdf",
  "hmac",
  "jsonschema 0.29.1",
+ "p256",
  "proptest",
+ "rand_core 0.6.4",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
