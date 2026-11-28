@@ -415,7 +415,29 @@ impl Render for BuildInfo {
     }
 }
 
-static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(HubMetrics::new);
+static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(|| {
+    let metrics = HubMetrics::new();
+    metrics.export_zeros();
+    metrics
+});
+
+impl HubMetrics {
+    /// Make the series of the counters with no labels, at 0 (HHP-M6): a
+    /// counter's series appears on its first use, so a hub where nothing
+    /// used it yet showed none, and a dashboard could not tell "none" from
+    /// "not deployed".
+    fn export_zeros(&self) {
+        for family in [
+            &self.history_gap_reads_total,
+            &self.history_gap_read_events_total,
+            &self.wait_state_catch_ups_total,
+            &self.wait_state_catch_up_rows_total,
+            &self.wait_state_catch_up_ms_total,
+        ] {
+            family.with(&[]);
+        }
+    }
+}
 
 /// The process's metrics.
 pub fn hub() -> &'static HubMetrics {
@@ -486,6 +508,27 @@ impl Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HHP-M6: the counters with no labels are exported at 0 before their
+    /// first use.
+    #[test]
+    fn unused_label_less_counters_are_exported_at_zero() {
+        let metrics = HubMetrics::new();
+        metrics.export_zeros();
+        let text = metrics.render();
+        for name in [
+            "ah_hub_history_gap_reads_total",
+            "ah_hub_history_gap_read_events_total",
+            "ah_hub_wait_state_catch_ups_total",
+            "ah_hub_wait_state_catch_up_rows_total",
+            "ah_hub_wait_state_catch_up_ms_total",
+        ] {
+            assert!(
+                text.lines().any(|line| line == format!("{name} 0")),
+                "{name} at 0 in:\n{text}"
+            );
+        }
+    }
 
     /// The `job` label values are a contract with the dashboards: renaming
     /// one breaks them, so the set is pinned here.
