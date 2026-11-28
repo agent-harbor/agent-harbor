@@ -31,9 +31,11 @@
   ones that grow: every dir evicted in those 23 runs was either empty or a
   campaign dir (=aq7-*=, =aq6fix=, =sp3-wt=) whose creating process had
   exited. No hash dir belonging to a live interactive session has ever been
-  evicted while that session was running. My own dir is the clean
-  demonstration, because its holder changed identity on almost every run
-  while the hold never lifted:
+  evicted while that session was running — though note that this much follows
+  from the hold test /by construction/: eviction implies no holder, and a live
+  dev shell is a holder. The independent evidence is what the hold costs, and
+  my own dir is the clean demonstration of it, because its holder changed
+  identity on almost every run while the hold never lifted:
 
   #+begin_example
   keep   f29b3676d3d00311  2.4GiB  last write 66h ago  -- held: pid 93353 (.ah-wrapped) env
