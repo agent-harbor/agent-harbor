@@ -3392,9 +3392,11 @@ was given, and so it does not schedule evaluations.
   warmth estimate changes. It is cancelled when the operator answers, which ends
   the timeline. It is held while the operator has the item open, as the
   answering timeline says.
-- **At the fire time** the scheduler runs the decision under the item's
-  `--auto-answer` boundary and delivers it through `Session::deliver`
-  (§ How a decision is delivered). Every evaluation, on the elapsed schedule
+- **At the fire time** the scheduler first checks that the session's
+  `--auto-answer` set covers the item ("Which boundary" below: a session
+  not configured with auto-answering gets nothing), then runs the decision
+  under the item's `--auto-answer` boundary and delivers it through
+  `Session::deliver` (§ How a decision is delivered). Every evaluation, on the elapsed schedule
   or at a deadline, obeys the rule of `deadline_step`: a category that is not
   permitted may only `continue`, and a session held on its question receives
   nothing but a permitted answer
@@ -3569,9 +3571,12 @@ was given, and so it does not schedule evaluations.
     ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
     starts tracking the item (the timing mode) and once per evaluation (the
     consent).
-    A session without a block is evaluated under the narrowest boundary, as
-    "Which boundary" (below) says. The owner checks consent again when the
-    decision arrives (below).
+    A session without a block is not evaluated, and neither is an item whose
+    kind its categories do not cover: the scheduler reads the consent before
+    it claims the item on the owner, so such an item is never claimed or
+    handed to the Manager (decided 2026-11-26 by operator, relayed by
+    fm-mgr, B34; "Which boundary" below). The owner checks consent again
+    when the decision arrives (below), as a race guard.
   - **The claim is taken on the owning server**
     ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item)
     there), because a claim held on another server stops no one. An item the
@@ -3967,15 +3972,45 @@ These points the decisions above leave to the implementation:
   any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
-  session, so they apply after a restart too. A session with no stored set
-  is evaluated under the narrowest boundary, which allows only `continue`.
-  That covers a direct session and a task that named no set. The
-  engine-derived default of `all` is not applied: the server does not know the
-  engine a session ran under. A session with no stored timing mode is
-  evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
+  session, so they apply after a restart too. Consent is the session's
+  `--auto-answer` configuration (decided 2026-11-26 by operator, relayed by
+  fm-mgr, B34; it replaces the approved rule that a session with no stored
+  set was evaluated under a boundary allowing only `continue`). A session
+  that is not configured with auto-answering gets no automated Manager
+  action, not even `continue`: a session with no stored set, or a set that
+  names no category of the Manager's boundary (`none`, or `safety-prompts`
+  alone, which is no boundary flag), gets no evaluation, and its items go to
+  the inbox for the operator. That covers a direct session launched without
+  `--auto-answer` and a task that named no set. The narrowest boundary is
+  therefore nothing: it allows no action, `continue` included.
+  - **Consent is checked before the evaluation.** At an item's fire time,
+    before it claims the item and before it spawns or asks the Manager, the
+    scheduler reads the session's consent (its own row, or for another
+    server's item as "Sessions on other servers" says) and checks the
+    item's kind against the categories it permits, by the rule every
+    evaluation obeys (`deadline_step`, below): a question is covered by
+    `questions`, a permission gate (and a pending question no question event
+    explains) by `permissions`, and an ended turn by any category of the
+    boundary, under which it may take any action the boundary allows,
+    `continue` among them. An item no permitted category covers is not
+    evaluated: nothing claims it, the Manager is not asked, and it is left
+    to the operator. Its point on the schedule is used up as a deferral's
+    (the item is planned at its next point, not retried a minute later), and
+    consent is read again there.
+  - **The owner checks again.** The owning server's check of the session's
+    consent when a decision arrives
+    ([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision))
+    stays, as a race guard: it applies the same rule, so a `continue` for a
+    session with no stored set is answered `200` with `outcome: deferred`
+    (`not_consented`) and nothing is delivered.
+
+  The engine-derived default of `all` is not applied: the server does not
+  know the engine a session ran under. A session with no stored timing mode
+  is evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
   serves them, or the owner's session's when the item carries none
   ("Sessions on other servers" above).
+
 - **What it does not evaluate.** A login request is never evaluated: the
   Manager cannot log in for the operator. Nor is a question of the Manager's
   own sessions, except under `manager.self-answer` (§ The Manager's own

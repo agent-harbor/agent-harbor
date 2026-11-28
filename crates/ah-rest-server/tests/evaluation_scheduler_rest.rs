@@ -222,8 +222,11 @@ impl Fixture {
     /// Manager acts"). The item can then leave the inbox before any read of
     /// it, so there is no id to read, and reading one would race the
     /// delivery under test.
+    ///
+    /// The session consents ([`Self::consenting_session`]): a session with
+    /// no `manager` block gets no automated Manager action (B34).
     async fn parked_turn(&self) -> String {
-        let session_id = self.running_session().await;
+        let session_id = self.consenting_session().await;
         self.event(
             &session_id,
             SessionEvent::session_awaiting_input("claude-stop-hook", millis(self.now)),
@@ -234,9 +237,10 @@ impl Fixture {
 
     /// A live session held on a blocking confirmation (the agent waits on
     /// the question's RPC) since the fixture's now. Returns the session and
-    /// its inbox item's id.
+    /// its inbox item's id. The session consents to answered questions
+    /// ([`Self::consenting_session`]), so the question is evaluated.
     async fn held_on_question(&self) -> (String, String) {
-        let session_id = self.running_session().await;
+        let session_id = self.consenting_session().await;
         let at = millis(self.now);
         self.event(
             &session_id,
@@ -254,9 +258,21 @@ impl Fixture {
         (session_id, item)
     }
 
-    /// A new session, running.
+    /// A new session, running, with no `manager` block: launched without
+    /// `--auto-answer`, it consents to nothing.
     async fn running_session(&self) -> String {
         self.running_session_with(RestHarness::sample_task_request()).await
+    }
+
+    /// A new session, running, launched with `--auto-answer questions`:
+    /// its ended turns are evaluated, and its questions answered (B34,
+    /// `specs/Manager-Agent.md` § The evaluation scheduler, "Which
+    /// boundary").
+    async fn consenting_session(&self) -> String {
+        self.running_session_with(consenting_request(&[
+            ah_domain_types::AutoAnswerCategory::Questions,
+        ]))
+        .await
     }
 
     /// A new session of `request`, running.
@@ -342,6 +358,140 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// A task request whose session's `--auto-answer` set is `categories`.
+fn consenting_request(
+    categories: &[ah_domain_types::AutoAnswerCategory],
+) -> ah_rest_api_contract::CreateTaskRequest {
+    let mut request = RestHarness::sample_task_request();
+    request.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: categories.to_vec(),
+        ..ah_rest_api_contract::ManagerRequest::default()
+    });
+    request
+}
+
+/// B34 (operator decision, 2026-11-26, relayed by fm-mgr): consent is the
+/// session's `--auto-answer` configuration, and a session not configured
+/// with it gets no automated Manager action, not even `continue`. The
+/// ended turn of a session with no `manager` block (a direct session
+/// launched without `--auto-answer`) is never evaluated: the Manager is
+/// never asked about it, nothing is claimed or delivered, and no retry
+/// follows, over hours of simulated time past its acting point. Its twin,
+/// a consenting session that parked at the same moment, is continued at
+/// the acting point, so the scheduler ran and the item was due.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_session_with_no_manager_block_gets_no_continue() {
+    let mut log = TestLog::new("no-block-no-continue");
+    let fixture = Fixture::start().await;
+    let silent = fixture.running_session().await;
+    fixture
+        .event(
+            &silent,
+            SessionEvent::session_awaiting_input("claude-stop-hook", millis(fixture.now)),
+        )
+        .await;
+    let silent_item = fixture.item_of(&silent).await;
+    let (consenting, _) = fixture.ended_turn().await;
+    log.record(format!(
+        "silent {silent} ({silent_item}), consenting {consenting}"
+    ));
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&consenting, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the consenting session is continued at the acting point: {delivered:?}"
+    );
+    // Past the retry of an evaluation that did not decide (a minute), and
+    // past every later point of the elapsed schedule.
+    for minutes in [55, 56, 58, 61, 90, 121, 181, 300] {
+        fixture.at(ChronoDuration::minutes(minutes));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let delivered = fixture.delivered_within(&silent, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "nothing is delivered to a session with no manager block: {delivered:?}"
+    );
+    let asked = fixture.llm.recorded_prompts();
+    log.record(format!("asked {} times", asked.len()));
+    assert_eq!(
+        asked.len(),
+        1,
+        "the Manager is asked about the consenting session only, never the silent one"
+    );
+    let (status, claim) = fixture.claim(&silent_item, "operator-probe").await;
+    assert_eq!(
+        status, 200,
+        "no Manager holds the silent session's item: {claim}"
+    );
+    assert_eq!(
+        fixture.item_of(&silent).await,
+        silent_item,
+        "the item stays for the operator"
+    );
+}
+
+/// B34: the scheduler checks the session's `--auto-answer` categories
+/// against the item's kind before it evaluates. A question is covered by
+/// `questions` only (a permission gate by `permissions`), so a session that
+/// consents to `permissions` and `feedback` is not evaluated on its
+/// question: the Manager is never asked, nothing reaches the recorder, and
+/// the question stays for the operator. Its twin under `questions` is
+/// answered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_whose_categories_do_not_cover_a_question_is_not_evaluated() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("categories-do-not-cover");
+    let fixture = Fixture::answering("JWT (Recommended)").await;
+    let frames = fixture
+        .native_question_frames(
+            &[
+                AutoAnswerCategory::Permissions,
+                AutoAnswerCategory::Feedback,
+            ],
+            &[],
+            &mut log,
+        )
+        .await;
+    assert!(
+        frames.is_empty(),
+        "nothing reaches the question: {frames:?}"
+    );
+    assert!(
+        fixture.llm.recorded_prompts().is_empty(),
+        "the Manager is never asked about a question its session did not consent to"
+    );
+
+    let frames = fixture
+        .native_question_frames(&[AutoAnswerCategory::Questions], &[], &mut log)
+        .await;
+    assert_eq!(
+        frames,
+        [InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec()
+        )],
+        "the twin under questions is answered"
+    );
+    for hours in [3, 5] {
+        fixture.at(ChronoDuration::hours(hours));
+        tokio::time::sleep(QUIET).await;
+    }
+    assert_eq!(
+        fixture.llm.recorded_prompts().len(),
+        1,
+        "only the consenting session's question is evaluated"
+    );
 }
 
 /// An ended turn of a session the server has no warmth estimate for is
@@ -740,8 +890,10 @@ async fn e2e_scheduler_continues_before_a_warm_cache_expires() {
     let mut request = RestHarness::sample_task_request();
     request.agents[0].agent.software = AgentSoftware::Opencode;
     request.agents[0].model = "claude-sonnet-4-5".to_string();
+    // A session with no `--auto-answer` set gets no `continue` (B34): this
+    // one consents to answered questions, and its ended turn is continued.
     request.manager = Some(ah_rest_api_contract::ManagerRequest {
-        auto_answer: Vec::new(),
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
         question_automation: None,
         auto_answer_timing: Some(AutoAnswerTiming::CacheDeadline),
     });
@@ -813,9 +965,11 @@ fn gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
 }
 
 /// `questions` alone never answers a permission gate (operator decision,
-/// 2026-11-11): the scheduler asks the Manager at the acting bias, the
-/// Manager answers, and the answer is deferred to the operator, so the
-/// gate's request stays pending and nothing reaches the session.
+/// 2026-11-11): the gate is not one the session consented to, so the
+/// scheduler does not evaluate it at all (B34, operator decision
+/// 2026-11-26: consent is checked before the Manager is asked). The
+/// Manager is never asked, the gate's request stays pending and nothing
+/// reaches the session.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
@@ -829,19 +983,14 @@ async fn e2e_scheduler_never_answers_a_permission_gate_under_questions_alone() {
         .await;
 
     fixture.at(ChronoDuration::hours(2));
-    let until = tokio::time::Instant::now() + DUE;
-    while fixture.llm.recorded_prompts().is_empty() && tokio::time::Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        fixture.llm.recorded_prompts().first().map(|(situation, _)| *situation),
-        Some(ManagerSituation::AnswerImplementerQuestion),
-        "the gate is evaluated at the acting bias"
-    );
     assert_eq!(
         fixture.feedback_status_within(feedback, QUIET, &mut log).await,
         Some(ah_local_db::FeedbackStatus::Pending),
         "questions alone must not answer a permission gate"
+    );
+    assert!(
+        fixture.llm.recorded_prompts().is_empty(),
+        "the gate is not evaluated: the Manager is never asked"
     );
     let delivered = fixture.delivered_within(&session_id, Duration::ZERO, &mut log).await;
     assert!(
@@ -1807,7 +1956,10 @@ impl ScriptedSpawnHost {
 impl ManagerSessionHost for ScriptedSpawnHost {
     async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String> {
         let store = self.store()?;
-        let mut request = RestHarness::sample_task_request();
+        // Consenting, so that the scheduler would evaluate the session's
+        // reply but for the hold the tests check (B34: a session with no
+        // `--auto-answer` set is never evaluated).
+        let mut request = consenting_request(&[ah_domain_types::AutoAnswerCategory::Questions]);
         request.labels.insert(
             manager_session::MANAGER_ROLE_LABEL.to_string(),
             manager_session::EVALUATION_ROLE.to_string(),
@@ -2303,7 +2455,9 @@ async fn e2e_the_managers_own_question_is_not_evaluated() {
         r#"{{"action":"continue","message":"{CONTINUE}"}}"#
     )));
     let fixture = start_with_spawn_host(host.clone(), InboxClaims::default()).await;
-    let mut request = RestHarness::sample_task_request();
+    // Consenting to answered questions, so that only the Manager's own-wait
+    // rule keeps its question from being evaluated (B34 would otherwise).
+    let mut request = consenting_request(&[ah_domain_types::AutoAnswerCategory::Questions]);
     request.labels.insert(
         manager_session::MANAGER_ROLE_LABEL.to_string(),
         manager_session::EVALUATION_ROLE.to_string(),
@@ -2435,7 +2589,8 @@ async fn e2e_a_manager_sessions_ended_turn_is_evaluated_like_any_other() {
         r#"{{"action":"continue","message":"{CONTINUE}"}}"#
     )));
     let fixture = start_with_spawn_host(host.clone(), InboxClaims::default()).await;
-    let mut request = RestHarness::sample_task_request();
+    // Like any session's, it is evaluated only with consent (B34).
+    let mut request = consenting_request(&[ah_domain_types::AutoAnswerCategory::Questions]);
     request.labels.insert(
         manager_session::MANAGER_ROLE_LABEL.to_string(),
         manager_session::EVALUATION_ROLE.to_string(),

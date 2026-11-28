@@ -796,7 +796,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extras_request = persisted_extras_request(value.get("extras_request"));
     // Settings that do not read back are logged and read as none, which the
-    // evaluation scheduler takes as the narrowest boundary (only `continue`).
+    // evaluation scheduler takes as no consent: the session gets no automated
+    // Manager action, not even `continue` (B34).
     let manager_request = value
         .get(PERSISTED_MANAGER_REQUEST_KEY)
         .filter(|manager| !manager.is_null())
@@ -5480,7 +5481,11 @@ impl SessionStore for DatabaseSessionStore {
         // statement per active session).
         let uncached = {
             let cached = self.session_team_ids.read().await;
-            sessions.keys().filter(|id| !cached.contains_key(*id)).cloned().collect::<Vec<_>>()
+            sessions
+                .keys()
+                .filter(|id| !cached.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let mut read_teams = if uncached.is_empty() {
             HashMap::new()

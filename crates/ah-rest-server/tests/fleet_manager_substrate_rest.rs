@@ -748,7 +748,14 @@ async fn e2e_a_daemons_scheduler_passes_over_an_item_the_hub_holds_claimed() {
     // daemon registered with the hub as a direct session: the hub lists it
     // under the same item id, from the same park.
     let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
-    let own = running(&fleet.daemon, &RestHarness::sample_task_request()).await;
+    // It consents (`--auto-answer questions`): a session with no block gets
+    // no `continue` (B34).
+    let mut own_request = RestHarness::sample_task_request();
+    own_request.manager = Some(ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        ..ManagerRequest::default()
+    });
+    let own = running(&fleet.daemon, &own_request).await;
     let parked = SessionEvent::session_awaiting_input("claude-stop-hook", millis(now));
     let registered = reqwest::Client::new()
         .put(format!(
@@ -1121,6 +1128,86 @@ fn the_answer() -> Vec<InjectedFrame> {
     )]
 }
 
+/// B34 (operator decision, 2026-11-26, relayed by fm-mgr) for another
+/// server's item. The daemon's scheduler reads the hub's session's consent
+/// before it claims or evaluates the item; a session on the hub with no
+/// `manager` block is never handed to the daemon's Manager: the Manager is
+/// not asked about it, nothing claims it on the hub, and nothing is
+/// delivered, over hours of simulated time past its acting point. Its twin,
+/// a consenting session on the hub that parked at the same moment, is
+/// answered at the acting point, so the daemon read the hub and the silent
+/// item was due.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_item_without_consent_is_never_handed_to_the_manager() {
+    let mut log = TestLog::new("remote-no-consent");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let (silent, silent_item) = question(&hub, now, None).await;
+    let (consenting, _) = consenting_question(&hub, now).await;
+    log.record(format!(
+        "silent {silent} ({silent_item}), consenting {consenting}"
+    ));
+    let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
+
+    fleet.at(ChronoDuration::minutes(54));
+    fleet.asked().await;
+    assert_eq!(
+        fleet.hub_claim(&silent_item),
+        None,
+        "the silent session's item is not claimed on the hub"
+    );
+    fleet.llm.gate.add_permits(1);
+    assert_eq!(
+        frames_once(&fleet.hub_controller, &consenting).await,
+        the_answer(),
+        "the consenting session is answered; log: {}",
+        log.path.display()
+    );
+    // Past the retry of an evaluation that did not decide (a minute), and
+    // past every later point of the elapsed schedule.
+    for minutes in [55, 56, 58, 61, 121, 181, 300] {
+        fleet.at(ChronoDuration::minutes(minutes));
+        let asked = tokio::time::timeout(QUIET / 2, fleet.llm.asked.acquire()).await;
+        assert!(
+            asked.is_err(),
+            "the Manager is never asked about the silent session (at {minutes} min); log: {}",
+            log.path.display()
+        );
+        assert_eq!(
+            fleet.hub_claim(&silent_item),
+            None,
+            "nothing claims the silent item on the hub (at {minutes} min)"
+        );
+    }
+    assert_eq!(
+        fleet.scripted.recorded_prompts().len(),
+        1,
+        "one evaluation, of the consenting session"
+    );
+    // Every claim the daemon takes on the hub it releases when its
+    // evaluation ends: one release is the consenting session's, so the
+    // silent item was never claimed, not even for an instant.
+    assert_eq!(
+        fleet.hub_releases.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the daemon claimed on the hub for the consenting session only; log: {}",
+        log.path.display()
+    );
+    assert!(
+        Fleet::frames(&fleet.hub_controller, &silent).await.is_empty(),
+        "nothing reaches the silent session"
+    );
+    assert!(
+        inbox_ids(&fleet.hub).await.contains(&silent_item),
+        "its item stays for the operator"
+    );
+}
+
 /// FM25 S3. A scheduler on the daemon (A) answers the native-TUI question of
 /// a session on the hub (B): it claims the item on the hub, decides with the
 /// hub's history and consent, and sends only its decision to the hub's
@@ -1312,6 +1399,110 @@ async fn e2e_the_owner_defers_a_decision_its_session_did_not_consent_to() {
     assert!(
         inbox_ids(&hub).await.contains(&item),
         "the item stays for the operator"
+    );
+}
+
+/// An ended turn of a session of `manager` on `harness`, parked at `at`:
+/// the session, and its inbox item as the inbox lists it.
+async fn ended_turn(
+    harness: &RestHarness,
+    at: DateTime<Utc>,
+    manager: Option<ManagerRequest>,
+) -> (String, serde_json::Value) {
+    let mut request = RestHarness::sample_task_request();
+    request.manager = manager;
+    let session_id = running(harness, &request).await;
+    harness
+        .session_store
+        .add_session_event(
+            &session_id,
+            SessionEvent::session_awaiting_input("claude-stop-hook", millis(at)),
+        )
+        .await
+        .expect("event");
+    let inbox: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/api/v1/inbox", harness.rest_url))
+        .send()
+        .await
+        .expect("GET inbox")
+        .json()
+        .await
+        .expect("inbox JSON");
+    let item = inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["session"]["id"] == session_id.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("the ended turn is listed: {inbox}"));
+    assert_eq!(item["kind"], "ended_turn", "{item}");
+    (session_id, item)
+}
+
+/// S6 (B34, decided 2026-11-26 by operator, relayed by fm-mgr), the owner's
+/// race guard: a session with no `manager` block consents to nothing, not
+/// even `continue`. A `continue` for its ended turn, though its claim is
+/// held, is answered `200` `deferred` (`not_consented`) and nothing reaches
+/// it; the same `continue` for a consenting twin's ended turn is delivered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/REST-Service/API.md#deliver-a-manager-decision
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_defers_a_continue_to_a_session_with_no_manager_block() {
+    let mut log = TestLog::new("no-block-continue-deferred");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let (hub, hub_controller) = hub(&clock, InboxClaims::default()).await;
+    let claimant = "evaluation-scheduler:mine";
+    let continue_for = |item: &serde_json::Value| {
+        serde_json::json!({
+            "itemId": item["id"],
+            "requestId": item["requestId"],
+            "kind": "ended_turn",
+            "action": {"action": "continue", "message": "please continue"},
+            "claimant": claimant,
+        })
+    };
+
+    let (silent, silent_item) = ended_turn(&hub, now, None).await;
+    let silent_id = silent_item["id"].as_str().expect("id").to_string();
+    assert_eq!(claim_on(&hub, &silent_id, claimant).await, 200);
+    let (status, body) = send_decision(&hub, &silent, &continue_for(&silent_item), None).await;
+    log.record(format!("silent session: {status} {body}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["outcome"], "deferred", "{body}");
+    assert_eq!(body["reason"], "not_consented", "{body}");
+
+    let (consenting, consenting_item) = ended_turn(
+        &hub,
+        now,
+        Some(ManagerRequest {
+            auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+            ..ManagerRequest::default()
+        }),
+    )
+    .await;
+    let consenting_id = consenting_item["id"].as_str().expect("id").to_string();
+    assert_eq!(claim_on(&hub, &consenting_id, claimant).await, 200);
+    let (status, body) =
+        send_decision(&hub, &consenting, &continue_for(&consenting_item), None).await;
+    log.record(format!("consenting session: {status} {body}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["outcome"], "delivered", "{body}");
+    assert!(
+        !frames_once(&hub_controller, &consenting).await.is_empty(),
+        "the consenting session is continued"
+    );
+
+    assert!(
+        hub_controller.injected_frames(&silent).await.is_empty(),
+        "nothing reaches a session with no manager block; log: {}",
+        log.path.display()
+    );
+    assert!(
+        inbox_ids(&hub).await.contains(&silent_id),
+        "its item stays for the operator"
     );
 }
 

@@ -2347,6 +2347,27 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    it. Each step is one commit, written test-first (the test is recorded red
    before the fix), landed through the queue.
 
+   Operator decisions of 2026-11-26 (decided 2026-11-26 by operator, relayed
+   by fm-mgr):
+   - B34, consent gates evaluation: consent means the session's
+     =--auto-answer= configuration. A session not configured with
+     auto-answering gets no automated Manager action, not even =continue=;
+     its items go to the inbox, for the operator. The scheduler checks the
+     session's auto-answer categories against the item's kind before it
+     spawns or asks the Manager, and before it claims; the narrowest boundary
+     of a session with no =manager= block is nothing (=allow_continue=
+     false). This changes approved behaviour (a session with no stored set
+     was continued). The owner's refusal when a decision arrives stays, as a
+     race guard (=200= =outcome: deferred=, =not_consented=). Step S6.
+   - B35: the user's send wins over a composing Manager; "Manager composing"
+     is visible; a stop action ends the Manager's composition. Server side in
+     this milestone; the inbox view's UI is filed for the inbox owner. Step
+     S7.
+   - B36, who may claim and deliver on another server: option (a) of
+     =specs/REST-Service/API.md= § Claim an inbox item, "Who may claim". The
+     interim rule: any user REST credential that can see the item; agent
+     credentials are refused.
+
 *** Spec Changes
     - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
       sessions run" and § The evaluation scheduler, "Sessions on other
@@ -2380,6 +2401,15 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       decision gains "Who may call", the relay's caller identity and "Two
       schedulers, one answer"; the =managerDecision=, =claimItem= and
       =releaseClaim= kinds say whom the origin answers them for.
+      B36 (decided 2026-11-26 by operator, relayed by fm-mgr): the open
+      choice is decided, option (a).
+    - =specs/Manager-Agent.md= (S6; B34, decided 2026-11-26 by operator,
+      relayed by fm-mgr, not approval-pending): § The evaluation scheduler,
+      "Which boundary" and "Sessions on other servers", "Consent": a session with no stored set gets no evaluation (not
+      =continue=); the scheduler checks the session's auto-answer categories
+      against the item's kind before it evaluates (no Manager spawn, no
+      claim) and leaves non-permitted items to the operator; the owner's
+      re-check stays as a race guard.
 
 *** Deliverables
     - [X] S1 Spec changes above, approval pending; fm-mgr told.
@@ -2433,6 +2463,20 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - [ ] S5 The hub variant: the Manager on the hub answers B's directly
       started, streamed-up session, as a process e2e (the claim relay it
       needs is S3b).
+    - [X] S6 (B34) Consent gates evaluation: the scheduler reads the
+      session's consent (its own row, or for another server's item the
+      item's =manager= or the owner's session) before it claims the item
+      or asks the Manager, and evaluates only an item whose kind a permitted
+      category covers: an ended turn any Manager category, a question
+      =questions=, a permission gate =permissions=. A session with no
+      =manager= block, or a set naming no Manager category, gets nothing,
+      not even =continue=; its items stay for the operator. A gated item
+      is neither claimed nor retried a minute later: its point is used up
+      as a deferral's. The owner's consent check on delivery stays as a
+      race guard, and refuses a =continue= to a session with no block.
+    - [ ] S7 (B35) The user's send wins over a composing Manager; "Manager
+      composing" is visible; a stop action (server side; the inbox view's
+      UI filed for the inbox owner).
 
 *** Verification
     - test_name: e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub
@@ -2513,6 +2557,30 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       file: crates/ah-rest-server/src/daemon_channel.rs
       description: S3b. The claimItem and releaseClaim request kinds serialize with the spec's field names, round-trip, name their session and get the short claim answer timeout.
       status: passing
+    - test_name: a_direct_session_with_no_manager_block_gets_no_continue
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S6 (B34). The ended turn of a session with no manager block is never evaluated: over hours of simulated time past its acting point (well over the one-minute retry) the scripted Manager is never asked about it, nothing is delivered, no Manager holds its item, and it stays in the inbox; a consenting session parked at the same moment is continued once at the acting point.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm for the Manager's LLM; TestTaskController for the recorder; ManualWarmthClock
+      negative_control: the red run on 038ab129b9 delivered the Manager's continue to the session with no block
+    - test_name: a_session_whose_categories_do_not_cover_a_question_is_not_evaluated
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S6 (B34). A session consenting to permissions and feedback, held on a native-TUI question, is not evaluated: the Manager is never asked and nothing reaches the recorder; its twin under questions is answered, and over later hours only that one evaluation happens.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm; TestTaskController for the recorder; ManualWarmthClock
+      negative_control: the red run on 038ab129b9 asked the Manager about the uncovered question
+    - test_name: a_remote_item_without_consent_is_never_handed_to_the_manager
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S6 (B34). A daemon's scheduler reads a hub session's consent before claiming: the hub session with no manager block is never claimed on the hub nor handed to the daemon's Manager, nothing reaches it and it stays in the hub's inbox, over hours of simulated time; the consenting hub session parked at the same moment is answered once.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController for the hub's recorder; in-process RestHarness servers; ManualWarmthClock
+      negative_control: the red run on 038ab129b9 claimed the silent item on the hub while the Manager decided
+    - test_name: the_owner_defers_a_continue_to_a_session_with_no_manager_block
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S6 (B34), the owner's race guard. A continue for the ended turn of a session with no manager block, its claim held, is answered 200 deferred (not_consented) and nothing reaches the session; the same continue for a consenting twin's ended turn is delivered.
+      status: passing
+      allowed_mocks: TestTaskController for the recorder; in-process RestHarness server; ManualWarmthClock
+      negative_control: green on the scheduler's own gate alone is not enough: the owner on the pre-B34 rule (consent_boundary_from_categories, continue always allowed) turns it red (review mutation d2)
     - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
       file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
       description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
@@ -2719,6 +2787,50 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       claimant's claim (route and scheduler), consent or history from the
       local row, no renewal, evaluating a degraded server's item, delivering
       a remote decision locally.
+    - S6 (2026-11-27, mgr-substrate; B34): =ManagerItemEvaluator::consent=
+      reads the session's =manager= block first, before =remote_site=, the
+      claim and the Manager: this server's row (=get_session=, whose history
+      the evaluation then reuses), or for another server's item the item's
+      =manager=, else the owner's =GET /api/v1/sessions/{id}= (reused as the
+      evaluation's session, so the owner is not read twice).
+      =session_boundary= compiles it with =consent_boundary_from_categories=
+      and turns =allow_continue= off when the set names no gated category (no
+      block, =none=, =safety-prompts= alone). =boundary_covers= is the
+      category-to-kind mapping, taken from =deadline_step= and
+      =ConsentBoundary::for_gate=: an ended turn is covered when any action
+      is allowed (any of =questions=, =permissions=, =feedback=,
+      =product-decisions=, =all=); a question (=question_gate= =Question=)
+      by =questions= (or =all=); a permission gate, or a pending question no
+      question event explains, by =permissions= (or =all=); a login,
+      approval, budget approval or async feedback by none. An uncovered item
+      ends as =EvaluationOutcome::Deferred= ("not_consented"): its point is
+      used up and it is planned at its next one, so it is never claimed and
+      never retried a minute later; consent is read again at each point.
+      =handlers::manager_decision= uses the same =session_boundary=, so the
+      owner refuses a =continue= for a session with no block (=200 deferred
+      not_consented=). Tests changed for B34 (none weakened): the
+      =evaluation_scheduler_rest= fixture's =parked_turn=/=held_on_question=
+      sessions, and the =ScriptedSpawnHost='s spawned sessions, consent with
+      =questions=; =e2e_scheduler_continues_before_a_warm_cache_expires=
+      names =questions= instead of an empty set;
+      =e2e_scheduler_never_answers_a_permission_gate_under_questions_alone=
+      now asserts the Manager is never asked (it was asked and deferred);
+      =e2e_a_manager_sessions_ended_turn_is_evaluated_like_any_other= and
+      =e2e_the_managers_own_question_is_not_evaluated= give their sessions
+      =questions=, so the latter still fails only by the own-wait rule; the
+      daemon's own session of
+      =e2e_a_daemons_scheduler_passes_over_an_item_the_hub_holds_claimed=
+      consents. Red: the three S6 tests on 038ab129b9 (behavioural).
+      Review additions: =the_owner_defers_a_continue_to_a_session_with_no_manager_block=
+      covers the owner's race guard for a =continue= (no test caught the
+      owner on the pre-B34 rule), and
+      =a_remote_item_without_consent_is_never_handed_to_the_manager= also
+      asserts the daemon sent the hub one claim release, the consenting
+      item's, so a gate placed after the claim is caught.
+      =inbox_read_independent_of_history= flakes on the foreign-queue
+      watcher's =pragma data_version= in its statement capture; that is
+      pre-existing and fixed upstream by 8deb120b7b (hub-perf-roster), not
+      here.
 
 ** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
    :PROPERTIES:

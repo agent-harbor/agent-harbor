@@ -246,6 +246,13 @@ The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFram
 `allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
 implementer to continue / steer it (the safest action), but it will **not** answer questions,
 approve gates, resolve feedback, or make product decisions on the user's behalf.
+The evaluation scheduler does not take that `continue` on its own, though:
+a session whose set names none of the four gated categories (no set, `none`,
+or `safety-prompts` alone) is not configured with auto-answering, and the
+scheduler gives it no automated Manager action at all, its items left to the
+operator (decided 2026-11-26 by operator, relayed by fm-mgr;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"Which boundary").
 
 `questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
 synchronous, blocking waits released the same way (`Session::deliver`), and both are the

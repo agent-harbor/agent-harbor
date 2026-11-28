@@ -2941,25 +2941,25 @@ loop's decision point and an agentic campaign manager all claim here.
     passage does not change how a `smart` loop's decision point or an agentic
     campaign manager claims under its own session id (above).
 
-    ☐ **Open for the operator.** The fleet connection's credential is the
-    user's own: the `ah` CLI resolves the same token or key for
-    `--server <name>`, so this server cannot tell the scheduler's call from
-    the user's CLI call with the same credential, and a single-user server
-    without REST authentication sees no credential at all (its loopback
-    tenant-zero path, which a sandboxed agent cannot reach: the only daemon
-    port its sandbox reaches is the token-only session listener). Today's
-    claim route applies no role or scope check beyond the caller's inbox
-    scoping. The choice is between (a) admitting any REST credential that
-    sees the item, the scheduler's identity then being the claimant it
-    names, which the server cannot verify; and (b) requiring a credential
-    only a server holds, such as a per-server key issued when the server is
-    added to the catalog, or the machine's device identity as the daemon
-    channel names it (`X-AH-Device-Id`, which is not a secret on its own).
-    Recommendation: (a) now, because the credential is already the user's
-    own and every agent credential is refused, so (a) admits no caller the
-    user's CLI is not already; (b) when the claimant gains its tenant segment,
-    where one tenant's server must not claim as another's. Until the operator
-    decides, (a) holds, with the agent and UI credentials refused as above.
+    **Decided: option (a)** (decided 2026-11-26 by operator, relayed by
+    fm-mgr, B36). The fleet connection's credential is the user's own: the
+    `ah` CLI resolves the same token or key for `--server <name>`, so this
+    server cannot tell the scheduler's call from the user's CLI call with the
+    same credential, and a single-user server without REST authentication
+    sees no credential at all (its loopback tenant-zero path, which a
+    sandboxed agent cannot reach: the only daemon port its sandbox reaches is
+    the token-only session listener). The claim route applies no role or
+    scope check beyond the caller's inbox scoping. The interim rule is
+    option (a): any user REST credential that sees the item is admitted, the
+    scheduler's identity then being the claimant it names, which the server
+    cannot verify; every agent credential is refused, and so is a UI
+    credential, as above. Option (a) admits no caller the user's CLI is not
+    already. The alternative, (b), was a credential only a server holds,
+    such as a per-server key issued when the server is added to the catalog,
+    or the machine's device identity as the daemon channel names it
+    (`X-AH-Device-Id`, which is not a secret on its own); it is the one to
+    revisit when the claimant gains its tenant segment, where one tenant's
+    server must not claim as another's.
 
   - A claim on a direct session's item, and its release, are relayed to the
     session's origin down its reverse stream (request kinds `claimItem` and
@@ -3028,8 +3028,8 @@ Request:
   the same delivery, and the delivery is done at most once.
 - **Who may call** (☐ Proposed, approval pending (FM25, 2026-11-24)). Only a server acting as a Manager's scheduler,
   with the credential of its fleet connection, as for a claim
-  (§ Claim an inbox item, [Who may claim](#who-may-claim), the operator's
-  open choice included). A session capability token, an SDK token or a UI
+  (§ Claim an inbox item, [Who may claim](#who-may-claim), option (a) as
+  decided). A session capability token, an SDK token or a UI
   credential is refused with `403`, so no agent session and no page can
   answer a session through this route.
 - **At most once** (☐ Proposed, approval pending (FM25, 2026-11-25)).
