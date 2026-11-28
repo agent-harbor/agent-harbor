@@ -111,3 +111,17 @@ the operator creates it.
 - **Dates are absolute** (`2026-11-25`), never "today".
 - **Private paths**: cluster files name private specification repositories. See
   decision D1 before copying anything from here into a public repository.
+
+## Standing goal and pipeline state (2026-11-28)
+
+Reframed at the operator's request ("keep this pipeline going"). The goal is the loop of decision S12, run continuously:
+
+> Keep the spec-review pipeline running: every prepared cluster has a saved ChatGPT Pro (`--deep-think`) review; every project batch of findings is confirmed by a fleet session (provisional issues filed up to the bound, the rest listed in the ledger); confirmed findings improve the spec to the ideal design and get a gap plan; then a clean-state re-review of each improved spec is launched, and the loop repeats until a round finds nothing critical.
+
+State at 2026-11-28 12:30 EET (manager window `spec-review` on m4):
+
+- Reviews: `~/spec-review-run` on m4, driver `tools/run_round.py` (4 ChatGPT profiles, 3 workers each), `answers/`, `submission-log.tsv`. 22 of 74 clusters reviewed.
+- Batches: `tools/extract_findings.py` then `tools/make_filing_packages.py`, sent with `tools/launch_filing.sh`. Brief: `experiment/filing-briefs/confirm-batch.md`.
+- Confirmation sessions (nixos-ci-bare-003): `confirm-ah-b1` (agent-harbor, 11 clusters), `confirm-mc-b1` (metacraft-specs, 7), `confirm-ct-b1` (codetracer-specs, 2). Their reports arrive as `report.md` in `~/spec-review-filing/<slug>` on that host.
+- Each cron tick: package newly finished clusters (`make_filing_packages.py --min-clusters 2`), launch a session per new batch, read finished reports and close their windows, and when a project's findings are confirmed and its specs improved, start its clean-state re-review (prompts that mention no earlier round).
+- Closing out: run `fleet-campaign close` after `landcheck` for every finished session; remove `~/spec-review-filing/<slug>` on the host after its report is copied back.
