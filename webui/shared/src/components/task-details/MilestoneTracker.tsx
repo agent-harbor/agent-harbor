@@ -205,7 +205,7 @@ function ProgressBar(props: { progress: PlanProgress }): JSX.Element {
       </div>
       <div class="w-full h-2 bg-surface-hover rounded-full overflow-hidden border border-bdr/50">
         <div
-          class="h-full rounded-full bg-brand-primary transition-all duration-500"
+          class="h-full rounded-full bg-brand-primary transition-all duration-slow"
           style={{ width: `${percent()}%` }}
         />
       </div>

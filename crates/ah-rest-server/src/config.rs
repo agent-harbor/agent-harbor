@@ -489,6 +489,13 @@ pub struct ServerConfig {
     /// Launched sessions are told it as `AH_DAEMON_SESSION_URL`.
     pub session_listener_addr: Option<SocketAddr>,
 
+    /// Where to serve `GET /metrics` (Prometheus text format), on a listener
+    /// of its own; `None` (the default) serves no metrics. It carries no
+    /// credential and no per-session label, and has no authentication: bind
+    /// it to loopback or a network only the metrics collector reaches
+    /// (`specs/CLI/server.md` `--metrics-listen`, HHP-M1).
+    pub metrics_listen: Option<SocketAddr>,
+
     /// Path to SQLite database
     pub database_path: String,
 
@@ -604,6 +611,14 @@ pub struct ServerConfig {
     /// (`specs/Encrypted-Chat-History-Database.md` § "Key storage"). The
     /// production dependencies build the history key source from it.
     pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
+
+    /// `[history] index-features`: the indexing and search features the
+    /// history store builds (`specs/Encrypted-Chat-History-Database.md`,
+    /// "Index features are configurable"). `None` keeps what the store was
+    /// built with; a different set rebuilds the affected index tables when
+    /// the server opens the store.
+    pub history_index_features:
+        Option<ah_domain_types::history_index_features::HistoryIndexFeatures>,
 
     /// SDS6: the human data-access policy: `[data-sources.<kind>]`
     /// `human-access`, `masking`, `read-budget`, and `[step-up]`, resolved by
@@ -781,6 +796,18 @@ pub struct ServerConfig {
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
 
+    /// The Managers of the other tenants of a multi-tenant server
+    /// (`specs/Manager-Agent.md` FM-AREQ51, "Any server"): one slot per
+    /// tenant, installed when the tenant first needs its Manager
+    /// ([`crate::manager_fresh_spawn::ensure_installed`]).
+    /// [`Self::manager_evaluation`] stays the default tenant's slot, the
+    /// single-user server's one tenant.
+    pub manager_tenants: crate::manager_fresh_spawn::ManagerTenantSlots,
+    /// The baseline `ah manager tui` registered with this server, which the
+    /// default organization's proxy-fed Manager forks at events
+    /// (`POST /api/v1/manager/baseline`).
+    pub manager_adopted: crate::manager_proxy_fed::AdoptedBaselineSlot,
+
     /// What the server's configuration resolved `manager.agent` and
     /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
     /// or why it has no Manager agent. `None` when the server resolved none:
@@ -826,6 +853,13 @@ pub struct ServerConfig {
     /// `None` by default: each launch picks its account as any other does.
     pub manager_account: Option<String>,
 
+    /// The executor an unpinned Manager session runs on (`manager.executor`,
+    /// `specs/Configuration.md` → `[manager]` Section; a name or id, as
+    /// `ah task create --executor` names one;
+    /// `specs/Manager-Agent.md` FM-AREQ51). `None` by default: the standard
+    /// executor selection picks one, as for a task without `--executor`.
+    pub manager_executor: Option<String>,
+
     /// The command of the ACP agent the Manager runs (`manager.acp-command`,
     /// `specs/Configuration.md` → `[manager]` Section), as `--acp-agent-cmd`
     /// names one. Read only in the ACP mode (`specs/Manager-Agent.md` §
@@ -838,6 +872,12 @@ pub struct ServerConfig {
     /// native TUI processes under the normal runner; `ah` runs them on the
     /// long-lived ACP host when the agent has an ACP command.
     pub manager_agent_ui_style: ah_domain_types::AgentUiStyle,
+
+    /// How long the Manager's sessions live: `manager.event-forking-ttl`,
+    /// `manager.max-tokens-in-fork`, `manager.busy-fork-policy` and
+    /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
+    /// FM-AREQ27). The default is one fresh fork per event.
+    pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1213,6 +1253,36 @@ pub struct ServerConfig {
     /// blob-less mirrors) and the section of the user's own configuration.
     pub repository_fetcher: ah_repository_fetcher::FetcherConfig,
 
+    /// `[badges]`: the periodic badge merge detector's cadence and lookback
+    /// (`specs/Configuration.md` § "`[badges]` Section", badge M6, D7). The
+    /// default is the built-in one (one minute, 90 days), with the section of
+    /// the server's TOML file laid over it ([`Self::load_toml_file`]); the
+    /// per-user daemon and `ah server start` lay the section of the user's
+    /// own configuration over it instead. `None` when that section was
+    /// refused: the detector does not start, and the rest of the server
+    /// runs.
+    pub badge_merge_detector: Option<crate::badge_periodic_merge::DetectorSettings>,
+
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer's settings
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section",
+    /// VAM-M1). The default is the built-in one (counting off), with the
+    /// section of the server's TOML file laid over it
+    /// ([`Self::load_toml_file`]); the per-user daemon and `ah server start`
+    /// lay the section of the user's own host files over it instead. `None`
+    /// when that section was refused: the consumer does not start, and the
+    /// rest of the server runs. A multi-tenant server refuses
+    /// `enabled = true` ([`crate::vcs_activity_consumer::check_vcs_activity_deployment`]).
+    pub vcs_activity_metrics: Option<ah_vcs_activity::EngineSettings>,
+
+    /// The daemon's host OTLP emitter (`ah_cli::telemetry::DaemonTelemetry`,
+    /// from the host's own `[telemetry.otel]` layers; never a session's
+    /// table), through which the VCS activity metrics consumer exports when
+    /// `vcs-activity-metrics.export` includes `otlp`
+    /// (`specs/VCS-Activity-Metrics.md` § "Where the series are exported",
+    /// VAM-M2). `None` (the default, and whenever the host configures no
+    /// exporter): nothing is exported.
+    pub vcs_activity_telemetry: Option<ah_otel::TelemetryEmitter>,
+
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
     /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
@@ -1538,6 +1608,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
             session_listener_addr: None,
+            metrics_listen: None,
             database_path,
             single_owner_postgres: false,
             enable_cors: false,
@@ -1559,6 +1630,7 @@ impl Default for ServerConfig {
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
+            history_index_features: None,
             data_access_policy: Default::default(),
             endpoint_credentials: None,
             session_credentials: None,
@@ -1584,6 +1656,8 @@ impl Default for ServerConfig {
             fleet_upstream: Default::default(),
             badge_observation_delivery: Default::default(),
             manager_evaluation: Default::default(),
+            manager_tenants: Default::default(),
+            manager_adopted: Default::default(),
             manager_agent: None,
             inbox_claims: Default::default(),
             areq_ledger: crate::areq_ledger::AreqLedgerService::new(Default::default()),
@@ -1592,8 +1666,10 @@ impl Default for ServerConfig {
             ),
             manager_spawn: None,
             manager_account: None,
+            manager_executor: None,
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
+            manager_event_forks: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1665,6 +1741,9 @@ impl Default for ServerConfig {
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
+            badge_merge_detector: Some(Default::default()),
+            vcs_activity_metrics: Some(ah_vcs_activity::EngineSettings::default()),
+            vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2110,10 +2189,23 @@ pub async fn resolve_session_org_context(
     org_id: &str,
     workspace_root: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
+    resolve_org_context_in_workspace(db, org_id, workspace_root, None).await
+}
+
+/// [`resolve_session_org_context`] with the DB workspace layer of catalog
+/// workspace `workspace_uid` (`ws_<ULID>`) merged too: the org configuration
+/// of that workspace, which decides who holds `org.change` for its capability
+/// policy (APR-AREQ11). `None` resolves the tenant's own configuration.
+pub async fn resolve_org_context_in_workspace(
+    db: &Database,
+    org_id: &str,
+    workspace_root: Option<&std::path::Path>,
+    workspace_uid: Option<&str>,
+) -> anyhow::Result<Option<ah_org_context::OrgContext>> {
     let selectors = DbLayerSelectors {
         org_id,
         team_key: None,
-        workspace_key: None,
+        workspace_key: workspace_uid,
         repo_key: None,
     };
     let paths = config_core::paths::discover_paths(workspace_root);
@@ -2483,6 +2575,19 @@ pub struct TomlConfig {
     /// section type the daemon's configuration uses too, unknown keys refused.
     #[serde(default, rename = "repository-fetcher")]
     pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
+
+    /// `[badges]`: the periodic badge merge detector
+    /// (`specs/Configuration.md` § "`[badges]` Section"), the section type the
+    /// daemon's configuration uses too, unknown keys refused.
+    #[serde(default)]
+    pub badges: Option<ah_config_types::badges::BadgesConfig>,
+
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section"), the
+    /// section type the daemon's configuration uses too, unknown keys refused.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
 
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
@@ -3174,8 +3279,51 @@ impl ServerConfig {
                 )
                 .map_err(invalid)?;
         }
+        // `[badges]`: a malformed or out-of-range entry stops the server, as
+        // for `[repository-fetcher]` (`specs/Configuration.md` § "`[badges]`
+        // Section", "Refusal").
+        if let Some(section) = &toml_config.badges {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            config.badge_merge_detector = Some(
+                config
+                    .badge_merge_detector
+                    .clone()
+                    .unwrap_or_default()
+                    .with_badges_settings(&settings),
+            );
+        }
+        // `[vcs-activity-metrics]`: a malformed or out-of-range entry stops the
+        // server, as for `[badges]` (`specs/Configuration.md`
+        // § "`[vcs-activity-metrics]` Section").
+        if let Some(section) = &toml_config.vcs_activity_metrics {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            let settings =
+                config.vcs_activity_metrics.clone().unwrap_or_default().with_config(&settings);
+            settings.check_globs().map_err(|(key, message)| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key,
+                message,
+            })?;
+            config.vcs_activity_metrics = Some(settings);
+        }
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(|message| ConfigError::Invalid {
+            path: path.to_string(),
+            message,
+        })?;
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
             config.deployment_mode,
         )
         .map_err(|message| ConfigError::Invalid {

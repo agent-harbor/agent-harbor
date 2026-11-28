@@ -429,7 +429,6 @@ const INSTALL_TIME_SCRIPTS: &[&str] = &[
     "packaging/nfpm/scripts/preremove.sh",
     "packaging/linux/postinstall.sh",
     "packaging/homebrew/agent-harbor.rb.cask",
-    "electron-app/build-resources/installer.nsh",
     "electron-app/build-resources/msiWinFsp.cjs",
 ];
 

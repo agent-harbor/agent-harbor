@@ -37,6 +37,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ah_cli::daemon::read_pid_file_opt;
+use ah_process_output::ReliableOutput as _;
 use private_daemon::PrivateDaemon;
 
 const SENTINEL: &str = "fixture-sentinel-daemon-start-61b0";
@@ -88,8 +89,11 @@ fn plaintext_database(path: &Path) {
     assert!(ah_local_db::sqlite_file_is_plaintext(path).expect("header"));
 }
 
-/// `ah server start` in `daemon`'s namespace, with keying switched on.
-fn start_server(daemon: &PrivateDaemon, stderr: &Path) -> Child {
+/// The arguments of the per-user daemon's start.
+const DAEMON_START: &[&str] = &["server", "start", "--no-access-point-loop"];
+
+/// `ah` in `daemon`'s namespace, with keying switched on.
+fn ah_in(daemon: &PrivateDaemon) -> Command {
     let home = daemon.home();
     let mut command = Command::new(private_daemon::ah_binary());
     daemon.configure(&mut command);
@@ -115,8 +119,18 @@ fn start_server(daemon: &PrivateDaemon, stderr: &Path) -> Child {
         .env("XDG_DATA_HOME", home.join("xdg-data"))
         .env("XDG_CACHE_HOME", home.join("xdg-cache"))
         .env("XDG_RUNTIME_DIR", home.join("run"))
-        .env_remove("TMUX")
-        .args(["server", "start", "--no-access-point-loop", "--acp-uds"])
+        .env_remove("TMUX");
+    command
+}
+
+/// `ah server start` in `daemon`'s namespace, with keying switched on, as
+/// `start` (and its arguments) say.
+fn start_server(daemon: &PrivateDaemon, stderr: &Path, start: &[&str]) -> Child {
+    let home = daemon.home();
+    let mut command = ah_in(daemon);
+    command
+        .args(start)
+        .arg("--acp-uds")
         .arg(home.join("acp.sock"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -164,10 +178,15 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 /// Wait until the daemon publishes its REST port, then stop it. Returns the
 /// daemon's log and stderr.
 fn run_until_ready_then_stop(daemon: &PrivateDaemon, stderr: &Path) -> String {
+    run_until_ready_then_stop_as(daemon, stderr, DAEMON_START)
+}
+
+/// [`run_until_ready_then_stop`] for a server started with `start`.
+fn run_until_ready_then_stop_as(daemon: &PrivateDaemon, stderr: &Path, start: &[&str]) -> String {
     // Every start appends to the namespace's one log file; start each from an
     // empty one, so a start's assertions see only its own lines.
     let _ = std::fs::remove_file(daemon.log_file());
-    let mut server = start_server(daemon, stderr);
+    let mut server = start_server(daemon, stderr, start);
     let deadline = Instant::now() + READY_WITHIN;
     loop {
         if let Ok(Some(record)) = read_pid_file_opt(&daemon.pid_file()) {
@@ -308,4 +327,122 @@ fn the_daemon_keys_its_database_only_at_a_start_that_finds_it_unused() {
     // A later start finds it keyed and serves.
     let third = run_until_ready_then_stop(&daemon, &root.path().join("third.stderr"));
     assert!(!third.contains(REFUSAL), "{third}");
+}
+
+/// Reads the fixture row of `path` under `hex` (the daemon key), or the
+/// error of an unkeyed read when `hex` is `None`.
+fn read_sentinel(path: &Path, hex: Option<&str>) -> rusqlite::Result<String> {
+    let connection = rusqlite::Connection::open(path)?;
+    if let Some(hex) = hex {
+        let _: String =
+            connection.query_row(&format!("PRAGMA key = \"x'{hex}'\""), [], |row| row.get(0))?;
+    }
+    connection.query_row("SELECT body FROM fixture_notes WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+}
+
+/// `ah server backup-database --db-path <path> --output <output>` in
+/// `daemon`'s namespace; its stdout and stderr, and whether it succeeded.
+fn backup(daemon: &PrivateDaemon, path: &Path, output: &Path) -> (bool, String) {
+    let result = ah_in(daemon)
+        .args(["server", "backup-database", "--db-path"])
+        .arg(path)
+        .arg("--output")
+        .arg(output)
+        .stdin(Stdio::null())
+        .reliable_output()
+        .expect("run ah server backup-database");
+    (
+        result.status.success(),
+        format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ),
+    )
+}
+
+/// Item 11 of "Who loads the daemon key": the fleet hub's backup. `ah server
+/// backup-database` copies a plaintext file plaintext, and an encrypted one
+/// encrypted under the same daemon key — it opens under the key and not
+/// without it — loading the key from the host's storage as any opener does.
+#[test]
+fn the_backup_command_copies_the_database_encrypted_under_the_same_key() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let path = database(&daemon);
+    plaintext_database(&path);
+
+    // Before keying: the copy is plaintext, as the source is.
+    let plain_copy = root.path().join("before.sqlite");
+    let (ok, report) = backup(&daemon, &path, &plain_copy);
+    assert!(ok, "{report}");
+    assert!(ah_local_db::sqlite_file_is_plaintext(&plain_copy).expect("header"));
+    assert_eq!(read_sentinel(&plain_copy, None).expect("read"), SENTINEL);
+
+    // A daemon start encrypts the file.
+    let started = run_until_ready_then_stop(&daemon, &root.path().join("start.stderr"));
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
+        "{started}"
+    );
+
+    let copy = root.path().join("after.sqlite");
+    let (ok, report) = backup(&daemon, &path, &copy);
+    assert!(ok, "the backup of the encrypted file succeeds\n{report}");
+    assert!(
+        report.contains("encrypted under the daemon key"),
+        "{report}"
+    );
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&copy).expect("header"),
+        "the copy is encrypted"
+    );
+    assert!(!on_disk(&copy, SENTINEL), "no plaintext row in the copy");
+    let hex = history_db::daemon_key_hex_from(&path, Some(&daemon.injected_keys_dir()))
+        .expect("the daemon key is in the namespace's injected keys");
+    assert_eq!(
+        read_sentinel(&copy, Some(&hex)).expect("the copy opens under the daemon key"),
+        SENTINEL
+    );
+    assert!(read_sentinel(&copy, None).is_err(), "and not without it");
+
+    // A backup never overwrites.
+    let (ok, report) = backup(&daemon, &path, &copy);
+    assert!(!ok, "{report}");
+}
+
+/// Item 11 of "Who loads the daemon key": the fleet hub starts with
+/// `--fleet-listen` and `--db-path`, and its access point opens that file for
+/// the fleet service. That open now waits for the daemon's start-time keying,
+/// so a plaintext file is converted at the hub's start; before, the access
+/// point's own pool held it and the conversion left it plaintext.
+#[test]
+fn the_hub_start_keys_a_plaintext_database_named_by_db_path() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let path = database(&daemon);
+    plaintext_database(&path);
+    let db_path = path.to_string_lossy().to_string();
+    let log = run_until_ready_then_stop_as(
+        &daemon,
+        &root.path().join("hub.stderr"),
+        &[
+            "server",
+            "start",
+            "--no-access-point-loop",
+            "--fleet-listen",
+            "127.0.0.1:0",
+            "--db-path",
+            &db_path,
+        ],
+    );
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&path).expect("header"),
+        "the hub's start encrypts the file its access point opens\n{log}"
+    );
+    assert!(log.contains(ENCRYPTED), "{log}");
+    assert!(!log.contains(LEFT_PLAINTEXT), "{log}");
+    assert!(!log.contains(REFUSAL), "every opener is keyed\n{log}");
 }

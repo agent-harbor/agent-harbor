@@ -607,6 +607,12 @@ fn typed_value(declared: &ExtraOption, text: &str) -> Result<toml::Value> {
         OptionType::String | OptionType::Enum | OptionType::SecretRef | OptionType::Duration => {
             toml::Value::String(text.to_string())
         }
+        // A `json` option has no string form (`specs/Extensions.md` §"Options
+        // & Schema-Driven Dialogs"), and setting one from text is not built.
+        OptionType::Json => bail!(
+            "option '{}' is a json option, which cannot be set from a string value yet",
+            declared.key
+        ),
     })
 }
 

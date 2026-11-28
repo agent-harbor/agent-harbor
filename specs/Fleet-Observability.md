@@ -639,6 +639,11 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_llm_proxy_fallthrough_total`               | counter     | `provider`                                                                                | LLM proxy |
 | `ah_llm_proxy_requests_total` (exists)         | counter     | `outcome`, `provider`, `client_status_class`                                              | LLM proxy |
 
+☐ Planned: the daemon's per-author VCS activity series (`ah_vcs_author_*`)
+are user data, not process health, and are not in this table; they use this
+section's naming and §5.1's surfaces ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md),
+proposed, VAM-M5 after FOBS-M8).
+
 ### 5.1 Where metrics are read
 
 Each process exposes its metrics through the surfaces its configuration
@@ -730,6 +735,28 @@ unchanged.
 | `ah_operator_interview_questions_total` | counter | questions | `source` (`dreaming`, `first_principles`), `answer` (`accept`, `edit`, `reject`, `ask_each_time`, `skip`) | Operator interview questions asked, by source and answer.   |
 | `ah_operator_policies_codified_total`   | counter | policies  | `destination` (`behavior_file`, `spec`, `knowledge_base`)                                                 | Policies codified from operator interviews, by destination. |
 
+**Away hours** (hub; daemon without a server; ☐ proposed 2026-11-25,
+[Away-Hours.md](Fleet-Balance/Away-Hours.md#metrics)):
+
+| Metric                                       | Type      | Unit          | Labels                                                                          | HELP                                                                                         |
+| -------------------------------------------- | --------- | ------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `ah_operator_away_seconds_total`             | counter   | seconds       | —                                                                               | Seconds in away windows.                                                                     |
+| `ah_fleet_away_capacity_session_hours_total` | counter   | session-hours | `resource` (`compute`, `inference`, `combined`)                                 | Sustainable session-hours the resource offered during away windows (`I_away` for inference). |
+| `ah_fleet_away_unused_session_hours_total`   | counter   | session-hours | `resource`                                                                      | Of those, session-hours no session used.                                                     |
+| `ah_fleet_away_worked_session_hours_total`   | counter   | session-hours | `origin` (`trigger_binding`, `scheduled_task`, `manager`, `remedy`, `operator`) | Session-hours run during away windows, by the origin of the session's task.                  |
+| `ah_fleet_away_unused_share`                 | gauge     | ratio         | `resource`                                                                      | Unused share over `fleet.balance.away.span`, as evaluated for `away-capacity-unused`.        |
+| `ah_fleet_away_capacity_unused`              | gauge 0/1 | —             | —                                                                               | 1 while the `away-capacity-unused` evidence holds.                                           |
+| `ah_fleet_away_spare`                        | gauge 0/1 | —             | —                                                                               | 1 while the `fleet.away_spare` condition holds.                                              |
+| `ah_fleet_away_spare_sessions`               | gauge     | sessions      | `resource`                                                                      | Spare sustainable sessions now, while the operator is away; absent while present.            |
+
+**Low backlog** (hub; ☐ proposed 2026-11-26,
+[Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)):
+
+| Metric                   | Type      | Unit  | Labels | HELP                                                                                       |
+| ------------------------ | --------- | ----- | ------ | ------------------------------------------------------------------------------------------ |
+| `ah_fleet_backlog_cover` | gauge     | ratio | `pool` | Ready work (the backlog supply) over the sessions compute and inference could run.         |
+| `ah_fleet_backlog_low`   | gauge 0/1 | —     | —      | 1 while the `fleet.backlog_low` condition holds (ready work low after a period of plenty). |
+
 **Label values.** `kind` (operator item kinds, the inbox's and the
 balance's): `question`, `turn_end`, `permission`, `login`, `approval`,
 `feedback`, `budget`, `spec_review`, `plan_review`, `initiative`,
@@ -746,21 +773,43 @@ balance's): `question`, `turn_end`, `permission`, `login`, `approval`,
 ☐ Planned, shipped as `ah-lib/observability/grafana/fleet-balance.json` for
 import. "Agent Harbor: fleet balance", a `pool` variable (default `any`):
 
-| Panel                      | Visualization  | Query (PromQL)                                                                                                                                                   | Reading                                                            |
-| -------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| Four capacities            | Time series    | `ah_fleet_balance_sessions{pool="$pool"}` by `resource`; `ah_fleet_balance_throughput_sessions{pool="$pool"}` dashed                                             | One unit, one axis; the lowest line is the throughput              |
-| Balance against throughput | Bar gauge      | `ah_fleet_balance_sessions{pool="$pool"} / on(pool) group_left ah_fleet_balance_throughput_sessions{pool="$pool"}`, max 2.5, thresholds 1 and 1.25               | The balance square's four corners as ratios; Grafana has no square |
-| Binding resource           | State timeline | `max by (resource) (ah_fleet_balance_binding{pool="$pool"})`                                                                                                     | Which resource bound, and for how long                             |
-| Operator response latency  | Time series    | `histogram_quantile(0.5, sum by (le) (rate(ah_operator_response_present_seconds_bucket[1h])))`, the same at 0.9, threshold `ah_operator_target_response_seconds` | Median and p90 present latency against the target                  |
-| Waiting on you             | Stat           | `sum(ah_operator_waiting_sessions)`, `ah_operator_oldest_wait_seconds{clock="present"}`                                                                          | The queue now                                                      |
-| Who answers                | Bar chart      | `sum by (responder) (increase(ah_operator_responses_total{exit="answered"}[1d]))`                                                                                | The share the manager absorbs; rises as policies are codified      |
-| Capacity lost by factor    | Bar chart      | `sum by (resource) (increase(ah_fleet_balance_loss_session_hours_total{pool="$pool"}[1d]))`                                                                      | Session-hours lost to each limit per day                           |
-| Attention by surface       | Time series    | `sum by (surface) (increase(ah_operator_surface_active_seconds_total[1h])) / 60`                                                                                 | Minutes per hour in each surface (the operator's own daemon only)  |
-| Input and reading          | Time series    | `sum by (mode) (increase(ah_operator_input_characters_total[1h]))`; `sum by (method) (increase(ah_operator_read_words_estimated_total[1h]))`                     | What the operator puts in and takes out (their own daemon only)    |
-| Policies codified          | Stat           | `sum by (destination) (increase(ah_operator_policies_codified_total[7d]))`                                                                                       | The remedy's output, beside the latency it should lower            |
+| Panel                      | Visualization  | Query (PromQL)                                                                                                                                                                                                                          | Reading                                                                                                                                                   |
+| -------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Four capacities            | Time series    | `ah_fleet_balance_sessions{pool="$pool"}` by `resource`; `ah_fleet_balance_throughput_sessions{pool="$pool"}` dashed                                                                                                                    | One unit, one axis; the lowest line is the throughput                                                                                                     |
+| Balance against throughput | Bar gauge      | `ah_fleet_balance_sessions{pool="$pool"} / on(pool) group_left ah_fleet_balance_throughput_sessions{pool="$pool"}`, max 2.5, thresholds 1 and 1.25                                                                                      | The fleet dialog's capacity bars against the throughput rule, as ratios                                                                                   |
+| Binding resource           | State timeline | `max by (resource) (ah_fleet_balance_binding{pool="$pool"})`                                                                                                                                                                            | Which resource bound, and for how long                                                                                                                    |
+| Operator response latency  | Time series    | `histogram_quantile(0.5, sum by (le) (rate(ah_operator_response_present_seconds_bucket[1h])))`, the same at 0.9, threshold `ah_operator_target_response_seconds`                                                                        | Median and p90 present latency against the target                                                                                                         |
+| Waiting on you             | Stat           | `sum(ah_operator_waiting_sessions)`, `ah_operator_oldest_wait_seconds{clock="present"}`                                                                                                                                                 | The queue now                                                                                                                                             |
+| Who answers                | Bar chart      | `sum by (responder) (increase(ah_operator_responses_total{exit="answered"}[1d]))`                                                                                                                                                       | The share the manager absorbs; rises as policies are codified                                                                                             |
+| Capacity lost by factor    | Bar chart      | `sum by (resource) (increase(ah_fleet_balance_loss_session_hours_total{pool="$pool"}[1d]))`                                                                                                                                             | Session-hours lost to each limit per day                                                                                                                  |
+| Attention by surface       | Time series    | `sum by (surface) (increase(ah_operator_surface_active_seconds_total[1h])) / 60`                                                                                                                                                        | Minutes per hour in each surface (the operator's own daemon only)                                                                                         |
+| Input and reading          | Time series    | `sum by (mode) (increase(ah_operator_input_characters_total[1h]))`; `sum by (method) (increase(ah_operator_read_words_estimated_total[1h]))`                                                                                            | What the operator puts in and takes out (their own daemon only)                                                                                           |
+| Policies codified          | Stat           | `sum by (destination) (increase(ah_operator_policies_codified_total[7d]))`                                                                                                                                                              | The remedy's output, beside the latency it should lower                                                                                                   |
+| Resolved without you       | Stat           | `sum(increase(ah_operator_responses_total{exit="answered",responder=~"manager\|auto_answer"}[7d])) / sum(increase(ah_operator_responses_total{exit="answered"}[7d]))`                                                                   | The share of blocked items the fleet resolved without the operator; the fleet dialog's "Resolved without you" (Fleet-Summary.md § The operator's numbers) |
+| Away hours                 | Bar chart      | `sum by (resource) (increase(ah_fleet_away_unused_session_hours_total[7d])) / sum by (resource) (increase(ah_fleet_away_capacity_session_hours_total[7d]))`; `sum by (origin) (increase(ah_fleet_away_worked_session_hours_total[7d]))` | Capacity unused while the operator was away, and what used it; falls as an away-hours policy works                                                        |
 
 The two attention panels are empty on a hub unless the operator shares their
 signals; the dashboard says so in their descriptions.
+
+**Proposed for the fleet dialog's details** (2026-11-25, to reconcile with the
+metrics collection the operator has another session implementing;
+[Fleet-Summary.md → Data sources and gaps](Fleet-Balance/Fleet-Summary.md#data-sources-and-gaps),
+G10 to G13). _Amended 2026-11-26:_ G10 proposes no metric of its own. Its
+tokens and API-rate dollars are the proxy's existing families
+([Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md)):
+`ah_llm_proxy_usage_tokens_total{agent,provider,account,model,type}` and
+`ah_llm_proxy_usage_list_price_cost_usd_total{agent,provider,account,model,source}`,
+summed by `model`. Subscription or API billing is not a label there: it
+comes from `account`, whose stored credential is either a subscription
+(OAuth or session) or an API key. How that join is exported for dashboards
+(an account info series, or the hub's join only) is the one point left to
+reconcile.
+
+| Metric                       | Type    | Unit     | Labels                                                            | Meaning                                  |
+| ---------------------------- | ------- | -------- | ----------------------------------------------------------------- | ---------------------------------------- |
+| `ah_sessions`                | gauge   | sessions | `project`, `agent`, `state` (`working`, `waiting`)                | Sessions now, per project and agent      |
+| `ah_git_commits_total`       | counter | commits  | `repository`                                                      | Commits made in the fleet's repositories |
+| `ah_git_lines_changed_total` | counter | lines    | `repository`, `language`, `change` (`added`, `edited`, `removed`) | Lines changed by those commits           |
 
 ## 6. Tests
 

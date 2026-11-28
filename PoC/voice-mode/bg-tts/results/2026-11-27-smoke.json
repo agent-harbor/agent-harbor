@@ -1,0 +1,69 @@
+{
+ "started": "2026-11-27 09:40:49 EET",
+ "stt_url": "http://gpu-server-002.home.arpa:8771",
+ "stt_model": "Systran/faster-whisper-large-v3",
+ "llm_url": "http://gpu-server-001.home.arpa:8080/v1",
+ "tts_url": "http://127.0.0.1:8773/v1",
+ "m4_load_before": {
+  "host": "m4",
+  "at": 1795765249.967,
+  "loadavg": [
+   13.47,
+   13.6,
+   16.01
+  ],
+  "ncpu": 16,
+  "memory_pressure": "normal",
+  "memory_free_pct": 52,
+  "swap_used_mb": 11886.2
+ },
+ "turns": [
+  {
+   "model": "piper-bg",
+   "question": "Има ли провален тест в тази промяна?",
+   "warm": {
+    "llm_secs": 0.402,
+    "tts_secs": 0.021
+   },
+   "user_transcript": "Има ли провален тест в тази промяна?",
+   "stt_secs": 0.754,
+   "first_audio_secs": 1.506,
+   "status": "completed",
+   "done_secs": 1.506,
+   "reply": "Не, нищо не се е провалило; всички завършени проверки са успешни или пропуснати.",
+   "reply_audio_secs": 4.865,
+   "reply_wav": "piper-bg-reply.wav",
+   "reply_heard_back": "Не, нищо не се е провалило. Всички завършени проверки са успешни или пропуснати."
+  },
+  {
+   "model": "bgtts",
+   "question": "Има ли провален тест в тази промяна?",
+   "warm": {
+    "llm_secs": 0.434,
+    "tts_secs": 0.075
+   },
+   "user_transcript": "Има ли провален тест в тази промяна?",
+   "stt_secs": 1.062,
+   "first_audio_secs": 2.499,
+   "status": "completed",
+   "done_secs": 2.5,
+   "reply": "Не, нищо не се е провалило; всички завършили проверки са успешни или пропуснати.",
+   "reply_audio_secs": 5.64,
+   "reply_wav": "bgtts-reply.wav",
+   "reply_heard_back": "Не, нищо не се е провалило. Всички завършили проверки са успешни или пропуснати."
+  }
+ ],
+ "m4_load_after": {
+  "host": "m4",
+  "at": 1795765257.395,
+  "loadavg": [
+   12.71,
+   13.44,
+   15.94
+  ],
+  "ncpu": 16,
+  "memory_pressure": "normal",
+  "memory_free_pct": 52,
+  "swap_used_mb": 11886.2
+ }
+}

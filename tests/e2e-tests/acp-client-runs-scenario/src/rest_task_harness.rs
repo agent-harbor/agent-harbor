@@ -1366,6 +1366,7 @@ impl RestTaskHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -1775,7 +1776,10 @@ impl RestTaskHarness {
             // A usage record (LRC-AREQ1) is not a scenario event.
             SessionEvent::LlmUsage { .. }
             | SessionEvent::AgentSessionReport { .. }
-            | SessionEvent::CostLineage { .. } => None,
+            | SessionEvent::CostLineage { .. }
+            // The published prevented-halts level (PHM-AREQ1) is derived
+            // state a surface displays, not a scenario event.
+            | SessionEvent::PreventedHalts { .. } => None,
         }
     }
 }

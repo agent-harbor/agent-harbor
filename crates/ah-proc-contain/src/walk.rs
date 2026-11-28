@@ -363,6 +363,11 @@ pub struct Guard {
     /// listing it was taken from was partial): the set is incomplete, so the
     /// tree can never be proven dead through it.
     members_lost: bool,
+    /// macOS: the descriptor of the [`crate::tree_stops::TreeStopRecord`]
+    /// each tree-wide stop is written down in before it is sent; `-1` for
+    /// none.
+    #[cfg(target_os = "macos")]
+    tree_stops: i32,
 }
 
 impl Guard {
@@ -383,7 +388,18 @@ impl Guard {
             members: Vec::with_capacity(INITIAL_MEMBERS.min(limit)),
             member_limit: limit,
             members_lost: false,
+            #[cfg(target_os = "macos")]
+            tree_stops: -1,
         })
+    }
+
+    /// macOS: write each tree-wide stop ([`Guard::send_to_tree`]) down in
+    /// `record` before sending it, for a forwarding launcher in the tree to
+    /// tell it from a stop addressed to it alone (see
+    /// [`crate::tree_stops`]). `record` must outlive every such send.
+    #[cfg(target_os = "macos")]
+    pub fn record_tree_stops_in(&mut self, record: &crate::tree_stops::TreeStopRecord) {
+        self.tree_stops = record.raw_fd();
     }
 
     /// A guard armed for the tree below `anchor` (whose start time is
@@ -620,10 +636,24 @@ impl Guard {
         }
     }
 
-    /// [`Guard::send`]: Darwin has no queued signals to mark it with.
+    /// [`Guard::send`], written down first in the record
+    /// [`Guard::record_tree_stops_in`] names, if any: Darwin has no queued
+    /// signals to mark it with. A stop that cannot be written down is sent
+    /// anyway (a launcher may then pass a second copy on, as with no
+    /// record): retiring the tree matters more.
     #[cfg(target_os = "macos")]
     pub fn send_to_tree(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
-        self.send(entry, signal)
+        self.admit(entry)?;
+        if self.tree_stops >= 0 {
+            let _ = crate::tree_stops::note_raw(self.tree_stops, entry.pid, signal);
+        }
+        // SAFETY: plain syscall, issued right after the identity check (the
+        // write in between does not touch the process).
+        if unsafe { libc::kill(entry.pid, signal) } == 0 {
+            Ok(())
+        } else {
+            Err(Refusal::Gone)
+        }
     }
 
     /// Send `signal` to `entry` if the guard admits it.
@@ -857,34 +887,6 @@ impl Guard {
 /// and a stop's `SIGKILL` escalation does not depend on the mark.
 pub const TREE_SIGNAL: usize = 0x4148_5452;
 
-/// The environment variable through which the command supervisor
-/// (`crate::command_supervisor`) tells the command it runs its own pid, on
-/// macOS. Darwin has no queued signals, so the supervisor's stop of the tree
-/// cannot carry [`TREE_SIGNAL`]; it is a plain `kill(2)` instead, whose
-/// `si_pid` the kernel fills in. Every signal the supervisor sends its tree is
-/// one of a stop sent to every member individually, so a forwarding launcher
-/// in the tree reads a `kill(2)` from this pid as tree-wide
-/// ([`tree_signal_sender`]).
-///
-/// Like the mark, it is advisory: a process that can set a launcher's
-/// environment could only make it skip a forward from one pid, which grants
-/// nothing it lacks (it could signal or ignore the command directly).
-pub const TREE_SIGNAL_SENDER_ENV: &str = "AH_TREE_SIGNAL_SENDER";
-
-/// The pid [`TREE_SIGNAL_SENDER_ENV`] names: the command supervisor this
-/// process runs under, whose every signal is tree-wide. `None` when it is
-/// unset or not a pid above 1. Read it once, before signals are handled (a
-/// signal handler cannot read the environment).
-#[must_use]
-pub fn tree_signal_sender() -> Option<libc::pid_t> {
-    parse_tree_signal_sender(std::env::var_os(TREE_SIGNAL_SENDER_ENV)?.to_str()?)
-}
-
-/// [`tree_signal_sender`] of a value.
-fn parse_tree_signal_sender(value: &str) -> Option<libc::pid_t> {
-    value.trim().parse::<libc::pid_t>().ok().filter(|pid| *pid > 1)
-}
-
 /// Whether a *forwarding launcher* — a process that waits for the command it
 /// started and passes the termination signals it receives (`SIGHUP`,
 /// `SIGINT`, `SIGTERM`) on to it — must **not** pass this one on, because the
@@ -934,16 +936,16 @@ pub fn command_received_forwarded_signal(
     }
 }
 
-/// [`command_received_forwarded_signal`] on Darwin, which reports no origin
-/// for any of these signals: a `kill(2)`, the terminal's Ctrl-C and its
-/// hangup all arrive with `si_code` 0 and `si_pid` set (to the sender, or to
-/// the process that wrote the `^C` or closed the terminal; measured on
-/// Darwin 25.5, `specs/CLI/server.md` § Signals and exit status).
-/// So the rule reads what it can:
+/// [`command_received_forwarded_signal`] on Darwin, which has no queued
+/// signals and reports no origin for any of these signals: a `kill(2)`, the
+/// terminal's Ctrl-C and its hangup all arrive with `si_code` 0, and `si_pid`
+/// names the sender only of a signal delivered at once (one that was pending
+/// reads 0, or a child's pid; `specs/CLI/server.md` § Signals and exit
+/// status). So the rule reads what it can:
 ///
-/// - a signal from `tree_sender` (the command supervisor the launcher runs
-///   under, [`tree_signal_sender`]; 0 for none) is one of a stop sent to
-///   every process of the tree, the command included;
+/// - a signal `tree_wide` — one of the stops the command supervisor the
+///   launcher runs under sent every process of the tree and wrote down first
+///   ([`crate::tree_stops::TreeStops::take`]) — reached the command too;
 /// - a `SIGINT` is read as the terminal's Ctrl-C, which reached the command
 ///   when it shares the launcher's process group (the terminal sends it to
 ///   the whole foreground group), as it almost always is;
@@ -956,15 +958,11 @@ pub fn command_received_forwarded_signal(
 #[must_use]
 pub fn darwin_command_received_forwarded_signal(
     signal: libc::c_int,
-    sender: libc::pid_t,
-    tree_sender: libc::pid_t,
+    tree_wide: bool,
     command_group: libc::pid_t,
     own_group: libc::pid_t,
 ) -> bool {
-    if tree_sender > 0 && sender == tree_sender {
-        return true;
-    }
-    signal == libc::SIGINT && command_group == own_group
+    tree_wide || (signal == libc::SIGINT && command_group == own_group)
 }
 
 /// A `siginfo_t` as a queued signal's sender fills it in

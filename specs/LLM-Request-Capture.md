@@ -166,7 +166,17 @@ The production-grade path is transparent capture:
 1. The command-trace/interpose shim runs only inside the launched agent process
    tree.
 2. The shim redirects selected outbound `connect()` calls for provider socket
-   addresses to an Agent Harbor TLS MITM listener on loopback. A connect that
+   addresses to an Agent Harbor TLS MITM listener on loopback. The provider
+   addresses are of two kinds: those the launcher resolved for each routed
+   host before the agent started (literal `IP:port` rules,
+   `AH_CMDTRACE_CONNECT_REDIRECTS`), and every address, IPv4 or IPv6, that
+   the process's own `getaddrinfo(3)` returns for a routed host while it
+   runs (host rules, `AH_CMDTRACE_CONNECT_REDIRECT_HOSTS`; the shim records
+   the answers of the lookups it interposes and never resolves anything
+   itself). A provider whose DNS hands out different addresses at different
+   times is therefore redirected at whichever address the agent was given.
+   A client that resolves without `getaddrinfo(3)` (its own DNS stub, DNS
+   over HTTPS) is covered only by the literal rules. A connect that
    matches no redirect proceeds to its own destination, except under
    `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`: then the shim refuses every TCP
    connect to a destination outside the host (not loopback, not the
@@ -286,6 +296,14 @@ close that gap:
   direct egress that bypasses the loopback listener, rather than redirecting one
   best-effort literal IP. A known-provider connection that cannot be routed through
   the MITM is refused, not allowed to leak.
+  _Status:_ the address-coverage part is in place for clients that resolve
+  through `getaddrinfo(3)`: the native shim's host rules redirect every
+  address a routed host resolves to in the agent's process, in both
+  families (step 2 above). The refusal is still opt-in
+  (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, hermetic runs only), and a
+  client with its own resolver or DNS over HTTPS reaches provider addresses
+  no literal rule names, so the guarantee is not yet a production
+  default-deny.
 - **Per-agent capture self-tests.** At session start (and periodically) each agent
   runs a capture self-test that issues a **provider-shaped request to a synthetic,
   loopback-terminated sink** — a provider hostname the interpose resolves to the
@@ -378,13 +396,15 @@ as it did before capture was on by default.
 The two platforms tell these cases apart differently. Linux reports where a
 signal came from (`si_code`): the kernel's Ctrl-C, a `kill(2)`, or a queued
 signal marked as the supervisor's. It kills the child with the parent-death
-signal (`PR_SET_PDEATHSIG`). Darwin reports only the sender's pid, so on macOS
-a `SIGINT` is read as the terminal's Ctrl-C, which a child in the launcher's
-process group already received. A `SIGTERM` or `SIGHUP` is passed on unless
-it came from the supervisor the launcher runs under, which the supervisor
-names in `AH_TREE_SIGNAL_SENDER`. Each launcher reads that variable for
-itself, and the agent does not inherit it. macOS has no parent-death signal,
-so a watchdog process forked from the launcher watches both the launcher and
+signal (`PR_SET_PDEATHSIG`). Darwin reports at most the sender's pid, and not
+even that for a signal that was pending, so on macOS a `SIGINT` is read as the
+terminal's Ctrl-C, which a child in the launcher's process group already
+received. A `SIGTERM` or `SIGHUP` is passed on unless
+the supervisor the launcher runs under wrote it down for that launcher before
+sending it to the whole tree, in the record it names in `AH_TREE_STOP_RECORD`
+([CLI/server.md § Signals and exit status](CLI/server.md#signals-and-exit-status)).
+Each launcher reads that variable for itself, and the agent does not inherit
+it. macOS has no parent-death signal, so a watchdog process forked from the launcher watches both the launcher and
 the child with `kqueue` and kills the child if the launcher exits first.
 For the same reason the command-trace shim that the wrapper loads into the agent
 does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
@@ -1200,6 +1220,13 @@ Useful developer overrides:
 - `AH_REQUEST_CAPTURE_ORIGINS` supplies comma-separated `IP:PORT` connect
   origins when DNS auto-discovery is not sufficient.
 - `AH_LLM_API_PROXY_BIN` / `LLM_API_PROXY` select the `llm-api-proxy` binary.
+- `AH_LLM_API_PROXY_WORKER_THREADS` sets the proxy's runtime worker count (a
+  positive integer). `raw-tls-mitm-launch` runs two workers by default: it
+  serves one session, and a host runs one per session, so a worker per CPU in
+  each was mostly parked threads ([Auto-Daemonization.md § Work that runs once
+  per host](Auto-Daemonization.md#work-that-runs-once-per-host), R7). The
+  long-lived `proxy` and `serve-remote` keep a worker per CPU. The variable is
+  the fallback that restores more workers without a new build.
 - `AH_NODE_CONNECT_SHIM_PATH` selects the Node connect-redirection shim for
   agents that need host-level Node interception instead of native preload.
 

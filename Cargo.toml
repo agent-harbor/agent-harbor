@@ -85,6 +85,8 @@ members = [
   # The cache algebra backend contract, reference backends, artifact records
   # and conformance suite (Named Starting Points, NSP2)
   "crates/ah-cache-algebra",
+  # Claude Code for web cloud-session API client and state mapping (CLD-M2)
+  "crates/ah-claude-cloud",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-cloud-adapter-noop",
@@ -104,6 +106,7 @@ members = [
   "crates/ah-command-trace-server",
   "crates/ah-command-trace-shim",
   "crates/ah-command-trace-shim-static",
+  "crates/ah-composer-complete",
   # "crates/ah-agent-claude", # Temporarily disabled
   # "crates/ah-agent-codex", # Temporarily disabled
   "crates/ah-config-types",
@@ -154,6 +157,10 @@ members = [
   "crates/ah-extensions",
   # CFG7: shared file-reference resolver (ah-db:// virtual files + ah-lib:// assets)
   "crates/ah-file-ref",
+  # The fleet balance model (specs/Fleet-Balance/Balance-Model.md, FBAL-M1):
+  # pure computation of the snapshot from verdicts and measurements; no I/O,
+  # no async runtime, the clock injected.
+  "crates/ah-fleet-balance",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
@@ -177,11 +184,17 @@ members = [
   # History adapters for communication tools (Sensitive Data Sources SDS9)
   "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
+  # Load harness for the hub's hot paths (REST-Service/API.md HPA-AREQ3)
+  "crates/ah-hub-loadgen",
+  "crates/ah-hub-metrics",
   "crates/ah-identifiers",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
   "crates/ah-inbox",
+  # The intents resolver (specs/Intents.md): agent-harbor:// intents parsed
+  # and decided by origin, for the URL handler, ah open, the TUI and the server.
+  "crates/ah-intents",
   "crates/ah-ipc",
   # TPWI M24: `browser_iwa_operator_private` — the Signed Web Bundle format, the
   # `isolated-app://` origin derived from the signing key, content-addressed
@@ -351,10 +364,13 @@ members = [
   # SDS14: capture-cost benchmark of the three screen-activity pipelines
   # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
   "crates/ah-screen-capture-bench",
+  # The one prompt that reads a secret: no echo on a terminal, echo restored
+  # on every exit path including Ctrl-C (CRED-AREQ11, specs/Credential-Automation.md).
+  "crates/ah-secret-prompt",
   "crates/ah-semantic-index",
   "crates/ah-server",
+  "crates/ah-session-subset",
   "crates/ah-session-supervision",
-  "crates/ah-session-view",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
   "crates/ah-spend-gate",
@@ -392,6 +408,9 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # ELF/Mach-O image inspection shared by `ah branch exec` and the
+  # AgentHarborFS interpose shim (which images a bound process may start)
+  "crates/ah-unix-image",
   "crates/ah-user-presence",
   # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault",
@@ -399,6 +418,9 @@ members = [
   "crates/ah-vault-crypto",
   # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-sync-client",
+  # VCS activity metrics: per-author commits and lines from the repository
+  # state fetcher's mirrors (VCS-Activity-Metrics.md, VAM-M1)
+  "crates/ah-vcs-activity",
   "crates/ah-vm",
   # VM-powered Computer Use: RFB/VNC client (framebuffer capture + input)
   "crates/ah-vm-computer-use",
@@ -570,6 +592,7 @@ ah-bot-manager = { path = "./crates/ah-bot-manager" }
 ah-breakage-report = { path = "./crates/ah-breakage-report" }
 ah-browser-detect = { path = "./crates/ah-browser-detect" }
 ah-cache-algebra = { path = "./crates/ah-cache-algebra" }
+ah-claude-cloud = { path = "./crates/ah-claude-cloud" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
@@ -586,6 +609,7 @@ ah-command-trace-shim = { path = "./crates/ah-command-trace-shim" }
 ah-command-trace-shim-static = { path = "./crates/ah-command-trace-shim-static" }
 # ah-agent-claude = { path = "./ crates/ah-agent-claude" } # Temporarily disable
 # ah-agent-codex = { path = "./ crates/ah-agent-codex" } # Temporarily disable
+ah-composer-complete = { path = "./crates/ah-composer-complete" }
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-container-runtime = { path = "./crates/ah-container-runtime" }
@@ -612,6 +636,7 @@ ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }
 ah-extras = { package = "ah-extensions", path = "./crates/ah-extensions" }
 ah-file-ref = { path = "./crates/ah-file-ref" }
+ah-fleet-balance = { path = "./crates/ah-fleet-balance" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
@@ -628,10 +653,12 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
+ah-hub-metrics = { path = "./crates/ah-hub-metrics" }
 ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-inbox = { path = "./crates/ah-inbox" }
+ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
@@ -704,10 +731,11 @@ ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-screen-archive = { path = "./crates/ah-screen-archive" }
+ah-secret-prompt = { path = "./crates/ah-secret-prompt" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
+ah-session-subset = { path = "./crates/ah-session-subset" }
 ah-session-supervision = { path = "./crates/ah-session-supervision" }
-ah-session-view = { path = "./crates/ah-session-view" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-spend-gate = { path = "./crates/ah-spend-gate" }
@@ -726,10 +754,12 @@ ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
+ah-unix-image = { path = "./crates/ah-unix-image" }
 ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
 ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
+ah-vcs-activity = { path = "./crates/ah-vcs-activity" }
 ah-vm = { path = "./crates/ah-vm" }
 ah-vm-computer-use = { path = "./crates/ah-vm-computer-use" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
@@ -1248,7 +1278,7 @@ panic = "abort"
 # The release configuration without the release build's link-time cost, for
 # tests that must judge what a RELEASE build of a crate contains (WA3's
 # `test_preparation_abort_points_absent_from_release_builds` scans a program
-# linking `ah-session-view` for the test-only abort points). It inherits every
+# linking `ah-session-subset` for the test-only abort points). It inherits every
 # setting that decides what is compiled in — `debug-assertions = false` (the
 # `cfg(debug_assertions)` the abort points are gated on), `opt-level = 3`,
 # `panic = "abort"`, no overflow checks — and changes only how the code is

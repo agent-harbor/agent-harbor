@@ -746,10 +746,9 @@ impl RemoteStatus {
 /// Labels are `agent`, `account` and `cause` only; the model enters through
 /// the price-ratio table in [`crate::cold_cache_loss`], never as a label.
 ///
-/// Writes nothing while no cold turn has been counted: a process that has no
-/// account cache ledger (today `serve-remote`) must keep its exposition
-/// byte-identical, and `tests/admin_surface.rs` pins the exact set of families
-/// it describes.
+/// Writes nothing while no cold turn has been counted (LOSS-AREQ3: the three
+/// families are absent until the first cold turn). Why no turn was cold is
+/// what [`render_cold_cache_classes`] shows from the first scrape.
 pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
     if snapshot.is_empty() {
         return;
@@ -786,6 +785,25 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
             .series
             .iter()
             .map(|series| (labels(series), series.loss_input_token_equivalents)),
+    );
+}
+
+/// `ah_llm_proxy_cold_cache_classified_turns_total{class}`
+/// (`specs/Loss-Metrics.md` LOSS-AREQ4, milestone LSM8): every completed turn
+/// the cold-cache classifier saw, by the class it fell in. All seven classes
+/// are written from the first scrape, at 0, so a fleet with no cold turn shows
+/// which rule excluded its turns. No agent, account or session label: the
+/// class set is closed and the family has exactly seven series.
+pub fn render_cold_cache_classes(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
+    text.family(
+        "cold_cache_classified_turns_total",
+        MetricKind::Counter,
+        "Completed turns the cold-cache classifier saw, by class (cold, not_served, first_turn, \
+         new_prefix, nothing_was_warm, cache_read, no_cache_write).",
+        crate::cold_cache_loss::TURN_CLASSES
+            .iter()
+            .zip(snapshot.classified)
+            .map(|(class, count)| (vec![("class", (*class).to_string())], count as f64)),
     );
 }
 
@@ -1331,6 +1349,7 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
     render_cold_cache_loss(&mut text, &status.cold_cache_loss);
+    render_cold_cache_classes(&mut text, &status.cold_cache_loss);
     super::usage_metrics::render_usage(&mut text, &status.usage);
     render_selection_counters(&mut text, &status.selection);
 

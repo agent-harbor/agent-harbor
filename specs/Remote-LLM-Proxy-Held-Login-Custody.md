@@ -313,6 +313,49 @@ A separate `AH_HOME` for the proxy's store, enrolled as a device of its own
 (the interim layout of the first fleet deployment), is not required, and it
 remains valid: it is a proxy store of its own device like any other.
 
+### The store's passphrase
+
+Serves: CRED-AREQ13
+([Credential-Automation.md § Stores run by a service account](Credential-Automation.md#stores-run-by-a-service-account)).
+
+The proxy's store belongs to the proxy's system user, not to the operator, and
+the operator must not have to type a passphrase to add an account to it:
+`mint`, `add`, `import`, `push` and `sync` run against the store unlock its
+vault without a prompt. The deployment provides this as it does for every other
+vault device of the fleet:
+
+- **A passphrase of the store's own.** It is random, generated for this store
+  alone, and protects this store only. It is not the operator's passphrase and
+  no other device shares it, so a leak of one device's passphrase opens no
+  other device's wrapping, and changing one never forces changing another.
+- **Handed over as a file.** The deployment keeps it as a secret that is
+  decrypted on the proxy host into a file owned by the store's user and readable
+  by nobody else (mode 0400), and every `ah credentials` command it runs
+  against the store gets the file's path in `AH_VAULT_PASSPHRASE_FILE` (step 1
+  of the VAULT UNLOCK ORDER,
+  [CLI/credentials.md § ah credentials unlock / lock](CLI/credentials.md#ah-credentials-unlock--lock)).
+  The environment carries the path, never the passphrase, as Q75 requires of the
+  custodian's unattended sync; that sync may read the same passphrase from the
+  file or as the systemd credential `agent-harbor.vault-passphrase`.
+- **One command for the operator.** The deployment gives the operator one
+  command that runs `ah credentials <args>` as the store's user with `HOME`,
+  `AH_HOME` and `AH_VAULT_PASSPHRASE_FILE` set for the store, and with the
+  agent CLIs a `mint` runs (`claude`) on `PATH`.
+- **Not the operator's default file.** `ah` never reads
+  `~/.local/share/agent-harbor/vault-passphrase` for this store, because
+  `AH_HOME` names it (CRED-AREQ13).
+
+A file whose passphrase does not open the store is the ordinary unlock error:
+the vault stays locked and the command says why (`mint`, `add` and `import`
+store the account and report it not sealed). A missing, unreadable or empty
+file supplies nothing and the unlock order goes on, so off a terminal nothing
+prompts and the vault stays locked. A store created or enrolled under another
+passphrase is moved onto the deployment's with `ah credentials passphrase
+change --new-passphrase-file <the secret's file>`, run as the store's user with
+the current passphrase typed at the prompt (and `AH_VAULT_PASSPHRASE_FILE`
+unset for that run, since it names the new passphrase)
+([CLI/credentials.md § ah credentials passphrase change](CLI/credentials.md#ah-credentials-passphrase-change)).
+
 ## Retiring the other copies
 
 A copy is found by the SHA-256 of its refresh token, recorded when custody

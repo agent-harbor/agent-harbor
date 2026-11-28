@@ -1894,6 +1894,7 @@ impl ViewModel {
             };
 
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
+                .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
                 .description(description.clone())
@@ -4622,6 +4623,12 @@ pub enum Msg {
 /// in it is ever read by a shell. `link` is
 /// [`ah_core::dashboard_wire::OpenTarget::joiner_link`], rebuilt from validated
 /// fields.
+///
+/// Every target this dashboard receives came through the operating system's
+/// URL handler (`ah tui open`), so the joiner is told its intent's origin is
+/// `os` (`--intent-origin os`): a `drive` grant then asks in the joiner before
+/// it steers (`specs/Intents.md` § Joining a shared session to drive it). The
+/// flag is set here, after the link was validated, never from the link.
 pub fn joiner_window_args(ah_bin: &str, link: &str) -> Vec<String> {
     [
         "new-window",
@@ -4630,6 +4637,8 @@ pub fn joiner_window_args(ah_bin: &str, link: &str) -> Vec<String> {
         ah_bin,
         "session",
         "join",
+        "--intent-origin",
+        "os",
         link,
     ]
     .iter()

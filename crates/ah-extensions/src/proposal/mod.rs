@@ -1067,6 +1067,49 @@ impl ProposalRecord {
         }
     }
 
+    /// Reject an approved proposal whose call the executor holding `claim` has
+    /// not sent, because the capability policy now denies it
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ10, "Held steps": "A
+    /// tightening applies to every step not yet run [...] before the step is
+    /// handed to whatever runs it [...] if it is `denied`, it is rejected with
+    /// the note 'denied by policy, revision N'"). The decision becomes
+    /// `rejector`'s with `note`, and the effect [`ExecutionState::NotStarted`]:
+    /// nothing was sent.
+    ///
+    /// Only the executor holding the live claim may do this, and only for a
+    /// claim it took on a call no earlier claim may have sent: the caller
+    /// keeps an effect that may have reached the receiver
+    /// [`ExecutionState::Ambiguous`] instead. Refused
+    /// ([`ExecutionClaimError::NotApproved`] or
+    /// [`ExecutionClaimError::StaleClaim`], nothing changes) otherwise.
+    pub fn reject_unsent(
+        &mut self,
+        claim: &str,
+        rejector: &Approver,
+        note: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), ExecutionClaimError> {
+        if self.status != ProposalStatus::Approved {
+            return Err(ExecutionClaimError::NotApproved {
+                id: self.id.clone(),
+                status: self.status.as_str(),
+            });
+        }
+        if self.execution_claim().is_none_or(|held| held.is_empty() || held != claim) {
+            return Err(ExecutionClaimError::StaleClaim(self.id.clone()));
+        }
+        self.decision = Some(ProposalDecision {
+            subject: rejector.subject.clone(),
+            person: rejector.person.clone(),
+            at: rfc3339(now),
+            note: Some(clean_note(note)).filter(|note| !note.is_empty()),
+            credential: None,
+        });
+        self.status = ProposalStatus::Rejected;
+        self.execution = ExecutionState::NotStarted;
+        Ok(())
+    }
+
     /// Whether the effect has a receipt to append to the artifact: it ended,
     /// either way (an ambiguous or running effect has none yet).
     pub fn receipt(&self) -> Option<&ExecutionReceipt> {
@@ -1208,7 +1251,7 @@ pub fn hold_write_gated_call(
 ) -> Result<HeldProposal, ProposalError> {
     let rule: &WriteGatedToolRule = match evaluate_connector_tool(request.policy, request.tool) {
         ConnectorToolDecision::WriteGated(rule) => rule,
-        ConnectorToolDecision::ReadOnly => {
+        ConnectorToolDecision::ReadOnly(_) => {
             return Err(ProposalError::NotWriteGated {
                 tool: request.tool.to_string(),
                 reason: "it is read-only".to_string(),
@@ -1221,10 +1264,19 @@ pub fn hold_write_gated_call(
             });
         }
     };
-    let category = RequestCategory::parse(&rule.approval_category).ok_or_else(|| {
+    // The rule's bundle is the category it routes to: for every built-in
+    // rule, the one it named before capabilities replaced
+    // `approval_category`.
+    let approval_category = rule.approval_category().ok_or_else(|| {
         ProposalError::InvalidArguments(format!(
-            "rule for '{}' has the unknown approval category '{}'",
-            rule.tool, rule.approval_category
+            "rule for '{}' names the unregistered capability '{}'",
+            rule.tool, rule.capability
+        ))
+    })?;
+    let category = RequestCategory::parse(approval_category).ok_or_else(|| {
+        ProposalError::InvalidArguments(format!(
+            "rule for '{}' has the unknown approval category '{approval_category}'",
+            rule.tool
         ))
     })?;
 
@@ -1282,7 +1334,7 @@ pub fn hold_write_gated_call(
         extension: request.extension.to_string(),
         department: request.policy.department.clone(),
         tool: rule.tool.clone(),
-        approval_category: rule.approval_category.clone(),
+        approval_category: approval_category.to_string(),
         arguments,
         amount_field: rule.amount_field.clone(),
         amount_usd,

@@ -81,25 +81,24 @@ pub fn routed() -> bool {
 /// performed in this process.
 pub async fn perform_output(op: DesktopOp) -> Result<DesktopOutput> {
     let options = crate::rest_cli::strict_local_daemon_ensure_options()?;
-    let mut stream = ah_server::ensure_daemon_running(options)
-        .await
-        .context("the Agent Harbor daemon is not reachable; no desktop input was performed")?;
     let session = std::env::var(SESSION_ENV)
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "local".to_string());
     let capability = std::env::var(CAPABILITY_ENV).unwrap_or_default();
-    let response = ah_server::rpc::client::desktop_on_stream(
-        &mut stream,
-        1,
+    // A daemon launchd did not start answers with the hand-over retry hint
+    // and asks launchd for a successor; this waits for it and sends again,
+    // without running `launchctl` here (DMI-AREQ1 decision D6), so it also
+    // works from inside an agent's sandbox.
+    let response = ah_server::launchd_start::desktop_request_with_handover(
+        &options,
+        crate::daemon::launchd_start::ensure_daemon_running,
         &session,
         &capability,
         &op,
     )
     .await
-    .map_err(|error| {
-        anyhow!("the Agent Harbor daemon did not answer the desktop request ({error}); no desktop input was performed")
-    })?;
+    .map_err(|error| anyhow!("{error:#}; no desktop input was performed"))?;
     let message = String::from_utf8_lossy(&response.message).into_owned();
     if response.ok {
         // A read's data arrives as JSON. A reply that cannot be decoded is

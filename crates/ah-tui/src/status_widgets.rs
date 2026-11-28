@@ -55,6 +55,9 @@ pub enum WidgetActionOutcome {
     LinkOpened(String),
     /// An input command, which the viewer cannot run yet.
     CommandUnavailable(String),
+    /// The widget's intent was sent to the intents layer (its URL); the
+    /// layer's answer arrives through the feed.
+    IntentSent(String),
     /// The widget is not shown, or has no action.
     Nothing,
 }
@@ -76,6 +79,11 @@ pub struct StatusWidgetHost {
     /// id (`<plugin-id>:<slot-id>`), with the session and view it named.
     opened: BTreeMap<String, (String, StatusView)>,
     link_opener: LinkOpener,
+    /// The form of each intent sent and not answered yet, by the slot
+    /// contribution id of its widget, so a refusal can name what was refused.
+    pending_intents: HashMap<String, ah_intents::Form>,
+    /// Notices for the status row, taken by [`Self::take_notices`].
+    notices: Vec<String>,
 }
 
 impl Default for StatusWidgetHost {
@@ -88,6 +96,8 @@ impl Default for StatusWidgetHost {
             told_box: None,
             opened: BTreeMap::new(),
             link_opener: Box::new(open_link_with_platform),
+            pending_intents: HashMap::new(),
+            notices: Vec::new(),
         }
     }
 }
@@ -156,6 +166,18 @@ impl StatusWidgetHost {
                 } => {
                     changed |= open_panel == Some(contribution_id.as_str());
                     self.panel_frames.insert(contribution_id, ansi);
+                }
+                StatusFeedEvent::IntentResult {
+                    contribution_id,
+                    ok,
+                    code,
+                } => {
+                    let form = self.pending_intents.remove(&contribution_id);
+                    if let Some(notice) = intent_notice(&contribution_id, form, ok, code.as_deref())
+                    {
+                        self.notices.push(notice);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -231,8 +253,30 @@ impl StatusWidgetHost {
             Some(StatusWidgetAction::Command(command)) => {
                 WidgetActionOutcome::CommandUnavailable(command)
             }
+            Some(StatusWidgetAction::Intent(url)) => {
+                // The viewer takes the action only when the URL is one of the
+                // intent forms (`specs/Intents.md` § A status row widget's
+                // `intent` action); the layer, not the viewer, decides it.
+                let (Ok(intent), Some(feed), Some(contribution_id)) = (
+                    ah_intents::parse_intent(&url),
+                    self.feed.as_ref(),
+                    slot_contribution(name),
+                ) else {
+                    return WidgetActionOutcome::Nothing;
+                };
+                feed.post_intent(&contribution_id, &url);
+                self.pending_intents.insert(contribution_id, intent.form());
+                WidgetActionOutcome::IntentSent(url)
+            }
             None => WidgetActionOutcome::Nothing,
         }
+    }
+
+    /// The notices the row should show since the last call (an intent a
+    /// widget's Extension may not send), for the viewer to announce in the
+    /// relay notice's place.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
     }
 
     /// The panel popup of `contribution_id`, opened from the widget at
@@ -294,6 +338,33 @@ impl StatusWidgetHost {
 
 /// The slot contribution id (`<plugin-id>:<slot-id>`) of a template's
 /// contributed widget name (`<plugin-id>.<widget-id>`).
+/// The notice of an intent's answer: for a refusal for a missing grant,
+/// `<plugin-id>: not allowed to <what the form does>` (INT-AREQ7); nothing
+/// for an intent that ran or another refusal, which the log records.
+fn intent_notice(
+    contribution_id: &str,
+    form: Option<ah_intents::Form>,
+    ok: bool,
+    code: Option<&str>,
+) -> Option<String> {
+    let plugin = contribution_id.split(':').next().unwrap_or(contribution_id);
+    if ok {
+        return None;
+    }
+    if code != Some("not-granted") {
+        tracing::info!(plugin, code, "status row widget: its intent was not run");
+        return None;
+    }
+    let what = match form? {
+        ah_intents::Form::OpenPage => "open that page",
+        ah_intents::Form::SessionOpenPopup => "open a session popup",
+        ah_intents::Form::AccountSwitch => "switch a session's account",
+        ah_intents::Form::InputCommandPrepare => "prepare an input command",
+        ah_intents::Form::Create => "create a task",
+    };
+    Some(format!("{plugin}: not allowed to {what}"))
+}
+
 fn slot_contribution(name: &str) -> Option<String> {
     let (plugin, widget) = name.rsplit_once('.')?;
     Some(format!("{plugin}:{widget}"))
@@ -361,6 +432,7 @@ mod tests {
                 panel: None,
                 command: (kind == "command").then(|| target.to_string()),
                 href: (kind == "link").then(|| target.to_string()),
+                url: None,
                 extra: Default::default(),
             }),
             extra: Default::default(),

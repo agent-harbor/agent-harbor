@@ -27,7 +27,11 @@ import { For, Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } 
 
 import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
 import { FleetDialog } from '../fleet-pulse/FleetDialog';
-import { FleetPulseStrip, NewConversationButton } from '../fleet-pulse/FleetPulseStrip';
+import {
+  FleetPulseStrip,
+  NewConversationButton,
+  TOP_ROW_HEIGHT,
+} from '../fleet-pulse/FleetPulseStrip';
 import { StepUpPrompt } from '../data-access/StepUpPrompt';
 import { LiveSessionCard } from '../task-feed/session/LiveSessionCard';
 import {
@@ -156,7 +160,7 @@ function Row(props: {
     <div
       // One row height for every kind (LSB-38): 32 px, whatever its trailing
       // control (a count pill, a pie, a date), unless it has a second line.
-      class={`relative flex min-h-8 w-full min-w-0 flex-col justify-center rounded-lg px-3 py-1.5 transition-colors duration-150 ${
+      class={`relative flex min-h-8 w-full min-w-0 flex-col justify-center rounded-lg px-3 py-1.5 transition-colors duration-fast ${
         props.selected
           ? ROW_SELECTED
           : props.holdsSelection
@@ -914,13 +918,20 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
         data-cards={vm.cards() ? '' : undefined}
       >
         {/* No rule under the header: the filter box's own edge ends it (one
-            boundary per separation, Design-System.md "Borders"). */}
-        <div class="space-y-2 p-inset-panel">
+            boundary per separation, Design-System.md "Borders"). The header
+            band is `--spacing-sidebar-header` tall, as the right sidebar's tab
+            bar, so both filter boxes below sit at the same height (LSB-52,
+            RSB-1). */}
+        <div class="flex h-sidebar-header flex-none px-inset-panel pt-inset-panel">
           {/* The top row (specs/Fleet-Balance/Fleet-Summary.md § WebUI
-              presentation): the fleet pulse strip, then + New at the right.
-              The row is the strip's container, so its cells follow the
-              sidebar's width. */}
-          <div class="@container/pulse flex items-stretch gap-pulse" data-testid="sidebar-top-row">
+              presentation): the fleet pulse strip's tiles, then + New at the
+              right, as tall as the band leaves (the band less its top inset,
+              `TOP_ROW_HEIGHT`). The row is the strip's container, so its
+              cells follow the sidebar's width. */}
+          <div
+            class={`@container/pulse flex ${TOP_ROW_HEIGHT} min-w-0 flex-1 items-stretch gap-pulse`}
+            data-testid="sidebar-top-row"
+          >
             <Show when={vm.fleet}>
               {fleet => (
                 <>
@@ -937,6 +948,8 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               wide={!vm.fleet}
             />
           </div>
+        </div>
+        <div class="p-inset-panel">
           <HistorySearch
             value={vm.query()}
             onChange={value => vm.setQuery(value)}
@@ -1062,7 +1075,7 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               onClick={() => vm.toggleHistory()}
             >
               <span
-                class={`text-[10px] text-secondary transition-transform duration-150 ${vm.historyOpen() ? 'rotate-90' : ''}`}
+                class={`text-[10px] text-secondary transition-transform duration-fast ${vm.historyOpen() ? 'rotate-90' : ''}`}
                 aria-hidden="true"
               >
                 ▶
@@ -1096,12 +1109,6 @@ export function WorkspaceSidebar(props: { vm: WorkspaceSidebarVM }): JSX.Element
               </Show>
             </Show>
           </section>
-
-          <Show when={vm.mocked().length > 0}>
-            <p class="px-4 pt-4 text-[10px] text-status-waiting-text" data-testid="sidebar-mocked">
-              Fixture data (the server has no route yet): {vm.mocked().join(', ')}
-            </p>
-          </Show>
         </div>
 
         <TaskProgressViewer

@@ -21,6 +21,8 @@ pub mod drop_privs_exec;
 pub mod hub_select;
 #[cfg(unix)]
 pub mod hub_selection;
+#[cfg(unix)]
+pub mod hub_status;
 // M13 — the Windows counterpart of `drop-privs-exec`: obtain a primary
 // token for the resolved user (no stored credential), load their
 // profile, and `CreateProcessAsUserW` the agent.
@@ -91,7 +93,10 @@ pub mod safety_controller;
 /// `ah server set-password`: the WebUI sign-in password (Self-Hosted-Fleet §3.9).
 pub mod maintenance;
 pub mod set_password;
+pub mod show_launcher;
 
+pub mod backup_database;
+pub mod backup_history_database;
 pub mod bootstrap_token;
 pub mod tls_internal;
 
@@ -220,6 +225,13 @@ pub enum ServerCommands {
     /// reconcile now. A config key and a data row; no unit, no privilege.
     #[command(name = "remote-tasks")]
     RemoteTasks(crate::daemon::modes::RemoteTasksArgs),
+    /// Show the resident launcher (the Background Process's window).
+    ///
+    /// For a keybinding on desktops that cannot register a global shortcut
+    /// (GNOME on Wayland), and for when `background.quick-launch-shortcuts` is
+    /// off. Fails when no Background Process is running; starts nothing.
+    #[command(name = "show-launcher")]
+    ShowLauncher(show_launcher::ShowLauncherArgs),
     /// Print whether the server is running based on the PID file.
     Status(crate::daemon::status::StatusArgs),
     /// Activate an installed Agent Harbor version and hand off a running server.
@@ -246,6 +258,16 @@ pub enum ServerCommands {
     /// (`ah login --server <url> --bootstrap-token <token>`).
     #[command(name = "bootstrap-token")]
     BootstrapToken(bootstrap_token::BootstrapTokenArgs),
+    /// Write an online, consistent copy of `daemon.sqlite` with `VACUUM
+    /// INTO`, keyed as the file is: an encrypted database's copy is encrypted
+    /// under the same daemon key (the fleet hub's snapshot unit runs it).
+    #[command(name = "backup-database")]
+    BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// Write an online, consistent copy of a hub's `history.sqlite` with
+    /// `VACUUM INTO`, encrypted under the same history key, derived from the
+    /// master key file given with `--key-file` (read only; never printed).
+    #[command(name = "backup-history-database")]
+    BackupHistoryDatabase(backup_history_database::BackupHistoryDatabaseArgs),
     /// Create or renew the hub's internal TLS root CA and server certificate
     /// (`tls_mode = "internal-ca"`) and print the root's SHA-256 SPKI
     /// fingerprint, the `_fp_` suffix of the bootstrap token.
@@ -262,6 +284,21 @@ pub enum ServerCommands {
 }
 
 impl ServerArgs {
+    /// The PID file of the daemon this command runs, when that daemon is the
+    /// per-user daemon that takes in-place hand-overs (`ah server start
+    /// --no-access-point-loop` without a fleet listener). `main` runs the
+    /// in-place hand-over's startup step for it before anything else
+    /// (`ah_server::exec_handover::startup`).
+    pub fn in_place_daemon_pid_file(&self) -> Option<std::path::PathBuf> {
+        let args = match &self.command {
+            Some(ServerCommands::Start(args)) => args,
+            None => &self.access_point,
+            Some(_) => return None,
+        };
+        (args.no_access_point_loop && args.fleet_listen.is_none())
+            .then(|| crate::daemon::resolve_pid_file_path(args.pid_file.as_deref()))
+    }
+
     /// Whether this is the per-user startup service: `ah server start
     /// --at-startup`, or the flat form with the same flag.
     pub fn is_startup_service(&self) -> bool {
@@ -309,6 +346,7 @@ impl ServerArgs {
             Some(ServerCommands::Install(args)) => args.run().await,
             Some(ServerCommands::Autostart(args)) => args.run(config, json).await,
             Some(ServerCommands::RemoteTasks(args)) => args.run(config, json).await,
+            Some(ServerCommands::ShowLauncher(args)) => args.run().await,
             Some(ServerCommands::Status(args)) => args.run(json).await,
             Some(ServerCommands::ActivateInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
@@ -317,6 +355,8 @@ impl ServerArgs {
             Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
+            Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
@@ -336,12 +376,47 @@ impl ServerArgs {
 /// trace and exits 0, which its supervisor does not restart
 /// (`crate::daemon::runtime::startup_service_should_exit`).
 async fn run_server_start(
-    args: AccessPointArgs,
+    mut args: AccessPointArgs,
     config: &crate::config::ConfigResult,
 ) -> Result<()> {
-    if let Some(message) =
-        crate::daemon::runtime::startup_service_should_exit(args.at_startup, &config.resolved_json)
+    // The server's heap bound (`ah_rest_server::allocator`): set before the
+    // server's own blocking threads start allocating.
+    ah_rest_server::allocator::bound_malloc_arenas();
+    // A start an `ah` command asked launchd for (DMI-AREQ1 decision D6,
+    // `crate::daemon::launchd_start`): it runs whatever the run-at-startup
+    // setting says, and a hand-over takes over the daemon the request names
+    // through the hot-upgrade successor path. Only the startup service reads
+    // requests; launchd starts nothing else.
+    let launchd_request = if args.at_startup {
+        crate::daemon::launchd_start::take_launchd_request(&crate::daemon::resolve_pid_file_path(
+            args.pid_file.as_deref(),
+        ))
+    } else {
+        None
+    };
+    if let Some(request) = &launchd_request {
+        let pid_file = crate::daemon::resolve_pid_file_path(args.pid_file.as_deref());
+        if let Some(predecessor) =
+            crate::daemon::launchd_start::predecessor_to_take_over(&pid_file, request)
+        {
+            tracing::info!(
+                predecessor,
+                "launchd started this daemon to take over from one started outside launchd"
+            );
+            args.upgrade_from = Some(pid_file);
+        }
+    }
+    // An image started by an in-place exec (the new build, or the previous
+    // one after a failed hand-over) continues the daemon that was running:
+    // whatever started that one decided already.
+    let exit_message = if launchd_request.is_some()
+        || crate::daemon::exec_in_place::started_by_exec()
     {
+        None
+    } else {
+        crate::daemon::runtime::startup_service_should_exit(args.at_startup, &config.resolved_json)
+    };
+    if let Some(message) = exit_message {
         use std::io::Write as _;
         tracing::info!(message, "startup service exiting");
         // The supervisor's journal is where the user looks; a write that

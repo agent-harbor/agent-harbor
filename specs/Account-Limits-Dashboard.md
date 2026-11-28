@@ -527,7 +527,7 @@ What exists today, verified on `agents` @ `c7326da697`:
     (`DefaultServerDependencies::build` in `dependencies.rs`). AL7 replaced
     it with the registry-backed provider, closing
     `issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org`.
-  - The WebUI Credentials page (`webui/app/src/routes/portal/credentials.tsx`,
+  - The WebUI Credentials page (`webui/app/src/pages/credentials/`,
     `CredentialsManager.tsx`, `webui/shared/src/viewmodel/credentials-vm.ts`)
     shows urgency, expiry and last refresh. Its "reset" is the M11
     _use-a-reset_ action, not a window reset time.
@@ -3330,7 +3330,7 @@ the device daemon that holds the account. Two of its gates delay it: the
 newest reading must be at least `auto-refresh-after` (15 minutes) old, and
 each path is called again only `auto-refresh-after` after its last attempt.
 Neither surface asks for anything: the WebUI page says it "never POSTs a
-refresh on its own" (`webui/app/src/routes/portal/account-limits.tsx`), and
+refresh on its own" (`webui/app/src/pages/account-limits/account-limits-page-vm.ts`), and
 the TUI's `AccountLimitsApi` has no refresh method
 (`crates/ah-tui/src/account_limits/mod.rs`). So a row can stay "no data yet"
 or stale for up to a quarter of an hour after the operator opens the page.
@@ -5383,15 +5383,17 @@ members, and its acknowledgement `accepted`. Every addition is optional on the w
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
-**Change detection for SSE.** The proxy writes observations straight into
-the daemon database from its own process (sink (a)), so the daemon cannot
-learn of them from an in-process channel alone. The SSE source therefore
-combines an in-process broadcast (for writes the daemon makes itself) with
-a watcher that, once a second while a subscriber is connected, compares
-SQLite's `PRAGMA data_version` on a connection of its own (it changes when
-another connection commits;
-<https://www.sqlite.org/pragma.html#pragma_data_version>). On Postgres the
-watcher compares a digest of the `xmin` of every row of the windows,
+**Change detection for SSE.** While a daemon runs it is the only writer of
+`daemon.sqlite` (RA-M1b of the single-instance-work plan). The proxy's passive
+recorder posts its observations to the daemon's ingest route, and
+`ah credentials usage refresh` and `verify` send theirs through the daemon, so
+every write of the account limits tables is made by the daemon through a
+notifying store and announced from an in-process broadcast; the SSE source needs
+no watcher on SQLite. Only when no daemon answers does a proxy or a command
+write the file itself (the daemon-down fallback), and nobody serves a stream
+then. On Postgres, where the hub's other processes write the tables, a watcher
+still runs while a subscriber is connected: once a second it compares a digest
+of the `xmin` of every row of the windows,
 facts and collector tables (and, AL39, the hub's device rosters and statuses) (the writing transaction's id: row counts with
 `MAX(updated_at_ms)` would miss an update stamped no later than the
 maximum, because `updated_at_ms` is the writer's clock). One watcher runs per
@@ -5402,6 +5404,35 @@ from what it last sent. It does not read "rows whose `updated_at_ms` is newer th
 last scan": a writer stamps `updated_at_ms` before it commits, so a write
 stamped before one scan and committed after it would never be newer than a
 later scan, and would be missed for good.
+
+**Serving the list from memory (Hub Hot-Path Performance R4).** Every
+foreground wrapper polls `GET /api/v1/account-limits` every 30 s, so the
+reads behind it (the registry, six tables, and each account's 30-minute burn
+samples from the observation history) are kept in memory per organization
+(`ah_rest_server::account_limits::view`), and a read issues no statement:
+it applies only the steps that depend on the clock (the devices' in-flight
+refreshes past `REFRESHING_RESTATE_MS`, the runway's lookback, the later
+evidence, the freshness). `GET /api/v1/account-limits/{account_id}` and the
+account picker read the same view. The change stream above still reads the
+store on each notification.
+
+- A write this process makes announces its organization and account, and
+  the next read waits for one rebuild, so it sees the write. The rebuild
+  re-reads the organization-wide tables, but the history only of the
+  accounts written.
+- A write seen only by the watcher (another process of a Postgres hub; on
+  SQLite there is no watcher) rebuilds the organization in the background, at most once
+  every 10 s (`EXTERNAL_REBUILD_INTERVAL`), which bounds the cost at a known
+  rate whatever the database's write traffic. Such a write shows in the list
+  within those 10 s; on the hub, which writes these tables itself (pushed
+  batches, sync, refreshes), every write announces itself.
+- The registry file is checked with one `stat` per read and read again when
+  it changed (an unreadable registry is still a `503`); the registry
+  accounts' other parts are re-read at least every 30 s.
+- The watcher's fingerprint does not cover the latest bindings (EWS10), and
+  on SQLite it is not specific to these tables
+  (`issues/2026-11-26-the-account-limits-change-fingerprints-miss-the-latest-bindings-and-on-sqlite-move-with-every-commit.org`).
+  The bindings this process writes announce themselves.
 
 `window_updated` carries `{account_id, availability, window, now_ms}` and
 `credentials_updated` `{account_id, signed_in, plan_tier, availability,
@@ -5541,6 +5572,20 @@ So, following
     long as its launch (sink (b) above). A UI credential
     (GUI token or WebUI cookie) is refused on this route: it is a human's
     read credential, not a device's.
+- The history read of one account's window,
+  `GET`/`HEAD /api/v1/account-limits/{account_id}/history`, also accepts a
+  proxy service token with the `account-limits:read` scope (the remote
+  proxy's unspent-limits-loss exporter,
+  [Loss-Metrics.md § Design](Loss-Metrics.md#loss-design), milestone LSM2b).
+  The data-auth layer authenticates the token (an active service token, else
+  `401`), checks the scope (`403` without it) and reads under the token's
+  organization, on a single-user and a multi-tenant server alike. The scope
+  opens no other route: the list, one account, the refresh `POST`s, the
+  credentials tree and the ingest refuse it, and `account-limits:write` does
+  not read. The history rows carry account ids, readings and the reporting
+  devices' ids, never an alias or a secret. A daemon that relays its account
+  limits to a hub (AL40) relays this read too, under its own hub credential,
+  as it relays every other read of the tree.
 
   The server takes `device_id` from the credential, never from the payload.
 
@@ -5919,7 +5964,8 @@ Question 22, decided by the operator on 2026-11-04 as built). Where the text abo
 
 Serves: AL-AREQ1, AL-AREQ2, AL-AREQ4.
 
-The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`,
+The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`
+(the page View and ViewModel in `webui/app/src/pages/account-limits/`),
 with nav label "Account limits". It is not a tab of the Credentials page,
 and it does not reuse `portal/usage.tsx`, which is Agent Harbor's own
 billing usage. Its parts:

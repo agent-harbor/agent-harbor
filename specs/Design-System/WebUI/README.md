@@ -63,8 +63,12 @@ fail from a screenshot (or, for behaviour, from a play-function capture).
    colour never the only signal.
 6. **Interaction states** — target sizes (≥ 24×24 px, 32 px preferred for
    primary controls), hover, active, focus-visible, disabled, selected;
-   keyboard paths; motion and `prefers-reduced-motion`.
-7. **Themes** — what must hold in dark (NeonCyan) and light (Figma).
+   keyboard paths; motion and motion-off (`ui.motion`,
+   Design-System.md § Motion). "Reduced motion" in these briefs means
+   motion off as `ui.motion` resolves it; nothing reads the media query
+   directly.
+7. **Themes** — what must hold in every theme of Themes.md THM-1 (captured in Graphite dark
+   and Figma Clean light).
 8. **Anti-patterns that fail the review** — concrete, surface-specific.
 9. **Review groups and captures** — the groups this surface belongs to
    (catalogue below), the exact stories (Storybook ids) × sizes × themes to

@@ -24,6 +24,14 @@ import {
 } from 'solid-js';
 import { buildDisabledCard } from '@agent-harbor/rest-client';
 import { ThemeList } from '~/components/common/ThemeList';
+import {
+  motionEnabled,
+  motionSetting,
+  motionSpeed,
+  setMotionSetting,
+  setMotionSpeed,
+} from '@agent-harbor/webui-shared/lib/motion';
+import { MOTION_SETTINGS, MOTION_SPEEDS } from '@agent-harbor/webui-shared/lib/motion-setting';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
 import {
   VoicePanel,
@@ -31,6 +39,7 @@ import {
 } from '@agent-harbor/webui-shared/components/task-details/VoicePanel';
 import { TelemetryBadgeSettings } from '~/components/telemetry/TelemetryBadgeSettings';
 import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
+import { CapabilityPolicySettings } from '~/components/settings/CapabilityPolicySettings';
 import type {
   ExtrasListResponse,
   ExtraDefaultsResponse,
@@ -266,11 +275,19 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
               <ExtrasDefaultEditors />
             </div>
           </Show>
+          <Show when={activeTab() === 'capability-policy'}>
+            <CapabilityPolicySettings />
+          </Show>
           <Show when={activeTab() === 'telemetry'}>
-            <TelemetryHealthSettings />
+            <TelemetryHealthSettings client={props.vm.services.telemetryHealth} />
           </Show>
           <Show when={activeTab() === 'badge'}>
-            <TelemetryBadgeSettings />
+            <TelemetryBadgeSettings
+              client={props.vm.services.telemetryBadge}
+              {...(props.vm.services.clipboard !== undefined
+                ? { clipboard: props.vm.services.clipboard }
+                : {})}
+            />
           </Show>
         </div>
       </div>
@@ -936,6 +953,50 @@ function GeneralSettings() {
             data-testid="settings-theme-list"
           />
         </section>
+        <SettingRow
+          label="Motion"
+          description="Animations and smooth scrolling. System follows the OS's reduced-motion setting."
+        >
+          <div class="segmented" role="radiogroup" aria-label="Motion">
+            <For each={MOTION_SETTINGS}>
+              {choice => (
+                <button
+                  type="button"
+                  class="segmented-item"
+                  role="radio"
+                  aria-checked={motionSetting() === choice.id}
+                  data-testid={`settings-motion-${choice.id}`}
+                  onClick={() => setMotionSetting(choice.id)}
+                >
+                  {choice.label}
+                </button>
+              )}
+            </For>
+          </div>
+        </SettingRow>
+        <SettingRow
+          label="Motion speed"
+          description="How long every animation takes. No effect while motion is off."
+        >
+          <div class="segmented" role="radiogroup" aria-label="Motion speed">
+            <For each={MOTION_SPEEDS}>
+              {speed => (
+                <button
+                  type="button"
+                  class="segmented-item"
+                  role="radio"
+                  aria-checked={motionSpeed() === speed.id}
+                  aria-disabled={!motionEnabled()}
+                  title={`${speed.label}: ×${speed.factor}`}
+                  data-testid={`settings-motion-speed-${speed.id}`}
+                  onClick={() => motionEnabled() && setMotionSpeed(speed.id)}
+                >
+                  {speed.label}
+                </button>
+              )}
+            </For>
+          </div>
+        </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
           <select>
             <option>VS Code</option>
@@ -1057,7 +1118,7 @@ function ActiveAgentsSettings() {
         <For each={agents}>
           {agent => (
             <div
-              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-200`}
+              class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4 transition-all duration-base`}
             >
               <div>
                 <p class="text-sm font-medium text-heading">{agent.name}</p>
@@ -1094,8 +1155,10 @@ function ExtrasSettings() {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
-  const installedSet = createMemo(() => new Set(extras()?.installed ?? []));
-  const clampedSet = createMemo(() => new Set(extras()?.clamped ?? []));
+  /** The list, or nothing while the read failed (a failed resource throws when read). */
+  const list = () => (extras.error ? undefined : extras());
+  const installedSet = createMemo(() => new Set(list()?.installed ?? []));
+  const clampedSet = createMemo(() => new Set(list()?.clamped ?? []));
 
   const handleAdd = async (event: Event) => {
     event.preventDefault();
@@ -1166,43 +1229,62 @@ function ExtrasSettings() {
       </form>
 
       <Show when={!extras.loading} fallback={<p class="text-sm text-secondary">Loading Extras…</p>}>
-        <div class="space-y-3">
-          <Show
-            when={(extras()?.default.length ?? 0) > 0}
-            fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
-          >
-            <For each={extras()?.default ?? []}>
-              {name => (
-                <div
-                  class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
-                >
-                  <div class="flex items-center gap-2">
-                    <p class="text-sm font-medium text-heading">{name}</p>
-                    <Show when={installedSet().has(name)}>
-                      <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
-                        installed
-                      </span>
-                    </Show>
-                    <Show when={clampedSet().has(name)}>
-                      <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
-                        clamped
-                      </span>
-                    </Show>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busy()}
-                    onClick={() => void handleRemove(name)}
-                    aria-label={`Remove ${name}`}
-                    class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
+        <Show
+          when={!extras.error}
+          fallback={
+            <div
+              role="alert"
+              class="flex items-center gap-3 text-sm text-status-error-text"
+              data-testid="extras-list-error"
+            >
+              <span>
+                The Extras could not be read:{' '}
+                {extras.error instanceof Error ? extras.error.message : String(extras.error)}
+              </span>
+              <button type="button" class="btn btn-secondary btn-sm" onClick={() => void refetch()}>
+                Retry
+              </button>
+            </div>
+          }
+        >
+          <div class="space-y-3">
+            <Show
+              when={(list()?.default.length ?? 0) > 0}
+              fallback={<p class="text-sm text-secondary">No default Extras configured.</p>}
+            >
+              <For each={list()?.default ?? []}>
+                {name => (
+                  <div
+                    class={`flex items-center justify-between rounded-lg border ${SESSION_CARD_SURFACE} p-4`}
                   >
-                    Remove
-                  </button>
-                </div>
-              )}
-            </For>
-          </Show>
-        </div>
+                    <div class="flex items-center gap-2">
+                      <p class="text-sm font-medium text-heading">{name}</p>
+                      <Show when={installedSet().has(name)}>
+                        <span class="rounded-full bg-brand/20 px-2 py-0.5 text-xs text-brand">
+                          installed
+                        </span>
+                      </Show>
+                      <Show when={clampedSet().has(name)}>
+                        <span class="rounded-full bg-danger/20 px-2 py-0.5 text-xs text-danger">
+                          clamped
+                        </span>
+                      </Show>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy()}
+                      onClick={() => void handleRemove(name)}
+                      aria-label={`Remove ${name}`}
+                      class="rounded-lg border border-bdr px-3 py-1.5 text-sm text-secondary transition-colors hover:border-danger/50 hover:text-danger disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </div>
+        </Show>
       </Show>
     </div>
   );

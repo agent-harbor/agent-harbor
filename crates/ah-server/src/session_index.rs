@@ -44,6 +44,16 @@ pub struct RemoteSessionEntry {
     /// sessions it does not know yet. Kept when a later change leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// The front-end the session was started from (FES-AREQ10), from the
+    /// feed's frames and the session list alike; `unknown` from a server
+    /// that predates it.
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    /// The machine the session runs on (its `workspace.host`), from the
+    /// feed's frames and the session list alike, when its server knows it.
+    /// Kept when a later change leaves it out, like `executor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl RemoteSessionEntry {
@@ -59,6 +69,8 @@ impl RemoteSessionEntry {
             updated_at: event.updated_at,
             ended_at: event.ended_at,
             executor: event.executor.clone(),
+            origin_front_end: event.origin_front_end.clone(),
+            host: event.host.clone(),
         }
     }
 
@@ -78,6 +90,8 @@ impl RemoteSessionEntry {
             updated_at: Some(session.updated_at),
             ended_at: session.ended_at,
             executor: None,
+            origin_front_end: session.origin_front_end.clone(),
+            host: session.workspace.host.clone(),
         }
     }
 }
@@ -244,6 +258,7 @@ impl RemoteSessionIndex {
                     // A session does not lose its executor because a frame
                     // (a removal's last state, an older server) omits it.
                     entry.executor = entry.executor.or_else(|| existing.executor.clone());
+                    entry.host = entry.host.or_else(|| existing.host.clone());
                 }
                 state.entries.insert(key, entry.clone());
                 Some(IndexChange::Upserted {
@@ -282,6 +297,9 @@ impl RemoteSessionIndex {
                 let key = (server.to_string(), entry.session_id.clone());
                 // The session list does not carry the executor: keep the one
                 // the feed (or an earlier lookup) already named.
+                if entry.host.is_none() {
+                    entry.host = state.entries.get(&key).and_then(|e| e.host.clone());
+                }
                 if entry.executor.is_none() {
                     entry.executor = state.entries.get(&key).and_then(|e| e.executor.clone());
                 }
@@ -365,6 +383,8 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: None,
+            origin_front_end: Default::default(),
+            host: None,
             at: Utc::now(),
         }
     }
@@ -380,6 +400,8 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: None,
+            origin_front_end: Default::default(),
+            host: None,
         }
     }
 
@@ -418,6 +440,53 @@ mod tests {
             index.get("s-1").and_then(|e| e.executor).as_deref(),
             Some("exec-a")
         );
+    }
+
+    /// Hub Hot-Path Performance L9: a session placed after it was created
+    /// is published as `session_status_changed` with its status unchanged
+    /// and the new executor. It is an upsert of the one entry: the status
+    /// does not move, nothing the entry knew is lost, and the executor is
+    /// the new one.
+    #[test]
+    fn an_executor_only_change_upserts_the_entry_without_a_status_change() {
+        let index = RemoteSessionIndex::new();
+        let mut running = event(
+            SessionLifecycleKind::SessionCreated,
+            "s-1",
+            SessionStatus::Running,
+        );
+        running.repo = Some("repo-a".to_string());
+        running.created_at = Some(Utc::now());
+        index.apply("hub", &running);
+        let before = index.get("s-1").expect("listed");
+        let mut changes = index.subscribe();
+
+        let mut placed = running.clone();
+        placed.kind = SessionLifecycleKind::SessionStatusChanged;
+        placed.previous_status = Some(SessionStatus::Running);
+        placed.agent = None;
+        placed.repo = None;
+        placed.created_at = None;
+        placed.executor = Some("exec-a".to_string());
+        index.apply("hub", &placed);
+
+        assert_eq!(index.sessions().len(), 1, "one entry, not a second");
+        let after = index.get("s-1").expect("listed");
+        assert_eq!(after.status, SessionStatus::Running, "no status regression");
+        assert_eq!(after.executor.as_deref(), Some("exec-a"));
+        assert_eq!(
+            (after.agent, after.repo, after.created_at),
+            (before.agent, before.repo, before.created_at),
+            "what the frame omits is kept"
+        );
+        match changes.try_recv().expect("one change") {
+            IndexChange::Upserted { entry, .. } => {
+                assert_eq!(entry.status, SessionStatus::Running);
+                assert_eq!(entry.executor.as_deref(), Some("exec-a"));
+            }
+            other => panic!("an upsert, not {other:?}"),
+        }
+        assert!(changes.try_recv().is_err(), "and only one");
     }
 
     #[test]

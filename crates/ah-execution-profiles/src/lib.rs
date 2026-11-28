@@ -45,6 +45,7 @@ pub mod admission;
 pub mod binding;
 pub mod catalog;
 pub mod contract;
+pub mod contraction_offer;
 pub mod db;
 pub mod merge;
 pub mod narrow;

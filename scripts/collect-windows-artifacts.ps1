@@ -1,12 +1,15 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Collect the electron-builder Windows installers (.exe NSIS + .msi) into dist/.
+# Collect the electron-builder Windows installers (.msi) into dist/. The MSI is
+# the only Windows installer (specs/Packaging.md, Windows Packaging); no NSIS
+# "* Setup *.exe" is built, and one left in a release directory is not
+# collected.
 # Runs after the build/sign steps, outside the reproducible env, so it is a
 # standalone PowerShell script rather than a just target.
 #
 # Only the installers at the top level of electron-app/release/<version>/ are
-# collected: "*.msi" and "* Setup *.exe". That directory also holds the
+# collected: "*.msi". That directory also holds the
 # unpacked apps (win-unpacked/, win-arm64-unpacked/), whose internal .exe files
 # a recursive copy once published as loose release assets
 # (issues/2026-11-12-the-windows-release-uploads-every-exe-under-the-electron-release-directory-including-unpacked-app-internals.org).
@@ -28,18 +31,17 @@ if (-not (Test-Path $releaseDir)) {
   throw "Release directory not found: $releaseDir"
 }
 
-# electron-builder names the MSI "<productName> <version>[ <arch>].msi" and the
-# NSIS installer "<productName> Setup <version>.exe": electron-builder.yml sets
-# no artifactName for either.
+# electron-builder names the MSI "<productName> <version>[ <arch>].msi":
+# electron-builder.yml sets no artifactName.
 function Test-WindowsInstallerName {
   param([string] $Name)
-  ($Name -like "*.msi") -or ($Name -like "* Setup *.exe")
+  $Name -like "*.msi"
 }
 
 $installers = @(Get-ChildItem -LiteralPath $releaseDir -File |
     Where-Object { Test-WindowsInstallerName $_.Name })
 if ($installers.Count -eq 0) {
-  throw "No installer (*.msi or '* Setup *.exe') at the top level of $releaseDir"
+  throw "No installer (*.msi) at the top level of $releaseDir"
 }
 $installers | Copy-Item -Destination dist -Force
 

@@ -1,0 +1,58 @@
+#+TITLE: `ah session rewind`, `ah session transcript` and `ah manager assign` are specced and the Manager's prompts named them, but the binary has none of them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ manager-act (origin/agents)
+  :area: `crates/ah-cli/src/session_cmd.rs` (`SessionCommands`), `crates/ah-cli/src/manager.rs` (`ManagerCommands`), `ah-lib/agents/**`
+  :END:
+
+* Observed
+
+  The Manager's prompts told it to run three commands that `ah --help` does not list;
+  each would answer `unrecognized subcommand`:
+
+  - `ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>]`
+    (`FM-AREQ31`, `specs/CLI/session.md` § ah session rewind, `specs/Manager-Agent.md`
+    § Premise-Invalidation Halt and Session Rewind).
+  - `ah session transcript <SESSION_ID>` (`specs/CLI/session.md` § ah session transcript;
+    `specs/Manager-Agent.md` § Reading structured status, and the conversation kickoff).
+  - `ah manager assign <SESSION_ID> --role <fleet|campaign>` (`specs/CLI/manager.md`
+    § ah manager assign / list / retire, marked "Proposed"). `ah manager` has `run`,
+    `status`, `join` and the channel and room groups only.
+
+  `ah session status` (same spec section) is not built either.
+
+* What was done
+
+  The prompts (`Manager-Agent.md`, `manager/Conversation-Kickoff.md`,
+  `manager/Heartbeat-Decision.md`, `manager/Executive-Trajectory-Review.md`,
+  `ah-lib/roles/default-autonomy.md`) now name only commands that exist:
+  `ah session logs` for the transcript, `ah session stop` / `ah session prompt` for a halt
+  or a redirect, and no `ah manager assign`. The regression test
+  `crates/ah-cli/tests/manager_prompt_commands.rs` checks every `ah ...` invocation in those
+  files against the real clap tree, so the prompts cannot name a command the binary lacks.
+  No command was added: the spec requires them, and adding a command is a product decision.
+
+* To decide
+
+  Build the three commands as specified (then restore the rewind and transcript wording in
+  the prompts, keeping the test green), or amend the specs to the commands the Manager
+  actually uses. A rewind has no equivalent today: `ah session stop` discards nothing and
+  `ah session branch` forks from a snapshot but does not roll the session back.
+
+* Open risk: the replacement commands may not be reachable from a Manager session
+
+  Read from the code, not run from a Manager session. A Manager-spawned session has
+  =AH_SESSION_TOKEN= and =AH_DAEMON_SESSION_URL= only (see
+  =issues/2026-11-24-a-manager-session-cannot-start-a-worker-and-no-spec-says-how.org=).
+  =ah session list/logs/stop/prompt= resolve their server through =RestTargetArgs=
+  (=--api-base-url=, =AH_REMOTE_SERVER=, =AH_REST_BASE_URL=, else the local daemon) and
+  their credential from the API-key and bearer variables; none of them reads
+  =AH_SESSION_TOKEN=. =ah agent status= uses =--server= (default =http://localhost:3001=)
+  with no credential. The session listener refuses a session token on
+  =GET /api/v1/sessions= (=data_endpoint_auth.rs=). So the commands the prompts now name exist
+  but may be refused or unreachable from inside a Manager session. =Manager-Agent.md= says
+  so and tells the Manager to report it rather than guess. Nothing here was run from a real
+  Manager session; that check is still owed.

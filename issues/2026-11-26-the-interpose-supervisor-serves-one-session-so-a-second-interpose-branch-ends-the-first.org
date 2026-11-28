@@ -1,0 +1,98 @@
+#+TITLE: The interpose supervisor serves one session, so a second interpose branch ends the first
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =origin/agents= @ =f3e1150774d= (WA3b slice 6 landed), reading =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs= and =crates/ah-fs-snapshots/src/agentharborfs.rs= (=AgentHarborFsHarness::start=)
+  :area: =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs= (=AgentHarborFsInterposeManager=: one =current= and one =pending= slot), =crates/ah-fs-snapshots/src/agentharborfs.rs= (=OwnedSupervisorMount::unmount_if_current=, the unaddressed status and unmount requests)
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (deliverable "Interpose branches can be bound (F1, A1)"; its slice-6 status names the gap)
+  :severity: high (a live interpose branch, and every process bound to it, loses its daemon when another interpose branch is created)
+  :END:
+
+* Observed
+
+  The snapshots daemon's interpose supervisor
+  (=AgentHarborFsInterposeManager=) holds one committed session
+  (=InterposeState::current=) and one candidate or retiring session
+  (=pending=). A mount request whose repository root or runtime hints differ
+  from the committed session's is a "transactional replacement": the
+  candidate starts, and once it is ready the committed session moves to
+  =pending= and is shut down (its =agentharborfs-daemon= terminated and its
+  backstore removed).
+
+  =ah branch create --fs-snapshots agentharborfs-interpose= with no
+  =AGENTHARBORFS_INTERPOSE_*_HINT= variables asks for a fresh runtime
+  directory every time (=AgentHarborFsHarness::start= creates
+  =agentharborfs-driver-*= under =$XDG_RUNTIME_DIR/agentharborfs-interpose-sessions=).
+  So the second interpose branch on the host, for the same repository or
+  another, replaces the first branch's session: the first branch's daemon,
+  its upper layer and its socket are gone while its ledger obligation and
+  its record still say it is live, and a process bound to it gets =EIO= on
+  every filesystem call.
+
+  The status and unmount requests do not name a session either
+  (=StatusAgentHarborFsInterpose= / =UnmountAgentHarborFsInterpose= carry an
+  empty payload), so a client can only ask about, or unmount, whichever
+  session is committed.
+
+* Expected
+
+  =specs/CLI/snapshot.md= § =ah branch exec=, "Branches isolated by process
+  interposition": "The binding belongs to the branch, not to the launcher.
+  The daemon keeps serving an interpose branch made by =ah branch create=
+  after =ah branch create= exits. It stops when =ah branch delete= reclaims
+  the branch." and "Any number of them may be bound to one branch at once."
+
+  =specs/AgentHarborFS/AgentHarborFS.md= § Interpose: "A branch outlives the
+  processes bound to it and is removed only when it is reclaimed; its child
+  branches stay."
+
+  Creating another branch is not reclaiming this one, so it must not end
+  this branch's session.
+
+* Fix plan (test first)
+
+  - Red test in =crates/ah-fs-snapshots-daemon/src/interpose_manager.rs=:
+    two mounts with disjoint runtime hints (two repositories, and one
+    repository twice) both stay running, each answers status addressed by
+    its socket, and unmounting one leaves the other running.
+  - Red test in =crates/ah-cli/tests/branch_exec_interpose.rs=: two
+    interpose branches of two repositories, created without runtime hints,
+    both stay enterable, and deleting one leaves the other.
+  - The supervisor keeps any number of sessions, keyed by their runtime
+    layout. A mount that matches a session's repository and hints reuses it;
+    one whose runtime root or socket aliases a live session is refused (as
+    today); any other starts a session beside the others. Nothing is
+    replaced.
+  - The status and unmount requests name the session by its socket path in
+    their (already present, so far empty) payload. An empty payload keeps
+    its meaning for older clients: status of the newest session, unmount of
+    every session (the daemon's own shutdown).
+  - The provider asks for its own session's status and unmounts only it.
+
+* Resolution (2026-11-26, WA3b slice 7)
+
+  The supervisor (=AgentHarborFsInterposeManager=) keeps any number of
+  sessions. A mount matching a running session's repository and hints
+  reuses it; one whose runtime directory or socket aliases a live session
+  is refused, as before; any other starts beside the running ones, and
+  nothing is replaced. =StatusAgentHarborFsInterpose= and
+  =UnmountAgentHarborFsInterpose= carry the session's socket path in their
+  payload (=status_of=, =unmount_session=); an empty payload keeps its old
+  meaning (the newest session; every session). The provider asks for, and
+  unmounts, only its own session by its socket.
+
+  A session ends when =ah branch delete= or =ah snapshot delete= removes
+  the last branch or snapshot it holds
+  (=release_interpose_session_if_empty=), and the supervisor then removes
+  the session's runtime directory (=InterposeRuntimePaths::reclaim_root=):
+  status, repository record and log, and the directory itself when nothing
+  of anyone else's is left in it. =specs/CLI/snapshot.md= states this in
+  "The binding belongs to the branch".
+
+  Tests: =a_second_session_leaves_the_first_running= and
+  =an_unmounted_sessions_runtime_directory_is_reclaimed=
+  (=crates/ah-fs-snapshots-daemon/src/interpose_manager.rs=, each seen red
+  first), and =f1_interpose_branches_of_two_repositories_keep_their_sessions=
+  (=crates/ah-cli/tests/branch_exec_interpose.rs=).

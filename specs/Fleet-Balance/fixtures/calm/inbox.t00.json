@@ -1,0 +1,54 @@
+{
+  "items": [
+    {
+      "id": "inbox-sim-0009",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0009",
+        "title": "Add retry to the uploader",
+        "host": "build-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 1,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:52:16Z"
+    },
+    {
+      "id": "inbox-sim-0003",
+      "kind": "ended_turn",
+      "session": {
+        "id": "sim-0003",
+        "title": "Port the parser to the new API",
+        "host": "mac-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 2,
+      "explanation": "Finished its turn",
+      "enteredAt": "2026-11-24T10:54:20Z"
+    },
+    {
+      "id": "inbox-sim-0019",
+      "kind": "blocked_question",
+      "session": {
+        "id": "sim-0019",
+        "title": "Port the parser to the new API",
+        "host": "gpu-01",
+        "agent": "claude",
+        "status": "running"
+      },
+      "priority": "normal",
+      "effectivePriority": "normal",
+      "position": 3,
+      "explanation": "Asked a question",
+      "enteredAt": "2026-11-24T10:58:09Z",
+      "question": "Which of the two approaches should I take?"
+    }
+  ],
+  "generatedAt": "2026-11-24T11:00:00Z"
+}

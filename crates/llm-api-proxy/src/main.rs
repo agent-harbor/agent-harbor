@@ -1178,12 +1178,12 @@ enum Commands {
         /// `AH_ACCOUNT_LIMITS_INGEST_URL` and `AH_ACCOUNT_LIMITS_INGEST_TOKEN`
         /// (never from the command line) and removed from the agent's
         /// environment. Requires `--account-limits-device-id` and
-        /// `--account-limits-agent`; excludes `--account-limits-database`.
+        /// `--account-limits-agent`. With `--account-limits-database` as well (a
+        /// launch on the host whose daemon answers), the observations go through
+        /// the ingest route and the database is only read, through one
+        /// read-only connection.
         /// Without the two variables nothing is recorded.
-        #[arg(
-            long = "account-limits-ingest",
-            conflicts_with = "account_limits_database"
-        )]
+        #[arg(long = "account-limits-ingest")]
         account_limits_ingest: bool,
 
         /// Collection mode for `AGENT` (`claude`, `codex` or `gemini`;
@@ -1439,6 +1439,12 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Inspect a remote proxy's cold-cache account ledger offline
+    /// (`specs/Loss-Metrics.md` LOSS-AREQ4).
+    ColdCacheLedger {
+        #[command(subcommand)]
+        action: ColdCacheLedgerAction,
+    },
     /// Serve the deterministic multi-tenant prompt-cache provider simulator
     /// (RAR1): per-credential cache partitions, `403 AccountMismatch` on
     /// inconsistent account headers, TTL expiry on a virtual clock.
@@ -1612,8 +1618,36 @@ fn remove_unparsed_shield_secrets_file(args: impl IntoIterator<Item = std::ffi::
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Runtime workers for `raw-tls-mitm-launch`, the per-session capture
+/// wrapper. A host runs one per session, tens to a hundred of them, and each
+/// relays one agent's traffic: two workers carry that, while one per CPU
+/// gave every idle session's wrapper 32+ parked threads that inflate the
+/// host's thread count for everything that walks `/proc` (AD-AREQ9, finding
+/// R7; `specs/Auto-Daemonization.md` § Work that runs once per host).
+const RAW_MITM_LAUNCH_WORKER_THREADS: usize = 2;
+
+/// Overrides the runtime's worker count (a positive integer) for every
+/// subcommand: the fallback that restores a worker per CPU on a host where
+/// [`RAW_MITM_LAUNCH_WORKER_THREADS`] proves too few, without a new build.
+const WORKER_THREADS_ENV: &str = "AH_LLM_API_PROXY_WORKER_THREADS";
+
+/// The runtime's worker count for `command`: `None` is tokio's default of
+/// one per CPU, which the long-lived `proxy` and `serve-remote` servers
+/// keep, since they serve many sessions. A `WORKER_THREADS_ENV` value that
+/// is not a positive integer is ignored, with a warning.
+fn runtime_worker_threads(command: &Commands, env_value: Option<&str>) -> Option<usize> {
+    if let Some(value) = env_value {
+        match value.trim().parse::<usize>() {
+            Ok(workers) if workers > 0 => return Some(workers),
+            _ => say_before_the_agent_starts(&format!(
+                "ignoring {WORKER_THREADS_ENV}={value:?}: not a positive integer"
+            )),
+        }
+    }
+    matches!(command, Commands::RawTlsMitmLaunch { .. }).then_some(RAW_MITM_LAUNCH_WORKER_THREADS)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -1624,10 +1658,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             error.exit();
         }
     };
+    let env_workers = std::env::var(WORKER_THREADS_ENV).ok();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    if let Some(workers) = runtime_worker_threads(&cli.command, env_workers.as_deref()) {
+        runtime.worker_threads(workers);
+    }
+    runtime.build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Kept alive until the process ends; the launches below drop it before
     // `process::exit`, which runs no destructor, so the file gets their last
     // records.
     let logging_guard = init_logging(&cli);
+    // SDS3: this proxy runs outside an agent's sandbox and opens the daemon's
+    // `daemon.sqlite` (limit observations, the account ledger, the session
+    // queue). The `ah_local_db` openers load the daemon key themselves when
+    // the file is encrypted (an existing key only: this binary does not read
+    // `[history] key-storage`); the notification store's own pool is keyed
+    // the same way through its connect hook.
+    ah_notification_routing::store::install_sqlite_connect_hook(
+        ah_local_db::daemon_db_key::key_sqlite_connect_options_or_log,
+    );
 
     match cli.command {
         Commands::Proxy {
@@ -1885,6 +1938,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop(logging_guard);
             std::process::exit(exit_code);
         }
+        Commands::ColdCacheLedger {
+            action: ColdCacheLedgerAction::Report { state_dir, json },
+        } => {
+            run_cold_cache_ledger_report(&state_dir, json)?;
+        }
         Commands::AccountCacheSimulator {
             config,
             listen,
@@ -2115,6 +2173,91 @@ fn serve_remote_key_store() -> Option<(std::sync::Arc<dyn ah_proxy_ca_custody::C
         ),
         ah_proxy_ca_custody::CustodyPlatform::current().allows_key_file_fallback(),
     ))
+}
+
+/// `cold-cache-ledger` actions.
+#[derive(Subcommand)]
+enum ColdCacheLedgerAction {
+    /// Classify every turn of the ledger as the exporter does, and print the
+    /// turns per class, the cold turns by cause and the `new_prefix` turns an
+    /// earlier turn of the same session would explain. Read only; streams the
+    /// file, so it may run beside the proxy.
+    Report {
+        /// The directory holding `cold-cache-ledger.jsonl` (for `serve-remote`,
+        /// its CA state directory).
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Print the cold-cache ledger report of `state_dir` (LOSS-AREQ4).
+fn run_cold_cache_ledger_report(
+    state_dir: &std::path::Path,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use llm_api_proxy::cold_cache_loss::{
+        CacheLifetimeTable, REPORT_LOOKBACK_TURNS, TURN_CLASSES, report_state_dir,
+    };
+    let path = state_dir;
+    let report = report_state_dir(state_dir, CacheLifetimeTable::default())
+        .map_err(|error| format!("cold-cache ledger in {}: {error:#}", state_dir.display()))?;
+    // The report is the command's output, not a log line: it is written to
+    // stdout through `std::io::Write` (specs/Logging-Guidelines.md, "A failed
+    // write to stdout or stderr is not a panic").
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    if json {
+        text = serde_json::to_string_pretty(&report)?;
+        text.push('\n');
+    } else {
+        let count = |counts: &std::collections::BTreeMap<&str, u64>, class: &str| {
+            counts.get(class).copied().unwrap_or_default()
+        };
+        writeln!(text, "state directory: {}", path.display())?;
+        if let Some(last) = report.checkpoint_last_seq {
+            writeln!(text, "checkpoint: entries up to {last}")?;
+        }
+        writeln!(
+            text,
+            "entries on disk: {}  sessions: {}",
+            report.entries, report.sessions
+        )?;
+        writeln!(text, "turns by class:")?;
+        for class in TURN_CLASSES {
+            writeln!(text, "  {class:<18} {}", count(&report.classified, class))?;
+        }
+        writeln!(text, "cold turns by cause:")?;
+        if report.cold_by_cause.is_empty() {
+            writeln!(text, "  (none)")?;
+        }
+        for (cause, totals) in &report.cold_by_cause {
+            writeln!(
+                text,
+                "  {cause:<18} {} turns, {} cache-write tokens",
+                totals.turns, totals.write_tokens
+            )?;
+        }
+        writeln!(
+            text,
+            "new_prefix turns that extend one of the {} served turns before the immediately \
+             preceding one: {} (a lower bound)",
+            REPORT_LOOKBACK_TURNS - 1,
+            report.new_prefix_with_an_earlier_match
+        )?;
+        writeln!(text, "  classified against that earlier turn instead:")?;
+        for class in TURN_CLASSES {
+            writeln!(
+                text,
+                "    {class:<16} {}",
+                count(&report.new_prefix_reclassified, class)
+            )?;
+        }
+    }
+    std::io::Write::write_all(&mut std::io::stdout().lock(), text.as_bytes())?;
+    Ok(())
 }
 
 /// `serve-remote` maintenance actions.
@@ -2787,7 +2930,7 @@ fn say_before_the_agent_starts(line: &str) {
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
 /// from outside the task that owns `server.run()`.
 struct NotificationSocketServerShutdown {
-    shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shutdown: tokio_util::sync::CancellationToken,
     client_tracker: TaskTracker,
 }
 
@@ -2911,8 +3054,8 @@ fn build_account_limit_recorder_with_env(
     Box<dyn std::error::Error>,
 > {
     use llm_api_proxy::account_limits::{
-        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, INGEST_BUFFER_CAPACITY,
-        IngestBufferSink,
+        AccountLimitRecorder, AccountLimitSink, DaemonDatabaseSink, DaemonIngestSink,
+        INGEST_BUFFER_CAPACITY, IngestBufferSink,
     };
     let invalid = |message: String| -> Box<dyn std::error::Error> {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
@@ -2933,46 +3076,63 @@ fn build_account_limit_recorder_with_env(
             ));
         }
     };
-    if args.account_limits_database.is_some() && args.account_limits_ingest {
-        return Err(invalid(
-            "--account-limits-database and --account-limits-ingest exclude each other".to_string(),
-        ));
-    }
     let agent: ah_domain_types::AgentSoftware = agent
         .parse()
         .map_err(|_| invalid(format!("unknown --account-limits-agent '{agent}'")))?;
     if device_id.trim().is_empty() {
         return Err(invalid("--account-limits-device-id is empty".to_string()));
     }
-    let sink: std::sync::Arc<dyn AccountLimitSink> = match &args.account_limits_database {
-        Some(database) => std::sync::Arc::new(DaemonDatabaseSink::new(
+    // The ingest coordinates of a launch whose daemon answered (the session
+    // listener's URL and the token), when this wrapper was given an ingest sink
+    // and they are usable.
+    let ingest = if args.account_limits_ingest {
+        let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
+        let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
+        match (url, token) {
+            (Some(url), Some(token)) => {
+                match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
+                    Ok(sink) => Some(sink),
+                    Err(error) => {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "account limits: the ingest coordinates are unusable"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                tracing::debug!(
+                    "account limits: --account-limits-ingest without the session listener's \
+                     coordinates in the environment"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sink: std::sync::Arc<dyn AccountLimitSink> = match (&args.account_limits_database, ingest) {
+        // RA-M1b S3: a launch on the host whose daemon answered. The daemon
+        // commits the observations; the proxy only reads the cached windows,
+        // through one read-only connection.
+        (Some(database), Some(ingest)) => std::sync::Arc::new(DaemonIngestSink::new(
+            ingest,
             database.clone(),
             ah_local_db::DEFAULT_TENANT_ID.to_string(),
         )),
-        None => {
-            // Sink (b): a launch whose sandbox reaches no session listener
-            // hands over no coordinates, and the session simply records
-            // nothing; the agent's launch never fails over it.
-            let url = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV);
-            let token = env(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
-            let (Some(url), Some(token)) = (url, token) else {
-                tracing::debug!(
-                    "account limits: --account-limits-ingest without the session listener's \
-                     coordinates in the environment; recording nothing"
-                );
-                return Ok(None);
-            };
-            match IngestBufferSink::new(&url, token, INGEST_BUFFER_CAPACITY) {
-                Ok(sink) => std::sync::Arc::new(sink),
-                Err(error) => {
-                    tracing::debug!(
-                        error = %format!("{error:#}"),
-                        "account limits: the ingest coordinates are unusable; recording nothing"
-                    );
-                    return Ok(None);
-                }
-            }
-        }
+        // Sink (a): the daemon database, written directly. The launch gave no
+        // ingest coordinates (no daemon answered, or an old one), or they are
+        // unusable.
+        (Some(database), None) => std::sync::Arc::new(DaemonDatabaseSink::new(
+            database.clone(),
+            ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        )),
+        // Sink (b): a launch whose sandbox reaches no session listener hands
+        // over no coordinates, and the session simply records nothing; the
+        // agent's launch never fails over it.
+        (None, Some(ingest)) => std::sync::Arc::new(ingest),
+        (None, None) => return Ok(None),
     };
     let recorder = AccountLimitRecorder::new(sink, agent, device_id.trim().to_string());
     // AL22: a wrapper on the host (sink (a)) reports breakage over the
@@ -3997,7 +4157,7 @@ async fn run_raw_tls_mitm_launch(
         }
         let event_tx = server.event_sender();
         let shutdown_handle = NotificationSocketServerShutdown {
-            shutdown_flag: server.shutdown_flag(),
+            shutdown: server.shutdown_token(),
             client_tracker: server.client_tracker(),
         };
         let join = tokio::spawn(async move {
@@ -4274,6 +4434,7 @@ async fn run_raw_tls_mitm_launch(
         Redirector::Native {
             shim_path: resolve_command_trace_shim(shim)?,
             redirect_rule: redirect_rule.clone(),
+            redirect_hosts: route_host_redirect_rules(&origins, &routes, mitm_addr).join(","),
         }
     };
     let launcher_metadata = serde_json::json!({
@@ -4461,9 +4622,10 @@ async fn run_raw_tls_mitm_launch(
     // termination signals are passed on, the agent dies with this process,
     // and the exit code is the agent's (`ah_proc_contain::forward_signals`).
     // The command supervisor's tree-wide stop, which the agent is sent too,
-    // is not passed on: on macOS the launcher names that supervisor in
-    // `AH_TREE_SIGNAL_SENDER`, which this process reads and the agent, whose
-    // own launches run under no such supervisor, does not inherit.
+    // is not passed on: on macOS the launcher names that supervisor's record
+    // of its tree-wide stops in `AH_TREE_STOP_RECORD`, which this process
+    // reads and the agent, whose own launches run under no such supervisor,
+    // does not inherit.
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
@@ -4471,10 +4633,10 @@ async fn run_raw_tls_mitm_launch(
     // notices kept until then go to the log file instead; a stop it outlives
     // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
     // The supervisor this process runs under is not the agent's: it reads
-    // the name, the agent does not inherit it (see
-    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    // the record's name, the agent does not inherit it (see
+    // `ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
+    child.env_remove(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4553,7 +4715,7 @@ async fn run_raw_tls_mitm_launch(
         }
     }
     if let Some((shutdown_handle, server_join)) = notification_server_handle {
-        shutdown_handle.shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        shutdown_handle.shutdown.cancel();
         shutdown_handle.client_tracker.close();
         if let Err(error) = tokio::time::timeout(
             RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT,
@@ -4814,7 +4976,16 @@ async fn start_native_allowlist_service()
 enum Redirector {
     Native {
         shim_path: PathBuf,
+        /// Literal `IP:port=MITM` rules for the origins resolved at launch
+        /// (`AH_CMDTRACE_CONNECT_REDIRECTS`).
         redirect_rule: String,
+        /// `host:port=MITM` rules for every routed host
+        /// (`AH_CMDTRACE_CONNECT_REDIRECT_HOSTS`): the shim also redirects
+        /// the addresses the agent's own lookups return for those hosts,
+        /// which a provider's DNS may answer differently from the launch-time
+        /// resolution (`node_connect_redirect_rules` gives the Node shim the
+        /// same hosts).
+        redirect_hosts: String,
     },
     Node {
         shim_path: PathBuf,
@@ -4828,10 +4999,12 @@ impl Redirector {
             Redirector::Native {
                 shim_path,
                 redirect_rule,
+                redirect_hosts,
             } => serde_json::json!({
                 "mode": "native",
                 "shim": shim_path,
                 "redirect_rules": redirect_rule,
+                "redirect_hosts": redirect_hosts,
             }),
             Redirector::Node {
                 shim_path,
@@ -4849,8 +5022,9 @@ impl Redirector {
             Redirector::Native {
                 shim_path,
                 redirect_rule,
+                redirect_hosts,
             } => {
-                for (key, value) in native_connect_redirect_env(redirect_rule) {
+                for (key, value) in native_connect_redirect_env(redirect_rule, redirect_hosts) {
                     child.env(key, value);
                 }
                 child.env("AH_CMDTRACE_CONNECT_REDIRECT_SHIM", shim_path);
@@ -4890,7 +5064,10 @@ impl Redirector {
     }
 }
 
-fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
+fn native_connect_redirect_env(
+    redirect_rule: &str,
+    redirect_hosts: &str,
+) -> Vec<(&'static str, String)> {
     // The shim propagates into every subprocess the agent spawns, on every
     // platform, so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
     // file writes and tool executions with LLM requests and the live
@@ -4902,7 +5079,18 @@ fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String
     // it (`exec_image_compat`) and execute stackable-hooks' drop-in
     // replacement for a protected system binary (`AH_SANDBOX_TOOLS_DIR`,
     // specs/Command-Execution-Tracing.md § 7), so nothing is scoped.
-    vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())]
+    let mut env = vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())];
+    // The literal rules cover the addresses the launch resolved; the host
+    // rules cover whatever the agent's own lookups return later, IPv4 and
+    // IPv6, for a provider host whose DNS rotates its answers
+    // (`crates/ah-command-trace-shim/src/net_redirect.rs`).
+    if !redirect_hosts.is_empty() {
+        env.push((
+            "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+            redirect_hosts.to_string(),
+        ));
+    }
+    env
 }
 
 /// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
@@ -5055,18 +5243,51 @@ fn node_connect_redirect_rules(
 ) -> String {
     let mut rules =
         origins.iter().map(|origin| format!("{origin}={mitm_addr}")).collect::<Vec<_>>();
+    rules.extend(route_host_redirect_rules(origins, routes, mitm_addr));
+    rules.join(",")
+}
+
+/// One `host:port=MITM` rule for each routed host, sorted: on the origins'
+/// port (443 without origins), and on 443 as well when that port differs. A
+/// route key that names its own port keeps just that port. Both connect
+/// shims take this form: the Node shim matches it against the host a
+/// `net.Socket` dials, the native shim against the addresses the process's
+/// `getaddrinfo(3)` returned for the host. A key that is not a DNS name or
+/// an IPv4 literal (with an optional port) is left out: the native shim
+/// refuses its whole host-rule set over one malformed rule, and an IP
+/// literal is already covered by the literal origins.
+fn route_host_redirect_rules(
+    origins: &[SocketAddr],
+    routes: &HashMap<String, MitmRoute>,
+    mitm_addr: SocketAddr,
+) -> Vec<String> {
     let port = origins.first().map(SocketAddr::port).unwrap_or(443);
+    let mut endpoints = std::collections::BTreeSet::new();
     for host in routes.keys() {
+        let host = host.trim().trim_end_matches('.');
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            continue;
+        }
         let endpoint = route_host_endpoint(host, port);
-        rules.push(format!("{endpoint}={mitm_addr}"));
+        if endpoint.len() == host.len() {
+            // The key carried its own port.
+            endpoints.insert(endpoint);
+            continue;
+        }
+        endpoints.insert(endpoint);
         if port != 443 {
-            rules.push(format!(
-                "{}:443={mitm_addr}",
-                host.trim().trim_end_matches('.')
-            ));
+            endpoints.insert(format!("{host}:443"));
         }
     }
-    rules.join(",")
+    endpoints
+        .into_iter()
+        .map(|endpoint| format!("{endpoint}={mitm_addr}"))
+        .collect()
 }
 
 fn route_host_endpoint(host: &str, port: u16) -> String {
@@ -6620,7 +6841,59 @@ fn build_amp_scenario_roles(
     };
 
     let Some(role_configs) = scenario.server.as_ref().and_then(|s| s.roles.as_ref()) else {
-        return Vec::new();
+        // Role-less pure-text scenarios (no tool calls, e.g. screen-parity
+        // markdown rendering scenarios) synthesize one default role from the
+        // untagged `llmResponse` turns so Amp renders the scripted assistant
+        // text instead of falling back to the tool-only default.
+        let has_tools = scenario.timeline.iter().any(|t| {
+            matches!(
+                &t.event,
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. }
+            ) || matches!(
+                &t.event,
+                TimelineEvent::LlmResponse { llm_response, .. }
+                    if llm_response.iter().any(|el| matches!(
+                        el,
+                        ResponseElement::AgentToolUse { .. } | ResponseElement::AgentEdits { .. }
+                    ))
+            )
+        });
+        if has_tools {
+            return Vec::new();
+        }
+        let mut turns = Vec::new();
+        for tagged in &scenario.timeline {
+            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
+                let mut text = String::new();
+                for element in llm_response {
+                    if let ResponseElement::Assistant { assistant } = element {
+                        for step in assistant {
+                            if let ContentBlock::Text(chunk) = &step.content {
+                                if !text.is_empty() && !text.ends_with('\n') {
+                                    text.push('\n');
+                                }
+                                text.push_str(chunk);
+                            }
+                        }
+                    }
+                }
+                if !text.is_empty() {
+                    turns.push(AmpScenarioTurn {
+                        tools: Vec::new(),
+                        text,
+                    });
+                }
+            }
+        }
+        if turns.is_empty() {
+            return Vec::new();
+        }
+        return vec![AmpScenarioRole {
+            name: "default".to_string(),
+            prompt_contains: Vec::new(),
+            prompt_excludes: Vec::new(),
+            turns,
+        }];
     };
 
     let profiles = match &workspace_root {
@@ -12878,7 +13151,10 @@ timeline:
 
     #[test]
     fn native_redirector_marks_raw_mitm_injection_connect_only() {
-        let env = native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555");
+        let env = native_connect_redirect_env(
+            "93.184.216.34:443=127.0.0.1:5555",
+            "example.com:443=127.0.0.1:5555",
+        );
         let by_key: std::collections::HashMap<_, _> = env.into_iter().collect();
 
         assert!(!by_key.contains_key("AH_CMDTRACE_ENABLED"));
@@ -12886,9 +13162,55 @@ timeline:
             by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
             "93.184.216.34:443=127.0.0.1:5555"
         );
+        assert_eq!(
+            by_key["AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"],
+            "example.com:443=127.0.0.1:5555"
+        );
+        assert!(
+            !native_connect_redirect_env("93.184.216.34:443=127.0.0.1:5555", "")
+                .iter()
+                .any(|(key, _)| *key == "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"),
+            "no host rules, no variable"
+        );
         // Full propagation on every platform (see native_connect_redirect_env).
         assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
         assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
+    }
+
+    #[test]
+    fn route_host_redirect_rules_name_every_routed_host() {
+        let routes = parse_mitm_routes(vec![
+            "Coding.DashScope.aliyuncs.com.=https://coding.dashscope.aliyuncs.com".to_string(),
+            "api.openai.com=https://api.openai.com".to_string(),
+            "proxy.example:8443=https://proxy.example:8443".to_string(),
+            "[2001:db8::1]=https://example.invalid".to_string(),
+            "*.example.com=https://example.invalid".to_string(),
+        ])
+        .expect("parse routes");
+        let mitm: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let origins: Vec<SocketAddr> = vec!["213.226.0.180:443".parse().unwrap()];
+
+        // Sorted, one per host; the port a key names is kept; keys that are
+        // not host names are left out (the native shim would refuse the set).
+        assert_eq!(
+            route_host_redirect_rules(&origins, &routes, mitm),
+            vec![
+                "Coding.DashScope.aliyuncs.com:443=127.0.0.1:4000".to_string(),
+                "api.openai.com:443=127.0.0.1:4000".to_string(),
+                "proxy.example:8443=127.0.0.1:4000".to_string(),
+            ]
+        );
+        // A non-443 origin port adds 443 for each host without its own port.
+        let origins: Vec<SocketAddr> = vec!["127.0.0.1:8443".parse().unwrap()];
+        let routes = parse_mitm_routes(vec!["api.openai.com=https://api.openai.com".to_string()])
+            .expect("parse routes");
+        assert_eq!(
+            route_host_redirect_rules(&origins, &routes, mitm),
+            vec![
+                "api.openai.com:443=127.0.0.1:4000".to_string(),
+                "api.openai.com:8443=127.0.0.1:4000".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -12897,6 +13219,7 @@ timeline:
         let redirector = Redirector::Native {
             shim_path: shim_path.clone(),
             redirect_rule: "93.184.216.34:443=127.0.0.1:5555".to_string(),
+            redirect_hosts: "example.com:443=127.0.0.1:5555".to_string(),
         };
         let mut child = tokio::process::Command::new("true");
 
@@ -13046,6 +13369,43 @@ timeline:
             0,
             "timed-out capture task must be aborted"
         );
+    }
+
+    /// AD-AREQ9 (R7): the per-session capture wrapper runs two runtime
+    /// workers, the long-lived servers keep one per CPU, and the override
+    /// applies to every subcommand when it is a positive integer.
+    #[test]
+    fn the_capture_launch_runs_two_workers_unless_overridden() {
+        let launch = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--",
+            "true",
+        ])
+        .expect("parse raw-tls-mitm-launch")
+        .command;
+        let server = Cli::try_parse_from(["llm-api-proxy", "proxy"]).expect("parse proxy").command;
+
+        assert_eq!(runtime_worker_threads(&launch, None), Some(2));
+        assert_eq!(runtime_worker_threads(&server, None), None);
+        assert_eq!(runtime_worker_threads(&launch, Some("32")), Some(32));
+        assert_eq!(runtime_worker_threads(&server, Some(" 4 ")), Some(4));
+        for ignored in ["0", "-1", "many", ""] {
+            assert_eq!(
+                runtime_worker_threads(&launch, Some(ignored)),
+                Some(2),
+                "{ignored:?}"
+            );
+            assert_eq!(
+                runtime_worker_threads(&server, Some(ignored)),
+                None,
+                "{ignored:?}"
+            );
+        }
     }
 
     /// RAR1: the account cache-affinity flags parse, build a rewriter and a
@@ -13290,6 +13650,9 @@ timeline:
                 .expect("an unusable URL is no recording")
                 .is_none()
         );
+        // RA-M1b S3: both options name a launch on the host whose daemon
+        // answered. The observations go through the ingest route and the
+        // database is only read.
         assert!(
             Cli::try_parse_from([
                 "llm-api-proxy",
@@ -13305,9 +13668,26 @@ timeline:
                 "--",
                 "true",
             ])
-            .is_err(),
-            "the two sinks exclude each other"
+            .is_ok(),
+            "a host launch hands over the ingest route and the database to read"
         );
+        let host = AccountCacheCliArgs {
+            account_limits_database: Some(std::path::PathBuf::from("/tmp/daemon.sqlite")),
+            ..args.clone()
+        };
+        let routed = build_account_limit_recorder_with_env(&host, coordinates)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{routed:?}");
+        assert!(rendered.contains("DaemonIngestSink"), "{rendered}");
+        assert!(!rendered.contains("invented-ingest-token"), "{rendered}");
+        // The fallback: no usable coordinates (no daemon answered at launch),
+        // so the proxy writes the database itself, as before.
+        let direct = build_account_limit_recorder_with_env(&host, |_| None)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        let rendered = format!("{direct:?}");
+        assert!(rendered.contains("DaemonDatabaseSink"), "{rendered}");
         assert!(
             build_account_limit_recorder_with_env(
                 &AccountCacheCliArgs {

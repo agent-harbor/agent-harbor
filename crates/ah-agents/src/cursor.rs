@@ -259,6 +259,7 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
             "DYLD_INSERT_LIBRARIES",
             "DYLD_FORCE_FLAT_NAMESPACE",
             "AH_CMDTRACE_CONNECT_REDIRECTS",
+            "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
             "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
             "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
             "AH_NODE_CONNECT_REDIRECTS",

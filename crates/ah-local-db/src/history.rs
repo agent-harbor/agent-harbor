@@ -40,26 +40,37 @@
 //! and every caller stay as they are.
 
 mod adapter_store;
+pub mod backup;
+pub(crate) mod fts_lookup;
+pub(crate) mod fts_segments;
 pub(crate) mod fts_session_index;
 pub(crate) mod fts_sessions;
 pub mod fts_store;
+pub mod identifiers;
 pub mod ingest_spool;
+pub mod measure;
 pub mod migration;
 pub mod open;
 pub mod pg_session_index;
 pub mod pg_store;
 pub mod query;
+pub mod segments;
 pub mod sessions;
 
 pub use adapter_store::MAX_MESSAGES_PER_CONVERSATION;
+pub use backup::{HistoryBackup, HistoryBackupError, HistoryBackupResult, backup_history_database};
+pub use fts_segments::SegmentIndexReport;
 pub use fts_sessions::OpenRepairReport;
 pub use fts_store::{
     Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME, history_database_key,
     history_database_path_beside,
 };
-pub use open::{HistoryBackend, migration_recorded_beside, open_history_backend};
+pub use open::{
+    HistoryBackend, migration_recorded_beside, open_history_backend, open_history_backend_with,
+};
 pub use pg_session_index::PgSessionIndex;
 pub use pg_store::{CodingSessionGate, NoCodingSessions, PgContentStore};
+pub use segments::{HistoryIndexFeature, HistoryIndexFeatures, UnservedQueryPart};
 pub use sessions::{ChatSessionStore, ChatSyncState, SearchIndexSummary, SessionIndexStore};
 
 /// The conversation model (`ah_domain_types::conversation`), re-exported so
@@ -179,7 +190,7 @@ pub enum HistoryError {
 
 impl From<sqlx::Error> for HistoryError {
     fn from(error: sqlx::Error) -> Self {
-        Self::Store(ChatHistoryError::Database(error))
+        Self::Store(ChatHistoryError::from(error))
     }
 }
 

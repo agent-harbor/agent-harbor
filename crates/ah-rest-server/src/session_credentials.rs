@@ -319,4 +319,75 @@ mod tests {
             "a missing file"
         );
     }
+
+    /// Credentials kept in memory, recording each removal.
+    #[derive(Debug, Default)]
+    struct Recorded(std::sync::Mutex<Vec<String>>);
+
+    impl SessionCredentials for Recorded {
+        fn store(&self, _session_id: &str, _secret: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn load(&self, _session_id: &str) -> Result<zeroize::Zeroizing<String>, String> {
+            Err("none".to_string())
+        }
+        fn remove(&self, session_id: &str) -> Result<bool, String> {
+            self.0.lock().expect("removals").push(session_id.to_string());
+            Ok(true)
+        }
+        fn held_sessions(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Hub Hot-Path Performance L9: a session placed after it was created is
+    /// published as `session_status_changed` with its status unchanged and
+    /// the new executor. A running session's credential is not forgotten for
+    /// it; it is when the session ends.
+    #[test]
+    fn an_executor_only_change_forgets_no_credential() {
+        let event = |kind, status: ah_rest_api_contract::SessionStatus| {
+            ah_rest_api_contract::SessionLifecycleEvent {
+                kind,
+                session_id: "s-1".to_string(),
+                status: status.clone(),
+                previous_status: Some(status),
+                agent: None,
+                repo: None,
+                created_at: None,
+                updated_at: None,
+                ended_at: None,
+                executor: Some("exec-a".to_string()),
+                origin_front_end: Default::default(),
+                host: None,
+                at: chrono::Utc::now(),
+            }
+        };
+        let credentials = Recorded::default();
+        for status in [
+            ah_rest_api_contract::SessionStatus::Queued,
+            ah_rest_api_contract::SessionStatus::Running,
+            ah_rest_api_contract::SessionStatus::Paused,
+        ] {
+            forget_on_lifecycle_event(
+                &credentials,
+                &event(
+                    ah_rest_api_contract::SessionLifecycleKind::SessionStatusChanged,
+                    status,
+                ),
+            );
+        }
+        assert!(credentials.0.lock().expect("removals").is_empty());
+        forget_on_lifecycle_event(
+            &credentials,
+            &event(
+                ah_rest_api_contract::SessionLifecycleKind::SessionCompleted,
+                ah_rest_api_contract::SessionStatus::Completed,
+            ),
+        );
+        assert_eq!(
+            *credentials.0.lock().expect("removals"),
+            vec!["s-1".to_string()]
+        );
+    }
 }

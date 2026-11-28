@@ -1,10 +1,10 @@
-<!-- cspell:words cardless maximizable lightbox keycaps autohide -->
+<!-- cspell:words cardless maximizable lightbox keycaps autohide configuraton -->
 <!-- cspell:ignoreRegExp /[a-z0-9]+(-[a-z0-9]+)*--[a-z0-9-]+/g -->
 
 # WebUI — Design Brief
 
 **Inherits**: [Design-System.md](Design-System.md) and the two themes,
-[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) (default) and
+[Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) and
 [Theme-Light-Figma.md](Theme-Light-Figma.md). Every per-surface brief in
 [WebUI/](WebUI/README.md) inherits this one: it adds requirements, it never
 relaxes them.
@@ -165,8 +165,9 @@ Decided (operator, 2026-11-24, verbatim, typo kept):
   pages draw it too, with the same toggle, resize handle and maximize
   (WUI-SH-4..WUI-SH-7). It is open unless the user closed it; the user's
   choice is one setting per sidebar (`ui.sidebar.left`, `ui.sidebar.right`)
-  that holds on every page, saved in the browser. A phone-sized window
-  (< 768 px) starts with both sidebars hidden, the page alone. The rule is
+  that holds on every page, saved in the browser. A window too narrow for
+  both sidebars beside the centre (< 808 px, WUI-SH-12) starts with both
+  sidebars hidden, the page alone. The rule is
   implemented once, in the shell (`AppShellView` for the pages in the
   shell's `Navbar`; the task, home, conversation and workspace-index pages
   draw the same `TaskDetailsShell` in their own bars). **Exceptions** — pages
@@ -185,6 +186,45 @@ Decided (operator, 2026-11-24, verbatim, typo kept):
   side panels: task (files and changes), home and conversation (changes),
   workspace index (the selected issue or AREQ), org chart (the role or
   person inspector).
+- **WUI-SH-12 Narrow windows: one sidebar at a time, then full screen.**
+  Decided (operator, 2026-11-24, verbatim, typo kept): "When the screen
+  becomes narrow enough, the sidebars should autohide as they do now, but
+  then the their buttons should start switching to their full screen version
+  (so they hide the content below them when toggled)". The breakpoints
+  follow from WUI-SH-5's minimums (sidebar 220 px, centre 360 px, a 4 px
+  resize handle per sidebar) and are defined once, in
+  `webui/shared/src/lib/shell-layout.ts`, which the shell (`TaskDetailsShell`,
+  used by `AppShellView` and the task, home, conversation and
+  workspace-index pages) reads. The toggles stay at their places in the top
+  bar at every width (TOP-66, TOP-69) and show the pressed state while their
+  sidebar is shown, overlay or not.
+  - **≥ 808 px** (2 × 220 + 2 × 4 + 360): both sidebars sit beside the
+    centre, narrowed to fit (WUI-SH-5).
+  - **< 808 px:** the page opens with both sidebars hidden, the page alone
+    (this start does not change the user's saved choice); a toggle shows its
+    sidebar, and only one shows at a time: opening one hides the other.
+    From 584 px it sits beside the centre (maximize, WUI-SH-6, still works).
+  - **< 584 px** (220 + 4 + 360: a sidebar no longer fits beside the
+    centre): a toggle opens its sidebar as a **full-screen overlay** over the
+    content below the top bar, never pushing or squeezing the centre. The
+    overlay is a modal dialog named after the sidebar ("Conversations and
+    branches", "Changes", the page's side panel) with a top row holding that
+    name and a close button (×, "Close (Esc)"); Escape (outside a text field)
+    closes it; the focus moves to the close button on open, Tab and
+    Shift+Tab stay inside the overlay, and on close it returns to the toggle;
+    the page behind is inert and does not scroll. Narrowing the window into
+    this range hides the sidebars that were beside the centre.
+  - **The width never changes the user's choice.** What the width hides —
+    the start of a page in a narrow window, the other sidebar where only one
+    fits, the sidebars beside the centre on narrowing into the overlay range,
+    an overlay closed with × or Escape — is hidden for now, and the saved
+    choice (`ui.sidebar.left`, `ui.sidebar.right`, the task page's per-session
+    right sidebar) stays as the user left it: widening the window back to
+    ≥ 808 px shows the sidebars the user had open. Only a toggle changes the
+    choice (a toggle of a sidebar the width hid shows it). One place
+    implements it: `createShownSidebars` (`webui/shared/src/lib/sidebar-preference.ts`),
+    which the shell drives with `onSidebarHide(side, 'layout')` and
+    `onSidebarsFit()`.
 
 ### Left sidebar — brief: [WebUI/left-sidebar.md](WebUI/left-sidebar.md)
 
@@ -386,10 +426,13 @@ the actual surface the element sits on (the chrome surface
   runs while the terminal is shown
   ([TDP-AREQ15](../WebUI-Task-Details-Page.md#tdp-areq15-no-infinite-animation-runs-while-the-terminal-is-shown));
   running pies rotate slowly (twice the 2026-11-18 period).
-- **WUI-HF-12 Reduced motion.** Under `prefers-reduced-motion: reduce` every
-  transition is instant or a plain ≤ 100 ms fade, pies and the strip's live
-  marker are static (state still shown by colour + glyph), `animate-ping`/
-  `animate-pulse` are off, and smooth scrolling is off.
+- **WUI-HF-12 Reduced motion.** While motion is off (`data-motion="off"`:
+  `ui.motion` is Off, or System on an OS that asks for reduced motion;
+  [Design-System.md § Motion](Design-System.md#motion); the operator,
+  2026-11-25: "The use of animations should be controlled by a configuraton
+  value everywhere") every transition and animation has zero length, pies
+  and the strip's live marker are static (state still shown by colour +
+  glyph), `animate-ping`/`animate-pulse` are off, and scrolling is instant.
 
 ## Evaluation criteria
 

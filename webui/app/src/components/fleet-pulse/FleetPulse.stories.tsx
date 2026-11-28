@@ -18,21 +18,17 @@
 
 import { For, onMount } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
 import { WorkspaceSidebar } from '../sidebar/WorkspaceSidebar';
 import { createWorkspaceSidebarVM } from '../sidebar/workspace-sidebar-vm';
-import type { DialogView } from './fleet-pulse-vm';
+import type { DialogView, Indicator } from './fleet-pulse-vm';
 import { createFleetPulseVM } from './fleet-pulse-vm';
-import { FleetPulseStrip, NewConversationButton } from './FleetPulseStrip';
+import { FleetPulseStrip, NewConversationButton, TOP_ROW_HEIGHT } from './FleetPulseStrip';
 import { stripOverflows } from './strip-fit';
-import { BalanceSquare } from '@agent-harbor/webui-shared/components/charts/BalanceSquare';
-import { balanceHeadline } from '@agent-harbor/webui-shared/lib/fleet-summary/model';
-import { standInBalance, standInExecutorCpu } from '../../stand-ins/fleet-pulse';
 import { createSimFleetPulseServices, type SimScenario } from '../../stand-ins/fleet-sim';
-import { CpuProfile } from '@agent-harbor/webui-shared/components/charts/CpuProfile';
 import {
   createStandInFleetPulseServices,
   type StandInBalanceShape,
@@ -56,6 +52,10 @@ function sidebar(
   options: {
     width?: number;
     open?: DialogView;
+    /** The indicator in focus when the dialog opens (the tile that was clicked). */
+    focus?: Indicator;
+    /** A path of the tree of details to open (a deep link). */
+    path?: string[];
     live?: boolean;
     cpu?: StandInCpu;
     noResponseTimes?: boolean;
@@ -74,7 +74,11 @@ function sidebar(
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
-  if (options.open) onMount(() => vm.fleet?.open(options.open));
+  if (options.open)
+    onMount(() => {
+      vm.fleet?.open(options.open, options.focus ?? null);
+      if (options.path) vm.fleet?.openPath(options.path);
+    });
   return (
     <StorybookProviders>
       <div
@@ -121,13 +125,25 @@ export const SidebarWide: Story = { render: () => sidebar('onTarget', { width: 6
 export const SidebarLive: Story = { render: () => sidebar('onTarget', { live: true }) };
 
 /** The sidebar over a simulated fleet streaming in real time (`stand-ins/fleet-sim.ts`). */
-function simSidebar(scenario: SimScenario, speed: number, width = 288) {
+function simSidebar(
+  scenario: SimScenario,
+  speed: number,
+  width = 288,
+  dialog?: { focus?: Indicator | null; today?: boolean; idleRented?: boolean },
+) {
   const vm = createWorkspaceSidebarVM(
     createStandInWorkspaceSidebarServices({
-      fleetServices: createSimFleetPulseServices({ scenario, speed, seed: 7 }),
+      fleetServices: createSimFleetPulseServices({
+        scenario,
+        speed,
+        seed: 7,
+        ...(dialog?.today ? { today: true } : {}),
+        ...(dialog?.idleRented ? { idleRented: true } : {}),
+      }),
     }),
     { selection: () => ({ kind: 'conversation', id: 'conv-areq-ledger' }) },
   );
+  if (dialog) onMount(() => vm.fleet?.open('overview', dialog.focus ?? null));
   return (
     <StorybookProviders>
       <div
@@ -141,6 +157,8 @@ function simSidebar(scenario: SimScenario, speed: number, width = 288) {
 }
 
 type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
+/** The dialog's entry: the tray (no tile, `none`) or a strip tile (its "came from" highlight). */
+type SimDialogArgs = SimArgs & { focus: 'none' | Indicator };
 
 /**
  * A simulated fleet driving the strip in real time through the same service
@@ -152,7 +170,10 @@ type SimArgs = { scenario: SimScenario; speed: 1 | 10 };
 export const SidebarSimulated: StoryObj<SimArgs> = {
   args: { scenario: 'busy', speed: 1 },
   argTypes: {
-    scenario: { control: 'select', options: ['calm', 'busy', 'overloaded', 'away'] },
+    scenario: {
+      control: 'select',
+      options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
+    },
     speed: { control: 'inline-radio', options: [1, 10] },
   },
   render: args => simSidebar(args.scenario, args.speed),
@@ -171,17 +192,17 @@ export const CpuHealthy: Story = {
   render: () => sidebar('onTarget', { cpu: 'healthy', width: 360 }),
 };
 
-/** Under-used: half the machines idle, the line dipping below the ideal towards both ends. */
+/** Under-used: half the machines idle, the line dipping below the ideal towards the right. */
 export const CpuUnderUsed: Story = {
   render: () => sidebar('onTarget', { cpu: 'under', width: 360 }),
 };
 
-/** Overloaded: a hump above the ideal in the centre, its excess shaded toward red. */
+/** Overloaded: the line above the ideal at the left, its excess shaded toward red. */
 export const CpuOverloaded: Story = {
   render: () => sidebar('above', { cpu: 'overloaded', width: 360 }),
 };
 
-/** 500 machines: each pixel column averages several, an overload dot where one is hot; a tenth offline, their share the dotted ends. */
+/** 500 machines: each pixel column averages several, an overload dot where one is hot; a tenth offline, their share the dotted right end. */
 export const CpuManyMachines: Story = {
   render: () => sidebar('onTarget', { cpu: 'many', width: 360 }),
 };
@@ -209,7 +230,31 @@ export const SidebarOldestWait: Story = {
 // ---- The dialog -----------------------------------------------------------
 
 /** The overview: vital signs, balance, remedies, fleet rows. */
-export const DialogOnTarget: Story = { render: () => sidebar('onTarget', { open: 'overview' }) };
+/**
+ * The dialog's root. Its play function checks the fold: the verdict's
+ * bottom edge is inside the dialog's visible body without scrolling
+ * (scripts/check-fleet-dialog-fold.mjs runs the same check at a 600 px tall
+ * viewport, the minimum supported).
+ */
+export const DialogOnTarget: Story = {
+  render: () => sidebar('onTarget', { open: 'overview' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const doc = canvasElement.ownerDocument;
+    const verdict = await waitFor(() => {
+      const el = doc.querySelector<HTMLElement>('[data-testid=fleet-headline]');
+      if (!el) throw new Error('no verdict yet');
+      return el;
+    });
+    let body: HTMLElement | null = verdict.parentElement;
+    while (body && !['auto', 'scroll'].includes(getComputedStyle(body).overflowY))
+      body = body.parentElement;
+    const visible = Math.min(
+      (body ?? doc.documentElement).getBoundingClientRect().bottom,
+      doc.defaultView!.innerHeight,
+    );
+    await expect(verdict.getBoundingClientRect().bottom).toBeLessThanOrEqual(visible);
+  },
+};
 
 /** Above target, compute-bound: rent and reclaim remedies. */
 export const DialogAboveTarget: Story = { render: () => sidebar('above', { open: 'overview' }) };
@@ -262,17 +307,19 @@ export const DrillInferenceToday: Story = { render: () => sidebar('today', { ope
 /** Backlog on a server of today. */
 export const DrillBacklogToday: Story = { render: () => sidebar('today', { open: 'backlog' }) };
 
-/** The strip opens the dialog; a factor opens its drill-down; back returns. */
+/** The strip opens the dialog; Capacity and waste opens, a capacity opens its drill-down; Escape closes it. */
 export const OpenAndDrill: Story = {
   render: () => sidebar('above'),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
     const canvas = within(canvasElement);
     const body = within(canvasElement.ownerDocument.body);
     await userEvent.click(await canvas.findByTestId('fleet-pulse-strip'));
+    await userEvent.click(await body.findByTestId('fleet-node-capacity'));
     await userEvent.click(await body.findByTestId('fleet-factor-compute'));
     await expect(await body.findByTestId('fleet-chart-compute-supply')).toBeVisible();
-    await userEvent.click(body.getByTestId('fleet-back'));
-    await expect(await body.findByTestId('fleet-balance')).toBeVisible();
+    await userEvent.keyboard('{Escape}');
+    await waitFor(() => expect(body.queryByTestId('fleet-area-factor:compute')).toBeNull());
+    await expect(body.getByTestId('fleet-balance')).toBeVisible();
   },
 };
 
@@ -328,7 +375,7 @@ export const StripFits: Story = {
                     <div>
                       <div class="text-[10px] text-muted">{state}</div>
                       <div
-                        class="@container/pulse flex items-stretch gap-pulse"
+                        class={`@container/pulse flex ${TOP_ROW_HEIGHT} items-stretch gap-pulse`}
                         style={{ width: `${width}px` }}
                         data-fit-row={`${label}/${state}`}
                       >
@@ -354,154 +401,136 @@ export const StripFits: Story = {
   },
 };
 
-// ---- The balance square --------------------------------------------------------
+// ---- The bottleneck in the dialog ---------------------------------------------
 
-/** Balanced: every supply within the tolerance of the throughput, the dashed square itself. */
-export const SquareBalanced: Story = {
+/** Balanced: "There is no bottleneck", every capacity bar on the rule. */
+export const BottleneckBalanced: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'balanced' }),
 };
 
-/** Operator-bound: the top-left corner pinned to the dashed square, a kite. */
-export const SquareOperatorBound: Story = {
+/** Your answers are the bottleneck. */
+export const BottleneckOperator: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'operatorBound' }),
 };
 
-/** Two binding factors (backlog and compute): the bottom side pinned. */
-export const SquareTwoBinding: Story = {
+/** Two bottlenecks at once (ready work and machines). */
+export const BottleneckTwo: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'twoBinding' }),
 };
 
-/** The operator not measured: a hollow "?" corner, the sides reaching it dashed. */
-export const SquareUnknownOperator: Story = {
+/** The operator not measured: the bottleneck is not known. */
+export const BottleneckUnknown: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'unknownOperator' }),
 };
 
-/** T = 0: no ready work, nothing can run; the limit at the centre, the rest at the edge. */
-export const SquareZero: Story = {
+/** No ready work: nothing can run. */
+export const BottleneckZero: Story = {
   render: () => sidebar('onTarget', { open: 'overview', balance: 'zero' }),
 };
 
-/** Inference and a capped operator past 2.5 T: on the edge, with chevrons and their values. */
-export const SquareOverEdge: Story = {
-  render: () => sidebar('onTarget', { open: 'overview', balance: 'overEdge' }),
+// ---- The dialog opened from a tile ---------------------------------------------
+
+/** Clicking the sessions tile: the sessions indicator in focus at the top. */
+export const DialogFromSessions: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', focus: 'sessions' }),
+};
+
+/** Clicking the tok/s tile. */
+export const DialogFromBurn: Story = {
+  render: () => sidebar('above', { open: 'overview', focus: 'burn' }),
+};
+
+/** Clicking the cpu tile, on an overloaded fleet: machines are the bottleneck, so the remedies add machines. */
+export const DialogFromCpu: Story = {
+  render: () => sidebar('above', { open: 'overview', focus: 'cpu', cpu: 'overloaded' }),
+};
+
+/**
+ * The dialog over the simulated fleet, live; controls: the scenario, the
+ * speed and the entry (`focus`: none, the tray's entry with no tile
+ * highlighted, by default; or the strip tile it was opened from).
+ */
+export const DialogSimulated: StoryObj<SimDialogArgs> = {
+  args: { scenario: 'busy', speed: 10, focus: 'none' },
+  argTypes: {
+    scenario: {
+      control: 'select',
+      options: ['calm', 'busy', 'overloaded', 'away', 'remedies-left', 'limit', 'capped'],
+    },
+    speed: { control: 'inline-radio', options: [1, 10] },
+    focus: { control: 'inline-radio', options: ['none', 'sessions', 'burn', 'cpu'] },
+  },
+  render: args =>
+    simSidebar(args.scenario, Number(args.speed), 288, {
+      focus: args.focus === 'none' ? null : args.focus,
+    }),
+};
+
+/**
+ * Near the practical limit: your answers are the bottleneck, the manager
+ * already resolves most blocked sessions, you have put in long hours, and
+ * nothing reasonable is left (the manager runs away-hours work, the
+ * interview is taken), so the dialog reassures: "Nothing to do: this is a
+ * healthy load."
+ */
+export const DialogNearLimit: Story = {
+  render: () => simSidebar('limit', 10, 288, {}),
+};
+
+/**
+ * Near the practical limit with a rented machine idling: "Nothing to do:
+ * this is a healthy load." stands, and the release remedy has its own
+ * "Going to waste" line under it (the operator, 2026-11-25).
+ */
+export const DialogNearLimitIdleRented: Story = {
+  render: () => simSidebar('limit', 10, 288, { idleRented: true }),
+};
+
+/**
+ * Remedies left: the same load and autonomy, but the away hours go unused
+ * and the interview is open, so the bottleneck stands and they follow
+ * "What's left before the practical limit", the away-hours remedy first;
+ * the rented machine idles, so its release remedy has its own "Going to waste" line.
+ */
+export const DialogRemediesLeft: Story = {
+  render: () => simSidebar('remedies-left', 10, 288, {}),
+};
+
+/**
+ * Inference capped by the workspace's policy: "The current bottleneck is
+ * inference: … Inference is at the workspace's limit." and no subscription
+ * is offered.
+ */
+export const DialogAcquisitionCapped: Story = {
+  render: () => simSidebar('capped', 10, 288, {}),
+};
+
+/** The tree of details: Commits open, a repository open below it (`agent-harbor://fleet/commits/repo:agent-harbor`). */
+export const DialogTreeCommits: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', path: ['commits', 'repo:agent-harbor'] }),
+};
+
+/** The tree: Token burn's details (per model, the API-rate equivalent) in place of your numbers (`agent-harbor://fleet/burn`). */
+export const DialogTreeBurn: Story = {
+  render: () => sidebar('onTarget', { open: 'overview', path: ['burn'] }),
+};
+
+/** The tree: Fleet CPU's machines, one machine open below its row. */
+export const DialogTreeCpuHost: Story = {
+  render: () => sidebar('above', { open: 'overview', path: ['cpu', 'host:build-01'] }),
+};
+
+/** The operator away all week: the away-hours remedy first, with its evidence. */
+export const DialogAwayHours: Story = {
+  render: () => simSidebar('away', 10, 288, {}),
+};
+
+/** The simulated busy fleet on a server of today: every gap's designed state, the indicators since the page opened. */
+export const DialogSimulatedToday: Story = {
+  render: () => simSidebar('busy', 10, 288, { today: true }),
 };
 
 /** The operator's drill-down: supply, response latency, waiting, capacity waiting on you, who answered. */
 export const DrillOperator: Story = {
   render: () => sidebar('onTarget', { open: 'operator', balance: 'operatorBound' }),
-};
-
-/** Every square shape at the tray's 96 px and the dialog's 152 px, with the unavailable outline. */
-export const SquareSizes: Story = {
-  render: () => {
-    const shapes: StandInBalanceShape[] = [
-      'balanced',
-      'operatorBound',
-      'twoBinding',
-      'unknownOperator',
-      'zero',
-      'overEdge',
-    ];
-    const input = (shape: StandInBalanceShape) => {
-      const snap = standInBalance('onTarget', undefined, shape);
-      const p = snap.pools[0]!;
-      return {
-        label: balanceHeadline(p),
-        value: {
-          supplies: {
-            operator: p.operator ?? null,
-            inference: p.inference,
-            compute: p.compute,
-            backlog: p.backlog,
-          },
-          state: p.state,
-          capped: { operator: snap.operator?.capped === true },
-        },
-      };
-    };
-    return (
-      <StorybookProviders>
-        <div class="flex flex-wrap gap-6 bg-surface-popup p-6" data-testid="square-sizes">
-          <For each={shapes}>
-            {shape => (
-              <div class="space-y-2">
-                <div class="text-[11px] text-secondary">{input(shape).label}</div>
-                <div class="flex items-end gap-4">
-                  <BalanceSquare input={input(shape).value} size={96} />
-                  <BalanceSquare input={input(shape).value} size={152} />
-                </div>
-              </div>
-            )}
-          </For>
-          <div class="space-y-2">
-            <div class="text-[11px] text-secondary">Not reported</div>
-            <div class="flex items-end gap-4">
-              <BalanceSquare input={null} size={96} />
-              <BalanceSquare input={null} size={152} />
-            </div>
-          </div>
-        </div>
-      </StorybookProviders>
-    );
-  },
-};
-
-/**
- * The two orders the operator asked to compare (2026-11-24): the hump (the
- * most loaded in the centre, the default) and descending (left to right), for
- * every CPU scenario, at the strip's size and the dialog's.
- */
-export const CpuOrderCompare: Story = {
-  render: () => {
-    const kinds: StandInCpu[] = ['healthy', 'under', 'overloaded', 'many', 'few'];
-    return (
-      <StorybookProviders>
-        <div class="space-y-4 bg-surface-popup p-6" data-testid="cpu-order-compare">
-          <For each={kinds}>
-            {kind => {
-              const rows = standInExecutorCpu(
-                kind as Exclude<StandInCpu, 'unavailable' | 'allOffline'>,
-              );
-              return (
-                <div class="grid grid-cols-[6rem_6rem_6rem_14rem_14rem] items-center gap-4">
-                  <div class="text-[11px] text-secondary">{kind}</div>
-                  <CpuProfile
-                    class="h-[10px] w-24"
-                    executors={rows}
-                    order="hump"
-                    label={`${kind}, hump`}
-                  />
-                  <CpuProfile
-                    class="h-[10px] w-24"
-                    executors={rows}
-                    order="descending"
-                    label={`${kind}, descending`}
-                  />
-                  <CpuProfile
-                    class="h-16 w-56"
-                    executors={rows}
-                    order="hump"
-                    label={`${kind}, hump`}
-                  />
-                  <CpuProfile
-                    class="h-16 w-56"
-                    executors={rows}
-                    order="descending"
-                    label={`${kind}, descending`}
-                  />
-                </div>
-              );
-            }}
-          </For>
-          <div class="grid grid-cols-[6rem_6rem_6rem_14rem_14rem] gap-4 text-[11px] text-secondary">
-            <span />
-            <span>hump</span>
-            <span>descending</span>
-            <span>hump</span>
-            <span>descending</span>
-          </div>
-        </div>
-      </StorybookProviders>
-    );
-  },
 };

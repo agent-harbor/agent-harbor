@@ -466,21 +466,21 @@ fn probe_runtime_within(
 ///
 /// - macOS: the bundle is `<name>.app` and its `CFBundleExecutable` is
 ///   `Contents/MacOS/<name>`;
-/// - Windows: NSIS and MSI install into a directory called `<name>` (under
+/// - Windows: the MSI installs into a directory called `<name>` (under
 ///   Program Files for a per-machine install, under `%LOCALAPPDATA%\Programs`
 ///   for a per-user one), and the executable is `<name>.exe`.
 ///
 /// Both hold only while the builder config sets no `executableName` (which
 /// would rename the binaries) or `menuCategory` (which would add a directory
-/// level), while the `nsis` and `msi` sections each set `oneClick: false` or
+/// level), while the `msi` section sets `oneClick: false` or
 /// `perMachine: true`, and while the name stays within the characters the
-/// Windows targets accept as a directory name (without both of the last two,
-/// the installers use `package.json`'s `name` as the directory). A test reads the builder config and checks all of this, so the two
+/// Windows target accepts as a directory name (without both of the last two,
+/// the installer uses `package.json`'s `name` as the directory). A test reads the builder config and checks all of this, so the two
 /// cannot drift apart again; `nix/macos-app.nix` checks the same line.
 ///
 /// - https://www.electron.build/configuration#productName
 /// - https://www.electron.build/configuration#executableName
-/// - https://www.electron.build/nsis#how-do-i-customize-the-install-directory
+/// - https://www.electron.build/msi
 ///
 /// `AgentHarbor.app` (no space) is not this app: it is the native Swift host
 /// of the FSKit extension (`apps/macos/AgentHarbor`), whose executable cannot
@@ -497,7 +497,7 @@ pub fn macos_installed_electron_binary(applications_dir: &Path) -> PathBuf {
         .join(ELECTRON_APP_PRODUCT_NAME)
 }
 
-/// The Electron binary of an app installed by the NSIS or MSI installer into
+/// The Electron binary of an app installed by the MSI into
 /// `programs_dir` (Program Files, `%LOCALAPPDATA%\Programs`, or any directory
 /// a test lays out).
 pub fn windows_installed_electron_binary(programs_dir: &Path) -> PathBuf {
@@ -530,8 +530,8 @@ fn electron_binary_candidates() -> Vec<PathBuf> {
 fn electron_binary_candidates() -> Vec<PathBuf> {
     let mut programs_dirs = Vec::new();
 
-    // Per-machine install (the NSIS installer's only scope, since it sets
-    // `perMachine: true`, and the MSI's when the user picks it). A 64-bit
+    // Per-machine install (the MSI's when the user picks "everyone" or runs
+    // it with `ALLUSERS=1`, and the NSIS installer of earlier releases). A 64-bit
     // `ah.exe` sees the 64-bit Program Files here, which is where the x64 and
     // arm64 installers put the app.
     if let Ok(program_files) = std::env::var("PROGRAMFILES") {
@@ -1413,17 +1413,16 @@ mod tests {
             // (`oneClick: false`) or per-machine installer, and only when the
             // product name is within the character set below; otherwise it
             // uses `package.json`'s `name` (`agent-harbor-gui`).
-            for target in ["nsis", "msi"] {
-                let section = builder_config_section(target);
-                assert!(
-                    section
-                        .iter()
-                        .any(|line| line == "oneClick: false" || line == "perMachine: true"),
-                    "the `{target}` section of electron-app/electron-builder.yml sets neither \
-                     `oneClick: false` nor `perMachine: true`, so its installer would not use \
-                     {ELECTRON_APP_PRODUCT_NAME:?} as the install directory"
-                );
-            }
+            // The MSI is the only Windows installer.
+            let section = builder_config_section("msi");
+            assert!(
+                section
+                    .iter()
+                    .any(|line| line == "oneClick: false" || line == "perMachine: true"),
+                "the `msi` section of electron-app/electron-builder.yml sets neither \
+                 `oneClick: false` nor `perMachine: true`, so its installer would not use \
+                 {ELECTRON_APP_PRODUCT_NAME:?} as the install directory"
+            );
             assert!(
                 ELECTRON_APP_PRODUCT_NAME
                     .chars()

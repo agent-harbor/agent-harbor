@@ -205,6 +205,20 @@ let
     requires = gateUnits;
     after = gateUnits;
   };
+  # The backup units see the cluster and the repository through the bind view,
+  # as the server does, and wait for the volume; under runtime selection they
+  # are gated like the rest of the PostgreSQL tier.
+  pgBackupUnit = lib.mkIf (withPostgres && pgCfg.backup.enable) (
+    lib.mkMerge [
+      {
+        unitConfig.RequiresMountsFor = [ cfg.stateDir ];
+        requires = [ "ah-hub-postgres-dir.service" ];
+        after = [ "ah-hub-postgres-dir.service" ];
+        serviceConfig.BindPaths = [ "${postgresParent}:${postgresView}" ];
+      }
+      (lib.optionalAttrs rt pgGate)
+    ]
+  );
   hubPostgresUrl = "postgresql:///${pgCfg.database.name}?host=/run/postgresql&port=${toString pgCfg.database.port}&user=${pgCfg.database.user}";
 
   # Runs as root before the hub starts (`+` prefix): re-asserts the layout and
@@ -246,7 +260,12 @@ let
   # Hourly online snapshot of the SQLite database: `VACUUM INTO` writes a
   # transactionally consistent copy while the hub keeps writing (WAL readers do
   # not block writers; https://www.sqlite.org/lang_vacuum.html#vacuuminto), and
-  # zstd compresses it. The newest `keep` snapshots survive.
+  # zstd compresses it. The newest `keep` snapshots survive. The copy is made by
+  # `ah server backup-database`, which loads the daemon key the way the hub
+  # does, so an encrypted `daemon.sqlite` is copied encrypted under the same
+  # key (`sqlite3` has no key and cannot read it;
+  # specs/Encrypted-Chat-History-Database.md, "Who loads the daemon key",
+  # item 11).
   sqliteBackupScript = pkgs.writeShellScript "ah-hub-sqlite-backup" ''
     set -euo pipefail
     umask 0077
@@ -256,7 +275,7 @@ let
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     work="$(mktemp -d "$dest/.snapshot.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
-    ${pkgs.sqlite}/bin/sqlite3 -cmd '.timeout 30000' "$src" "VACUUM INTO '$work/daemon.sqlite'"
+    ${cfg.package}/bin/ah server backup-database --db-path "$src" --output "$work/daemon.sqlite"
     ${pkgs.zstd}/bin/zstd --quiet --force -o "$work/daemon.sqlite.zst" "$work/daemon.sqlite"
     mv "$work/daemon.sqlite.zst" "$dest/daemon-$stamp.sqlite.zst"
     # Prune: keep the newest ${toString cfg.database.sqlite.backup.keep}.
@@ -324,6 +343,8 @@ let
     if [ "$before" != "$after" ]; then
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # ---- Runtime selection (One-Click-Cloud-Launchers § Runtime Selection of
@@ -538,8 +559,23 @@ let
     email="''${AH_SELECTED_ACME_EMAIL:-}"
     directory="''${AH_ACME_DIRECTORY_URL:?}"
 
+    # What `ah server status` prints as the ACME state: one line,
+    # `<ok|failed> <time> <message>`, on tmpfs (a reboot starts with "no run
+    # has finished yet"), world-readable because nothing in it is secret. It is
+    # replaced atomically so a reader never sees half a line.
+    status_file=/run/${selectionRunDirName}/acme-status
+    note() {
+      printf '%s %s %s\n' "$1" "$(${pkgs.coreutils}/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" > "$status_file.new"
+      ${pkgs.coreutils}/bin/mv -T -- "$status_file.new" "$status_file"
+    }
+    # A failure that `fail` did not name (a `set -e` exit) still leaves a state.
+    finished=0
+    trap 'rc=$?; if [ "$finished" = 0 ] && [ "$rc" != 0 ]; then note failed "the unit exited with status $rc (see the journal of ah-hub-acme.service)"; fi' EXIT
+
     fail() {
       echo "Error: ah-hub-acme: $1" >&2
+      note failed "$1"
+      finished=1
       exit 1
     }
     [ -n "$domain" ] || fail "no domain selected (AH_PUBLIC_DOMAIN)"
@@ -577,6 +613,8 @@ let
       echo "ah-hub-acme: the certificate for $domain changed; restarting nginx onto it"
       ${config.systemd.package}/bin/systemctl try-restart nginx.service
     fi
+    note ok "the certificate for $domain is current"
+    finished=1
   '';
 
   # The first-boot token is pinned to the internal CA's root when that is the
@@ -803,6 +841,19 @@ in
       document that selects a mode this image does not know makes the
       selection unit fail, and nothing listens
     '';
+    runtimeSelection.postgresMinMemoryMiB = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 7168;
+      description = ''
+        The least `MemTotal`, in MiB, at which a NEW runtime selection accepts
+        PostgreSQL (`ah server hub-select --postgres-min-memory-mib`). The
+        PostgreSQL profile is specified for instances of 8 GiB or more, and the
+        8 GiB instance class reports 7.4 to 7.9 GiB of `MemTotal`, hence 7 GiB.
+        Below it the selection is refused, fail-closed, with a message naming
+        the memory (specs/One-Click-Cloud-Launchers.md § Runtime Selection §6).
+        0 turns the check off (the VM tests, whose machines are small).
+      '';
+    };
 
     acme = {
       directoryUrl = lib.mkOption {
@@ -1221,7 +1272,21 @@ in
     };
     users.groups = lib.mkIf (cfg.group == defaultAccount) { ${defaultAccount} = { }; };
 
-    environment.systemPackages = [ cfg.package ];
+    # `ah-hub-pgbackrest <pgbackrest arguments>` (as root): pgbackrest as the
+    # `postgres` user in the same view of the volume as the units, for
+    # `info`, `restore` and the like. The hub must be stopped to restore into
+    # the live cluster (see the spec).
+    environment.systemPackages = [
+      cfg.package
+    ]
+    ++ lib.optional withPostgres (
+      pkgs.writeShellScriptBin "ah-hub-pgbackrest" ''
+        exec ${config.systemd.package}/bin/systemd-run --quiet --wait --pipe --collect \
+          -p User=postgres -p Group=postgres \
+          -p BindPaths=${postgresParent}:${postgresView} \
+          ${pkgs.pgbackrest}/bin/pgbackrest "$@"
+      ''
+    );
 
     # The data volume, when the module is told which device it is. Mounted
     # `nosuid,nodev` by the system's fstab units, i.e. before multi-user.target
@@ -1278,6 +1343,20 @@ in
       # path whose parents it can traverse, so the volume's modes stay as
       # specified.
       database.dataDir = lib.mkDefault "${postgresView}/${config.services.agent-harbor.postgresql.package.psqlSchema}";
+      # pgBackRest keeps the PostgreSQL backups (specs/One-Click-Cloud-Launchers.md
+      # § Backups of the PostgreSQL profile; approved 2026-11-26 by operator,
+      # relayed by fm-mgr). The repository is `<stateDir>/postgresql/pgbackrest`
+      # on the data volume, reached through the same bind view as the cluster
+      # (`postgres` cannot traverse the volume's 0700 root). Not encrypted: an
+      # appliance has no operator-held secret at first boot to derive a
+      # passphrase from, and a passphrase stored beside the repository on the
+      # same volume would protect nothing; the volume is the unit of at-rest
+      # protection (the cloud's volume encryption).
+      backup = {
+        enable = lib.mkDefault true;
+        repositoryPath = lib.mkDefault "${postgresView}/pgbackrest";
+        encryption.enable = lib.mkDefault false;
+      };
     };
     #
     # With runtime selection every PostgreSQL unit below exists in the one
@@ -1309,10 +1388,10 @@ in
     # The optional PostgreSQL tier of ah-postgresql.nix (not enabled by the
     # hub, but an operator's configuration may): gated like the cluster.
     systemd.services.pgbouncer = lib.mkIf (rt && pgCfg.pgbouncer.enable) pgGate;
-    systemd.services.pgbackrest-stanza-create = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
-    systemd.services.pgbackrest-full = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
-    systemd.services.pgbackrest-diff = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
-    systemd.services.pgbackrest-incr = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
+    systemd.services.pgbackrest-stanza-create = pgBackupUnit;
+    systemd.services.pgbackrest-full = pgBackupUnit;
+    systemd.services.pgbackrest-diff = pgBackupUnit;
+    systemd.services.pgbackrest-incr = pgBackupUnit;
     systemd.timers.pgbackrest-full = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
     systemd.timers.pgbackrest-diff = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
     systemd.timers.pgbackrest-incr = lib.mkIf (rt && pgCfg.backup.enable) pgGate;
@@ -1344,6 +1423,8 @@ in
       script = ''
         install -d -m 0700 -o postgres -g postgres ${postgresParent}
         install -d -m 0700 -o postgres -g postgres ${postgresParent}/${pgCfg.package.psqlSchema}
+        # The pgBackRest repository (`backup.repositoryPath`, seen through the view).
+        install -d -m 0700 -o postgres -g postgres ${postgresParent}/pgbackrest
         # The mount point of the bind mount (a tmpfs path, gone every boot).
         install -d -m 0711 ${postgresView}
       '';
@@ -1535,6 +1616,15 @@ in
       }
       # Nothing to snapshot before the hub has created its database.
       // gateConditions [ dbPath ] [ "db-sqlite" ];
+      # The hub's own environment for the parts the daemon key's loader reads:
+      # `AH_HOME` and `HOME` select the host configuration and the key's
+      # storage, and the key file sits beside the database, in `dbDir`, which
+      # the unit reads.
+      environment = {
+        AH_HOME = cfg.stateDir;
+        HOME = cfg.stateDir;
+      }
+      // lib.optionalAttrs volume { AH_DAEMON_DB_PATH = dbPath; };
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
@@ -1602,6 +1692,8 @@ in
           cfg.user
           "--postgres-url"
           hubPostgresUrl
+          "--postgres-min-memory-mib"
+          (toString cfg.runtimeSelection.postgresMinMemoryMiB)
         ]);
         ExecStartPost = selectionSupportScript;
         # The refusal is the unit's message (spec section 6): journal and the

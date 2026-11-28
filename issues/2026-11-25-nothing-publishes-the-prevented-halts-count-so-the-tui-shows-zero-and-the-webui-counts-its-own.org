@@ -1,0 +1,179 @@
+#+TITLE: Nothing publishes a session's prevented-halts count: the TUI's "N halts prevented" is always 0 and the WebUI chip counts its own, client-side, over one page of events
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ =e3549fff25= (origin/agents); reported by the operator
+  :area: crates/ah-tui/src/view_model/session_viewer_model.rs (=set_halts_prevented=, =halts_prevented=), crates/ah-tui/src/view_model/agent_session_model.rs (same two), crates/ah-analytics/src/prevented_halts.rs (=PreventedHaltsDerivation=), crates/ah-rest-server/src/handlers/analytics.rs (the only production registration), webui/app/src/pages/task-details/task-details-page-vm.ts (=preventedHaltsCount=), webui/shared/src/viewmodel/task-health-chips-vm.ts (=countPreventedHaltEvents=), specs/Prevented-Halts-Metric.md (PHM-AREQ1), milestones/Session-Analytics.milestones.org (M3, M4)
+  :END:
+
+* Observed
+
+  The counting rule exists and is correct: =PreventedHaltsDerivation=
+  implements the selection and the per-episode dedup of
+  =specs/Prevented-Halts-Metric.md= § "Counted Events", with its own tests
+  (=crates/ah-analytics/tests/prevented_halts.rs=). Its only production
+  registration is the rollup endpoint, =GET /api/v1/analytics=
+  (=crates/ah-rest-server/src/handlers/analytics.rs:130=).
+
+  **No production code ever gives a per-session count to a session view.**
+  Every writer of the TUI's count is a test; at =e3549fff25=:
+
+  #+begin_example
+  $ git grep -n "halts_prevented" -- 'crates/**/*.rs' | grep -v '/tests/'
+  crates/ah-tui/src/view_model/session_indicators.rs:77:    pub halts_prevented: usize,
+  crates/ah-tui/src/view_model/session_indicators.rs:90:        halts_prevented: usize,
+  crates/ah-tui/src/view_model/session_viewer_model.rs:534:    pub halts_prevented: usize,
+  crates/ah-tui/src/view_model/session_viewer_model.rs:819:            halts_prevented: 0,
+  crates/ah-tui/src/view_model/session_viewer_model.rs:1893:    pub fn set_halts_prevented(&mut self, count: usize) {
+  crates/ah-tui/src/view_model/agent_session_model.rs:218:    halts_prevented: usize,
+  crates/ah-tui/src/view_model/agent_session_model.rs:418:            halts_prevented: 0,
+  crates/ah-tui/src/view_model/agent_session_model.rs:566:    pub fn set_halts_prevented(&mut self, count: usize) {
+  #+end_example
+
+  The field is initialised to =0= in both constructors, the two setters are
+  called from six test files and from nothing else, and no production code
+  assigns the public field directly either. So in a live session, in a replayed
+  recording and in the Agent Activity view, the status row's indicator reads
+  =0 halts prevented= however many halts the session actually had — and the
+  colour rule in =crates/ah-tui/src/view/status_bar.rs:575=, which highlights a
+  non-zero count, can never fire. The field's own doc comment says it is "fed
+  from the analytics store (Session-Analytics M1)"; nothing feeds it.
+
+  The WebUI reaches the same indicator the other way. Its Task Details chip
+  computes a count of its own, in TypeScript, over the events the page loaded
+  first (=webui/app/src/pages/task-details/task-details-page-vm.ts:1889=):
+
+  #+begin_example
+  const preventedHaltsCount = createMemo(() =>
+    countPreventedHaltEvents(initialActivityEvents() as unknown as PreventedHaltSourceEvent[]),
+  );
+  #+end_example
+
+  =countPreventedHaltEvents= (=webui/shared/src/viewmodel/task-health-chips-vm.ts=)
+  is a second implementation of the counting rule. Being bound to
+  =initialActivityEvents=, it also misses every qualifying event that arrives
+  after the page's first load, so the chip is stale for exactly the sessions
+  the metric is about: the long-running ones.
+
+  Two surfaces, one metric, and three different numbers possible for one
+  session: =0= in the TUI, a client-side count in the WebUI, and the
+  derivation's own count in =GET /api/v1/analytics=.
+
+* Expected
+
+  =specs/Prevented-Halts-Metric.md= § "Summary" makes the per-session count
+  "the primary session-health indicator surfaced in the session viewer status
+  bar and the WebUI Task Details page", and § "Counting Methodology" § "Per-session
+  count" defines it as "the value shown in the status-bar / Task-Details
+  indicator" — the deduped count of that session's counted events, not =0= and
+  not a per-page approximation.
+
+  PHM-AREQ1 (operator, 2026-11-25) decides where it is computed: once, by
+  =PreventedHaltsDerivation=, in the daemon or in the process that hosts the
+  session, published live over the session channel or API the surface already
+  consumes, with the TUI and the WebUI displaying only what they are given and
+  the WebUI's =countPreventedHaltEvents= removed rather than kept as a second
+  rule.
+
+  =milestones/Session-Analytics.milestones.org= M3 was closed on the TUI
+  indicator ("Replace the SessionViewer status-bar snapshot count with the 'N
+  halts prevented' indicator") and M4 on the WebUI chip. Both are rendering
+  work that landed; neither end was connected to the derivation, and M3's
+  verification entries test the view model with a count handed to it by the
+  test, which is why the gap survived a green milestone.
+
+* Evidence
+
+  - =git grep= above, at =e3549fff25= (=origin/agents=, fetched 2026-11-25).
+  - The derivation's single production registration is
+    =crates/ah-rest-server/src/handlers/analytics.rs:130=, inside
+    =get_analytics=, whose output is a *rollup* projection
+    (=AnalyticsRollup=) at the requested scope — not a per-session value any
+    session view reads.
+  - The TUI tests that "verify" the indicator set the count themselves:
+    =crates/ah-tui/tests/session_viewer_indicators_tests.rs:185= (=7=),
+    =:256=, =:296=, =:338= (=3=), =crates/ah-tui/tests/status_row_layout.rs:222,229=,
+    =crates/ah-tui/tests/snapshot_session_viewer_status_bar.rs:96=,
+    =crates/ah-tui/tests/agent_session_view_render.rs:770=,
+    =crates/ah-tui/tests/status_row_template.rs:108,372=.
+  - The WebUI tests likewise exercise =countPreventedHaltEvents= directly
+    (=webui/app/src/viewmodel/__tests__/task-health-chips-vm.test.ts:26=) and a
+    scenario test counts with it rather than against a served value
+    (=webui/app/src/test/__tests__/session-analytics-m4-scenario.test.ts:107=).
+  - Searched before filing, on a checkout synced to =origin/agents=: =issues/=
+    (1121 files; none on this metric), and the resolved archive by pickaxe.
+    =git log -i -S'set_halts_prevented' -- issues/= is empty;
+    =git log -i -S'halts prevented' -- issues/= finds only the narrow-status-row
+    issue, recorded =2411fd5215= and closed =18120066c6= (the row cut the words
+    on a narrow terminal), which quotes the indicator's text and says nothing
+    about where its number comes from. The two open neighbours,
+    =2026-11-20-the-session-viewer-status-bar-spec-lists-default-templates-...=
+    (a spec/render mismatch) and
+    =2026-10-31-the-session-viewer-reserves-a-gutter-column-...=, are likewise
+    about the row, not the value.
+
+* Plan
+
+  Fixed under PHM-AREQ1 by publishing the derivation's per-session count from
+  the session's host (daemon or hosting process) over the channel each surface
+  already consumes, feeding both TUI view models from it, serving it to the
+  WebUI chip and deleting =countPreventedHaltEvents=. The gap is recorded in
+  Session-Analytics M3 and M4, whose closures left the two ends unconnected.
+
+* Resolution
+
+  Fixed 2026-11-25 against =specs/Prevented-Halts-Metric.md= PHM-AREQ1. The
+  count is now computed once and published; both surfaces only display it.
+
+  - *The one computation.* =ah_analytics::SessionPreventedHalts=
+    (=crates/ah-analytics/src/prevented_halts.rs=) folds a session's events
+    through =PreventedHaltsDerivation= — it adds no rule of its own — and
+    publishes the running level. =publish_after= is the per-event publisher,
+    =publish_history= the one a host sends for a session's stored events.
+  - *The wire shape.*
+    =ah_rest_api_contract::SessionEvent::PreventedHalts(SessionPreventedHaltsEvent
+    { count, timestamp })=, appended last in the SSZ union. A publication, not
+    a source event: never stored, never carrying an SSE id, and a level rather
+    than an increment, so reconnects and late joiners are consistent. It is a
+    =SessionEvent= variant rather than a separate SSE event type (the
+    =cache_warmth= shape) because the TUI's session channel is typed as this
+    enum, so a separate frame type would be invisible to it.
+  - *The hosts.* The daemon's =build_session_event_sse=
+    (=crates/ah-rest-server/src/handlers/sessions.rs=) publishes the fold over
+    the stored history when a stream opens, then a fresh level per live
+    episode; the live recorder's =RecorderEventSinks=
+    (=crates/ah-tui/src/record.rs=) publishes to the viewer it hosts.
+  - *The TUI.* =session_event_from_contract= / =convert_api_session_event=
+    forward it 1:1; =AgentSessionViewModel::handle_session_event= adopts it for
+    the Agent Activity footer and =SwitchableSession::feed_session_event=
+    forwards it to the native status bar. =ah-tui= holds no counting rule.
+  - *The WebUI.* =countPreventedHaltEvents=, =PreventedHaltSourceEvent=,
+    =PREVENTED_HALT_EVENT_TYPES= and =preventedHaltEpisodeKey= are *deleted*.
+    The Task Details page subscribes to the event stream it already holds and
+    keeps the last published count (=task-details-page-vm.ts=), read with
+    =readPreventedHaltsPublication=
+    (=webui/shared/src/viewmodel/task-health-chips-vm.ts=).
+
+  Regression tests, all of which fail if the publication is removed, replaced
+  by a constant, or loses the dedup:
+  =e2e_recorded_anti_halting_recovery_shows_one_halt_prevented_in_the_tui= and
+  =e2e_prevented_halts_publication_keeps_the_episode_dedup_in_the_tui=
+  (=crates/ah-tui/tests/prevented_halts_published.rs=),
+  =e2e_sse_publishes_the_sessions_prevented_halts_count=
+  (=crates/ah-rest-server/tests/sse_event_filtering_tests.rs=), the
+  =RecorderEventSinks= tests in =crates/ah-tui/src/record.rs=, the publication
+  tests in =crates/ah-analytics/tests/prevented_halts.rs=, and the
+  cross-surface parity pair
+  =test_prevented_halts_tui_and_webui_show_the_same_count_for_one_recorded_session=
+  (Rust + =webui/app/src/viewmodel/__tests__/prevented-halts-cross-surface-parity.test.ts=,
+  tied by =crates/ah-tui/tests/fixtures/prevented_halts_cross_surface.json=).
+
+* Related
+
+  - =specs/Prevented-Halts-Metric.md= PHM-AREQ1 — the authoritative
+    requirement this is fixed against.
+  - =milestones/Session-Analytics.milestones.org= M3 (TUI indicators) and M4
+    (WebUI Task Details chip).
+  - =specs/Session-Viewer-Status-Bar.md= — the row that shows the indicator.

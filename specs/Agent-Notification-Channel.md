@@ -112,6 +112,55 @@ other readers, and no human sink receives it
 `anc_areq3_show_reads_and_ack_retracts`,
 `anc_areq3_digest_never_falls_through_to_a_person`).
 
+### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
+
+Every session Agent Harbor launches, with or without `--role`, receives an
+`ah-lib` system prompt with a short section on how this session receives Agent
+Harbor's messages, assembled for the delivery tier the launch resolved
+(§ "Per-agent support"). It describes that tier only, and a session whose tier is
+`none` gets no section. It says once that the messages come from Agent Harbor,
+report facts rather than give instructions, mark quoted outside text as
+untrusted, and are seen by the operator too.
+
+Rationale: each message otherwise has to explain itself, and every word of the
+prompt is sent with every request.
+
+Observed when it holds: a launch without `--role` is delivered a prompt whose
+notification section matches its tier, for every tier, with no other tier's
+text; a `none` launch has no section; a test bounds the section's length.
+
+### ANC-AREQ5: A harness message is one tagged line per event `[status:approved]`
+
+Each event Agent Harbor adds to the conversation (the Active Proxy's note, TUI
+injection) is one element named after its severity, holding its kind and
+summary, with no header, footer, note id or prose around it:
+
+```text
+<harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
+```
+
+A replacement or a withdrawal is one such element too. Text from a model, a
+tool, a file or an event still cannot become a message Agent Harbor treats as
+its own, and an event quoting an outside source stays marked untrusted.
+
+Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
+its event.
+
+Observed when it holds: a `thinking.stall` warning reaches a `proxy-inject`
+session as one `<harness-warning>` line and its withdrawal as one
+`<harness-info>` line; an external event's element marks it untrusted; a model
+turn echoing a harness element is not folded as Agent Harbor's.
+
+### ANC-AREQ6: The monitor bootstrap says it enables the notifications `[status:approved]`
+
+The assistant text of the synthetic monitor-launch turn (§ "Proxy first-response
+monitor bootstrap") is `I'll enable all agent-harbor notifications.`
+
+Rationale: the line reads as the agent's own short statement of intent.
+
+Observed when it holds: the synthetic turn carries exactly that text on every
+wire the bootstrap supports.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -895,13 +944,18 @@ responded, which request they responded to, and the command that retrieves it:
 }
 ```
 
-The three kinds, each with a detector and a retrieval command (M7):
+The three kinds, each with a detector and a retrieval command (M7), and a
+fourth proposed on 2026-11-25 (`operator.edited`, not built: the operator's
+edits through the WebUI of a file the agent owns, whose summary names only the
+targets and enumerated values Agent Harbor checked, never the operator's
+words):
 
-| Kind                     | Published when                                                                                                                                    | `follow_up`                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                       | `ah feedback show <id> --task <task>`       |
-| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                           | `ah session delivery <session> <operation>` |
-| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it | `ah agent command reply <notification>`     |
+| Kind                     | Published when                                                                                                                                                                              | `follow_up`                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                                                                 | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                                                                     | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it                                           | `ah agent command reply <notification>`     |
+| ☐ `operator.edited`      | the session's holder applied the operator's UI actions to a file the session owns (a burst, 2 s after the last; [UI-Actions-On-Session-Files.md](UI-Actions-On-Session-Files.md) UIA-AREQ7) | `ah agent edits show <id>`                  |
 
 The two delivery kinds are published from the one projection step every finalization path
 of the durable inbox converges on, at finalization rather than acceptance — so the pointer
@@ -1618,12 +1672,22 @@ allowlist, because a viewer's claim that an event is admitted is not evidence.
 
 - _Performed_: done. The viewer never opened a write transaction.
 - _Unavailable_ (no running daemon, a daemon that predates the request and closes
-  the connection on it, a sandboxed caller, an unreadable answer) or _declined as
+  the connection on it, an unreadable answer) or _declined as
   version skew_ (`wrong_database`, `unsupported_version`, `unsupported`,
   `not_admitted`): the viewer writes the file itself, exactly as before. A write
   is never lost to a version mismatch in either direction. A viewer older than
   this rule never forwards and writes directly; the daemon tolerates it, because
   its own writes are ordinary writers of one WAL file under SQLite's busy handler.
+- _Denied_ (RA-M1b S4: the control socket's gate refused a peer the kernel does
+  not attest unsandboxed): the daemon answers `refused` with kind `failed` and the
+  message `denied by the control socket's gate: ...`, a reply that is not "write it
+  yourself". Before S4 the gate answered an error string, which a viewer read as an
+  absent daemon and answered by writing the file itself; the refusal then held only
+  as far as the sandbox hid the file. `SessionWrite` (the wrapper's registry writes
+  and the proxy ledger's) answers the same way with its own `failed` reply. The
+  Linux sandbox cannot hide a file that does not exist when it starts; that
+  boundary is the sandbox's, recorded in
+  `issues/2026-11-26-a-sandboxed-peer-the-control-socket-gate-refuses-writes-the-queue-and-session-registry-itself.org`.
 - _Failed_ (the daemon tried and its database was locked) or _no answer within
   `LAUNCH_DATABASE_LOCK_WAIT`_: the viewer does **not** write the file itself,
   because it would wait on the same lock. The run goes on without the
@@ -1631,6 +1695,15 @@ allowlist, because a viewer's claim that an event is admitted is not evidence.
 - _Unavailable_ (the daemon could not open its own store for the write, for
   instance for lack of descriptors): nothing was attempted, so the viewer writes
   directly, as for an absent daemon.
+
+**Direct writes that remain while a daemon is up.** After RA-M1b only these cases
+write the file from a viewer while the daemon answers: _version skew_
+(`wrong_database`, `unsupported_version`, `unsupported`, `not_admitted`: an older
+daemon declining a newer viewer, or a request for another database) and
+_unavailable_ (the daemon could not open its own store). None can be pushed to a
+waiting reader by the daemon, because the daemon did not perform the write: a
+reader that waits on the daemon's push covers them with its timed poll
+(RA-M7). Denying them instead would lose the write, so they stay.
 
 **The daemon gives up before its viewer does.** The daemon works on one write
 for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and
@@ -2323,13 +2396,19 @@ falls back cannot redeliver what the endpoint handed out. A batch is marked
 delivered when the endpoint answers; a hook that dies before printing it loses it
 rather than delivering it twice.
 
-**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
-database **only** when the endpoint is unreachable, meaning the connect failed and
+**Which route the hook takes.** It prefers a bound endpoint. It falls back
+**only** when the endpoint is unreachable, meaning the connect failed and
 nothing was drained. A refusal, a failed exchange, or no answer within 10
 seconds delivers nothing in that run and is logged, so a tool call is never
 stalled on a wedged endpoint and an endpoint fault is never masked by a second
-route. Every outcome still answers the agent with its output format and exit
-status 0.
+route. Outside an agent's sandbox the fallback is the database. Inside one
+(`AH_AGENT_SANDBOX=1`) the hook never opens the database, which may be
+encrypted under a key a sandbox never holds: its fallback is the daemon's
+session-queue route, `POST /api/v1/session-queue/native-hook` on the daemon's
+session listener with the session's capability token, and with no route it
+delivers nothing (Encrypted-Chat-History-Database.md § "Who loads the daemon
+key", item 9). Every outcome still answers the agent with its output format and
+exit status 0.
 
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
@@ -2436,8 +2515,12 @@ write transaction) and withdrawal on the trusted side:
 - `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
   nested `ah agent start` sets it on the agent the same way;
 - the monitor uses it only when it is the session's own and the endpoint is
-  scoped to exactly that session, and falls back to the database only when the
-  endpoint is unreachable.
+  scoped to exactly that session, and falls back only when the endpoint is
+  unreachable: to the database outside an agent's sandbox, and inside one to
+  the daemon's session-queue route (`POST /api/v1/session-queue/monitor`, the
+  same requests and answers, scoped by the session's capability token), never
+  to the database (Encrypted-Chat-History-Database.md § "Who loads the daemon
+  key", item 9).
 
 A session whose monitor would have neither that endpoint nor the database write
 gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no
@@ -2991,7 +3074,7 @@ organization was read from the request instead of the authenticated context.
   (§ "Who hosts it").
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

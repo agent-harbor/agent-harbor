@@ -19,14 +19,19 @@ import {
   type MilestoneReview,
   type NeedsYouItem,
   type ReviewRecord,
-} from '../components/changes-sidebar/changes-api';
+} from '../components/changes-sidebar/changes-api.js';
 import {
   CATALOG_DIR,
   MILESTONES_PATH,
   OVERVIEW_PATH,
   whiteboardChangedFiles,
   whiteboardHeads,
-} from './whiteboard-session';
+} from './whiteboard-session.js';
+import {
+  createStandInUiActions,
+  type StandInUiActions,
+  type StandInUiActionsOptions,
+} from './ui-actions.js';
 
 const DAY = 24 * 3600 * 1000;
 
@@ -992,21 +997,42 @@ export interface MockChangesOptions {
   fixture?: MockChangesFixture;
   /** Simulated latency per call, in ms (default 0). */
   latencyMs?: number;
+  /** The ledger and change reads never answer (the sidebar's loading state). */
+  pending?: boolean;
+  /**
+   * The UI action service's stand-in over this fixture's files and ledger
+   * (its races and an unreachable executor), or `false` for a client without
+   * one (catalog fields read-only, AREQ cards on the AREQ methods).
+   */
+  actions?: Omit<StandInUiActionsOptions, 'files' | 'areqs'> | false;
 }
 
 export function createMockChangesApi(options?: MockChangesOptions): ChangesApi & {
   /** Test hook: the current in-memory ledger. */
   readonly state: MockChangesFixture;
+  /** Test hook: the UI action stand-in (absent with `actions: false`). */
+  readonly actions?: StandInUiActions;
 } {
   const state = structuredClone(options?.fixture ?? createMockFixture());
+  const actions =
+    options?.actions === false
+      ? undefined
+      : createStandInUiActions({
+          ...(options?.actions ?? {}),
+          ...(state.files ? { files: state.files } : {}),
+          areqs: state.areqs,
+          ...(options?.latencyMs ? { latencyMs: options.latencyMs } : {}),
+        });
   state.sentToManager ??= [];
   const sent = state.sentToManager;
   let conversations = 0;
   let revision = 1;
   const delay = <T>(value: T): Promise<T> =>
-    options?.latencyMs
-      ? new Promise(resolve => setTimeout(() => resolve(value), options.latencyMs))
-      : Promise.resolve(value);
+    options?.pending
+      ? new Promise<T>(() => undefined)
+      : options?.latencyMs
+        ? new Promise(resolve => setTimeout(() => resolve(value), options.latencyMs))
+        : Promise.resolve(value);
 
   const find = (key: string): Areq => {
     const found = state.areqs.find(a => a.key === key);
@@ -1020,6 +1046,7 @@ export function createMockChangesApi(options?: MockChangesOptions): ChangesApi &
 
   return {
     state,
+    ...(actions ? { actions } : {}),
     listAreqs: () =>
       delay({
         revision: `mock-${revision}`,

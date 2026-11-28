@@ -14,6 +14,8 @@ does with the replies.
 - A talker summary over the token limit is asked for again, shorter, and
   one still over the limit after the retries is returned as over the limit,
   never cut.
+- C9-4: the talker summary carries the brief's Expected questions with
+  their answers, verbatim, and the token limit counts them.
 
 Doubles, and why each is justified: the model is a scripted transport
 (`Client(transport=...)`), because what is tested is the writer's handling
@@ -182,3 +184,58 @@ def test_no_preregistered_question_reaches_the_writer_prompt():
         assert '"questions"' not in sent and '"must_contain"' not in sent
         for q in s["questions"]:
             assert q["text"] not in sent
+
+
+EQ_BRIEF = """# Call brief: x
+
+## Situation
+
+Something happened.
+
+## Expected questions
+
+- **Which branch?** Branch [b1].
+- **How   long?** Not known.
+
+## Facts
+
+- a fact
+"""
+
+
+def test_talker_summary_appends_every_expected_question_verbatim():
+    out = tpl.talker_summary("  The summary.  ", EQ_BRIEF)
+    assert out == ("The summary.\n\n" + tpl.TALKER_EXPECTED_HEADING + "\nWhich branch? Branch [b1].\n"
+                   "How long? Not known.")
+
+
+def test_talker_summary_without_expected_questions_is_the_summary():
+    assert tpl.talker_summary(" The summary. ", "# brief\n\n## Situation\n\nx\n") == "The summary."
+
+
+def test_the_limit_counts_the_expected_questions(monkeypatch):
+    """A summary that fits alone but not with the appendix is written again."""
+    monkeypatch.setattr(writer, "SUMMARY_TOKEN_LIMIT", 16)  # the appendix is 13 words
+    script = Script("one two three four five six", "one two")
+    summary, tokens, ok, attempts, _ = writer.write_summary(Client(transport=script), EQ_BRIEF, "call_request",
+                                                            words)
+    assert attempts == 2 and ok and summary.startswith("one two\n\n") and "Which branch? Branch [b1]." in summary
+    assert tokens == words(summary)
+
+
+def test_run3_talker_items_with_expected_questions_fit_the_limit():
+    """C9-4 on the 12 committed run-3 briefs: every talker item, with the
+    Expected questions appended, is within SUMMARY_TOKEN_LIMIT, counted with
+    the talker's own tokenizer exactly as the talker prefills the item (the
+    real tokenizer, not a double: this is the measured figure)."""
+    sys.path.insert(0, str(HERE.parent.parent / "conductor"))
+    import talker_prompts
+    from tokens import TalkerTokenizer, talker_item
+
+    run3 = json.loads((HERE.parent / "results" / "2026-11-24-c9-run3.json").read_text())["part_a"]["situations"]
+    tok = TalkerTokenizer()
+    assert len(run3) == 12
+    for s in run3:
+        assert tpl.expected_questions(s["brief_markdown"]), s["id"]
+        item = talker_prompts.brief_item(tpl.talker_summary(s["summary"], s["brief_markdown"]))
+        assert tok.count(talker_item(item)) <= writer.SUMMARY_TOKEN_LIMIT, s["id"]

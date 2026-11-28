@@ -1,4 +1,4 @@
-<!-- cspell:words RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
 
 ## AH Configuration
 
@@ -619,6 +619,12 @@ Configuration keys are therefore split into two classes:
     reported (see [`[repository-fetcher]`](#repository-fetcher-section)).
     The daemon goes further and reads the section only from the system,
     managed and user files.
+  - `[badges] merge-detector-interval` and `merge-detector-lookback`
+    (☐ badge M6, approved 2026-11-26 by operator, relayed by fm-mgr) — honoured only from trusted scopes
+    (`TrustedScopesOnly`), and read by the daemon only from the system,
+    managed and user files, as `[repository-fetcher]` is: a repository could
+    otherwise stop the periodic merge detector watching the user's requests
+    or make it pass at its floor (see [`[badges]`](#badges-section)).
   - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
     repository may turn reporting off (or into a dry run) and remove
     subsystems, never turn it on, and its `endpoint`, which would receive the
@@ -689,6 +695,12 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     environment or command-line scope may only lower `policy` or narrow the
     caps, classes, pools and providers, never enable renting or raise a cap
     (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
+  - `intents.from-links.session-popup` — whether a session popup link from the
+    operating system's URL handler or `ah open` asks first. A link a web page
+    fires must not reach a popup unconfirmed against the user's choice, so the
+    key is a ladder from `open` (the default) to `ask`: any scope may turn the
+    confirmation on, and none can turn off a stricter value
+    ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1010,7 +1022,8 @@ number of keys refused from it by scope.
   guard against keys outside the schema.
 - **First `host` set.** The keys whose spec sections already say they are
   read from host files only, or that the daemon reads for its own behaviour:
-  every `[repository-fetcher]` key; `user-config-location` (system only);
+  every `[repository-fetcher]` key; the `[badges]` detector keys (badge M6);
+  `user-config-location` (system only);
   `daemon.autostart`, `daemon.accept-remote-tasks`,
   `daemon.idle-timeout-secs`; `[servers.<name>] enroll`, `join_vault`,
   `vault_fingerprint` and `device_name`; the account limits scheduler's keys
@@ -1568,6 +1581,28 @@ key-storage = "os-store"   # default; or "file"
 - `"file"`: Linux keeps the key in a `0600` key file (the OS store is still
   consulted first). macOS and Windows ignore the value with a warning.
 
+`index-features` lists the indexing and search features the history store
+builds
+([Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md),
+"Index features are configurable"):
+
+```toml
+[history]
+index-features = ["words", "identifier-parts", "full-trigrams"]
+```
+
+- `"words"`: stemmed words, phrases and short words. Always on.
+- `"identifier-parts"`: camelCase, PascalCase, snake_case, kebab-case, dotted
+  and path terms are indexed as their parts too.
+- `"vocabulary-trigrams"`: trigrams of the distinct indexed words, for
+  substrings inside words and did-you-mean suggestions.
+- `"full-trigrams"`: trigrams of all the text, for substrings anywhere.
+
+Absent, a store keeps the features it was built with; a new store builds
+`words` and `full-trigrams`. A server that opens a store built with other
+features rebuilds the affected index tables. A search reports the features
+its store has, and names the parts of a query the store cannot serve.
+
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
 
@@ -1715,6 +1750,66 @@ New keys:
   the managed interactive-login flow before retrying the request. On macOS M8
   it enables status-check, browser-survey, and best-effort import recovery, but
   interactive login still fails closed until M9.
+
+### `[cloud]` Section
+
+`ah cloud`, the Claude Code for web integration
+([3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md#registry-cld-areq1)):
+
+```toml
+[cloud]
+registry-server = ""   # the [servers.<name>] holding the hub's cloud-session registry; empty = local only
+
+[cloud.events]         # where `ah cloud watch` publishes (CLD-M4)
+silent-after = "30m"
+coordinator-command = ["sh", "-c", "ai --record-event --type \"$AH_CLOUD_EVENT_KIND\" --summary \"$AH_CLOUD_EVENT_SUMMARY\""]
+attention-log = "~/.local/state/fleet-attention/cloud-mgr/events.log"
+limit-follow-up = true
+
+[[cloud.approval.rules]]   # what `ah cloud approve` may allow (CLD-M4)
+repo = "github.com/metacraft-labs/accounting-pm"
+tools = ["Bash"]
+commands = ["cargo test", "cargo test *"]
+auto = false
+```
+
+The whole `[cloud]` section is read from the user configuration only: a
+repository's `.agents/config.toml` does not choose where session records go,
+which commands the watcher runs, or what a cloud session of that same
+repository may be allowed to run.
+
+- `cloud.registry-server`: the `[servers.<name>]` catalog entry whose
+  `/api/v1/cloud-sessions` registry this device shares its session records
+  with, and that `ah cloud list --registry` reads. Empty (the default) keeps
+  the registry local only (the `cloud_sessions` table of the CLI's own
+  database). A catalog name, never a URL; read from the user configuration
+  only, like `credentials.account-limits.sync-server`.
+- `cloud.events.silent-after`: a duration (default `30m`): how long a
+  `running` session may show no new event before `ah cloud watch` publishes
+  it as `cloud.silent` (`--silent-after` overrides it).
+- `cloud.events.coordinator-command`: an argv list, run with no shell once
+  per event; the event JSON is on stdin and `AH_CLOUD_EVENT_KIND`,
+  `AH_CLOUD_EVENT_SUMMARY`, `AH_CLOUD_SESSION_ID` and `AH_CLOUD_BATCH_ID` are
+  in its environment. Exit 0 within 30 seconds is a delivery; anything else
+  is retried from that event at the next pass. Absent, it defaults to the
+  fleet's `ai --record-event --type=<kind> --summary=<summary> --host=<host>`
+  when `ai` is on `PATH` (otherwise the watcher warns and has no coordinator
+  sink); `[]` turns the sink off.
+- `cloud.events.attention-log`: a file path (default none; a leading `~/` is
+  the home directory) to which the watcher appends one fleet-attention
+  `events.log` line per `waiting-approval`, `waiting-limit`,
+  `waiting-github`, `failed`, `unknown`, `silent` and `batch-complete` event.
+- `cloud.events.limit-follow-up`: boolean (default `true`): whether a
+  `waiting-limit` session gets the follow-up message once its reset time
+  passed (`--no-limit-follow-up` turns it off for one run).
+- `cloud.approval.rules`: an array of tables (default none), first match
+  wins: `repo` (`host/owner/name`, or `host/owner/*`), `tools` (the tools the
+  rule may approve), `commands` (for a shell tool, `*`-patterns the whole
+  command must match; a pattern other than exactly `*` never matches a
+  command holding a shell control character) and `auto` (boolean, default
+  `false`: the watcher answers a matching request itself). No rule allows
+  nothing; `ah cloud approve --deny` needs none. See
+  [Claude-Code-Web.md § Approvals](3rd-Party-Agents/Claude-Code-Web.md#approvals-ah-cloud-approve-cld-areq3-cld-areq11).
 
 ### `[bundles.<name>]` Sections
 
@@ -1957,6 +2052,16 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   host, as `ah session new` resolves it.
 - `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
   that same `default-agents` entry; when it names none, the agent's own default.
+- `manager.executor`: **Flag** `--manager-executor`, **ENV** `AH_MANAGER_EXECUTOR`. The executor
+  (a name or id, as `ah task create --executor` names one) an unpinned Manager session runs on
+  (operator decision, 2026-11-24: "The user can start by designating an executor and the system
+  can use its standard algorithm to pick an executor when it's not specified.";
+  [Manager-Agent.md → FM-AREQ51](Manager-Agent.md#fm-areq51-the-manager-session-is-placed-like-any-session-on-any-server)).
+  Default: none, and the standard executor selection picks one, as for a task without
+  `--executor`. A Manager session whose launch configuration pins its executor (a baseline and
+  its forks) runs on the executor that started its baseline and ignores this key. A named
+  executor the server does not have is refused, as a task's is, and the Manager is reported as
+  unavailable with that reason in `GET /api/v1/manager/status`.
 - ☐ Proposed: `manager.account`: **ENV** `AH_MANAGER_ACCOUNT`. The account every launch of
   the Manager's sessions names, as `--account` names one: the provider's prompt cache is per
   account, so a Manager whose sessions share a cached prefix (a proxy-fed baseline and its
@@ -2561,6 +2666,171 @@ mirror-location = "reprobuild-clones"
   loaded and again at boot.
 - On the server, `interval` replaces the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
+
+### `[badges]` Section
+
+☐ Badge milestone M6 (operator decision 2026-11-24, D7: make the periodic merge
+detector's cadence and lookback configurable; relayed by fm-mgr. The section
+name, the key names, the bounds and the readers below: approved 2026-11-26 by operator, relayed by fm-mgr). The
+daemon-wide settings of the
+[periodic git merge detector](Public-Telemetry-Badges.md) (`DetectorSettings`
+in `ah-rest-server`; `BadgesConfig` in `ah-config-types`).
+
+The section is `[badges]` rather than a part of `[repository-fetcher]` because
+the detector is a consumer of the fetcher, not the fetcher: the fetcher's
+section is shared with the REST server's TOML file under
+`deny_unknown_fields` and describes fetching alone, and the badge's other
+settings are per user (`TelemetryBadgeConfig`, stored in the database), so
+they have no TOML section to extend. `[badges]` holds only keys of the
+machine's own badge work.
+
+Both keys are `host` scope in the
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
+detector is one per daemon and watches the requests of every workspace on
+the machine. Until that proposal is implemented they are read exactly as
+`[repository-fetcher]` is, by the same reader
+(`ah_config_types::host_section`, the daemon scopes `system`, `managed` and
+`user`): from the system file, the account's managed file and the user's own
+file only. A value in any other layer (a repository's `.agents/config.toml`,
+a workspace file even at its enrolled revision, a database layer, the
+environment, `--config` or the command line) is ignored and logged with its
+scope. Both keys are also
+[security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule, so `ah config --explain-security` lists
+them and reports a repository's value as ignored. (It does not yet report an
+enrolled workspace file's or the environment's value as ignored, though the
+daemon ignores it: the defect recorded for `[repository-fetcher]` in
+`issues/2026-11-24-explain-security-reports-a-workspace-files-repository-fetcher-value-as-honoured-although-the-daemon-ignores-it.org`,
+which the `host` scope of CKS-M1 resolves for both sections.)
+
+| Key                              | Type     | Purpose                                                                                                                                                                           | Default |
+| -------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `badges.merge-detector-interval` | duration | How often the detector folds its candidates again, runs a full pass and retries undelivered observations. A fetch that moves a watched remote is judged at once, whatever this is | `1m`    |
+| `badges.merge-detector-lookback` | duration | The oldest request the detector watches, by when a session first opened it                                                                                                        | `90d`   |
+
+```toml
+[badges]
+merge-detector-interval = "5m"
+merge-detector-lookback = "30d"
+```
+
+- Durations use the duration-string form of
+  [`[repository-fetcher]`](#repository-fetcher-section) (`15m`, `1h`, `7d`; a
+  bare number is seconds) and are written as strings.
+- `merge-detector-interval` is at least `10s`: each pass reads the request
+  events of every badge owner on the machine and the fetcher's tables, and a
+  shorter cadence would keep the database busy for no gain, since a
+  fetcher round (the only thing that can show a merge) triggers a judgment
+  of its own.
+- `merge-detector-lookback` is positive and at most `90d`, the badge's longest
+  window: a request opened earlier counts in no window, so watching it longer
+  would change no badge while keeping its head and the fetcher's interest in
+  its remote.
+- **Readers.** The device daemon (`ah daemon serve`) and `ah server start`
+  each read the section from their own host configuration as above; both
+  default to `1m` and `90d` (there is no per-process default, unlike the
+  fetcher's interval). The standalone `ah-rest-server` reads a `[badges]`
+  table from its own TOML file (unknown keys refused). A multi-tenant
+  server runs no detector and ignores the section.
+- **Refusal.** A malformed or out-of-range value in the files the daemon reads
+  (or one of those files that does not load at all) turns the periodic
+  detector off, logged with the key or the file, and the rest of the daemon
+  (the fetcher included) runs: running on the defaults would watch requests
+  the user chose not to, or at a cadence they turned down. A session's
+  finalization still observes merges (M3). The standalone `ah-rest-server`
+  refuses to start, as for `[repository-fetcher]`.
+
+### `[vcs-activity-metrics]` Section
+
+◐ VAM-M1, VAM-M2 and VAM-M3 (the keys below; `forge-import` arrives with
+VAM-M4 and is refused as an unknown key until then; the VAM-M2 keys were added
+in VAM-M2 and the `authors` tables in VAM-M3, approval pending operator
+review). The settings of the
+[VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
+per-author commits and lines counted from the repository state fetcher's
+mirrors (`EngineSettings` in `ah-vcs-activity`;
+`VcsActivityMetricsConfig` in `ah-config-types`). Counting is off by
+default, and so is export (decided 2026-11-26, VCS-Activity-Metrics Q10).
+
+Every key is `host` scope in the
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
+daemon computes one set of counts for the whole host, so no workspace or
+repository file may switch counting on or widen what it counts. Until that
+proposal is implemented the keys are read exactly as `[repository-fetcher]`
+and `[badges]` are, by the same reader (`ah_config_types::host_section`): from
+the system file, the account's managed file and the user's own file only; a
+value in any other layer is ignored and logged with its scope. Every key is
+also [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule.
+
+| Key                                         | Type                         | Purpose                                                                                                                                         | Default  |
+| ------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `vcs-activity-metrics.enabled`              | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
+| `vcs-activity-metrics.include-repos`        | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
+| `vcs-activity-metrics.exclude-repos`        | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
+| `vcs-activity-metrics.max-commits-per-pass` | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
+| `vcs-activity-metrics.min-pass-interval`    | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
+| `vcs-activity-metrics.export`               | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
+| `vcs-activity-metrics.refresh-interval`     | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
+| `vcs-activity-metrics.max-series`           | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
+| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
+| `vcs-activity-metrics.include-authors`      | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
+| `vcs-activity-metrics.exclude-authors`      | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
+| `vcs-activity-metrics.authors.<key>`        | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
+
+```toml
+[vcs-activity-metrics]
+enabled = true
+export = ["otlp"]
+exclude-repos = ["github.com/some-client/*"]
+unresolved-authors = "other"
+
+[vcs-activity-metrics.authors.zahary]
+display-name = "Zahary"
+emails = ["zahary@example.com", "12345+zah@users.noreply.github.com"]
+ssh-keys = ["SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM"]
+openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
+forge-accounts = ["github:12345"]
+```
+
+- **Authors** (VAM-M3, added in VAM-M3, approval pending operator review). Each
+  `[vcs-activity-metrics.authors.<key>]` table declares one author of the
+  [registry](VCS-Activity-Metrics.md#the-registry)'s configuration source,
+  which wins every conflict with the registry's other sources (the user's own
+  global `user.email` and `user.signingkey`, `ah vcs-activity authors`, the
+  forge import). `<key>` is 1 to 64 characters of `[a-z0-9._-]`. Its fields,
+  each optional: `display-name` (1 to 128 printable characters, never
+  exported), `emails` (matched trimmed and without regard to case, after the
+  repository's `.mailmap`), `openpgp-keys` (a 40- or 64-hex fingerprint or a
+  16-hex key id, with or without `0x` and spaces; an 8-hex short id is
+  refused), `ssh-keys` (`SHA256:` fingerprints as `ssh-keygen -l` prints them)
+  and `forge-accounts` (`github:<id>`, `gitlab:<id>` for gitlab.com, or
+  `gitlab:<host>:<id>`). A malformed value, an unknown field, an invalid key,
+  or a feature two configured authors both name (an OpenPGP key by its key id)
+  is refused with the key that names it. The tables are one templated
+  `TrustedScopesOnly` key, `vcs-activity-metrics.authors.*`: a repository or
+  workspace file can neither add an author nor claim a feature. Layers merge
+  author by author: the user's `authors.<key>` table replaces the system
+  file's table of the same key whole, and the system file's other authors
+  stand.
+- Repository globs use the repository state fetcher's syntax: `*`, `?` and
+  `[…]` never match a `/`; `**` matches any number of path components. Author
+  globs match the label, and their `*` matches any character. A malformed or
+  empty pattern is refused, not dropped: a dropped exclusion would count or
+  export what the user excluded.
+- **Export.** With `export = ["otlp"]` the series go through the daemon's own
+  exporter, from the host's `[telemetry.otel]` table; with no such exporter
+  nothing leaves the machine (logged).
+- **Readers.** The device daemon and `ah server start` read the section from
+  their host configuration as above; the standalone `ah-rest-server` reads a
+  `[vcs-activity-metrics]` table from its own TOML file (unknown keys
+  refused). A multi-tenant server refuses to start with `enabled = true`
+  (in its TOML file and at boot), as it refuses `mirror-location =
+"reprobuild-clones"`.
+- **Refusal.** A malformed or out-of-range value in the files the daemon
+  reads (or one of those files that does not load at all) turns the consumer
+  off, logged with the key or the file, and the rest of the daemon runs. The
+  standalone `ah-rest-server` refuses to start.
 
 ### Repository LLM Provider/Account Policy and Credential Switching
 
