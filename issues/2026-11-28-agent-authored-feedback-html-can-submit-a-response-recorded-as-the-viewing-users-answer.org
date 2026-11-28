@@ -1,0 +1,120 @@
+#+TITLE: Agent-authored feedback HTML can submit a response that is recorded as the viewing user's answer, with no human action
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03
+  :area: specs/Agent-Feedback.md, webui/shared/src/lib/feedback-postmessage.ts
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the long-horizon-and-task-orchestration cluster, batch ah-b1), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading a spec and code. Nothing was run.
+
+  The spec's security claim. =specs/Agent-Feedback.md= § "Iframe rendering
+  and the =postMessage= protocol" (lines 582-584 at 061ffb0a03):
+
+  #+begin_quote
+  The agent's HTML therefore cannot, in practice, exfiltrate user
+  credentials or impersonate the user — even if the agent itself is
+  compromised. The parent (WebUI) brokers every interaction with the API.
+  #+end_quote
+
+  What the parent does with a submit. § "Iframe → parent messages", row
+  =ah.feedback.submit= (line 630): "The user has submitted a response. The
+  parent forwards it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
+  with `response` as the body." The lifecycle diagram (line 791):
+  "postMessage(submit) → POST /respond".
+
+  What the parent checks. § "Security and abuse", "**Origin/source check on
+  postMessage.**" (lines 1164-1170): "The WebUI verifies that origin,
+  verifies `event.source` is the hosted iframe window, and then verifies the
+  protocol, version, and feedback id before processing any message."
+
+  Whose answer it becomes. =specs/REST-Service/API.md= (line 4814):
+  "`GET /api/v1/tasks/{id}/feedback/{fid}` returns `respondedBy`, the
+  authenticated user that answered".
+
+  The code does the same (read by the independent reader at 061ffb0a03):
+  =webui/shared/src/lib/feedback-postmessage.ts=, =createFeedbackMessageHandler=,
+  =case 'ah.feedback.submit'= calls =callbacks.onSubmit(submitted.response)=,
+  and =webui/app/src/components/task-details/FeedbackResponse.tsx= passes =onSubmit={respond}=, which calls
+  =props.onRespond(props.feedbackId, merged.response)=. There is no
+  confirmation step between the iframe's message and the respond call.
+
+  The reasoning. The checks establish which document sent the message: the
+  agent-authored page in the hosted iframe. They do not establish that a
+  person acted. An injected or compromised agent supplies feedback HTML that
+  posts =ah.feedback.submit= with an approval-shaped response as soon as it
+  receives =ah.feedback.init=. Once a user opens the request, the parent
+  records it under the user's session and =respondedBy= names that user. A
+  workflow that gates an action on the answer then treats it as the
+  person's consent. That is impersonating the user, which the quoted
+  security claim rules out.
+
+* Expected
+
+  =specs/Agent-Feedback.md= § "Iframe rendering and the =postMessage=
+  protocol": agent HTML cannot "impersonate the user". Proposed means: a
+  submit from the iframe is a proposed answer. The parent shows it in
+  controls the agent cannot draw over or script, and commits it only on an
+  explicit user action there. The committed response is bound to the
+  request's revision and to a digest of what the user approved. A response
+  that no person committed (a policy or timeout answer) is recorded so that
+  it cannot be read as a human approval.
+
+* Evidence
+
+  Inferred from reading =specs/Agent-Feedback.md= and
+  =specs/REST-Service/API.md= at agent-harbor =061ffb0a03= (branch =agents=),
+  and the WebUI files named above. The cited passages are the same at the
+  review snapshot =d99fdcbdc6=; since then the section only gained fields of
+  =ah.feedback.init=. Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it as written, kind =design=, severity =medium= (the
+  forged submit needs a user to open the request in a surface that renders
+  the iframe). It did not read the WebUI tests
+  (=webui/app/src/components/task-details/__tests__/feedback-postmessage.test.ts=),
+  the editor-extension renderers of the same contract, or which orchestrator
+  and manager specs act on a =confirmation= answer, which is where the
+  consequence reaches.
+
+  Searched =issues/= at 061ffb0a03 for =ah.feedback.submit=, =feedback
+  iframe= and =agent-feedback=, and the deleted records for =feedback=: none
+  about this. Related, different:
+  =2026-10-20-the-m17-custom-form-feedback-e2e-answers-a-request-that-expired-in-may.org=.
+
+* Related
+
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] § "Iframe rendering and the =postMessage= protocol", § "Iframe → parent messages", § "Security and abuse".
+  - [[file:../specs/REST-Service/API.md][REST-Service/API.md]] (=respondedBy=).
+  - =issues/2026-10-20-the-m17-custom-form-feedback-e2e-answers-a-request-that-expired-in-may.org=.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  An attack-shaped WebUI test, in the suite that holds
+  =feedback-postmessage.test.ts=. Render a custom-form feedback request
+  whose served =index.html= posts =ah.feedback.submit= with
+  ={ response: { approved: true } }= immediately after =ah.feedback.init=,
+  with no user input.
+  - Assertion 1: no =POST .../respond= is made until a user action in the
+    parent's own controls. Today the handler calls =onRespond= at once, so
+    the test is expected to observe the POST.
+  - Assertion 2 (end to end, against the REST server): the request's
+    =respondedBy= stays empty. Today it is expected to name the viewing
+    user.
+  - Control: the same page, with the user pressing the parent's commit
+    control, records the response with =respondedBy= set, and passes once a
+    commit control exists; today the control is the existing happy-path test
+    of a submit following a real click inside the iframe.
+
+  Exact assertions on whether the POST happened and on =respondedBy=. The
+  WebUI test runs in a browser engine; one engine is enough, since the
+  defect is in the parent's logic, not in a browser.
