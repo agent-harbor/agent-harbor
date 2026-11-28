@@ -353,37 +353,34 @@ fn session_for_answers_a_held_row_in_scope_once_seeded() {
         ManagerWrite::Unknown,
     );
     assert!(
-        session_for(&topics, "a", org, None, true).is_none(),
+        session_for(&topics, "a", org, None).is_none(),
         "not seeded yet"
     );
     topics.roster.begin_seeding();
     topics.roster.end_seeding(true);
+    assert!(session_for(&topics, "a", org, None).is_some(), "org-wide");
     assert!(
-        session_for(&topics, "a", org, None, true).is_some(),
-        "org-wide"
-    );
-    assert!(
-        session_for(&topics, "a", org, Some("t1"), true).is_some(),
+        session_for(&topics, "a", org, Some("t1")).is_some(),
         "its team"
     );
     assert!(
-        session_for(&topics, "a", org, Some("t2"), true).is_none(),
+        session_for(&topics, "a", org, Some("t2")).is_none(),
         "another team's"
     );
     assert!(
-        session_for(
-            &topics,
-            "a",
-            "11111111-1111-1111-1111-111111111111",
-            None,
-            true
-        )
-        .is_none(),
+        session_for(&topics, "a", "11111111-1111-1111-1111-111111111111", None).is_none(),
         "another organization's"
     );
     assert!(
-        session_for(&topics, "missing", org, None, true).is_none(),
+        session_for(&topics, "missing", org, None).is_none(),
         "not held"
+    );
+    let mut unscoped = session("u", SessionStatus::Running);
+    unscoped.org_id = None;
+    session_written(&topics, &unscoped, &Some(None), ManagerWrite::Unknown);
+    assert!(
+        session_for(&topics, "u", org, None).is_none(),
+        "a row without an organization is the store's to decide"
     );
 }
 

@@ -829,15 +829,17 @@ async fn attach_handles(
 /// scope (HHP-M6: a stream open's row check with no store read): `None`
 /// when the roster is not seeded, holds no stored row of the session, or
 /// the row is not in scope, and the caller asks the store as before. The
-/// scope is the store's own rule ([`in_scope`]), as the inbox applies it.
-/// (hub-perf-roster's planned `session_for`, without its bounded wait for
-/// the seed yet: the bench's restart batch arrives after the seed.)
+/// scope is the store's own rule ([`in_scope`]), as the inbox applies it,
+/// for a session with an organization: a row with none (a single-user
+/// server's unscoped rows) is not answered here, and the store decides it
+/// by its `allow_unscoped` rule. (hub-perf-roster's planned `session_for`,
+/// with its signature, without its bounded wait for the seed yet: the
+/// bench's restart batch arrives after the seed.)
 pub(crate) fn session_for(
     topics: &ActiveSessions,
     session_id: &str,
     org_id: &str,
     team: Option<&str>,
-    allow_unscoped: bool,
 ) -> Option<Arc<Session>> {
     if !topics.roster.is_seeded() {
         return None;
@@ -847,7 +849,7 @@ pub(crate) fn session_for(
     let RosterRow::Present { session, .. } = &meta.roster.row else {
         return None;
     };
-    in_scope(session, &meta.roster.team, org_id, team, allow_unscoped).then(|| Arc::clone(session))
+    in_scope(session, &meta.roster.team, org_id, team, false).then(|| Arc::clone(session))
 }
 
 /// Whether a list scoped to `org_id` and the selected `team` shows a session

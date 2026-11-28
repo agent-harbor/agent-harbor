@@ -8315,14 +8315,8 @@ pub(crate) fn roster_holds_tenant_row(
     session_id: &str,
 ) -> bool {
     state.session_store.active_sessions().is_some_and(|topics| {
-        crate::roster::session_for(
-            &topics,
-            session_id,
-            &tenant_id_string(tenant_ctx),
-            None,
-            allow_unscoped_sessions(state),
-        )
-        .is_some()
+        crate::roster::session_for(&topics, session_id, &tenant_id_string(tenant_ctx), None)
+            .is_some()
     })
 }
 
