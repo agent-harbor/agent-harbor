@@ -4169,6 +4169,333 @@ itself proof that the config parses and the filterset compiles.
    draw's largest one. Checked *before* re-running rather than after, and the
    single-job re-run on attempt 2 went green without disturbing its siblings.
 
+* Draw 31 (=b1dbe70032=): eight of ten, and not one test cell ran on linux
+
+  The two cells draw 30 died on are fixed and pushed. Draw 31 came back
+  *eight* of ten, and the step that was supposed to prove the fixes *never
+  started a single test*: the suite's disk pre-flight refused to run it.
+
+  | required context                    | draw 31                                    |
+  |-------------------------------------+--------------------------------------------|
+  | =Build devshell \vert{} aarch64-darwin= | SUCCESS                                |
+  | =Build devshell \vert{} x86_64-linux=   | SUCCESS                                |
+  | =Build package \vert{} aarch64-darwin=  | SUCCESS                                |
+  | =Build package \vert{} x86_64-linux=    | SUCCESS                                |
+  | =Deploy WebUI / deploy-site=        | SUCCESS                                    |
+  | =Deploy Website / deploy-site=      | SUCCESS                                    |
+  | =lint=                              | SUCCESS                                    |
+  | =webui=                             | SUCCESS                                    |
+  | =Deploy Docs site / deploy-site=    | *CANCELLED*, the Cloudflare step hung 60 min |
+  | =Rust tests=                        | *FAILURE*, the linux leg's disk pre-flight |
+
+  Three independent host failures, no product defect in any of them, and the
+  areq2 cell *still* has not run with the fix in it -- three draws now.
+
+** The linux leg refused to start: 19 GiB against a 20 GiB floor
+
+   =Rust tests \vert{} x86_64-linux= (job 140920358053) landed on
+   *gpu-server-002* and exited *78* from =test-rust-unit-shard=, which is the
+   pre-flight's code, not a test failure:
+
+   #+begin_example
+   Cargo target directory
+     path:      /var/lib/github-runner-work/agent-harbor-002//.cache/ah/cargo-target/28263008dde3237e
+     free:      19 GiB
+     required:  20 GiB  (AH_TEST_MIN_FREE_DISK_GB=20)
+   #+end_example
+
+   The guard is right to refuse -- its own text says a suite started here
+   fails instead with "a truncated rustc object file, an opaque linker error,
+   or a missing log". Step 9, =Keep the Cargo target root above the suite's
+   disk floor=, had already run and reported success, so the in-job
+   maintenance did not reclaim the missing gigabyte.
+
+   Measured on the host afterwards: =/var/lib= is *517G used of 536G, 97 %*,
+   and the largest consumer I can see is *=/var/lib/llm-models= at 276G* --
+   self-hosted inference models, not build caches. The runner work datasets
+   are not readable without privileges, so what the caches themselves hold
+   cannot be measured from an unprivileged account, and *nothing here can be
+   freed by this session*: it is a shared CI host, the sweeps delete, and the
+   one visible large consumer is not ours to remove. This is an operator ask,
+   and it is item (23) arriving as a required-context failure rather than as
+   a warning.
+
+   =gpu-server-001=, the other host carrying this label, had *185 GiB free*
+   at the same moment. The leg is therefore a coin flip between a host with
+   room and a host without it. The re-run was taken for exactly that reason
+   and landed on gpu-server-001.
+
+** =Deploy Docs site= built and then hung in Cloudflare for exactly an hour
+
+   Job 140906682473 passed =Install JS deps= and =Build Docs site=, then
+   =Deploy Docs site to Cloudflare Pages= ran from 07:33 to 08:33 and was
+   cancelled on the job's 60-minute bound. Nothing was wrong with the build;
+   the publish never returned. A different failure from draw 30's, which was
+   the incus pool guard killing =yarn install= on a different host -- this
+   context has now been taken by two unrelated infrastructure faults in two
+   consecutive draws.
+
+** A correction: the windows shard is red, and it is NOT a required context
+
+   =Rust tests \vert{} windows-x64= has failed in *every draw that reached a
+   verdict since 2026-11-23* -- draws 25, 29, 30 and 31; 26, 27 and 28 were
+   cancelled, so they say nothing. Always the same step, =Set up the
+   Reprobuild dev environment=, always at the ~90-minute action bound:
+
+   | draw | window                  | span   |
+   |------+-------------------------+--------|
+   | 25   | 07:48:50 -> 09:18:58    | 90 min |
+   | 29   | 14:55:03 -> 16:25:11    | 90 min |
+   | 30   | 03:14:18 -> 04:44:27    | 90 min |
+   | 31   | 07:52:29 -> 09:16:01    | 84 min |
+
+   The witness capture the action leaves behind says the environment itself
+   was fine: =repro dev-env: ready in 1251.1s (provider compiled, environment
+   re-derived)=, followed by the Strawberry Perl warning -- and then the step
+   printed *nothing at all for the remaining ~62 minutes*, with the witness
+   *stdout* file at *0 bytes*. So =repro exec= prepared the environment in 21
+   minutes and the witness command it was supposed to run never produced a
+   byte. The extractor artifact beside it is empty too: =bytes read: 0=,
+   =repro debug artifact: error: truncated string=, which would also explain
+   why every run re-derives instead of reusing.
+
+   *I first read this as a third blocker on =Rust tests=, and it is not.* The
+   aggregate is =rust-tests= at =ci.yml:1406= with
+   =needs: [test, commercial-platform-pg, sandbox-isolation]=; the Windows
+   leg is a separate job, =test-rust-windows= at =ci.yml:2154=, and it is in
+   nobody's =needs=. The required context is the aggregate alone, so Windows
+   cannot hold the gate shut -- it is a real defect in =repro exec= on
+   Windows, worth an operator item of its own, but it is not this campaign's
+   business and no draw was ever blocked by it.
+
+   Worth stating because the misreading is easy and expensive: a check named
+   =Rust tests \vert{} windows-x64= sitting red beside a required context
+   named =Rust tests= looks exactly like a cause of it.
+
+* Draw 31's re-run (=b1dbe70032=): nine of ten, areq2 ran at last, and the fix had a second copy it never reached
+
+  Both single-job re-runs were started after every job in CI run 46121446326
+  and Deploy sites run 46121446270 read =completed=, so no in-flight sibling
+  was cancelled to start them.
+
+  | required context                  | draw 31      | re-run                     |
+  |-----------------------------------+--------------+----------------------------|
+  | the other eight                   | SUCCESS      | SUCCESS                    |
+  | =Deploy Docs site / deploy-site=  | CANCELLED    | *SUCCESS* (6 min)          |
+  | =Rust tests=                      | FAILURE (78) | *FAILURE* (areq2, 208 min) |
+
+  The Docs site cleared on the first attempt after the Cloudflare hang, as it
+  did in draw 30: item (32) is a flake in somebody else's service, not a
+  property of this branch.
+
+  The linux leg landed on =gpu-server-001-agent-harbor-001= (185 GiB free at
+  the time it was dispatched, against =gpu-server-002='s 19 GiB), the disk
+  pre-flight passed, and *the suite ran to the end for the first time in
+  three draws*:
+
+  | step | name                                     | conclusion |
+  |------+------------------------------------------+------------|
+  |    9 | Keep the Cargo target root above the floor | success  |
+  |   23 | Run library-unit tests (shard 1/1)       | *success*  |
+  |   24 | Run session inspection HTTP regressions  | success    |
+  |   25 | Run Linux ah-cli integration suites      | *failure*  |
+
+  Step 23 green is the first result the two draw-30 fixes have produced:
+  =overlapping_recorder_connections_are_reconciled_after_latest_disconnect=
+  and =a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed= both
+  passed inside the 22143-cell shard that had been failing on them. And with
+  step 23 green, step 25 ran -- which is the step the areq2 cell lives in, so
+  this is the first draw whose head could say anything at all about (1)'s fix.
+
+  Exactly *one* cell in the whole shard failed:
+
+  : FAIL [ 468.916s] (26/75) ah-cli::recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux
+  : the view's first content took 5.824524404s; log: .../areq2-first-content-1649692.log (62908 bytes)
+
+** The log says where the five seconds go, and it is not the host
+
+   The per-test log and its =.timing= both reached =test-logs-x86_64-linux-1=
+   of run 46121446326 (attempt 2), so the cell's own two views can be read
+   side by side as they were for draws 26 and 29:
+
+   | view     | socket resize | moment index from RPC | follower scrubbing wired | *native grid sized* | gap      |
+   |----------+---------------+-----------------------+--------------------------+---------------------+----------|
+   | warm     | 14:25:50.872  | 14:25:51.520          | 14:25:51.905             | 14:25:56.218        | *4.313 s* |
+   | measured | 14:25:56.578  | 14:25:56.726          | 14:25:56.802             | 14:26:02.046        | *5.244 s* |
+
+   Two things in that table matter more than the numbers.
+
+   First, *both* views lost this time. Draws 26 and 29 each had a warm view
+   that painted in 0.075 s and 0.472 s beside a measured view that took
+   seconds, which is what identified the defect as a coin flip. Draw 31's
+   re-run flipped tails twice, and the cell reports the second flip.
+
+   Second, the daemon logs *nothing whatsoever* in either gap -- 4.3 and 5.2
+   seconds of silence between the follower being wired up and the grid being
+   sized. =first content after 5.824524404s= is measured from before the
+   =tmux= start, and the grid resize at =14:26:02.046= is where it lands. The
+   cell is not waiting on the host; it is waiting on a frame.
+
+** Why the fix in draw 30 could not have helped: there are two copies of the loop
+
+   =50038c5840= fixed =serve_follower= in
+   =crates/ah-recorder/src/passthrough_recorder.rs=: the writer now waits for
+   the reader's first turn before replaying anything, so a viewer's
+   =RequestScreenBacklog= cannot be raced by the replay. The new test measured
+   19 of 40 followers started from the recording before it and 0 of 40 after.
+   That fix is correct and it stays.
+
+   It is simply not in the path this cell takes. =ah session view --server=
+   attaches to the *runner's* session socket, and that socket is served by a
+   *second, independent implementation of the same replay loop*, in
+   =crates/ah-tui/src/record.rs=. The artifact's own log names it:
+
+   : record.rs:9923: Follower write failed error=Broken pipe (os error 32)
+   : record.rs:10036: Follower gone during backlog replay
+
+   Those two lines are in =setup_session_socket='s writer, not in
+   =serve_follower=. And that writer had the defect verbatim:
+
+   #+begin_src rust
+   let writer_loop = async move {
+       let mut pending = None;
+       for frame in frames {
+           if let Ok(swap) = swap_rx.try_recv() {   // the racy try_recv
+               pending = Some(swap);
+               break;
+           }
+   #+end_src
+
+   One =try_recv= per replayed frame and no wait before the first one -- which
+   is exactly what =serve_follower= looked like before =50038c5840=.
+
+   *On this copy it is not a coin flip. It loses every time.* The replay loop
+   has no yield point of its own: =write_session_follower_frame= awaits a
+   =write_all=, and a =write_all= into a socket with room completes without
+   yielding, so a follower that drains eagerly lets the writer run the WHOLE
+   replay inside one poll -- and the reader sitting in the same =select!=
+   beside it is never polled at all. The screen request is therefore not
+   "sometimes raced"; on this path it is not seen until the replay it was
+   supposed to pre-empt has finished. A viewer is exactly that follower: the
+   in-process one drains onto an unbounded channel as fast as the socket
+   delivers.
+
+   Measured against the real socket with the wait removed: *40 of 40*, every
+   one started from the recording. With the wait: *0 of 40*. That determinism
+   is also what draw 31's re-run shows and what the earlier draws did not --
+   both of its views were slow, 4.313 s and 5.244 s, where draws 26 and 29
+   each had a fast warm view beside a slow measured one.
+
+   /What this does NOT explain, flagged rather than guessed:/ why the warm
+   view painted in 0.075 s (draw 26) and 0.472 s (draw 29) if this path loses
+   deterministically. The likeliest reason is that the tail =Resize= is put
+   there by the first viewer's own attach, so the FIRST attach replays a
+   backlog whose only resize is near its start and sizes its grid early even
+   on the replay path. This measurement cannot speak to that: its fixture
+   seeds the tail resize before any attach, so all forty followers, the first
+   included, see the second-attach shape. Worth settling before anyone reads
+   a fast first attach as evidence about the swap again.
+
+   The consequence is visible in the table above and is not a matter of
+   degree. =subscribe_screen= sends =BacklogFloor=, then =Resize=, then one
+   =PtyData= repaint: the resize arrives *before any output chunk*, so the
+   viewer's =ResizeSequencer= finds it due at =before_chunk = 0= and sizes the
+   grid at once. =subscribe_retained= sends the recording, with the recorded
+   =Resize= wherever it sits in the stream -- and once any earlier viewer has
+   attached, that is at its *tail*. The sequencer then holds the resize until
+   every byte before it has been fed, which is why the grid is sized 5.2 s in
+   and why first paint grows with the recording's length. That last clause is
+   the one thing TMUX-AREQ2 forbids by name.
+
+   So the =ResizeSequencer=, named in draw 29 as the candidate that "would
+   explain the order inversion both logs show", *is* the mechanism -- and it
+   is behaving exactly as specified. It was handed the wrong start.
+
+** The fix, and what measures it
+
+   The wait =50038c5840= added to =serve_follower= is ported into
+   =record.rs='s writer, with the same four branches (the swap; the reader's
+   first-frame signal; the session's own channel; =FIRST_FRAME_GRACE=), the
+   same hold-back of a live frame taken during the wait, and the reader firing
+   the signal at the top of the iteration after the one that handled a frame
+   so every =continue= is covered. =FIRST_FRAME_GRACE= is now =pub= and shared
+   by both loops, so at least the number cannot drift again.
+
+   The guarantee is pinned on this side by a new test against the real
+   socket, =ah-tui='s =session_socket_tests::\\
+   every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it=:
+   a 600-frame recording with a =Resize= at its tail, forty screen requests
+   in turn, each one's first =BacklogFloor= read off the wire. The floor says
+   which start it was given with no ambiguity -- 0 is the backlog's earliest
+   retained byte (nothing is evicted at 600 frames), the recording's byte
+   count is the screen's -- and a swap that pre-empts the whole replay
+   suppresses the replay's own floor, so one floor is all the wire carries.
+
+*** Two measurements of mine that said "no defect", and why both were wrong
+
+    Recorded because either one, taken at face value, would have shipped this
+    port as an unproven hardening -- and I nearly reported it as exactly
+    that.
+
+    1. *The test drained nothing.* Its first version read frames only until
+       the first =BacklogFloor= and then dropped the connection. That fills
+       the socket in a few frames, which blocks the writer's =write_all=,
+       which is the yield the reader needs -- so the reader got its turn for
+       free, the swap won, and the test passed *with the wait removed*:
+       0 of 40 from the recording. The defect's precondition is a follower
+       that keeps the writer ready, so a test that starves the writer cannot
+       see it. Reading to the end of the stream is load-bearing, and the
+       test now says so in a =CAREFUL= note.
+
+    2. *The disarm was not a disarm.* To check the teeth I first replaced
+       =FIRST_FRAME_GRACE= with =Duration::ZERO=, which looks like "do not
+       wait" and is not: a zero-duration =tokio::time::sleep= still goes
+       through the timer and still yields, and one yield is the entire thing
+       the fix has to provide. That build measured 1 of 40, which reads like
+       a 2.5% flake rather than a defect. Only removing the wait outright --
+       the code as it actually stood -- gave 40 of 40.
+
+    The general lesson, and it is the second time this campaign has paid for
+    it: a disarm has to be the original code, not something that resembles
+    it, and a negative result from a fixture whose shape differs from
+    production is not a negative result. Both of these failures pointed the
+    same way, toward "there is nothing here", which is the direction a tired
+    reader wants to go.
+
+** A local failure on m3 that is NOT this change, for whoever runs the suite here
+
+   Verifying the above, =ah-recorder='s whole suite on m3 reports one red
+   cell:
+
+   : FAIL [0.077s] ah-recorder::enforcement_self_test macos::test_veto_live_with_sip_protected_default_shell
+
+   It is pre-existing and it is m3's: it fails identically with this change's
+   =ah-recorder= edits stashed (the only one of them is a =pub= on a
+   constant), and =Rust tests | aarch64-darwin= was SUCCESS in the very draw
+   whose re-run is written up above, so CI's darwin runner passes it. The
+   cell certifies that a SIP-protected login shell cannot carry the command
+   veto and that a routed shell can, using an =rm= stub as the witness, so
+   the difference is this host's SIP or shim environment, not the product.
+   Noted only so the next person measuring here does not spend the time twice
+   working out whether they broke it.
+
+** A correction I am making to =second_attach_first_paint.rs='s own comment
+
+   That file's module comment, as =50038c5840= committed it, still said "that
+   suspicion is WRONG ... the recorder-side swap is not where the 26x-to-51x
+   lives". It was written from the first version of the test, which saw the
+   screen start twice and the replay start on its next run, and the commit
+   that added the file then measured 19 of 40 and fixed it. The comment was
+   never brought along, so the file asserted one thing in its tests and the
+   opposite in its prose -- in the one place the next person to suspect this
+   code would read first. Rewritten to say what was measured, to record that
+   two samples cannot read a 50/50 process, and to point at the second copy.
+
+   Worth naming the general shape, because it cost this campaign two draws: a
+   comment that says "ruled out" ages far worse than one that says "measured
+   N of M", and a fix that lands in one of two copies of a loop looks, from
+   the outside, exactly like a fix that did not work.
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -4178,7 +4505,7 @@ itself proof that the config parses and the filterset compiles.
 
   | # | the question | who | status |
   |---+--------------+-----+--------|
-  | (1) | the TMUX-AREQ2 question, which draw 29 turned from a spec question into a product defect | *fixed, awaiting a draw* | *cause measured and fixed, 2026-11-28*: the budget is reachable as written and must NOT be relaxed -- the cell's own warm view painted in *0.075 s* (draw 26) and *0.472 s* (draw 29) on the hosts said to be too slow for it, beside measured views of the same session in the same second taking 3.839 s and 12.293 s. The cause is a race in =serve_follower=, not a host and not the spec: the writer consulted the screen-request swap with =try_recv= before each replayed frame, so whether it pre-empted the replay depended on whether the reader future of the same task had been polled. =crates/ah-recorder/tests/second_attach_first_paint.rs= puts a number on it -- *19 of 40* followers that asked for the screen were started from the recording instead, 47%, in-process on an idle host, and 9 of 20 at a slow drain rate. Losing costs seconds because the recorded =Resize= sits at the backlog's TAIL once any earlier viewer has attached, so the grid cannot be sized until every byte of the recording has arrived: first paint growing with recording length, which AREQ2 forbids by name. Fixed by having the writer wait for the reader's first turn (=FIRST_FRAME_GRACE=, 100 ms, reachable only by a follower that says nothing); 0 of 40 and 0 of 20 after. Two readings of mine that this corrects are recorded in draw 29's section: it is not a first-versus-second asymmetry (every attach flips the same coin; I generalised from =n=2=), and the recorder side is not exonerated (I wrote that after two green runs; the next run disagreed) |
+  | (1) | the TMUX-AREQ2 question, which draw 29 turned from a spec question into a product defect | *fixed in BOTH copies, awaiting a draw* | *draw 31's re-run, 2026-11-28*: the cell finally ran and failed at *5.824524404 s*, with the =serve_follower= fix already in the branch. It never ran that fix: =ah session view --server= attaches to the runner's session socket, served by a *second, independent copy of the same replay loop* in =ah-tui/src/record.rs=, which had the =try_recv= race verbatim and was missed. The cell's own artifact names that copy (=record.rs:9923=, =record.rs:10036=). Both views lost the flip this time -- 4.313 s and 5.244 s of daemon silence between the follower being wired and the grid being sized -- and the =ResizeSequencer= named in draw 29 as the likely mechanism *is* the mechanism, behaving as specified: it was handed the retained start, whose recorded =Resize= sits at the backlog tail. Ported the same wait into =record.rs=, made =FIRST_FRAME_GRACE= =pub= so the two loops share the number, and pinned it with =ah-tui='s =session_socket_tests::every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it= (600-frame recording, =Resize= at the tail, 40 screen requests, each one's first =BacklogFloor= read off the wire). Also corrected =second_attach_first_paint.rs='s module comment, which still said the recorder side was "ruled out" while its own tests asserted the opposite. /Earlier, and still true of the first copy:/ the budget is reachable as written and must NOT be relaxed -- the cell's own warm view painted in *0.075 s* (draw 26) and *0.472 s* (draw 29) on the hosts said to be too slow for it, beside measured views of the same session in the same second taking 3.839 s and 12.293 s. The cause is a race in =serve_follower=, not a host and not the spec: the writer consulted the screen-request swap with =try_recv= before each replayed frame, so whether it pre-empted the replay depended on whether the reader future of the same task had been polled. =crates/ah-recorder/tests/second_attach_first_paint.rs= puts a number on it -- *19 of 40* followers that asked for the screen were started from the recording instead, 47%, in-process on an idle host, and 9 of 20 at a slow drain rate. Losing costs seconds because the recorded =Resize= sits at the backlog's TAIL once any earlier viewer has attached, so the grid cannot be sized until every byte of the recording has arrived: first paint growing with recording length, which AREQ2 forbids by name. Fixed by having the writer wait for the reader's first turn (=FIRST_FRAME_GRACE=, 100 ms, reachable only by a follower that says nothing); 0 of 40 and 0 of 20 after. Two readings of mine that this corrects are recorded in draw 29's section: it is not a first-versus-second asymmetry (every attach flips the same coin; I generalised from =n=2=), and the recorder side is not exonerated (I wrote that after two green runs; the next run disagreed) |
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
@@ -4202,6 +4529,10 @@ itself proof that the config parses and the filterset compiles.
   | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput. *Draw 27 put a number on the darwin half*: m3 is a *16-CPU* machine carrying two =nix-darwin= runners and VM guests, and it was sampled at a *load average of 86.90*. The same 21194-cell suite that passed in 1139 s with 8 slow cells on 2026-11-20 took 2724 s with 77 slow and lost 42 cells; one cell went from 33.6 s to 361.5 s. Two of those sixteen cores were this repository's own leak, now swept in-job; the other fourteen are the host's other tenants |
   | (27) | m3 left the home network at about 04:40 local on 22 Nov, and a required =Rust tests \vert{} aarch64-darwin= was cancelled at 02:39:14Z mid-step because of it | operator | new, draw 23; the fleet notice already reports the outage and the recovery at about 20:00. Recorded so the cancellation is not read as a cap or a defect |
   | (28) | m3's =fseventsd= is a runaway: *179% CPU and 31.6 GB resident* after ten days 18 h, sampled 2026-11-24 | operator | new, draw 27. The likely cause is gone -- two orphaned test fixtures rewriting a 64 KiB file in a tight loop inside =/Users/Shared/.aht-*= for 47 h and 24 h, killed by hand at 04:18Z on 2026-11-24, with the repository-side fix that keeps them from accumulating again landed in draw 29 (the sweep committed in draw 28 could not have found them: see that section) -- but the 31.6 GB already accumulated does not shrink on its own. Needs a reboot or =launchctl kickstart -k system/com.apple.fseventsd=. Every file-watching test on that host pays for it, and so does every =git status= |
+  | (29) | =gpu-server-002= is at *97 % on =/var/lib= (517G of 536G, 19 GiB free)*, below the suite's own 20 GiB cargo-target floor, so =Rust tests \vert{} x86_64-linux= exits 78 from the pre-flight without running a single cell | operator | new, draw 31, and the first time this campaign lost a required context to disk *before* any test ran. Step 9's in-job maintenance ran and reported success, so it did not reclaim the missing gigabyte. The largest consumer visible to an unprivileged account is =/var/lib/llm-models= at *276G*, which is not a build cache and is not this campaign's to remove; the runner work datasets are unreadable without privileges, so what the caches hold cannot be measured from here. This is item (23)'s ask arriving as a red gate rather than a warning |
+  | (30) | the linux test leg is a *coin flip between a host with room and a host without it*: gpu-server-001 had 185 GiB free at the moment gpu-server-002 had 19 GiB, and both carry the same =[self-hosted, linux, x64]= labels | operator | new, draw 31. Draw 30's leg landed on 001 and ran; draw 31's landed on 002 and refused. The single-job re-run was taken for this reason and did land on 001 -- *confirmed*: it had 185 GiB, the pre-flight passed, and the shard ran to the end, which is how draw 31 finally measured areq2 at all. The leg's outcome is therefore decided by dispatch, not by the branch: the same head failed at step 9 on one member and ran 22143 cells on the other, 6 hours apart. A floor the pool cannot meet on every member makes the gate's verdict depend on scheduling, which is why draws disagree with each other |
+  | (31) | =repro exec= on the Windows runner prepares the dev environment and then *hangs*: =repro dev-env: ready in 1251.1s= and then no output for ~62 minutes to the 90-minute action bound, with the witness *stdout* at *0 bytes* and the extractor artifact empty (=bytes read: 0=, =repro debug artifact: error: truncated string=) | operator | new, and *not a blocker*: =test-rust-windows= (=ci.yml:2154=) is in no job's =needs=, so it never reaches the required =Rust tests= aggregate (=ci.yml:1406=). It has failed this way in every draw that reached a verdict since 2026-11-23 -- 25, 29, 30, 31, always the same step at the same bound -- so it is a standing defect in the Windows dev-environment path, filed here so it is not rediscovered as a phantom cause of the gate |
+  | (32) | =Deploy Docs site= built cleanly and then =Deploy Docs site to Cloudflare Pages= ran 60 minutes to the job bound and was cancelled | operator | new, draw 31. Unrelated to draw 30's loss of the same context (the incus pool guard killing =yarn install= on another host), so this one required context has now been taken by two different infrastructure faults in two consecutive draws. Both cleared by single-job re-runs; neither is a verdict on the change. *Cleared on the first single-job re-run* (6 minutes), as draw 30's loss of the same context did: twice now this required context has been taken by infrastructure and recovered on one retry, so it is a flake in a service this branch does not own |
 
   Two findings of this campaign are deliberately left for their own work,
   with their evidence above: the ~70 sites that write per-test logs to
@@ -4226,4 +4557,37 @@ itself proof that the config parses and the filterset compiles.
   every draw on =dev= since 11 October, has been green on every draw since the
   runner pin and the per-compiler bound landed. All ten required contexts have
   now been green in some draw of this branch, and *nine of the ten in draw 29
-  together*.
+  and again in draw 30, together*.
+
+  Draw 31's re-run is where that stopped being the whole story, and it is
+  worth being precise about what changed. For three draws CI never executed
+  the cell that measures (1): draw 30 skipped the integration suites because
+  a library-unit cell failed ahead of them, and draw 31 never started a test
+  at all, because the suite's own 20 GiB disk floor refused the host it
+  landed on. Those are items (29)-(32), host capacity and host scheduling,
+  and they cost this branch two full draws of wall-clock without once
+  disagreeing with the change under test.
+
+  The re-run landed on a host with room, ran the shard to the end, and the
+  two draw-30 fixes carried step 23 green -- which let step 25 run, and the
+  areq2 cell failed in it with a number: 5.824524404 s against its 1 s
+  bound. *That is a product defect, and it is the one that has been holding
+  this gate shut.* The fix in draw 30 went into =serve_follower=, and the
+  path this cell takes is served by a second, independent copy of the same
+  replay loop in =ah-tui/src/record.rs=, which had the identical =try_recv=
+  race and never got the fix. The cell's own artifact names that copy's log
+  lines. So "nothing known about the product blocks the merge", which this
+  section said at draw 31, was true only because the measurement had not
+  been allowed to run; the moment it ran it named a defect, and the honest
+  version of that sentence is that the defect was always there and three
+  draws of host trouble kept it hidden.
+
+  So where this stands now: the second copy is fixed and pinned by a test
+  against the real socket, every required context has been green in some
+  draw and nine of ten together in draws 29, 30 and 31's re-run, and what
+  remains between this branch and =dev= is one draw that gets as far as
+  step 25 on a host with disk. The capacity ask (23)/(24)/(26)/(29)/(30) is
+  still the operator's, and it is still the thing that decides how many
+  draws that takes -- draw 31 did not fail slowly, it failed before it
+  began, and its re-run only succeeded in measuring anything because it was
+  dispatched to the other host.

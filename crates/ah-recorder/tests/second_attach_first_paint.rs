@@ -25,19 +25,32 @@
 //! -- `.config/nextest.toml` reserves the suite's scheduler for that cell --
 //! so the suspicion fell here, on the replay the swap has to pre-empt.
 //!
-//! Measured on m3, that suspicion is WRONG, and these tests are what says
-//! so. A follower whose first frame is the screen request is swapped before
-//! the replay writes even its own `BacklogFloor`: it receives one 1079-byte
-//! repaint and none of the recording's 3.5 MB, at either drain rate. So the
-//! recorder-side swap is not where the 26x-to-51x lives, and whoever takes
-//! the defect should look at the hops the e2e traverses and these do not:
-//! the daemon's session socket (`follow_session_view_stream` in
-//! `ah-cli/src/session_cmd.rs`), the `ah-server` session router, and the
-//! viewer's own `ResizeSequencer`, which holds a grid resize until its
-//! `before_chunk` position is reached in the output -- the one candidate that
-//! would explain the order inversion both logs show, where the warm view
-//! sizes its grid BEFORE `follower scrubbing backed by RPC moment index` and
-//! the measured view 3.8 s and 11.9 s after it.
+//! The suspicion was right, and these tests are what established it: 19 of
+//! 40 followers whose first frame was the screen request were started from
+//! the recording instead -- 47%, a coin flip, in-process on an idle host --
+//! and 9 of 20 at a slow drain rate. `serve_follower` now waits for the
+//! reader's first turn before replaying anything (`50038c5840`), and these
+//! read 0 of 40 and 0 of 20.
+//!
+//! CAREFUL, FOR WHOEVER READS THIS NEXT
+//! ------------------------------------
+//! An earlier revision of this comment said the opposite -- "that suspicion
+//! is WRONG" -- on the strength of ONE sample from the first version of this
+//! test, which saw the screen start twice and the replay start on its next
+//! run from the same binary on the same host. A 50/50 process cannot be read
+//! off two samples, which is why everything here attaches forty times.
+//!
+//! Fixing `serve_follower` did not fix the e2e cell, and the reason is worth
+//! knowing before suspecting this file again: there are TWO implementations
+//! of this replay loop. `ah-tui/src/record.rs`'s session socket -- the one
+//! `ah session view --server` actually reaches, and the one whose log lines
+//! the areq2 artifact carries -- had the identical `try_recv` race, and only
+//! this copy was fixed. Draw 31 then measured the cell at 5.824524404 s
+//! against its 1 s bound with this fix already in the branch. The guarantee
+//! is pinned on that side by `ah-tui`'s `session_socket_tests::\
+//! every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it`.
+//! Keep the two loops' waits in step; they share `FIRST_FRAME_GRACE` so that
+//! at least the number cannot drift.
 
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use ah_recorder::passthrough_recorder::{SessionBacklog, SessionHub, serve_follower};

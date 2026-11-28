@@ -1195,7 +1195,17 @@ where
 /// read-only follower's EOF both fire the signal instead. It is therefore a
 /// bound on a pathology, not a delay on any live path, and it is an order of
 /// magnitude inside the 1 s TMUX-AREQ2 allows for a viewer's first paint.
-const FIRST_FRAME_GRACE: Duration = Duration::from_millis(100);
+///
+/// Public because `ah-tui`'s session socket (`record.rs`) serves followers
+/// with a second copy of this replay loop and waits on the same signal. The
+/// two drifted once, with the whole of draw 31's areq2 failure in the gap, so
+/// they share the number rather than each naming it. On that copy the missing
+/// wait was not a race but a certainty -- an eagerly-draining follower keeps
+/// its writer's `write_all` ready, so the replay runs to the end inside one
+/// poll and the reader beside it never runs; 40 of 40 viewers lost there,
+/// against 19 of 40 here, where the duplex transport does make the writer
+/// block sometimes.
+pub const FIRST_FRAME_GRACE: Duration = Duration::from_millis(100);
 
 /// Internal entry point used both by [`serve_follower`] (public typed API)
 /// and by the UDS acceptor loop (which already has the individual handles

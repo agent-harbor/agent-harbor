@@ -10022,16 +10022,111 @@ async fn setup_session_socket(
                         // (`specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
                         let (swap_tx, mut swap_rx) =
                             mpsc::unbounded_channel::<ah_recorder::passthrough_recorder::FollowerStart>();
+                        // Fired by the reader once it has handled this
+                        // follower's FIRST frame, or once it knows there will
+                        // not be one (EOF -- a read-only follower). The writer
+                        // waits for it before replaying, so a viewer's screen
+                        // request is never raced by the replay; see
+                        // `FIRST_FRAME_GRACE`.
+                        let (first_frame_tx, first_frame_rx) =
+                            tokio::sync::oneshot::channel::<()>();
                         let writer_backlog = session_socket.backlog.clone();
                         let writer_loop = async move {
+                            // CAREFUL: give the reader its first turn BEFORE
+                            // any of the recording goes out. A viewer's first
+                            // frame is `ScreenBacklogRequest`, and the answer
+                            // to it (the screen snapshot) replaces the replay
+                            // entirely, so a replay that starts first is work
+                            // nobody wanted -- and, worse, it decides how long
+                            // the viewer waits to paint.
+                            //
+                            // The per-frame `try_recv` below used to be the
+                            // only pre-emption here, and on this loop it is not
+                            // a race the swap sometimes wins -- it loses every
+                            // time. The replay has no yield point of its own: a
+                            // `write_all` into a socket with room completes
+                            // without yielding, so a follower that DRAINS
+                            // eagerly lets this writer run the whole replay
+                            // inside one poll, and the reader in the `select!`
+                            // beside it is never polled at all. A viewer is
+                            // exactly that follower. Measured against the real
+                            // socket, 40 of 40 viewers that asked for the screen
+                            // were started from the recording without this wait,
+                            // and 0 of 40 with it.
+                            //
+                            // `serve_follower` had the same shape and was fixed
+                            // in `50038c5840` (19 of 40 there, where the
+                            // follower's transport is a 64 KiB duplex that does
+                            // make the writer block sometimes). THIS copy was
+                            // missed, and it is the loop
+                            // `ah session view --server` reaches: draw 31
+                            // measured
+                            // `tmux_areq2_view_first_content_under_1s_private_tmux`
+                            // at 5.824524404 s against its 1 s bound with that
+                            // fix already in the branch, and the daemon log in
+                            // its artifact names this loop as the one that
+                            // served the viewer. `session_socket_tests::\
+                            // every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it`
+                            // measures it here -- and note its `CAREFUL`: a
+                            // test whose follower stops reading blocks this
+                            // writer, which hands the reader its turn for free
+                            // and measures nothing.
+                            //
+                            // The grace bounds the one case the signal cannot
+                            // settle: a follower that connects, holds the
+                            // stream open, and sends nothing. EOF fires the
+                            // signal, so a read-only consumer still gets its
+                            // backlog at once, and a viewer's request fires it
+                            // in microseconds.
+                            //
+                            // The session's own channel ends the wait too, and
+                            // must: a follower that sends nothing would
+                            // otherwise wait out the grace while the session it
+                            // is watching finishes inside it, and be handed its
+                            // backlog only after the stream is gone. A frame
+                            // taken off the subscription during the wait is held
+                            // back and written after the replay it interrupted,
+                            // so the order on the wire is unchanged.
+                            let mut pending = None;
+                            let mut held_live_frame = None;
+                            tokio::select! {
+                                biased;
+                                Some(swap) = swap_rx.recv() => pending = Some(swap),
+                                _ = first_frame_rx => {
+                                    if let Ok(swap) = swap_rx.try_recv() {
+                                        pending = Some(swap);
+                                    }
+                                }
+                                frame = rx.recv() => match frame {
+                                    Ok(frame) => held_live_frame = Some(frame),
+                                    Err(_) => debug!("Session ended while waiting for the follower's first frame"),
+                                },
+                                _ = tokio::time::sleep(
+                                    ah_recorder::passthrough_recorder::FIRST_FRAME_GRACE,
+                                ) => {
+                                    debug!("Follower sent no first frame within the grace; replaying the backlog");
+                                }
+                            }
                             // A viewer's screen request seen during the replay
                             // cuts the replay short: the snapshot repaints it.
-                            let mut pending = None;
-                            for frame in frames {
-                                if let Ok(swap) = swap_rx.try_recv() {
-                                    pending = Some(swap);
-                                    break;
+                            if pending.is_none() {
+                                for frame in frames {
+                                    if let Ok(swap) = swap_rx.try_recv() {
+                                        pending = Some(swap);
+                                        break;
+                                    }
+                                    if !write_session_follower_frame(&mut writer, &frame, Some(SESSION_FOLLOWER_SEND_TIMEOUT)).await {
+                                        debug!("Follower gone during backlog replay");
+                                        return;
+                                    }
                                 }
+                            }
+                            // The frame the wait above took off the
+                            // subscription, in its place: after the replay it
+                            // interrupted, before the live loop below. The
+                            // screen snapshot starts with a terminal reset, so
+                            // a pending swap repaints over it.
+                            if let Some(frame) = held_live_frame.take() {
                                 if !write_session_follower_frame(&mut writer, &frame, Some(SESSION_FOLLOWER_SEND_TIMEOUT)).await {
                                     debug!("Follower gone during backlog replay");
                                     return;
@@ -10115,7 +10210,20 @@ async fn setup_session_socket(
                         // polling it and keep draining the reader until it reports
                         // EOF, which is what actually proves the client is gone.
                         let mut writer_done = false;
+                        // Fired at the top of the iteration AFTER the one that
+                        // handled a frame, so every `continue` in the arms
+                        // below is covered, and on EOF so a read-only follower
+                        // does not spend the grace. The writer-loop arm does
+                        // not set it: polling the writer is not the reader
+                        // having had its turn.
+                        let mut first_frame_tx = Some(first_frame_tx);
+                        let mut handled_one = false;
                         loop {
+                            if handled_one {
+                                if let Some(signal) = first_frame_tx.take() {
+                                    let _ = signal.send(());
+                                }
+                            }
                             let message = tokio::select! {
                                 () = &mut writer_loop, if !writer_done => {
                                     writer_done = true;
@@ -10123,6 +10231,7 @@ async fn setup_session_socket(
                                 }
                                 message = TaskManagerMessage::read_from(&mut reader) => message,
                             };
+                            handled_one = true;
                             if let (
                                 Ok(
                                     TaskManagerMessage::InjectInput(_)
@@ -10174,7 +10283,15 @@ async fn setup_session_socket(
                                 Ok(_) => {
                                     // Ignore other message types from follower
                                 }
-                                Err(_) => break,
+                                Err(_) => {
+                                    // A read-only follower must not spend the
+                                    // grace waiting for a frame that will never
+                                    // come.
+                                    if let Some(signal) = first_frame_tx.take() {
+                                        let _ = signal.send(());
+                                    }
+                                    break;
+                                }
                             }
                         }
                     });
@@ -19024,6 +19141,154 @@ mod session_socket_tests {
         assert!(
             contents.contains(&format!("filler-{}", super::SESSION_SOCKET_MAX_FRAMES + 9)),
             "the late viewer must show the current screen; {}",
+            socket_log_hint(&log_path)
+        );
+    }
+
+    /// The recording the screen-start measurement attaches to, in frames.
+    /// Under both backlog caps (`SESSION_SOCKET_MAX_FRAMES` frames,
+    /// `SESSION_SOCKET_MAX_BYTES`), so nothing is evicted and a floor of 0
+    /// means the retained start with no ambiguity.
+    const SCREEN_START_FRAMES: usize = 600;
+
+    /// One frame of a long recording: a full-width screen of agent output,
+    /// the shape the areq2 fixture writes.
+    fn screen_start_frame(index: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(2400);
+        for row in 1..=40u16 {
+            bytes.extend_from_slice(
+                format!("\x1b[{row};1H\x1b[2K| frame {index:06} row {row:02} working on the task")
+                    .as_bytes(),
+            );
+        }
+        bytes
+    }
+
+    /// EVERY viewer that asks THIS socket for the screen is started from the
+    /// screen -- the guarantee
+    /// `ah-recorder/tests/second_attach_first_paint.rs` pins for
+    /// `serve_follower`, measured again here because this is a SECOND
+    /// implementation of the same replay loop, and it is the one
+    /// `ah session view --server` reaches.
+    ///
+    /// CAREFUL: the two loops drifted, and that is the whole reason this
+    /// test exists. `serve_follower` consulted the swap with `try_recv`
+    /// before each replayed frame and nothing else -- a race between two
+    /// futures of one task, which 19 of 40 followers lost. That was fixed
+    /// there, in `50038c5840`, by waiting for the reader's first turn before
+    /// replaying anything; it was not fixed here. Draw 31 then measured
+    /// `tmux_areq2_view_first_content_under_1s_private_tmux` at
+    /// 5.824524404 s against its 1 s bound WITH that fix in the branch, and
+    /// the daemon log it left in its CI artifact names this file's loop as
+    /// the one that served the viewer (`Follower write failed`, `Follower
+    /// gone during backlog replay`), not `serve_follower`'s.
+    ///
+    /// Losing the race costs seconds rather than microseconds: on the replay
+    /// path the viewer cannot size its grid until the recorded `Resize`
+    /// arrives, and once any earlier viewer has attached, that frame sits at
+    /// the TAIL of the backlog, behind every byte of the recording. First
+    /// paint then grows with the recording's length, which is the one thing
+    /// TMUX-AREQ2 ("within 1 s of the click, however long the recording is")
+    /// forbids by name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_viewer_that_asks_the_session_socket_for_the_screen_is_started_from_it() {
+        const ATTACHES: usize = 40;
+        let log_path = write_socket_test_log(
+            "every-viewer-that-asks-the-session-socket-for-the-screen-is-started-from-it",
+            "fixture=600-frame recording with a Resize at its tail, 40 screen requests in turn\n",
+        );
+        let dir = tempdir().expect("tmpdir");
+        let socket_path = dir.path().join("session.sock");
+        let (inject_tx, _inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (signal_tx, _signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (answer_tx, _answer_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session_socket, mut server) = setup_session_socket(
+            &socket_path,
+            inject_tx,
+            signal_tx,
+            resize_tx,
+            answer_tx,
+            (120, 40),
+        )
+        .await
+        .expect("session socket");
+
+        // The recording, then a `Resize` at its tail: the order a session's
+        // backlog has once a viewer has already attached and resized the
+        // agent's terminal, which is the state the areq2 cell's own warm
+        // view leaves behind for the measured one. Only `PtyData` advances
+        // the recording's offset, so the bytes counted here are also the
+        // offset the screen model stands at.
+        let mut raw_total = 0u64;
+        for index in 0..SCREEN_START_FRAMES {
+            let data = screen_start_frame(index);
+            raw_total += data.len() as u64;
+            session_socket.broadcast(&TaskManagerMessage::PtyData(data));
+        }
+        session_socket.broadcast(&TaskManagerMessage::PtyResize((120, 40)));
+
+        // Attached in turn, as the areq2 cell attaches (its warm view, then
+        // the measured one). One sample settles nothing about a coin flip.
+        let mut floors = Vec::with_capacity(ATTACHES);
+        for _ in 0..ATTACHES {
+            let mut viewer = ipc_connect(&socket_path).await.expect("connect viewer");
+            TaskManagerMessage::ScreenBacklogRequest(
+                ah_core::task_manager_wire::SCREEN_BACKLOG_REQUEST_CURRENT,
+            )
+            .write_to(&mut viewer)
+            .await
+            .expect("send the screen request");
+            // The FIRST floor on the wire says which start this follower was
+            // given, with no ambiguity: the retained start advertises the
+            // backlog's earliest retained byte (0 here -- nothing was
+            // evicted), the screen start the offset the screen model stands
+            // at (every byte of the recording). A swap that pre-empts the
+            // whole replay suppresses the replay's own floor, so one floor
+            // is all the wire carries.
+            //
+            // CAREFUL: this DRAINS, to the end of whatever it was sent, and
+            // the measurement depends on it. The defect needs a follower
+            // that keeps the writer's `write_all` ready: the replay loop has
+            // no yield point of its own, so a writer whose writes all
+            // complete runs the whole replay inside ONE poll and the reader
+            // beside it is never polled -- which is how a screen request
+            // that arrived before the replay started goes unseen until after
+            // it. A viewer is exactly that follower (the in-process one
+            // drains onto a channel as fast as the socket delivers). An
+            // earlier version of this test stopped reading at the first
+            // floor, which filled the socket, blocked the writer and handed
+            // the reader its turn for free: it passed with the wait removed
+            // and measured nothing.
+            let mut floor = None;
+            loop {
+                let Ok(Ok(message)) = timeout(
+                    Duration::from_millis(250),
+                    TaskManagerMessage::read_from(&mut viewer),
+                )
+                .await
+                else {
+                    break;
+                };
+                if let (TaskManagerMessage::BacklogFloor(offset), None) = (&message, &floor) {
+                    floor = Some(*offset);
+                }
+            }
+            floors.push(floor.expect("a follower was sent no backlog floor"));
+            drop(viewer);
+        }
+        server.shutdown().await;
+
+        let from_recording = floors.iter().filter(|&&floor| floor != raw_total).count();
+        assert_eq!(
+            from_recording,
+            0,
+            "{from_recording} of {ATTACHES} viewers that asked this session socket for the \
+             screen snapshot were started from the recording instead (floor 0 is the \
+             backlog's earliest retained byte, {raw_total} is the screen's): {floors:?}. \
+             Each of those pays for the {SCREEN_START_FRAMES}-frame recording before its \
+             first paint, and cannot size its grid until the `Resize` behind all of it \
+             arrives; {}",
             socket_log_hint(&log_path)
         );
     }
