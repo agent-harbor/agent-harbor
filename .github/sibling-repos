@@ -33,9 +33,10 @@
 #   `repro.nim`'s imports compile against.
 metacraft-labs/reprobuild-llm-agent-packages=3987e1925bd04423652744b4203b58f265c957f6
 
-# reprobuild
-#   `repro.nim` imports `repro_project_dsl`, `repro_dsl_stdlib`, etc. from
-#   `../reprobuild/libs`. When `setup-reprobuild` installs a prebuilt release
-#   (v0.2.2+), reprobuild source is not cloned during the CLI install, so the
-#   stdlib / DSL modules must be cloned as an explicit sibling.
-metacraft-labs/reprobuild=b479284222012076e97e7a1008f852fbf33f6028
+# reprobuild is deliberately NOT listed. The Windows jobs compile `repro.nim`
+# against `../reprobuild/libs`, and those libs must be the commit of the engine
+# that runs (interface fingerprints are hashed at its EnvelopeVersion), which is
+# the organisation's Reprobuild pin (`pins/reprobuild.json` in
+# metacraft-github-actions). Each job checks the sibling out at the commit its
+# installer reports for that pin ("Check out the reprobuild sibling at the
+# pinned commit" in ci.yml and release.yml), so no revision is written here.
