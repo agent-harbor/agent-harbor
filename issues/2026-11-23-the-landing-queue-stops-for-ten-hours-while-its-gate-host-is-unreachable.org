@@ -43,3 +43,25 @@
     a record of the queue's own lease. =land-status= keeps only the current
     lease, so the time the old heartbeat went stale is not recoverable
     from this checkout.
+
+* Recurrence (2026-11-28)
+
+  - =just land-status= at 2026-11-28T14:00Z: the lease names gate host
+    nixos-ci-bare-004 (pid 1652419), =running since 2026-11-27T20:19:56Z=,
+    heartbeat 1058 min old (=STALE=), depth 34 ready candidates measured at
+    2026-11-27T20:20:06Z. The last landing is =vuc-plan-d2@8d1ee6326d93= as
+    =a3e76ee6a60b= at 2026-11-27T13:07:28Z. The heartbeat stopped about ten
+    seconds after the service last started, so nothing has landed for
+    about 25 hours.
+  - The gate host is up but does not serve a session: from
+    nixos-ci-bare-001 at 2026-11-28T14:02Z, =ssh nixos-ci-bare-004= reaches
+    publickey authentication and then prints nothing for 90 s, even for
+    =echo=; the journal could not be read. This is not the ten-hour
+    unreachable host above: the host answers, so a pusher sees no
+    connection error anywhere.
+  - =minimax-impl= pushed =27d01c9eab= at 2026-11-28T13:27Z. The push
+    succeeded, and its pre-push hooks passed, including
+    =a registered branch lands through the landing queue=, while the
+    lease was already STALE. Nothing on the push path said so, which is
+    the first Expected item above.
+  - Not investigated further and not signalled, as in the first outage.
