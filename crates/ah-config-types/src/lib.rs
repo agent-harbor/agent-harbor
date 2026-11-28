@@ -43,6 +43,7 @@ pub mod milestones;
 pub mod monitoring;
 pub mod multiplexer_navigation;
 pub mod network;
+pub mod notifications;
 pub mod org;
 pub mod plugin_host;
 pub mod policy_floor;

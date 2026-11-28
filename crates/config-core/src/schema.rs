@@ -162,6 +162,19 @@ pub struct SchemaRoot {
     #[serde(default, rename = "captcha-solver")]
     pub captcha_solver: Option<ah_config_types::captcha_solver::CaptchaSolverSection>,
 
+    /// The agent notification channel (`[notifications]`): the `session.slow`
+    /// thresholds and the bounds on the LLM API proxy's re-arm of an ended
+    /// monitor watch (`monitor-rearm-min-interval`, `monitor-rearm-max`). See
+    /// `specs/Configuration.md` § "`[notifications]` Section". The section's
+    /// own object schema (not `anyOf [section, null]`), so a misspelled key
+    /// is reported by name. The same key also carries `ah task
+    /// --notifications <yes|no>`'s scalar toggle, which the schema admits
+    /// ([`ah_config_types::notifications::notifications_key_schema`]); the
+    /// table is read by `NotificationsConfig::from_resolved`.
+    #[serde(default)]
+    #[schemars(schema_with = "ah_config_types::notifications::notifications_key_schema")]
+    pub notifications: Option<serde_json::Value>,
+
     /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
     /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
     #[serde(default)]

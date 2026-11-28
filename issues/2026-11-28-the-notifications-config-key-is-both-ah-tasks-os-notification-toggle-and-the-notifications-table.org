@@ -1,0 +1,59 @@
+#+TITLE: The =notifications= configuration key is both ah task's OS-notification toggle and the =[notifications]= table
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 88f0755d7a (=fm2=), and the FM2-S2 working tree (the proxy re-arm)
+  :area: crates/ah-core/src/task_config.rs (=TaskConfig::notifications=, flattened into ah-cli's =Config=); crates/ah-cli/src/task.rs (=flag_overlays=, =--notifications=); crates/config-core/src/schema.rs (=SchemaRoot::notifications=)
+  :END:
+
+* Observed
+
+  One root key carries two unrelated settings:
+
+  - The OS-notification toggle. =specs/Configuration.md= § "=[task]= Section"
+    documents it as =task.notifications= (boolean), but =TaskConfig= is
+    =#[serde(flatten)]=-ed into ah-cli's =Config= (=crates/ah-cli/src/config.rs=),
+    so the key it reads is the root =notifications=. =ah task --notifications
+    <yes|no>= (=specs/CLI/task.md=, "Notifications System") pushes the same
+    root key into its flag layer as a string, and
+    =test_config_precedence_merging_for_task= (=crates/ah-cli/src/task.rs=)
+    pins =notifications = "no"= at system scope.
+  - =specs/Configuration.md= § "=[notifications]= Section" makes the same key
+    a table: =slow-threshold=, =slow-threshold-per-command= and, since FM2
+    slice S2, =monitor-rearm-min-interval= and =monitor-rearm-max=.
+
+  At =88f0755d7a= a configuration file that sets the =[notifications]= table
+  fails ah-cli's typed =Config= (=TaskConfig::notifications: Option<bool>=),
+  so =load_config= errors and every command that loads configuration fails:
+  the S2 working tree's debug =ah= (its =TaskConfig= is =88f0755d7a='s),
+  running =ah config get notifications= with
+  =[notifications] monitor-rearm-max = 3= in a repository's
+  =.agents/config.toml=, printed =Error: invalid type: map, expected a
+  boolean=. =ah agent start= therefore could not read the S2 re-arm keys at
+  all; the S2 review's =the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config=
+  failed on it. In the other direction, S2 typed the key in the root schema
+  as the table, and a file layer holding the toggle then failed validation
+  and was dropped whole (=a_scalar_notifications_toggle_still_loads_its_layer=).
+
+  The S2 review made both shapes load again: the root schema admits a
+  boolean or string beside the table (=notifications_key_schema=), and
+  =TaskConfig::notifications= reads a table as unset
+  (=toggle_unless_table=).
+
+* Expected
+
+  =specs/Configuration.md= § "=[task]= Section": the toggle is
+  =task.notifications=, which does not collide with the =[notifications]=
+  table. Proposed: read the toggle at =task.notifications= (and map
+  =--notifications= to it), so the root =notifications= key is only the
+  table; then drop the scalar arm of =notifications_key_schema= and
+  =toggle_unless_table=. That moves a key existing files may set at the
+  root, so it needs an operator decision on migrating them.
+
+* Notes
+
+  Found while reviewing FM2-S2, which added the two re-arm keys to
+  =[notifications]=. The S2 commit keeps both shapes loading and renames
+  nothing.

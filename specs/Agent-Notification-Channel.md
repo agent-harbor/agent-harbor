@@ -1488,11 +1488,16 @@ finishes").
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
-#### ☐ Keeping the monitor armed: proxy re-arm after expiry
+#### ✓ Keeping the monitor armed: proxy re-arm after expiry
 
 Proposed 2026-10-23; approved by the operator 2026-11-27 (relayed by fm-mgr), except
-the open question at the end of this section, which is still pending. Not built yet
-(FM2). The bootstrap arms the monitor once, but a watch can end
+the open question at the end of this section, which is still pending and not
+built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
+(`consider_rearm`, `watch_history`), the bounds in
+`ah_domain_types::monitor_bootstrap::MonitorRearmBounds`, resolved by `ah agent
+start` from the two `[notifications]` keys
+([Configuration.md](Configuration.md) § "`[notifications]` Section"). The
+bootstrap arms the monitor once, but a watch can end
 while the session goes on. Claude Code's bounded `Monitor` variant
 (`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
 its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a
@@ -1530,6 +1535,43 @@ deaf after its first half hour. So the proxy **re-arms** the same way it armed:
 
 Where the harness declares `persistent`, the bootstrap already asks for a
 session-length watch and re-arm fires only when the monitor dies.
+
+**Pending operator approval (FM2 slice S2, 2026-11-28).** The approved text above
+leaves the points below open. The implementation reads them as follows, against
+claude-code 2.1.300's shipped bundle. They are not approved, and an operator
+ruling replaces any of them:
+
+- The current watch is the latest synthesized tool use in the conversation. Its
+  harness task is the one the harness's answer names
+  (`Monitor started (task <id>, …`), and the answer says whether the watch is
+  `persistent`. The bounded
+  watch's expiry notice is a monitor event naming only that task
+  (`[Monitor expired after …]`, `[Monitor timed out …]`), with no `<status>`
+  and no `<tool-use-id>`. A stop or an exit names the task's tool use and an
+  ending `<status>` (`completed`, `failed`, `killed`, `stopped`). The
+  conversation is read like the fold, as a pure function of the request, so a
+  proxy restarted mid-session sees an ended watch too, and `<n>` continues
+  from the highest re-arm the conversation holds.
+- "The monitor dies", for a `persistent` watch: its task `completed` or
+  `failed`. A task someone stopped (`killed`, `stopped`) is not re-armed.
+- As for the bootstrap, nothing is re-armed while the session's own monitor
+  is attached (a fresh heartbeat).
+- A presence record that is stale keys a re-arm once per dead monitor (its
+  last heartbeat names it). A record withdrawn at the end of a stream does
+  not: such a stream ended, and its watch's end is the harness's to notice.
+- A re-arm's 30-second presence check runs 30 seconds after it is delivered.
+  A failed one turns the stale-presence key off until the next end-of-watch
+  notice, or until a monitor of the session records presence again.
+- Pending question (FM2 S2, for the operator): when the proxy cannot read the
+  daemon database it cannot name the delivered position, and it does not
+  re-arm. Re-arming without `--since` would deliver again what the ended
+  monitor delivered.
+- Pending question (FM2 S2, for the operator): the launch's one allow rule
+  (§ "Launching the agent for it") admits the bound command exactly, so it
+  does not admit the re-arm's command, which adds `--since <id>`. Today's
+  launch also passes `--dangerously-skip-permissions`, so the re-arm runs; a
+  launch whose managed settings disable bypass mode would ask for it, or deny
+  it under `--print`.
 
 **Open question — a blocking wait instead of a watch.** An alternative to
 re-arming a watch is to make each wait finite on purpose:

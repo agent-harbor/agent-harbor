@@ -18632,3 +18632,63 @@ fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro
         "no --mount-ro, as before"
     );
 }
+
+/// `ah agent start` hands the proxy the re-arm bounds the session's
+/// repository configures (`[notifications] monitor-rearm-min-interval` and
+/// `monitor-rearm-max`, `specs/Configuration.md` § "`[notifications]`
+/// Section"), resolved through the real configuration loader from real
+/// files: the defaults when no layer sets them, a repository's values over
+/// the user's, the default for a key whose value is malformed (the other key
+/// still applies), and the defaults when the key holds `ah task`'s scalar
+/// toggle instead of the table.
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
+    use ah_domain_types::monitor_bootstrap::MonitorRearmBounds;
+    let _env = crate::test_env::EnvSnapshot::take();
+    let ah_home = tempfile::TempDir::new().expect("ah home");
+    let repo = tempfile::TempDir::new().expect("repo");
+    std::env::set_var("AH_HOME", ah_home.path());
+    for (key, _) in std::env::vars() {
+        if key.starts_with("AH_NOTIFICATIONS") {
+            std::env::remove_var(key);
+        }
+    }
+    let repo_config = repo.path().join(".agents").join("config.toml");
+    std::fs::create_dir_all(repo_config.parent().expect("parent")).expect("mkdir");
+    let repo_root = repo.path().to_str().expect("utf-8 path");
+    let bounds_for = |user: &str, repository: &str| {
+        std::fs::write(ah_home.path().join("config.toml"), user).expect("user config");
+        std::fs::write(&repo_config, repository).expect("repo config");
+        configured_monitor_rearm_bounds(Some(repo_root))
+    };
+
+    assert_eq!(bounds_for("", ""), MonitorRearmBounds::default());
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 9\nmonitor-rearm-min-interval = \"1h\"\n",
+            "[notifications]\nmonitor-rearm-max = 3\nmonitor-rearm-min-interval = \"90s\"\n",
+        ),
+        MonitorRearmBounds {
+            min_interval_secs: 90,
+            max: 3
+        },
+        "the repository's values win over the user's"
+    );
+    assert_eq!(
+        bounds_for(
+            "",
+            "[notifications]\nmonitor-rearm-max = 0\nmonitor-rearm-min-interval = \"5 min\"\n",
+        ),
+        MonitorRearmBounds {
+            min_interval_secs: MonitorRearmBounds::default().min_interval_secs,
+            max: 0
+        },
+        "a malformed interval keeps its default; the valid maximum still applies"
+    );
+    assert_eq!(
+        bounds_for("", "notifications = \"no\"\n"),
+        MonitorRearmBounds::default(),
+        "ah task's scalar toggle is not the [notifications] table"
+    );
+}

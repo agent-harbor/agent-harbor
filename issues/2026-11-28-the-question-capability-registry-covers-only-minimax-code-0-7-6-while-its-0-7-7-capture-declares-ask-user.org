@@ -1,0 +1,43 @@
+#+TITLE: The question-capability registry covers only MiniMax Code 0.7.6, while its 0.7.7 capture declares ask_user
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 88f0755d7a (=fm2=, a merge of =origin/agents=); neither file below is changed on =fm2=
+  :area: crates/ah-scenario-format/src/agent_question/capabilities.rs (the MiniMax Code =AgentCapability=); crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package llm-api-proxy=, 2026-11-28, inside the dev shell:
+  =test_capability_registry_matches_captured_fixtures= and
+  =test_capability_registry_matches_captured_fixtures_full_supported_set=
+  fail with
+
+  #+begin_example
+  REGISTRY DRIFT: registry claims MiniMax Code (0.7.7) has NO genuine question
+  tool, but the captured fixture at .../agent-requests/minimax-code/0.7.7
+  declares `ask_user`. Update the registry to record this version's capability.
+  #+end_example
+
+  The MiniMax Code capability row is scoped =VersionScope::Exact(&["0.7.6"])=
+  (=57fbc6bebb=, 2026-11-25). =60f3d45b45= (2026-11-26, "package minimax-code
+  with a rolling version window (M21)") added the =0.7.7= and =0.7.8=
+  captures under =agent-requests/minimax-code/= without widening the row, so
+  the registry denies a question tool those captures declare.
+
+* Expected
+
+  =specs/Agent-Question-Automation.md= § "Fixture-Grounded Capability Registry
+  & Validity" (the test's =@spec=): the registry names a question tool for a
+  version if and only if that version's canonical capture declares it. Either
+  the MiniMax Code row covers every captured version that declares =ask_user=
+  (0.7.7 and 0.7.8, whose =tools.json= declares it too), or a capture that the
+  registry deliberately excludes says why.
+
+* Notes
+
+  Found while running the package tests of FM2-S2 (the proxy re-arm), which
+  touches neither file. The failure is independent of S2: the test reads only
+  the registry and the committed captures.

@@ -912,6 +912,42 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     Some((spec, launch))
 }
 
+/// The bounds on the LLM API proxy's re-arm of this session's monitor
+/// (`[notifications] monitor-rearm-min-interval` and `monitor-rearm-max`;
+/// `specs/Agent-Notification-Channel.md` § "Keeping the monitor armed: proxy
+/// re-arm after expiry"), resolved through the merged configuration of the
+/// session's repository. A configuration that does not load, or a value that
+/// is not in its syntax, is logged and keeps the defaults for what it could
+/// not give, so a typo never turns re-arm off.
+fn configured_monitor_rearm_bounds(
+    repo_root: Option<&str>,
+) -> ah_domain_types::monitor_bootstrap::MonitorRearmBounds {
+    use ah_config_types::notifications::NotificationsConfig;
+    let section = crate::config::load_config(repo_root, None, None)
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|resolved| NotificationsConfig::from_resolved(&resolved.resolved_json));
+    let section = match section {
+        Ok(section) => section,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "monitor_bootstrap",
+                "cannot read [notifications]; the monitor re-arm keeps its default bounds: {error}"
+            );
+            return Default::default();
+        }
+    };
+    let (bounds, errors) = section.monitor_rearm_bounds();
+    for error in errors {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            "{error}; the monitor re-arm keeps that key's default"
+        );
+    }
+    bounds
+}
+
 /// The Active Proxy response note for this launch (Agent Notification Channel
 /// M5, `proxy-inject`; `specs/Agent-Notification-Channel.md` § "Active Proxy
 /// delivery (`proxy-inject`)"), or `None` when the session is delivered to
@@ -10052,7 +10088,8 @@ impl AgentStartArgs {
         )
         .await
         {
-            Some((spec, launch)) => {
+            Some((mut spec, launch)) => {
+                spec.rearm = configured_monitor_rearm_bounds(self.session_repo_root().as_deref());
                 config = config.monitor_bootstrap(launch);
                 Some(spec)
             }
