@@ -101,6 +101,15 @@ pub const USAGE_WINDOW: usize = 256;
 /// from its start: the fill never takes more than one recording at a time.
 pub const USAGE_FILL_GAP: Duration = Duration::from_millis(250);
 
+/// How long a checkpoint fill waits at most for the main pool to have a
+/// connection to spare before it folds anyway (HHP-M6).
+pub const CHECKPOINT_FILL_POOL_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether every connection of `pool` is in use and it may open no more.
+fn main_pool_is_busy(pool: &sqlx::AnyPool) -> bool {
+    pool.num_idle() == 0 && pool.size() >= pool.options().get_max_connections()
+}
+
 /// The most sessions waiting for a usage fill; more are dropped and asked
 /// for again by the next list or append that needs them. A sidebar shows 200
 /// rows every 5 s: a page of rows without a usage fold must not queue 200
@@ -176,6 +185,10 @@ pub struct RecordingSummaryMaintainer {
     /// The sessions whose next fold folds their recording from its start, to
     /// fill their usage fold.
     usage_wanted: Mutex<HashSet<String>>,
+    /// The sessions whose next fold is a checkpoint fill: from the
+    /// recording's start, whatever the row's usage fold
+    /// ([`Self::fill_usage`], HHP-M6).
+    checkpoints_wanted: Mutex<HashSet<String>>,
 }
 
 /// A session's usage ledger at the position it was folded to.
@@ -376,6 +389,9 @@ struct UsageInput {
     /// Fold the recording from its start to fill the usage fold (a
     /// background fill, [`RecordingSummaryMaintainer::fill_usage`]).
     from_start: bool,
+    /// Fold the recording from its start whatever the usage fold: a
+    /// checkpoint fill ([`RecordingSummaryMaintainer::want_checkpoints`]).
+    refold: bool,
 }
 
 /// [`RecordingSummaryMaintainer::usage_ledgers`]: at most
@@ -425,10 +441,62 @@ impl UsageLedgers {
 struct UsageFillQueue {
     order: VecDeque<String>,
     queued: HashSet<String>,
+    /// Sessions waiting for a checkpoint fill
+    /// ([`RecordingSummaryMaintainer::want_checkpoints`]), each once.
+    checkpoint_order: VecDeque<String>,
+    checkpoint_queued: HashSet<String>,
+    /// Whether the last fill taken was a checkpoint fill: with both queues
+    /// waiting the fills alternate, so a wave of checkpoint fills after a
+    /// deploy never holds back a new session's usage fill.
+    last_was_checkpoint: bool,
     began: HashMap<String, Instant>,
     /// How many fills of each session began (tests).
     #[cfg(test)]
     fills: HashMap<String, u32>,
+    /// How many checkpoint fills of each session began (tests).
+    #[cfg(test)]
+    checkpoint_fills: HashMap<String, u32>,
+}
+
+/// Which fill [`UsageFillQueue::next_fill`] took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillKind {
+    /// A session's usage fold, folded from its recording's start.
+    Usage,
+    /// A recording's event checkpoints, from a fold from its start (HHP-M6).
+    Checkpoints,
+}
+
+impl UsageFillQueue {
+    /// The next fill to make, alternating between the two queues while both
+    /// wait.
+    fn next_fill(&mut self) -> Option<(String, FillKind)> {
+        let checkpoint = !self.checkpoint_order.is_empty()
+            && (self.order.is_empty() || !self.last_was_checkpoint);
+        let next = if checkpoint {
+            let session_id = self.checkpoint_order.pop_front()?;
+            self.checkpoint_queued.remove(&session_id);
+            #[cfg(test)]
+            {
+                *self.checkpoint_fills.entry(session_id.clone()).or_default() += 1;
+            }
+            (session_id, FillKind::Checkpoints)
+        } else {
+            let session_id = self.order.pop_front()?;
+            self.queued.remove(&session_id);
+            #[cfg(test)]
+            {
+                *self.fills.entry(session_id.clone()).or_default() += 1;
+            }
+            (session_id, FillKind::Usage)
+        };
+        self.last_was_checkpoint = checkpoint;
+        self.began.insert(next.0.clone(), Instant::now());
+        if self.began.len() > 4 * USAGE_FILL_QUEUE_MAX {
+            self.began.retain(|_, began| began.elapsed() < USAGE_FILL_RETRY_AFTER);
+        }
+        Some(next)
+    }
 }
 
 impl Drop for RecordingSummaryMaintainer {
@@ -538,6 +606,7 @@ impl RecordingSummaryMaintainer {
             usage_fill: Mutex::new(UsageFillQueue::default()),
             usage_fill_wake: Arc::new(tokio::sync::Notify::new()),
             usage_wanted: Mutex::new(HashSet::new()),
+            checkpoints_wanted: Mutex::new(HashSet::new()),
         }
     }
 
@@ -574,6 +643,39 @@ impl RecordingSummaryMaintainer {
         }
         drop(fill);
         self.usage_fill_wake.notify_one();
+    }
+
+    /// Ask for `session_id`'s recording to be folded from its start in the
+    /// background, to give it event checkpoints (HHP-M6): its row was
+    /// written before checkpoints were kept, so its folds resume without
+    /// the running maximum they need ([`Fold::checkpoint_cursor`]). Asked
+    /// when such a row's session appends, so only active sessions are
+    /// filled; ended ones stay as they are until something folds them from
+    /// their start. Never blocks.
+    pub(crate) fn want_checkpoints(&self, session_id: &str) {
+        let mut fill = self.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
+        if fill.checkpoint_queued.contains(session_id)
+            || fill
+                .began
+                .get(session_id)
+                .is_some_and(|began| began.elapsed() < USAGE_FILL_RETRY_AFTER)
+            || fill.checkpoint_queued.len() >= USAGE_FILL_QUEUE_MAX
+        {
+            // A full queue drops the request: the session's next append asks
+            // again.
+            return;
+        }
+        fill.checkpoint_queued.insert(session_id.to_string());
+        fill.checkpoint_order.push_back(session_id.to_string());
+        drop(fill);
+        self.usage_fill_wake.notify_one();
+    }
+
+    /// How many checkpoint fills of `session_id` began (tests).
+    #[cfg(test)]
+    pub(crate) fn checkpoint_fills_of(&self, session_id: &str) -> u32 {
+        let fill = self.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
+        fill.checkpoint_fills.get(session_id).copied().unwrap_or(0)
     }
 
     /// Let go of every usage fold held in memory, as a restart does (tests).
@@ -614,24 +716,12 @@ impl RecordingSummaryMaintainer {
             let Some(current) = maintainer.upgrade() else {
                 return;
             };
-            let next = {
-                let mut fill =
-                    current.usage_fill.lock().unwrap_or_else(|poison| poison.into_inner());
-                let next = fill.order.pop_front();
-                if let Some(session_id) = &next {
-                    fill.queued.remove(session_id);
-                    fill.began.insert(session_id.clone(), Instant::now());
-                    if fill.began.len() > 4 * USAGE_FILL_QUEUE_MAX {
-                        fill.began.retain(|_, began| began.elapsed() < USAGE_FILL_RETRY_AFTER);
-                    }
-                    #[cfg(test)]
-                    {
-                        *fill.fills.entry(session_id.clone()).or_default() += 1;
-                    }
-                }
-                next
-            };
-            let Some(session_id) = next else {
+            let next = current
+                .usage_fill
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .next_fill();
+            let Some((session_id, kind)) = next else {
                 if filled > 0 {
                     info!(
                         filled,
@@ -655,8 +745,20 @@ impl RecordingSummaryMaintainer {
                     () = tokio::time::sleep(Duration::from_secs(30)) => continue,
                 }
             };
-            current
-                .usage_wanted
+            let wanted = match kind {
+                FillKind::Usage => &current.usage_wanted,
+                FillKind::Checkpoints => {
+                    // A checkpoint fill is not urgent: it waits for the main
+                    // pool to have a connection to spare (at most
+                    // CHECKPOINT_FILL_POOL_WAIT), as the backfills do.
+                    let deadline = Instant::now() + CHECKPOINT_FILL_POOL_WAIT;
+                    while main_pool_is_busy(&current.pool) && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    &current.checkpoints_wanted
+                }
+            };
+            wanted
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .insert(session_id.clone());
@@ -672,28 +774,32 @@ impl RecordingSummaryMaintainer {
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            current
-                .usage_wanted
+            wanted
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .remove(&session_id);
             let elapsed = started.elapsed();
+            let what = match kind {
+                FillKind::Usage => "filled a session's usage fold from its recording",
+                FillKind::Checkpoints => {
+                    ah_hub_metrics::hub().recording_checkpoint_fills_total.with(&[]).inc();
+                    "filled a recording's event checkpoints from its start"
+                }
+            };
+            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             if elapsed >= Duration::from_secs(1) {
-                tracing::info!(
-                    session_id = %session_id,
-                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                    "filled a session's usage fold from its recording"
-                );
+                tracing::info!(session_id = %session_id, elapsed_ms, "{what}");
             } else {
-                debug!(
-                    session_id = %session_id,
-                    elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                    "filled a session's usage fold from its recording"
-                );
+                debug!(session_id = %session_id, elapsed_ms, "{what}");
             }
             drop(current);
+            let gap = match kind {
+                FillKind::Usage => USAGE_FILL_GAP,
+                // A 25 % duty cycle: three times the fill's own time idle.
+                FillKind::Checkpoints => (elapsed * 3).max(USAGE_FILL_GAP),
+            };
             tokio::select! {
-                () = tokio::time::sleep(USAGE_FILL_GAP) => {}
+                () = tokio::time::sleep(gap) => {}
                 () = dropped.notified() => return,
             }
         }
@@ -816,9 +922,17 @@ impl RecordingSummaryMaintainer {
             self.read_fold(session_id).await?
         };
         let row_written = matches!(folded, Folded::Row(..));
+        // A row written for a recording that grew, by a fold that could
+        // keep no checkpoints: the session is active, so its recording is
+        // given checkpoints in the background.
+        let wants_checkpoints =
+            matches!(&folded, Folded::Row(_, _, checkpoints) if checkpoints.cursorless);
         let again = self.write_fold(session_id, truncations, folded).await?;
         if again {
             return Ok(true);
+        }
+        if wants_checkpoints {
+            self.want_checkpoints(session_id);
         }
         match usage {
             Some(ledger) => self
@@ -887,6 +1001,11 @@ impl RecordingSummaryMaintainer {
             ledger,
             from_start: self
                 .usage_wanted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(session_id),
+            refold: self
+                .checkpoints_wanted
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .contains(session_id),
@@ -1654,6 +1773,10 @@ struct RecordingCheckpoints {
     /// The fold read the file from its start: the file's stored checkpoints
     /// are replaced, not added to.
     from_start: bool,
+    /// The fold resumed a row with no checkpoint cursor (written before
+    /// checkpoints were kept), so it found none: a checkpoint fill gives the
+    /// recording its own ([`RecordingSummaryMaintainer::want_checkpoints`]).
+    cursorless: bool,
     rows: Vec<ah_local_db::RecordingEventCheckpoint>,
 }
 
@@ -1692,6 +1815,7 @@ fn fold_recording(
     let usage = UsageInput {
         ledger: None,
         from_start: false,
+        refold: false,
     };
     fold_recording_with_usage(recordings_dir, session_id, stored, wait_base, usage).0
 }
@@ -1741,10 +1865,11 @@ fn fold_recording_with_usage(
     let UsageInput {
         ledger: resumed_usage,
         from_start: usage_from_start,
+        refold,
     } = usage;
     // A fill folds the recording from its start, unless the usage fold is
-    // already at the row's position.
-    let fill = usage_from_start && resumed_usage.is_none() && table.is_some();
+    // already at the row's position; a checkpoint fill always does.
+    let fill = refold || (usage_from_start && resumed_usage.is_none() && table.is_some());
     if let Some(row) = &stored {
         let unchanged = ahr_events::file_identity_key(&path)
             .is_ok_and(|identity| identity == row.file_identity)
@@ -1788,6 +1913,7 @@ fn fold_recording_with_usage(
     };
     let mut checkpoints = RecordingCheckpoints {
         from_start,
+        cursorless: !from_start && fold.checkpoint_cursor.is_none(),
         rows: Vec::new(),
     };
     let mut wait = crate::wait_state::RecordingBlocks {
@@ -1811,6 +1937,7 @@ fn fold_recording_with_usage(
             // Its checkpoints are made again from its start too.
             checkpoints = RecordingCheckpoints {
                 from_start: true,
+                cursorless: false,
                 rows: Vec::new(),
             };
             // The whole file is read again from its start, so its usage is
@@ -2829,6 +2956,8 @@ mod tests {
         record_blocks(&registry, "old", 500, 500, 25, |_| {});
         maintainer.notify("old");
         maintainer.settle().await;
+        // No fill runs here (this harness starts no fill loop), so these are
+        // the incremental folds' own: none.
         assert_eq!(
             ah_local_db::RecordingEventCheckpoints::all(db.pool(), "old")
                 .await
@@ -2847,6 +2976,118 @@ mod tests {
             .await
             .expect("read after the cursor");
         assert_eq!(indexed_json(&read), indexed_json(&whole));
+    }
+
+    /// Make `session_id`'s row look written before checkpoints were kept:
+    /// no checkpoint cursor in its fold state, and no checkpoints.
+    async fn as_before_checkpoints(db: &ah_local_db::Database, session_id: &str) {
+        let mut row = RecordingSummaries::get(db.pool(), session_id)
+            .await
+            .expect("read")
+            .expect("the summary row");
+        let mut state: serde_json::Value = serde_json::from_str(&row.fold_state).expect("state");
+        assert!(
+            state.as_object_mut().expect("object").remove("checkpoint_cursor").is_some(),
+            "premise: a fold from the start keeps a cursor"
+        );
+        row.fold_state = state.to_string();
+        RecordingSummaries::upsert(db.pool(), ah_local_db::DEFAULT_TENANT_ID, &row)
+            .await
+            .expect("an older row");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        ah_local_db::RecordingEventCheckpoints::delete_on(&mut conn, session_id)
+            .await
+            .expect("no checkpoints");
+    }
+
+    /// HHP-M6 (coverage after the deploy): a recording whose row predates
+    /// checkpoints gets them from one background fold from its start once
+    /// its session appends (it is active), through the fill queue. A
+    /// pre-deploy session that does not append (ended) is left alone. With
+    /// no trigger the active one would have none until something else
+    /// folded it from its start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cursorless_recording_that_appends_gets_one_checkpoint_fill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        for session in ["active", "ended"] {
+            record_blocks(&registry, session, 0, 300, 25, |_| {});
+            maintainer.notify(session);
+        }
+        maintainer.settle().await;
+        for session in ["active", "ended"] {
+            as_before_checkpoints(&db, session).await;
+        }
+        tokio::spawn(RecordingSummaryMaintainer::fill_usage(
+            Arc::downgrade(&maintainer),
+            Arc::clone(&maintainer.dropped),
+        ));
+
+        record_blocks(&registry, "active", 300, 100, 25, |_| {});
+        maintainer.notify("active");
+        maintainer.settle().await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let stored = ah_local_db::RecordingEventCheckpoints::all(db.pool(), "active")
+                .await
+                .expect("checkpoints");
+            if !stored.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the active recording got no checkpoint fill");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        maintainer.settle().await;
+        assert_eq!(maintainer.checkpoint_fills_of("active"), 1);
+        let row = RecordingSummaries::get(db.pool(), "active")
+            .await
+            .expect("read")
+            .expect("row");
+        assert!(
+            fold_of(&row).expect("parses").checkpoint_cursor.is_some(),
+            "the fill left a cursor, so later folds keep checkpoints"
+        );
+        let path = ahr_events::events_ahr_path(tmp.path(), "active");
+        let whole = ahr_events::read_session_events_after(&path, 0, Some(350), usize::MAX)
+            .expect("whole decode");
+        let read = ahr_events::session_events_after(&db, tmp.path(), "active", Some(350), usize::MAX)
+            .await
+            .expect("read");
+        assert_eq!(indexed_json(&read), indexed_json(&whole));
+        assert!(read.start > 0, "read from a checkpoint");
+
+        assert_eq!(maintainer.checkpoint_fills_of("ended"), 0, "no fill without appends");
+        assert!(
+            ah_local_db::RecordingEventCheckpoints::all(db.pool(), "ended")
+                .await
+                .expect("checkpoints")
+                .is_empty()
+        );
+    }
+
+    /// HHP-M6: right after a deploy every active pre-deploy session asks for
+    /// a checkpoint fill at its first append. The fill queue alternates
+    /// between them and the usage fills, so a new session's usage fill is
+    /// never stuck behind the whole wave.
+    #[test]
+    fn checkpoint_fills_alternate_with_usage_fills() {
+        let mut queue = UsageFillQueue::default();
+        for index in 0..5 {
+            let session = format!("old-{index}");
+            queue.checkpoint_queued.insert(session.clone());
+            queue.checkpoint_order.push_back(session);
+        }
+        for session in ["new-0", "new-1"] {
+            queue.queued.insert(session.to_string());
+            queue.order.push_back(session.to_string());
+        }
+        let taken: Vec<(String, FillKind)> =
+            std::iter::from_fn(|| queue.next_fill()).collect();
+        let kinds: Vec<FillKind> = taken.iter().map(|(_, kind)| *kind).collect();
+        use FillKind::{Checkpoints as C, Usage as U};
+        assert_eq!(kinds, [C, U, C, U, C, C, C]);
+        assert_eq!(taken[1].0, "new-0");
+        assert_eq!(taken[3].0, "new-1");
     }
 
     /// HHP-M6: checkpoints belong to one file. A recording replaced by

@@ -90,6 +90,9 @@ pub struct HubMetrics {
     pub topic_history_only_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
+    // Recordings given event checkpoints by a fold from their start
+    // (HHP-M6).
+    pub recording_checkpoint_fills_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -312,6 +315,12 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            recording_checkpoint_fills_total: Family::new(
+                "ah_hub_recording_checkpoint_fills_total",
+                "Recordings folded from their start in the background to give them event checkpoints: active sessions whose rows predate checkpoints.",
+                &[],
+                Counter::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -374,6 +383,7 @@ impl HubMetrics {
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.recording_checkpoint_fills_total,
             &BuildInfo,
         ]
     }
