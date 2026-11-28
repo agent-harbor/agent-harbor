@@ -3839,6 +3839,203 @@ itself proof that the config parses and the filterset compiles.
   =passthrough_recorder= cell passed, and the cell that had failed in draw 27
   is not in this draw's list.
 
+* Draw 29 (=82014417e0=): nine of ten, and areq2 measured its own first paint twice
+
+  The four cells draw 28's shards left are gone. The darwin shard is green,
+  the =ah-background-proc= =O_NONBLOCK= defect is fixed in the product, and
+  the three host-bounded assertions pass inside the properties they were
+  already proving. Two of the ten required contexts came back red for
+  reasons that are in their own logs, were re-run as single jobs, and passed:
+
+  | context | first attempt | after the single-job re-run |
+  |---------+---------------+-----------------------------|
+  | =Build devshell \vert{} aarch64-darwin= | SUCCESS | -- |
+  | =Build devshell \vert{} x86_64-linux= | SUCCESS | -- |
+  | =Build package \vert{} aarch64-darwin= | SUCCESS | -- |
+  | =Deploy Docs site / deploy-site= | SUCCESS | -- |
+  | =Deploy Website / deploy-site= | SUCCESS | -- |
+  | =lint= | SUCCESS | -- |
+  | =webui= | SUCCESS | -- |
+  | =Build package \vert{} x86_64-linux= | FAILURE | *SUCCESS* |
+  | =Deploy WebUI / deploy-site= | FAILURE | *SUCCESS* |
+  | =Rust tests= | FAILURE | not re-run: one cell, with a cause |
+
+  *Nine of the ten are green on this head together* -- the furthest this
+  campaign has reached. =Build package \vert{} aarch64-darwin= is green
+  without a cell being lost beside it, which is what draw 28's orphan kill
+  and the in-job sweep were for. =mergeable=MERGEABLE=,
+  =mergeStateStatus=BLOCKED=, on =Rust tests= alone.
+
+** The two host failures said so in their own logs
+
+   Neither touched the branch.
+
+   - =Deploy WebUI / deploy-site= never reached the repository. The
+     Determinate =nix-installer= could not resolve =releases.nixos.org=:
+     : 7: dns error
+     : 8: failed to lookup address information: Try again
+     That is the runner's resolver, inside an action that runs before any
+     step of ours.
+
+   - =Build package \vert{} x86_64-linux= *built and pushed everything* --
+     =Finished `release` profile [optimized] target(s) in 134m 14s=, then
+     =Built and pushed to Attic= for all three paths -- and then failed
+     *verifying its own push*:
+     : Fetching narinfo from https://cache.metacraft-labs.com/...v43i9r2mq1h6rdmygz5kfcx4f57vi8ak.narinfo
+     : curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received
+     : Failed to fetch narinfo (curl exit 28)
+     Exit 28 is =curl='s own timeout, against the fleet cache this file
+     records as item (20). The artifacts were in the cache; the read-back of
+     them timed out.
+
+   Both were re-run as single jobs, each with no sibling of its workflow run
+   still in flight.
+
+** areq2: the same cell measured first paint twice, and the two differ by 26x
+
+   The cell failed with a number for the second time in this campaign:
+   : the view's first content took 13.173633622s; log: .../areq2-first-content-1526589.log (64782 bytes)
+   and this time the daemon log *and* the =.timing= file both reached the
+   artifact (=test-logs-x86_64-linux-1= of run 45350154389), which is what
+   the per-test log work was for.
+
+   The test opens *two* views of the same session: a warm one, whose cost it
+   discards, and then the measured one. Both are in that log. Draw 26's log
+   (run 45179440057) has the same pair. Reading the warm view -- which no
+   draw had done before -- is what settles this item:
+
+   | draw | host | warm view's first paint | measured view's first paint | ratio |
+   |------+------+-------------------------+-----------------------------+-------|
+   | 26 (=8db93a4d60=) | gpu-server-002 | 0.075 s (18.401771 -> 18.476872) | *3.839 s* (18.655639 -> 22.494712) | 51x |
+   | 29 (=82014417e0=) | gpu-server-001 | 0.472 s (42.070171 -> 42.542143) | *12.293 s* (43.574852 -> 55.867670) | 26x |
+
+   Each row is one cell, one host, one finished recording, the two views a
+   quarter-second (draw 26) and 1.5 s (draw 29) apart. The first view of a
+   session is painted in 75 to 472 ms; the second takes 4 to 12 seconds.
+
+   *That retires the explanation this file has carried since draw 19.* Draw
+   26's 75 ms is the number that does it: the host said to be unable to meet
+   a 1 s budget met it fourteen times over, in the same second, for the
+   first attach. Two further things rule contention out by construction:
+
+   - =.config/nextest.toml= gives this one cell
+     =threads-required = "num-test-threads"=, so it already runs with the
+     suite's scheduler reserved -- its siblings are not on the CPU with it.
+   - The control is now *inside the cell*, on the same host in the same
+     second, which no amount of host load can explain away.
+
+   It also corrects what item (1) recorded from draw 26. "What does not fit
+   in a second is a long session's backlog" named the right machinery and
+   the wrong subject: the *same* backlog fits in 75 ms on first attach. What
+   does not fit in a second is a session's *second* viewer. In both draws the
+   warm view sizes its grid *before* =follower scrubbing backed by RPC moment
+   index=, and the measured view 3.8 s and 11.9 s *after* it, with the daemon
+   logging nothing at all in between.
+
+   So AREQ2's wall-clock second is reachable exactly as the specification
+   states it, and the question is no longer "what does within a second
+   measure" but "why is the second attach two orders of magnitude slower
+   than the first". That is a product question with a measurement attached.
+
+** The cause: every attach flips a coin, and losing costs the recording
+
+   The suspicion fell on the replay that a viewer's screen request has to
+   pre-empt, and =crates/ah-recorder/tests/second_attach_first_paint.rs=
+   (added here; runnable on any host, because =serve_follower= serves any
+   =AsyncRead + AsyncWrite=) measures it against a 1700-frame, 3.5 MB
+   recording with a =Resize= at its tail -- the state the cell's own warm
+   view leaves behind for the measured one. Forty attaches in turn, each
+   asking for the screen first, reading the =BacklogFloor= offset that says
+   which start it was given (0 is the backlog's earliest retained byte,
+   3520700 the screen's):
+
+   | followers | started from the screen | started from the recording |
+   |-----------+-------------------------+----------------------------|
+   | 40, draining as fast as they can | 21 | *19* |
+   | 20, leaving the transport full | 11 | *9* |
+
+   *47% and 45%: it is a coin flip per attach*, in-process, on an idle host,
+   with no daemon in between. =serve_follower='s writer consults the swap
+   with =try_recv= before each replayed frame, so whether it pre-empts the
+   replay depends on whether the reader future of the same task has been
+   polled yet. Nothing about the session, the recording or the host decides
+   it.
+
+   Losing that race is what costs seconds rather than milliseconds: on the
+   replay path the viewer cannot paint the marker until the recorded =Resize=
+   arrives, and that frame sits at the *tail* of the backlog, behind every
+   byte of the recording. First paint then grows with the recording's
+   length, which is the one thing TMUX-AREQ2 forbids by name -- and it
+   explains the order inversion both daemon logs show, where the warm view
+   sizes its grid *before* =follower scrubbing backed by RPC moment index=
+   and the measured view 3.8 s and 11.9 s *after* it.
+
+*** Two readings of mine that this corrects
+
+    Recorded because both were written down before the measurement, and
+    either would mislead the next reader.
+
+    1. *"The second attach is slow."* It is not: every attach flips the same
+       coin, and in the two draws with logs the warm view won and the
+       measured one lost. Two pairs is =n=2= for a 50/50 process, and I
+       inferred a systematic first-versus-second asymmetry from it. What the
+       logs do establish, and what still stands, is that the *budget is
+       reachable* -- 75 ms and 472 ms, on the hosts said to be too slow for
+       it -- so AREQ2's second must not be relaxed.
+    2. *"The recorder's own swap is correct, look at the daemon hop."* I
+       wrote that after two green runs of this test. Its next run, unchanged,
+       returned the replay start. One green run was not evidence for the
+       claim -- the same lesson this file already records for draw
+       =b630279220=.
+
+    One trap in the measurement itself, recorded so it costs nothing twice:
+    counting =BacklogFloor= frames does NOT detect the snapshot, because a
+    swap that pre-empts the whole replay suppresses the replay's own floor
+    and leaves one floor on the wire. The floor's =recording_byte_offset= is
+    the discriminator. The frame sizes agree: a recording frame is 2071 bytes
+    here, the screen repaint 1079.
+
+** The fix: the writer waits for the reader's first turn
+
+   =serve_follower_inner='s writer now waits, before replaying anything, for
+   whichever comes first:
+
+   - a swap (the viewer's screen request, which replaces the replay
+     entirely);
+   - the reader's signal that it has handled the follower's first frame, or
+     that there will not be one (EOF -- a read-only consumer);
+   - =FIRST_FRAME_GRACE=, 100 ms, which only a follower that connects and
+     then holds the stream open saying nothing can reach. It bounds a
+     pathology rather than delaying any live path, and it is an order of
+     magnitude inside the second AREQ2 allows.
+
+   The per-frame =try_recv= stays as the second line of defence, so a request
+   that arrives mid-replay still pre-empts the rest of it. The reader fires
+   its signal at the top of the iteration *after* one that handled a frame,
+   which covers every =continue= in its match arms, and explicitly on EOF.
+
+   | measurement | before | after |
+   |-------------+--------+-------|
+   | 40 followers asking for the screen, fast drain | *19 started from the recording* | 0 |
+   | 20 followers asking for the screen, slow drain | *9 started from the recording* | 0 |
+
+   The test fails without the fix and passes with it, which is the vacuity
+   check done the strong way round rather than by inverting the fix
+   afterwards. =serve_follower_duplex=, which pins the exact wire order of
+   the replay path this wait now precedes, still passes.
+
+** Why this one cannot be reproduced on m3
+
+   =crates/ah-cli/tests/recorder_daemon_channel.rs:39= is
+   =#![cfg(target_os = "linux")]=: the whole file compiles to nothing on
+   darwin. A focused run of that cell on m3 builds =ah-cli='s test binary
+   for eight minutes and reports =0 tests run=, which is not a pass and is
+   easy to misread as one. Any reproduction of the e2e cell needs a linux
+   host; what *can* be measured here is the mechanism underneath it, since
+   =serve_follower= in =crates/ah-recorder/src/passthrough_recorder.rs= is
+   transport-agnostic (it serves any =AsyncRead + AsyncWrite=, including a
+   =tokio::io::duplex= pair).
+
 * The open questions of this campaign, and who can answer each
 
   Everything below needs a decision or an action *outside* this repository.
@@ -3848,7 +4045,7 @@ itself proof that the config parses and the filterset compiles.
 
   | # | the question | who | status |
   |---+--------------+-----+--------|
-  | (1) | the TMUX-AREQ2 spec question (what "within a second" measures) | spec | *measured in draw 26*: the cell reports =the view's first content took 4.020037946s=, and its daemon log shows the viewer applying =backlog_floor=4537692= -- 4.5 MB of session backlog replayed before the first frame -- while the sibling =tmux_areq2_view_paints_before_moments= paints a stub in 0.23 s. So the second is spent on backlog replay, and the answer is a spec decision or a viewer first-paint change, in its own work |
+  | (1) | the TMUX-AREQ2 question, which draw 29 turned from a spec question into a product defect | *fixed, awaiting a draw* | *cause measured and fixed, 2026-11-28*: the budget is reachable as written and must NOT be relaxed -- the cell's own warm view painted in *0.075 s* (draw 26) and *0.472 s* (draw 29) on the hosts said to be too slow for it, beside measured views of the same session in the same second taking 3.839 s and 12.293 s. The cause is a race in =serve_follower=, not a host and not the spec: the writer consulted the screen-request swap with =try_recv= before each replayed frame, so whether it pre-empted the replay depended on whether the reader future of the same task had been polled. =crates/ah-recorder/tests/second_attach_first_paint.rs= puts a number on it -- *19 of 40* followers that asked for the screen were started from the recording instead, 47%, in-process on an idle host, and 9 of 20 at a slow drain rate. Losing costs seconds because the recorded =Resize= sits at the backlog's TAIL once any earlier viewer has attached, so the grid cannot be sized until every byte of the recording has arrived: first paint growing with recording length, which AREQ2 forbids by name. Fixed by having the writer wait for the reader's first turn (=FIRST_FRAME_GRACE=, 100 ms, reachable only by a follower that says nothing); 0 of 40 and 0 of 20 after. Two readings of mine that this corrects are recorded in draw 29's section: it is not a first-versus-second asymmetry (every attach flips the same coin; I generalised from =n=2=), and the recorder side is not exonerated (I wrote that after two green runs; the next run disagreed) |
   | (2) | step 23's budget fragility, as a campaign of its own | later | recorded |
   | (3) | the areq3 trade-off, which has a veto point | spec | open |
   | (4) | whether commitlint should be enforced | operator | open |
@@ -3866,7 +4063,7 @@ itself proof that the config parses and the filterset compiles.
   | (17) | m3's stuck =spindump=, and =sample(1)= never returning | operator | open, needs sudo |
   | (18) | m3's Nix auto-GC contention (=min-free= 64 GiB) | operator | explained |
   | (19) | two CI runners shut down mid-job, 35 minutes apart | operator | open |
-  | (23) | on macOS the disk policy has no working way to reclaim =deps/= | operator | new, characterised above: =sweep-cargo-deps= errors out, two tools refuse on Darwin by design, and =deps/= was 96 of 99 GiB |
+  | (23) | nothing *schedules* the size-based cargo-target reclaim on macOS | operator | new, characterised above, and corrected on 2026-11-24: =sweep-cargo-deps= no longer errors on Darwin, and the repository *does* have a size-based reclaim -- =--maxsize=SIZE=, "evict oldest-first until the target root is under SIZE". What it does not have is anything that schedules it. The two modes measured against the same artifacts the same morning: the default =--days=14= age rule offered *38.10 MiB* of a 152 GiB root, while =--maxsize=40GB= offered *34.66 GiB*. The age rule sees nothing because its liveness signal is atime, Cargo reads every fingerprint it considers on every build, and two worktrees were building into that root -- so an artifact that is hours old is legitimately "read today" and no age threshold can reclaim it. That is the shape of the waste: 257 =ah-rest-server= integration test binaries from one =cargo check -p ah-rest-server --tests= took the host from 102 GB free to 38 GB in a single command (mine, recorded as such). In size mode the script reduces the size target to an age threshold (737 s on the day it was run), which is why it needs a quiet window and the build lock rather than a cron slot -- and why the scheduling, not the recipe, is the open item. One correction for whoever schedules it: =just sweep-cargo-target= is *not* scoped to one worktree. It resolves the cargo-target ROOT and sweeps finished incremental sessions across every =<workspace-id>= dir under it, =--orphans= whole dirs; what is scoped to one checkout is =cargo clean= from it, or deleting that dir's =debug/incremental= |
   | (24) | this PR's own =Build package \vert{} aarch64-darwin= and =Rust tests \vert{} aarch64-darwin= share m3, the build spanning the whole shard | operator | *now the largest single cause of a red draw*: draw 21 was a 4 h 29 min build beside the shard and six timing failures; draw 22 was a 4 h 50 min build beside it and a plugin-host step that went from 16.0 minutes to over 190, failing 44 of 150 cells and then expiring; draw 23 was a 3 h 47 min build beside it and the same step failing after 170 minutes; draw 24 the same again at 3 h 19 min. Four draws, four times. The build is not cacheable between draws because the package carries the commit. *Draw 24 also settled what this item is really about*: the darwin library-unit step took 22 minutes in draw 21 and 2 h 47 min in draw 24 for the same 21194 tests -- and draw 24's ran entirely AFTER the sibling build had finished, so the starvation came from m3's other thirteen runners, not from this PR. A repository-side concurrency group now stops the pair sharing the host (landed in draw 25), and draw 25 proved it is not enough: held `pending` until the build finished, the shard still lost 13 of 150 plugin-host cells and *208 of 21194 library-unit cells to wall clock*, on a host sampled at nine concurrent `Runner.Worker` processes, two VMs and `fseventsd` at 177%. *The org has exactly two `nix-darwin` runners and both are on m3.* So the ask is capacity, and it is not something this repository can express: either the darwin leg gets a host that is not also serving the rest of the pool, or the promotion merges with `Rust tests` red as #662 did, which is item (5). Repository-side nothing is left to widen. Running at most one heavy darwin job on m3 at a time fixes it -- either fewer runners registered to this pool, or a shared job-level =concurrency= group across the two workflows, which I can add on request |
   | (25) | =lint= expired at its 4 h =timeout-minutes= after queueing behind itself on gpu-server-001, and the linux shard queued 6 h 50 min | operator | new, draw 21: a required context lost to a queue, not a defect |
   | (26) | the =bare-metal= pool is slowing down under its own load: the same nix build took 2 h 12 min in draw 20 and over 5 h in draw 22 on the same four machines, which also carry =Rust tests= and =lint= | operator | new, draw 22, measured above. The caps in this repository have been raised to 420 to stop throwing the work away, but a cap cannot add throughput. *Draw 27 put a number on the darwin half*: m3 is a *16-CPU* machine carrying two =nix-darwin= runners and VM guests, and it was sampled at a *load average of 86.90*. The same 21194-cell suite that passed in 1139 s with 8 slow cells on 2026-11-20 took 2724 s with 77 slow and lost 42 cells; one cell went from 33.6 s to 361.5 s. Two of those sixteen cores were this repository's own leak, now swept in-job; the other fourteen are the host's other tenants |
@@ -3880,13 +4077,20 @@ itself proof that the config parses and the filterset compiles.
   =stop_daemon()= waits in the areq2 viewer tests, which turn a hang into
   nextest's kill rather than a message.
 
-  *What blocks the merge is (24)/(26), host capacity -- not (5).* The read of
-  =dev='s protection above shows there is nothing to relax: ten required
-  contexts, no required review, and the branch already up to date.
+  *What blocks the merge is (1), and as of draw 29 it is a product defect
+  rather than host capacity.* Nine of the ten required contexts are green on
+  =82014417e0= together; the tenth is one cell, and that cell's own warm view
+  paints in 75 ms on the host said to be too slow for it. (24)/(26) are still
+  real and still the operator's, but they are no longer what stands between
+  this branch and =dev=. The read of =dev='s protection above shows there is
+  nothing to relax procedurally: ten required contexts, no required review,
+  and the branch already up to date -- so the two doors are a fix in the
+  second-attach path, or the one-time relaxation (5) describes, which #662
+  was given and only the operator can give.
 
   (6) is answered: =Build package |
   x86_64-linux=, which had failed ten draws here across three host classes and
   every draw on =dev= since 11 October, has been green on every draw since the
   runner pin and the per-compiler bound landed. All ten required contexts have
-  now been green in some draw of this branch, and nine of the ten in draw 18
-  together.
+  now been green in some draw of this branch, and *nine of the ten in draw 29
+  together*.

@@ -1187,6 +1187,16 @@ where
     true
 }
 
+/// How long a follower's writer waits for the reader's first turn before it
+/// starts replaying the backlog (see the wait in [`serve_follower_inner`]).
+///
+/// Only a follower that connects and then sends nothing while holding the
+/// stream open can reach it: a viewer's `RequestScreenBacklog` and a
+/// read-only follower's EOF both fire the signal instead. It is therefore a
+/// bound on a pathology, not a delay on any live path, and it is an order of
+/// magnitude inside the 1 s TMUX-AREQ2 allows for a viewer's first paint.
+const FIRST_FRAME_GRACE: Duration = Duration::from_millis(100);
+
 /// Internal entry point used both by [`serve_follower`] (public typed API)
 /// and by the UDS acceptor loop (which already has the individual handles
 /// available, so it skips constructing a [`SessionHub`]).
@@ -1228,6 +1238,11 @@ async fn serve_follower_inner<S>(
     // A screen request swaps the writer onto a fresh subscription and sends the
     // screen snapshot taken with it (see the reader loop below).
     let (swap_tx, mut swap_rx) = mpsc::unbounded_channel::<FollowerStart>();
+    // Fired by the reader once it has handled the follower's FIRST frame, or
+    // once it knows there will not be one (EOF -- a read-only follower). The
+    // writer waits for it before replaying, so a viewer's screen request is
+    // never raced by the replay; see `FIRST_FRAME_GRACE`.
+    let (first_frame_tx, first_frame_rx) = tokio::sync::oneshot::channel::<()>();
     debug!("Follower subscribed to broadcast channel");
     // Keep both halves inside this future: dropping/joining the owning
     // follower must close its stream, including after a reader panic. A
@@ -1235,22 +1250,94 @@ async fn serve_follower_inner<S>(
     let writer_backlog = backlog.clone();
     let writer_future = async move {
         debug!("Follower writer task started");
-        // The retained frames are replayed here, with the reader already
-        // running, so a viewer's screen request is seen during the replay: the
-        // rest of the replay is then skipped, since the snapshot repaints it.
-        debug!("Sending {} backlog frames to new follower", retained.len());
+        // Give the reader its first turn BEFORE any of the recording goes
+        // out. A viewer's first frame is `RequestScreenBacklog`, and the
+        // answer to it (the screen snapshot) replaces the replay entirely,
+        // so a replay that starts first is work nobody wanted -- and, worse,
+        // it decides how long the viewer waits to paint.
+        //
+        // The per-frame `try_recv` below used to be the only pre-emption,
+        // and it is a race between two futures of ONE task: whether the
+        // writer sees a swap depends on whether the reader has been polled
+        // yet. Measured by `tests/second_attach_first_paint.rs` against a
+        // 1700-frame, 3.5 MB recording, 19 of 40 followers that asked for
+        // the screen were started from the recording instead -- 47%, a coin
+        // flip, in-process on an idle host, and 9 of 20 at a slow drain
+        // rate. Losing it costs seconds, not microseconds: on the replay
+        // path the viewer cannot size its grid until the recorded `Resize`
+        // arrives, and after any earlier viewer has attached that frame sits
+        // at the TAIL of the backlog, behind every byte of the recording.
+        // That is first paint growing with the recording's length, which is
+        // what TMUX-AREQ2 ("within 1 s of the click, however long the
+        // recording is") forbids by name. On CI it was 3.839 s and 12.293 s
+        // against the 1 s bound (runs 45179440057 and 45350154389), beside a
+        // view of the same session in the same second that painted in
+        // 0.075 s and 0.472 s -- the other side of the same coin.
+        //
+        // The grace bounds the one case the signal cannot settle: a follower
+        // that connects, holds the stream open, and sends nothing. EOF fires
+        // the signal, so a read-only consumer still gets its backlog at
+        // once, and a viewer's request fires it in microseconds.
+        //
+        // The session's own channel ends the wait too, and must: a follower
+        // that sends nothing would otherwise wait out the grace while the
+        // session it is watching finishes inside it, and be handed its
+        // backlog only after the stream is gone.
+        // `passthrough_recorder::tests::test_external_pty_relay_data` is
+        // exactly that shape -- a follower that only reads, on a session that
+        // reaches EOF about 100 ms in -- and it read zero bytes when the wait
+        // had no such branch. A frame that arrives here is held back and
+        // written after the replay, so the order on the wire is unchanged.
         let mut pending = None;
-        for frame in retained {
-            if let Ok(swap) = swap_rx.try_recv() {
-                pending = Some(swap);
-                break;
+        let mut held_live_frame = None;
+        tokio::select! {
+            biased;
+            Some(swap) = swap_rx.recv() => pending = Some(swap),
+            _ = first_frame_rx => {
+                if let Ok(swap) = swap_rx.try_recv() {
+                    pending = Some(swap);
+                }
             }
-            if writer.write_all(&frame).await.is_err() {
-                warn!("Failed to send backlog frame to follower, disconnecting");
+            frame = rx.recv() => match frame {
+                Ok(frame) => held_live_frame = Some(frame),
+                Err(_) => debug!("Session ended while waiting for the follower's first frame"),
+            },
+            _ = tokio::time::sleep(FIRST_FRAME_GRACE) => {
+                debug!("Follower sent no first frame within the grace; replaying the backlog");
+            }
+        }
+        // The retained frames are replayed here, with the reader already
+        // running, so a viewer's screen request is seen during the replay
+        // too: the rest of the replay is then skipped, since the snapshot
+        // repaints it.
+        if pending.is_none() {
+            debug!("Sending {} backlog frames to new follower", retained.len());
+            for frame in retained {
+                if let Ok(swap) = swap_rx.try_recv() {
+                    pending = Some(swap);
+                    break;
+                }
+                if writer.write_all(&frame).await.is_err() {
+                    warn!("Failed to send backlog frame to follower, disconnecting");
+                    return;
+                }
+            }
+            debug!("Backlog replay to follower done");
+        }
+        // The frame the wait above took off the subscription, in its place:
+        // after the replay it interrupted, before the live loop below.
+        if let Some(frame) = held_live_frame.take() {
+            if !write_follower_frame(
+                &mut writer,
+                &frame,
+                Some(Duration::from_millis(send_timeout_ms)),
+            )
+            .await
+            {
+                debug!("Follower went away before the frame held across its first-frame wait");
                 return;
             }
         }
-        debug!("Backlog replay to follower done");
         // A follower that cannot take a write within the timeout is dropped, and
         // so is one that falls behind the broadcast (Lagged), unless it is
         // painted from the screen: it is never timed out (a timeout mid-frame
@@ -1323,8 +1410,20 @@ async fn serve_follower_inner<S>(
     // Using the typed [`FollowerToServer`] reader keeps framing identical
     // to the pre-refactor `TaskManagerMessage::read_from` path.
     let reader_future = async move {
+        // Fired at the top of the iteration AFTER the one that handled a
+        // frame, so every `continue` in the arms below is covered, and on
+        // EOF so a read-only follower does not spend the grace.
+        let mut first_frame_tx = Some(first_frame_tx);
+        let mut handled_one = false;
         loop {
-            match FollowerToServer::read_from(&mut reader).await {
+            if handled_one {
+                if let Some(signal) = first_frame_tx.take() {
+                    let _ = signal.send(());
+                }
+            }
+            let frame = FollowerToServer::read_from(&mut reader).await;
+            handled_one = true;
+            match frame {
                 Ok(FollowerToServer::Keystrokes(bytes)) => {
                     debug!(
                         "Received {} bytes of injected input from follower",
@@ -1371,6 +1470,9 @@ async fn serve_follower_inner<S>(
                     // are discarded but the framing stays aligned).
                 }
                 Err(_) => {
+                    if let Some(signal) = first_frame_tx.take() {
+                        let _ = signal.send(());
+                    }
                     debug!("Follower input closed; owned output future remains active");
                     // Don't abort the writer! The follower might just be read-only.
                     // The writer terminates when the broadcast channel closes or the
