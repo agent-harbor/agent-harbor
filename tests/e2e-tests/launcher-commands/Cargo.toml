@@ -73,6 +73,11 @@ path = "tests/launcher_task_priority.rs"
 harness = true
 
 [[test]]
+name = "launcher_task_window"
+path = "tests/launcher_task_window.rs"
+harness = true
+
+[[test]]
 name = "launcher_session_priority"
 path = "tests/launcher_session_priority.rs"
 harness = true
