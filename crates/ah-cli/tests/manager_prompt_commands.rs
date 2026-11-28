@@ -170,6 +170,9 @@ fn manager_prompts_name_the_commands_and_the_label_convention() {
         "ah task create",
         "ah inbox answer",
         "ah inbox approve",
+        // FM23 step 4a (approved 2026-11-28 by operator, relayed by fm-mgr):
+        // briefing another session; the Manager token may post it.
+        "ah agent command message",
     ] {
         assert!(
             invocations.iter().any(|i| i.starts_with(needle)),
@@ -190,6 +193,7 @@ fn manager_prompts_name_the_commands_and_the_label_convention() {
         "ah session transcript",
         "ah manager assign",
         "not wired",
+        "may be refused there",
     ] {
         assert!(!all.contains(banned), "a prompt still contains `{banned}`");
     }

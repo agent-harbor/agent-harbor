@@ -436,6 +436,12 @@ const fn allow(method: &'static str, pattern: &'static str, why: &'static str) -
 ///   decision); the handler then enforces the target's consent
 ///   ([`enforce_manager_consent`]).
 ///
+/// - `POST /sessions/:id/messages` (`ah agent command message`) is allowed to
+///   any session of the tenant with NO consent check (approved 2026-11-28 by
+///   operator, relayed by fm-mgr): a briefing is a message the receiving
+///   session may ignore (B33), unlike a prompt, which it acts on. The handler's
+///   own tenant check still answers 404 for another tenant's session.
+///
 /// FM23 step 3a's `ah inbox answer` and `ah inbox approve` (B32) add no entry:
 /// they post to `/sessions/:id/feedback/:request/respond` and
 /// `/sessions/:id/permissions/:req_id` below, which are guarded. The routes that
@@ -588,6 +594,14 @@ pub const MANAGER_TOKEN_ALLOWLIST: &[ManagerAllowed] = &[
         "POST",
         "/sessions/:id/domain-approvals/:rid/decision",
         "guarded: ActKind::DecidePermission",
+    ),
+    // Briefing, NOT consent-guarded (approved 2026-11-28 by operator, relayed
+    // by fm-mgr): `ah agent command message`, to any session of the tenant.
+    allow(
+        "POST",
+        "/sessions/:id/messages",
+        "ah agent command message: brief any session of the tenant, no consent check \
+         (B33: a briefing is a message the receiving session may ignore)",
     ),
 ];
 

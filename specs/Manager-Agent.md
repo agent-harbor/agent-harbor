@@ -1132,8 +1132,9 @@ that exists today:
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
 | Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent         |
 | Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                           |
-| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | the only one of the three that takes labels today (below) |
-| Steer or end a worker                                                  | `ah session prompt`, `ah session stop`                                                                             |                                                           |
+| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | `--labels`; the other two take `--label k=v` (below)      |
+| Steer a consenting worker                                              | `ah session prompt`, `ah inbox answer`, `ah inbox approve`                                                         | consent-guarded; stopping a session is the operator's     |
+| Brief any session of the tenant                                        | `ah agent command message id:<SESSION_ID> --message TEXT`                                                          | no consent check: the session may ignore it (below)       |
 
 (Each is checked against the clap tree by `crates/ah-cli/tests/manager_prompt_commands.rs`.)
 
@@ -1164,8 +1165,8 @@ call only an explicit allowlist of routes and every other route answers `403` (p
 driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
-Manager's own conversation routes and the consent-guarded acts above; no secret-bearing read, no
-terminal, no stop or delete, no message to a session outside the consent check. General scoped
+Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
+to any session of its tenant; no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1188,15 +1189,27 @@ credential (no URL a local session reaches the server by, no signing key, no ins
 Manager session placed on a remote executor is not given one yet (the executor builds its own
 environment and does not mint). The real-hosted platform routes refuse a token that carries the claim.
 
+**Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
+any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
+with no consent check: a briefing is a message the receiving session may ignore (B33), where a prompt
+is one it acts on, so the prompt stays consent-guarded and the message does not. It is how the
+Manager hands an inbox item to another session, which fetches and answers it if it wishes. The CLI
+posts it to `AH_API_BASE_URL` (else `AH_REMOTE_SERVER`) with the credential of the environment
+(`AH_JWT`); the recipient (`id:<session>`, a responsibility label such as `@<campaign>`, a role or a
+capability) is resolved by the server within the tenant, and another tenant's session is not found.
+
 **Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
 power (a command without its instructions does not meet it), and the label convention below.
 
-**The label of a conversation's worker.** A worker started from a conversation carries the label
-`ah.conversation=<id>` (the conversation's id). Today only `ah task create --labels k=v` accepts
-labels; `ah session new` and `ah <agent>` take none, so for those the convention is a
-requirement on the FM23 worker-to-conversation spec (whether they gain `--label k=v`, or the
-daemon applies it from the Manager's session environment), to be fixed there before the prompts
-promise it.
+**The label of a conversation's worker** (approved 2026-11-28 by operator, relayed by fm-mgr). A
+worker the Manager starts from a conversation carries the label `ah.conversation=<id>` (the
+conversation's id): `ah session new --label ah.conversation=<id>` and `ah <agent> --label
+ah.conversation=<id>` (the repeatable `--label k=v` of the launch flags,
+[CLI/direct-launchers.md](CLI/direct-launchers.md), useful to any caller, not only the Manager),
+or `ah task create --labels ah.conversation=<id>`. The label travels as the task request's
+`labels` on a server launch; a launch with no server named refuses `--label`, and the namespaces
+the server owns (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`, `agentHarbor*`) are refused by
+the CLI. The link back from the worker (FM-AREQ53) is withdrawn.
 
 _Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)._
 
@@ -1229,7 +1242,9 @@ no server behaviour of its own:
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
 item to another session, the Manager briefs that session with the existing ad-hoc messaging
-(`ah session prompt`) and the session fetches and answers the question if it wishes.
+(`ah agent command message`, allowed to a Manager's token for any session of its tenant with no
+consent check, approved 2026-11-28 by operator, relayed by fm-mgr) and the session fetches and
+answers the question if it wishes.
 
 These are the same actions the operator has in the inbox, and the consent boundary
 (`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))

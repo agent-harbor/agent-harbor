@@ -6470,13 +6470,18 @@ router is refused until it is listed. The allowlist
   `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
   still refuses (`403`) as for a session token until FM25;
 - the seven consent-guarded acts above (enforced by `enforce_manager_consent` after this
-  gate).
+  gate);
+- briefing: `POST /sessions/{id}/messages` (`ah agent command message`), to any session of
+  the Manager's tenant with **no** consent check (approved 2026-11-28 by operator, relayed by
+  fm-mgr): a briefing is a message the receiving session may ignore (B33), unlike a prompt,
+  which it acts on and which stays consent-guarded. The handler's own tenant check still
+  answers `404` for another tenant's session.
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
 `[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
 reads); an answer that is not JSON (an event stream) is passed as it is.
 
-Not allowed, among everything else: `POST /sessions/{id}/messages`, the `/terminal` and
+Not allowed, among everything else: the `/terminal` and
 `/pty` WebSockets (they type into a session), suggestion approval, stop, pause, resume,
 delete, branch, switch-os, model, continuations, shares and participants,
 `/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation

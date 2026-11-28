@@ -8,8 +8,9 @@
 //! Bearer token). There is no `--server` flag, no configuration file and no
 //! local daemon. Each command a Manager prompt tells it to run must reach the
 //! server `AH_API_BASE_URL` names with `Authorization: Bearer $AH_JWT`:
-//! `ah task create`, `ah session new`, `ah <agent>`, `ah session list` and
-//! `ah agent status`.
+//! `ah task create`, `ah session new`, `ah <agent>`, `ah session list`,
+//! `ah agent status` and `ah agent command message` (FM23 step 4a; the latter
+//! also reads the session's own `AH_SESSION_ID`, which every session has).
 //!
 //! Every test drives the real `ah` binary, with a cleared environment (PATH
 //! and a fresh HOME only), against an in-process stub that records every
@@ -102,6 +103,16 @@ async fn record(
                     "events": "/api/v1/tasks/fm23-task/events",
                     "logs": "/api/v1/tasks/fm23-task/logs",
                 },
+            })),
+        )
+            .into_response(),
+        ("POST", path) if path.starts_with("/api/v1/sessions/") && path.ends_with("/messages") => (
+            StatusCode::OK,
+            axum::Json(json!({
+                "correlationId": "stub",
+                "resolved": ["fm23-worker"],
+                "note": "delivered",
+                "decision": "deliver",
             })),
         )
             .into_response(),
@@ -553,5 +564,96 @@ async fn a_label_without_a_server_or_in_a_server_owned_namespace_is_refused() {
         capture.all().is_empty(),
         "nothing may be sent: {:?}",
         capture.all()
+    );
+}
+
+/// FM23 step 4a (approved 2026-11-28 by operator, relayed by fm-mgr): a
+/// Manager briefs another session with `ah agent command message`. With the
+/// Manager session's environment (`AH_API_BASE_URL`, `AH_JWT`, and its own
+/// `AH_SESSION_ID`; no `AH_REMOTE_SERVER`), the command POSTs the cross-agent
+/// request to `AH_API_BASE_URL` at `/api/v1/sessions/<own session>/messages`
+/// with `Authorization: Bearer $AH_JWT`. The recipient (`id:<session>`, or a
+/// responsibility label such as `@<campaign>`) is resolved by the server from
+/// the request body: no lookup route is called first.
+///
+/// Mutation: drop the credential from the dispatcher and this goes red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ah_agent_command_message_reaches_the_hub_with_the_bearer_jwt() {
+    let stub = start_stub().await;
+    let fx = fixture();
+    let env = [
+        ("AH_API_BASE_URL", stub.base_url.as_str()),
+        ("AH_JWT", JWT),
+        ("AH_SESSION_ID", "mgr-session"),
+    ];
+    let by_id = fx.ah(
+        &[
+            "agent",
+            "command",
+            "message",
+            "id:fm23-worker",
+            "--message",
+            "a briefing",
+        ],
+        &env,
+    );
+    let by_label = fx.ah(
+        &[
+            "agent",
+            "command",
+            "message",
+            "@fm23-campaign",
+            "--message",
+            "another briefing",
+        ],
+        &env,
+    );
+    let capture = stub.stop().await;
+    assert!(by_id.success, "message id: failed.\n{}", by_id.output);
+    assert!(
+        by_label.success,
+        "message @label failed.\n{}",
+        by_label.output
+    );
+    let all = capture.all();
+    assert_eq!(
+        all.len(),
+        2,
+        "exactly the two message POSTs, no lookup first: {all:?}\n{}\n{}",
+        by_id.output,
+        by_label.output
+    );
+    for seen in &all {
+        assert_eq!(seen.method, "POST", "{seen:?}");
+        assert_eq!(
+            seen.path, "/api/v1/sessions/mgr-session/messages",
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.authorization,
+            bearer(),
+            "the message must carry the Manager's Bearer JWT: {seen:?}"
+        );
+        assert_eq!(
+            seen.body.get("from_session").and_then(Value::as_str),
+            Some("mgr-session"),
+            "{seen:?}"
+        );
+    }
+    assert_eq!(
+        all[0].body.pointer("/recipient/ById/id").and_then(Value::as_str),
+        Some("fm23-worker"),
+        "{:?}",
+        all[0]
+    );
+    assert_eq!(
+        all[0].body.get("body").and_then(Value::as_str),
+        Some("a briefing")
+    );
+    assert_eq!(
+        all[1].body.pointer("/recipient/ByResponsibility/label").and_then(Value::as_str),
+        Some("@fm23-campaign"),
+        "{:?}",
+        all[1]
     );
 }

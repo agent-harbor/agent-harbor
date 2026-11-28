@@ -75,8 +75,9 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
   auto-answer takes no Manager act at all. An item of another tenant is `404`.
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33): to hand an item
-to another session, brief it with `ah session prompt`; that session fetches and answers the question if
-it wishes.
+to another session, brief it with `ah agent command message id:<SESSION_ID> --message <TEXT>` (a
+Manager's token may send it to any session of its tenant, with no consent check: approved 2026-11-28
+by operator, relayed by fm-mgr); that session fetches and answers the question if it wishes.
 
 ## ah inbox list
 

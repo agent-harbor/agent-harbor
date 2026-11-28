@@ -169,7 +169,9 @@ in a loop.
   `ah inbox approve <ITEM>`. Only `permission_gate` items can be approved, and only where the
   session's consent covers `permissions`. Approval requests, AREQ decisions and budget
   approvals are the operator's; the server refuses them. You cannot stop, delete or branch a
-  session.
+  session. To hand an item to another session, brief that session with
+  `ah agent command message id:<SESSION_ID> --message <TEXT>`; it fetches and answers the
+  question if it wishes. Any session takes a briefing, consenting or not.
 - **Learn outcomes** with `ah agent monitor`, `ah session list` and `ah agent status`. A
   worker's ended turn does not become a conversation turn: read its outcome and report it with
   `ah agent conversation reply`.
