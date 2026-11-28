@@ -387,28 +387,39 @@ def build_export(raw: dict, prereg_bytes: bytes, prereg_commit: str, draws: int 
             "summary": summary, "verdict": v, "raw": raw}
 
 
+def md_table(header: list[str], rows: list[list[str]]) -> list[str]:
+    """A markdown table as prettier writes one: "|" in a cell escaped, every column padded to its
+    widest cell, so the repository's formatter and markdown lint leave the page unchanged."""
+    cells = [[c.replace("|", "\\|") for c in r] for r in [header, *rows]]
+    widths = [max(3, *(len(r[i]) for r in cells)) for i in range(len(header))]
+    fmt = lambda r: "| " + " | ".join(c.ljust(w) for c, w in zip(r, widths)) + " |"  # noqa: E731
+    return [fmt(cells[0]), "| " + " | ".join("-" * w for w in widths) + " |", *(fmt(r) for r in cells[1:])]
+
+
 def render_md(doc: dict) -> str:
     v, s = doc["verdict"], doc["summary"]
     lines = ["# Bulgarian real-voice STT comparison: results", "",
              "<!-- cspell:disable -->", "",
              f"Pre-registration `{doc['prereg']['path']}` at `{doc['prereg']['commit'][:11]}` (sha256 "
              f"`{doc['prereg']['sha256'][:16]}`); run {doc['started']} to {doc['finished']}.", "",
-             f"**Outcome:** {v['outcome']}.", ""]
+             f"**Outcome:** {v['outcome'].replace('|', chr(92) + '|')}.", ""]
     if doc["validity"]:
         lines += ["Validity problems:", ""] + [f"- {p}" for p in doc["validity"]] + [""]
-    lines += ["| condition | term recall (95 % CI) | glossary | other | in Cyrillic | CER bg | CER mix | p50 s | p95 s | runaway | Δ recall vs baseline (95 % CI) | passes |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    header = ["condition", "term recall (95 % CI)", "glossary", "other", "in Cyrillic", "CER bg", "CER mix", "p50 s",
+              "p95 s", "runaway", "Δ recall vs baseline (95 % CI)", "passes"]
+    rows = []
     for cid, x in s.items():
         j = v["judged"].get(cid)
         d = f"{j['term_recall_diff']:+.3f} ({j['term_recall_diff_ci95'][0]:+.3f}, {j['term_recall_diff_ci95'][1]:+.3f})" if j else "baseline"
         ci = x["term_recall_ci95"] or [None, None]
-        lines.append(f"| {cid} | {x['term_recall']:.3f} ({ci[0]}, {ci[1]}) | {x['glossary_recall']:.3f} | {x['other_recall']:.3f} | "
-                     f"{x['terms_cyrillic']} | {x['cer_bg']:.3f} | {x['cer_mix']:.3f} | {x['p50_s']} | {x['p95_s']} | "
-                     f"{len(x['runaway'])} | {d} | {'yes' if j and j['passes'] else ('—' if not j else 'no')} |")
+        rows.append([cid, f"{x['term_recall']:.3f} ({ci[0]}, {ci[1]})", f"{x['glossary_recall']:.3f}", f"{x['other_recall']:.3f}",
+                     str(x["terms_cyrillic"]), f"{x['cer_bg']:.3f}", f"{x['cer_mix']:.3f}", str(x["p50_s"]), str(x["p95_s"]),
+                     str(len(x["runaway"])), d, "yes" if j and j["passes"] else ("—" if not j else "no")])
+    lines += md_table(header, rows)
     lines += ["", "Failed bars per condition:", ""]
     for cid, j in v["judged"].items():
         failed = [k for k, ok in j["checks"].items() if not ok]
-        lines.append(f"- {cid}: {', '.join(failed) if failed else 'none'}")
+        lines.append(f"- `{cid}`: {', '.join(failed) if failed else 'none'}")
     lines.append("")
     return "\n".join(lines)
 

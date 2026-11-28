@@ -143,3 +143,12 @@ def test_render_md_names_the_outcome():
     doc = rv.build_export({**raw_with({}), "prereg_sha256": "x", "started": "a", "finished": "b"},
                           json.dumps(PREREG).encode(), "c" * 40, draws=100)
     assert "**Outcome:**" in rv.render_md(doc)
+
+
+def test_render_md_tables_keep_their_columns_with_pipes_in_condition_ids():
+    doc = rv.build_export({**raw_with({}), "prereg_sha256": "x", "started": "a", "finished": "b"},
+                          json.dumps(PREREG).encode(), "c" * 40, draws=100)
+    rows = [ln for ln in rv.render_md(doc).splitlines() if ln.startswith("| ")]
+    cols = {len(ln.replace("\\|", "").split("|")) for ln in rows}
+    assert len(rows) == 2 + 4 and cols == {14}  # 12 columns between 13 bars, plus the two edges
+    assert len({len(ln) for ln in rows}) == 1  # padded, as prettier writes tables
