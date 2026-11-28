@@ -579,6 +579,18 @@ EXAMPLES
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
+**Pending operator approval (FM2 slice S3, 2026-11-29).** `--shared-context-fork`
+under COMMON REVIEW OPTIONS above forks each reviewer "via `--seed-from` so every reviewer gets a 100%
+prompt-cache hit on the shared context". That contradicts
+[Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session):
+"Seeding carries knowledge, not the parent's cache", and a seeded session's first
+request is a cache write. FM2 Spec Changes record 12 proposes that the option name
+the fork mechanisms of
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made)
+for its cache claim, or drop the claim if it keeps `--seed-from`; the same applies to
+the option under `ah review milestone` below. The option text is unchanged until an
+operator rules.
+
 ### ah review milestone
 
 ```text
@@ -644,6 +656,13 @@ EXAMPLES
   ah review milestone M2
   ah review milestone M4 milestones/Adaptive-Execution-Loops.milestones.org
 ```
+
+**Pending operator approval (FM2 slice S3, 2026-11-29).** The planned
+`--shared-context-fork` above promises every reviewer "a 100% prompt-cache hit on
+the shared context" from a fork of a warm session. It does not name `--seed-from`,
+but it is built "together with the same flag of COMMON REVIEW OPTIONS", which does;
+whether that fork may be `--seed-from` is FM2 Spec Changes record 12 (the note
+after COMMON REVIEW OPTIONS above). The text is unchanged until an operator rules.
 
 On pass it also announces the boundary on the agent notification channel: one
 `workflow.milestone_landed` into the queue of the session that launched the workflow, with

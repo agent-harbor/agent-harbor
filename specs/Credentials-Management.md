@@ -6467,6 +6467,11 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
 >   `ah session new --seed-from` and ACP `session/fork` are not implemented
 >   yet ([Persistent-Agents.md](Persistent-Agents.md) plans them on these
 >   primitives), so they have no call site of their own.
+>   _Pending operator approval (FM2 slice S3, 2026-11-29; FM2 Spec Changes
+>   record 13):_ FM2 Spec Changes record 6 proposes that `--seed-from` import
+>   the parent's AHR through `AhrImportCapability` rather than fork through
+>   `SessionForker`; the seeded session would still resolve its account by
+>   item 1's affinity rule.
 > - **Resume (item 2).** `ah_local_db::resume_session_account_affinity` moves
 >   a `Dormant` session (`paused`, or `stopped` after a daemon/host crash) to
 >   `Resuming`, re-binds its persisted account whenever the registry still
@@ -6528,6 +6533,15 @@ The `associated_account` MUST be preserved across all three session-continuity o
      rather than switching to an account that is forbidden from seeing the parent's history; to work
      in the incompatible repository, a fresh session without inherited transcript history must be
      started.
+   - **Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record 13
+     proposes two corrections to this item, with no change to what is inherited:
+     `ah task create --seed-from` above would read `ah session new --seed-from`, the command
+     [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session) and
+     [CLI/session.md](CLI/session.md) specify; and the warm-cache reason for binding the inherited
+     account would not apply to `--seed-from`, because "Seeding carries knowledge, not the parent's
+     cache" (its first request is a cache write). A seeded session would still inherit the parent's
+     history exposure and, when permitted, its `associated_account`. The approved text stands until
+     an operator rules.
 2. **Crash Recovery and Dormant Resume (`Dormant` → `Resuming` → `Live`)**:
    - When a session is restored after an agent process crash, daemon restart, or `Dormant` park
      ([`Session-Lifecycle.md`](Session-Lifecycle.md) `Session::deliver`), the resume path MUST read

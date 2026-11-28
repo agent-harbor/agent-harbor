@@ -2447,6 +2447,21 @@ its latest completed turn, with the new session's own role, working directory an
 task; the named session is not changed. See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
+**Pending operator approval (FM2 slice S3, 2026-11-29).** The block of that name
+under [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session)
+proposes how the seed is made and what the command does (FM2 Spec Changes records
+6 to 9; this note is record 10). For this command it would add: the history is
+the parent's recording up to its latest completed turn, imported into the agent `--agent` names, which may
+differ from the parent's, through that agent's `AhrImportCapability` and its import
+preflight; a recording with no completed turn, and a launch with no task (`PROMPT`
+or `--prompt-file`), are refused; a lossy import prints a `note: seeded from …`
+line to stderr and `--json` reports the import's coverage; the new session's record
+names the parent as `forkedFrom`. "Start with a fork of that session's history" in
+the option list above, and "starts the new session from a fork of the named
+session's history at its latest completed turn" in the paragraph above, would then
+read as that import, not a process or reconstruction fork. It is not approved and
+not built.
+
 ☐ **Questions and forking.** `ah session prompt` gains:
 
 ```text

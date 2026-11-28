@@ -1370,6 +1370,18 @@ is a new session linked by `continues_from`. A native session imported into
 the server is an ordinary recorded session with an AHR, so it resumes through
 this capability like any recorded one.
 
+**Pending operator approval (FM2 slice S3, 2026-11-29).**
+[Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)
+proposes `ah session new --seed-from` as a second consumer (FM2 Spec Changes
+records 6 to 9; this note is record 11): it would import the parent's AHR up to
+its latest completed turn into the agent `--agent` names, same agent or not,
+through this capability, and, unlike the resume above, would run the preflight first, so only a `native`
+target (Claude Code, Codex, Grok Build) is admitted today unless the operator
+exempts same-agent seeds from the `structured_context` refusal. The seeded
+session would be linked by `forkedFrom`, not `continues_from`, and, like the
+resume, would not yet be a step of the durable operation (§7.6). Nothing in this
+section changes; it is not approved and not built.
+
 ### 7.4 AHR continuation checkpoint
 
 The handoff source is an immutable, content-addressed

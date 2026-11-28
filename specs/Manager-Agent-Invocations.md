@@ -456,6 +456,12 @@ per notification. A campaign manager may be seeded from a domain oracle with
 ([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)). See
 [Server-Initiated Workflows](Server-Initiated-Workflows.md).
 
+**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record 15
+proposes `--seed-from <SESSION_ID>` (an id or a handle, such as `@<name>`) for
+`--seed-from <alias>` above: the alias became the session's handle
+([Session-Handles.md](Session-Handles.md) D1), and `ah session new` accepts a handle
+wherever a `SESSION_ID` is. The text stands until an operator rules.
+
 ## Planned Changes: In-Prefix Workspace Index Superseding Separate `@spec-index` Hop
 
 ☐ Under `FM-AREQ22` and `FM-AREQ23`, a long-lived Manager session loads the **Workspace
