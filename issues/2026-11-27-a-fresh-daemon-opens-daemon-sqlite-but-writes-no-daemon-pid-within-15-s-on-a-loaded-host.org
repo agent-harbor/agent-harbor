@@ -1,11 +1,11 @@
-#+TITLE: A fresh daemon still migrating daemon.sqlite takes over 15 s to write daemon.pid on a loaded host, failing daemon_hot_upgrade_m3's hand-over test
+#+TITLE: A fresh daemon opens daemon.sqlite but writes no daemon.pid within 15 s on a loaded host, failing daemon_hot_upgrade_m3's hand-over test
 
 * Issue
   :PROPERTIES:
   :status: provisional
   :recorded: 2026-11-27
   :observed_in: high-mem-server, agent-harbor lu-m7-step3 (on agents a889820d06) and agents 5fca46c8a7, load average 218-300
-  :area: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs (wait_for_pid, 15 s deadline), crates/ah-cli/src/daemon/runtime.rs (start-up order: database migration before the PID file), crates/ah-local-db (migration)
+  :area: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs (wait_for_pid, 15 s deadline), crates/ah-cli/src/daemon/runtime.rs (start-up order: the database is opened, and migrated, before the PID file is written), crates/ah-local-db (migration)
   :kind: defect
   :severity: medium
   :source: lu-m7, the LU-M7 step (3) test runs of 2026-11-27
@@ -24,8 +24,12 @@
     file …/ah-home/daemon.pid with version N|bin:…; last raw pid file: None=.
   - In all three runs, daemon N's stdout and stderr were empty. In the test's temp dir it had
     taken =ah-home/daemon.pid.instance-lock= and created =daemon.sqlite= and
-    =daemon.sqlite.migrate.lock=, with no =daemon.pid=. So it was still
-    migrating its fresh database when the 15 s ran out.
+    =daemon.sqlite.migrate.lock=, with no =daemon.pid=. Every open of the
+    database takes that lock file and none deletes it
+    (=crates/ah-local-db/src/connection.rs=), so this shows the database was
+    opened, not that a migration was still running. N stopped somewhere
+    between opening its database and writing its PID file. The migration of a
+    fresh database is the suspected stage, not a confirmed one.
 
   | run | tree | started | load at start | result |
   |-----+------+---------+---------------+--------|
