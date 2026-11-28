@@ -117,18 +117,16 @@ DECISION_CLAUSE = (
 # illusion of talking to a single brain"): speech never mentions a thinking
 # assistant or handing anything on; the talker says "Let me check" or "Let
 # me think about this", and the call keeps that promise (FOLLOW_UP below).
-# The project's own terms (the operator after window 4b, 2026-11-28: "I don't want
-# identifiers and the like, but terminology from the glossary should be freely used").
+# The project's own terms are the brief writer's rule, not the talker's: its summary
+# is already in those words, and the talker's context is limited (the operator,
+# question 17 B, 2026-11-28). Nothing about vocabulary is added here.
 PLAIN_VOICE_CLAUSE = (
     "\n\nSpeak in plain words, as to a busy person who cannot see the brief: say why the decision matters "
     "and what each option means for the user, from the brief's plain words when it has them. Do not read "
     "out identifiers: pull request or issue numbers, commit hashes or revisions, file names or paths, task, "
     "milestone or question ids, configuration keys, host names. Say what each stands for instead (\"the "
     "change to the voice server\"), unless the user asks for the identifier itself; then give it exactly as "
-    "the brief writes it. Use the project's own terms freely, as the brief writes them: the terms of its "
-    "glossary and the names its specs give to components, requirements and milestones are words the user "
-    "knows; do not swap them for everyday words or explain them. "
-    "You and everything that helps you are one mind to the user: Never mention an "
+    "the brief writes it. You and everything that helps you are one mind to the user: Never mention an "
     "assistant, an agent, a colleague or anyone you would pass a question to. When the brief does not answer "
     "a question, say \"Let me check.\" or \"Let me think about this.\" and stop there; what you find will "
     "reach you, and you tell it as your own: never say \"the agent\", \"the assistant\" or \"they found\"; say "

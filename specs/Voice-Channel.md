@@ -190,7 +190,11 @@ receives the whole brief in its first prompt. The brief's identifiers are the AS
 call ([Voice Transcription](Voice-Transcription.md)). The live responder speaks from **In plain
 words** first, and its summary item carries that section at its head, within the same limit; the
 identifiers stay in the other sections, for the page, the notes, the ASR prompt and the user's own
-questions. **In plain words** is optional in the VUC-C1 brief template until a run measures that
+questions. The brief writer applies the vocabulary rule: the plain words and the summary use the project's
+own terms (its glossary's terms and its specs' names of components, requirements and milestones) as they
+are, and name a requirement or milestone rather than giving its id ([Live Responder Prompt
+Contract](#live-responder-prompt-contract)). _(Approved 2026-11-28 by Zahary Karadjov, call-demo question
+17, B.)_ **In plain words** is optional in the VUC-C1 brief template until a run measures that
 it does not lower the brief-alone coverage. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S1, S2; relayed by voice-mgr)._
 
 ### Persistent Voice Call Contract
@@ -266,6 +270,28 @@ hub's routes. _Operator's blessing of 2026-11-27: "My experience with the voice
 calls so far is good enough, so I can officially bless them for inclusion in
 the product"; the engine: approved 2026-11-27 by Zahary Karadjov (call-surfaces
 question 1, D2; relayed by voice-mgr)._
+
+**The prepared opening.** The call's first words are made before it is answered.
+
+- **When it is made.** While the call rings, the engine writes the opening's text from the brief, by
+  the opening rule (who and what, why it matters, then the first question), and makes its speech. For
+  an inbox voice mode call, a later item's opening is made while the item before it is discussed.
+- **When it plays.** When the user answers, the opening plays at once. While it plays, the live
+  responder's conversation takes up the brief with the opening as its own first turn, and the thinking
+  assistant is primed with the brief, so the user's first reply continues from the opening.
+- **If the user speaks over it,** what was heard of it is recorded, as for any interrupted reply.
+- **The engine reports its state** with its warming state: `preparing`, `ready`, `failed` or `none`.
+  An opening that failed, or is not ready, never holds up the answer: the call opens live, as it
+  would without one.
+- **A changed brief.** An opening made from a brief that changes before the opening is spoken (an
+  inbox item re-briefed) is made again.
+- **It is measured:** each call records the time from the answer to the first audible word, and
+  whether the opening was prepared. The engine and the hub each measure it
+  ([REST-Service/API.md](REST-Service/API.md#voice-input-tts-and-calls): `openingReady` on the ring,
+  `first_audio` on the call's `timing`).
+
+_Requested 2026-11-28 by Zahary Karadjov after window 4b; approved 2026-11-28 by Zahary Karadjov
+(call-demo question 17, A, with call-surfaces' API.md lines as A2; relayed by voice-mgr)._
 
 The REST server now exposes an HTTP chunk bridge for this contract:
 
@@ -395,14 +421,17 @@ The prompt must contain:
   staged call's fixtures, that the opening and the answers to the brief's questions name no
   identifier the user did not ask for. _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S3 (i); relayed by voice-mgr)._
 
-  **Proposed, not approved (call-demo question 17, B):** The project's own terms are not identifiers. The
-  live responder and the thinking assistant use the terms of the project's glossary
-  ([Glossary](Glossary.md)) and the names its specs give to components, requirements and milestones
-  freely, as the brief writes them, without swapping them for everyday words or explaining them. An
-  identifier (a requirement's or milestone's id among them) is still said in other words. The brief's
-  plain words keep the glossary terms the brief uses, and the implementation must test that such a term
-  survives into the talker summary. _(From the operator's feedback after window 4b, 2026-11-28: "I don't
-  want identifiers and the like, but terminology from the glossary should be freely used.")_
+  **The project's own terms are not identifiers.** The brief writer uses the terms of the project's
+  glossary ([Glossary](Glossary.md)) and the names its specs give to components, requirements and
+  milestones freely in the brief's plain words and in the live responder's summary, as they are, without
+  swapping them for everyday words or explaining them ([The call brief](#the-call-brief)). A requirement or
+  milestone is named, not given by its id (WCALL-AREQ3, M12): ids, like every identifier, stay out of
+  speech. The live responder speaks the summary's words; its own prompt carries no vocabulary rule, since
+  its context is limited. The thinking assistant's prompt carries the rule. The implementation must test
+  that a glossary term the brief uses reaches the talker summary from the writer, and that the live
+  responder's prompt does not grow. _Approved 2026-11-28 by Zahary Karadjov (call-demo question 17, B,
+  names only, with his refinement: "the brief preparer should be given the instructions regarding the
+  vocabulary use"; relayed by voice-mgr)._
 
 - A clarification/fallback contract: only act on clear audio or text; when audio
   is unclear, partial, noisy, silent, or unintelligible, or the request is vague

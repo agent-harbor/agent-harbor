@@ -293,3 +293,5 @@ def test_the_glossary_terms_the_brief_uses_reach_the_plain_words_writer(tmp_path
     assert "Manager Agent" in plain_prompt.split("=== CALL BRIEF ===")[0]
     assert "Session Status" not in plain_prompt.split("=== CALL BRIEF ===")[0]  # not in this brief
     assert "Manager Agent" in written.summary
+    # The summary writer gets them too (question 17, B): the talker speaks its words.
+    assert "Manager Agent" in sent[2]["messages"][0]["content"].split("=== CALL BRIEF ===")[0]

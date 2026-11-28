@@ -638,11 +638,12 @@ async def test_vuc_d1_rebuffering_turns_stutter_into_fewer_pauses(tmp_path):
     assert rebuffered["audio"]["talker_chunks"]["bytes"] == stutter["audio"]["talker_chunks"]["bytes"]
 
 
-def test_window_4b_the_talker_uses_the_projects_own_terms_and_still_no_identifiers():
-    """The operator after window 4b (2026-11-28): the voice "is trying to dumb down the
-    terminology"; the glossary's terms and the specs' names are used freely."""
-    tail = call_talker_instructions("Harbor")[len(talker_instructions("Harbor", brief=True)):]
-    assert "the project's own terms" in tail and "glossary" in tail
-    assert "components, requirements and milestones" in tail
-    assert "do not swap them for everyday words" in tail
-    assert "Do not read out identifiers" in tail  # unchanged
+def test_q17_b_the_vocabulary_rule_is_the_brief_writers_and_the_talker_prompt_does_not_grow():
+    """Question 17, B (the operator, 2026-11-28): "The talker's context is limited, so I think the
+    brief preparer should be given the instructions regarding the vocabulary use." The talker
+    speaks the summary's words; its prompt carries no vocabulary rule and stays as long as it was
+    before window 4b (3255 characters for "Harbor")."""
+    prompt = call_talker_instructions("Harbor")
+    assert "glossary" not in prompt and "the project's own terms" not in prompt
+    assert len(prompt) <= 3255
+    assert "Do not read out identifiers" in prompt  # the plain-voice rule is unchanged

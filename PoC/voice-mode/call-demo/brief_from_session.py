@@ -331,9 +331,9 @@ def write(client, record: dict, kind: str, count, terms=()) -> Written:
     if title != brief.title:
         markdown = markdown.replace(f"# Call brief: {brief.title}", f"# Call brief: {title}", 1)
         brief.title = title
-    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief,
-                                                          terms=glossary.used_in(list(terms), markdown)))
-    summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count)
+    used = glossary.used_in(list(terms), markdown)
+    markdown = pl.with_plain(markdown, writer.write_plain(client, markdown, brief, terms=used))
+    summary, tokens, within, _attempts, _ = writer.write_summary(client, markdown, kind, count, terms=used)
     return Written(markdown=markdown, summary=summary, tokens=tokens, within_limit=within)
 
 

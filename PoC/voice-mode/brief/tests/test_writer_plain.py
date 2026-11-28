@@ -125,3 +125,21 @@ def test_without_terms_the_writer_is_told_there_are_none():
     script = Script(plain_json())
     writer.write_plain(Client(transport=script), MD, BRIEF)
     assert "(none in the glossary)" in script.requests[0]["messages"][0]["content"]
+
+
+def test_q17_b_the_summary_writer_carries_the_vocabulary_rule_with_the_briefs_terms(monkeypatch):
+    """Question 17, B (the operator, 2026-11-28): the brief writer applies the vocabulary rule, so
+    the talker's summary is already in the project's words: names, not ids."""
+    monkeypatch.setattr(writer, "SUMMARY_TOKEN_LIMIT", 10_000)
+    script = Script("The Manager Agent asks about the runner spend.")
+    summary, *_ = writer.write_summary(Client(transport=script), MD, "urgent", lambda s: len(s.split()),
+                                       terms=["Manager Agent"])
+    sent = script.requests[0]["messages"][0]["content"]
+    rules = sent.split("=== CALL BRIEF ===")[0]
+    assert "glossary" in rules and "Manager Agent" in rules
+    assert "by its name, not its id" in rules
+    assert "Manager Agent" in summary
+    # Without terms the rule is still there, with none named.
+    plain_free = Script("x")
+    writer.write_summary(Client(transport=plain_free), MD, "urgent", lambda s: len(s.split()))
+    assert "(none in the glossary)" in plain_free.requests[0]["messages"][0]["content"]

@@ -248,12 +248,19 @@ def write_plain(client: Client, markdown: str, brief: tpl.Brief, terms=()) -> pl
     raise LlmError(f"the model did not write valid plain words: {'; '.join(problems)}")
 
 
-def write_summary(client: Client, markdown: str, kind: str, count) -> tuple[str, int, bool, int, float]:
+def write_summary(client: Client, markdown: str, kind: str, count, terms=()) -> tuple[str, int, bool, int, float]:
     """The talker summary of a brief: (text, item tokens, within the limit,
-    attempts, model seconds). `count(summary)` gives the talker item's tokens."""
+    attempts, model seconds). `count(summary)` gives the talker item's tokens.
+
+    `terms`: the project's glossary terms the brief uses (glossary.py). The
+    vocabulary rule is the writer's, so the talker's own prompt stays short and
+    speaks the summary's words (question 17, B, the operator, 2026-11-28)."""
     hint = ", in one sentence: why it cannot wait (this is an urgent call)" if kind == "urgent" else ""
-    messages = [{"role": "user", "content": fill(prompt("writer_summary.txt"), brief=markdown, why_now_hint=hint,
-                                                 max_words=str(SUMMARY_MAX_WORDS))}]
+    # The brief last: its own text is never taken for a placeholder.
+    messages = [{"role": "user", "content": fill(prompt("writer_summary.txt"), why_now_hint=hint,
+                                                 max_words=str(SUMMARY_MAX_WORDS),
+                                                 terms=", ".join(terms) or "(none in the glossary)",
+                                                 brief=markdown)}]
     secs = 0.0
     max_words = SUMMARY_MAX_WORDS
     for attempt in range(1, SHORTER_ATTEMPTS + 2):
