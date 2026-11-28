@@ -101,6 +101,11 @@ fn row(session_id: &str, status: SessionStatus, origin: OriginFrontEnd) -> Fleet
         ended_at: None,
         origin_front_end: origin,
         host: None,
+        title: None,
+        description: None,
+        handle: None,
+        branch: None,
+        withheld: Vec::new(),
     }
 }
 
@@ -270,16 +275,43 @@ async fn test_daemon_lifecycle_feed_carries_its_federated_fleet() {
 
     let lite = |status| FleetSession {
         host: Some("home-pc".to_string()),
+        title: Some("fix the parser".to_string()),
+        branch: Some("fes/parser".to_string()),
+        withheld: vec!["workspace".to_string()],
         ..row("s-lite", status, OriginFrontEnd::AhLite)
     };
     hub.rows.lock().unwrap().push(lite(SessionStatus::Running));
-    send.unbounded_send(FleetSessionChange::Upserted(lite(SessionStatus::Running)))
-        .unwrap();
+    send.unbounded_send(FleetSessionChange::Upserted(Box::new(lite(
+        SessionStatus::Running,
+    ))))
+    .unwrap();
     seen.push(next_change(&mut feed, &mut log).await);
 
+    // Note 437: a fleet session is listed with what its server shows it as
+    // (title, branch) and says what is withheld, not as a host and an id.
+    let list: serde_json::Value = reqwest::get(format!("{base}/api/v1/sessions"))
+        .await
+        .expect("list")
+        .json()
+        .await
+        .expect("json");
+    let listed = list["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["id"] == "s-lite")
+        .cloned()
+        .expect("s-lite is listed");
+    log.record(format!("listed s-lite: {listed}"));
+    assert_eq!(listed["task"]["prompt"], "fix the parser");
+    assert_eq!(listed["vcs"]["branch"], "fes/parser");
+    assert_eq!(listed["withheld"], serde_json::json!(["workspace"]));
+
     hub.rows.lock().unwrap()[1] = lite(SessionStatus::Completed);
-    send.unbounded_send(FleetSessionChange::Upserted(lite(SessionStatus::Completed)))
-        .unwrap();
+    send.unbounded_send(FleetSessionChange::Upserted(Box::new(lite(
+        SessionStatus::Completed,
+    ))))
+    .unwrap();
     seen.push(next_change(&mut feed, &mut log).await);
 
     hub.rows.lock().unwrap().retain(|row| row.session_id != "s-lite");

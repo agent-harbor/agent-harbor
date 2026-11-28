@@ -45,6 +45,11 @@ pub fn fleet_session_of(entry: RemoteSessionEntry) -> FleetSession {
         ended_at: entry.ended_at,
         origin_front_end: entry.origin_front_end,
         host: entry.host,
+        title: entry.title,
+        description: entry.description,
+        handle: entry.handle,
+        branch: entry.branch,
+        withheld: entry.withheld,
     }
 }
 
@@ -53,7 +58,7 @@ pub fn fleet_session_of(entry: RemoteSessionEntry) -> FleetSession {
 fn fleet_change_of(change: IndexChange) -> FleetSessionChange {
     match change {
         IndexChange::Upserted { entry, .. } => {
-            FleetSessionChange::Upserted(fleet_session_of(entry))
+            FleetSessionChange::Upserted(Box::new(fleet_session_of(*entry)))
         }
         IndexChange::Removed { server, session_id } => {
             FleetSessionChange::Removed { server, session_id }
@@ -356,6 +361,11 @@ mod tests {
             executor: Some("exec-a".to_string()),
             origin_front_end: Default::default(),
             host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
         }
     }
 
@@ -397,7 +407,7 @@ mod tests {
     #[test]
     fn index_changes_reach_the_rest_api_with_the_origin() {
         let upserted = fleet_change_of(IndexChange::Upserted {
-            entry: entry("hub", "s1"),
+            entry: Box::new(entry("hub", "s1")),
             kind: None,
         });
         let FleetSessionChange::Upserted(session) = upserted else {

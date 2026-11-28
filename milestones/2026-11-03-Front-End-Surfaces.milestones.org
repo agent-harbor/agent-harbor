@@ -248,6 +248,11 @@
     - spec: specs/REST-Service/API.md
       sections: List Sessions
       summary: status takes one session status or several separated by commas, and an unknown value is refused with 400 rather than answered with an empty list. nextPage is a path with its query, the request's filters repeated (issue 2026-11-27-the-session-list-cannot-serve-a-large-fleet, defect 2).
+      commits: 9f4a65e490
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Session Lifecycle Feed
+      summary: Lifecycle frames carry title (the prompt's first line, at most 160 characters, absent when withheld), description, handle, branch and withheld. The daemon keeps them in its fleet index and lists fleet sessions with them, not as a host and an id (Note 437).
       commits: this commit
       approval: pending
 
@@ -277,6 +282,11 @@
       status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
       vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
       negative_control: An id no server holds is still answered 404.
+    - test_name: display_fields_survive_changes_and_resyncs_that_omit_them
+      file: crates/ah-server/src/session_index.rs
+      description: A fleet session's title, description, branch and withheld list come from its frames, and survive a later frame and a resync entry that leave them out. The daemon lists a fleet session with them (checked in test_daemon_lifecycle_feed_carries_its_federated_fleet).
+      status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-server --lib session_index)
+      negative_control: A frame naming a new title replaces the old one.
     - test_name: test_origin_front_end_descriptor_mapping
       file: crates/ah-domain-types/src/session_origin.rs
       description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.

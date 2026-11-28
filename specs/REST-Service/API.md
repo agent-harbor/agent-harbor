@@ -4069,6 +4069,15 @@ local daemon be properly federated):_
   server does not know it. A daemon keeps it in its index of remote
   sessions, and lists a fleet session with that host, falling back to the
   server's catalog name only when the server named none.
+- **Display fields.** A `lifecycle` frame also carries `title`, `description`,
+  `handle`, `branch` and `withheld`, each absent when empty, so a federated
+  daemon lists a fleet session as its server shows it rather than as a host
+  and an id. The title is the prompt's first non-empty line, at most 160
+  characters, cut with `…`, and absent when the prompt is withheld. The
+  daemon keeps each field in its index until a later frame names a new one.
+  It lists a fleet session with them: its `task.prompt` is the title,
+  `vcs.branch` the branch, and its `withheld` the server's (the Note 437
+  finding, in the daemon federation issue).
 - **Fleet sessions on the daemon's feed.** The daemon's own feed carries the
   sessions of its fleet index, as
   [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
