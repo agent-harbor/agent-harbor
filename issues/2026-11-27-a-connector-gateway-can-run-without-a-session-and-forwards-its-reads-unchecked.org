@@ -67,9 +67,11 @@
 
 * Proposed fix
 
-  This changes approved text, so it is approval pending. The spec text is in
-  § "Capabilities and Grant Bundles for Connector Tool Calls", which replaces
-  open question 13. The proposal:
+  The spec text is in § "Capabilities and Grant Bundles for Connector Tool
+  Calls", § "Every connector call has a session", which replaces open
+  question 13. The operator approved it on 2026-11-28, relayed by fm-mgr,
+  with the section as a whole, and its edits to the approved text of
+  decision B are applied. It is not built. The fix:
 
   1. Every launch path starts *any* connector, meaning any Extension with
      =[connector_policy]=, only with a non-blank session id. A launch with
@@ -86,10 +88,14 @@
   A plain =ah agent start --with <connector>= run outside the daemon then
   needs a session id. The operator answered open question 17 on 2026-11-28,
   relayed by fm-mgr, with option (a): such a launch obtains a session from
-  the daemon itself, registering it the way a direct =ah <agent>= launch
-  does, in the launch's workspace, and passes it as =--session=. The session
-  must be one the server holds with its workspace, so that the gateway can
-  fetch its policy. The launch is refused, naming the connector, only when
+  the daemon itself, in the launch's workspace, and passes it as
+  =--session=. A ruling of the same day, relayed by fm-mgr, settles what the
+  daemon registers: a full server session, a session row the server holds
+  with its workspace, whose effective policy the gateway fetches
+  (APR-AREQ11). That is more than a direct =ah <agent>= launch registers
+  today ([[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]]
+  describes a direct launch that "registers only its recording"), and the
+  connector launch path does it. The launch is refused, naming the connector, only when
   no daemon answers, or when the daemon answers with an error and registers
   no session. A launch never runs a connector without a session.
 

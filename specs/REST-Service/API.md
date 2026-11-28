@@ -3459,8 +3459,9 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
-- ☐ **Capabilities (proposed, approval pending, 2026-11-16; revised
-  2026-11-24 to APR-AREQ7 to APR-AREQ11 of Interactive-Login-Requests.md).** A
+- **Capabilities (approved 2026-11-28 by operator (relayed by fm-mgr);
+  2026-11-16, revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
+  Interactive-Login-Requests.md; mostly not built).** A
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
   request is ignored). The server resolves the call's effect for its capability
@@ -3495,7 +3496,10 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   workspace policy entry keyed by a capability set (a top-level or connector
   capability) takes `exclude` and `admitted`; a held call
   whose `escalate` conditions the server cannot evaluate routes to the bundle
-  of its strictest candidate, recorded in `capability_selection.candidates`;
+  of its strictest candidate, recorded in `capability_selection.candidates`
+  (on a tie, the first `escalate` capability among the tied candidates, and
+  the rule's own only when none is: operator, 2026-11-28 (relayed by
+  fm-mgr));
   a held read-tier call runs with the connector's session credentials; and
   `POST /api/v1/sessions/{id}/connector-calls` takes the gateway's call-log
   records, at most once a minute, from the session's agent credential.

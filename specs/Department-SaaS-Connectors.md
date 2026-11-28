@@ -532,8 +532,10 @@ manifests are the reference for the lists. What every finance handler does:
   the executor's sandbox with `qbo-write-oauth`, the only QuickBooks
   credential, and its records reach the session through the proposal's
   execution receipt (§ Approval Proposals, "What the session receives").
-  Every QuickBooks read is therefore a decision of a person in the
-  `spend.approve` chain, made one call at a time.
+  Under the `standard` preset, every QuickBooks read is therefore a
+  decision of a person in the `spend.approve` chain, made one call at a
+  time. _(Amended 2026-11-28 by the capability model, approved by operator
+  (relayed by fm-mgr).)_
 - **Credentials.** A handler reads its credential from the environment
   variable its manifest's `[[credentials]] inject_as` names (`STRIPE_API_KEY`,
   `XERO_ACCESS_TOKEN`, `MERCURY_API_TOKEN`, `BREX_API_TOKEN`), or, for
@@ -663,8 +665,10 @@ and the server writing no file, with these differences and additions:
   and sends nothing. The approved read runs in the executor's sandbox with
   `wordpress-com-write-oauth`, and its records reach the session through the
   proposal's execution receipt (§ Approval Proposals, "What the session
-  receives"). Every WordPress.com read is therefore a decision of a person
-  in the `publication.approve` chain, made one call at a time. The rule is
+  receives"). Under the `standard` preset, every WordPress.com read is
+  therefore a decision of a person in the `publication.approve` chain, made
+  one call at a time _(amended 2026-11-28 by the capability model, approved
+  by operator (relayed by fm-mgr))_. The rule is
   the same in either mode, because a manifest's tiers do not depend on an
   option: in `read-only` mode the handler does not list the tool, so the
   gateway does not advertise it, and an approved call of it is an unknown
@@ -1277,8 +1281,8 @@ silently ignored one.
 | `department`           | Required. A lowercase slug (`finance`, `marketing`, `legal`, `ops`): letters, digits, `-`, `_`.                                                          |
 | `allowed_egress_hosts` | Required, non-empty, no duplicates; each entry an exact DNS host name (below).                                                                           |
 | `shield_patterns`      | Optional. Unique lowercase pattern names. Membership in the Outbound Secret Shielding registry is checked where the patterns are applied (M2), not here. |
-| `read_only_tools`      | Optional. Tool names.                                                                                                                                    |
-| `write_gated_tools`    | Optional. Rules `{ tool, approval_category, amount_field?, artifact_dir, idempotent? }`; `tool`, `approval_category` and `artifact_dir` are required.    |
+| `read_only_tools`      | Optional. Entries `{ tool, capability, artifact_dir? }`.                                                                                                 |
+| `write_gated_tools`    | Optional. Rules `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`; `tool`, `capability` and `artifact_dir` are required.       |
 | `forbidden_tools`      | Optional. Tool names, or the single catch-all `"*"`.                                                                                                     |
 
 - A **tool name** is one or more dot-separated segments of ASCII letters,
@@ -1292,14 +1296,16 @@ silently ignored one.
   protocol floor while still exposing its read tools). Because nothing outside
   the read tier can run, such a connector must declare no `write_gated_tools`.
   `"*"` is valid only in `forbidden_tools`.
-- `approval_category` must be a member of the closed request-category
-  vocabulary of [Organizational Context](Organizational-Context.md) **and** one
-  of the three approval routes a connector tool may use: `spend.approve`,
-  `publication.approve`, `legal.approve`. A misspelling, a category that does not
-  exist (`requirements.approve`, `release.approve`) and a real category that is
-  not an approval route (`task.create`) are each refused. _(Proposed
-  replacement, approval pending: a rule names a registered `capability`, with
-  optional `escalate` conditions, in place of `approval_category`; see
+- `capability` names a registered top-level capability, as
+  [The manifest rule](#the-manifest-rule) says: a family capability of
+  class `read` or `local` on a `read_only_tools` entry, and on a
+  `write_gated_tools` rule any top-level capability but a `local` one. A
+  rule may add ordered `escalate` conditions. A rule naming
+  `approval_category`, and a bare-string `read_only_tools` entry, are
+  refused with an error naming the form to use. _(Amended 2026-11-28 by the
+  capability model, approved by operator (relayed by fm-mgr). It replaced
+  the rule that `approval_category` must be one of `spend.approve`,
+  `publication.approve` and `legal.approve`; see
   [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
 - `amount_field` is optional and is a field path of the restricted form
   `$.<key>[.<key>…]` with keys of letters, digits and `_` (`$.amount_usd`,
@@ -1889,7 +1895,9 @@ classification in `[connector_policy]`:
 
 1. **`read_only_tools` (Immediate Execution):**
    Tools that only query or export state (`*.list`, `*.get`, `*.search`,
-   `*.export`, `*.report`) run without human interruption. Their structured
+   `*.export`, `*.report`) run without a person under the `standard` preset.
+   _(Amended 2026-11-28 by the capability model, approved by operator
+   (relayed by fm-mgr).)_ Their structured
    outputs are written to the workspace's versioned artifact inbox (e.g.,
    `departments/finance/inbox/`, `departments/marketing/inbox/`,
    `departments/legal/msas/`) so `@coordinator` and `@spec-index` can index them.
@@ -1922,9 +1930,13 @@ classification in `[connector_policy]`:
      `artifact_dir` (e.g., `departments/finance/outbox/refunds/prop_01J...md`)
      containing the exact API payload, a human-readable summary, the requesting
      session ID, and the cited supporting documents.
-   - It evaluates `OrgContext::escalation_chain(approval_category)`
-     (`spend.approve`, `publication.approve`, or `legal.approve`) and
-     `OrgContext::spend_envelope` (when `amount_field` is present).
+   - It evaluates the escalation chain of the call's capability,
+     `OrgContext::escalation_chain(capability)` (the chain keyed by the
+     capability, then by a capability set that contains it, then by its
+     bundle category, `spend.approve`, `publication.approve` or
+     `legal.approve`, then `default`), and `OrgContext::spend_envelope`
+     (when `amount_field` is present). _(Amended 2026-11-28 by the
+     capability model, approved by operator (relayed by fm-mgr).)_
    - It queues a `DraftApproval` notification in the approver's Inbox / preferred
      channel and returns a structured `{ "status": "proposal_queued",
 "proposal_id": "prop_...", "artifact_path": "..." }` result to the agent so
@@ -2034,11 +2046,14 @@ The line limit (16 MiB) is enforced **while a line is read**: a longer line is
 consumed to its end without being buffered, answered with a JSON-RPC error and
 not forwarded. A line that is not UTF-8 is answered with a parse error for that
 line; the proxy goes on with the next one. Both launch paths pass the launch's
-session id, when it has one, as `--session`; the gateway passes no workspace, so
-every proposal it holds is bound to that session ("Which workspace" below). A
-launch that would start a connector with write-gated tools without a session id
-is refused, and a gateway started without `--session` refuses every write-gated
-call with a tool error (nothing is held or run).
+session id as `--session`; the gateway passes no workspace, so every proposal
+it holds is bound to that session ("Which workspace" below). A launch that
+would start any connector without a session id obtains one from the daemon,
+and is refused only when it cannot, and a gateway started without a non-blank
+`--session` refuses to start: it exits with an error naming the connector
+before it starts the connector's server. _(Amended 2026-11-28 by the
+capability model, approved by operator (relayed by fm-mgr); § Every
+connector call has a session.)_
 
 **What the gateway binds, and what closes the other route.** The gateway is
 the only **MCP** route from the agent to a connector: the agent's MCP client
@@ -2113,10 +2128,12 @@ workspace field a caller sends anyway is ignored. A blank `session_id` is `400`;
 an unknown or ended session is `403`; a session that recorded no workspace, or
 one that no longer exists as a directory, is `422`. None of these answers names
 a path, so the endpoint is no probe of the server's filesystem, and none writes
-anything. A launch with no session id cannot hold a write-gated call at all, so
-both launch paths refuse to start a connector with write-gated tools without one
-(the gateway itself, run by hand without `--session`, refuses each write-gated
-call). The session is still the caller's claim: any process that reaches the
+anything. A launch with no session id has no session whose policy could
+decide a connector call, so both launch paths obtain one from the daemon
+before they start any connector, and refuse to start it when they cannot;
+the gateway itself, run by hand without `--session`, refuses to start.
+_(Amended 2026-11-28 by the capability model, approved by operator (relayed
+by fm-mgr).)_ The session is still the caller's claim: any process that reaches the
 daemon and knows a live session's id can hold a proposal in that session's
 workspace, routed by that workspace's org, which is the session's own and which
 it cannot redirect elsewhere. _(Amended in M3; approved 2026-11-08 by operator,
@@ -2207,12 +2224,21 @@ string (`"150"`), a boolean, a negative or non-finite number refuses the call
 (nothing is written, nothing recorded). The amount is in USD, as the field's name
 says.
 
+**Held read-tier calls.** `POST /api/v1/proposals` also accepts a read-tier
+tool whose effect is `approval`, and answers every call it holds as
+[What each effect does to a connector call](#what-each-effect-does-to-a-connector-call)
+says. _(Amended 2026-11-28 by the capability model, approved by operator
+(relayed by fm-mgr).)_
+
 **Routing.** `OrgContext::escalation_levels(category)` gives the chain as an
 ordered list of levels, each a role and the people holding it. With an amount, a
-person _covers_ it when their spend envelope does (`MonthlyUsd::covers`, the
+person _covers_ it when their spend envelope for the proposal's capability
+does (`MonthlyUsd::covers`, the
 per-request ceiling: [Organizational Context](Organizational-Context.md#escalation-and-spend-envelope-consumption)
 defers cumulative tracking, and no second spend engine is built here), and a role
-nobody holds yet covers it when its own `[spend]` envelope does. The proposal is
+nobody holds yet covers it when its own `[spend]` envelope for that capability
+does. _(Amended 2026-11-28 by the capability model, approved by operator
+(relayed by fm-mgr).)_ The proposal is
 routed to the **first level with an approver who covers it**: an amount over the
 first role's envelope goes straight to the next level instead of waiting on
 someone who could not approve it. A category with no chain routes to the people
@@ -2235,7 +2261,9 @@ OSS default) the proposal is still listed and decidable, and nothing is pushed.
 **Who may decide.** Authorization is checked against the org context **as it is
 at decision time**. A person in the category's chain, or holding its grant, may
 approve or reject; approving a proposal with an amount also needs the person's
-own envelope to cover it; rejecting needs no envelope (declining a spend is not a
+own envelope for the proposal's capability to cover it _(amended 2026-11-28
+by the capability model, approved by operator (relayed by fm-mgr))_;
+rejecting needs no envelope (declining a spend is not a
 spend). A principal bound to nobody decides nothing in a restricted org. A solo
 workspace (no `[org]` sections) is unrestricted, and so is the **local owner**: an
 unauthenticated caller on the single-user default tenant **that presents the
@@ -2259,8 +2287,8 @@ malformed org configuration refuses the decision, and holding a proposal (`422`)
 fail closed; the configuration's error is logged by the server and not returned
 to the caller, who on `POST /api/v1/proposals` is the requesting agent.
 _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
-_(Proposed, approval pending: authority over a proposal derives from holding
-its selected capability, directly, through a grant bundle or through its
+_(Approved 2026-11-28 by operator (relayed by fm-mgr): authority over a
+proposal derives from holding its selected capability, directly, through a grant bundle or through its
 category, and a `draft` capability can be settled by the session's own
 capability grant; see
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
@@ -2403,9 +2431,13 @@ rules and effect log:
   across that cover. The run directory is removed when the attempt ends. A server with no Linux sandbox runs nothing and
   records the attempt as `dispatch_failed`.
 - **Its credentials.** The same command starts an egress broker for the call
-  (the session broker's code, M7c and M7d) that binds the connector's
-  `[[executor_credentials]]` from the server's vault, never its session
-  `[[credentials]]`, and gives the server only their placeholders, in their
+  (the session broker's code, M7c and M7d) that binds, for a call of a
+  write-gated tool, the connector's `[[executor_credentials]]` from the
+  server's vault, never its session `[[credentials]]`, and for a call of a
+  read-tier tool, its session `[[credentials]]`, never its
+  `[[executor_credentials]]` _(amended 2026-11-28 by the capability model,
+  approved by operator (relayed by fm-mgr))_, and gives the server only
+  their placeholders, in their
   declared variables, with the broker's proxy and CA, and the plan's key, the
   proposal id, in `AH_CONNECTOR_APPROVED_CALL`, which a built-in connector
   requires before it executes a write, and QuickBooks before it executes any
@@ -2496,7 +2528,10 @@ task operations). _(Amended in M3: decision A.)_
 
 ## Capabilities and Grant Bundles for Connector Tool Calls
 
-> **Status:** ☐ Proposed, approval pending. Revised 2026-11-24 against
+> **Status:** ✓ Approved 2026-11-28 by operator (relayed by fm-mgr), as a
+> whole, with the four rulings of that day folded in. Most of it is not
+> built yet: this note records what slices 1 to 5 built and what remains.
+> Revised 2026-11-24 against
 > [Interactive-Login-Requests.md APR-AREQ7 to APR-AREQ11](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)
 > (approved 2026-11-24 by operator, relayed by fm-mgr), which replace the
 > 2026-11-16 text written for decisions P and O. The operator's directive of
@@ -2522,7 +2557,7 @@ task operations). _(Amended in M3: decision A.)_
 > - where a read run inside the session is recorded;
 > - the connector columns and badges.
 >
-> Slice 1 is built test-first ahead of approval, at the coordinating
+> Slice 1 was built test-first ahead of approval, at the coordinating
 > manager's direction (2026-11-24), in `crates/ah-extensions`: the connector
 > registry entries and the tier attribute (`connector_capability.rs`), § The
 > manifest rule, `select_capability` (called only by tests) and the
@@ -2631,8 +2666,9 @@ task operations). _(Amended in M3: decision A.)_
 > read-tier tool), policy settlement of `write_gated` calls
 > and the `proposals.policy-settlement` answers, routing a held call whose
 > `escalate` conditions the server cannot evaluate to the bundle of its
-> strictest candidate (§ The manifest rule; it still routes to the bundle of
-> the rule's own capability), the re-routing of re-selection (a
+> strictest candidate, the condition's on a tie (§ The manifest rule; it
+> still routes to the bundle of the rule's own capability), the re-routing
+> of re-selection (a
 > different selection re-routed to the new capability's chain with reason
 > `capability_reselected`, which needs trusted option values), the re-check
 > when a settled call's cancel window ends, rejecting a pending proposal
@@ -2642,7 +2678,7 @@ task operations). _(Amended in M3: decision A.)_
 >
 > The operator's answers of 2026-11-27 to the fourteen open questions are
 > folded in (operator, 2026-11-27 (relayed by fm-mgr)). They settle choices
-> inside this proposal and do not approve it. Nothing they add is built:
+> inside this section. Nothing they add is built:
 > the family, connector and tool capability sets, with their exclusions and
 > admissions (§ Capability sets); the session that every connector launch
 > and every gateway needs (§ Every connector call has a session); spend
@@ -2653,23 +2689,30 @@ task operations). _(Amended in M3: decision A.)_
 > folded in too (operator, 2026-11-28 (relayed by fm-mgr)), and nothing they
 > add is built either: the connector and tool levels of the write
 > capabilities, a person's own spend envelope, the session a plain launch
-> obtains from the daemon, and the upgrade's fill of `admitted`. No open
-> question remains. The code still differs from this text in
+> obtains from the daemon, and the upgrade's fill of `admitted`. The
+> operator's four rulings of 2026-11-28 are folded in as well (operator,
+> 2026-11-28 (relayed by fm-mgr)). One keeps an excluded member's effect as
+> written (§ Capability sets). Nothing the other three add is built: the
+> condition's capability on a routing tie (§ The manifest rule), the shared
+> counter of an organization cap's period bound (§ Capability sets), and the
+> full server session the daemon registers for a launch with none (§ Every
+> connector call has a session). No open question remains. The code still differs from
+> this text in
 > three ways: slices 1 to 5 resolve each call with the capability its
 > manifest names (a read's family capability, a write's rule capability or
 > the `escalate` capability selected), not with its tool capability; slice
 > 1's registry gives `ledger.categorize` the class `spend`; and it gives
 > `billing.invoice.create` no amount fields.
 >
-> Until a human approves it,
-> [Approval Proposals](#approval-proposals) stands as written, and
-> [Manifest Validation Rules](#manifest-validation-rules) keeps its approved
-> text, whose `read_only_tools` and `approval_category` rows no longer
-> describe the code. The tools that wait on P and O stay in no tier. The
-> vocabulary this section adds to other specs is marked as proposed
-> there:
+> The approval applied the edits of § Approved sentences this section
+> changed in their homes, among them
+> [Approval Proposals](#approval-proposals) and
+> [Manifest Validation Rules](#manifest-validation-rules). The tools that
+> wait on P and O stay in no tier until M5 and M6 move them (§ What M4, M5
+> and M6 implement). The vocabulary this section adds to other specs is
+> marked approved there:
 >
-> - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed);
+> - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles);
 > - the 2026-11-16 paragraph of [APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved);
 > - [Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants);
 > - [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls);
@@ -2695,16 +2738,16 @@ what the directive makes the admin's choice, for reads as much as for writes.
 
 ### Concepts, and the substrates they reuse
 
-| Concept                      | What it is for connectors                                                                                                                | Defined in                                                                                  |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                               |
-| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                              |
-| **Capability set**           | A top-level or connector capability, whose members are derived from the connectors installed (§ Capability sets)                         | this section                                                                                |
-| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                                        |
-| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                                      |
-| **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles-proposed) |
-| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-AREQ4, APR-AREQ9 item 4                                                                 |
-| **Proposal**                 | A held connector call, settled by a person, a grant or the policy, and run once by the server                                            | [Approval Proposals](#approval-proposals), unchanged as the record of what runs             |
+| Concept                      | What it is for connectors                                                                                                                | Defined in                                                                         |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                      |
+| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                     |
+| **Capability set**           | A top-level or connector capability, whose members are derived from the connectors installed (§ Capability sets)                         | this section                                                                       |
+| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                               |
+| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                             |
+| **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles) |
+| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-AREQ4, APR-AREQ9 item 4                                                        |
+| **Proposal**                 | A held connector call, settled by a person, a grant or the policy, and run once by the server                                            | [Approval Proposals](#approval-proposals), unchanged as the record of what runs    |
 
 Two other things in the specs are called capabilities, and neither changes. The
 **capability envelope of an Extension part**
@@ -2949,7 +2992,8 @@ accepted, whatever the policy.
 
 ### Capability sets: families, connectors and tools
 
-`approval: pending`. This answers open question 1 (operator, 2026-11-27
+Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
+question 1 (operator, 2026-11-27
 (relayed by fm-mgr)). The operator gave a directive rather than one of the
 options: "I think we can come up with a hybrid mode where both family
 capabilities and connector capabilities can co-exist. A family then is an
@@ -3121,7 +3165,9 @@ An **excluded member** therefore takes its own entry, and otherwise the
 shorthands, `*`, the preset and `approval`, made no looser than the member it
 refines, if any: an exclusion never loosens a refinement, which fails closed.
 It never takes the effect of the set that excluded it, nor of a set above
-that one. The other reading, falling
+that one. The operator ruled this reading, and accepts that an excluded
+member can end up looser than the set it was excluded from (operator,
+2026-11-28 (relayed by fm-mgr), option (i)). The other reading, falling
 to the next enclosing set, would give the member an effect the admin wrote
 for a set they had just taken it out of: excluding a connector from a
 connector entry would then hand it the family's entry. The shorthands and the
@@ -3162,6 +3208,20 @@ named.
   connector capability caps that connector's tools. The bounds on `limits` of
   a cap entry keyed by a set bound the limits of every workspace entry that
   decides one of its members.
+- **The organization cap's period bound is one counter** (operator,
+  2026-11-28 (relayed by fm-mgr), option (ii)). The server keeps a counter
+  for each organization cap entry that has a period bound (`periodCap`). It
+  counts the uses of every operation the cap entry caps, for a set every
+  member, whichever workspace entry decides it, per period, as APR-AREQ9
+  item 5 counts the uses recorded on a workspace entry. A use is recorded on
+  the cap entry as on the workspace entry, and a cancellation gives it back
+  to both. A step that would take the counter over the bound is outside the
+  cap's limits: it is `approval` and is routed to a person (APR-AREQ9 item
+  5). Like a workspace entry's period cap, it counts across all the
+  workspace's sessions, per workspace. A cap keyed by a single capability counts
+  the same way, since it is the same mechanism. So members with entries of
+  their own share one period bound, and splitting a set into entries never
+  multiplies it.
 - **The presets.** A preset's entries are shorthands and `*` (APR-AREQ8),
   never a set, so a member resolves under its preset as any capability does.
 - **Grants.** A session grant (APR-AREQ4) of a set covers the operations'
@@ -3288,28 +3348,35 @@ the rule's capability only, hold a call that the rule's capability denies.
 Once trusted option values exist, `select_capability` decides as above.
 
 **The bundle such a call routes to** (operator, 2026-11-27 (relayed by
-fm-mgr), open question 14, option (c)). While the server cannot tell whether
-a condition matches, a held call is routed to the bundle and the escalation
+fm-mgr), open question 14, option (c); the tie, operator, 2026-11-28
+(relayed by fm-mgr), option (ii)). While the server cannot tell whether a
+condition matches, a held call is routed to the bundle and the escalation
 chain of the **strictest candidate**. The candidates are the tool
 capabilities, for the rule's tool, of the rule's capability and of every
 `escalate` capability. The strictest is the one whose
 effect is strictest by slice 4's order: `denied`, then `approval`, then
-`unattended`. When several candidates share that effect, the rule's own
-capability wins if it is one of them, and otherwise the first of them in the
-rule's `escalate` order. A `denied` call is refused and routed nowhere, so
-the choice matters when the strictest effect is `approval`, and for the
-announcement of a call that every candidate makes `unattended` (then the
-rule's own). The proposal records that capability as its `capability`, and
-`capability_selection` gives `matched: null` and `candidates`, each
-candidate with its effect and key. For a reply, the candidates are
-`docs.suggest.google_workspace_docs.gdocs_comments_reply` and
-`docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`. Under
-`standard` with no entries, both resolve to `approval`, so a reply routes to
-`publication.approve`, the rule's own bundle. With an entry
-`"docs.suggest" = "unattended"`, the `docs.suggest.legal` candidate still
-resolves to `approval` (a refinement with no entry takes the stricter effect,
-APR-AREQ7; § Capability sets, `refines`), so the reply routes to
-`legal.approve`.
+`unattended`. When several candidates share that effect, the call routes to
+the condition's capability, not the rule's: among the tied candidates, the
+first `escalate` capability in the rule's order wins, and the rule's own
+capability wins only when no `escalate` capability is among them. A
+`denied` call is refused and routed nowhere, so the choice matters when the
+strictest effect is `approval`, and for the announcement of a call that
+every candidate makes `unattended` (then, by the same rule, the first
+`escalate` capability). The proposal records that capability as its
+`capability`, and `capability_selection` gives `matched: null` and
+`candidates`, each candidate with its effect and key. For a reply, the
+candidates are `docs.suggest.google_workspace_docs.gdocs_comments_reply`
+and `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`:
+
+- under `standard` with no entries, both resolve to `approval`, so a reply
+  routes to `legal.approve`, the condition's bundle;
+- with an entry `"docs.suggest" = "unattended"`, the `docs.suggest.legal`
+  candidate still resolves to `approval` (a refinement with no entry takes
+  the stricter effect, APR-AREQ7; § Capability sets, `refines`), so the
+  reply routes to `legal.approve`;
+- with an entry `"docs.suggest.legal" = "unattended"` and no other, the
+  rule's candidate alone is `approval`, so the reply routes to
+  `publication.approve`.
 
 The agent can neither choose nor dodge the selection:
 
@@ -3476,7 +3543,7 @@ its writes, too:
 - HubSpot's `content` scope is not checked yet.
 
 Withholding per credential rather than per connector would need a map of
-tools to credentials that the manifest does not have. It is not proposed.
+tools to credentials that the manifest does not have. It is not specified.
 
 **Where a read run inside the session is recorded** (APR-AREQ9: "Department-SaaS-Connectors.md
 says where"). The gateway appends one record per forwarded call to its **call
@@ -3518,7 +3585,8 @@ uploaded.
 
 ### Every connector call has a session
 
-`approval: pending`. This answers open question 13 (operator, 2026-11-27
+Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
+question 13 (operator, 2026-11-27
 (relayed by fm-mgr)). The operator's answer, verbatim: "Isn't this a bug? The
 connector should always be aware of which session is requesting something".
 A gateway without a session is a defect to fix, not a mode that needs a
@@ -3557,16 +3625,19 @@ no session and no revision. The tests that pin that behaviour change with the
 fix. No launch asks the daemon for a session yet.
 
 **A launch with no session id** (operator, 2026-11-28 (relayed by fm-mgr),
-open question 17, option (a)). A plain `ah agent start --with <connector>`
-run outside the daemon has no session id unless it is given `--session-id`
-or `AH_SESSION_ID`, or a sub-session report supplies one. Such a launch asks
-the daemon for a session. The daemon registers one the way it registers the
-session of a direct `ah <agent>` launch
-([Agent Activity TUI](Agent-Activity-TUI-PRD.md): the direct launchers
-"register their sessions and stream their recordings like any other"), in
-the launch's workspace. The registered session must be one the server holds
-with its workspace, so that the gateway can fetch its effective policy
-(APR-AREQ11). The launch asks before anything is translated or written, and
+open question 17, option (a); the session it registers, operator,
+2026-11-28 (relayed by fm-mgr), option (i)). A plain
+`ah agent start --with <connector>` run outside the daemon has no session
+id unless it is given `--session-id` or `AH_SESSION_ID`, or a sub-session
+report supplies one. Such a launch asks the daemon for a session. The
+daemon registers a full server session in the launch's workspace: a session
+row the server holds, with its workspace, whose effective policy the
+gateway fetches (APR-AREQ11). That is more than a direct `ah <agent>`
+launch registers today, since
+[Account Limits Dashboard](Account-Limits-Dashboard.md) describes a direct
+launch that "registers only its recording". The connector launch path
+registers the full session. The launch asks before anything is translated
+or written, and
 passes the session's id to each gateway as `--session`. It is refused,
 naming the connector, in two cases, and runs no connector in either:
 
@@ -3576,8 +3647,8 @@ naming the connector, in two cases, and runs no connector in either:
 
 A launch never runs a connector without a session.
 
-This changes two approved sentences of decision B (§ Approved sentences this
-section would change).
+This changed two approved sentences of decision B (§ Approved sentences this
+section changed).
 
 ### Triggers: the QuickBooks poll and the others
 
@@ -3767,8 +3838,8 @@ product-owner = { monthly_usd = 500, capabilities = { "payments.refund" = { mont
 - Each figure stays a per-request ceiling, with no cumulative ledger.
 
 A configuration with no `capabilities` entry and no person's `spend` routes
-and decides exactly as before. This changes the single role envelope of decision R for this purpose
-(§ Approved sentences this section would change).
+and decides exactly as before. This changed the single role envelope of decision R for this purpose
+(§ Approved sentences this section changed).
 
 **Compatibility.** A role whose `grants` list `publication.approve` holds every
 capability whose bundle is `publication.approve`, so every existing org
@@ -3861,119 +3932,141 @@ The Manager Agent's `--auto-answer` rules are unrelated and unchanged: the
 Manager never decides a proposal, and a policy-settled proposal is settled by
 the server.
 
-### Approved sentences this section would change
+### Approved sentences this section changed
 
-This section, once approved, edits these approved sentences of this document:
+The approval of 2026-11-28 (operator, relayed by fm-mgr) applied these edits
+to approved sentences of this document, each in place, with a note
+"_(Amended 2026-11-28 by the capability model, approved by operator (relayed
+by fm-mgr).)_" beside it:
 
 - **[Read-Only Default](#read-only-default-vs-write-gated-tool-policies) items 1
-  and 2.** "run without human interruption" becomes "run without a person under
+  and 2.** "run without human interruption" became "run without a person under
   the `standard` preset". Item 2's bullet "It evaluates
-  `OrgContext::escalation_chain(approval_category)`" names the capability's
-  chain.
+  `OrgContext::escalation_chain(approval_category)`" now names the
+  capability's chain. Applied.
 - **[The interceptor](#the-interceptor)** (decision B; open questions 13 and
   17). "Both launch paths pass the launch's session id, when it has one, as
   `--session`; the gateway passes no workspace, so every proposal it holds is
   bound to that session ("Which workspace" below). A launch that would start a connector
   with write-gated tools without a session id is refused, and a gateway
   started without `--session` refuses every write-gated call with a tool error
-  (nothing is held or run)." becomes "Both launch paths pass the launch's
+  (nothing is held or run)." became "Both launch paths pass the launch's
   session id as `--session`; the gateway passes no workspace, so every
   proposal it holds is bound to that session ("Which workspace" below). A
   launch that would start any connector without a session id obtains one
   from the daemon, and is refused only when it cannot, and a gateway started
   without a non-blank `--session` refuses to start: it exits with an error
-  naming the connector before it starts the connector's server."
+  naming the connector before it starts the connector's server." Applied.
 - **[Manifest Validation Rules](#manifest-validation-rules).** The rule shape
-  names `capability`, and `read_only_tools` entries become tables.
-- **[Approval Proposals](#approval-proposals).** These sentences are listed
-  here, not edited there.
+  names `capability`, and `read_only_tools` entries are tables. Applied to
+  the `read_only_tools` and `write_gated_tools` rows and to the item that
+  named `approval_category`.
+- **[Approval Proposals](#approval-proposals).** Applied there:
   - "Which workspace" (decision B; open questions 13 and 17). "A launch with no
     session id cannot hold a write-gated call at all, so both launch paths
     refuse to start a connector with write-gated tools without one (the
     gateway itself, run by hand without `--session`, refuses each write-gated
-    call)." becomes "A launch with no session id has no session whose policy
+    call)." became "A launch with no session id has no session whose policy
     could decide a connector call, so both launch paths obtain one from the
     daemon before they start any connector, and refuse to start it when they
     cannot; the gateway itself, run by hand without `--session`, refuses to
     start."
   - "Its credentials" (open question 4). "binds the connector's
     `[[executor_credentials]]` from the server's vault, never its session
-    `[[credentials]]`" becomes "binds, for a call of a write-gated tool, the
+    `[[credentials]]`" became "binds, for a call of a write-gated tool, the
     connector's `[[executor_credentials]]` from the server's vault, never its
     session `[[credentials]]`, and for a call of a read-tier tool, its session
     `[[credentials]]`, never its `[[executor_credentials]]`".
   - `POST /api/v1/proposals` accepts a read-tier tool under `approval`, and
-    gains the answers of § What each effect does.
+    gains the answers of § What each effect does: a new paragraph, "Held
+    read-tier calls".
   - "Routing" (open question 3). "a person _covers_ it when their spend
-    envelope does" becomes "a person _covers_ it when their spend envelope
+    envelope does" became "a person _covers_ it when their spend envelope
     for the proposal's capability does", and "a role nobody holds yet covers
-    it when its own `[spend]` envelope does" becomes "… when its own `[spend]`
+    it when its own `[spend]` envelope does" became "… when its own `[spend]`
     envelope for that capability does".
   - "Who may decide" (open question 3), which saas-m7b's work also changes.
     "approving a proposal with an amount also needs the person's own envelope
-    to cover it" becomes "… the person's own envelope for the proposal's
+    to cover it" became "… the person's own envelope for the proposal's
     capability to cover it".
 - **[Finance connector handlers](#finance-connector-handlers) and
   [Marketing and CRM connector handlers](#marketing-and-crm-connector-handlers).**
   "Every QuickBooks read is therefore a decision of a person" and its
   WordPress.com counterpart are qualified with "under the `standard` preset".
-- **Decision N's polling rule** in the M4 Implementation Details.
+  Applied.
+- **Decision N's polling rule.** This document states no sentence of it: the
+  rule is the decision's record in M4 of the plan file, which gained the
+  amendment note, and § The manifest rule states the amended rule.
 - **Decision R** in [WebUI Surface](#webui-surface) (open question 3). "for a
   proposal with an amount, each route level's role and whether that role's
   per-request `[spend]` envelope covers the amount
-  (`routing.levels[].role_covers`)" becomes "… whether that role's
+  (`routing.levels[].role_covers`)" became "… whether that role's
   per-request envelope for the proposal's capability (its `[org.spend]` entry
   for the innermost key among the capability, its connector capability and
   its top-level capability, capped by its total, else its total) covers the
-  amount".
+  amount". Applied.
 
-It also edits these approved sentences of other documents:
+It also applied these edits to approved sentences of other documents:
 
 - **[Interactive-Login-Requests.md APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)**
-  (open questions 1 and 15):
+  (open questions 1 and 15). Applied:
   - "The registry holds the step capabilities of APR-AREQ4 and the connector
     capabilities of […], which that document lists, with their tools and
-    trigger operations." becomes "…, which that document lists or derives
+    trigger operations." became "…, which that document lists or derives
     from the manifests of the connectors the server serves, with their tools
     and trigger operations."
-  - The key row "`<capability>` | every operation of that capability" becomes
+  - The key row "`<capability>` | every operation of that capability" became
     "every operation of that capability, and of its members when it is a
     capability set".
-  - Precedence rule 1, "the entry keyed by C, if it sets X;", becomes "the
+  - Precedence rule 1, "the entry keyed by C, if it sets X;", became "the
     entry keyed by C, if it sets X, or else the entry of a capability set
     that contains C, found as Department-SaaS-Connectors.md § Capability sets
     says;".
-  - "It may also carry `limits` […] and a `cancelWindowSeconds`." gains "An
+  - "It may also carry `limits` […] and a `cancelWindowSeconds`." gained "An
     entry keyed by a capability set may also carry `exclude` and `admitted`."
-- **[Interactive-Login-Requests.md APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)
-  item 7** (open questions 1 and 15). "the chain for the capability, then its
-  bundle category's, then `default`" becomes "the chain for the capability,
-  then for each capability set that contains it (its connector capability,
-  then its top-level capability), then its bundle category's, then
-  `default`".
+- **[Interactive-Login-Requests.md APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)**.
+  Applied:
+  - Item 7 (open questions 1 and 15). "the chain for the capability, then its
+    bundle category's, then `default`" became "the chain for the capability,
+    then for each capability set that contains it (its connector capability,
+    then its top-level capability), then its bundle category's, then
+    `default`".
+  - Item 5 (the ruling of 2026-11-28 on an organization cap keyed by a set).
+    "A period cap counts the uses recorded on the entry, across all the
+    workspace's sessions." gained "The period bound (`periodCap`) of an
+    organization cap entry is a counter too: it counts the uses of every
+    operation the cap entry caps, whichever workspace entry decides it,
+    across all the workspace's sessions, and a step that would take it over
+    the bound is outside the cap's limits."
+  - The settlement record. "A use is recorded on that entry (time, request
+    id, amount), which a period cap counts and a cancellation gives back."
+    became "A use is recorded on that entry (time, request id, amount), and
+    on each organization cap entry with a period bound that caps the step,
+    which a period cap counts and a cancellation gives back."
 - **[Organizational-Context.md § Escalation and spend-envelope consumption](Organizational-Context.md#escalation-and-spend-envelope-consumption)**
   (open questions 3 and 16). "`OrgContext::spend_envelope(person_id)`
   resolves a person's applicable monthly envelope from the roles they hold
   (the `[spend]` table is role-keyed), taking the **most permissive** envelope
-  across those roles" becomes "`OrgContext::spend_envelope(person_id,
-capability)` resolves a person's applicable envelope for a capability from
-  the roles they hold and their own `spend` (a role's envelope for the
-  capability is its `[spend]` entry for the innermost key among the
-  capability, its connector capability and its top-level capability, capped
-  by its total, else its total, and the person's own `spend` is read the same
-  way), taking the **most permissive** of those envelopes".
+  across those roles" became
+  "`OrgContext::spend_envelope(person_id, capability)` resolves a person's
+  applicable envelope for a capability from the roles they hold and their
+  own `spend` (a role's envelope for the capability is its `[spend]` entry
+  for the innermost key among the capability, its connector capability and
+  its top-level capability, capped by its total, else its total, and the
+  person's own `spend` is read the same way), taking the **most
+  permissive** of those envelopes". Applied.
 - **[CLI: `ah extensions connector-gateway`](CLI/proposals.md#ah-extensions-connector-gateway)**
   (decision B; open questions 13 and 17). "A gateway started without `--session`
   refuses every write-gated call with a tool error (nothing is held or run),
   and a launch that would start a connector with write-gated tools without a
-  session is refused." becomes "The gateway refuses to start without a
+  session is refused." became "The gateway refuses to start without a
   non-blank `--session`, and a launch that would start any connector without
   a session obtains one from the daemon, and is refused only when it
   cannot." The `--session` option's "Without it a write-gated
-  call is refused, not held" becomes "Required: without it the gateway does
-  not start".
+  call is refused, not held" became "Required: without it the gateway does
+  not start". Applied.
 
-### What M4, M5 and M6 implement once this is approved
+### What M4, M5 and M6 implement
 
 The generic layer is AQ11 of Agent-Driven Acquisition Gaps: the registry type,
 `resolve_effect`, the policy record, presets, cap, limits, settlement and its
@@ -3987,6 +4080,8 @@ pure parts.
 - The capability sets of reads, local calls and writes: deriving the
   connector and tool capabilities from the Extension store, `operation_capability`, finding a set's entry, and the
   entry fields `exclude` and `admitted` (§ Capability sets).
+- The shared counter of an organization cap entry's period bound, with
+  AQ11's limits (§ Capability sets).
 - The manifest rules and the migration of all eleven built-in manifests.
 - `select_capability`, and the invariant check.
 - Policy settlement of `write_gated` calls in the proposal store, through
@@ -4028,11 +4123,19 @@ Verification includes:
   Google Docs reply under a legal folder is held under `standard`;
 - the period cap of an entry keyed by a set counts the uses of all the
   members it decides together;
+- an organization cap entry keyed by a set, with a period bound, counts the
+  uses of all its members together, those with workspace entries of their
+  own included, and a step that would go over it is held for a person;
+- while the server has no trusted option values, a Google Docs reply under
+  `standard` with no entries is routed to `legal.approve`, and with only
+  `"docs.suggest.legal" = "unattended"` to `publication.approve`;
 - a person whose own `spend` covers an amount, and whose roles' envelopes do
   not, may approve it, and a person with neither may not;
-- a launch of any connector without a session id obtains a session from the
-  daemon and passes it to the gateway; with no daemon answering, or a daemon
-  error, it is refused, naming the connector, and starts nothing;
+- a launch of any connector without a session id obtains from the daemon a
+  session the server holds with its workspace, and passes it to the
+  gateway, which reads that session's effective policy; with no daemon
+  answering, or a daemon error, it is refused, naming the connector, and
+  starts nothing;
 - a gateway without `--session` is refused, and nothing is forwarded;
 - a workspace policy whose `"cms.draft.create" = "unattended"` entry was
   written before `admitted` existed still lets each existing draft tool run
@@ -4120,8 +4223,9 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
 
 **Answered 2026-11-27 and 2026-11-28** (operator, 2026-11-27 (relayed by
 fm-mgr), for 1 to 14; operator, 2026-11-28 (relayed by fm-mgr), for 15 to
-17). The answers settle choices inside this proposal. They do not approve
-it.
+18). The answers settle choices inside this section. The operator approved
+the section as a whole on 2026-11-28, once the four rulings of that day
+(below) were folded in.
 
 1. Read granularity: a directive, not an option. Family capabilities are sets
    of connector capabilities, which are sets of tool capabilities, and the
@@ -4155,9 +4259,11 @@ it.
     people".
 13. A gateway without a session: a defect. § Every connector call has a
     session.
-14. The bundle of an escalated held call: (c), the strictest candidate's, or
-    the rule's own when they are equally strict. § The manifest rule, "The
-    bundle such a call routes to".
+14. The bundle of an escalated held call: (c), the strictest candidate's.
+    On a tie, the condition's: the first `escalate` capability among the
+    tied candidates, and the rule's own only when none is among them
+    (operator, 2026-11-28 (relayed by fm-mgr), option (ii)). § The manifest
+    rule, "The bundle such a call routes to".
 15. Capability sets for writes: (b), every write capability gets connector
     and tool levels, with the same exclusions and admissions; operator,
     2026-11-28 (relayed by fm-mgr). § Capability sets.
@@ -4167,12 +4273,29 @@ it.
     decide, "Grants to people".
 17. A plain launch outside the daemon: (a), it obtains a session from the
     daemon, and is refused only when no daemon answers or the daemon
-    registers none. § Every connector call has a session.
+    registers none. The daemon registers a full server session in the
+    launch's workspace (operator, 2026-11-28 (relayed by fm-mgr), option
+    (i)). § Every connector call has a session.
 
 18. Set entries written before `admitted` existed: (a), the upgrade fills
     each one's `admitted` with its set's current members; operator,
     2026-11-28 (relayed by fm-mgr). § Capability sets, "Entries written
     before `admitted` existed".
+
+**Rulings of 2026-11-28** (operator, 2026-11-28 (relayed by fm-mgr)). The
+operator approved the section once these were folded in:
+
+- (a) An excluded member: (i), as written. It takes its own entry, otherwise
+  the shorthands, `*`, the preset and `approval`, and may end up looser than
+  the set it was excluded from. § Capability sets, "How a set's entry
+  applies".
+- (b) The tie of question 14: (ii), the condition's capability.
+  § The manifest rule, "The bundle such a call routes to".
+- (c) An organization cap keyed by a set: (ii), one counter of its period
+  bound over every member. § Capability sets, "How this composes with the
+  generic layer".
+- (d) Question 17's session: (i), the daemon registers a full server session
+  with a workspace. § Every connector call has a session.
 
 **Open.** None.
 
@@ -4202,8 +4325,8 @@ it.
 8. **Two session credentials can write:** `sf-oauth` (`api`), filed, and
    HubSpot's `content`, not yet checked.
 9. **The catalog's legal column** still reads "`legal.approve` /
-   `publication.approve`" for every write. That is expected until O is
-   approved, and the M6 change replaces it.
+   `publication.approve`" for every write. It stays until the M6 change
+   replaces it.
 
 ## Catalog of Built-In Department SaaS Connectors
 
@@ -4254,11 +4377,11 @@ read-only tool to name, as for QuickBooks.
 | `notion-knowledge`        | Notion Workspaces & Databases  | `bearer_token` / `oauth_subscription`   | Read pages, query structured databases (vendor registries, compliance checklists, product roadmaps), mirror to workspace Markdown | Propose page updates or database row mutations synchronized from committed workspace specs             | Notion database `last_edited_time` cursor poll into `departments/ops/`                                       |
 | `docusign-pandadoc-legal` | DocuSign eSignature & PandaDoc | `oauth_subscription` / `api_key`        | List envelopes/documents, download counterparty MSAs/DPAs/NDAs into `departments/legal/msas/`, extract clause deviations          | Create draft envelope from approved template, send redlined counterparty response or signature request | `X-DocuSign-Signature-1` / PandaDoc HMAC webhook: `envelope-sent`, `envelope-completed`, `envelope-declined` |
 
-The write-gated columns name each group's approval category. The proposed
+The write-gated columns name each group's approval category. The
 capability for every write tool, including the ones that wait on decisions P
 and O, is in the table of
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
-(approval pending). The legal group's write tools are specified in
+(approved 2026-11-28 by operator (relayed by fm-mgr)). The legal group's write tools are specified in
 § Legal and knowledge connector handlers, "Write tools" (M6,
 agent-proposed, pending); `gdocs.suggestions.create` waits there on an
 operator question.
@@ -4479,8 +4602,13 @@ wording agent-proposed, pending human approval):
   per-request ceiling with no cumulative ledger, so there is no remaining
   balance to show. A proposal card shows what the `Proposal` contract
   carries about it: for a proposal with an amount, each route level's role
-  and whether that role's per-request `[spend]` envelope covers the amount
-  (`routing.levels[].role_covers`), beside the people who cover it
+  and whether that role's per-request envelope for the proposal's
+  capability (its `[org.spend]` entry for the innermost key among the
+  capability, its connector capability and its top-level capability, capped
+  by its total, else its total) covers the amount
+  (`routing.levels[].role_covers`; amended 2026-11-28 by the capability
+  model, approved by operator (relayed by fm-mgr)), beside the people who
+  cover it
   (`covering`); for a proposal with no amount, that no spend envelope
   applies; for an `unrestricted` route (a workspace with no `[org]`), that no
   envelopes are configured. The contract carries whether an envelope covers

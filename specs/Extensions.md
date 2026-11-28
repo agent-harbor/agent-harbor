@@ -550,7 +550,8 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
-☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16, revised
+2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a
 part capability. A part capability is what the part may reach. A connector
