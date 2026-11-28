@@ -21,8 +21,18 @@ class HomeActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        status = TextView(this).apply { textSize = 22f; setPadding(48, 48, 48, 48) }
+        // A near-black screen with dim text: the screen stays on while plugged
+        // in, and an OLED that shows a bright, static image for weeks heats
+        // the phone and burns in.
+        status = TextView(this).apply {
+            textSize = 22f
+            setPadding(48, 48, 48, 48)
+            setTextColor(0xFF5A5A5A.toInt())
+            setBackgroundColor(0xFF000000.toInt())
+        }
         setContentView(status)
+        window.decorView.setBackgroundColor(0xFF000000.toInt())
+        actionBar?.hide()
         DevicePolicyApplier(this).apply(DevicePolicyPlan.forTerminal(packageName))
     }
 
