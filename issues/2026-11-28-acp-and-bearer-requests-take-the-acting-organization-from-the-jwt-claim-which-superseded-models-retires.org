@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-11-28
   :observed_in: agent-harbor @ 63b049eee
   :area: specs/Hosted-Tenant-Isolation.md, specs/ACP.extensions.md, specs/Superseded-Models.md, crates/ah-rest-server/src/middleware/tenant.rs
@@ -13,7 +13,8 @@
 
 * Observed
 
-  Found by reading specs and one doc comment. Nothing was run at filing.
+  Found by reading specs and one doc comment, then demonstrated by a
+  comparison over them (§ "Confirmation").
 
   The ACP and REST Bearer contract binds the organization to the token.
   =specs/Hosted-Tenant-Isolation.md= § "ACP tenant binding" (lines 1440-1441
@@ -107,10 +108,35 @@
 
 * Confirmation
 
-  Not yet confirmed. Owning repository: agent-harbor. The finding is about
-  documents only, so a comparison over them demonstrates it: from the
-  repository root, print the three statements that the organization comes
-  from the JWT =org_id= claim and is never a request hint beside row 1 of
-  =Superseded-Models.md= and the session-selection sentence of
-  =Hosted-Tenant-Isolation.md=. Assertion: both groups print. Exact text
-  match; any platform.
+  Confirmed 2026-11-28 by a comparison over the documents at agent-harbor
+  =63b049eee= (=agents=), Linux. It prints the four places that take the
+  acting organization from the JWT =org_id= claim and refuse a request hint
+  (two in =Hosted-Tenant-Isolation.md=, =ACP.extensions.md=, and the
+  =resolve_jwt_caller= doc comment) beside row 1 of =Superseded-Models.md=,
+  which says the acting =org_id= comes from the request, and the
+  session-selection sentence of =Hosted-Tenant-Isolation.md=. The check
+  fails while both groups print; it passes once one rule remains. Run from
+  the repository root:
+
+  #+begin_src bash
+  echo "--- the organization comes from the JWT org_id claim"
+  grep -n 'the JWT `org_id` claim). A client' specs/Hosted-Tenant-Isolation.md
+  grep -n -o 'The organization is never a request hint[^(]*(the JWT `org_id` claim)' specs/ACP.extensions.md
+  grep -n 'the organization from the signed$' crates/ah-rest-server/src/middleware/tenant.rs specs/Hosted-Tenant-Isolation.md
+  echo "--- the acting org comes from the request (Superseded-Models row 1) / is a session selection"
+  grep -n -o 'the acting `org_id` comes from the request and is \*\*checked against `org_members` every request\*\* — never trusted from a client JWT claim' specs/Superseded-Models.md
+  grep -n 'the acting org is a session selection' specs/Hosted-Tenant-Isolation.md
+  #+end_src
+
+  Output:
+
+  #+begin_example
+  --- the organization comes from the JWT org_id claim
+  1441:(the JWT `org_id` claim). A client-supplied `tenantId` is ignored and logged.
+  527:The organization is never a request hint: `session/new` and `session/list` act in the authenticated identity's organization (the JWT `org_id` claim)
+  crates/ah-rest-server/src/middleware/tenant.rs:1062:/// multi-tenant REST tenant middleware does: the organization from the signed
+  specs/Hosted-Tenant-Isolation.md:1465:(`middleware::tenant::resolve_jwt_caller`: the organization from the signed
+  --- the acting org comes from the request (Superseded-Models row 1) / is a session selection
+  27:the acting `org_id` comes from the request and is **checked against `org_members` every request** — never trusted from a client JWT claim
+  636:  relation is user-scoped, because the acting org is a session selection that
+  #+end_example
