@@ -676,6 +676,17 @@
         pkgs.systemd
       ];
 
+      # Libraries the Background Process (ah-background) loads with dlopen rather
+      # than through DT_NEEDED: tray-icon's GTK backend opens libappindicator at
+      # run time, and on Linux ah-background uses it as the tray when no
+      # StatusNotifierWatcher is present (specs/Fleet-Balance/Fleet-Popup.md,
+      # "Decided 2026-11-27"). The packaged binary gets it from
+      # nix/linux-background.nix (`runtimeLibraries`); without it here, a dev-shell
+      # build of ah-background (cargo run, its tests) would start with no tray.
+      backgroundRuntimeLibs = pkgs.lib.makeLibraryPath [
+        pkgs.libappindicator-gtk3
+      ];
+
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
         if isLinux then
@@ -715,7 +726,7 @@
               ]
             }"
             if [ -e /etc/NIXOS ]; then
-              export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
+              export LD_LIBRARY_PATH="${electronRuntimeLibs}:${backgroundRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
             fi
           ''
         else
