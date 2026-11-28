@@ -1,0 +1,103 @@
+#+TITLE: macOS interpose branches leak between siblings, and a nested ah crashes under the shim
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =origin/agents= @ =404a80ea99a= plus the WA3b slice-8 diff, m3 (macOS 26.5.1, arm64, SIP on, FSKit extension enabled), this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor), =agentharborfs-daemon= and =libagentharborfs_interpose_shim.dylib=, the dev shell's =sandbox-tools= (=AH_SANDBOX_TOOLS_DIR=/nix/store/2phail0rn6gfw1fn9pxq2hjdw8r7qyxz-sandbox-tools=), =just test-rust-package-focused ah-cli --test branch_exec_interpose=: 5 of 9 pass
+  :area: the macOS interpose transport: =crates/agentharborfs-interpose-shim= (the dyld-inserted shim, =stackable-hooks= on macOS), =crates/agentharborfs-core= (the HostFs backstore the macOS supervisor gives each session), =crates/ah-fs-snapshots/src/agentharborfs.rs= (interpose branch and snapshot creation on macOS)
+  :owner: =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= WA3b (deliverable "Interpose branches can be bound (F1, A1)", the macOS half)
+  :severity: high (on macOS, an interpose branch does not isolate its writes from a sibling branch of the same baseline, and a branch made from a snapshot does not hold the snapshot's content)
+  :END:
+
+* Observed
+
+  The macOS form of the F1 cells (=crates/ah-cli/tests/branch_exec_interpose.rs=,
+  now compiled for macOS) on m3. Passing: =f1_interpose_branch_outlives_its_creator=,
+  =f1_interpose_branches_of_two_repositories_keep_their_sessions=,
+  =f1_post_create_hook_runs_bound=,
+  =f1_bound_tree_refuses_an_image_the_shim_cannot_load_macos= (=/bin/ls=,
+  SIP-protected, refused; exit 126), and
+  =f1_macos_auto_without_fskit_records_an_interpose_binding=. Failing:
+
+  1. *Sibling branches share writes.* =f1_branch_exec_binds_cmd_and_its_descendants=:
+     a file =d= written in branch B by a grandchild of =CMD= is listed by
+     =ls -a= in branch C, made from the same baseline ("a branch of the
+     same baseline does not see d": C lists =.git README.md d one.txt
+     two.txt=). The source itself does not get =d= (that assertion comes
+     earlier and passes).
+  2. *A branch from a snapshot holds the source branch's later state.*
+     =f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process=: B
+     writes =at-snapshot=, =ah snapshot create --branch B= snapshots it, B
+     then writes =later=, and a branch made with =--from-snapshot= of that
+     snapshot reads =later=.
+  3. *A nested =ah= inside a bound process crashes.*
+     =a2_refusals_over_the_interpose_path_exit_1= (=ah branch delete B=
+     from inside B exits with status 139) and
+     =tree_nested_exec_moves_the_binding_down= (=ah branch create= inside B
+     dies of =SIGSEGV=). Both print only the =stackable-hooks= resolve and
+     dispatch trace (=fstat=, =close=, =_NSGetExecutablePath=,
+     =getattrlist=, =access=, =open=) before dying. =sh= and the other
+     =sandbox-tools= images run bound without crashing.
+
+* Expected
+
+  =specs/CLI/snapshot.md= § =ah branch exec=, "Branches isolated by process
+  interposition": the branch is isolated from its source and from other
+  branches; "A nested =ah sandbox= or =ah <agent>= inside =CMD= stays in the
+  branch". =specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md=: a
+  branch made from a snapshot starts from the snapshot's content. The same
+  cells pass on Linux (home-pc, 9/9, 2026-11-26).
+
+* Fix plan (test first; the failing cells above are the red tests)
+
+  - 1 and 2: compare the macOS session's backstore layout with Linux's
+    (Linux runs a store-backed session with a branch view; macOS a HostFs
+    backstore whose upper is path-mirrored). A path-mirrored upper shared by
+    two branches, or a snapshot that records paths rather than content,
+    would give exactly these results.
+  - 3: run the nested =ah= under =lldb= on m3 with the shim inserted to find
+    the faulting hook; =ah= is the one large Rust image in the bound tree
+    (Tokio, its own =fstat=/=open= at start-up).
+  - m3 use is under the operator's grant of 2026-11-26
+    (=~/.local/state/voice-mgr/bpp-note-2026-11-26-m3-granted.md=).
+
+* Root causes (2026-11-27, WA3b slice 9, m3)
+
+  - 1 and 2: the macOS interpose supervisor started each session's
+    =agentharborfs-daemon= on a scratch =HostFs= backstore
+    (=crates/ah-fs-snapshots-daemon/src/interpose_manager.rs=, the
+    non-Linux arm of =spawn_agentharborfs_daemon=). Such a core serves
+    interposed content from one path-mirrored upper that every branch of
+    the session shares (=FsCore::serves_interpose_from_a_path_mirrored_upper=),
+    the defect =AgentHarborFS-Persistence.md= § The interpose transport
+    describes. Linux had moved to a persistent store; macOS had not ("Order
+    of work", step 3). Fix: macOS starts the daemon on the same persistent
+    store, with no branch view. On m3 (m3 session 1, this checkout's
+    binaries) =f1_branch_exec_binds_cmd_and_its_descendants= and
+    =f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process= then pass,
+    7 of the 9 cells in all (the two left are 3).
+  - 3: Rust's =std::fs::ReadDir= iterates with =readdir_r= on macOS. The
+    shim's =opendir= hook returns its own =AgentHarborFsDirHandle= for a
+    directory the daemon serves, and hooked =readdir= but not =readdir_r=,
+    so libc's =readdir_r= read the wrapper as a =DIR= and faulted. A core of
+    the nested =ah branch list= (written for a copy of =ah= signed with
+    =get-task-allow=; no host setting changed) shows thread 2 stopped in
+    =libsystem_c.dylib`_readdir_unlocked= (fault address 0x4), called from
+    =readdir_r= < =std::fs::ReadDir::next= <
+    =ah_core::workspace::count_vcs_root_children= < =detect_workspace= <
+    =ah_cli::config::load_config=. =ah --version= under the same binding
+    did not crash (it reads no directory). Fix: the shim hooks =readdir_r=
+    (POSIX semantics, the same entries as =readdir=).
+
+* Resolution (2026-11-27)
+
+  Both fixes in WA3b slice 9. On m3 (the third m3 session, this checkout's
+  binaries, =just test-rust-package-focused ah-cli --test branch_exec_interpose=):
+  8 of 9 pass, including =f1_branch_exec_binds_cmd_and_its_descendants=,
+  =f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process=,
+  =a2_refusals_over_the_interpose_path_exit_1= and
+  =tree_nested_exec_moves_the_binding_down=. The ninth,
+  =f1_interpose_branches_of_two_repositories_keep_their_sessions=, passed in
+  the first session and timed out in the third; it is tracked in the
+  milestone, not here.

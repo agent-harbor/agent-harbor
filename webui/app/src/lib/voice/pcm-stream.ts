@@ -91,23 +91,65 @@ export function pcm16BytesToFloat32(bytes: ArrayBuffer): Float32Array {
 }
 
 export interface StreamingPcmPlayerOptions {
-  /** How far ahead of now a stream that (re)starts is scheduled, seconds. */
+  /** How far ahead of now a stream that (re)starts is scheduled, seconds, at first. */
   leadSeconds?: number;
+  /** How much the lead grows after each underrun, seconds. */
+  leadStepSeconds?: number;
+  /** The lead never grows beyond this, seconds. */
+  maxLeadSeconds?: number;
+  /**
+   * A gap shorter than this between the scheduled audio running out and the
+   * next message is an underrun (the stream came late); a longer one is the
+   * silence between two replies, seconds.
+   */
+  underrunGapSeconds?: number;
   rate?: number;
 }
 
-/** Plays a stream of PCM16 messages back to back on an AudioContext. */
+/** The player's counters, as the call record keeps them (call_server.py, player_stats). */
+export interface StreamingPcmPlayerStats {
+  underruns: number;
+  underrun_secs: number;
+  context_rate: number;
+  base_latency: number | null;
+  output_latency: number | null;
+  lead_secs: number;
+}
+
+/** 5 ms at 24 kHz: removes the click of audio starting at a non-zero sample, too short to hear as a fade. */
+export const FADE_SAMPLES = 120;
+
+/**
+ * Plays a stream of PCM16 messages back to back on an AudioContext.
+ *
+ * Window 2 (2026-11-26) heard blips in MiniCPM-o's replies. When a message
+ * comes after the scheduled audio has run out (an underrun), the gap is
+ * counted, with the silence it made, and the lead grows by a step (up to a
+ * maximum), so a jittery connection soon has the margin it needs; a stream
+ * that starts after silence fades in over FADE_SAMPLES, so it never starts
+ * with a click. The first lead, 120 ms, is 40 ms more than before: on
+ * m1-mini the call server and the page share a host whose load reached 20
+ * in window 1, where 80 ms is one scheduling hiccup.
+ */
 export class StreamingPcmPlayer {
   private nextTime = 0;
-  private readonly lead: number;
+  private lead: number;
+  private readonly leadStep: number;
+  private readonly maxLead: number;
+  private readonly underrunGap: number;
   private readonly rate: number;
   private readonly scheduled = new Set<AudioBufferSourceNode>();
+  private underruns = 0;
+  private underrunSecs = 0;
 
   constructor(
     private readonly context: AudioContext,
     options: StreamingPcmPlayerOptions = {},
   ) {
-    this.lead = options.leadSeconds ?? 0.08;
+    this.lead = options.leadSeconds ?? 0.12;
+    this.leadStep = options.leadStepSeconds ?? 0.04;
+    this.maxLead = options.maxLeadSeconds ?? 0.3;
+    this.underrunGap = options.underrunGapSeconds ?? 1;
     this.rate = options.rate ?? CALL_OUT_RATE;
   }
 
@@ -116,16 +158,45 @@ export class StreamingPcmPlayer {
     return this.scheduled.size > 0;
   }
 
+  /** Seconds of audio scheduled ahead of now. */
+  bufferedSecs(): number {
+    return Math.max(0, this.nextTime - this.context.currentTime);
+  }
+
+  stats(): StreamingPcmPlayerStats {
+    const ctx = this.context as AudioContext & { outputLatency?: number };
+    return {
+      underruns: this.underruns,
+      underrun_secs: this.underrunSecs,
+      context_rate: ctx.sampleRate,
+      base_latency: typeof ctx.baseLatency === 'number' ? ctx.baseLatency : null,
+      output_latency: typeof ctx.outputLatency === 'number' ? ctx.outputLatency : null,
+      lead_secs: this.lead,
+    };
+  }
+
   enqueue(pcm16: ArrayBuffer): void {
     const samples = pcm16BytesToFloat32(pcm16);
     if (samples.length === 0) return;
+    const now = this.context.currentTime;
+    const contiguous = this.nextTime > now;
+    if (!contiguous) {
+      const gap = this.nextTime > 0 ? now - this.nextTime : Infinity;
+      if (gap < this.underrunGap) {
+        // Late: the scheduled audio ran out before this message came.
+        this.underruns += 1;
+        this.lead = Math.min(this.maxLead, this.lead + this.leadStep);
+        this.underrunSecs += gap + this.lead;
+      }
+      const fade = Math.min(FADE_SAMPLES, samples.length);
+      for (let i = 0; i < fade; i += 1) samples[i] = samples[i]! * ((i + 1) / (fade + 1));
+    }
     const buffer = this.context.createBuffer(1, samples.length, this.rate);
     buffer.getChannelData(0).set(samples);
     const node = this.context.createBufferSource();
     node.buffer = buffer;
     node.connect(this.context.destination);
-    const now = this.context.currentTime;
-    const at = this.nextTime > now ? this.nextTime : now + this.lead;
+    const at = contiguous ? this.nextTime : now + this.lead;
     node.onended = () => this.scheduled.delete(node);
     this.scheduled.add(node);
     node.start(at);

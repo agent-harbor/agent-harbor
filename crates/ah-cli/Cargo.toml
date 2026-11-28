@@ -98,6 +98,9 @@ nix = { workspace = true, features = [
   "fs",
   "ioctl",
   "net",
+  # `unshare` in the session-subset fixtures that
+  # `tests/wa3b_session_subsets_per_provider_e2e.rs` shares.
+  "sched",
   "socket",
   "term",
   "uio",
@@ -568,6 +571,10 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+# WA3b: `ah agent workspace finish-subset` carries out a session subset's
+# finishing plan inside its branch (`ah_session_subset::finish_subset`).
+ah-session-subset = { workspace = true }
+ah-unix-image = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }
@@ -620,6 +627,9 @@ ah-vault-crypto = { workspace = true }
 # M4 `ah credentials sync` pushes/pulls vault objects through the platform
 # blind relay using the bearer token `ah login` stored.
 ah-vault-sync-client = { workspace = true }
+# VAM-M1: `ah vcs-activity show|status` render the VCS activity metrics
+# consumer's last report, and the daemon applies `[vcs-activity-metrics]`.
+ah-vcs-activity = { workspace = true }
 ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
@@ -799,6 +809,9 @@ ah-account-limits = { workspace = true, features = ["test-support"] }
 # Credential-Automation M17: `credential_enrollment_m17` signs an assertion
 # with the passkey `ah credentials enroll` sealed, for the mock RP to verify.
 ah-authenticator = { workspace = true }
+# WA3b (`tests/finish_subset.rs`): a real cache artifact, produced and
+# exported by the shipped backend, for the finishing helper to import.
+ah-cache-algebra = { workspace = true }
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.

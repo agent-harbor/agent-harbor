@@ -18,7 +18,11 @@
 //!
 //! - `history_words` (always): `title`, `body` and `parts` (the identifier
 //!   parts, empty without `identifier-parts`) under `porter unicode61
-//!   remove_diacritics 2`: stemmed words, phrases and short words;
+//!   remove_diacritics 2`: stemmed words, phrases and short words. A segment
+//!   has one row here per text class its turns hold
+//!   ([`super::segments::render_segment_words`]), rowid `seg * 4 + class`,
+//!   so a search ranks from which classes hold the query
+//!   ([`super::fts_lookup`]);
 //! - `history_subs` (`full-trigrams`): `title` and `body` under `trigram`:
 //!   substrings anywhere;
 //! - `history_vocab` and `history_vocab_subs` (`vocabulary-trigrams`): the
@@ -49,9 +53,11 @@ use sqlx::{AnyConnection, Row as _};
 
 use super::query::fts_string;
 use super::segments::{
-    HistoryIndexFeatures, MAX_VOCABULARY_EXPANSION, SegmentRange, SegmentText, WordProbe,
-    render_segment, suggestions_for, trigrams, vocabulary_words,
+    HistoryIndexFeatures, MAX_VOCABULARY_EXPANSION, SegmentRange, SegmentText, TextClass,
+    WORD_ROW_SEGMENT, WordProbe, render_segment, render_segment_words, suggestions_for, trigrams,
+    vocabulary_words, word_rowid,
 };
+use crate::chat_history::session_index::IndexedTurnKind;
 use crate::chat_history::{ChatHistoryResult, ChatTurn};
 
 /// The source of a coding session's segments.
@@ -175,20 +181,25 @@ pub(crate) async fn segment_rows(
         .collect()
 }
 
-/// Insert `text` into the FTS5 tables of `features` under rowid `seg`.
+/// Insert the segment `seg` into the FTS5 tables of `features`: `words`
+/// (its text per class) into the word table, `text` (its whole text) into
+/// the full-trigram table.
 async fn index_text(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
     seg: i64,
     text: &SegmentText,
+    words: &[(TextClass, SegmentText)],
 ) -> ChatHistoryResult<()> {
-    sqlx::query("INSERT INTO history_words (rowid, title, body, parts) VALUES (?, ?, ?, ?)")
-        .bind(seg)
-        .bind(&text.title)
-        .bind(&text.body)
-        .bind(&text.parts)
-        .execute(&mut *conn)
-        .await?;
+    for (class, row) in words {
+        sqlx::query("INSERT INTO history_words (rowid, title, body, parts) VALUES (?, ?, ?, ?)")
+            .bind(word_rowid(seg, *class))
+            .bind(&row.title)
+            .bind(&row.body)
+            .bind(&row.parts)
+            .execute(&mut *conn)
+            .await?;
+    }
     if features.full_trigrams {
         sqlx::query("INSERT INTO history_subs (rowid, title, body) VALUES (?, ?, ?)")
             .bind(seg)
@@ -200,25 +211,28 @@ async fn index_text(
     Ok(())
 }
 
-/// Remove `text`, indexed under rowid `seg`, from the FTS5 tables of
-/// `features` (FTS5's `delete` command,
-/// <https://sqlite.org/fts5.html#the_delete_command>).
+/// Remove the segment `seg`, indexed with `text` and `words`
+/// ([`index_text`]), from the FTS5 tables of `features` (FTS5's `delete`
+/// command, <https://sqlite.org/fts5.html#the_delete_command>).
 async fn unindex_text(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
     seg: i64,
     text: &SegmentText,
+    words: &[(TextClass, SegmentText)],
 ) -> ChatHistoryResult<()> {
-    sqlx::query(
-        "INSERT INTO history_words (history_words, rowid, title, body, parts) \
-         VALUES ('delete', ?, ?, ?, ?)",
-    )
-    .bind(seg)
-    .bind(&text.title)
-    .bind(&text.body)
-    .bind(&text.parts)
-    .execute(&mut *conn)
-    .await?;
+    for (class, row) in words {
+        sqlx::query(
+            "INSERT INTO history_words (history_words, rowid, title, body, parts) \
+             VALUES ('delete', ?, ?, ?, ?)",
+        )
+        .bind(word_rowid(seg, *class))
+        .bind(&row.title)
+        .bind(&row.body)
+        .bind(&row.parts)
+        .execute(&mut *conn)
+        .await?;
+    }
     if features.full_trigrams {
         sqlx::query(
             "INSERT INTO history_subs (history_subs, rowid, title, body) \
@@ -234,8 +248,9 @@ async fn unindex_text(
 }
 
 /// Index the segments `ranges` of the record `session_id` (tenant `org_id`,
-/// `source`) with `title` and `turns`, the payload stored with it. A range
-/// already indexed is left as it is. Returns how many segments were added.
+/// `source`) with `title`, `turns` and their `kinds`, the payload stored
+/// with it. A range already indexed is left as it is. Returns how many
+/// segments were added.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_segments(
     conn: &mut AnyConnection,
@@ -245,6 +260,7 @@ pub(crate) async fn insert_segments(
     source: &str,
     title: &str,
     turns: &[ChatTurn],
+    kinds: &[IndexedTurnKind],
     ranges: &[SegmentRange],
 ) -> ChatHistoryResult<usize> {
     let mut added = 0usize;
@@ -272,7 +288,8 @@ pub(crate) async fn insert_segments(
                 .await?
                 .try_get("seg")?;
         let text = render_segment(title, turns, *range, features);
-        index_text(conn, features, seg, &text).await?;
+        let words = render_segment_words(title, turns, kinds, *range, features);
+        index_text(conn, features, seg, &text, &words).await?;
         if features.vocabulary_trigrams {
             vocabulary_words(&text.title, &mut vocabulary);
             vocabulary_words(&text.body, &mut vocabulary);
@@ -286,14 +303,16 @@ pub(crate) async fn insert_segments(
 }
 
 /// Remove the segments of `session_id` whose range `remove` selects, at most
-/// `limit` of them, rendering their values from `title` and `turns`, the
-/// payload stored with them. Returns how many were removed.
+/// `limit` of them, rendering their values from `title`, `turns` and their
+/// `kinds`, the payload stored with them. Returns how many were removed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn delete_segments(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
     session_id: &str,
     title: &str,
     turns: &[ChatTurn],
+    kinds: &[IndexedTurnKind],
     remove: impl Fn(SegmentRange) -> bool,
     limit: usize,
 ) -> ChatHistoryResult<usize> {
@@ -306,7 +325,8 @@ pub(crate) async fn delete_segments(
             continue;
         }
         let text = render_segment(title, turns, range, features);
-        unindex_text(conn, features, seg, &text).await?;
+        let words = render_segment_words(title, turns, kinds, range, features);
+        unindex_text(conn, features, seg, &text, &words).await?;
         sqlx::query("DELETE FROM history_segments WHERE seg = ?")
             .bind(seg)
             .execute(&mut *conn)
@@ -385,28 +405,15 @@ pub(crate) async fn reset_vocabulary_mirror(conn: &mut AnyConnection) -> ChatHis
     Ok(())
 }
 
-/// The ids of the records of `org_id` and `source` with a segment of
-/// `table` matching `expression`.
-async fn sessions_matching(
-    conn: &mut AnyConnection,
-    table: &str,
-    org_id: &str,
-    source: &str,
-    expression: &str,
-) -> ChatHistoryResult<BTreeSet<String>> {
-    let rows = sqlx::query(&format!(
-        "SELECT DISTINCT s.session_id AS session_id FROM history_segments s \
-         WHERE s.org_id = ? AND s.source = ? \
-           AND s.seg IN (SELECT rowid FROM {table} WHERE {table} MATCH ?)"
-    ))
-    .bind(org_id)
-    .bind(source)
-    .bind(expression)
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.iter()
-        .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
-        .collect()
+/// The segment of a row of `table`, as SQL over its `rowid`: the word table
+/// keeps a row per class of a segment ([`WORD_ROW_SEGMENT`]), the others one
+/// row per segment.
+fn row_segment(table: &str) -> &'static str {
+    if table == "history_words" {
+        WORD_ROW_SEGMENT
+    } else {
+        "rowid"
+    }
 }
 
 /// The vocabulary terms of `org_id` that hold `word` as a substring, at most
@@ -431,60 +438,38 @@ async fn vocabulary_expansion(
         .collect()
 }
 
-/// The records of `org_id` and `source` that `probe` finds, as the shared
-/// lookup rule decides (`super::segments`):
-///
-/// - with `full-trigrams`, a word of three or more characters is a
-///   substring of a segment's title or body (`history_subs`); with
-///   `identifier-parts`, its identifier phrase in the word table finds it
-///   too;
-/// - otherwise the word is a (stemmed) word or phrase of the word table, its
-///   identifier phrase as well, and with `vocabulary-trigrams` every
-///   vocabulary term that holds it.
-pub(crate) async fn probe_sessions(
-    conn: &mut AnyConnection,
-    features: HistoryIndexFeatures,
-    org_id: &str,
-    source: &str,
-    probe: &WordProbe,
-) -> ChatHistoryResult<BTreeSet<String>> {
-    let mut alternatives: Vec<String> = Vec::new();
-    let mut found = BTreeSet::new();
-    if features.full_trigrams && probe.has_trigrams() {
-        found.extend(
-            sessions_matching(
-                conn,
-                "history_subs",
-                org_id,
-                source,
-                &fts_string(&probe.word),
-            )
-            .await?,
-        );
-    } else {
-        alternatives.push(fts_string(&probe.word));
-        if features.vocabulary_trigrams && probe.has_trigrams() && probe.word_runs().len() == 1 {
-            for term in vocabulary_expansion(conn, org_id, &probe.word).await? {
-                alternatives.push(fts_string(&term));
-            }
-        }
-    }
+/// The word-index alternatives of `probe` (`expansion` being its vocabulary
+/// terms where the lookup rule expands it): the word, each expansion term
+/// and its identifier phrase, as an FTS5 `OR` expression. What decides which
+/// text classes hold the word when a search ranks
+/// ([`super::fts_lookup::ProbeRows`]).
+pub(crate) fn word_alternatives(probe: &WordProbe, expansion: &[String]) -> String {
+    let mut alternatives = vec![fts_string(&probe.word)];
+    alternatives.extend(expansion.iter().map(|term| fts_string(term)));
     if let Some(phrase) = &probe.part_phrase {
         alternatives.push(fts_string(phrase));
     }
-    if !alternatives.is_empty() {
-        found.extend(
-            sessions_matching(
-                conn,
-                "history_words",
-                org_id,
-                source,
-                &alternatives.join(" OR "),
-            )
-            .await?,
-        );
+    alternatives.join(" OR ")
+}
+
+/// The vocabulary expansion `probe` gets under the lookup rule of
+/// `features` (none unless the store has `vocabulary-trigrams` and not
+/// `full-trigrams`, for a word of one run with a trigram).
+pub(crate) async fn probe_expansion(
+    conn: &mut AnyConnection,
+    features: HistoryIndexFeatures,
+    org_id: &str,
+    probe: &WordProbe,
+) -> ChatHistoryResult<Vec<String>> {
+    if features.vocabulary_trigrams
+        && !features.full_trigrams
+        && probe.has_trigrams()
+        && probe.word_runs().len() == 1
+    {
+        vocabulary_expansion(conn, org_id, &probe.word).await
+    } else {
+        Ok(Vec::new())
     }
-    Ok(found)
 }
 
 /// Did-you-mean suggestions for `word` from the vocabulary of `org_id`: the
@@ -550,11 +535,11 @@ pub(crate) async fn word_sessions(
     conn: &mut AnyConnection,
     word: &str,
 ) -> ChatHistoryResult<BTreeSet<String>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT DISTINCT session_id FROM history_segments \
          WHERE source IN ('session-history', 'llm-chat-history') \
-           AND seg IN (SELECT rowid FROM history_words WHERE history_words MATCH ?)",
-    )
+           AND seg IN (SELECT {WORD_ROW_SEGMENT} FROM history_words WHERE history_words MATCH ?)"
+    ))
     .bind(fts_string(word))
     .fetch_all(&mut *conn)
     .await?;
@@ -872,6 +857,7 @@ async fn reindex_record_batch(
             record_source(kind.as_deref()),
             &payload.title,
             &payload.turns,
+            &crate::chat_history::session_index::payload_turn_kinds(&payload),
             &super::segments::all_ranges(&payload.turns),
         )
         .await? as u64;
@@ -968,7 +954,8 @@ pub(crate) async fn index_conversation(
             .await?
             .try_get("seg")?;
     let text = super::segments::render_text(title, body, features);
-    index_text(conn, features, seg, &text).await?;
+    let words = [(TextClass::Authored, text.clone())];
+    index_text(conn, features, seg, &text, &words).await?;
     if features.vocabulary_trigrams {
         let mut vocabulary = BTreeSet::new();
         vocabulary_words(&text.title, &mut vocabulary);
@@ -992,7 +979,8 @@ pub(crate) async fn drop_conversation(
     let key = conversation_key(id);
     for (seg, _) in segment_rows(conn, &key).await? {
         let text = super::segments::render_text(title, body, features);
-        unindex_text(conn, features, seg, &text).await?;
+        let words = [(TextClass::Authored, text.clone())];
+        unindex_text(conn, features, seg, &text, &words).await?;
         sqlx::query("DELETE FROM history_segments WHERE seg = ?")
             .bind(seg)
             .execute(&mut *conn)
@@ -1021,7 +1009,8 @@ pub(crate) async fn conversation_candidates(
     for (table, expression) in lookups {
         let sql = format!(
             "SELECT session_id FROM history_segments WHERE source IN ({placeholders}) \
-               AND seg IN (SELECT rowid FROM {table} WHERE {table} MATCH ?)"
+               AND seg IN (SELECT {} FROM {table} WHERE {table} MATCH ?)",
+            row_segment(table)
         );
         let mut query = sqlx::query(&sql);
         for source in sources {
@@ -1078,6 +1067,7 @@ pub(crate) async fn drop_record_segments(
         session_id,
         &payload.title,
         &payload.turns,
+        &crate::chat_history::session_index::payload_turn_kinds(&payload),
         |_| true,
         usize::MAX,
     )
@@ -1107,6 +1097,7 @@ pub(crate) async fn index_record(
         record_source(kind.as_deref()),
         &payload.title,
         &payload.turns,
+        &crate::chat_history::session_index::payload_turn_kinds(payload),
         &super::segments::all_ranges(&payload.turns),
     )
     .await?;

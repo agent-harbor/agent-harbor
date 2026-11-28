@@ -147,6 +147,9 @@ pub struct RecordingSummaryMaintainer {
     /// cache-expiry notifier and the evaluation scheduler re-read the inbox
     /// when a recording parks or releases a session.
     wait_changed: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The roster of active sessions (HHP-M3, [`crate::roster`]): told of
+    /// every summary row after its transaction commits.
+    roster: Option<Arc<crate::active_session::ActiveSessions>>,
     /// Told when [`Self::folding`] empties, for [`Self::settle`].
     settled: tokio::sync::Notify,
     /// How many transactions wrote fold rows ([`Self::fold_commits`]).
@@ -457,6 +460,7 @@ pub fn start(state: &AppState) -> bool {
         state.db.pool().clone(),
         registry.recordings_dir().to_path_buf(),
         tokio::runtime::Handle::current(),
+        state.session_store.active_sessions(),
     ));
     maintainer.wake_on_wait_change(state.inbox.change_signal());
     if !registry.set_recording_summaries(Arc::clone(&maintainer)) {
@@ -491,11 +495,13 @@ pub fn start(state: &AppState) -> bool {
 
 impl RecordingSummaryMaintainer {
     /// A maintainer of the summaries in `pool` of the recordings in
-    /// `recordings_dir`, spawning its folds on `runtime`.
+    /// `recordings_dir`, spawning its folds on `runtime`, telling `roster`
+    /// (when given) of every row it commits.
     pub fn new(
         pool: sqlx::AnyPool,
         recordings_dir: PathBuf,
         runtime: tokio::runtime::Handle,
+        roster: Option<Arc<crate::active_session::ActiveSessions>>,
     ) -> Self {
         Self {
             pool,
@@ -510,6 +516,7 @@ impl RecordingSummaryMaintainer {
             #[cfg(test)]
             fail_wait_state: std::sync::atomic::AtomicBool::new(false),
             wait_changed: Mutex::new(None),
+            roster,
             settled: tokio::sync::Notify::new(),
             fold_commits: std::sync::atomic::AtomicU64::new(0),
             rows: Mutex::new(RowQueue::default()),
@@ -884,6 +891,7 @@ impl RecordingSummaryMaintainer {
                 }
                 if gone {
                     RecordingSummaries::delete(&self.pool, session_id).await?;
+                    crate::roster::recording_folded(self.roster.as_ref(), session_id, None);
                     // The row's recording mark numbers the records of a file
                     // that is gone: a file created again for the session is
                     // numbered from its start, and the mark would skip its
@@ -967,6 +975,8 @@ impl RecordingSummaryMaintainer {
     /// Write `batch` in one transaction, under `row_writes`, and tell each
     /// row's fold its outcome.
     async fn write_rows(&self, batch: Vec<QueuedRow>, row_writes: tokio::sync::MutexGuard<'_, ()>) {
+        let held = std::time::Instant::now();
+        let mut committed: Option<(usize, std::time::Duration)> = None;
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut rows = Vec::with_capacity(batch.len());
         for queued in batch {
@@ -981,6 +991,13 @@ impl RecordingSummaryMaintainer {
                 // Deleted while it was read ([`forget`]).
                 let deleted = RecordingSummaries::delete(&self.pool, &queued.session_id)
                     .await
+                    .inspect(|_| {
+                        crate::roster::recording_folded(
+                            self.roster.as_ref(),
+                            &queued.session_id,
+                            None,
+                        );
+                    })
                     .map(|_| RowWritten::Written {
                         rebuild_delivered: false,
                     })
@@ -991,7 +1008,10 @@ impl RecordingSummaryMaintainer {
             }
         }
         if !rows.is_empty() {
-            match self.commit_rows(&rows).await {
+            let transaction = std::time::Instant::now();
+            let result = self.commit_rows(&rows).await;
+            committed = Some((rows.len(), transaction.elapsed()));
+            match result {
                 Ok(written) => {
                     if written.iter().any(|row| {
                         matches!(
@@ -1044,6 +1064,9 @@ impl RecordingSummaryMaintainer {
             }
         }
         drop(row_writes);
+        if let Some((rows, transaction)) = committed {
+            ah_hub_metrics::record_fold_commit(rows, transaction, held.elapsed());
+        }
         for (done, outcome) in outcomes {
             // A fold that is gone (its runtime shut down) needs no answer.
             let _ = done.send(outcome);
@@ -1145,9 +1168,16 @@ impl RecordingSummaryMaintainer {
         rebuild_delivered: bool,
     ) -> anyhow::Result<RowWritten> {
         if self.truncations(&queued.session_id) == queued.truncations {
+            // Committed: the roster's copy follows.
+            crate::roster::recording_folded(
+                self.roster.as_ref(),
+                &queued.session_id,
+                Some(&*queued.row),
+            );
             return Ok(RowWritten::Written { rebuild_delivered });
         }
         RecordingSummaries::delete(&self.pool, &queued.session_id).await?;
+        crate::roster::recording_folded(self.roster.as_ref(), &queued.session_id, None);
         // The wait-state row too: it may hold the old recording's events; the
         // fold made again builds it from the new recording's start.
         crate::wait_state::delete(&self.pool, &queued.session_id).await?;
@@ -1806,7 +1836,7 @@ fn position_of(row: &RecordingSummaryRecord) -> Option<TailPosition> {
 /// The summary the session list shows of a listable row
 /// ([`RecordingSummaryRecord::is_listable`]): its fold, counting the agent
 /// events of every kind, as decoding the whole recording does.
-fn listed_summary_of(row: &RecordingSummaryRecord) -> Option<LegacySessionEventSummary> {
+pub(crate) fn listed_summary_of(row: &RecordingSummaryRecord) -> Option<LegacySessionEventSummary> {
     // A row of an older `FOLD_VERSION` is listed as it is until the backfill
     // refolds it; dropping it would make recording-only sessions vanish from
     // the list for the minutes that takes.
@@ -1942,11 +1972,12 @@ pub(crate) async fn forget(state: &AppState, session_id: &str) {
         }
         RecordingSummaries::delete(&maintainer.pool, session_id).await
     };
-    if let Err(error) = removed {
-        warn!(
+    match removed {
+        Ok(()) => crate::roster::recording_folded(maintainer.roster.as_ref(), session_id, None),
+        Err(error) => warn!(
             session_id = %session_id,
             "removing a deleted session's recording summary failed: {error:#}"
-        );
+        ),
     }
     maintainer.notify(session_id);
 }
@@ -2191,6 +2222,7 @@ mod tests {
             db.pool().clone(),
             dir.to_path_buf(),
             tokio::runtime::Handle::current(),
+            None,
         ));
         let registry = ahr_events::AhrEventWriterRegistry::new(
             dir.to_path_buf(),
@@ -2365,6 +2397,7 @@ mod tests {
             db.pool().clone(),
             tmp.path().to_path_buf(),
             tokio::runtime::Handle::current(),
+            None,
         ));
         let registry = ahr_events::AhrEventWriterRegistry::new(
             tmp.path().to_path_buf(),
@@ -2846,6 +2879,7 @@ mod tests {
             db.pool().clone(),
             tmp.path().to_path_buf(),
             handle,
+            None,
         ));
         maintainer.notify("lost");
         shutdown_tx.send(()).expect("shut down");

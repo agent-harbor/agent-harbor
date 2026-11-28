@@ -27,6 +27,7 @@ test-daemon-primary-switch = []
 # Live-Upgrades LU-M2: the activation store's current build decides which daemon
 # a client may replace and which build a daemon is spawned from.
 ah-activation-store = { workspace = true }
+ah-agent-activity = { workspace = true }
 ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
@@ -96,6 +97,10 @@ ah-badge-attribution = { workspace = true }
 # stand-in enrollment connection) and bridge a real recorder session socket over
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
+# FM25 S3b: `tests/direct_upstream_m20.rs` runs a hub's and a daemon's
+# evaluation schedulers over a scripted Manager LLM
+# (`ah_manager_agent::decision::ScriptedManagerLlm`).
+ah-manager-agent = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-process-output = { workspace = true }
 # Badge M6 (D6): the same test's fetcher (see ah-badge-attribution above).
@@ -126,6 +131,14 @@ reqwest = { workspace = true }
 rustls = { workspace = true, features = ["std", "tls12", "aws-lc-rs"] }
 serde_json = { workspace = true }
 serial_test = "3"
+# RA-M1a: `recorder::tests::the_daemon_database_keeps_full_sync_and_checkpoints_off_path`
+# reads the daemon database's pragmas through the handle the aggregator writes
+# through. The same feature set as ah-rest-server's dev dependency.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "any",
+] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "rt-multi-thread",

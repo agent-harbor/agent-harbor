@@ -1,0 +1,222 @@
+#+TITLE: Inference Node Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @voice-mgr
+  :next_steps: IN0 lands the approved specs; then IN1 and IN2 in parallel on nixos-ci-bare-003, CPU only
+  :last_updated: 2026-11-27
+  :current_milestone: IN0
+  :executive_summary: The GPU servers' LLM and voice services become the product's inference node: pinned engines and weights, model management, one manifest and health API, a GPU plan, CPU weights and a key, shipped as a NixOS module and Docker images built from shared recipes, and the workload that AgentHarborOS's privacy-preserving inference builds on.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Agent Harbor ships an inference node, and the fleet's GPU servers run it in place of mcl.llm-serve and the hand-made voice containers, with no consumer reconfigured.
+  :related_specs: [[file:../specs/Inference-Node.md][Inference-Node.md]] (IN-AREQs), [[file:../specs/Voice-Backend-System.md][Voice-Backend-System.md]], [[file:../specs/Voice-Channel.md][Voice-Channel.md]], [[file:../specs/Packaging.md][Packaging.md]], [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]]; platform specs/AgentHarborOS.milestones.org M8 (proposed)
+  :END:
+
+  The specs define the behaviour; this file only plans the work.
+
+** The operator's direction (2026-11-27), verbatim where quoted
+
+   1. "using docker to quickly set up an agent harbor hub, an agent harbor
+      proxy or an agent harbor inference node is a fine use case ... The
+      agent harbor inference node is something that doesn't exist today, but
+      we need to build one for the documented purposes of AgentHarborOS. I
+      think our inference stack on the GPU servers is the starting point."
+   2. Q1: "(b), but what discovery would discover can also be pre-configured
+      in configuration" (IN-AREQ4, IN-AREQ5).
+   3. Q2: "Composition, but we may also have features for managing model
+      downloads and the like" (IN-AREQ1, IN-AREQ3).
+   4. Q3: "Privacy-preserving inference is part of my vision for
+      AgentHarborOS. This should be added to the specs and it needs to be
+      tracked somewhere in the implementation milestones" (platform, M8,
+      proposed; IN10 here).
+   5. Q4: the images are built from the recipes that build AgentHarborOS;
+      one image versus several is decided from the measured overlap,
+      together with BPP (IN-AREQ10, IN3).
+   6. Question 2 (2026-11-27): Q5-Q8 (a) and Q10 (a) accepted; the spec text
+      approved as written. IN7 still needs m3's =:8080= back, or the
+      operator's OK for the minute: ask then.
+
+** Executor table
+
+   | Host              | Queue                  | Workspace                                                            |
+   |-------------------+------------------------+----------------------------------------------------------------------|
+   | nixos-ci-bare-003 | IN0, IN1, IN2, IN3     | =~/ah/fixes/inference-node= (agent-harbor)                            |
+   | gpu-server-002    | IN3 smoke, IN4-IN6     | windows under voice-mgr's =gpu2-lock=; changes only through infra PRs |
+   | gpu-server-001    | IN7, IN8               | a window under =gpu1-lock=, announced; changes only through infra PRs |
+
+** External steps, named in advance
+
+   - Infra pull requests to =live= for IN4, IN5 and IN7, merged as merge
+     commits when green; the deploys are announced to the operator first.
+   - IN7 needs a working fallback for =:8080= (m3) or the operator's
+     acceptance of about one minute without a local LLM.
+   - BPP's image conventions (registry, tags, signing) for IN3.
+   - infra#2492 (the talker from a pinned revision) lands before IN5.
+   - The platform text (AgentHarborOS privacy-preserving inference, M8, and the
+     commercial position that replaces "never resell inference") lands in the
+     platform repository through its own process (operator, 2026-11-27, Q9).
+
+* Milestones
+
+** IN0: The operator approves Inference-Node.md and the amendments
+   :PROPERTIES:
+   :status: in-progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] specs/Inference-Node.md, the Voice-Backend-System.md amendments and
+          this plan, approved by name (Zahary Karadjov, 2026-11-27, question 2)
+          and landed on =agents=.
+    - [ ] The Packaging.md input handed to BPP; the AgentHarborOS text handed
+          to the operator for the platform repository.
+
+** IN1: The node runs the LLM, STT, TTS and talker from pinned engines, tested on CPU
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =crates/ah-inference-node=: supervisor, =/v1/node=, =/health=,
+          =/v1/node/load=, key check, GPU plan (IN-AREQ1, 4, 6, 7, 9).
+    - [ ] Model manager and catalog (IN-AREQ2, IN-AREQ3).
+    - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history.
+    - [ ] NixOS module with per-engine CPU weight and nice (IN-AREQ8).
+
+*** Verification
+    - Integration tests with tiny models on CPU (a tiny GGUF, whisper-tiny,
+      Kokoro on CPU, the talker's protocol fixtures); the model-manager tests
+      against a local HTTP fixture source; a NixOS VM test for cgroup weights.
+
+** IN2: ah-voice reaches remote STT, TTS and talker servers by URL
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =openai-audio-http= ASR and TTS backends and a =realtime-ws=
+          dialogue backend, configured by URL, with manifest fields as
+          configuration and discovery filling the rest (IN-AREQ5).
+    - [ ] =llm-api-proxy= reads =/v1/node= when present (optional).
+
+*** Verification
+    - Tests against the node of IN1 and against a server with no discovery
+      endpoint; read-only requests with fixture audio to today's gpu-server-002
+      endpoints, with voice-mgr's agreement.
+
+** IN3: The images exist in the shared image design, and run on a spare GPU next to the live services
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN1
+   :complexity: large
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] The =inference-node= image variants (=cpu=, =llm=, =voice=, =all=) through
+          BPP's =mkServerImage=, from the module's derivations (IN-AREQ10): the
+          runtime-only closure test, =maxLayers= 120 with cuBLAS, cuDNN and PyTorch
+          in their own layers, variant-suffixed tags, amd64 only for GPU variants.
+    - [ ] The NVIDIA licence check (Attachment A and the cuDNN supplement per file,
+          the stand-alone question, PyTorch's =nvidia-*= wheels, notices and SBOM),
+          approved by the operator; until then GPU variants are built and tested but
+          not pushed publicly.
+    - [ ] A smoke run on gpu-server-002 GPU 1 on spare ports under =gpu2-lock=,
+          recording model-load time for IN4's and IN5's windows.
+
+** IN4: gpu-server-002's STT and TTS run on the node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN3
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] Infra PR: the module on 002, STT and TTS on GPU 1, ports 8771 and
+          8772. Old containers stopped, not removed.
+    - [ ] Down: STT and TTS for the model-load time measured in IN3 (minutes).
+          Revert: stop the node's units, =docker start voice-stt voice-tts=,
+          revert the PR.
+
+** IN5: gpu-server-002's talker runs on the node
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN4
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] Infra PR: the talker on GPU 0, port 8770; replaces #2492's unit.
+    - [ ] Down: the talker for its load time. Revert: =docker start voice-talker=,
+          revert the PR.
+
+** IN6: gpu-server-002 soaked for 48 hours, old containers retired
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN5
+   :complexity: small
+   :END:
+
+*** Verification
+    - One VUC latency bench (first audio, stalls) and one STT/TTS check,
+      compared with the recorded baselines; then =voice-containers.service=
+      and the old containers are removed.
+
+** IN7: gpu-server-001's :8080 runs on the node, unchanged for its users
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN6
+   :complexity: small
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] Infra PR: the same GGUF (pinned by the sha256 of the file on disk),
+          alias =local-default=, 256K x 8, ub/b 512, q8 K/V, layer split 1,1,
+          the same llama.cpp build; =mcl.llm-serve= disabled on 001.
+    - [ ] Down: =:8080= for about one minute (62 s load). Revert: revert the PR.
+
+** IN8: gpu-server-001 soaked for 48 hours, mcl.llm-serve retired on 001
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN7
+   :complexity: small
+   :END:
+
+*** Verification
+    - Decode tok/s and R4's bench match their baselines.
+
+** IN9: Nodes enroll with the hub and advertise their manifest
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN8
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] IN-AREQ11: enrollment under Executor-Enrollment's device identity;
+          the hub lists the node's capabilities; clients may resolve the node
+          through the hub.
+
+** IN10: The node's engines and catalog are the AgentHarborOS inference workload
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: IN1
+   :blocked_by: AgentHarborOS M1 (attested image); reprobuild recipes for the engines (reprobuild-pm Reprobuild-LLM-Server-Packages M9)
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The engines and catalog built from reprobuild recipes, and a ReproOS
+          service profile that AgentHarborOS M8 composes. The attested tiers
+          are AgentHarborOS M8's, not this plan's.

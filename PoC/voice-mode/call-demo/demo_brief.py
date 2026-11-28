@@ -30,7 +30,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "brief"))
 
-from template import Brief, ExpectedQuestion, Option, Question, WhyNow, render  # noqa: E402
+import plain as plain_layer  # noqa: E402
+from template import Brief, ExpectedQuestion, Option, Question, WhyNow  # noqa: E402
 
 KINDS = ("urgent", "call_request")
 
@@ -167,6 +168,58 @@ FACTS: dict[str, list[tuple[str, str]]] = {
     ],
 }
 
+# The brief in plain words (../brief/plain.py), what the talker speaks from
+# first (the operator's verdict after window 2, 2026-11-26: why the decision
+# matters and what it consists of, not PR numbers). Hand-written, as the
+# rest of the brief; plain.validate() checks it names no identifier.
+PLAIN = plain_layer.Plain(
+    situation=("The change that updates the voice server, so it can run the study's last test, has been stuck "
+               "in the shared test queue for about a day and a half. Nothing in it has failed: it is waiting its "
+               "turn, a few hours before each stage."),
+    why_it_matters=("Two things you care about wait on it: the last test of the voice-nudging study, and the "
+                    "test runs of this very call demo. Every extra half day in the queue holds both."),
+    options=[
+        plain_layer.PlainOption("A", "Keep waiting. The update goes in the way you approved, through the "
+                                     "server's checked configuration, but it could take another day."),
+        plain_layer.PlainOption("B", "Someone installs the update on the voice server by hand today, so the "
+                                     "study can go on now, and the queued change catches the record up when "
+                                     "it lands. Faster, but for a while the server is not what its "
+                                     "configuration says."),
+        plain_layer.PlainOption("C", "Drop that last test from the study. Nothing waits any more, but the "
+                                     "study loses one of its comparisons."),
+    ],
+    recommendation=("Keep waiting: you approved going through the checked configuration, and nothing is "
+                    "wrong with the change, the delay is only the queue."),
+)
+
+# The same plain words in Bulgarian, for the Bulgarian cascades (the
+# operator, 2026-11-26: Bulgarian briefs or plain words). A translation of
+# PLAIN, hand-written like it; plain.validate() checks that it, too, names no
+# identifier (tests/test_demo_brief.py).
+PLAIN_BG = plain_layer.Plain(
+    situation=("Промяната, която обновява гласовия сървър, за да може той да пусне последния тест от "
+               "проучването, стои в общата опашка за тестове от около ден и половина. Нищо в нея не се е "
+               "провалило: тя чака реда си, по няколко часа преди всеки етап."),
+    why_it_matters=("От нея зависят две неща, които са важни за теб: последният тест от проучването на гласовите "
+                    "подсказки и тестовите разговори на това демо. Всеки следващ половин ден в опашката "
+                    "задържа и двете."),
+    options=[
+        plain_layer.PlainOption("A", "Чакаме. Обновяването минава по пътя, който ти одобри, през проверената "
+                                     "конфигурация на сървъра, но може да отнеме още един ден."),
+        plain_layer.PlainOption("B", "Някой инсталира обновяването на гласовия сървър на ръка още днес, за да "
+                                     "продължи проучването веднага, а промяната от опашката догонва записа, "
+                                     "когато влезе. По-бързо е, но известно време сървърът не е такъв, "
+                                     "какъвто казва конфигурацията му."),
+        plain_layer.PlainOption("C", "Махаме последния тест от проучването. Нищо вече не чака, но проучването "
+                                     "губи едно от сравненията си."),
+    ],
+    recommendation=("Да чакаме: ти одобри да минем през проверената конфигурация, а в промяната няма нищо "
+                    "грешно, забавянето е само опашката."),
+)
+
+BG_PLAIN_HEADING = ("С прости думи (говори първо от това, на български; идентификатори давай само ако те "
+                    "попитат; фактите след това са на английски):")
+
 NOT_KNOWN = [
     "Why the self-hosted runner pool is saturated.",
     f"The PR's state after {TIMES['as_of']} on 25 November: when Merge matrices ends, and when it lands.",
@@ -191,8 +244,9 @@ def brief(kind: str) -> Brief:
 
 
 def markdown(kind: str) -> str:
-    """The brief as the thinking assistant's first prompt and the call's context resource."""
-    return render(brief(kind))
+    """The brief as the thinking assistant's first prompt and the call's context resource:
+    the plain words first, then the VUC-C1 template's sections."""
+    return plain_layer.render(brief(kind), PLAIN)
 
 
 def talker_summary(kind: str) -> str:
@@ -212,10 +266,29 @@ def talker_summary(kind: str) -> str:
     parts += [f"Q: {e.question} A: {e.answer}" for e in b.expected_questions]
     parts.append("Facts: " + " ".join(f"{text}." for items in FACTS.values() for text, _ in items))
     parts.append("Not known: " + " ".join(b.not_known))
-    return "\n".join(parts)
+    # The plain words lead (../brief/plain.py); the facts with their identifiers follow, for when the user asks.
+    spoken = plain_layer.plain_text(markdown(kind))
+    return f"{plain_layer.TALKER_PLAIN_HEADING}\n{spoken}\n\n" + "\n".join(parts)
+
+
+def talker_summary_bg(kind: str) -> str:
+    """The summary for a Bulgarian talker: PLAIN_BG first, as the Bulgarian plain words
+    (the question, then what each option means), then talker_summary's English facts,
+    expected questions and Not known, for when the user asks for them. The talker
+    replies in Bulgarian (../conductor/talker_prompts_bg.py)."""
+    b = brief(kind)
+    problems = plain_layer.validate(PLAIN_BG, b)
+    if problems:
+        raise ValueError("PLAIN_BG is not a valid plain layer: " + "; ".join(problems))
+    lines = [BG_PLAIN_HEADING, PLAIN_BG.situation, f"Защо е важно: {PLAIN_BG.why_it_matters}",
+             "Въпросът: как да получи гласовият сървър обновяването си за последния тест?"]
+    lines += [f"Вариант {o.label} означава: {o.meaning}" for o in PLAIN_BG.options]
+    lines.append(f"Препоръка: {PLAIN_BG.recommendation}")
+    english = talker_summary(kind).split("\n\n", 1)[1]  # without the English plain words
+    return "\n".join(lines) + "\n\n" + english
 
 
 if __name__ == "__main__":
     kind = sys.argv[1] if len(sys.argv) > 1 else "urgent"
     what = sys.argv[2] if len(sys.argv) > 2 else "brief"
-    print(talker_summary(kind) if what == "summary" else markdown(kind), end="")
+    print({"summary": talker_summary, "summary-bg": talker_summary_bg}.get(what, markdown)(kind), end="")

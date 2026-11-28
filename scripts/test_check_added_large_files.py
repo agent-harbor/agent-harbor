@@ -20,6 +20,7 @@ import importlib.util
 import io
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -120,6 +121,58 @@ class GeneratedOpenApiTests(HookFixture):
         schema = b"x" * (LIMIT * 2)
         path = self.write(OPENAPI, schema)
         self.assertEqual(self.run_hook([path, path], output=schema), (0, ""))
+        self.assertEqual(self.generator_calls, 1)
+
+
+class LandedSchemaTests(HookFixture):
+    """A schema that is the one a landed branch holds is not regenerated
+    (hub-perf-roster, 2026-11-26: a push that only merged agents compiled the
+    contract crate in a fresh clone, leaving a ~1.6 GB target behind)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        self.git_env = env
+        self.git("init", "-q")
+        self.landed = b"landed" * LIMIT
+        self.write(OPENAPI, self.landed)
+        self.git("add", OPENAPI)
+        self.git("commit", "-q", "--no-verify", "-m", "landed schema")
+        self.git("update-ref", "refs/remotes/origin/agents", "HEAD")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=self.root, env=self.git_env,
+                       check=True, capture_output=True)
+
+    def run_hook_in_repo(self, path: str, output: bytes | None) -> tuple[int, str]:
+        saved = os.environ.copy()
+        os.environ.clear()
+        os.environ.update(self.git_env)
+        os.environ["LIMIT"] = str(LIMIT)
+        try:
+            return self.run_hook([path], output=output)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+    def test_the_schema_agents_holds_is_accepted_without_the_generator(self) -> None:
+        path = str(self.root / OPENAPI)
+        self.assertEqual(self.run_hook_in_repo(path, output=None), (0, ""))
+        self.assertEqual(self.generator_calls, 0)
+
+    def test_a_schema_agents_does_not_hold_is_still_checked_by_the_generator(self) -> None:
+        path = self.write(OPENAPI, self.landed + b"\n")
+        status, output = self.run_hook_in_repo(path, output=self.landed)
+        self.assertEqual(status, 1, output)
+        self.assertEqual(self.generator_calls, 1)
+        self.assertIn("differs from the generator", output)
+
+    def test_without_the_ref_the_generator_decides(self) -> None:
+        self.git("update-ref", "-d", "refs/remotes/origin/agents")
+        path = str(self.root / OPENAPI)
+        self.assertEqual(self.run_hook_in_repo(path, output=self.landed), (0, ""))
         self.assertEqual(self.generator_calls, 1)
 
 

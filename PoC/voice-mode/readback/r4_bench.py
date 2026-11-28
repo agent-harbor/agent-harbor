@@ -8,13 +8,18 @@
     python3 r4_bench.py run --prereg-commit <sha> --export results/<date>-m4-r4-fallback
 
 `dev` sends only development answers, at most 5 calls per prompt revision
-(the prompt's sha256) and at most 3 revisions, counted in a ledger under
-~/vuc-work.noindex/r4/ (VUC_R4_WORK moves it); it refuses a call over budget.
+(the prompt's sha256) and at most 4 revisions (3, and the 4th the operator
+approved on 2026-11-26, R4-1 (a)), counted in a ledger under
+~/vuc-work.noindex/r4b/ (VUC_R4_WORK moves it) together with the first
+three revisions' ledger in ~/vuc-work.noindex/r4/ (read only); it refuses a
+call over budget.
+
+Both modes use fallback.CURRENT, prompt revision 4 (fallback.py).
 
 `run` is the measured run. It refuses (exit 1) unless the gpu-server-001 lock
-(~/vuc-work.noindex/gpu1-lock) is held by track r4, the manifest matches the
-code (corpus, keys, prompt hash), and the pre-registration commit holds that
-same manifest. It sends one unscored warm-up call, then each held-out answer
+(~/vuc-work.noindex/gpu1-lock) is held by track r4b, the revision's manifest
+matches the code (corpus, keys, prompt hash), and the pre-registration
+commit holds that same manifest. It sends one unscored warm-up call, then each held-out answer
 once, in corpus order; checks that R3's parser leaves each unmatched (the
 fallback runs only then); stores the model's raw reply and the call's wall
 time; scores with the pre-registered rules; and writes <stem>.json and
@@ -48,13 +53,15 @@ import r4_corpus as corpus  # noqa: E402
 import vuc_t1_bench as t1  # noqa: E402  (pct: the quantile method every VUC bench reports)
 
 EXPORT_SCHEMA = "voice-poc.vuc-r4.fallback.v1"
-WORK = Path(os.environ.get("VUC_R4_WORK", Path.home() / "vuc-work.noindex/r4"))
+WORK = Path(os.environ.get("VUC_R4_WORK", Path.home() / "vuc-work.noindex/r4b"))
 DEV_LEDGER = WORK / "dev-calls.jsonl"
+# The first three revisions' ledger (VUC-R4's first run): counted, never written.
+PRIOR_DEV_LEDGERS = [Path.home() / "vuc-work.noindex/r4/dev-calls.jsonl"]
 DEV_CALLS_PER_REVISION = 5
-DEV_REVISIONS = 3
+DEV_REVISIONS = 4  # 3 pre-registered, and the 4th approved 2026-11-26 by Zahary Karadjov (R4-1 (a))
 LOCK = Path.home() / "vuc-work.noindex/gpu1-lock"
 LOCK_OWNER = Path.home() / "vuc-work.noindex/gpu1-lock.owner"
-TRACK = "r4"
+TRACK = "r4b"
 HOST = "m4"
 
 
@@ -160,10 +167,14 @@ def load() -> list[float]:
 
 
 def dev_ledger() -> list[dict]:
-    try:
-        return [json.loads(line) for line in DEV_LEDGER.read_text().splitlines() if line.strip()]
-    except OSError:
-        return []
+    """Every development call so far: the prior ledgers' and this one's."""
+    entries = []
+    for path in [*PRIOR_DEV_LEDGERS, DEV_LEDGER]:
+        try:
+            entries += [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        except OSError:
+            continue
+    return entries
 
 
 def dev_budget_problem(ledger: list[dict], prompt_sha: str, wanted: int) -> str | None:
@@ -222,8 +233,10 @@ def markdown(export: dict) -> str:
     s, m = export["summary"], export["meta"]
     lat = s["latency_s"]
     verdict = "PASS" if s["meets_threshold"] else "FAIL"
+    rev = export.get("prompt_revision", "rev3")
+    t = timings_summary(export["rows"])
     lines = [
-        f"# VUC-R4: the model fallback for read-back answers ({export['date']}, {HOST})", "",
+        f"# VUC-R4: the model fallback for read-back answers, prompt {rev} ({export['date']}, {HOST})", "",
         f"**{verdict}** against the pre-registered threshold: {corpus.THRESHOLD_TEXT}.", "",
         f"- Interpreted right: {s['right']} of {s['answers']} ({s['share_right']:.1%}); "
         f"{'met' if s['checks']['right'] else 'NOT met'} (>= 80 %).",
@@ -235,9 +248,13 @@ def markdown(export: dict) -> str:
         f"max {lat['max']:.3f}); {'met' if s['checks']['latency_p90'] else 'NOT met'} (p90 <= 1.5 s).", "",
         "## Setup", "",
         f"- Client: {HOST} ({m['platform']}); model: gpu-server-001's llama.cpp ({m['server'].get('model_path')}, "
-        f"build {m['server'].get('build_info')}), temperature 0, top_p 1, seed 1234, thinking off, JSON schema.",
+        f"build {m['server'].get('build_info')}), temperature 0, top_p 1, seed 1234, thinking off, "
+        f"{'the JSON schema' if rev == 'rev3' else 'a compact-JSON grammar'}.",
         f"- Pre-registration commit {export['prereg_commit']}; corpus sha256 {export['corpus_sha256']}; "
-        f"prompt sha256 {export['prompt_sha256']}.",
+        f"prompt {rev}, sha256 {export['prompt_sha256']}.",
+        f"- Server timings per call (llama.cpp `timings`, medians; min-max): cache_n {t['cache_n']}, "
+        f"prompt_n {t['prompt_n']}, predicted_n {t['predicted_n']}, prompt_ms {t['prompt_ms']}, "
+        f"predicted_ms {t['predicted_ms']}.",
         f"- {HOST} load (1/5/15 min) before, every 10 answers and after: {m['m4_load_1_5_15']}.",
         f"- gpu-server-001: {m.get('gpu1_note', 'not sampled')}.",
         f"- One unscored warm-up call first ({m['warm_up']['kind']}, {m['warm_up']['secs']:.3f} s); then one call per "
@@ -258,9 +275,19 @@ def markdown(export: dict) -> str:
     return "\n".join(lines)
 
 
+def timings_summary(rows: list[dict]) -> dict:
+    """Per timings field: 'median (min-max)' over the rows that report it."""
+    out = {}
+    for k in ("cache_n", "prompt_n", "predicted_n", "prompt_ms", "predicted_ms"):
+        vals = [r["timings"][k] for r in rows if isinstance(r.get("timings"), dict) and k in r["timings"]]
+        out[k] = f"{statistics.median(vals):g} ({min(vals):g}-{max(vals):g})" if vals else "not reported"
+    return out
+
+
 def build_export(rows: list[dict], meta: dict, prereg_commit: str, stem: str) -> dict:
     manifest = corpus.load_manifest()
     return {"schema": EXPORT_SCHEMA, "date": meta["started"][:10], "host": HOST, "stem": stem,
+            "prompt_revision": F.CURRENT, "manifest": corpus.MANIFEST_REPO_PATH,
             "prereg_commit": prereg_commit, "corpus_sha256": manifest["corpus_sha256"],
             "prompt_sha256": manifest["prompt_sha256"], "threshold": corpus.THRESHOLD, "meta": meta,
             "rows": rows, "summary": summarize(rows)}

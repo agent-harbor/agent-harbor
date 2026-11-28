@@ -344,7 +344,7 @@
    Resume-from-AHR, stuck-command and fault-injection vectors.
 
 *** Deliverables
-    - [ ] Stuck-command vector: =tests/agent-matrix/stuck-commands/tests/minimax_code_stuck_commands.rs= (=interactive_stdin= over ACP, strict: no skipped verification)
+    - [X] Stuck-command vector: =tests/agent-matrix/stuck-commands/tests/minimax_code_stuck_commands.rs= (=interactive_stdin=, strict: no skipped verification; a host without =mcode= records a tracked skip). It passes with =mcode= 0.7.6 present; like every agent's cell it runs the shared runner's scenario validation, which does not execute the agent (=tests/agent-matrix/stuck-commands/src/runner.rs=)
     - [ ] Resume-from-AHR vectors — the import registers the session under a new id, which needs the two =runtime-state.sqlite= rows the foreign-SQLite hardening refuses (=issues/2026-11-25-the-foreign-sqlite-hardening-refuses-minimax-codes-runtime-state-store.org=, parked)
     - [ ] Fault-injection rows — the probe's MiniMax Code profile needs the built-in provider's model catalog (=agent.minimax.io=), whose responses are uncaptured: without them the provider refuses its model (spec § Measured behaviour); needs a live account (M18)
 
@@ -376,8 +376,11 @@
    fusion by tool-call id.
 
 *** Deliverables
-    - [ ] Routes, parser, =just test-mitm-minimax-code=
-    - [ ] Transparent AHR, secret-shield and snapshot-indicator matrix shapes
+    - [X] Parser: the MITM classifies MiniMax's Anthropic-compatible =/anthropic/v1/messages= on =api.minimax.io= / =api.minimaxi.com= as inference (its OpenAI =/v1= routes already were); usage parsing reuses the Anthropic and OpenAI dialects by path. =mcode acp= is recognised as MiniMax Code's ACP adapter (egress and CA trust)
+    - [X] =just test-mitm-minimax-code= (=scripts/test_mitm_agent.py= entry: =mcode exec=, Node CA trust, =MAVIS_REGION=en=)
+    - [ ] Production routes — the MiniMax hosts stay =HermeticTestOnly= until the smoke above runs against a live login or Token Plan key (none on the build hosts; M18), since the built-in provider's inference path (=agent.minimax.*= =/mavis/api/v1/llm/v1=) is unmeasured
+    - [X] Transparent AHR and secret-shield matrix shapes (=api.minimax.io= =/anthropic/v1/messages=)
+    - [ ] Snapshot-indicator matrix shape
 
 *** Verification
     - MITM smoke and matrix cells pass

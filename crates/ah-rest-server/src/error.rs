@@ -53,6 +53,28 @@ pub enum ServerError {
     #[error("Capability denied: {0}")]
     CapabilityDenied(String),
 
+    /// The capability policy denies a connector call
+    /// (`specs/Department-SaaS-Connectors.md` § "What each effect does to a
+    /// connector call"): `403` with problem type `capability-denied`, as
+    /// [`ServerError::CapabilityDenied`], and with the capability, the key
+    /// and the policy revision also as members of the problem's `errors`
+    /// ([`ah_rest_api_contract::DENIED_CAPABILITY_MEMBER`],
+    /// [`ah_rest_api_contract::DENIED_KEY_MEMBER`],
+    /// [`ah_rest_api_contract::POLICY_REVISION_MEMBER`]), so the Connector
+    /// Tool Gateway reads the revision without parsing the detail
+    /// (APR-AREQ11). No proposal was held.
+    #[error("Capability denied: {detail}")]
+    ConnectorCapabilityDenied {
+        /// The refusal, naming the capability and the key.
+        detail: String,
+        /// The capability denied.
+        capability: String,
+        /// The key (or source) that denied it.
+        key: String,
+        /// The policy revision it was denied under.
+        policy_revision: u64,
+    },
+
     #[error("Not found: {0}")]
     NotFound(String),
 
@@ -536,6 +558,31 @@ impl ServerError {
                 status: Some(StatusCode::FORBIDDEN.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
+            },
+            ServerError::ConnectorCapabilityDenied {
+                detail,
+                capability,
+                key,
+                policy_revision,
+            } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/capability-denied".to_string(),
+                title: "Capability Denied".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: detail.clone(),
+                errors: std::collections::HashMap::from([
+                    (
+                        ah_rest_api_contract::DENIED_CAPABILITY_MEMBER.to_string(),
+                        vec![capability.clone()],
+                    ),
+                    (
+                        ah_rest_api_contract::DENIED_KEY_MEMBER.to_string(),
+                        vec![key.clone()],
+                    ),
+                    (
+                        ah_rest_api_contract::POLICY_REVISION_MEMBER.to_string(),
+                        vec![policy_revision.to_string()],
+                    ),
+                ]),
             },
             ServerError::NotFound(msg) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/not-found".to_string(),

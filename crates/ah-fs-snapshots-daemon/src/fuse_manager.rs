@@ -2438,6 +2438,15 @@ while true; do sleep 1; done
             .expect("create regular-file mount ancestor");
         let mount_point = regular_file.join("mount");
         let _runtime = ScopedEnv::set("AGENTHARBORFS_FUSE_RUNTIME_DIR", runtime_dir.path());
+        // `mount` resolves the host binary before the supervisor prepares the
+        // mount point, so without an executable host this test fails earlier
+        // than the failure it is about ("agentharborfs-fuse-host not found"):
+        // a target directory where only this package was built has no real
+        // host beside the test binary. The stub is never started, because
+        // preparing the mount point fails first.
+        let host_dir = tempdir().expect("create stub FUSE host directory");
+        let host_bin = make_stub_host_script(host_dir.path());
+        let _host = ScopedEnv::set("AGENTHARBORFS_FUSE_HOST_BIN", &host_bin);
 
         let manager = AgentHarborFsFuseManager::new();
         let mount_result = manager.mount(sample_request(&mount_point)).await;

@@ -926,6 +926,79 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
     ));
 }
 
+/// An approved call the policy denies before it is sent is rejected by the
+/// executor holding its live claim (APR-AREQ10, "Held steps"): the decision
+/// becomes the policy's with its note, and nothing was sent. A lapsed claim,
+/// a pending or a rejected proposal cannot be rejected this way.
+#[test]
+fn only_the_live_claim_rejects_an_approved_call_that_was_not_sent() {
+    let fx = fixture("only_the_live_claim_rejects_an_approved_call_that_was_not_sent");
+    let held = hold(
+        &fx,
+        &org(),
+        STRIPE_FINANCE_TOML,
+        "stripe.refunds.create",
+        json!({ "amount_usd": 150 }),
+    )
+    .unwrap();
+    let id = held.record.id.clone();
+    let policy = Approver {
+        subject: "policy:7@2".to_string(),
+        person: None,
+    };
+
+    let mut pending = held.record.clone();
+    assert!(matches!(
+        pending.reject_unsent("any", &policy, "denied by policy, revision 2", now()),
+        Err(ExecutionClaimError::NotApproved {
+            status: "pending",
+            ..
+        })
+    ));
+
+    let mut record = held.record.clone();
+    record.decide(&approver("ana"), Verdict::Approve, None, now(), LEASE).unwrap();
+    let first_claim = record.execution_claim().expect("claimed").to_string();
+
+    // A claim taken over by a later approval is not the live one.
+    let mut taken_over = record.clone();
+    taken_over
+        .begin_execution(now() + chrono::Duration::seconds(LEASE + 1), LEASE)
+        .unwrap();
+    assert_eq!(
+        taken_over.reject_unsent(&first_claim, &policy, "denied by policy, revision 2", now()),
+        Err(ExecutionClaimError::StaleClaim(id.clone()))
+    );
+    assert_eq!(taken_over.status, ProposalStatus::Approved);
+
+    record
+        .reject_unsent(&first_claim, &policy, "denied by policy, revision 2", now())
+        .unwrap();
+    assert_eq!(record.status, ProposalStatus::Rejected);
+    assert_eq!(record.execution, ExecutionState::NotStarted);
+    let decision = record.decision.as_ref().expect("decided");
+    assert_eq!(decision.subject, "policy:7@2");
+    assert_eq!(decision.person, None);
+    assert_eq!(
+        decision.note.as_deref(),
+        Some("denied by policy, revision 2")
+    );
+    assert!(matches!(
+        record.reject_unsent(&first_claim, &policy, "again", now()),
+        Err(ExecutionClaimError::NotApproved {
+            status: "rejected",
+            ..
+        })
+    ));
+    assert!(matches!(
+        record.begin_execution(now(), LEASE),
+        Err(ExecutionClaimError::NotApproved {
+            status: "rejected",
+            ..
+        })
+    ));
+}
+
 /// An executor that outlives its claim's lease loses the claim to the next
 /// approval, and its late result (even a success) cannot overwrite what the
 /// newer claim recorded: the record keeps the newer claim's `executed`. (The

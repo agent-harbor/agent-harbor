@@ -283,6 +283,7 @@ fn session_record_with(status: &str, role: Option<&str>) -> SessionRecord {
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -1629,6 +1630,7 @@ fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         cleanup_token: Some("zfs:cow:zpool/test@ah_snapshot_1:zpool/test-ah_clone_1".to_string()),
         task_branch: None,
         branch_id: None,
+        interpose: None,
     };
 
     let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)
@@ -2297,6 +2299,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2427,6 +2430,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2619,6 +2623,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2820,6 +2825,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2933,6 +2939,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -5628,6 +5635,7 @@ fn make_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -10190,6 +10198,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 
@@ -10404,6 +10413,7 @@ fn m64_request_with_runtime(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -15475,6 +15485,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
     let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();

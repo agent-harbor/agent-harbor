@@ -213,8 +213,14 @@ pub struct AgentSessionViewModel {
     /// `N% ctx`, the native views' breakdown popup and the `F2` context
     /// sidebar all show.
     usage: crate::view_model::context_breakdown::SessionUsage,
-    /// Prevented-halts count for this session (Session-Analytics M1), surfaced
-    /// by the footer "N halts prevented" indicator.
+    /// Prevented-halts count for this session as the session's host published
+    /// it (`specs/Prevented-Halts-Metric.md` PHM-AREQ1), surfaced by the
+    /// footer "N halts prevented" indicator.
+    ///
+    /// Adopted from `SessionEvent::PreventedHalts` in
+    /// [`Self::handle_session_event`] and from nowhere else: this view model
+    /// counts no events, so the rule lives only in
+    /// `ah_analytics::PreventedHaltsDerivation`.
     halts_prevented: usize,
     /// Aggregated snapshot disk footprint (Session-Analytics M2), surfaced by
     /// the footer "N changes recorded · S MB" indicator.
@@ -561,8 +567,12 @@ impl AgentSessionViewModel {
         self.activity_retain_max
     }
 
-    /// Set the prevented-halts count surfaced by the footer indicator
-    /// (Session-Analytics M1).
+    /// Set the prevented-halts count surfaced by the footer indicator.
+    ///
+    /// The only production caller is [`Self::handle_session_event`], adopting
+    /// the count the session's host published
+    /// (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). Nothing in this crate
+    /// derives the number.
     pub fn set_halts_prevented(&mut self, count: usize) {
         self.halts_prevented = count;
     }
@@ -675,6 +685,17 @@ impl AgentSessionViewModel {
         } = event
         {
             self.apply_context_files_event(kind, files_json, *total_count);
+        }
+        // The session host's published prevented-halts count
+        // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): adopted as the
+        // footer indicator's number and nothing else. This view counts no
+        // events — the publication IS the count — so the display layer cannot
+        // drift from `ah_analytics::PreventedHaltsDerivation`. Not a timeline
+        // item, so the fold below never sees it.
+        if let SessionEvent::PreventedHalts { count, .. } = event {
+            let changed = self.halts_prevented != *count as usize;
+            self.set_halts_prevented(*count as usize);
+            return changed;
         }
         // A usage record feeds the usage ledger, whichever source the events
         // come from (the live recorder, the daemon or the hub's stream, a

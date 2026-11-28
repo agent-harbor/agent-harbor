@@ -130,6 +130,7 @@ impl PassthroughRecorderTestHarness {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(
@@ -151,6 +152,7 @@ impl PassthroughRecorderTestHarness {
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -409,6 +411,7 @@ impl PassthroughRecorderTestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 

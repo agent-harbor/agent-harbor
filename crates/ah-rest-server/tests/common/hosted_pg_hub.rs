@@ -36,7 +36,10 @@ use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
 use crate::manager_hub::{Auth, Hub};
 
-const JWT_SECRET: &str = "manager-hosted-pg-test-secret-long-enough-for-hmac-256-bits";
+pub const JWT_SECRET: &str = "manager-hosted-pg-test-secret-long-enough-for-hmac-256-bits";
+/// The deployment key the hosted server signs session capability tokens with:
+/// a test mints the token of a session it found with it.
+pub const SDK_TOKEN_KEY: [u8; 32] = [0x5d; 32];
 const WORKER_PASSWORD: &str = "ah_worker_test_pw";
 const GATEWAY_PASSWORD: &str = "ah_executor_gateway_test_pw";
 
@@ -401,7 +404,7 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
             byo_executor_enabled: true,
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
-            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+            sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&SDK_TOKEN_KEY),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
             executor_svid_lifetime_secs: None,
@@ -429,6 +432,7 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
     let handle = tokio::spawn(async move {
         let _ = bound.serve().await;
     });
+    let feed_state = workspace.is_some().then(|| workdir.path().join("manager-feed"));
     let keep = Fixture {
         _fixture: fixture,
         _ca: ca,
@@ -436,8 +440,7 @@ pub async fn start(tenants: usize, manager: bool) -> (Hub, Vec<HostedTenant>) {
         _workspace: workspace,
         _server: handle,
     };
-    (
-        Hub::served_at(base, Auth::Hosted(auth), vec![Box::new(keep)]),
-        hosted,
-    )
+    let mut hub = Hub::served_at(base, Auth::Hosted(auth), vec![Box::new(keep)]);
+    hub.feed_state = feed_state;
+    (hub, hosted)
 }

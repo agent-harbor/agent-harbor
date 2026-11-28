@@ -530,6 +530,7 @@ fn session_record(session_id: &str, request: &SessionImportRequest) -> SessionRe
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -657,7 +658,7 @@ async fn reregister(
             )
             .await?;
             // Committed; the lock is still held (see complete_reimport).
-            crate::ingest_facts::invalidate(state, &row.session_id);
+            crate::ingest_facts::generation_changed(state, &row.session_id);
             drop(events_guard);
             stored
         }
@@ -765,7 +766,7 @@ async fn complete_reimport(
     // After the commit and before the lock is released: an append that read
     // the session's ingest facts earlier finds them stale when it re-checks
     // under this lock (HHP-M5, `crate::ingest_facts`).
-    crate::ingest_facts::invalidate(state, session_id);
+    crate::ingest_facts::generation_changed(state, session_id);
     // Released only now: an append waiting for the lock sees the committed
     // generation.
     drop(events_guard);

@@ -500,6 +500,20 @@ fn entry_line(entry: &AreqEntry) -> String {
     )
 }
 
+/// Append the journal entry a write leaves for the Manager's next fork. A
+/// failure is reported on stderr: the write itself stands.
+fn journal_write(root: &std::path::Path, prepared: &writes::Prepared) {
+    let slug = format!("areq-{}-{}", prepared.kind.as_str(), prepared.id);
+    if let Err(error) = ah_areq_ledger::journal::append_entry(
+        root,
+        &prepared.journal_entry(),
+        &slug,
+        chrono::Utc::now(),
+    ) {
+        tracing::warn!(areq = %prepared.id, %error, "the journal entry for this AREQ write was not written");
+    }
+}
+
 /// Push the write just prepared on `key` along its route, when a landing
 /// queue handle is given; otherwise leave it prepared, as the result says.
 fn push_write(
@@ -618,16 +632,17 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                     .with_context(|| format!("reading {}", file.display()))?,
                 (None, None) => bail!("give --text or --text-file"),
             };
+            let policy =
+                crate::areq_ledger_settings::configured_approval_policy_for(&args.repo, &args.spec);
             let status = match args.status {
                 ProposeStatus::Proposed => CardStatus::Proposed,
                 ProposeStatus::Approved => {
-                    let policy = crate::areq_ledger_settings::configured_approval_policy();
                     if policy == "manual" {
                         bail!(
                             "the approval policy is `manual` ([areq-ledger] approval): every AREQ an agent writes waits for the operator; propose it without --status approved"
                         );
                     }
-                    CardStatus::ApprovedByPolicy(policy)
+                    CardStatus::ApprovedByPolicy(policy.clone())
                 }
             };
             let input = WorkspaceReader::new(&root, RolesSource::Repro).read();
@@ -644,9 +659,11 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                     conversation: args.conversation,
                     status,
                     by: session,
+                    policy: Some(policy),
                 },
                 chrono::Utc::now(),
             )?;
+            journal_write(&root, &prepared);
             let key = format!("{}:{}", prepared.repo, prepared.id);
             let landed = push_write(&root, &key, args.session.as_deref())?;
             refresh_daemon(&args.rest, config).await;
@@ -706,6 +723,7 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                 &session,
                 chrono::Utc::now(),
             )?;
+            journal_write(&root, &prepared);
             let landed = push_write(&root, &args.key, args.session.as_deref())?;
             refresh_daemon(&args.rest, config).await;
             show_write_result(json, &args.key, &prepared, landed.as_ref(), "withdrawn")
@@ -792,6 +810,12 @@ pub enum ConversationCommands {
         #[arg(long, value_enum)]
         state: Option<StateFilter>,
     },
+    /// The conversation the calling Manager session is serving, if any
+    /// (its `currentSessionId`, FM-AREQ27)
+    Current {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+    },
     /// A conversation's turns, oldest first (FM-AREQ47)
     History {
         #[command(flatten)]
@@ -814,6 +838,16 @@ fn message_text(message: Option<String>, file: Option<PathBuf>) -> Result<String
         }
         (None, None) => bail!("give --message or --message-file"),
     }
+}
+
+/// The conversation whose current session (the one that answered its
+/// latest Manager turn, and gets its next message while it is live) is
+/// `session`.
+fn current_conversation<'a>(
+    list: &'a ConversationListResponse,
+    session: &str,
+) -> Option<&'a ConversationSummary> {
+    list.items.iter().find(|c| c.current_session_id.as_deref() == Some(session))
 }
 
 fn summary_line(summary: &ConversationSummary) -> String {
@@ -959,6 +993,24 @@ pub async fn run_conversation(
             }
             Ok(())
         }
+        ConversationCommands::Current { rest } => {
+            let session =
+                std::env::var(SESSION_ID_ENV).ok().filter(|v| !v.trim().is_empty()).ok_or_else(
+                    || anyhow!("{SESSION_ID_ENV} is not set: only a session serves a conversation"),
+                )?;
+            let list: ConversationListResponse = Daemon::connect(&rest, config)
+                .await?
+                .get_json(&format!("{BASE}?state=all"))
+                .await?;
+            let current = current_conversation(&list, &session);
+            if json {
+                return print_json(&current);
+            }
+            match current {
+                Some(item) => write_stdout_line(summary_line(item)),
+                None => write_stdout_line(format!("session {session} serves no conversation")),
+            }
+        }
         ConversationCommands::History {
             rest,
             conversation,
@@ -990,5 +1042,36 @@ pub async fn run_conversation(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(id: &str, current: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "title": id, "origin": "operator", "originReason": null,
+            "splitFrom": null, "state": "active",
+            "createdAt": "2026-11-25T09:00:00Z", "lastActivityAt": "2026-11-25T09:00:00Z",
+            "settledAt": null, "settleNote": null, "hidesAt": null, "unread": false,
+            "turnCount": 2, "lastTurn": null,
+            "waiting": { "proposedAreqs": 0, "feedbackRequests": 0 },
+            "summary": null, "currentSessionId": current
+        })
+    }
+
+    #[test]
+    fn the_current_conversation_is_the_one_the_session_answered_last() {
+        let list: ConversationListResponse = serde_json::from_value(serde_json::json!({
+            "items": [summary("conv_a", Some("ses_1")), summary("conv_b", Some("ses_2")), summary("conv_c", None)],
+            "hideSettledAfterSecs": 259200
+        }))
+        .unwrap();
+        assert_eq!(
+            current_conversation(&list, "ses_2").map(|c| c.id.as_str()),
+            Some("conv_b")
+        );
+        assert!(current_conversation(&list, "ses_9").is_none());
     }
 }

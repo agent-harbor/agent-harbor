@@ -242,7 +242,10 @@ class Session:
                     first = False
                 words = sentence.split()
                 spoken = []
-                chunk = RATE // 10 * 2  # 100 ms of audio per delta
+                # 100 ms of audio per delta by default; --chunk-secs 0.48 sends whole chunks as
+                # MiniCPM-o does (12 speech tokens of 40 ms), and --speed below 1 falls behind real time.
+                chunk_secs = getattr(self.args, "chunk_secs", 0.1)
+                chunk = int(RATE * chunk_secs) * 2
                 chunks = max(1, (len(pcm) + chunk - 1) // chunk)
                 for i in range(chunks):
                     await self.send({"type": self.names.audio_delta, "response_id": rid, "item_id": item_id,
@@ -255,7 +258,7 @@ class Session:
                         await self.send({"type": self.names.transcript_delta, "response_id": rid,
                                          "item_id": item_id, "output_index": 0, "content_index": 0,
                                          "delta": delta})
-                    await asyncio.sleep(0.1 / self.args.speed)
+                    await asyncio.sleep(chunk_secs / self.args.speed)
                 said += spoken
             await self.send({"type": self.names.audio_done, "response_id": rid, "item_id": item_id})
             await self.send({"type": self.names.transcript_done, "response_id": rid, "item_id": item_id,
@@ -309,6 +312,8 @@ def main():
     ap.add_argument("--hear-model", help="model field for an STT URL (or local model name)")
     ap.add_argument("--canned", default="Let me check that for you.", help="the reply when --hear none")
     ap.add_argument("--speed", type=float, default=4.0, help="audio streamed this many times faster than real time")
+    ap.add_argument("--chunk-secs", type=float, default=0.1,
+                    help="seconds of audio per delta (0.48: MiniCPM-o's chunks)")
     ap.add_argument("--first-audio-delay", type=float, default=0.3, help="simulated model latency, seconds")
     args = ap.parse_args()
     try:

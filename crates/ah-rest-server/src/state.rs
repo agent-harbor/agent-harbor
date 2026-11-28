@@ -2391,6 +2391,17 @@ pub struct AppState {
     /// aggregator with its recording aggregator.
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
 
+    /// The Fleet Balance snapshot source (`specs/Fleet-Balance/Balance-Model.md`,
+    /// Interfaces; skeleton ahead of FBAL-M1/M2).
+    ///
+    /// When `Some`, `GET /api/v1/fleet/balance` serves its current snapshot
+    /// and `GET /api/v1/fleet/events` streams each published one. When
+    /// `None`, no balance is computed on this server and both answer `501`,
+    /// the gap the WebUI and the tray are designed for. Nothing installs a
+    /// source in production yet; tests publish scripted snapshots through
+    /// [`crate::fleet_balance::fleet_balance_channel`].
+    pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
+
     /// Multi-server tray aggregator (Remote-Mode M4).
     ///
     /// When `Some`, the resident daemon subscribes to every `[servers.<name>]`
@@ -2515,6 +2526,12 @@ pub struct AppState {
     /// and detail responses. The daemon's recording aggregator opens and
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
+    /// When each session's runner last repeated its unchanged safe-checkpoint
+    /// report (`crate::checkpoint_liveness`): laid over the recording's
+    /// `checkpoint_reported_at` on session list and detail responses. The
+    /// daemon's recording aggregator notes the repetitions it does not
+    /// persist; elsewhere it stays empty.
+    pub checkpoint_liveness: crate::checkpoint_liveness::CheckpointLiveness,
     /// The running sessions whose runner is on an older build than the one
     /// installed, and those with an agent upgrade pending
     /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and

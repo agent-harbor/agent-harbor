@@ -6,6 +6,7 @@
 #   ./run.sh serve [call_server.py options]   the call server: page bundle, WebSocket, the GPU endpoints
 #   ./run.sh pytest [tests/test_x.py]         the brief's tests (the brief's venv: the talker's tokenizer)
 #   ./run.sh brief [urgent|call_request] [brief|summary]   print the brief or the talker summary
+#   ./run.sh session-brief [brief_from_session.py options] a brief from a waiting fleet session
 # Uses the prototypes' shell (../flake.nix, ../dev-shell.sh). `serve` runs the
 # conductor's existing venv (~/.cache/agent-harbor/voice-poc/conductor/venv) as
 # it is: it never syncs or builds it, so on m1-mini nothing is built (VUC-D1,
@@ -30,6 +31,7 @@ if [[ "${1:-}" == serve ]]; then
     --stt http://gpu-server-002.home.arpa:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2 \
     --llm http://gpu-server-001.home.arpa:8080/v1 \
     --tts http://gpu-server-002.home.arpa:8772/v1 \
+    --talkers "$HERE/talkers-bg.json" \
     --static "$HOME/call-demo.noindex/webui-labs" \
     "$@"
 fi
@@ -47,8 +49,12 @@ brief)
   shift
   exec "$PY" demo_brief.py "$@"
   ;;
+session-brief)
+  shift
+  exec "$PY" brief_from_session.py "$@"
+  ;;
 *)
-  sed -n '5,8p' "$0"
+  sed -n '5,9p' "$0"
   exit 2
   ;;
 esac

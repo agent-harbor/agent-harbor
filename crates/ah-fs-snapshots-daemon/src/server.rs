@@ -2238,11 +2238,11 @@ impl DaemonState {
                 )
                 .await
             }
-            Request::UnmountAgentHarborFsInterpose(_) => {
-                self.handle_unmount_agentharborfs_interpose().await
+            Request::UnmountAgentHarborFsInterpose(socket) => {
+                self.handle_unmount_agentharborfs_interpose(&socket).await
             }
-            Request::StatusAgentHarborFsInterpose(_) => {
-                self.handle_status_agentharborfs_interpose().await
+            Request::StatusAgentHarborFsInterpose(socket) => {
+                self.handle_status_agentharborfs_interpose(&socket).await
             }
             Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
@@ -2452,12 +2452,12 @@ impl DaemonState {
         }
     }
 
-    async fn handle_unmount_agentharborfs_interpose(&self) -> Response {
-        handle_unmount_agentharborfs_interpose(self.interpose_manager()).await
+    async fn handle_unmount_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
+        handle_unmount_agentharborfs_interpose(self.interpose_manager(), socket).await
     }
 
-    async fn handle_status_agentharborfs_interpose(&self) -> Response {
-        handle_status_agentharborfs_interpose(self.interpose_manager()).await
+    async fn handle_status_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
+        handle_status_agentharborfs_interpose(self.interpose_manager(), socket).await
     }
 
     #[cfg(target_os = "macos")]

@@ -208,7 +208,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   its form, the decision and, for an Extension, its identity. No query value
   is logged beyond the validated ids.
 - **Revocation.** Revoking a grant narrows the Extension's envelope at once:
-  its next intent of that form is refused.
+  its next intent of that form is refused. Each grant is revocable on its
+  own in the Extension's `extensions.<name>.grants` record, and the core
+  re-reads that record for every intent, so no decision outlives the grant
+  it was made from (decided by the operator on 2026-11-25).
 
 ## Capabilities
 
@@ -266,13 +269,29 @@ required versus optional, grants recorded with their approver.
   administrator's ceiling. A widened required form must be approved for the
   update to install; a widened optional one may be denied, and the update then
   installs without it.
+- **Whose grant.** Decided by the operator on 2026-11-25: the grant the core
+  checks for a plugin's intent is the effective grant of the installed
+  Extension the plugin belongs to, from that Extension's
+  `extensions.<name>.grants` record: approved at install, approved again
+  when an update widens it under the update policies (EX18), and revocable
+  per grant. Each plugin the server's plugin host runs is therefore linked to
+  its installed Extension and that record; the server's two install paths
+  (an Extension installed through `ah-extensions`, and a marketplace extra
+  staged into the plugin host's plugin directory) are joined so that every
+  hosted plugin has such a link. Until a plugin has the link, every intent it
+  sends is refused with `not-granted`. The manifest's `capabilities.intents`
+  is the request the install approves, never a grant: there is no fallback
+  to it.
 - **Using.** The plugin API gains `ctx.intents.run(url)`, which resolves to
   `{ ok: true }` or rejects with a code: `not-granted`, `invalid` (not a known
   form, or malformed), `unavailable` (the target surface or session is not
   there) or `refused` (the target refused it, for example a pinned session's
   account switch). On the wire it is a host-to-core request answered by the
-  core ([D5](#decisions)); the shared tier is refused, as for
-  `sessions.read`, because the forms name tenant data.
+  core ([D5](#decisions)); the shared tier is refused (`not-granted`), as
+  for `sessions.read`, because the forms name tenant data. The host also
+  refuses a URL that is not `agent-harbor://` or is longer than 2048 bytes,
+  and a `viewer` that is not a viewer id (`invalid`), before it asks the core
+  (Plugin-Framework.md § Plugin Protocol, protocol `1.5`).
 
 ## Input commands
 
@@ -432,7 +451,14 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [first intent forms](#the-first-intent-forms) and is at most 2048 bytes;
   otherwise the widget has no action, as for a link of another scheme.
 - A click sends the intent to the layer with the widget's Extension as the
-  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides.
+  origin ([INT-AREQ7](#int-areq7)); the layer, not the viewer, decides. The
+  viewer posts `{ contributionId, viewer, url }` to
+  `POST /api/v1/plugin/intent`, authorized and tenant-stamped as its
+  `contribution/open` is; the core decides it as it decides the plugin's own
+  `intent/run`, with the plugin of `contributionId` as the origin and the
+  viewer named, and answers with the `intent/result` params. A `not-granted`
+  answer shows the notice of INT-AREQ7 in the relay notice's place for 10
+  seconds; any other refusal is logged.
 - On the wire it is `slot/upsert`'s `action` with a new `kind` and `url`, an
   additive minor of the Plugin Protocol when it is implemented.
 
@@ -445,10 +471,17 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   against the same cases, as its protocol handler mirrors the URL forms today.
 - **Extension intents.** The plugin host forwards `ctx.intents.run` and widget
   clicks to the core, tagged with the worker's tenant. The core resolves the
-  Extension's identity from its installed record and checks the grant, as it
-  checks `sessions.read` against the tenant's `hello`.
+  Extension's identity from its installed record and checks the effective
+  grant in that Extension's `extensions.<name>.grants` record (see
+  [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
+  grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
   target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
+  A session popup or an account switch goes to the session viewer that shows
+  the session, through the viewer registry proposed in
+  [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)
+  (☐ proposed design, M9e); until it exists those intents are `unavailable`
+  when no Agent Harbor surface shows the session in process.
 
 ## Testing strategy
 

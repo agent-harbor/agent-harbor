@@ -736,6 +736,9 @@ impl DiscoverArgs {
             topic: self.topic,
             filename_template: self.filename_template,
             attach_bundle: self.attach_bundle,
+            // `ah research` does not take the global `--repo` yet; the bundle
+            // repository is discovered from the working directory.
+            repo: None,
         };
 
         ask_args.run(config).await

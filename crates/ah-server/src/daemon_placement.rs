@@ -113,12 +113,47 @@ impl MemoryLimit {
     }
 }
 
-/// The unit name for a spawn of the daemon whose PID file is `pid_file`, by
-/// the process `spawner_pid`. One per spawn: a hot upgrade's predecessor and
-/// successor overlap.
-pub fn unit_name(pid_file: &Path, spawner_pid: u32) -> String {
+/// The unit name for spawn number `attempt` (in this process) of the daemon
+/// whose PID file is `pid_file`, by the process `spawner_pid`. One per spawn:
+/// a hot upgrade's predecessor and successor overlap, and a daemon respawned
+/// after it died during initialisation must not take over the first one's
+/// name, which the manager may still hold while it stops what is left in it
+/// (AH-MEM-CAP MEM8: both ran as one unit on nixos-ci-bare-003, 2026-11-26).
+pub fn unit_name(pid_file: &Path, spawner_pid: u32, attempt: u64) -> String {
     let digest = Sha256::digest(pid_file.as_os_str().as_encoded_bytes());
-    format!("ah-daemon-{}-{spawner_pid}", &hex::encode(digest)[..16])
+    format!(
+        "ah-daemon-{}-{spawner_pid}-{attempt}",
+        &hex::encode(digest)[..16]
+    )
+}
+
+/// Counts the spawns of this process, for [`unit_name`].
+static SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the spawner runs under the test harness: nextest's own marker, or
+/// the one `scripts/run-test-suite.sh` exports.
+const TEST_HARNESS_MARKERS: &[&str] = &["NEXTEST", "AH_TEST_HARNESS"];
+
+/// The placement the spawn's environment (`lookup`) chooses: the one
+/// [`PLACEMENT_ENV`] names, else detached under the test harness, else
+/// [`Placement::Auto`].
+///
+/// A test's daemon stays the test's child, inside the test run's cgroup,
+/// where the harness ends it with the test. In a unit of its own it escaped
+/// that and outlived its test by hours (AH-MEM-CAP MEM8, nixos-ci-bare-003,
+/// 2026-11-26), with the test's temporary home about to be removed under it.
+/// A test that is about the placement names one.
+pub fn chosen_placement(lookup: &impl Fn(&str) -> Option<String>) -> Placement {
+    match lookup(PLACEMENT_ENV) {
+        Some(value) => Placement::parse(Some(&value)),
+        None if TEST_HARNESS_MARKERS
+            .iter()
+            .any(|marker| lookup(marker).is_some_and(|value| !value.is_empty())) =>
+        {
+            Placement::Detached
+        }
+        None => Placement::Auto,
+    }
 }
 
 /// What [`start`] needs of the spawn.
@@ -130,11 +165,148 @@ pub struct DaemonSpawn<'a> {
     pub exact_env: bool,
 }
 
+/// A daemon started as the main process of a user unit of its own.
+///
+/// No readiness pipe crosses `systemd-run`, so the client that started it
+/// learns that it died during initialisation by watching this process
+/// ([`StartedUnit::alive`]); before it did, such a daemon was waited for until
+/// the discovery deadline (120 s), with the spawn lock held, and never
+/// respawned (AH-MEM-CAP MEM7, `specs/Auto-Daemonization.md` § On-demand
+/// spawn).
+#[derive(Debug)]
+pub struct StartedUnit {
+    /// The unit's name, without `.service`.
+    pub unit: String,
+    /// Its main process: the daemon.
+    pub pid: u32,
+    /// A pidfd of that process where the kernel offers one (Linux 5.3+): it
+    /// stays bound to this process, so a pid reused after it exits is not
+    /// taken for it.
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+    /// Its program had already ended when the unit was asked for its main
+    /// process ([`crate::spawn::UnitEndedAtStart`]).
+    ended_at_start: bool,
+}
+
+impl StartedUnit {
+    /// The unit `unit` whose main process is `pid`, watched from now on.
+    pub fn new(unit: String, pid: u32) -> Self {
+        Self {
+            unit,
+            pid,
+            #[cfg(target_os = "linux")]
+            pidfd: open_pidfd(pid),
+            ended_at_start: false,
+        }
+    }
+
+    /// The unit `unit`, whose daemon ended before it could be watched: a
+    /// death during initialisation like any other.
+    pub fn ended_at_start(unit: String) -> Self {
+        Self {
+            unit,
+            pid: 0,
+            #[cfg(target_os = "linux")]
+            pidfd: None,
+            ended_at_start: true,
+        }
+    }
+
+    /// Whether the daemon process is still running. Without a pidfd, a
+    /// process that `kill(pid, 0)` finds (or may not signal) counts as alive.
+    pub fn alive(&self) -> bool {
+        if self.ended_at_start {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pidfd) = &self.pidfd {
+            use std::os::fd::AsRawFd;
+            let mut poll = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, no wait; a pidfd turns readable once
+            // its process has exited (pidfd_open(2)).
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+            return !(ready > 0 && poll.revents & libc::POLLIN != 0);
+        }
+        process_exists(self.pid)
+    }
+
+    /// How the unit ended, as the user manager reports it (`ActiveState`,
+    /// `Result`, `ExecMainStatus`), for the error that reports a daemon that
+    /// died; empty once the manager has collected the unit.
+    pub fn end_state(&self) -> String {
+        // `systemctl --user` is the Linux user manager, and `ah-process-output`
+        // is a Unix-only dependency of this crate (Cargo.toml): the module is
+        // built on every platform, so the call is Unix-only too, and elsewhere
+        // there is no unit to ask (release dry run 45768959783, Windows x64).
+        #[cfg(unix)]
+        {
+            use ah_process_output::ReliableOutput as _;
+            let output = std::process::Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    "--property=ActiveState",
+                    "--property=Result",
+                    "--property=ExecMainStatus",
+                ])
+                .arg(format!("{}.service", self.unit))
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .reliable_output();
+            match output {
+                Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => String::new(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            String::new()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor
+    // or -1 (pidfd_open(2)).
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    // SAFETY: a non-negative result is a descriptor this process now owns.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 checks for the process without sending anything.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Off Unix no unit is ever started, so nothing asks.
+#[cfg(not(unix))]
+fn process_exists(_pid: u32) -> bool {
+    true
+}
+
 /// Start the daemon `spawn` describes in a user unit of its own, when
-/// [`PLACEMENT_ENV`] allows it. `Ok(Some(pid))`: started, its main pid;
-/// `Ok(None)`: not placed, the caller starts the detached child; an error only
-/// for `unit`, which allows no fallback.
-pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<u32>> {
+/// [`PLACEMENT_ENV`] allows it. `Ok(Some(unit))`: started; `Ok(None)`: not
+/// placed, the caller starts the detached child; an error only for `unit`,
+/// which allows no fallback.
+pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<StartedUnit>> {
     let lookup_env = |name: &str| -> Option<String> {
         spawn
             .env
@@ -144,7 +316,7 @@ pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<u32>> {
             .map(|(_, value)| value.to_string_lossy().into_owned())
             .or_else(|| (!spawn.exact_env).then(|| std::env::var(name).ok()).flatten())
     };
-    let placement = Placement::parse(lookup_env(PLACEMENT_ENV).as_deref());
+    let placement = chosen_placement(&lookup_env);
     if placement == Placement::Detached {
         return Ok(None);
     }
@@ -160,7 +332,8 @@ pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<u32>> {
         env.push(value);
     }
     let properties = limit.properties();
-    let unit = unit_name(spawn.pid_file, std::process::id());
+    let attempt = SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let unit = unit_name(spawn.pid_file, std::process::id(), attempt);
     let log = crate::spawn::daemon_log_file_from_args(spawn.args)
         .unwrap_or_else(|| PathBuf::from("/dev/null"));
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -186,7 +359,15 @@ pub fn start(spawn: &DaemonSpawn<'_>) -> Result<Option<u32>> {
                 memory_max = ?properties.first(),
                 "started the daemon in a user unit of its own"
             );
-            Ok(Some(pid))
+            Ok(Some(StartedUnit::new(unit, pid)))
+        }
+        // The daemon died before the manager could name its main process:
+        // reported to the spawner as a death, which it respawns, rather than
+        // as a unit that could not be started (which `auto` would answer with
+        // a detached child, outside the daemon's cgroup).
+        Err(error) if error.downcast_ref::<crate::spawn::UnitEndedAtStart>().is_some() => {
+            tracing::warn!(unit, "the daemon's unit ended as it started");
+            Ok(Some(StartedUnit::ended_at_start(unit)))
         }
         Err(error) if placement == Placement::Auto => {
             warn_once(
@@ -257,13 +438,38 @@ mod tests {
     /// One unit per spawn, the same prefix for the same daemon.
     #[test]
     fn units_differ_per_spawn_and_name_the_daemon() {
-        let a = unit_name(Path::new("/run/user/1/ah/server.pid"), 10);
-        let b = unit_name(Path::new("/run/user/1/ah/server.pid"), 11);
-        let c = unit_name(Path::new("/run/user/1/other/server.pid"), 10);
+        let a = unit_name(Path::new("/run/user/1/ah/server.pid"), 10, 0);
+        let b = unit_name(Path::new("/run/user/1/ah/server.pid"), 11, 0);
+        let c = unit_name(Path::new("/run/user/1/other/server.pid"), 10, 0);
+        let respawn = unit_name(Path::new("/run/user/1/ah/server.pid"), 10, 1);
+        assert_ne!(a, respawn, "a respawn takes over the first unit's name");
         assert_ne!(a, b);
         assert_eq!(a[..a.len() - 3], b[..b.len() - 3]);
         assert_ne!(a[..26], c[..26]);
         assert!(a.starts_with("ah-daemon-"));
+    }
+
+    /// Under the test harness a daemon stays detached, inside the test's
+    /// cgroup, unless the spawn names a placement.
+    #[test]
+    fn a_test_harness_spawn_is_detached_unless_a_placement_is_named() {
+        assert_eq!(chosen_placement(&lookup(&[])), Placement::Auto);
+        assert_eq!(
+            chosen_placement(&lookup(&[("NEXTEST", "1")])),
+            Placement::Detached
+        );
+        assert_eq!(
+            chosen_placement(&lookup(&[("AH_TEST_HARNESS", "1")])),
+            Placement::Detached
+        );
+        assert_eq!(
+            chosen_placement(&lookup(&[("NEXTEST", "1"), (PLACEMENT_ENV, "unit")])),
+            Placement::Unit
+        );
+        assert_eq!(
+            chosen_placement(&lookup(&[("NEXTEST", "")])),
+            Placement::Auto
+        );
     }
 
     #[test]
