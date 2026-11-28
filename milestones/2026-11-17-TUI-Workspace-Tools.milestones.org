@@ -5,7 +5,7 @@
   :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`; M1 (leader followers, switch to Tab) proceeds in parallel
   :last_updated: 2026-11-28
   :current_milestone: M3
-  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights; remote, devcontainer and VM sessions are refused as not supported yet until M5 (operator decision 2026-11-28).
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights; remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment).
   :manager: @ah-fleet-mgmt
   :END:
 
@@ -159,6 +159,13 @@
     - [X] `ah session run <SESSION_ID> [--tty] -- <COMMAND>` for a local session: runs the command in the session's workspace with the user's own rights (not the agent sandbox), forwards the exit status
     - [X] A remote session reports "not supported yet" naming M5, with a non-zero exit
 
+*** Spec Changes
+    - spec: specs/CLI/session.md
+      sections: Branching / Forking Agent-Native Sessions (the status note after the list)
+      summary: Status correction, no behaviour change: the note says `ah session run` is implemented in the CLI for a session on this machine only (870cf06293), and that `ah session attach` is an implemented top-level CLI command with no REST endpoint of its own, attaching a session on another machine over `WS /api/v1/sessions/{id}/terminal` (this commit).
+      commits: 870cf06293, this commit
+      approval: editorial
+
 *** Verification
     - test_name: test_workspace_tools_config_defaults_and_alias
       file: crates/config-core/tests/workspace_tools_layers.rs
@@ -199,10 +206,10 @@
     - Resolution is `WorkspaceToolsKeys::resolve(login_shell)`, read from the merged configuration with `config_core::extract::get`: `terminal` = `workspace-tools.terminal`, else `tui-user-shell`, else the login shell (`login_shell_from_env`: `$SHELL`, else `/bin/sh`); `changes` = none by default; `editor` = `{editor} .`; `placement` = `new-window`. A blank value counts as unset. The alias is read only when the key is unset, in any layer, so an explicit terminal always wins. `expand_template` substitutes `{workspace}`, `{branch}`, `{session}` as one POSIX shell word each (quoted when needed) and `{editor}` verbatim (it is a command). Nothing reads the section at run time yet (M3); `SessionLauncher` still receives no `tui-user-shell`, so the task window stays one pane.
     - `ah session run` (`crates/ah-cli/src/session_run.rs`) resolves the session as the attach does: the id goes through the `LocalFirst` session-id slot, then this machine's daemon is asked first (`RestTarget::this_machines_daemon`, observer-safe, never for a direct `--api-base-url`), then the server the caller names or configured (`session_exists_in_fleet`), and `resolve_attach` decides the route. A local route is classified from the daemon's record (`SessionRuntime::of`): devcontainer (runtime type, `devcontainer` provider or devcontainer details), VM (`vm` provider; both written by the `vm-sessions/launch` pipeline), remote (a record whose workspace another machine withholds), else local in `workspace.mountPath`.
     - A local command runs as `$SHELL -c <line>` (one argument is the line; several are quoted word by word, the `<PROCESS> [ARGS...]` form) with the workspace as its working directory and `PWD`, this process's environment and rights, through `ah_proc_contain::forward_signals::run_as_stand_in` (signals reach it; it keeps the caller's terminal and process group). No sandbox is constructed on this path. The exit code is the command's, or 128+N for a signal. `--tty` is accepted; a local command runs in the caller's own terminal.
-    - Devcontainer and VM sessions are refused with a non-zero exit until M5 (DispatchProcess, Executor-Enrollment), and never run on the host; the refusal names M5. Nothing records a session's container or VM id (`WorkspaceInfo::devcontainer_details` is never populated), `DispatchProcess` is unimplemented, and `VmOrchestrator::exec` is a buffered utility the VM spec forbids for interactive use. Operator decision (2026-11-28): running inside the container or VM is M5's deliverable; no host-side `docker exec` or `ssh -t` path is added.
-    - Resolutions approved by the operator (2026-11-28): `--tty` uses the caller's terminal for a local session; `{workspace}`, `{branch}` and `{session}` are shell-quoted while `{editor}` is inserted as written.
+    - Devcontainer and VM sessions are refused with a non-zero exit until M5 (DispatchProcess, Executor-Enrollment), and never run on the host; the refusal names M5. Nothing records a session's container or VM id (`WorkspaceInfo::devcontainer_details` is never populated), `DispatchProcess` is unimplemented, and `VmOrchestrator::exec` is a buffered utility the VM spec forbids for interactive use. Manager decision (ah-fleet-mgmt, 2026-11-28), applying the operator's gating of M5 on Executor-Enrollment; not the operator's own ruling: running inside the container or VM is M5's deliverable; no host-side `docker exec` or `ssh -t` path is added.
+    - Resolutions approved by the manager (ah-fleet-mgmt, 2026-11-28): `--tty` uses the caller's terminal for a local session; `{workspace}`, `{branch}` and `{session}` are shell-quoted while `{editor}` is inserted as written.
     - A remote session (found on a server, or a share link) is refused with "running a command in a remote session is not supported yet (M5 of the TUI Workspace Tools plan)" and exit 1.
-    - Spec: only the status note in `specs/CLI/session.md` (§ "Branching / Forking Agent-Native Sessions", after the list) now says `ah session run` is implemented in the CLI for a session on this machine; no behaviour changed.
+    - Spec: only the status note in `specs/CLI/session.md` (§ "Branching / Forking Agent-Native Sessions", after the list) changed: it says `ah session run` is implemented in the CLI for a session on this machine, and that `ah session attach` is implemented (it had still said it was not); no behaviour changed (see Spec Changes).
 
 *** Key Source Files
     - crates/ah-config-types/src/workspace_tools.rs - `WorkspaceToolsConfig`, `WorkspaceToolsKeys::resolve`, `expand_template`, `login_shell_from_env`
@@ -303,7 +310,7 @@
 *** Deliverables
     - [ ] `ah session run` on a remote session runs the command on its executor over the session's attach WebSocket, with a TTY when `--tty` is given; no SSH details are needed
     - [ ] The tools open locally in the multiplexer and run remotely, as for a local session
-    - [ ] A devcontainer or VM session runs the command inside the container or VM (through DispatchProcess, Executor-Enrollment; moved from M2 by the operator, 2026-11-28; M2 refuses such sessions)
+    - [ ] A devcontainer or VM session runs the command inside the container or VM (through DispatchProcess, Executor-Enrollment; moved from M2 by the manager's decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment; M2 refuses such sessions)
 
 *** Verification
     - test_name: e2e_session_run_remote_runs_on_the_executor
