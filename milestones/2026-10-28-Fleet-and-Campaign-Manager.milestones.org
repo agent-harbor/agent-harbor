@@ -959,52 +959,52 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the "Pending operator approval (FM2 slice S3, 2026-11-29)" block, "Mechanism (record 6)")
       summary: Slice S3a proposal. A seed is the parent's AHR up to its latest completed turn, imported into the seeded session's agent through that agent's =AhrImportCapability= (the one reader and production writer, same agent or not), instead of a process or reconstruction fork: a process fork is one-shot and runs in the parent's working directory and home, Codex is never reconstructed, and goose and opencode fork only in process. "Codex is never reconstructed" would apply to forks made for the parent's cache only. The notes that point at it in =specs/CLI/session.md=, =specs/Agent-Session-Supervision.md= and =specs/Credentials-Management.md= are records 10, 11 and 13.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the S3 pending block, "Another agent, and the context policy (record 7)")
       summary: Slice S3a proposal. =--agent= may name an agent other than the parent's; every seed, same agent or not, runs the import preflight under the default context policy before anything is written or launched, so no-target agents, =replay= and unadmitted =structured_context= results are refused with the reason, and a =native= import is admitted with its losses reported: today only Claude Code, Codex and Grok Build can be seeded into. Open choice for the operator: accept that a same-agent seed of a Gemini CLI, Qwen Code, goose or opencode session is refused until that agent declares a context limit, or exempt same-agent seeds from the =structured_context= refusal.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the S3 pending block, "The cut, the task and the loss notice (record 8)")
       summary: Slice S3a proposal. The latest completed turn is the AHR prefix ending at the last agent message after the last user input with no tool call open; a turn in flight is left out, a recording with no completed turn is refused (=the session has no completed turn to seed from=), and the cut's highest =event_idx= is the covered sequence. =--seed-from= needs a task (=PROMPT= or =--prompt-file=). A lossy import prints =note: seeded from <id> (<source agent> → <target agent>) is lossy: <losses>= to stderr, and =--json= reports the coverage. The pending note under =--seed-from= in =specs/CLI/session.md= restates this for the command.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the S3 pending block, "Where it runs and what is recorded (record 9)"); How a fork is made (the executor sentence, for seeding only)
       summary: Slice S3a proposal. The parent's recording is read from the server that resolves the handle and the seeded session runs where =ah session new= launches it, not necessarily on the parent's executor. Its record names the parent as =forkedFrom= (not =continuesFrom=) with the import's mode, agents, covered sequence, capability revision and artifact digest; it inherits the parent's repository history and, when permitted, its account (=specs/Credentials-Management.md= item 1). Like =ah session resume --agent= it is not yet a step of the durable =SessionContinuationOperation=; Agent Session Supervision M8's =/branch= target-profile extension replaces this path.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/CLI/session.md
       sections: Planned Changes: Session Names, Descriptions, and Questions (the "Pending operator approval (FM2 slice S3, 2026-11-29)" note after the =--seed-from= paragraph)
       summary: Slice S3a proposal, the command's side of records 6 to 9: =ah session new --seed-from='s history would be the parent's recording up to its latest completed turn, imported into the agent =--agent= names (which may differ from the parent's) through its =AhrImportCapability= behind the import preflight, not a process or reconstruction fork; a recording with no completed turn and a launch with no task are refused, a lossy import prints a =note: seeded from …= line to stderr and =--json= reports the coverage, and the new session's record names the parent as =forkedFrom=. The option list's "Start with a fork of that session's history" and the paragraph's "from a fork of the named session's history" would read as that import.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Agent-Session-Supervision.md
       sections: 7.3 Target execution profile and capability (the pending note after the consumer paragraph)
       summary: Slice S3a proposal: =ah session new --seed-from= would be a second consumer of =AhrImportCapability= (records 6 to 9), importing the parent's AHR up to its latest completed turn into the agent =--agent= names, same or not; unlike =ah session resume --agent= it would run =preflight_continuation_import= first, so only a =native= target (Claude Code, Codex, Grok Build) is admitted today unless the operator exempts same-agent seeds (record 7); the seeded session is linked by =forkedFrom=, not =continues_from=, and is not yet a step of the durable =SessionContinuationOperation=.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/CLI/review.md
       sections: COMMON REVIEW OPTIONS (=--shared-context-fork=); ah review milestone (=--shared-context-fork=)
       summary: Slice S3a proposal, resolving a contradiction with "Seeding carries knowledge, not the parent's cache" (=specs/Persistent-Agents.md= § Seeding a session): =--shared-context-fork='s fork of each reviewer "via =--seed-from= so every reviewer gets a 100% prompt-cache hit" would name the fork mechanisms of § How a fork is made for its cache claim, or drop the claim if it keeps =--seed-from=; the =ah review milestone= option, built with it, follows the same ruling. FM12's Probe 2 in this plan, which asserts Turn 1 of a =--seed-from= fork reads at least 90% of the parent's cached prefix, carries a note of the same contradiction.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Credentials-Management.md
       sections: Durable Persistence and Lifecycle Preservation (item 1, Session Forking, and the implementation note on fork affinity)
       summary: Slice S3a proposal, with no change to what a seeded session inherits: item 1's =ah task create --seed-from= would read =ah session new --seed-from=, and its warm-cache reason for binding the inherited account would not apply to =--seed-from= (a seeded session's first request is a cache write); the seeded session would still inherit the parent's history exposure and, when permitted, its =associated_account=. The implementation note records that record 6 would make the seed by AHR import rather than =SessionForker=, with the account still resolved by item 1's rule.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Session-Lifecycle.md
       sections: Resume / Continuation and Account Affinity (Session forking)
       summary: Slice S3a proposal: the warm-cache reason for inheriting the parent's =associated_account= would not apply to =--seed-from=, whose first turn is a cache write ("Seeding carries knowledge, not the parent's cache"); a seeded session would still inherit the parent's history exposure and, when permitted, its account, and would be made by an AHR import (record 6), not by =SessionForker=.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
     - spec: specs/Manager-Agent-Invocations.md
       sections: Planned Changes: Server-Initiated Campaigns
       summary: Slice S3a proposal: a campaign manager would be seeded with =--seed-from <SESSION_ID>= (an id or a handle such as =@<name>=) instead of =--seed-from <alias>=, because the alias became the session's handle (=specs/Session-Handles.md= D1) and =ah session new= accepts a handle wherever a =SESSION_ID= is.
-      commits: pending
+      commits: 67b541d7d3
       approval: pending
 
 *** Deliverables
