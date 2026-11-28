@@ -201,23 +201,27 @@ impl DeferredSignals {
         )
     }
 
-    /// See the Linux variant. Darwin has no `sigtimedwait`: `pselect`
+    /// See the Linux variant, with one difference: Darwin reports no
+    /// terminal hangup here. Darwin has no `sigtimedwait`: `pselect`
     /// atomically restores the previous mask while asleep (and watches
     /// `wake`), and the `SA_SIGINFO` handlers installed by [`Self::new`] read
     /// what is delivered meanwhile.
     ///
-    /// Darwin does **not** keep a pending signal's sender. It keeps one
-    /// `si_pid` per process, which every signal posted to it overwrites (a
-    /// child's exit, a `kill(2)` from anybody); one of the signals delivered
-    /// together takes it and the others read 0. A signal that waited while
-    /// blocked — the command supervisor works with its signals blocked
-    /// between waits — is therefore reported with the sender of the *last*
-    /// signal posted, not its own: a parent's `SIGTERM` followed by a child's
-    /// exit, or by another process's `SIGUSR1`, reads as sent by that child or
-    /// that process (measured on Darwin 25.5). `sender` is then only a best
-    /// effort, which can drop a stop the parent did send; a parent that can
-    /// hands its requests over `wake` instead
-    /// (`crate::command_supervisor::StopChannel`).
+    /// Darwin does **not** keep a pending signal's sender. A `kill(2)` that
+    /// is delivered at once reports its sender; one that was pending — it
+    /// arrived while blocked, as the command supervisor's signals are between
+    /// its waits, or while the process was stopped — reports `si_pid` 0. The
+    /// one exception: a child's exit, stop or continue posted meanwhile sets
+    /// the process's `si_pid` to that child, and the next signal delivered
+    /// reads it (measured on Darwin 25.5, 2026-11-26). So `sender` is only a
+    /// best effort, which drops a stop the parent sent while the signals were
+    /// blocked; a parent that can hands its requests over `wake` instead
+    /// (`crate::command_supervisor::StopChannel`). For the same reason a
+    /// `SIGHUP` with `si_pid` 0 does not tell the kernel's hangup from a
+    /// stray `kill(2)`, and the terminal's hangup carries the pid of the
+    /// process that closed the terminal anyway: a delivered `SIGHUP` only
+    /// rings [`Self::take_hangup_doorbell`], and the caller asks the terminal
+    /// whether it hung up.
     #[cfg(target_os = "macos")]
     pub fn wait_from(
         &self,
@@ -226,7 +230,8 @@ impl DeferredSignals {
         wake: Option<std::os::fd::BorrowedFd<'_>>,
     ) -> io::Result<i32> {
         use std::os::fd::AsRawFd;
-        // -1 is nobody's si_pid: with no sender, only a hangup is accepted.
+        // -1 is nobody's si_pid: with no sender, nothing is accepted (a
+        // SIGHUP still rings the hangup doorbell).
         MAC_PARENT.store(sender.unwrap_or(-1), Ordering::Relaxed);
         let timeout = libc::timespec {
             tv_sec: timeout.as_secs() as _,
@@ -265,11 +270,23 @@ impl DeferredSignals {
         Ok(MAC_SIGNAL.swap(0, Ordering::Relaxed))
     }
 
+    /// Whether a `SIGHUP` was delivered since the last call, whoever sent it
+    /// (see [`Self::wait_from`]): the caller then asks its terminal whether
+    /// it hung up. A `SIGHUP` the process inherited ignored (`nohup`) is not
+    /// deferred, and never rings.
+    #[cfg(target_os = "macos")]
+    pub fn take_hangup_doorbell(&self) -> bool {
+        MAC_HANGUP.swap(false, Ordering::Relaxed)
+    }
+
     /// Darwin: a handler for every deferred signal, so `pselect` wakes for it
     /// (a `SIGCHLD` with the default action would not interrupt it). An
     /// ignored signal is not deferred, and keeps `SIG_IGN`.
     #[cfg(target_os = "macos")]
     fn install_mac_handlers(&mut self) -> io::Result<()> {
+        // A doorbell rung for an earlier deferral in this process is not this
+        // one's.
+        MAC_HANGUP.store(false, Ordering::Relaxed);
         for signal in MASKED_SIGNALS {
             if !self.defers(signal) {
                 continue;
@@ -310,19 +327,25 @@ const MAC_SI_USER: i32 = 0x10001;
 static MAC_PARENT: AtomicI32 = AtomicI32::new(0);
 #[cfg(target_os = "macos")]
 static MAC_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// A `SIGHUP` was delivered (see [`DeferredSignals::take_hangup_doorbell`]).
+#[cfg(target_os = "macos")]
+static MAC_HANGUP: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 extern "C" fn mac_signal(signal: i32, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // SAFETY: the kernel's siginfo for this delivery.
     let info = unsafe { &*info };
     // Darwin has no sigqueue: every si_pid is the kernel's. Still accept only
-    // what kill(2) reports (si_code 0 or SI_USER), never a queued code. The
-    // si_pid is that of the last signal posted to this process, not
-    // necessarily this one's (see `DeferredSignals::wait_from`).
+    // what kill(2) reports (si_code 0 or SI_USER), never a queued code. A
+    // signal that was pending reads si_pid 0, or a child's pid (see
+    // `DeferredSignals::wait_from`). Any SIGHUP rings the hangup doorbell:
+    // only the terminal can say whether it was a hangup.
+    if signal == libc::SIGHUP {
+        MAC_HANGUP.store(true, Ordering::Relaxed);
+    }
     if signal != libc::SIGCHLD
-        && ((matches!(info.si_code, 0 | MAC_SI_USER)
-            && info.si_pid == MAC_PARENT.load(Ordering::Relaxed))
-            || (signal == libc::SIGHUP && info.si_pid == 0))
+        && matches!(info.si_code, 0 | MAC_SI_USER)
+        && info.si_pid == MAC_PARENT.load(Ordering::Relaxed)
     {
         if signal == libc::SIGUSR1 {
             MAC_SIGNAL.store(signal, Ordering::Relaxed);

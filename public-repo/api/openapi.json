@@ -10712,6 +10712,14 @@
             ],
             "description": "The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):\na slug unique among the live sessions of its scope. Without one the\nsession is given a generated name (SH-AREQ3). A name a live session\nholds is refused with `409` naming that session, unless `replace`."
           },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the session (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), recorded as its origin\n(`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the\nsession `parentSessionId` names, else `unknown`.",
+            "example": "webui"
+          },
           "output": {
             "oneOf": [
               {
@@ -11021,6 +11029,14 @@
                 "description": "The channel this task arrived on (`specs/Communication-Channels.md`\n§ \"Channel Symmetry\").\n\nThe surface that submitted the task declares itself here — the\nlauncher, the WebUI, the CLI, or a chat channel together with the\nconversation the task came from. It is recorded on the task and copied\nonto every feedback request the task raises, so the request returns\nwhere the user started the work. A request that omits it arrived on\nthe REST API channel and is recorded as `rest_api`.\n\n```json\n{ \"origin\": { \"channel\": \"telegram\", \"conversationId\": \"-1001\", \"threadId\": \"42\" } }\n```"
               }
             ]
+          },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the task (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), which each of its sessions\nrecords as its origin (`specs/Session-Lifecycle.md` § Every Session on\nthe Lifecycle Feed, FES-AREQ10). Absent: a session started by another\n(`parentSessionId`) records its parent's origin, any other `unknown`.\nA malformed value is rejected when the body is parsed.",
+            "example": "webui"
           },
           "output": {
             "$ref": "#/components/schemas/OutputConfig",
@@ -15267,6 +15283,13 @@
         "type": "object",
         "description": "Filtering query parameters",
         "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A keyset page: the sessions after the one this cursor names, in\nplace of `page` and `offset`. The cursor is opaque; a list's\n`nextPage` carries it. A page costs the same wherever it is in the\nlist."
+          },
           "agent": {
             "type": [
               "string",
@@ -16190,6 +16213,24 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `ah.manager.role` label of a Manager's own session."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -16206,6 +16247,13 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
           "server": {
             "type": [
@@ -23280,11 +23328,27 @@
                   }
                 ]
               },
+              "manager": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ManagerRequest",
+                    "description": "The session's `manager` block (its consent to the Manager and its\ntiming mode), as its own server stores it: present on a single\nsession (`GET /api/v1/sessions/{id}`) whose task stored one, absent\non a list item and on every other answer. Another server's evaluation\nscheduler reads it from here when it evaluates the session's item\n(`specs/Manager-Agent.md` § The evaluation scheduler, \"Sessions on\nother servers\")."
+                  }
+                ]
+              },
               "org_id": {
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "originFrontEnd": {
+                "type": "string",
+                "description": "The front-end the session was started from (`cli`, `ah-lite`,\n`webui`, `tui`, `manager`, an extension's front-end id), set when the\nsession is created and never changed (`specs/Session-Lifecycle.md`\n§ Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;\na session recorded before the field, and a payload from an older\nserver that omits it, read `unknown`.",
+                "example": "cli"
               },
               "parentSessionIds": {
                 "type": "array",
@@ -23583,6 +23647,13 @@
               "type": "string"
             },
             "description": "The classes the agent's signals cannot observe."
+          },
+          "unregistered_with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The session is `running`, and these servers (catalog names, sorted)\nhave not yet accepted its registration from this host's daemon: a\nreference to the session there answers `404` until they do. The\ndaemon keeps registering it. Clients show it as\n`unregistered (<servers>)`. Set only by the daemon of the session's\nown host; empty otherwise and from servers that predate it."
           }
         }
       },

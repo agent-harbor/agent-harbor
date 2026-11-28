@@ -1894,6 +1894,7 @@ impl ViewModel {
             };
 
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
+                .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
                 .starting_point(starting_point)
                 .working_copy_mode(working_copy_mode)
                 .description(description.clone())

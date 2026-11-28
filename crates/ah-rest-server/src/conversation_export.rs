@@ -465,12 +465,14 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/session-m5-html".to_string(),
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),
                 logs: "/api/v1/sessions/session-m5-html/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
         }
     }
 

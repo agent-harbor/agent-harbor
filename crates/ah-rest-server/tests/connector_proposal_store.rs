@@ -364,6 +364,95 @@ async fn a_stale_executor_is_refused(db: &Database, workspace: &Path) {
     );
 }
 
+/// A policy rejection of an unsent call (`ProposalStore::reject_unsent`,
+/// APR-AREQ10 "Held steps") is taken only under the live claim: a claim taken
+/// over is refused, the proposal untouched, and its effect-log entry closed
+/// as superseded (so it does not read as a claim that may still send); the
+/// live claim's rejection closes its entry `failed` with the
+/// `rejected_unsent` result, and the proposal, now rejected, cannot be
+/// claimed or rejected again.
+async fn a_policy_rejection_needs_the_live_claim(db: &Database, workspace: &Path) {
+    use ah_rest_server::proposal_store::REJECTED_UNSENT_OUTCOME;
+    let store = ProposalStore::new(db, fresh_org());
+    let record = refund(workspace, Utc::now());
+    store.insert(&record).await.expect("insert");
+    let claim_a = store
+        .update(&record.id, |record| {
+            record.decide(
+                &owner(),
+                Verdict::Approve,
+                None,
+                Utc::now() - Duration::hours(1),
+                EXECUTION_CLAIM_LEASE_SECONDS,
+            )?;
+            Ok::<_, DecisionError>(record.execution_claim().unwrap().to_string())
+        })
+        .await
+        .expect("store")
+        .expect("decided");
+    let claim_b = store
+        .update(&record.id, |record| {
+            record.begin_execution(Utc::now(), EXECUTION_CLAIM_LEASE_SECONDS)?;
+            Ok::<_, ExecutionClaimError>(record.execution_claim().unwrap().to_string())
+        })
+        .await
+        .expect("store")
+        .expect("taken over");
+    let policy = Approver {
+        subject: "policy:default@3".to_string(),
+        person: None,
+    };
+    let note = "denied by policy, revision 3";
+
+    let stale = store.reject_unsent(&record.id, &claim_a, &policy, note).await.expect("store");
+    assert_eq!(
+        stale,
+        Err(ExecutionClaimError::StaleClaim(record.id.clone()))
+    );
+    let unchanged = store.get(&record.id).await.expect("get");
+    assert_eq!(unchanged.status, ProposalStatus::Approved);
+    assert_eq!(unchanged.execution_claim(), Some(claim_b.as_str()));
+
+    let rejected = store
+        .reject_unsent(&record.id, &claim_b, &policy, note)
+        .await
+        .expect("store")
+        .expect("the live claim rejects");
+    assert_eq!(rejected.status, ProposalStatus::Rejected);
+    assert_eq!(rejected.execution, ExecutionState::NotStarted);
+    let decision = rejected.decision.as_ref().expect("decided");
+    assert_eq!(decision.subject, policy.subject);
+    assert_eq!(decision.note.as_deref(), Some(note));
+    assert_eq!(store.get(&record.id).await.expect("get"), rejected);
+    assert!(matches!(
+        store.reject_unsent(&record.id, &claim_b, &policy, note).await.expect("store"),
+        Err(ExecutionClaimError::NotApproved { .. })
+    ));
+    assert!(matches!(
+        store
+            .update(&record.id, |record| record
+                .begin_execution(Utc::now(), EXECUTION_CLAIM_LEASE_SECONDS))
+            .await
+            .expect("store"),
+        Err(ExecutionClaimError::NotApproved { .. })
+    ));
+
+    let effects = store.effects(&record.id).await.expect("effects");
+    assert_eq!(effects.len(), 2, "{effects:#?}");
+    for (effect, claim, superseded) in [
+        (&effects[0], &claim_a, true),
+        (&effects[1], &claim_b, false),
+    ] {
+        assert_eq!(&effect.claim_token, claim);
+        assert_eq!(effect.superseded, superseded, "{effect:#?}");
+        let outcome = effect.outcome.as_ref().expect("closed");
+        assert_eq!(outcome.outcome, "failed");
+        let result: serde_json::Value = serde_json::from_str(&outcome.result).unwrap();
+        assert_eq!(result["outcome"], REJECTED_UNSENT_OUTCOME);
+        assert_eq!(result["subject"], policy.subject.as_str());
+    }
+}
+
 async fn all(log: &mut FailureLog, db: &Database, workspace: &Path) {
     log.record(format_args!("records, reads and refuses"));
     records_reads_and_refuses(db, workspace).await;
@@ -373,6 +462,8 @@ async fn all(log: &mut FailureLog, db: &Database, workspace: &Path) {
     concurrent_approvals_claim_once(db, workspace).await;
     log.record(format_args!("a stale executor is refused"));
     a_stale_executor_is_refused(db, workspace).await;
+    log.record(format_args!("a policy rejection needs the live claim"));
+    a_policy_rejection_needs_the_live_claim(db, workspace).await;
 }
 
 /// Hold and approve one proposal (its claim open) before the database is

@@ -1,0 +1,79 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# vam_recording_rules_dedupe_two_machines: the recording rules of
+# docs/guides/vcs-activity/recording-rules.yaml over the expositions of two
+# machines (`laptop` and `desktop`) whose daemons both mirror one repository.
+# The desktop is one fetch behind: it has not seen Bob's last change, so its
+# values are lower bounds. The deduplicated values are the laptop's, and a
+# sum over authors or file types counts each change once.
+#
+# Run: promtool test rules tests/vcs-activity/recording_rules_test.yaml
+# (crates/ah-vcs-activity/tests/recording_rules.rs runs it).
+rule_files:
+  - ../../docs/guides/vcs-activity/recording-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # Commits: Alice 3 on both machines; Bob 2 on the laptop, 1 on the
+      # desktop.
+      - series: 'ah_vcs_author_commits{instance="laptop",job="ah-server",repo="github.com/acme/widget",author="alice@example.com",window="30d"}'
+        values: '3x15'
+      - series: 'ah_vcs_author_commits{instance="desktop",job="ah-server",repo="github.com/acme/widget",author="alice@example.com",window="30d"}'
+        values: '3x15'
+      - series: 'ah_vcs_author_commits{instance="laptop",job="ah-server",repo="github.com/acme/widget",author="bob@example.com",window="30d"}'
+        values: '2x15'
+      - series: 'ah_vcs_author_commits{instance="desktop",job="ah-server",repo="github.com/acme/widget",author="bob@example.com",window="30d"}'
+        values: '1x15'
+      # Lines: Alice's Rust and Markdown, Bob's Rust (the desktop lacks
+      # Bob's last 4 lines).
+      - series: 'ah_vcs_author_lines{instance="laptop",job="ah-server",repo="github.com/acme/widget",author="alice@example.com",file_type="rust",change="added",window="30d"}'
+        values: '10x15'
+      - series: 'ah_vcs_author_lines{instance="desktop",job="ah-server",repo="github.com/acme/widget",author="alice@example.com",file_type="rust",change="added",window="30d"}'
+        values: '10x15'
+      - series: 'ah_vcs_author_lines{instance="laptop",job="ah-server",repo="github.com/acme/widget",author="alice@example.com",file_type="markdown",change="edited",window="30d"}'
+        values: '2x15'
+      - series: 'ah_vcs_author_lines{instance="desktop",job="ah-server",repo="github.com/acme/widget",author="alice@example.com",file_type="markdown",change="edited",window="30d"}'
+        values: '2x15'
+      - series: 'ah_vcs_author_lines{instance="laptop",job="ah-server",repo="github.com/acme/widget",author="bob@example.com",file_type="rust",change="added",window="30d"}'
+        values: '7x15'
+      - series: 'ah_vcs_author_lines{instance="desktop",job="ah-server",repo="github.com/acme/widget",author="bob@example.com",file_type="rust",change="added",window="30d"}'
+        values: '3x15'
+    promql_expr_test:
+      - expr: ah_vcs:author_commits:dedup
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ah_vcs:author_commits:dedup{repo="github.com/acme/widget",author="alice@example.com",window="30d"}'
+            value: 3
+          - labels: 'ah_vcs:author_commits:dedup{repo="github.com/acme/widget",author="bob@example.com",window="30d"}'
+            value: 2
+      # The repository's commits, every author: 5, not the 9 a sum over
+      # both machines would give.
+      - expr: sum by (repo) (ah_vcs:author_commits:dedup{window="30d"})
+        eval_time: 10m
+        exp_samples:
+          - labels: '{repo="github.com/acme/widget"}'
+            value: 5
+      - expr: ah_vcs:author_lines:dedup{author="bob@example.com"}
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ah_vcs:author_lines:dedup{repo="github.com/acme/widget",author="bob@example.com",file_type="rust",change="added",window="30d"}'
+            value: 7
+      - expr: ah_vcs:author_lines_by_type:sum
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ah_vcs:author_lines_by_type:sum{author="alice@example.com",file_type="rust",change="added",window="30d"}'
+            value: 10
+          - labels: 'ah_vcs:author_lines_by_type:sum{author="alice@example.com",file_type="markdown",change="edited",window="30d"}'
+            value: 2
+          - labels: 'ah_vcs:author_lines_by_type:sum{author="bob@example.com",file_type="rust",change="added",window="30d"}'
+            value: 7
+      # Rust lines, every author: 17.
+      - expr: sum by (file_type) (ah_vcs:author_lines_by_type:sum{file_type="rust"})
+        eval_time: 10m
+        exp_samples:
+          - labels: '{file_type="rust"}'
+            value: 17

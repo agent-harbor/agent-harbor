@@ -947,6 +947,26 @@ async fn pump_stdout_with_replies<R>(
                     }
                 }
             }
+            // Protocol 1.5: a plugin asks the intents layer to run an intent,
+            // with its Extension as the origin (`crate::plugin_intents`).
+            ah_plugin_protocol::messages::INTENT_RUN_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                if let crate::plugin_intents::IntentLine::Answer { tenant, result } =
+                    crate::plugin_intents::decide(
+                        envelope.scope.as_deref(),
+                        envelope.tenant.as_deref(),
+                        &envelope.params,
+                        &crate::plugin_intents::NoLinks,
+                    )
+                {
+                    let _ = replies.send(crate::plugin_intents::result_line(
+                        tenant.as_deref(),
+                        &result,
+                    ));
+                }
+            }
             "slot/upsert" => {
                 if let Ok(params) = serde_json::from_value::<SlotUpsertParams>(envelope.params) {
                     plugin_frame_hub().push_slot_upsert(&targets, &params);

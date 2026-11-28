@@ -62,7 +62,10 @@ pub const SESSION_LIFECYCLE_CAUGHT_UP_SSE_EVENT: &str = "caught_up";
 pub enum SessionLifecycleKind {
     /// The server learned of a new session.
     SessionCreated,
-    /// A session's status changed to a non-terminal status.
+    /// A session's status changed to a non-terminal status, or the
+    /// enrolled executor it runs on (`executor`) changed while its status
+    /// stayed the same (`previousStatus` equals `status`): the session was
+    /// placed or routed after it was created.
     SessionStatusChanged,
     /// A session reached a terminal status ([`SessionStatus::is_terminal`]);
     /// `status` says which (completed, failed, cancelled, stopped, ...).
@@ -118,6 +121,13 @@ pub struct SessionLifecycleEvent {
     /// (Self-Hosted-Fleet.md §3.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// The front-end the session was started from
+    /// ([`crate::Session::origin_front_end`], FES-AREQ10). On every frame,
+    /// `session_removed` included; a frame from an older server that omits
+    /// it reads `unknown`.
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, example = "cli"))]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
     /// When the server recorded the change.
     pub at: DateTime<Utc>,
 }
@@ -143,6 +153,7 @@ impl SessionLifecycleEvent {
             updated_at: Some(session.updated_at),
             ended_at: session.ended_at,
             executor: None,
+            origin_front_end: session.origin_front_end.clone(),
             at,
         }
     }
@@ -295,6 +306,7 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: Some("exec-1".to_string()),
+            origin_front_end: ah_domain_types::OriginFrontEnd::AhLite,
             at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("timestamp"),
         };
         let json = serde_json::to_value(&event).expect("serialize");
@@ -302,6 +314,7 @@ mod tests {
         assert_eq!(json["sessionId"], "s-1");
         assert_eq!(json["previousStatus"], "queued");
         assert_eq!(json["executor"], "exec-1");
+        assert_eq!(json["originFrontEnd"], "ah-lite");
         assert!(json.get("repo").is_none());
         // A frame without an executor (an older server, a server-resident
         // session) still decodes.
@@ -309,6 +322,15 @@ mod tests {
         without.as_object_mut().expect("object").remove("executor");
         let decoded: SessionLifecycleEvent = serde_json::from_value(without).expect("decode");
         assert_eq!(decoded.executor, None);
+        // A frame without an origin (a server from before FES-M2) reads
+        // `unknown`.
+        let mut without = serde_json::to_value(&event).expect("serialize");
+        without.as_object_mut().expect("object").remove("originFrontEnd");
+        let decoded: SessionLifecycleEvent = serde_json::from_value(without).expect("decode");
+        assert_eq!(
+            decoded.origin_front_end,
+            ah_domain_types::OriginFrontEnd::Unknown
+        );
         let back: SessionLifecycleEvent = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, event);
     }

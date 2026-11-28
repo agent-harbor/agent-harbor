@@ -1,0 +1,566 @@
+{
+ "schema": "voice-poc.bulgarian.stress-key.v1",
+ "seed": 20261126,
+ "clips": {
+  "c001": {
+   "candidate": "mms-tts-bul",
+   "pair": "p02",
+   "intended": "B",
+   "sentence": "Нямам нито пара в джоба си.",
+   "sha256": "17da4fd5f97a2927263695635fc67085a6a6d4bcdbed5c446ca801291cdf6672"
+  },
+  "c002": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p01",
+   "intended": "A",
+   "sentence": "Голяма вълна заля брега.",
+   "sha256": "bcfba6109b8d26067a58e36775197a7c1ca5241faa0a7dd9b3c57b55d9703a05"
+  },
+  "c003": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p08",
+   "intended": "B",
+   "sentence": "За празника дядо коли агне.",
+   "sha256": "1b19fff7e35f9b10b34f1804ec4602498a760ba3161588b794b3c824af82a3ea"
+  },
+  "c004": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p07",
+   "intended": "A",
+   "sentence": "Купих нов атлас на света.",
+   "sha256": "ae437e6a9f61383b16710e56786b1c48805be3ff76640ab41cedef8045cfb574"
+  },
+  "c005": {
+   "candidate": "daria",
+   "pair": "p07",
+   "intended": "A",
+   "sentence": "Купих нов атлас на света.",
+   "sha256": "3b393c3de754b955ca06b329aedb88abf2d2ab02bbaf87aae083f67632798c2f"
+  },
+  "c006": {
+   "candidate": "piper-dimitar",
+   "pair": "p02",
+   "intended": "B",
+   "sentence": "Нямам нито пара в джоба си.",
+   "sha256": "5b2cd1040d9dc09f1691bd04cc4fc8eba8c94fe62a9503d2c515557cfe0d1c04"
+  },
+  "c007": {
+   "candidate": "piper-dimitar",
+   "pair": "p03",
+   "intended": "B",
+   "sentence": "Той е роден през зимата.",
+   "sha256": "d4dd9f28e37669addd843bcce1ec44421ab07eb1e4e07fc0ab3fe1a4651cb0a9"
+  },
+  "c008": {
+   "candidate": "daria",
+   "pair": "p04",
+   "intended": "A",
+   "sentence": "Посетихме стария замък на хълма.",
+   "sha256": "3701140cf734261135fa9a2d690acddb73d8d12df95bbb30d8b0a6d9aa85e761"
+  },
+  "c009": {
+   "candidate": "piper-dimitar",
+   "pair": "p09",
+   "intended": "B",
+   "sentence": "Стрелецът цели точно в центъра.",
+   "sha256": "d9ce753cdeade938c75e94355d21bc9d25abe37c9f9b97e174833468b1f47303"
+  },
+  "c010": {
+   "candidate": "piper-dimitar",
+   "pair": "p04",
+   "intended": "B",
+   "sentence": "Купих нов замък за вратата.",
+   "sha256": "0367c49d425e3c2b8b06212af99de1ae416b99361a118cd5dc4386f9f0338dc4"
+  },
+  "c011": {
+   "candidate": "piper-dimitar",
+   "pair": "p05",
+   "intended": "B",
+   "sentence": "Линиите на чертежа са прави.",
+   "sha256": "c403f41bb018a581f4e8e2cc542b0dc2015e1258e69e7b2a0f3163bb224babed"
+  },
+  "c012": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p04",
+   "intended": "B",
+   "sentence": "Купих нов замък за вратата.",
+   "sha256": "59c58c3fb298829ba3160b8451189b0b61536ef560294a83c0bda94c736bbce0"
+  },
+  "c013": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p06",
+   "intended": "A",
+   "sentence": "Нямаме достатъчно пари за ремонта.",
+   "sha256": "093fa04e137b7f24d9d6d2857437e6905415c3e0ca7e0b96c3035946430f6f64"
+  },
+  "c014": {
+   "candidate": "daria",
+   "pair": "p09",
+   "intended": "A",
+   "sentence": "Имаме ясни цели за годината.",
+   "sha256": "8e8b801c0e1abb0bd59e9e566f0a7be0fc9c7cf923c180abd25665ef4a13c0b0"
+  },
+  "c015": {
+   "candidate": "daria",
+   "pair": "p01",
+   "intended": "B",
+   "sentence": "Пуловерът е изплетен от вълна.",
+   "sha256": "131c2f2ced7454a89b0fe92d2c1f60be926702cbe8cc82549d2f3b19d904266c"
+  },
+  "c016": {
+   "candidate": "mms-tts-bul",
+   "pair": "p09",
+   "intended": "B",
+   "sentence": "Стрелецът цели точно в центъра.",
+   "sha256": "42b042b9f8328ec33e4102d9e1a0cd9a7cdbcca755b031e9a5bc1410f1d6fcb1"
+  },
+  "c017": {
+   "candidate": "daria",
+   "pair": "p06",
+   "intended": "A",
+   "sentence": "Нямаме достатъчно пари за ремонта.",
+   "sha256": "a058ef8985421362cd784801c4138ffb669843da0dcc9c3c1848cabacfe6b25d"
+  },
+  "c018": {
+   "candidate": "daria",
+   "pair": "p08",
+   "intended": "A",
+   "sentence": "Пред къщата има две коли.",
+   "sha256": "16f18c4824861dc00adc31005ea3fe59fa2e1474e54d526113baaa061dfda4e0"
+  },
+  "c019": {
+   "candidate": "mms-tts-bul",
+   "pair": "p10",
+   "intended": "B",
+   "sentence": "Мама бели картофи за супата.",
+   "sha256": "33bdfa8213282f69eb584438804dc80a0d7ec45565ab7d3766dd6cd796268e11"
+  },
+  "c020": {
+   "candidate": "daria",
+   "pair": "p10",
+   "intended": "A",
+   "sentence": "Тя носи бели обувки.",
+   "sha256": "80db541fa5e8368a09089892903e1f271d8c8ead77c8141e2567951a17ac1d04"
+  },
+  "c021": {
+   "candidate": "piper-dimitar",
+   "pair": "p01",
+   "intended": "A",
+   "sentence": "Голяма вълна заля брега.",
+   "sha256": "d65942dd562fc55182400ebbcaf1c33fc9e987b85b5f3c58c826cf33391b2c52"
+  },
+  "c022": {
+   "candidate": "mms-tts-bul",
+   "pair": "p08",
+   "intended": "B",
+   "sentence": "За празника дядо коли агне.",
+   "sha256": "3cab5552506455b961c58a7c1f129ccb57002c2d01caf66b3c218152f518fa3f"
+  },
+  "c023": {
+   "candidate": "daria",
+   "pair": "p07",
+   "intended": "B",
+   "sentence": "Роклята е ушита от червен атлас.",
+   "sha256": "4db154350569c60758d4569819361cd4b029bd722165f37d1db32f2182021f7b"
+  },
+  "c024": {
+   "candidate": "daria",
+   "pair": "p05",
+   "intended": "B",
+   "sentence": "Линиите на чертежа са прави.",
+   "sha256": "60112b83e68bcffe78f0b74811eae2aac1b6da9f537c9ae83ca2dd22e6743b2b"
+  },
+  "c025": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p08",
+   "intended": "A",
+   "sentence": "Пред къщата има две коли.",
+   "sha256": "625441bf9407957520f4b1ec374758df8a13b218a52a986b69dca768302c4159"
+  },
+  "c026": {
+   "candidate": "piper-dimitar",
+   "pair": "p08",
+   "intended": "A",
+   "sentence": "Пред къщата има две коли.",
+   "sha256": "7305fff203a9ccb760e683a36b663a545c1db730fdbad5e982a65a7272af3909"
+  },
+  "c027": {
+   "candidate": "mms-tts-bul",
+   "pair": "p08",
+   "intended": "A",
+   "sentence": "Пред къщата има две коли.",
+   "sha256": "fa703effc3e31db56113456e21f84a52b0735f7cad67984d807f8587e5efeb9a"
+  },
+  "c028": {
+   "candidate": "mms-tts-bul",
+   "pair": "p02",
+   "intended": "A",
+   "sentence": "От чайника излиза гореща пара.",
+   "sha256": "666571c2fe98c0ec533565c2f9dee15b644b70c3b01d0c8007a265cdae393cb7"
+  },
+  "c029": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p03",
+   "intended": "A",
+   "sentence": "Това е моят роден град.",
+   "sha256": "c6ef2ca69adf456848444bef3a34feb69ca3419d3fc6215a1621181b17550a43"
+  },
+  "c030": {
+   "candidate": "piper-dimitar",
+   "pair": "p10",
+   "intended": "B",
+   "sentence": "Мама бели картофи за супата.",
+   "sha256": "c012c24d987e6cc4186158fc4883a5e4a71596691960ead5048c8295659dd0e9"
+  },
+  "c031": {
+   "candidate": "piper-dimitar",
+   "pair": "p07",
+   "intended": "A",
+   "sentence": "Купих нов атлас на света.",
+   "sha256": "8688ed6529497852bd0c93ebe5a7b17e8ea7f6f29ff43a37e2ff4150701bb7d8"
+  },
+  "c032": {
+   "candidate": "daria",
+   "pair": "p02",
+   "intended": "B",
+   "sentence": "Нямам нито пара в джоба си.",
+   "sha256": "475c542fe4f61269758fd48469e0629dd2cd054bdd0f3fb27d98ec225b8c6b79"
+  },
+  "c033": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p10",
+   "intended": "B",
+   "sentence": "Мама бели картофи за супата.",
+   "sha256": "faa43c04b4deceb40e3e87500e4d171e95f8257522917c963b12b200bb5a1d10"
+  },
+  "c034": {
+   "candidate": "daria",
+   "pair": "p10",
+   "intended": "B",
+   "sentence": "Мама бели картофи за супата.",
+   "sha256": "5613d20e54ff78b0c013d8de49638071f32f6ef616f227620dfbfcf0f8929530"
+  },
+  "c035": {
+   "candidate": "daria",
+   "pair": "p02",
+   "intended": "A",
+   "sentence": "От чайника излиза гореща пара.",
+   "sha256": "dca378f64ff0683f1faad5c1ffd887d7285058686569344f88e075b43d4c38a9"
+  },
+  "c036": {
+   "candidate": "mms-tts-bul",
+   "pair": "p10",
+   "intended": "A",
+   "sentence": "Тя носи бели обувки.",
+   "sha256": "406a602c05bfdc8d989016b7789bce2da5990c48566fc43004973a87e4436df9"
+  },
+  "c037": {
+   "candidate": "piper-dimitar",
+   "pair": "p05",
+   "intended": "A",
+   "sentence": "Той прави кафе всяка сутрин.",
+   "sha256": "a4fff7228df5b95e3731b78e229faed7752eda48ae614fe00d01cb9a0d372daf"
+  },
+  "c038": {
+   "candidate": "mms-tts-bul",
+   "pair": "p01",
+   "intended": "A",
+   "sentence": "Голяма вълна заля брега.",
+   "sha256": "8ccfb73cc8767b5bdf27ee0a7f75e086e1020cfe8cd842706b1b9825e88d8051"
+  },
+  "c039": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p01",
+   "intended": "B",
+   "sentence": "Пуловерът е изплетен от вълна.",
+   "sha256": "120d576251c1e317c19edbb5362ee981cd830ab69b521baa232cf0199286b9ba"
+  },
+  "c040": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p05",
+   "intended": "B",
+   "sentence": "Линиите на чертежа са прави.",
+   "sha256": "e98d1dfb880e6370294c1a06e6454bd557e28154b252e8805f3892da1c4e2d5b"
+  },
+  "c041": {
+   "candidate": "piper-dimitar",
+   "pair": "p06",
+   "intended": "B",
+   "sentence": "Чаят е толкова горещ, че пари.",
+   "sha256": "0e8a4a463bf888025479246db499c0420298e37f3e222fad6d82953a57eacc46"
+  },
+  "c042": {
+   "candidate": "piper-dimitar",
+   "pair": "p01",
+   "intended": "B",
+   "sentence": "Пуловерът е изплетен от вълна.",
+   "sha256": "5a1f3ce482a7655eef6f08d0ee1d5d9c4cd09592b06c8a8de504700d4f7700e5"
+  },
+  "c043": {
+   "candidate": "piper-dimitar",
+   "pair": "p10",
+   "intended": "A",
+   "sentence": "Тя носи бели обувки.",
+   "sha256": "72c032d2f509a45485ae54cd317d031caa9191d1c50500a70bd004cbe6f87a64"
+  },
+  "c044": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p04",
+   "intended": "A",
+   "sentence": "Посетихме стария замък на хълма.",
+   "sha256": "abb46d3fd29f22bd2980b5ede1b8e19b4dafd6c4bd86416d7261ba67a1fd34fc"
+  },
+  "c045": {
+   "candidate": "piper-dimitar",
+   "pair": "p02",
+   "intended": "A",
+   "sentence": "От чайника излиза гореща пара.",
+   "sha256": "f34f376e4237af712f3c43f9d153968c82c3809a402c0fe57fdec898e4a7019f"
+  },
+  "c046": {
+   "candidate": "mms-tts-bul",
+   "pair": "p05",
+   "intended": "A",
+   "sentence": "Той прави кафе всяка сутрин.",
+   "sha256": "411db46cfc27508e5f4afd49d8c79629064e0b93b449c3e2d60c9a85b814de5b"
+  },
+  "c047": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p02",
+   "intended": "B",
+   "sentence": "Нямам нито пара в джоба си.",
+   "sha256": "0cfebaa7d32ed30f1961304de1f9107572bace2ba796e14844a1abf0fa0b4e66"
+  },
+  "c048": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p07",
+   "intended": "B",
+   "sentence": "Роклята е ушита от червен атлас.",
+   "sha256": "b36e85ee89aab50687483def4e0dd3154a7715461233407d1989edd558977d27"
+  },
+  "c049": {
+   "candidate": "daria",
+   "pair": "p04",
+   "intended": "B",
+   "sentence": "Купих нов замък за вратата.",
+   "sha256": "6edd2e5095e5c8cf467c48a695bd54d6521476ec4fc6a6be29ed1dfabcaeb19e"
+  },
+  "c050": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p03",
+   "intended": "B",
+   "sentence": "Той е роден през зимата.",
+   "sha256": "35e70e118aaef9773887e859bf20a7173f1e12cff2e981b921294dd1a42df4f1"
+  },
+  "c051": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p10",
+   "intended": "A",
+   "sentence": "Тя носи бели обувки.",
+   "sha256": "117f1007601b536ea6b1cfe598773d5bb39a35e7cef6ae270cecbf9973819429"
+  },
+  "c052": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p02",
+   "intended": "A",
+   "sentence": "От чайника излиза гореща пара.",
+   "sha256": "78111eeaa52cbf09b8dbfbd3fda1c6e049393d104218daff89dae70ae467cbf8"
+  },
+  "c053": {
+   "candidate": "piper-dimitar",
+   "pair": "p04",
+   "intended": "A",
+   "sentence": "Посетихме стария замък на хълма.",
+   "sha256": "afc4d3047c4eec0f09b89abab2da191ae0447ef5edab0bdb6a9978a7a622865d"
+  },
+  "c054": {
+   "candidate": "daria",
+   "pair": "p03",
+   "intended": "B",
+   "sentence": "Той е роден през зимата.",
+   "sha256": "c92ecf10ff609bb012f6ff029f579543971b8511fc8e427ca29d8d6c3c694baa"
+  },
+  "c055": {
+   "candidate": "mms-tts-bul",
+   "pair": "p05",
+   "intended": "B",
+   "sentence": "Линиите на чертежа са прави.",
+   "sha256": "45980b0aa05417efbb592e36c7a654098a4547e3feb3be7afc62acf21e434dcb"
+  },
+  "c056": {
+   "candidate": "mms-tts-bul",
+   "pair": "p03",
+   "intended": "B",
+   "sentence": "Той е роден през зимата.",
+   "sha256": "4c88369455c3ea999ee623e437eb7a4761bc0e54d5191f08c6547e2b42151ca4"
+  },
+  "c057": {
+   "candidate": "piper-dimitar",
+   "pair": "p08",
+   "intended": "B",
+   "sentence": "За празника дядо коли агне.",
+   "sha256": "0eedfb08af65b299b1b70518ad167c6c8e3b0a7e2da494664d396d1d11959d7c"
+  },
+  "c058": {
+   "candidate": "mms-tts-bul",
+   "pair": "p04",
+   "intended": "A",
+   "sentence": "Посетихме стария замък на хълма.",
+   "sha256": "12a0e8266c0672796b500f4c9f1ba30c22795e74bfad8b1d00ef883d59476f4e"
+  },
+  "c059": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p09",
+   "intended": "A",
+   "sentence": "Имаме ясни цели за годината.",
+   "sha256": "babdddd7517abdffa6e7bfc821f4cc42a0e37e1aa1e0f83fe975c2dd608a9e74"
+  },
+  "c060": {
+   "candidate": "daria",
+   "pair": "p09",
+   "intended": "B",
+   "sentence": "Стрелецът цели точно в центъра.",
+   "sha256": "2191645bc4bb36d88a1fc94ed41c6ff45c6db776a0eb0b722d02f5f285c10895"
+  },
+  "c061": {
+   "candidate": "mms-tts-bul",
+   "pair": "p07",
+   "intended": "B",
+   "sentence": "Роклята е ушита от червен атлас.",
+   "sha256": "c1dab4810f5834a0d184366bd9805bb270c808dea795b21c9d356f90994bab3e"
+  },
+  "c062": {
+   "candidate": "daria",
+   "pair": "p05",
+   "intended": "A",
+   "sentence": "Той прави кафе всяка сутрин.",
+   "sha256": "d081644f998972966d79ef99763f3d3d8363716119d83cef388033544c0fb7b8"
+  },
+  "c063": {
+   "candidate": "daria",
+   "pair": "p06",
+   "intended": "B",
+   "sentence": "Чаят е толкова горещ, че пари.",
+   "sha256": "e616b410c5cc0b872aaaa5ba20e4a4801f0541cd14e425e1c77bb8427432e2b2"
+  },
+  "c064": {
+   "candidate": "daria",
+   "pair": "p03",
+   "intended": "A",
+   "sentence": "Това е моят роден град.",
+   "sha256": "df71684ed634d6b6dace8950abec869955f5f2c8a99b8000e032b5d61ab185e7"
+  },
+  "c065": {
+   "candidate": "mms-tts-bul",
+   "pair": "p04",
+   "intended": "B",
+   "sentence": "Купих нов замък за вратата.",
+   "sha256": "9f5b9fe3360dcc28aeb4e5a2c55a4db15807fbccd490f62cb4b118a90d6aba92"
+  },
+  "c066": {
+   "candidate": "mms-tts-bul",
+   "pair": "p06",
+   "intended": "A",
+   "sentence": "Нямаме достатъчно пари за ремонта.",
+   "sha256": "f23d41a7e6668fc730aa6d4655489a79943e3644c1e395b6abf080bac8b0744a"
+  },
+  "c067": {
+   "candidate": "mms-tts-bul",
+   "pair": "p06",
+   "intended": "B",
+   "sentence": "Чаят е толкова горещ, че пари.",
+   "sha256": "343a71a2967b7146ed24c81511484f138c2c1fe35884bb6f3445c37bdc2eb8eb"
+  },
+  "c068": {
+   "candidate": "piper-dimitar",
+   "pair": "p09",
+   "intended": "A",
+   "sentence": "Имаме ясни цели за годината.",
+   "sha256": "516c028f20928fc0771f28a827e9bc0481b872abdb9c6c770966cba6a37287bb"
+  },
+  "c069": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p06",
+   "intended": "B",
+   "sentence": "Чаят е толкова горещ, че пари.",
+   "sha256": "8335a1ca462b408d2d0ce3ac0ff097498a548c8f7cd0e5ffa1d0d83058125b2b"
+  },
+  "c070": {
+   "candidate": "mms-tts-bul",
+   "pair": "p03",
+   "intended": "A",
+   "sentence": "Това е моят роден град.",
+   "sha256": "322bb3acc98d8821fab902a21ae49844c423541b6876a30545e66d8c239e0b0f"
+  },
+  "c071": {
+   "candidate": "mms-tts-bul",
+   "pair": "p07",
+   "intended": "A",
+   "sentence": "Купих нов атлас на света.",
+   "sha256": "6b2b3d17bb8271299aa382eaeee8830c0d40679bc415762911a79fb0aafce3e5"
+  },
+  "c072": {
+   "candidate": "piper-dimitar",
+   "pair": "p07",
+   "intended": "B",
+   "sentence": "Роклята е ушита от червен атлас.",
+   "sha256": "179b2bf5018a4e317531c5ed8debe1b02f023ac0b8ae592ce16626d068c92dc5"
+  },
+  "c073": {
+   "candidate": "daria",
+   "pair": "p08",
+   "intended": "B",
+   "sentence": "За празника дядо коли агне.",
+   "sha256": "02722096c339df671d42bedeac1deae160da75fb0188e1620537aad78fa32b32"
+  },
+  "c074": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p05",
+   "intended": "A",
+   "sentence": "Той прави кафе всяка сутрин.",
+   "sha256": "d84a9b4f817bfb4ae28a8cfe98ce9e796d808babe6f3e558c45a614764e61f28"
+  },
+  "c075": {
+   "candidate": "mms-tts-bul",
+   "pair": "p01",
+   "intended": "B",
+   "sentence": "Пуловерът е изплетен от вълна.",
+   "sha256": "eab312700e9a9e5c5e2f23e356c3366a0477abed801d916c6bb0a25c0f838cc2"
+  },
+  "c076": {
+   "candidate": "bgtts-38m-v2",
+   "pair": "p09",
+   "intended": "B",
+   "sentence": "Стрелецът цели точно в центъра.",
+   "sha256": "9ad135fffbd7137353e452987740debd23911119aa3a3bfcd3541fb6d73ffbe5"
+  },
+  "c077": {
+   "candidate": "piper-dimitar",
+   "pair": "p06",
+   "intended": "A",
+   "sentence": "Нямаме достатъчно пари за ремонта.",
+   "sha256": "78b631c25d286ec9619da15acb15389bf9b907cce6c24a17010cc557c1dcc56f"
+  },
+  "c078": {
+   "candidate": "piper-dimitar",
+   "pair": "p03",
+   "intended": "A",
+   "sentence": "Това е моят роден град.",
+   "sha256": "edfc67e18be2f18ed0300bd1de998935bf7c6a1a5473f2e3ee18399f9ad474b5"
+  },
+  "c079": {
+   "candidate": "mms-tts-bul",
+   "pair": "p09",
+   "intended": "A",
+   "sentence": "Имаме ясни цели за годината.",
+   "sha256": "b00b880ccf9211f1fc1bd28e3189e577b4ed73ce09839e8cb0c94de065623c00"
+  },
+  "c080": {
+   "candidate": "daria",
+   "pair": "p01",
+   "intended": "A",
+   "sentence": "Голяма вълна заля брега.",
+   "sha256": "c736000ee19bf1551a3a361f7625cc31bf801a84538a1f74e618d7a04576b972"
+  }
+ }
+}

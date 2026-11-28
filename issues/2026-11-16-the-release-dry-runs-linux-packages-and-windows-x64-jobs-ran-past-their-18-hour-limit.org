@@ -131,3 +131,116 @@
   remaining time is host contention or build-linux's own builds (the
   separate caching proposal). The Windows x64 half is not addressed by
   BPP-M2m.
+
+* The Windows half in dry run 45646594613 (measured 2026-11-26)
+
+  Dry run 45646594613 (=agents= @ =121a64da9d5=, 2026-11-25), job "Build
+  Windows installers (x64)" (139319511631, GARM runner =garm-uhovm4ynyyry=,
+  a 4-vCPU, 16 GiB libvirt guest on high-mem-server). The job ran 15 h 53 m
+  and failed in "Build the Windows Electron installer (MSI)" after 13 h 30 m.
+  Times are from the job log and the GitHub step records; the host figures
+  are from high-mem-server's Prometheus.
+
+  *Why it failed: a compile error, already fixed.* =cargo build= stopped at
+  05:30Z on
+
+  #+begin_example
+  error[E0433]: failed to resolve: could not find `exec_handover` in `ah_server`
+      --> crates\ah-cli\src\daemon\runtime.rs:1336:40
+  note: found an item that was configured out (#[cfg(unix)], crates\ah-server\src\lib.rs:20)
+  #+end_example
+
+  =ca835f5c3d5= ("fix(ah-rest-server,ah-cli): build on Windows again",
+  2026-11-25 22:40Z) gates that use with =#[cfg(unix)]=; the dry run was
+  dispatched at an earlier commit. After the error Cargo waited 1 h 55 m
+  (05:30Z → 07:25Z) for the rustc processes already running.
+
+  *Where the time went.*
+
+  | Step / phase                              | 45646594613 | 2026-11-08 (42434308640) | 2026-11-20 (44756029326) |
+  |-------------------------------------------+-------------+--------------------------+--------------------------|
+  | Set up the Reprobuild dev environment     | 67 m        | 46 m                     | 46 m                     |
+  | Install JS dependencies                   | 44 m        | 31 m                     | 22 m                     |
+  | Verify MSVC and Windows SDK tools         | 15 m        | 8 m                      | 9 m                      |
+  | MSI step, recipes before =cargo build=    | 1 h 55 m    | 34 m                     | 1 h 14 m                 |
+  | ... of which nested =repro exec= start-up | 72 m (26 × median 168 s) | 42 m (24 × 97 s) | 85 m (34 × 134 s)  |
+  | ... of which the WebUI CSR bundle (vite)  | 43 m        |                          |                          |
+  | =cargo build= (=build-cli-windows-x64=)   | 9 h 39 m to the error | 4 h 22 m (complete) | 10 h 12 m (complete) |
+  | Crates compiled in its first hour         | 350         | 995                      | 806                      |
+  | =ah-core= starts compiling at             | 175 m       | 43 m                     | 61 m                     |
+  | =ah-server= starts compiling at           | 409 m       | 83 m                     | 123 m                    |
+  | =ah-tui= starts compiling at              | 454 m       | 85 m                     | 134 m                    |
+
+  The nested =repro exec= row is each Justfile recipe line's
+  =windows-shell= (=repro exec -- bash=) re-entering the environment the
+  step is already in: =repro dev-env: ready in 4-9 s=, then 1.5 to 3.5
+  minutes before the tool-resolution warnings print and the line runs. All
+  three runs used repro 0.2.10 (the pin of
+  [[file:2026-11-22-the-windows-release-jobs-pin-repro-0-2-10-which-cannot-read-the-v3-repro-lock-so-windows-arm64-builds-without-an-arm64-std.org][the repro 0.2.10 pin issue]]);
+  that cost belongs with the pin and has to be measured again on the
+  release that replaces it.
+
+  *The cause of the slowness: the guest was starved of CPU.* The same
+  =repro= release, the same =[profile.release]=, the same
+  =CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16= and the same golden image
+  (machine name =REPRO-N226DFJUD=) compiled third-party dependencies about
+  three times slower than on 2026-11-08, which code growth on =agents=
+  (about 20 %, measured above) cannot explain. Over the job, sampled every
+  30 minutes:
+
+  - =mcl:win_runner_vm_cpu_cores:rate5m{domain="garm-uhovm4ynyyry"}=: 0.49
+    to 2.29 cores used of 4, median about 1.5 during =cargo build=;
+  - =mcl:win_runner_vm_vcpu_delay_ratio:rate5m=: 0.45 to 0.77, so its
+    vCPUs waited for a host CPU half to three quarters of the time;
+  - =node_load1{instance="high-mem-server:9111"}=: 98 to 304, median
+    about 170, on 32 cores (2026-11-20's window, hourly: 50 to 210, median 105);
+  - memory was not the limit: guest free memory stayed above 2 GiB except
+    03:30Z to 04:30Z (lowest 0.3 GiB at 04:00Z), and the guest paged in
+    5.7 GiB in the ten hours of =cargo build=.
+
+  This is the overload recorded for the whole host in metacraft-pm
+  =issues/2026-11-13-high-mem-server-runs-ci-at-four-times-its-cores-and-time-budgeted-jobs-fail.md=;
+  this run's figures are added there (2026-11-26 section). It is infra's to
+  fix, not this repository's.
+
+  *It would have timed out without the error.* When it failed, Cargo had
+  reached the =ah-cli= library, 9 h 39 m in. In the two complete builds,
+  =ah-tui= started 32 % (2026-11-08) and 22 % (2026-11-20) of the way through
+  =cargo build=; here it started at 454 minutes, which projects 23 to 34
+  hours of Cargo alone against the job's 18-hour =timeout-minutes=. Neither
+  removing the nested =repro exec= start-up (72 m) nor anything else in the
+  job's own work closes that gap while the guest gets about 1.5 cores.
+
+* The confirming dry run 45857925479 (2026-11-27)
+
+  Re-dispatched with the same inputs (=dry_run=true=, no =republish_tag=)
+  on =agents= @ =1f6ce308000=, which contains =ca835f5c3d5=. Job "Build
+  Windows installers (x64)" (140041254699, =garm-smqn4xjen5fz=, the same
+  4-vCPU guest class on high-mem-server) ran 16:21Z to 04:19Z, 11 h 58 m:
+
+  | Step / phase                              | 45857925479                     |
+  |-------------------------------------------+---------------------------------|
+  | Run actions/checkout                      | 9 m                             |
+  | Set up the Reprobuild dev environment     | 1 h 57 m                        |
+  | Install JS dependencies                   | 41 m                            |
+  | Verify MSVC and Windows SDK tools         | 9 m                             |
+  | MSI step                                  | 8 h 53 m, failed                |
+  | ... recipes before =cargo build=          | 2 h 26 m                        |
+  | ... of which nested =repro exec= start-up | 83 m (26 × median 192 s)        |
+  | ... =cargo build= to the error            | 5 h 40 m (21:50Z → 03:30Z)      |
+  | ... Cargo waiting for running rustc       | 47 m                            |
+  | Crates compiled in its first hour         | 327                             |
+  | =ah-core= / =ah-server= start compiling   | 185 m / 308 m                   |
+
+  It got past =ca835f5c3d5='s =ah-cli= error (=ah-cli= compiled from 263
+  min) and stopped in =ah-server= on the next ungated item, E0432/E0599
+  =ah_process_output= in =crates/ah-server/src/daemon_placement.rs:242=,
+  which =2f6d76c70df= fixed on =agents= while this run was in flight
+  (recorded in
+  issues/2026-11-05-the-only-windows-rust-ci-lane-is-continue-on-error-so-ungated-unix-code-keeps-breaking-the-native-windows-build.org).
+
+  The guest was starved as before: =mcl:win_runner_vm_cpu_cores:rate5m=
+  0.59 to 2.97 cores (median 1.13), vCPU delay ratio 0.29 to 0.79 (median
+  0.67), high-mem-server =node_load1= 65 to 360 (median 175) on 32 cores;
+  guest free memory never fell below 2.4 GiB. The time limit is therefore
+  still unverified, and at this pace still out of reach.

@@ -202,6 +202,12 @@ pub struct LaunchRunDescriptor<'a> {
     /// it back and the evaluation scheduler enforces it. `None` (no consent)
     /// stores nothing: the Manager drafts only.
     pub manager: Option<&'a ah_rest_api_contract::ManagerRequest>,
+    /// The front-end the run was started from (`specs/Session-Lifecycle.md`
+    /// FES-AREQ10): `cli` for a command typed in a terminal, unless
+    /// `AH_ORIGIN_FRONT_END` names another
+    /// ([`crate::origin_front_end::from_environment`]). Stored on the row and sent with
+    /// the session's registrations, so every server reports it.
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
 }
 
 /// How long a launch waits for another process's migration of the daemon
@@ -517,6 +523,7 @@ impl RunSessions {
             workers: reviewers,
             // `ah review` takes no `--priority`; its run starts at the default.
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: crate::origin_front_end::from_environment(),
             description: None,
             name: None,
             manager: None,
@@ -655,6 +662,7 @@ impl RunSessions {
             agent_config: agent.and_then(agent_config_json),
             runtime_config: Some(runtime_config.to_string()),
             priority: descriptor.priority,
+            origin_front_end: descriptor.origin_front_end.clone(),
             ..blank_record(&self.run_id)
         };
         if let Err(error) = self.write_session_with(&record, "the run's parent session", true).await
@@ -2287,6 +2295,7 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -2336,6 +2345,7 @@ impl From<&LaunchRunDescriptor<'_>> for LaunchWire {
             agent: descriptor.agent,
             workers: descriptor.workers.to_vec(),
             priority: descriptor.priority,
+            origin_front_end: descriptor.origin_front_end.clone(),
             description: descriptor.description.map(str::to_string),
             name: descriptor.name.cloned(),
             manager: descriptor.manager.cloned(),
@@ -2902,6 +2912,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,
@@ -3021,6 +3032,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,
@@ -3122,6 +3134,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
             manager: None,
@@ -3769,6 +3782,7 @@ mod tests {
             agent: Some(AgentSoftware::Claude),
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: Some(requested),
             manager: None,
