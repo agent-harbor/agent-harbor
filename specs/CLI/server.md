@@ -308,6 +308,51 @@ OPTIONS (REST listener — SC2)
                               NOT written. Intended for test/dev
                               configurations only.
 
+OPTIONS (REST TLS and first-start init; proposed 2026-11-29, M7, approval: pending)
+  --rest-tls-dir <DIR>        Serve the REST/SSE listener over HTTPS from
+                              `<DIR>/server-chain.crt` and `<DIR>/server.key`,
+                              the files `ah server tls-internal` writes (a
+                              custom certificate is mounted in the same
+                              layout). Honors AH_REST_TLS_DIR. There is no
+                              plain-HTTP companion listener; the fleet QUIC
+                              service is unchanged. The server refuses to start
+                              when a file is missing, the key is not owned by
+                              the server's user or has a mode wider than 0600,
+                              or the key does not belong to the certificate.
+                              The two files are re-read when their
+                              modification time changes, so the weekly
+                              renewal needs no restart. Without the flag the
+                              listener stays plain HTTP, as today.
+  --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
+                              `--rest-tls-dir` on a hub that serves the
+                              bootstrap redemption (`AH_HUB_STATE_DIR` set).
+                              Without this flag that combination is refused at
+                              start, because the bootstrap token, the owner
+                              key and every session would cross the network in
+                              clear text. The appliance binds loopback behind
+                              nginx and is unaffected.
+  --first-start-init          Before it listens, and only when
+                              `AH_HUB_STATE_DIR` names the state directory and
+                              the hub has not been claimed, run the
+                              `ah server bootstrap-token --init` step in
+                              process (the same code path as
+                              `ah-hub-first-boot.service`), and, with
+                              `--rest-tls-dir` naming an empty directory,
+                              first create the internal CA and the server
+                              certificate as `ah server tls-internal` does,
+                              for `127.0.0.1`, `localhost` and the addresses
+                              in `AH_TLS_SANS` (an empty `AH_TLS_SANS` on a
+                              non-loopback bind refuses the start). The token
+                              carries the `_fp_` pin of `<DIR>/root-ca.crt`
+                              when that file exists, none for a mounted
+                              certificate without a root. The plaintext goes
+                              to `AH_BOOTSTRAP_RUNTIME_DIR` (tmpfs), never to
+                              the data volume. Honors AH_HUB_FIRST_START_INIT=1.
+                              A failure of the step stops the start: the hub
+                              never listens unclaimed without a token pending.
+                              A claimed hub, or a pending token whose plaintext
+                              exists, is left unchanged (idempotent).
+
 OPTIONS (fleet QUIC service)
   --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
                               endpoint that enrolled executors dial.
@@ -901,6 +946,35 @@ OPTIONS
   `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
+
+### ah server healthcheck (hidden; proposed 2026-11-29, M7, approval: pending)
+
+```text
+ah server healthcheck [--url <URL>] [--tls-dir <DIR>] [--server-name <NAME>]
+                      [--state-dir <PATH>] [--timeout <SECONDS>]
+```
+
+The probe of the hub's container image (`HEALTHCHECK`), which has neither a shell
+nor `curl`. It sends `GET /api/v1/healthz` to the local listener and exits `0`
+only when the answer is `200` with `{"status":"ok", ...}`; otherwise it exits `1`
+and prints one line naming the reason (refused connection, timeout, certificate,
+status) and nothing else, never a token or a key. It is hidden from `--help`.
+
+- `--url <URL>`: The listener to probe. Default: the hub's own address, from
+  `AH_REST_HOST` and `AH_REST_PORT`, else from the `server.pid` file in the state
+  directory, with the scheme `https` when `--tls-dir` (default
+  `$AH_REST_TLS_DIR`) is set.
+- `--tls-dir <DIR>`: Verify the certificate fully (chain, validity, name) with
+  `<DIR>/root-ca.crt` as the only trust anchor, so the system's roots play no
+  part. Without `root-ca.crt` (a mounted certificate) the system's roots are
+  used.
+- `--server-name <NAME>`: Verify the certificate for NAME, connecting to the
+  local listener. For a mounted certificate that does not cover `127.0.0.1`.
+- `--state-dir <PATH>`: Default `$AH_HUB_STATE_DIR`, else `/var/lib/ah`.
+- `--timeout <SECONDS>`: Default 5.
+
+It never skips verification. The certificates `--first-start-init` creates cover
+`127.0.0.1` and `localhost`, so the default probe validates in full.
 
 ### ah server tls-internal
 
