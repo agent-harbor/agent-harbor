@@ -4800,15 +4800,13 @@ change is pending.
 Verified by `tests/windows-msi-update-e2e/`, `windows_update_verdict_parity`,
 `tests/windows_update_publish_test` and `tests/windows_update_contract_test.py`.
 
-<!-- Proposed by bg-packaging, 2026-11-29, pending operator approval.
-The operator asked for the automation (bpp-answers-2026-11-29-uac.md) and
+<!-- Approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-5.md),
+as written. He asked for the automation (bpp-answers-2026-11-29-uac.md) and
 approved its design and limits (bpp-answers-2026-11-29-uac-3.md) and the
-interim key input (bpp-answers-2026-11-29-uac-4.md) on 2026-11-29; this
-text itself is not yet approved. Until it is, BPP-M2u row (k)'s manual check
-is the verification. -->
+interim key input (bpp-answers-2026-11-29-uac-4.md) the same day. -->
 
-**The UAC prompt of a per-machine update** (☐ proposed, pending operator
-approval). `windows_uac_update` (`tests/windows-uac-update/`) checks it once
+**The UAC prompt of a per-machine update** (✓ approved by Zahary Karadjov,
+2026-11-29). `windows_uac_update` (`tests/windows-uac-update/`) checks it once
 per release candidate, on a disposable Windows 11 VM restored from a warm
 snapshot through gosti's libvirt backend, with UAC as Windows ships it
 (`EnableLUA` 1, `ConsentPromptBehaviorAdmin` 5, `ConsentPromptBehaviorUser`
