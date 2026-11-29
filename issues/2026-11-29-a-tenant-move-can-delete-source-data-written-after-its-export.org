@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (spec amended at dfb3bd39fc, Proposed, awaiting the owner)
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 0949f7841e (=agents=); spec last changed at d7a2ca4885
   :area: specs/Tenant-Data-Moves.md (Protocol, Verification, Tests)
@@ -97,3 +97,19 @@
   - =milestones/2026-10-21-Fleet-Session-Archive.milestones.org= FSA12
     (the spec draft deliverable; no milestone plans the implementation).
   - TDM-AREQ3, TDM-AREQ6 (repeat runs).
+
+* 2026-11-29: specification amended, remaining gap
+
+  dfb3bd39fc amends =specs/Tenant-Data-Moves.md=. Protocol step 7 now
+  deletes item by item and rechecks each item against the manifest in
+  the deleting transaction: generation, plaintext hash and, for a
+  recording, the exported =acknowledged_seq=. A changed item is kept and
+  reported, and a =live-at-source= session is never deleted. Test 4
+  gains those cases. The status note marks the rule Proposed: an agent
+  wrote it, and the operator's approval of 2026-11-24 predates it.
+
+  Remaining gap: no code to change. Nothing in the spec is implemented
+  (its Implementation Status table: "Import, resume and verification ☐").
+  No milestone plans the implementation; FSA12 delivered only the spec
+  draft. The new rule is built with the rest of the spec. This record
+  closes when the owner accepts or reverts dfb3bd39fc.
