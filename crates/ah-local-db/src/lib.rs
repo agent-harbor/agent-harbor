@@ -86,6 +86,7 @@ pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
+pub mod session_responsibilities;
 pub mod session_suggestions;
 pub mod session_wait_state;
 pub mod session_workspace_cleanups;

@@ -2009,10 +2009,23 @@ impl RestClient {
         url.query_pairs_mut().append_pair("ref", reference);
         let response = self.send_authenticated(self.http_client.get(url.as_str())).await?;
         let status = response.status();
+        let text = response.text().await?;
+        // SH-AREQ9: a `responsibility:<label>` that names no one session
+        // (`404`, `409`, `410` or `422`) is answered with its reason, which
+        // a caller shows rather than its own not-found.
+        if !status.is_success() {
+            if let Some(refusal) = ah_rest_api_contract::ResponsibilityRefusal::from_body(&text)
+                .filter(|refusal| {
+                    ah_rest_api_contract::ResponsibilityRefusal::status_for_code(&refusal.code)
+                        == Some(status.as_u16())
+                })
+            {
+                return Ok(SessionResolution::ResponsibilityRefused(Box::new(refusal)));
+            }
+        }
         if status == StatusCode::NOT_FOUND {
             return Ok(SessionResolution::NotFound);
         }
-        let text = response.text().await?;
         if status == StatusCode::CONFLICT {
             // The ambiguity body is not a problem document, so it is read
             // here whole rather than through the error path, which keeps
@@ -2033,6 +2046,41 @@ impl RestClient {
                 ))
             })?;
         Ok(SessionResolution::Found(Box::new(resolved)))
+    }
+
+    /// Every responsibility binding and who holds its handle
+    /// (`GET /api/v1/responsibilities`, `specs/Session-Handles.md` SH-AREQ10).
+    pub async fn list_responsibilities(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ResponsibilityBindingList> {
+        self.get("/api/v1/responsibilities").await
+    }
+
+    /// Bind `label` to the full handle `handle`
+    /// (`PUT /api/v1/responsibilities/{label}`, SH-AREQ9).
+    pub async fn bind_responsibility(
+        &self,
+        label: &str,
+        handle: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ResponsibilityBindingView> {
+        let path = format!(
+            "/api/v1/responsibilities/{}",
+            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
+        );
+        let body = ah_rest_api_contract::BindResponsibilityRequest {
+            handle: handle.to_string(),
+        };
+        self.put(&path, &body).await
+    }
+
+    /// Remove the binding of `label`
+    /// (`DELETE /api/v1/responsibilities/{label}`, SH-AREQ9).
+    pub async fn unbind_responsibility(&self, label: &str) -> RestClientResult<()> {
+        let path = format!(
+            "/api/v1/responsibilities/{}",
+            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
+        );
+        self.delete(&path).await
     }
 
     /// Get a specific session together with its lifecycle liveness state.
@@ -3737,6 +3785,11 @@ pub enum SessionResolution {
     Ambiguous(Vec<ah_rest_api_contract::SessionReferenceCandidate>),
     /// It names no session the caller may address (`404`).
     NotFound,
+    /// A `responsibility:<label>` that names no one session
+    /// (`specs/Session-Handles.md` SH-AREQ9): bound to nothing, found in
+    /// several sources, bound to a handle no live session holds, or naming
+    /// only a person. The refusal says which.
+    ResponsibilityRefused(Box<ah_rest_api_contract::ResponsibilityRefusal>),
 }
 
 /// Why [`RestClient::get_context_breakdown`] failed: the server refused (its

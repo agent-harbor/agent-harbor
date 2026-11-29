@@ -1155,6 +1155,9 @@ impl HostedPlatformStore {
         if slug.is_empty() {
             return Err("organization slug cannot be empty".to_string());
         }
+        // Session-Handles.md SH-AREQ9: `responsibility` is never a qualifier.
+        ah_domain_types::session_handle::check_scope_slug(&slug)
+            .map_err(|reserved| reserved.to_string())?;
 
         let mut guard = self.inner.lock().await;
         let orgs = guard.orgs_by_tenant.entry(org_id.to_string()).or_default();

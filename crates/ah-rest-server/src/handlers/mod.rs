@@ -107,6 +107,7 @@ pub mod domain_approvals;
 pub mod endpoint_approvals;
 pub mod llm_proxy;
 pub mod operations;
+pub mod responsibilities;
 pub mod running_agent;
 pub mod sandbox_jobs;
 pub mod scheduled_tasks;
