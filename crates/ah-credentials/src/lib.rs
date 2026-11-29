@@ -65,6 +65,7 @@ pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;
 pub mod passkey;
+pub mod passphrase_change;
 pub mod pool_admission;
 pub mod pool_claim;
 pub mod profile_safe;

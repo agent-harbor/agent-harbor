@@ -1155,6 +1155,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-cli)", "binary(credentials_secret_prompts)"],
     },
     CoveredPtySource {
+        // `Store::on_pty` runs the real `ah credentials passphrase change` on
+        // an openpty pair as its stdin, stderr and controlling terminal, to
+        // type the current and new vault passphrases (CRED-AREQ12).
+        path: "crates/ah-cli/tests/credentials_passphrase_change.rs",
+        filter_fragments: &["package(ah-cli)", "binary(credentials_passphrase_change)"],
+    },
+    CoveredPtySource {
         // `run_on_terminal` runs the traced `ah` under a native PTY. Moved out
         // of the `command-trace-e2e` group (which the broad PTY override
         // follows, so it would otherwise win) into the PTY pool, with the same
