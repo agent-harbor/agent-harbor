@@ -1103,7 +1103,7 @@ impl SessionStore for ScenarioSessionStore {
 
         if let Some(status) = &filters.status {
             items.retain(|session| {
-                session.status.to_string().to_lowercase() == status.to_lowercase()
+                ah_rest_api_contract::session_status_filter_matches(status, &session.status)
             });
         }
 

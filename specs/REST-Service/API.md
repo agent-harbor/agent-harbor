@@ -207,6 +207,27 @@ against. Each names the rule a hot-path change is reviewed against.
   recording. The handover from history to live has no gap and no duplicate: the
   subscriber is registered on the channel before the history read starts, and
   events are de-duplicated by sequence number.
+
+  _Amendment (proposed by the FES-M2 driver 2026-11-28, awaiting the
+  operator's approval):_ on `GET /api/v1/sessions/{id}/events`:
+  - **Every timeline frame carries an id.** Live or replayed, each event
+    of the session's timeline carries its sequence number as its SSE `id`,
+    the first included.
+  - **Live and replay agree.** An event has the same number in both, so a
+    reader that followed a session live and one that replays it after its
+    end hold the same events, numbered the same way.
+  - **Event order.** The replay is in event order, the order the session's
+    store recorded them, not sorted by `timestamp`, so an event with a
+    coarser timestamp (whole seconds) is not moved ahead of events
+    recorded before it.
+  - **Derived state is unnumbered.** Frames such as the prevented-halts
+    publication and `cache_warmth` carry no `id` and take no number, as
+    their own specs say.
+  - **Resume.** `Last-Event-ID` (or `?after=`) naming `n` delivers `n+1`
+    onward, with nothing at or before `n` sent again.
+  - **Unchanged.** The task stream (`/tasks/{id}/events`) still merges its
+    sessions' events by timestamp.
+
 - **Write batching and group commit.** Appends are acknowledged after they are
   in the session's writer and the write-ahead order is fixed. Durable writes
   (file `fsync`, database commits of derived state such as summaries and the
@@ -1572,6 +1593,24 @@ organization's index from the cursor on, never the sessions before it.
 `total` still counts the whole list. A session created or deleted while a
 reader walks the pages moves no later page: it is either before the cursor
 or listed in order.
+
+`status` `[status:proposed]` (FES-AREQ9,
+[issue](../../issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org);
+proposed by the FES-M2 driver 2026-11-27, awaiting approval):
+
+- **Values.** One session status, or several separated by commas
+  (`status=running,queued`), each spelled as the session object spells it.
+  A session matches when its status is any of them.
+- **Unknown values.** A value that is not a session status, an empty entry
+  included, is refused with `400` naming it, never answered with an empty
+  list a client could not tell from "no such session".
+- **`total`.** It counts the whole list, the same on every page whatever
+  `perPage` is: the sessions the server stores, plus the newest 1,000
+  sessions that exist only as a recording (the window a reader pages
+  through). It is not the count one page happened to read.
+- **`nextPage`.** It is a path with its query, not a page number:
+  `/api/v1/sessions?after=<cursor>&perPage=50`, with the request's filters
+  repeated. A client follows it as given.
 
 Filters by who a session is `[status:proposed]`
 ([issue](../../issues/2026-11-17-a-cold-session-list-page-waits-on-every-listed-sessions-history-for-cache-warmth-and-the-list-has-no-handle-or-manager-filter.org)),
@@ -4055,6 +4094,15 @@ local daemon be properly federated):_
   server does not know it. A daemon keeps it in its index of remote
   sessions, and lists a fleet session with that host, falling back to the
   server's catalog name only when the server named none.
+- **Display fields.** A `lifecycle` frame also carries `title`, `description`,
+  `handle`, `branch` and `withheld`, each absent when empty, so a federated
+  daemon lists a fleet session as its server shows it rather than as a host
+  and an id. The title is the prompt's first non-empty line, at most 160
+  characters, cut with `…`, and absent when the prompt is withheld. The
+  daemon keeps each field in its index until a later frame names a new one.
+  It lists a fleet session with them: its `task.prompt` is the title,
+  `vcs.branch` the branch, and its `withheld` the server's (the Note 437
+  finding, in the daemon federation issue).
 - **Fleet sessions on the daemon's feed.** The daemon's own feed carries the
   sessions of its fleet index, as
   [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
@@ -6163,6 +6211,7 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
+
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.

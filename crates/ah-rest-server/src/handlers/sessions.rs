@@ -4010,11 +4010,17 @@ pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,
     ahr_events: Vec<SessionEvent>,
 ) -> Vec<SessionEvent> {
+    // One store's events are already in event order (its rows, its
+    // recording's records): kept as they are, so an event with a coarser
+    // timestamp than its neighbours (whole seconds) is not moved ahead of
+    // events written before it, and a stream numbers the same events the same
+    // way live and in replay. Readers that need time order (the task stream,
+    // the paginated history) key the history themselves.
     if sql_events.is_empty() {
-        return chronologically_sorted_session_events(ahr_events);
+        return ahr_events;
     }
     if ahr_events.is_empty() {
-        return chronologically_sorted_session_events(sql_events);
+        return sql_events;
     }
 
     let mut sql_status_counts = status_counts(&sql_events);
@@ -4072,6 +4078,7 @@ fn with_live_native_log(history: Vec<SessionEvent>, live: Vec<SessionEvent>) -> 
     interleaved_by_store_keys([history, live])
 }
 
+#[cfg(test)]
 fn chronologically_sorted_session_events(mut events: Vec<SessionEvent>) -> Vec<SessionEvent> {
     sort_session_events_chronologically(&mut events);
     events
@@ -4098,6 +4105,11 @@ const SECONDS_TIMESTAMP_BOUND: u64 = 10_000_000_000;
 /// and an AHR recording, or a merged history and the live native log) are
 /// not concatenated and sorted here: [`interleaved_by_store_keys`] keys each
 /// in its own store order first.
+///
+/// Only the tests sort one store this way now: a history keeps each store's
+/// own order ([`merge_session_event_sources`]), and its readers that need
+/// time order key it with [`chronological_keys`].
+#[cfg(test)]
 pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>) {
     let keys = chronological_keys(events);
     let keyed: Vec<(u64, SessionEvent)> = keys.into_iter().zip(events.drain(..)).collect();
@@ -5414,7 +5426,17 @@ pub async fn list_sessions(
         snapshot
             .total
             .saturating_sub(removed_store_candidates)
-            .saturating_add(appended_legacy)
+            .saturating_add(
+                listed_recording_only_count(
+                    &state,
+                    &tenant_ctx,
+                    &filters,
+                    from_roster,
+                    appended_legacy,
+                    (&org_id, team, allow_unscoped),
+                )
+                .await?,
+            )
             .saturating_add(appended_fleet)
     };
     if let Some(cursor) = cursor.as_ref() {
@@ -5524,7 +5546,9 @@ fn session_list_requests_full_reconciliation(filters: &FilterQuery) -> bool {
 
 fn apply_recording_reconciled_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
     if let Some(status) = filters.status.as_deref() {
-        sessions.retain(|session| status.eq_ignore_ascii_case(&session.status.to_string()));
+        sessions.retain(|session| {
+            ah_rest_api_contract::session_status_filter_matches(status, &session.status)
+        });
     }
     if let Some(agent) = filters.agent.as_deref() {
         sessions.retain(|session| {
@@ -5878,6 +5902,47 @@ async fn append_legacy_recording_sessions(
     sessions.len().saturating_sub(initial_len)
 }
 
+/// How many sessions that exist only as a recording the whole list holds, for
+/// its `total` (FES-AREQ9: `total` 463 at `perPage=50`, 888 at
+/// `perPage=200`, on one daemon). A page reads recordings only as deep as it
+/// needs ([`legacy_recording_scan_limit`]); the list as a whole holds the
+/// newest [`LEGACY_RECORDING_SCAN_MAX`] of them, the window an offset or
+/// keyset reader pages through, so every page of one list reports the same
+/// `total`. `appended` (what this page appended) is exact when the page's own
+/// scan already reached that window.
+async fn listed_recording_only_count(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    filters: &FilterQuery,
+    from_roster: bool,
+    appended: usize,
+    (org_id, team, allow_unscoped): (&str, Option<&str>, bool),
+) -> ServerResult<usize> {
+    let window_reached =
+        legacy_recording_scan_limit(filters).is_none_or(|limit| limit >= LEGACY_RECORDING_SCAN_MAX);
+    if from_roster
+        || window_reached
+        || !allow_unscoped_sessions(state)
+        || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
+        || state.config.recordings_dir.is_none()
+    {
+        return Ok(appended);
+    }
+    let candidates = crate::recording_summaries::listable_session_ids(
+        state,
+        legacy_recording_modified_since(filters, SystemTime::now()),
+        Some(LEGACY_RECORDING_SCAN_MAX),
+    )
+    .await;
+    let persisted = state
+        .session_store
+        .existing_session_ids_for_team(&candidates, org_id, team, allow_unscoped)
+        .await?;
+    let unlisted = candidates.iter().filter(|id| !persisted.contains(*id)).count();
+    // Never fewer than the page itself showed.
+    Ok(unlisted.max(appended))
+}
+
 /// Whether the session list's rules admit, under `filters`, the sessions
 /// that exist only as a recording for a caller of organization `org_id`:
 /// such a session carries no project, task or agent, and belongs to the
@@ -5909,10 +5974,9 @@ fn recording_only_session(
         live_recorder,
     )
     .session;
-    let excluded = filters
-        .status
-        .as_deref()
-        .is_some_and(|status| !status.eq_ignore_ascii_case(&session.status.to_string()));
+    let excluded = filters.status.as_deref().is_some_and(|status| {
+        !ah_rest_api_contract::session_status_filter_matches(status, &session.status)
+    });
     (!excluded).then_some(session)
 }
 
@@ -6063,11 +6127,15 @@ fn legacy_recording_events_metadata(events_path: &FsPath) -> Option<std::fs::Met
     None
 }
 
+/// Whether every status the filter names (one, or several separated by
+/// commas) is one a recent recording can still hold.
 fn active_legacy_recording_status_filter(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "queued" | "running" | "paused"
-    )
+    status.split(',').all(|entry| {
+        matches!(
+            entry.trim().to_ascii_lowercase().as_str(),
+            "queued" | "running" | "paused"
+        )
+    })
 }
 
 /// The oldest modification time of a recording a list under `filters` shows
@@ -14413,6 +14481,12 @@ pub(crate) async fn build_session_event_sse(
     // `Last-Event-ID` keeps naming the timeline cursor.
     let mut prevented_halts = ah_analytics::SessionPreventedHalts::new(session_id.clone());
     let prevented_halts_initial = prevented_halts.publish_history(&history);
+    // Live timeline events continue the history's numbering, so every one
+    // carries its ordinal as its id, the same the replay of the session gives
+    // it (`specs/REST-Service/API.md`, "Late joiners"). An event suppressed
+    // as already replayed takes no number; one the subscription does not
+    // select still takes its number, as replay counts it.
+    let mut next_cursor = history.len();
 
     let history_stream = stream::iter(history.into_iter().enumerate().filter_map(
         move |(idx, event)| {
@@ -14450,9 +14524,12 @@ pub(crate) async fn build_session_event_sse(
                             "SSE: suppressing live replay already sent in history: {:?}",
                             event
                         );
-                    } else if keep_live.keeps(&event) {
-                        tracing::debug!("SSE: broadcasting live event: {:?}", event);
-                        frames.push(session_event_to_sse(event, redact));
+                    } else {
+                        next_cursor += 1;
+                        if next_cursor > after && keep_live.keeps(&event) {
+                            tracing::debug!("SSE: broadcasting live event: {:?}", event);
+                            frames.push(session_event_to_sse_with_id(next_cursor, event, redact));
+                        }
                     }
                     // The publication is not gated by `keep_live`: it is derived state of
                     // the session, not one of the timeline events the subscription selects,
@@ -16585,8 +16662,24 @@ pub async fn get_session_events_history(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<EventHistoryQuery>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> ServerResult<Json<serde_json::Value>> {
-    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
+    match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
+        Ok(()) => {}
+        // FES-AREQ9 (the daemon federation issue, item 7): on the daemon, a
+        // session of one of its connected servers has its recordings on that
+        // server; its history page is that server's own, relayed.
+        Err(ServerError::SessionNotFound(missing)) => {
+            if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
+                let page = upstream
+                    .session_history_page(&entry.server, &entry.session_id, raw_query.as_deref())
+                    .await?;
+                return Ok(Json(page));
+            }
+            return Err(ServerError::SessionNotFound(missing));
+        }
+        Err(error) => return Err(error),
+    }
     let limit = query.limit.min(200);
 
     let all_events = load_session_events(&state, &session_id).await;
@@ -18810,6 +18903,80 @@ mod tests {
             session.status,
             SessionStatus::Failed,
             "a surviving bridge cannot resurrect a rejected turn"
+        );
+    }
+
+    /// FES-AREQ9: every page of one session list reports the same `total`,
+    /// whatever its page size: a page reads recordings only as deep as it
+    /// needs, but the count is the whole list's. 300 recording-only sessions,
+    /// listed at 50 and 200 per page and on a later page, all report 300.
+    /// Before, a 50-session page counted only the 200 recordings its scan read.
+    ///
+    /// @tag ah-rest-server sessions
+    /// @spec specs/REST-Service/API.md#list-sessions
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn every_page_of_a_session_list_reports_the_same_total() {
+        let log_path = create_test_log("every-page-same-total");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        for index in 0..300u64 {
+            let id = format!("recording-only-{index:03}");
+            writer
+                .write_event(
+                    &id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000 + index),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(&id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+        let tenant = TenantContext::default();
+        let mut totals = Vec::new();
+        for (page, per_page) in [(1, 50), (1, 200), (2, 200), (3, 50)] {
+            let Json(listed) = list_sessions(
+                Extension(tenant.clone()),
+                Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
+                State(state.clone()),
+                Query(FilterQuery {
+                    page: Some(page),
+                    per_page: Some(per_page),
+                    ..FilterQuery::default()
+                }),
+                axum::http::Extensions::new(),
+            )
+            .await
+            .expect("session list");
+            let line = format!(
+                "page {page} perPage {per_page}: total {:?} items {}\n",
+                listed.total,
+                listed.items.len()
+            );
+            let mut previous = std::fs::read_to_string(&log_path).unwrap_or_default();
+            previous.push_str(&line);
+            std::fs::write(&log_path, previous).expect("test log");
+            totals.push(listed.total);
+        }
+        assert_eq!(
+            totals,
+            vec![Some(300), Some(300), Some(300), Some(300)],
+            "a page reported another total; log: {}",
+            log_path.display()
         );
     }
 
