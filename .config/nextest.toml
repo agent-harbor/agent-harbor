@@ -661,6 +661,14 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'package(=ah-cli) & test(=agent::monitor::tests::a_queued_notification_reaches_an_idle_monitor_without_a_poll)'
 slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
 
+# RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
+# idle for 5 minutes by design (the plan's verification counts the hub
+# requests over that window), after starting a hub and a workstation daemon:
+# about 6 minutes in all.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=account_limits_daemon_feed)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # ── the shim's fork-exec-window test ─────────────────────────────────────
 # `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
 # program that forks 3600 children under the shim. It tells a hang by no
@@ -2407,6 +2415,7 @@ package(ah-mux) & (
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
   | binary(credentials_secret_prompts)
+  | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
@@ -2941,6 +2950,7 @@ package(ah-mux) & (
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
   | binary(credentials_secret_prompts)
+  | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )

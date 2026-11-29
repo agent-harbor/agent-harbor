@@ -931,9 +931,11 @@ pub struct DashboardResponse {
     pub result_json: Vec<u8>,
 }
 
-/// M11 (AUL-AREQ2): server-pushed on a dashboard's registration connection:
-/// show `target_json` (a JSON [`crate::dashboard_wire::OpenTarget`], already
-/// validated by the daemon). `dashboard_id` names the registration it is for,
+/// M11 (AUL-AREQ2) and M9e: server-pushed on a registration's connection:
+/// show `target_json`, already validated by the daemon. For a dashboard it is
+/// a JSON [`crate::dashboard_wire::OpenTarget`]; for a session viewer it is a
+/// JSON [`crate::dashboard_wire::ViewerIntent`]. `dashboard_id` names the
+/// registration (dashboard or viewer) it is for,
 /// so a dashboard that registered again after a daemon restart can tell a
 /// stale push from a current one. Not a reply to any request.
 ///

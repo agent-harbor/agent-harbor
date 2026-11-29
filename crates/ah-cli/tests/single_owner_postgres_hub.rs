@@ -40,7 +40,11 @@
 //!   `ah-local-db`'s `a_postgres_url_alone_keeps_the_multi_tenant_fail_closed_behaviour`
 //!   and `daemon::hub_database`'s unit tests.
 //!
-//! Nothing is mocked. The state and runtime directories are temp directories
+//! * `test_hub_takes_the_postgres_password_from_pgpassfile`: the one exception
+//!   to "nothing is mocked": a probe server stands in for PostgreSQL, because
+//!   a real server in trust mode cannot show which password the hub offered.
+//!
+//! Otherwise nothing is mocked. The state and runtime directories are temp directories
 //! standing in for `/var/lib/ah` and `/run/ah-bootstrap`, because the
 //! production paths need root and the appliance's data volume. The one thing the
 //! NixOS VM test covers that this does not is the local-socket `peer`
@@ -902,5 +906,107 @@ async fn test_unhonourable_single_owner_postgres_selection_stops_the_start() -> 
         "an unreachable database must fail the start; {printed}"
     );
 
+    Ok(())
+}
+
+/// A server that speaks just enough of the PostgreSQL wire protocol to ask for
+/// a cleartext password and report what the client sent. A mock is justified
+/// here: the question is only "which password does the hub offer", and a real
+/// server in trust mode accepts any answer, so it could not tell a password
+/// taken from a password file from none at all. The hub's own connection code
+/// is the real one.
+fn password_probe_server() -> Result<(u16, std::sync::mpsc::Receiver<String>)> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind the probe")?;
+    let port = listener.local_addr()?.port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The hub retries; answer every connection the same way.
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut len = [0u8; 4];
+            if stream.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            if stream.read_exact(&mut rest).is_err() {
+                continue;
+            }
+            // An SSLRequest (code 80877103) is declined; the real startup follows.
+            if rest.starts_with(&80877103u32.to_be_bytes()) {
+                let _ = stream.write_all(b"N");
+                if stream.read_exact(&mut len).is_err() {
+                    continue;
+                }
+                rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+                if stream.read_exact(&mut rest).is_err() {
+                    continue;
+                }
+            }
+            // AuthenticationCleartextPassword.
+            let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+            let mut kind = [0u8; 1];
+            if stream.read_exact(&mut kind).is_err() || kind[0] != b'p' {
+                continue;
+            }
+            if stream.read_exact(&mut len).is_err() {
+                continue;
+            }
+            let mut body = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            if stream.read_exact(&mut body).is_err() {
+                continue;
+            }
+            body.retain(|byte| *byte != 0);
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+            // ErrorResponse, so the hub stops with a cause instead of waiting.
+            let message = b"SFATAL\0C28P01\0Mprobe done\0\0";
+            let mut frame = vec![b'E'];
+            frame.extend_from_slice(&((message.len() as u32 + 4).to_be_bytes()));
+            frame.extend_from_slice(message);
+            let _ = stream.write_all(&frame);
+        }
+    });
+    Ok((port, rx))
+}
+
+/// `PGPASSFILE` answers the hub's password when `AH_HUB_POSTGRES_URL` carries
+/// none, which the container image relies on to keep the password out of the
+/// environment (BPP SI9). The password file is a libpq file `host:port:db:user:password`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_hub_takes_the_postgres_password_from_pgpassfile() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let (port, offered) = password_probe_server()?;
+    let passfile = root.join("pgpass");
+    std::fs::write(
+        &passfile,
+        format!("127.0.0.1:{port}:hub:hub:from-the-file\n"),
+    )?;
+    std::fs::set_permissions(&passfile, std::fs::Permissions::from_mode(0o600))?;
+    let url = format!("postgres://hub@127.0.0.1:{port}/hub");
+    let (status, printed) = run_hub_until_exit(
+        &root,
+        "pgpassfile",
+        &[
+            ("AH_HUB_POSTGRES_URL", url.as_str()),
+            ("PGPASSFILE", passfile.to_str().context("utf-8 path")?),
+        ],
+        Duration::from_secs(180),
+    )?;
+    let status = status.with_context(|| format!("the hub must exit; {printed}"))?;
+    assert!(!status.success(), "the probe refuses the login: {printed}");
+    let password = offered
+        .recv_timeout(Duration::from_secs(5))
+        .with_context(|| format!("the hub never offered a password; {printed}"))?;
+    assert_eq!(
+        password, "from-the-file",
+        "the password comes from PGPASSFILE"
+    );
+    assert!(
+        !printed.contains("from-the-file"),
+        "no password in the output: {printed}"
+    );
     Ok(())
 }

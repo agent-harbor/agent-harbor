@@ -1,0 +1,82 @@
+#+TITLE: The session index's startup open writes =daemon.sqlite= for about a second, and read-then-write transactions that are not write-first fail under it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =origin/agents= =12309fb9cc= and the M6b branch (=status-bar-m6b=) on it, debug build, Linux x86_64 (nixos-ci-bare-003), SQLite file databases of the ah-rest-server tests
+  :area: =crates/ah-rest-server/src/session_index.rs= (=start_background_open=); =crates/ah-local-db/src/chat_history.rs= (=EncryptedChatHistoryStore::ensure_schema_reporting=, =load_or_create_db_salt=, =sync::run_open_maintenance=); every read-then-write transaction on =daemon.sqlite=
+  :spec: specs/State-Persistence.md, "A transaction that will write must write first"; specs/Encrypted-Chat-History-Database.md, "The migration never blocks the server"
+  :END:
+
+* Observed
+
+  The server starts the session index's open in the background as it
+  starts. On a fresh test database the open takes about a second
+  ("session index: store ready elapsed_ms=972"). In that second it runs
+  dozens of writes on =daemon.sqlite= through the server's own pool, each
+  committed on its own: the =CREATE TABLE IF NOT EXISTS= / =CREATE INDEX=
+  and =ALTER TABLE ... ADD COLUMN= statements of
+  =ensure_schema_reporting=, the salt insert of =load_or_create_db_salt=
+  and =run_open_maintenance=.
+
+  A request whose transaction reads before it writes and lands in that
+  second fails at once with =SQLITE_BUSY= ("database is locked", code 5 or
+  517). Its deferred transaction holds a read snapshot. Once one of the
+  open's writes commits, that transaction can no longer become a writer,
+  and the busy timeout does not wait that out. Seen in these tests (M6b
+  made the server start faster, so its first requests land inside the
+  window):
+  - =matrix_m2::matrix_install_validates_login=: 500, "encrypt
+    access_token: ... database is locked". The tenant DEK's
+    read-then-insert.
+  - =chat_matrix_flow_b=: "room binding upsert: ... database is locked".
+    The room binding's select-then-update or insert.
+  - =login_mailboxes_api= (=test_login_mailbox_sender_profiles=,
+    =test_login_mailbox_owner_isolation=) and
+    =email_forwarding_playbooks::test_gmail_forwarding_rule_forwards_only_provider_mail=:
+    503 "the login mailbox store is unavailable". The open of a pending
+    login reads the owner row, then writes.
+
+  Tests whose first history read lands while the index opens were
+  answered =503= ("the session index is still opening"), which the server
+  does by design (Encrypted-Chat-History-Database.md, step 1 of "The
+  migration never blocks the server"): =data_access_step_up=,
+  =data_endpoint_auth=, =data_source_governance=, =history_delivery= and
+  the od6 search test in ah-rest-server, and =history_cli_e2e=,
+  =sandbox_repository_boundary= and two cookie tests of =daemon_rest= in
+  ah-cli.
+
+* Expected
+
+  Per State-Persistence.md, a transaction that will write writes first, so
+  it waits for the writer instead of failing. The open's writes are
+  allowed: Encrypted-Chat-History-Database.md requires only that the open
+  run in the background and never under a lock a request takes, and the
+  open satisfies both.
+
+* Resolution so far (milestone M6b of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
+
+  The transactions above, and those of the same stores with the same
+  shape, now write first. Each change has a test that holds the SQLite
+  writer on a file-backed WAL database and requires the operation to wait
+  and succeed.
+  - =ah_bot_manager::data_keys= (DEK creation).
+  - =room_bindings::upsert= and =bindings::upsert=.
+  - =store::DbChannelStore::update= and =set_token=.
+  - The login-mailbox open and activate handlers, through
+    =InboundLoginMailboxOwners::take_writer=.
+
+  The tests that read history now wait for the store
+  (=session_index::index_store_when_ready=) before their reads, and
+  =daemon_rest='s =passed_data_auth= counts the history handler's
+  index-opening =503= as past data auth, as it already counted
+  =history-unavailable=.
+
+* Open
+
+  Any other read-then-write transaction on =daemon.sqlite= that is not
+  write-first fails the same way during that second, and under any other
+  concurrent writer. The open's schema pass could also skip its =ALTER=
+  and =CREATE= statements on a database whose schema is already current,
+  which would shorten the window. Neither is done here.

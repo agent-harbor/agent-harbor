@@ -628,6 +628,12 @@ pub struct ActiveSession {
     /// What a recording append needs to know about the session (HHP-M5,
     /// owned by ingest: [`crate::ingest_facts`]).
     ingest: crate::ingest_facts::IngestSlot,
+    /// The session's launcher on record in an organization, once read
+    /// (HHP-M6, [`crate::handlers::sessions::session_launchers_in_org`]):
+    /// `(org_id, launcher)`. The store writes a launcher once (a task's
+    /// creator, a direct session's first registration) and never changes it,
+    /// so what is kept here never goes stale.
+    launcher: std::sync::OnceLock<(String, Option<String>)>,
 }
 
 impl std::fmt::Debug for ActiveSession {
@@ -669,6 +675,7 @@ impl ActiveSession {
             recorded: watch::channel(0).0,
             warmth: watch::channel(None).0,
             ingest: crate::ingest_facts::IngestSlot::default(),
+            launcher: std::sync::OnceLock::new(),
         }
     }
 
@@ -1123,6 +1130,23 @@ impl ActiveSession {
         &self.ingest
     }
 
+    /// The session's launcher on record in `org_id`, when it was read for
+    /// that organization ([`Self::remember_launcher`]): `Some(None)` when its
+    /// row records none, `None` when not known here.
+    pub(crate) fn launcher_in(&self, org_id: &str) -> Option<Option<String>> {
+        self.launcher
+            .get()
+            .filter(|(org, _)| org == org_id)
+            .map(|(_, launcher)| launcher.clone())
+    }
+
+    /// Keep the launcher the store holds on record for the session in
+    /// `org_id` (read from its row, never inferred). The first one kept
+    /// stays: the store never changes it.
+    pub(crate) fn remember_launcher(&self, org_id: &str, launcher: Option<String>) {
+        let _ = self.launcher.set((org_id.to_string(), launcher));
+    }
+
     /// Attach (or with `None`, detach) the recording writer; returns the
     /// previous one, which the caller closes outside any lock.
     pub fn set_writer(&self, writer: Option<ActiveSessionWriter>) -> Option<ActiveSessionWriter> {
@@ -1145,6 +1169,11 @@ pub struct ActiveSessions {
     /// The roster's own state (HHP-M3, [`crate::roster`]): whether its
     /// startup seed completed.
     pub roster: crate::roster::RosterState,
+    /// Bumped whenever a topic is entered ([`Self::get_or_enter`] creates
+    /// one): a reader waiting for a session's topic to exist wakes on it
+    /// instead of polling (HHP-M6, a watch card opened before its session
+    /// has a topic).
+    entered: tokio::sync::watch::Sender<u64>,
 }
 
 impl ActiveSessions {
@@ -1153,6 +1182,7 @@ impl ActiveSessions {
             topics: DashMap::new(),
             config,
             roster: Default::default(),
+            entered: Default::default(),
         }
     }
 
@@ -1175,11 +1205,23 @@ impl ActiveSessions {
         if let Some(topic) = self.get(session_id) {
             return topic;
         }
+        let mut created = false;
         let entry = self.topics.entry(Arc::from(session_id)).or_insert_with(|| {
+            created = true;
             let (meta, next_seq) = init();
             Arc::new(ActiveSession::new(meta, next_seq, self.config))
         });
-        Arc::clone(entry.value())
+        let topic = Arc::clone(entry.value());
+        drop(entry);
+        if created {
+            self.entered.send_modify(|count| *count = count.wrapping_add(1));
+        }
+        topic
+    }
+
+    /// A receiver told each time a topic is entered (any session's).
+    pub fn watch_entered(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.entered.subscribe()
     }
 
     /// Remove a topic now (the session was deleted). Its subscribers see the

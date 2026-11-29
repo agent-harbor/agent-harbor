@@ -308,6 +308,13 @@ hmac = "0.12"
 http-body = "1"
 httpdate = "1.0"
 hyper = "1.5"
+hyper-util = { version = "0.1", features = [
+  "server",
+  "server-auto",
+  "http1",
+  "http2",
+  "tokio",
+] }
 # The host's IANA zone name, which the passive agent-output collector checks
 # a limit message's named zone against (milestone AL19b; already in the tree
 # through chrono).

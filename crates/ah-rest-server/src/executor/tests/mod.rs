@@ -16603,6 +16603,76 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
     Ok(())
 }
 
+/// Spend Circuit-Breakers M5-4 (round G1): retiring the agent process of a
+/// session paused by budget asks its recorder to stop and retires the process
+/// this executor owns, as a rate-limit park does, but writes no status: the
+/// session stays `paused_by_budget`, so an approval resumes it through the
+/// dormant continuation. A second retirement finds no process to retire.
+///
+/// The real task-manager listener and recorder control connection; the agent
+/// task is a pending future standing in for the process this executor owns,
+/// as in `test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop`, which
+/// is this test's negative control for the status (a park writes `paused`).
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Spend-Circuit-Breakers.md#sessionstatuspausedbybudget
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_budget_retirement_keeps_the_pause() -> anyhow::Result<()> {
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::PausedByBudget).await?;
+    let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
+    let (started_tx, started_rx) = oneshot::channel();
+    let handle = agent_task_fixture(async move {
+        let _ = started_tx.send(());
+        std::future::pending::<AgentProcessOutcome>().await
+    });
+    started_rx.await?;
+    executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+    assert!(
+        executor.retire_agent_process(&session_id).await?,
+        "the executor owns the process"
+    );
+    assert_eq!(
+        read_signal(&mut recorder).await?,
+        libc::SIGTERM as u32,
+        "the recorder is asked to stop"
+    );
+    assert!(
+        !executor.running_tasks.read().await.contains_key(&session_id),
+        "the process is retired"
+    );
+    let status = store.get_session(&session_id).await?.expect("session").session.status;
+    assert_eq!(
+        status,
+        SessionStatus::PausedByBudget,
+        "the pause is kept: a retirement writes no status"
+    );
+    assert!(
+        !executor.retire_agent_process(&session_id).await?,
+        "nothing is left to retire"
+    );
+
+    // Negative control (round G1 review): a session an approval has resumed
+    // is `running` in its live process, which a retirement never ends.
+    let (executor, _store, running_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    let handle = agent_task_fixture(std::future::pending::<AgentProcessOutcome>());
+    executor.running_tasks.write().await.insert(running_id.clone(), handle);
+    assert!(
+        !executor.retire_agent_process(&running_id).await?,
+        "a resumed session's process is not retired"
+    );
+    assert!(
+        executor.running_tasks.read().await.contains_key(&running_id),
+        "the resumed session keeps its process"
+    );
+    Ok(())
+}
+
 /// WA3 fail-open regression (`specs/Workspace-Repositories.md` §
 /// "Server-side preparation under the admitted contract"): a task's session
 /// is bound to its task — and so launches under the task's admitted
