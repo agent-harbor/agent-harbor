@@ -252,10 +252,11 @@ fn print_text_results(results: &[RankedResult], query: &str) {
     }
 
     for (i, result) in results.iter().enumerate() {
+        // `path#anchor` for a section (SI-AREQ3), so the line opens it.
         println!(
             "{}. {} ({:.0}%) [{}]",
             i + 1,
-            result.document.source_path,
+            result.location(),
             result.score * 100.0,
             format!("{:?}", result.document.doc_type).to_lowercase(),
         );

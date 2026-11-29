@@ -1,0 +1,150 @@
+#+TITLE: A newly enrolled hosted workspace has no specified operation that records its first resolution snapshot, and admission without one is unspecified
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Workspace-Repositories.md, specs/Execution-Profiles.md, specs/Named-Starting-Points.md, specs/Workspace-Feed.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Every server path that needs a workspace's project closure plans from a
+  resolution snapshot that the preparer has already recorded, and every
+  one of them says that the server does not fetch. At =79a928ab07=:
+
+  - =specs/Workspace-Repositories.md= § "Project materializer protocol":
+    "A pure [execution profile preview](Execution-Profiles.md#pure-preview)
+    plans from the latest recorded snapshot instead of calling `resolve`,
+    which fetches: locally by the checkout and `HEAD` (what `ah workspace
+    materialize` resolves), on a server by the enrolled commit."
+  - Same document, "Scoped repository credentials": "(A server does not
+    resolve at dispatch: it materializes the snapshot the admitted
+    contract recorded; see \"Server-side preparation under the admitted
+    contract\".)"
+  - Same document, § "Tracked branches": the server "plans from the
+    resolution snapshot its preparer recorded for that commit ... rather
+    than resolving it; a workspace whose accepted commit was never
+    resolved into the server's project materializer directory has nothing
+    to sweep yet."
+  - =specs/Execution-Profiles.md= § "Pure preview": "It never calls
+    `resolve` (which fetches); a source nobody resolved yet, and a
+    checkout whose `HEAD` moved since it was last resolved (a stale
+    snapshot, which is never planned from), yield a `closure-unavailable`
+    warning instead of a closure."
+  - =specs/Execution-Profiles.md= § "Admission", step 2: "when the
+    contract names projects, the dependency closure — planned purely from
+    the workspace source's recorded resolution snapshot, never by
+    fetching — lies within the repository grant".
+  - =specs/Named-Starting-Points.md= § "Resolution": "the snapshot the
+    preparer recorded for the enrolled commit (the REST server, which
+    never fetches; a commit nobody resolved yet is reported as
+    unresolved)."
+
+  The only producers of a snapshot named anywhere are =resolve= calls by a
+  caller that may fetch: the CLI in a checkout (=ah workspace materialize=,
+  which records into its own preparer state directory), or a launch.
+  =specs/Workspace-Feed.md= § "Implemented (EP17, 2026-10-15)" says the
+  server "plans what `ah workspace materialize` or a launch resolved". A
+  launch does not resolve on a server (above). A fresh hosted server's
+  project materializer directory therefore has no snapshot for a newly
+  enrolled workspace, and no specified operation creates one. The spec
+  does not say which operation that would be, under which principal, or
+  with which source-fetch credentials. "Scoped repository credentials"
+  covers =resolve= only for a caller holding an admitted contract's
+  =CredentialRelease=.
+
+  What admission does when no snapshot exists is also unspecified. Step 2
+  plans from "the recorded resolution snapshot" and names refusals for a
+  closure outside the grant and for unreleased credentials, but none for a
+  missing snapshot. Preview warns (=closure-unavailable=) and named
+  starting points report "unresolved". So a project launch of such a
+  workspace may be refused, or it may be admitted without its closure
+  being checked against the grant.
+
+  Searched =specs/= at =79a928ab07= for a server-side resolve, a
+  preparation or bootstrap endpoint, and an enrollment step that resolves
+  (=grep -n -i -e 'bootstrap' -e 'first snapshot' -e 'prepare.source'
+  -e 'resolves the' -e 'server.*resolve'= over
+  =specs/Workspace-Repositories.md=, =specs/Execution-Profiles.md=,
+  =specs/CLI/workspace.md=, =specs/Named-Starting-Points.md=,
+  =specs/Workspace-Feed.md=): the hits are policy resolution, the
+  statements quoted above, named-starting-point maintenance of a key
+  "whose accepted commit the server holds a recorded" snapshot for, and
+  delivery's =bootstrap/bin= tools. None is such an operation.
+
+* Expected
+
+  Not specified. Proposed: § "Project materializer protocol" names the
+  operation that records a hosted workspace's snapshot for its accepted
+  commit, for example an authenticated "prepare source" step that runs at
+  enrollment and when the accepted revision changes. It states the
+  principal it runs as, the source-fetch credentials it may use and how
+  they are granted, and where the snapshot is stored so that every
+  serving replica can read it. § "Admission" step 2 then states that a
+  project launch whose workspace has no recorded snapshot for its
+  accepted commit is refused, with a named diagnostic, rather than
+  admitted without a closure check.
+
+* Evidence
+
+  Demonstrated by a search over the documents at agent-harbor =79a928ab07=
+  (branch =agents=):
+
+  #+begin_src sh
+  git grep -n -e "never fetches; a commit nobody resolved" -e "has nothing to sweep yet" \
+    -e "It never calls \`resolve\`" -e "A server does not resolve at dispatch" \
+    -e "nobody resolved yet has nothing" -e "planned purely" 79a928ab07 -- specs
+  #+end_src
+
+  #+begin_example
+  79a928ab07:specs/Execution-Profiles.md:223:on a server. It never calls `resolve` (which fetches); a source nobody
+  79a928ab07:specs/Execution-Profiles.md:247:   when the contract names projects, the dependency closure — planned purely
+  79a928ab07:specs/Named-Starting-Points.md:156:2. A resolution snapshot of the workspace source: `resolve` where the caller may fetch (the CLI in a checkout), or the snapshot the preparer recorded for the enrolled commit (the REST server, which never fetches; a commit nobody resolved yet is reported as unresolved).
+  79a928ab07:specs/Workspace-Feed.md:131:whose accepted commit nobody resolved yet has nothing to sweep. The server plans
+  79a928ab07:specs/Workspace-Repositories.md:437:names. (A server does not resolve at dispatch: it materializes the snapshot the
+  79a928ab07:specs/Workspace-Repositories.md:591:project materializer directory has nothing to sweep yet. The workspace
+  #+end_example
+
+  The review snapshot =d99fdcbdc6= (=origin/dev=) has the same passages.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it as written, kind =gap=. It found two partial
+  reconcilers and set both aside. The feed sweep plans what a local
+  =ah workspace materialize= recorded, which helps only a server that
+  shares a preparer directory with a CLI. Named starting points'
+  =Preparer::maintain= re-resolves from a snapshot that already exists.
+  The reader read no code (=ah_rest_server::admission=,
+  =contract_preparation=, =workspace_materializers=), so a server-side
+  resolve that exists in code without a spec was not ruled out.
+
+  Searched every version of every file that has existed under =issues/= on =agents= (2677 blobs, read with =git cat-file --batch=) and under agent-harbor-pm =issues/= on =latest= (278 blobs) for =closure-unavailable=, =never fetches=,
+  =first snapshot= and =bootstrap=. No record of this defect. The
+  resolved
+  =issues/2026-10-15-the-multi-tenant-feed-sweep-fetches-tenant-urls-with-the-servers-own-git-credentials.org=
+  (deleted in =ddeda67cb=) is the reason a multi-tenant server must not
+  fetch with its own credentials, which is the constraint a bootstrap
+  operation has to meet.
+
+* Related
+
+  - [[file:2026-11-29-membership-is-said-to-live-in-the-root-checkout-and-in-the-workspace-source-repository-and-a-dedicated-source-has-no-membership-revision.org]] (which revision the snapshot is keyed by).
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=, =milestones/2026-11-13-Named-Starting-Points.milestones.org=.
+
+* Confirmation
+
+  The spec half is confirmed by the search under =* Evidence=. A test of
+  the code would add to it, in =crates/ah-rest-server/tests=: start a
+  server with an empty project materializer directory, enroll a
+  workspace whose source is a private repository, and submit a project
+  launch.
+  - Assertion 1: some documented server operation produces a snapshot
+    for the accepted commit, so that the launch can be admitted.
+  - Assertion 2: before that operation runs, the launch is refused with
+    a named diagnostic and is not admitted without a closure.
+  - Control: the same launch after a local =ah workspace materialize= has
+    populated a shared preparer directory is admitted.

@@ -1,0 +1,50 @@
+#+TITLE: A crashed viewer under a launcher that stays its parent is not reopened in place
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: review of HMSG7 (milestones/harness-messages.milestones.org), reading the spec against the code; not reproduced on a live pane
+  :area: =crates/ah-cli/src/viewer_respawn.rs= (=tmux_pane_of_this_process=)
+  :END:
+
+* Observed
+
+  =tmux_pane_of_this_process= arms the in-place respawn only when
+  =#{pane_pid}= equals the viewer's own pid. The fleet's launcher does not
+  =exec= =ah=: it stays the parent of =ah <agent>= so that it can report a
+  failed launch. The pane's process is then the launcher, not the viewer, so
+  the viewer of such a pane is not its pane's own process and, by the code,
+  is not reopened in place; it falls back to =ah session attach --running=,
+  as a viewer started from a shell does.
+
+* Expected
+
+  =specs/Live-Upgrades.md= § Viewer Upgrades, "Amended in LU-M4": "Only a
+  viewer that is its pane's own process is reopened in place (on tmux,
+  =#{pane_pid}= is the viewer's pid, as for the viewer of an =ah <agent>=
+  started by the pane's launcher or by a placement)". LU-AREQ5 makes
+  =ah <agent>= in a tmux pane the shape every upgrade test uses first, so a
+  crashed viewer of such a pane is expected to be reopened in place.
+
+* Evidence
+
+  - =crates/ah-cli/src/viewer_respawn.rs=, =tmux_pane_of_this_process=:
+    =(pane_pid == std::process::id().to_string()).then_some(...)=.
+  - The launcher's own design notes say it "stays the parent of ah (no exec)
+    so that it can report a failed launch".
+  Not yet reproduced on a pane.
+
+* Suggested direction
+
+  Reproduce on a private tmux socket: a pane whose command is a wrapper that
+  runs =ah <agent>= as a child; kill the viewer and check whether the pane is
+  respawned. Then either correct the spec's example, or let the respawn find
+  a viewer whose pane process is its launcher (for example through the
+  =@ah_agent_pid= pane marker of § "What the foreground viewer still owes the
+  person who launched it").
+
+* Related
+
+  - =specs/Live-Upgrades.md= § Viewer Upgrades, LU-AREQ5.
+  - =milestones/harness-messages.milestones.org= § HMSG7.

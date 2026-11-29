@@ -1170,6 +1170,7 @@ async fn test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice()
     let note_ids = |injector: Arc<NoteInjector>| {
         let body = body.clone();
         async move {
+            let ledger = injector.spec().ledger.clone().expect("a ledger");
             let noted = note_complete_body(
                 injector,
                 NoteWire::AnthropicMessages,
@@ -1179,10 +1180,25 @@ async fn test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice()
             .await?;
             let message: serde_json::Value = serde_json::from_slice(&noted).ok()?;
             let note = message["content"][1]["text"].as_str()?.to_string();
+            // The note's elements carry no event id (ANC-AREQ5): its audit
+            // record names the events it delivered.
+            let record = std::fs::read_to_string(&ledger)
+                .expect("ledger")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .rfind(|record| record["kind"] == "notification_note")
+                .expect("a note record");
+            assert_eq!(
+                record["note_text"],
+                note.as_str(),
+                "the record is this note's"
+            );
             Some(
-                note.lines()
-                    .filter_map(|line| line.strip_prefix("[event "))
-                    .filter_map(|rest| rest.split(']').next()?.parse::<u64>().ok())
+                record["notification_ids"]
+                    .as_array()
+                    .expect("notification ids")
+                    .iter()
+                    .filter_map(serde_json::Value::as_u64)
                     .collect::<Vec<_>>(),
             )
         }
