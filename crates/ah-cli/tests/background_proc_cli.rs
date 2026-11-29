@@ -264,7 +264,13 @@ async fn test_ah_agent_background_cli_commands_interact_with_backgrounded_proces
     log.line(format!("tool output:\n{}", call.text));
     assert_eq!(
         call.code,
-        Some(130),
+        // 119, not the 130 this expected when it was written (64f117adc6,
+        // 2026-10-20): `200c8c33db` made a detach exit 119 and say it is still
+        // running rather than report a failure, and the takeover's synthetic
+        // code followed. This assertion was never updated because the test
+        // died earlier, in a harness that spawned `/bin/bash`, until that was
+        // fixed.
+        Some(119),
         "the call reports the synthetic exit code: {}",
         diagnostics(&log)
     );

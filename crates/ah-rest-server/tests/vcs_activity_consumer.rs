@@ -664,6 +664,17 @@ fn vam_multi_tenant_server_refuses_counting() {
     check_vcs_activity_deployment(None, DeploymentMode::MultiTenant).expect("refused section");
     check_vcs_activity_deployment(Some(&on), DeploymentMode::SingleUser)
         .expect("a single-tenant server counts");
+    // VAM-M4: nor does it run the forge import, even with counting off.
+    let mut import = EngineSettings::default();
+    import.forge_import.enabled = true;
+    let refused = check_vcs_activity_deployment(Some(&import), DeploymentMode::MultiTenant)
+        .expect_err("a multi-tenant server refuses the forge import");
+    assert!(
+        refused.contains("vcs-activity-metrics.forge-import"),
+        "{refused}"
+    );
+    check_vcs_activity_deployment(Some(&import), DeploymentMode::SingleUser)
+        .expect("a single-tenant server imports");
 
     // The server's TOML file: a multi-tenant server refuses to load it.
     let dir = tempfile::tempdir().expect("tempdir");

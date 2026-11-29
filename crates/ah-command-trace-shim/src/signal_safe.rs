@@ -292,18 +292,78 @@ pub(crate) enum FrameWriteError {
     Torn,
 }
 
-/// `write(2)` that no hook sees: the system call itself on Linux. On macOS a
-/// library's calls to its own interposed symbols are not interposed (dyld
-/// applies `__interpose` tuples to other images only), so `libc::write` is
-/// already the real one there.
+/// `write(2)` that no hook sees, neither the shim's nor any other library's:
+/// the system call itself. Returns the byte count, or -1 with `errno` set.
+///
+/// On Linux that is `syscall(SYS_write, …)`: `LD_PRELOAD` interposes symbols,
+/// and nobody interposes `syscall`.
+///
+/// On macOS `libc::write` is not enough. dyld skips an image's *own*
+/// `__interpose` tuples for that image's calls, but it applies every other
+/// image's tuples to them, so the shim's `write` enters the `write` hook of
+/// any other inserted library. From a signal handler that is a deadlock when
+/// the hook takes a lock the interrupted code holds (reprobuild's monitor
+/// shim does: issue
+/// `2026-11-28-on-macos-the-command-trace-shims-signal-context-write-reaches-other-libraries-write-hooks-and-deadlocks-them`).
+/// `syscall(2)` is deprecated on macOS and is itself an interposable symbol,
+/// so the trap is issued inline: no call leaves this function, and no
+/// `__interpose` tuple can reach it. The BSD convention on both
+/// architectures: the call number (`SYS_write` = 4, in the Unix class
+/// `0x2000000` on x86_64) in `x16`/`rax`, arguments in the C argument
+/// registers, and on failure the carry flag set with the errno value in
+/// `x0`/`rax`
+/// (https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master,
+/// https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
 unsafe fn raw_write(fd: i32, buf: &[u8]) -> isize {
     #[cfg(target_os = "linux")]
     {
         unsafe { libc::syscall(libc::SYS_write, fd, buf.as_ptr(), buf.len()) as isize }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) }
+        const SYS_WRITE: usize = 4;
+        let ret: usize;
+        let failed: usize;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the write trap with a live buffer; the kernel reads only
+        // `buf`. It returns a second value in x1, clobbered here, and sets
+        // the flags, which `cset` reads.
+        unsafe {
+            std::arch::asm!(
+                "svc #0x80",
+                "cset {failed}, cs",
+                failed = lateout(reg) failed,
+                inlateout("x16") SYS_WRITE => _,
+                inlateout("x0") fd as usize => ret,
+                inlateout("x1") buf.as_ptr() => _,
+                in("x2") buf.len(),
+                options(nostack),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as above; `syscall` clobbers rcx and r11, and the kernel
+        // returns a second value in rdx.
+        unsafe {
+            std::arch::asm!(
+                "syscall",
+                "setc {failed:l}",
+                "movzx {failed:e}, {failed:l}",
+                failed = lateout(reg) failed,
+                inlateout("rax") 0x200_0000 | SYS_WRITE => ret,
+                in("rdi") fd as usize,
+                in("rsi") buf.as_ptr(),
+                inlateout("rdx") buf.len() => _,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        if failed != 0 {
+            // SAFETY: this thread's errno slot.
+            unsafe { *errno_location() = ret as libc::c_int };
+            return -1;
+        }
+        ret as isize
     }
 }
 

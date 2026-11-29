@@ -16,6 +16,7 @@
 //! | `live_sessions`                   | agent (of the session), account | capture sessions bound to the account and live             |
 //! | `limited`                         | agent, account                  | 1 while the proxy holds the account back after a limit     |
 //! | `healthy`                         | agent, account                  | 1 while the account is healthy                             |
+//! | `tokens_total`                    | agent, account, plan, direction | tokens served, by plan and kind (a counter, milestone M6c) |
 //!
 //! A [`Recording`] holds those series, keyed by every label value that tells
 //! two series apart — `window` and `scope` included, so the 5-hour
@@ -47,7 +48,12 @@
 //!  "window":"weekly","scope":"","runs":[[1793609430,12,0.25],[1793613330,3,0.26]]}
 //! ```
 //!
-//! `window` and `scope` are present for the two window metrics only. Each run
+//! `window` and `scope` are present for the two window metrics only, and
+//! `direction` (`input`, `output`, `cache_read`, `cache_creation`) and `plan`
+//! (the priced plan the account's tier maps to, or `unmapped`) for
+//! `account_tokens_total` only, the counter the window meter's weight fit
+//! reads (`crate::meter_fit`); a counter's runs hold its raw values. `plan` is
+//! absent from a series a proxy exported before it had the label. Each run
 //! `[first, count, value]` stands for `count` samples, `step_seconds` apart from
 //! `first`, all equal to `value` (a run-length encoding of the Prometheus
 //! `query_range` matrix at that step,
@@ -150,6 +156,8 @@ pub enum Metric {
     Limited,
     /// `ah_llm_proxy_account_healthy`.
     Healthy,
+    /// `ah_llm_proxy_account_tokens_total`, a counter with a `direction`.
+    AccountTokensTotal,
 }
 
 impl Metric {
@@ -159,6 +167,11 @@ impl Metric {
             self,
             Self::WindowUtilizationRatio | Self::WindowResetTimestampSeconds
         )
+    }
+
+    /// Whether the metric carries a `direction` (a token kind).
+    pub fn is_token_metric(self) -> bool {
+        self == Self::AccountTokensTotal
     }
 }
 
@@ -174,6 +187,11 @@ pub struct SeriesKey {
     pub agent: String,
     pub window: String,
     pub scope: String,
+    /// The token kind of [`Metric::AccountTokensTotal`]; empty for the others.
+    pub direction: String,
+    /// The `plan` of [`Metric::AccountTokensTotal`]; empty for the others and
+    /// for a series exported before the proxy had the label.
+    pub plan: String,
 }
 
 impl SeriesKey {
@@ -185,6 +203,23 @@ impl SeriesKey {
             agent: agent.to_string(),
             window: window.to_string(),
             scope: scope.to_string(),
+            direction: String::new(),
+            plan: String::new(),
+        }
+    }
+
+    /// A key of [`Metric::AccountTokensTotal`] for one token kind, with no
+    /// `plan` (a series exported before the proxy had the label).
+    pub fn tokens(account: &str, agent: &str, direction: &str) -> Self {
+        Self::tokens_on_plan(account, agent, "", direction)
+    }
+
+    /// A key of [`Metric::AccountTokensTotal`] for one plan and token kind.
+    pub fn tokens_on_plan(account: &str, agent: &str, plan: &str, direction: &str) -> Self {
+        Self {
+            direction: direction.to_string(),
+            plan: plan.to_string(),
+            ..Self::account(Metric::AccountTokensTotal, account, agent)
         }
     }
 
@@ -198,8 +233,14 @@ impl std::fmt::Display for SeriesKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:?}{{account={},agent={},window={},scope={}}}",
-            self.metric, self.account, self.agent, self.window, self.scope
+            "{:?}{{account={},agent={},window={},scope={},direction={},plan={}}}",
+            self.metric,
+            self.account,
+            self.agent,
+            self.window,
+            self.scope,
+            self.direction,
+            self.plan
         )
     }
 }
@@ -340,6 +381,10 @@ enum Line {
         window: Option<String>,
         #[serde(default)]
         scope: Option<String>,
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default)]
+        plan: Option<String>,
         runs: Vec<(i64, u64, f64)>,
     },
 }
@@ -441,6 +486,8 @@ impl Recording {
                         agent,
                         window,
                         scope,
+                        direction,
+                        plan,
                         runs,
                     },
                     Some(target),
@@ -451,12 +498,23 @@ impl Recording {
                             if window.is_some() { "has" } else { "lacks" }
                         )));
                     }
+                    if metric.is_token_metric() != direction.is_some() {
+                        return Err(format_error(format!(
+                            "{metric:?} {} a direction label",
+                            if direction.is_some() { "has" } else { "lacks" }
+                        )));
+                    }
+                    if !metric.is_token_metric() && plan.is_some() {
+                        return Err(format_error(format!("{metric:?} has a plan label")));
+                    }
                     let key = SeriesKey {
                         metric,
                         account,
                         agent,
                         window: window.unwrap_or_default(),
                         scope: scope.unwrap_or_default(),
+                        direction: direction.unwrap_or_default(),
+                        plan: plan.unwrap_or_default(),
                     };
                     let step = target.step_seconds;
                     for (first, count, value) in runs {
@@ -536,6 +594,33 @@ impl Recording {
     /// Every series and its samples, in key order.
     pub fn series(&self) -> impl Iterator<Item = (&SeriesKey, &BTreeMap<i64, f64>)> {
         self.series.iter()
+    }
+
+    /// The `account_tokens_total` series of `agent`'s `account`, by `plan`
+    /// (`""` for a series without the label) and then by token kind in the
+    /// order of `direction`s given; a kind with no series is `None`.
+    pub fn token_series<'a>(
+        &'a self,
+        account: &str,
+        agent: &str,
+        directions: &[&str],
+    ) -> BTreeMap<&'a str, Vec<Option<&'a BTreeMap<i64, f64>>>> {
+        let mut by_plan: BTreeMap<&str, Vec<Option<&BTreeMap<i64, f64>>>> = BTreeMap::new();
+        for (key, samples) in &self.series {
+            if key.metric != Metric::AccountTokensTotal
+                || key.account != account
+                || key.agent != agent
+            {
+                continue;
+            }
+            let Some(at) = directions.iter().position(|direction| *direction == key.direction)
+            else {
+                continue;
+            };
+            by_plan.entry(key.plan.as_str()).or_insert_with(|| vec![None; directions.len()])[at] =
+                Some(samples);
+        }
+        by_plan
     }
 
     /// The samples of one series, if recorded.
@@ -773,6 +858,8 @@ impl Recording {
                         limited: *value >= 0.5,
                     }))
                 }
+                // The token counters feed the meter-weight fit, not a replay.
+                Metric::AccountTokensTotal => {}
                 Metric::Healthy => {
                     events.extend(samples.iter().map(|(at, value)| ReplayEvent::Healthy {
                         at: *at,

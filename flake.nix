@@ -159,6 +159,28 @@
       flake = false;
     };
 
+    # uv2nix builds the inference node's Python engines (Speaches,
+    # Kokoro-FastAPI, the MiniCPM-o talker) from their own `uv.lock`s, so each
+    # gets exactly the versions its upstream tested, pinned by hash
+    # (specs/Inference-Node.md IN-AREQ10; the operator chose this on
+    # 2026-11-29, inference-node question 7 (a)). See
+    # nix/inference-node-python.nix and https://pyproject-nix.github.io/uv2nix/.
+    pyproject-nix = {
+      url = "github:pyproject-nix/pyproject.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    uv2nix = {
+      url = "github:pyproject-nix/uv2nix";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    pyproject-build-systems = {
+      url = "github:pyproject-nix/build-system-pkgs";
+      inputs.pyproject-nix.follows = "pyproject-nix";
+      inputs.uv2nix.follows = "uv2nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
     # TODO: Replace with fenix
     rust-overlay = {
       url = "github:oxalica/rust-overlay";

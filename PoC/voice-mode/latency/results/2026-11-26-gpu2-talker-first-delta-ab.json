@@ -1,0 +1,3548 @@
+{
+ "schema": "voice-poc.latency.talker-cpushares-ab.v1",
+ "prereg": {
+  "schema": "voice-poc.latency.talker-cpushares-ab-prereg.v1",
+  "title": "gpu-server-002 talker with the first-delta fix: --cpu-shares 1024 (A) against 8192 (B), re-run with a high-load block",
+  "plan": "the re-run of the CPU-weight A/B (talker_cpushares_ab_prereg.json, commit d3abcc867fa4; results/2026-11-26-gpu2-talker-cpushares-ab.md) against the talker with the first-delta fix (talker/README.md, 'The first delta after the trim'); ~/vuc-work.noindex/brief-chunk.md",
+  "approved": "2026-11-26 by Zahary Karadjov (the stall bar, (a): keep zero stalls and fix the first chunk so that the first delta carries at least 0.5 s of sound, one restart under the gpu2 lock, then re-run the A/B, with a high-load block (load1 >= 48) if possible; vuc-first-wave-answers-2026-11-25-addendum.md, 'The stall bar, and after C9')",
+  "registered": "2026-11-26, committed before any measured reply of talker_cpushares_ab.py --prereg PoC/voice-mode/latency/talker_first_delta_ab_prereg.json",
+  "rerun_of": {
+   "prereg": "PoC/voice-mode/latency/talker_cpushares_ab_prereg.json",
+   "commit": "d3abcc867fa4cf53f1e2f7b43bc53d6457e3d470",
+   "unchanged": "prompts, warm-up, arms, the --cpu-shares change, block order, replies per block, metrics, pass bar, comparison, follow-up D and the validity conditions; added: the talker sources and settings of the fix, the first-delta audio metric (reported, not judged) and the high-load block"
+  },
+  "talker": {
+   "url": "ws://gpu-server-002.home.arpa:8770/v1/realtime",
+   "health": "http://gpu-server-002.home.arpa:8770/health",
+   "host": "gpu-server-002",
+   "container": "voice-talker",
+   "sources": {
+    "server.py": "556a208c9460",
+    "onset.py": "ea0ec5c6e8c1",
+    "minicpm.py": "da129b44f8a7"
+   },
+   "env": "TALKER_PROFILE=1 (the driver's redeploy), TALKER_NICE=-20, TALKER_FIRST_DELTA_MIN unset (the default: the backend's first_chunk_secs, 0.56 s with TALKER_FIRST_CHUNK 14)",
+   "decoding": "the talker's default text decoding (sample), as VMP-M1 measured; the bench never sends x_text_decoding",
+   "sources_commit": "9481b863025 (fix(voice-poc): first talker delta holds first_chunk_secs after trim)",
+   "health_settings": {
+    "first_delta_min_secs": 0.56,
+    "first_delta_min_source": "first_chunk_secs",
+    "first_chunk": 14,
+    "wav_chunk": 12,
+    "min_topup_chunk": 5
+   }
+  },
+  "prompts": {
+   "source": "PoC/voice-mode/latency/first_audio.py PROMPTS and INSTRUCTIONS (the checker reads both from that file and compares)",
+   "count": 10,
+   "warmup": "Hello!",
+   "warmup_note": "each block opens its own connection, sends session.update with first_audio.INSTRUCTIONS and turn_detection null, and asks the warm-up prompt unmeasured, so every block's measured replies follow the same context"
+  },
+  "arms": {
+   "A": {
+    "cpu_shares": 1024,
+    "what": "Docker's default CPU weight (cgroup v2 cpu.weight 100, the same as each CI runner service)"
+   },
+   "B": {
+    "cpu_shares": 8192,
+    "what": "the weight voice-stt and voice-tts run with"
+   }
+  },
+  "change": "between blocks only: ssh gpu-server-002 docker update --cpu-shares <N> voice-talker (no restart); verified by docker inspect HostConfig.CpuShares and the scope's cpu.weight before the block's first reply",
+  "order": {
+   "blocks": [
+    "A",
+    "B",
+    "A",
+    "B",
+    "A",
+    "B",
+    "A",
+    "B"
+   ],
+   "replies_per_block": 5,
+   "prompt_indices": [
+    [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    [
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    [
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    [
+     0,
+     1,
+     2,
+     3,
+     4
+    ],
+    [
+     5,
+     6,
+     7,
+     8,
+     9
+    ],
+    [
+     5,
+     6,
+     7,
+     8,
+     9
+    ]
+   ],
+   "replies_per_arm": 20,
+   "note": "each arm asks every prompt twice; block pair k (blocks 2k-1, 2k) asks the same five prompts in both arms, back to back"
+  },
+  "metrics": {
+   "rtf": "per reply, from the talker's own log line 'response <id> <status>: ... first audio F, done D, audio S': S / (D - F), the speech's seconds per wall second from the first audio to the end of the reply. Primary metric. Undefined (excluded and counted) when D - F <= 0",
+   "rtf_client": "per reply, from the client: audio seconds received / (response.done arrival - first response.audio.delta arrival); reported beside rtf as a cross-check, not judged",
+   "first_audio": "per reply, the talker log's first audio (seconds from response.create's start of generation); also the client's first delta",
+   "stalls": "per reply, the client count of first_audio.py: a player that starts at the first audio delta stalls when a delta arrives more than 0.02 s after everything before it has played",
+   "stage_split": "per reply, the talker log's TALKER_PROFILE lines before its response line: 'profile: llm Xs/n, tts Ys/m, token2wav Zs/k' (whole reply) and 'profile, first chunk: ...' (up to the first token2wav call)",
+   "load1": "per block, gpu-server-002 /proc/loadavg's 1-minute load sampled every 5 s over ssh (read-only) while the block runs; reported as median, p10, p90, min, max",
+   "psi": "per block, the deltas of the talker scope's cpu.pressure 'some' and 'full' total (microseconds) and cpu.stat usage_usec between the block's start and end, read-only; also the ratio some/usage",
+   "statistics": "median, p10 and p90 by linear interpolation between order statistics (numpy's default, Hyndman-Fan type 7)",
+   "first_delta_audio": "per reply, the client's first response.audio.delta length in seconds of audio (24 kHz PCM16 samples / 24000); reported per arm as median, p10, p90, min and max, not judged. The fix makes it at least 0.56 s unless the whole reply is shorter",
+   "first_audio_cost": "reported, not judged: each arm's first audio (talker log) and first delta arrival (client) beside the first A/B's (B 0.52 s and 0.54 s median); the expected cost of the fix is about 0.15 s (0.10-0.20 s) on the first audio"
+  },
+  "pass_bar": {
+   "text": "B has a p10 real-time factor (rtf) of at least 1.0 and zero stalls over its 20 replies, at the load the run records; every one of B's 20 replies completed",
+   "rtf_p10_min": 1.0,
+   "stalls_max": 0,
+   "source": "the plan's Pass line"
+  },
+  "comparison": {
+   "text": "A against B: the difference of the arms' median rtf (B - A) and of their p10 rtf, each with a 95 % percentile bootstrap CI (10000 resamples of each arm's 20 replies, with replacement, independently per arm, Python random.Random(1234)); and the block-pair differences of mean rtf (B - A, 4 pairs)",
+   "resamples": 10000,
+   "seed": 1234
+  },
+  "follow_up_d": {
+   "text": "D (the chunk schedule, proposal 4) is indicated when B's p10 rtf is below 1.2; it is reported, not built",
+   "rtf_p10_below": 1.2
+  },
+  "high_load": {
+   "text": "after block 8, read gpu-server-002's load1 (/proc/loadavg, read-only) every 15 s until it is at least 48 or 1800 s have passed, then run one more block of arm B (--cpu-shares 8192) with all ten prompts in order (0-9), either way, and record whether the load was reached. The bench creates no load. The block is judged separately by the same bar (p10 rtf at least 1.0, zero stalls, all 10 replies completed); the main verdict is B's 20 replies in blocks 1-8",
+   "block": 9,
+   "arm": "B",
+   "prompt_indices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   "load1_min": 48,
+   "poll_s": 15,
+   "wait_max_s": 1800,
+   "note": "the driver holds the gpu2 lock through the wait; the block checks the lock, the health and the sources as every other block"
+  },
+  "validity": [
+   "the driver holds ~/vuc-work.noindex/gpu2-lock (its owner line starts 'voice-campaign' and says 'driver holds'), checked before every block; the bench never takes, writes or releases it",
+   "GET /health reports clients 0 and the registered sources before every block, and the bench's connection sees at most 1 client during it; otherwise the run stops and is reported, not repeated",
+   "the container is the one inspected at the start (same Id, no restart) through the whole run",
+   "the bench leaves --cpu-shares at 8192 when it ends, also on error, and records the final value",
+   "GET /health reports the registered health_settings before every block, the high-load block included",
+   "the high-load block starts at the first load1 sample of at least 48, or after the full 1800 s wait without one"
+  ]
+ },
+ "prereg_sha256": "18f181c1761328bcb0a04b0ec335049a7b15d0040e942f3291981856a1a1f2f5",
+ "prereg_commit": "58daf30cf7d183d642db2225ee104f1eb97c4690",
+ "prereg_path": "PoC/voice-mode/latency/talker_first_delta_ab_prereg.json",
+ "client_host": "m4",
+ "started": "2026-11-26T16:17:41Z",
+ "container_start": {
+  "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+  "shares": 8192,
+  "started": "2026-11-26T16:16:36.044652332Z",
+  "weight": 532,
+  "psi_some_total": 879932,
+  "psi_full_total": 401785,
+  "usage_usec": 36054105,
+  "load": [
+   26.56,
+   32.21,
+   26.27
+  ],
+  "now": 1795709861.081281
+ },
+ "blocks": [
+  {
+   "block": 1,
+   "arm": "A",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 22840082432,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 1024,
+   "cpu_weight": 100,
+   "replies": [
+    {
+     "prompt": "Hi Harbor! How are you doing today?",
+     "chunks": [
+      [
+       2.2501,
+       0.595
+      ],
+      [
+       3.0326,
+       0.48
+      ],
+      [
+       4.1565,
+       0.48
+      ],
+      [
+       4.8693,
+       0.48
+      ],
+      [
+       5.2528,
+       0.48
+      ],
+      [
+       5.5296,
+       0.64
+      ]
+     ],
+     "text": "I'm doing great, thanks for asking! How about you?",
+     "status": "completed",
+     "rid": "resp_6c0f268d682a4db28a53",
+     "done_client": 5.5296,
+     "prompt_index": 0
+    },
+    {
+     "prompt": "Which branch is the platform repo on?",
+     "chunks": [
+      [
+       0.8706,
+       0.59
+      ],
+      [
+       1.1885,
+       0.48
+      ],
+      [
+       1.8776,
+       0.48
+      ],
+      [
+       2.4337,
+       0.36
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_9d11706b686b4c928bb3",
+     "done_client": 2.4383,
+     "prompt_index": 1
+    },
+    {
+     "prompt": "Can you check whether the CI passed on my latest pull request?",
+     "chunks": [
+      [
+       0.8553,
+       0.5875
+      ],
+      [
+       1.2021,
+       0.48
+      ],
+      [
+       1.5978,
+       0.36
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_01e22c83b16d4dada617",
+     "done_client": 1.6003,
+     "prompt_index": 2
+    },
+    {
+     "prompt": "Say hello to the team for me.",
+     "chunks": [
+      [
+       0.7244,
+       0.575
+      ],
+      [
+       2.6908,
+       0.48
+      ],
+      [
+       3.9506,
+       0.64
+      ]
+     ],
+     "text": "Hello everyone! How's it going?",
+     "status": "completed",
+     "rid": "resp_62dd582a8b844387ae0a",
+     "done_client": 3.9507,
+     "prompt_index": 3
+    },
+    {
+     "prompt": "What's a good name for a cat?",
+     "chunks": [
+      [
+       1.5236,
+       0.5775
+      ],
+      [
+       2.267,
+       0.48
+      ],
+      [
+       2.9972,
+       0.48
+      ],
+      [
+       4.2762,
+       0.48
+      ],
+      [
+       4.7221,
+       0.48
+      ],
+      [
+       5.6016,
+       0.48
+      ],
+      [
+       6.2192,
+       0.48
+      ],
+      [
+       6.7245,
+       0.48
+      ],
+      [
+       7.4556,
+       0.48
+      ],
+      [
+       8.9771,
+       0.48
+      ],
+      [
+       9.6215,
+       0.48
+      ],
+      [
+       10.2755,
+       0.48
+      ],
+      [
+       10.9475,
+       0.48
+      ],
+      [
+       11.5896,
+       0.48
+      ],
+      [
+       11.9027,
+       0.32
+      ]
+     ],
+     "text": "Maybe you could call your cat Fluffy or Whiskers? Or maybe something like Luna or Mittens? What do you think?",
+     "status": "completed",
+     "rid": "resp_778cb72aac0c43afbfa7",
+     "done_client": 11.9027,
+     "prompt_index": 4
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 879993,
+    "psi_full_total": 401846,
+    "usage_usec": 36056315,
+    "load": [
+     26.56,
+     32.21,
+     26.27
+    ],
+    "now": 1795709861.9713316
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! How can I help you today?",
+    "status": "completed",
+    "rid": "resp_561bf3f6e06d4d86ace2",
+    "done_client": 3.3237
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 3407069,
+    "psi_full_total": 2027513,
+    "usage_usec": 68299795,
+    "load": [
+     29.08,
+     32.3,
+     26.49
+    ],
+    "now": 1795709891.2306917
+   },
+   "load_samples": [
+    [
+     1795709861.412143,
+     26.56,
+     32.21,
+     26.27
+    ],
+    [
+     1795709866.4203954,
+     26.51,
+     32.11,
+     26.27
+    ],
+    [
+     1795709871.431796,
+     28.47,
+     32.42,
+     26.4
+    ],
+    [
+     1795709876.4467063,
+     27.71,
+     32.2,
+     26.36
+    ],
+    [
+     1795709881.4576793,
+     28.54,
+     32.29,
+     26.42
+    ],
+    [
+     1795709886.4702327,
+     29.7,
+     32.47,
+     26.51
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 2,
+   "arm": "B",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23739760640,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 8192,
+   "cpu_weight": 532,
+   "replies": [
+    {
+     "prompt": "Hi Harbor! How are you doing today?",
+     "chunks": [
+      [
+       0.8502,
+       0.585
+      ],
+      [
+       1.121,
+       0.48
+      ],
+      [
+       1.3953,
+       0.48
+      ],
+      [
+       1.6688,
+       0.48
+      ],
+      [
+       1.9649,
+       0.44
+      ]
+     ],
+     "text": "I'm doing well, thank you! How about you?",
+     "status": "completed",
+     "rid": "resp_2ce18183816a479c8bf6",
+     "done_client": 1.9681,
+     "prompt_index": 0
+    },
+    {
+     "prompt": "Which branch is the platform repo on?",
+     "chunks": [
+      [
+       0.6187,
+       0.5875
+      ],
+      [
+       0.8739,
+       0.48
+      ],
+      [
+       0.9715,
+       0.32
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_275d96f72f124ad59c5e",
+     "done_client": 0.9716,
+     "prompt_index": 1
+    },
+    {
+     "prompt": "Can you check whether the CI passed on my latest pull request?",
+     "chunks": [
+      [
+       0.6386,
+       0.58
+      ],
+      [
+       0.8249,
+       0.64
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_86762612cb3b4967814b",
+     "done_client": 0.825,
+     "prompt_index": 2
+    },
+    {
+     "prompt": "Say hello to the team for me.",
+     "chunks": [
+      [
+       0.8321,
+       0.5725
+      ],
+      [
+       1.0427,
+       0.48
+      ],
+      [
+       1.8065,
+       0.48
+      ],
+      [
+       3.7141,
+       0.48
+      ],
+      [
+       4.8203,
+       0.48
+      ],
+      [
+       5.6218,
+       0.48
+      ],
+      [
+       6.0021,
+       0.48
+      ],
+      [
+       6.2033,
+       0.48
+      ],
+      [
+       6.4235,
+       0.56
+      ]
+     ],
+     "text": "Hello team, hope you are doing well today. Let me know if you need anything.",
+     "status": "completed",
+     "rid": "resp_6b1aa4d9daa84e868656",
+     "done_client": 6.4245,
+     "prompt_index": 3
+    },
+    {
+     "prompt": "What's a good name for a cat?",
+     "chunks": [
+      [
+       1.0813,
+       0.5975
+      ],
+      [
+       1.3612,
+       0.48
+      ],
+      [
+       1.7308,
+       0.48
+      ],
+      [
+       2.1776,
+       0.48
+      ],
+      [
+       2.9468,
+       0.48
+      ],
+      [
+       3.2681,
+       0.28
+      ]
+     ],
+     "text": "I would suggest something like Whiskers or Fluffy.",
+     "status": "completed",
+     "rid": "resp_143e8024bfe44e829b34",
+     "done_client": 3.2704,
+     "prompt_index": 4
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 3407074,
+    "psi_full_total": 2027518,
+    "usage_usec": 68302872,
+    "load": [
+     27.87,
+     31.99,
+     26.42
+    ],
+    "now": 1795709893.1478076
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! Nice to meet you. How can I help you today?",
+    "status": "completed",
+    "rid": "resp_87cb5fcfb3f44225b4e3",
+    "done_client": 2.8444
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 3820222,
+    "psi_full_total": 2059613,
+    "usage_usec": 89493766,
+    "load": [
+     30.25,
+     32.31,
+     26.61
+    ],
+    "now": 1795709909.6195657
+   },
+   "load_samples": [
+    [
+     1795709892.545356,
+     27.87,
+     31.99,
+     26.42
+    ],
+    [
+     1795709897.5525966,
+     27.08,
+     31.76,
+     26.38
+    ],
+    [
+     1795709902.5608287,
+     30.36,
+     32.36,
+     26.6
+    ],
+    [
+     1795709907.5710635,
+     30.25,
+     32.31,
+     26.61
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 3,
+   "arm": "A",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23729274880,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 1024,
+   "cpu_weight": 100,
+   "replies": [
+    {
+     "prompt": "Thanks, that's all for now.",
+     "chunks": [
+      [
+       0.9788,
+       0.59
+      ],
+      [
+       1.3268,
+       0.48
+      ],
+      [
+       1.5719,
+       0.48
+      ],
+      [
+       1.7038,
+       0.32
+      ]
+     ],
+     "text": "You're welcome! Have a great day.",
+     "status": "completed",
+     "rid": "resp_0bf4bc50c9e74509a703",
+     "done_client": 1.7039,
+     "prompt_index": 5
+    },
+    {
+     "prompt": "How do I undo my last git commit?",
+     "chunks": [
+      [
+       0.7088,
+       0.5925
+      ],
+      [
+       1.1271,
+       0.6
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_1dacb8e14ad34f139988",
+     "done_client": 1.1271,
+     "prompt_index": 6
+    },
+    {
+     "prompt": "Should I take a short break?",
+     "chunks": [
+      [
+       0.7456,
+       0.5925
+      ],
+      [
+       1.0103,
+       0.44
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_02b72953189c4b9e91ed",
+     "done_client": 1.0103,
+     "prompt_index": 7
+    },
+    {
+     "prompt": "Find the file where the brain notes are scheduled.",
+     "chunks": [
+      [
+       0.6884,
+       0.58
+      ],
+      [
+       1.0815,
+       0.48
+      ],
+      [
+       1.3757,
+       0.48
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_5e5f62de7c9a4824aa57",
+     "done_client": 1.3789,
+     "prompt_index": 8
+    },
+    {
+     "prompt": "What time zone is Sofia in?",
+     "chunks": [
+      [
+       0.6283,
+       0.58
+      ],
+      [
+       1.0098,
+       0.72
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_245fc2a432cc4b6c8175",
+     "done_client": 1.01,
+     "prompt_index": 9
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 3820237,
+    "psi_full_total": 2059628,
+    "usage_usec": 89496427,
+    "load": [
+     30.25,
+     32.31,
+     26.61
+    ],
+    "now": 1795709910.6162853
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! How can I help you today?",
+    "status": "completed",
+    "rid": "resp_7417873c1dbe4df6b457",
+    "done_client": 1.8243
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 3914375,
+    "psi_full_total": 2150787,
+    "usage_usec": 101548309,
+    "load": [
+     28.21,
+     31.8,
+     26.51
+    ],
+    "now": 1795709918.837442
+   },
+   "load_samples": [
+    [
+     1795709910.0923302,
+     30.25,
+     32.31,
+     26.61
+    ],
+    [
+     1795709915.0999663,
+     29.27,
+     32.07,
+     26.57
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 4,
+   "arm": "B",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 22877831168,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 8192,
+   "cpu_weight": 532,
+   "replies": [
+    {
+     "prompt": "Thanks, that's all for now.",
+     "chunks": [
+      [
+       0.9448,
+       0.5775
+      ],
+      [
+       1.1848,
+       0.48
+      ],
+      [
+       1.6173,
+       0.48
+      ],
+      [
+       1.8436,
+       0.48
+      ],
+      [
+       2.0588,
+       0.48
+      ],
+      [
+       2.2505,
+       0.48
+      ]
+     ],
+     "text": "No problem, feel free to reach out if you need anything else!",
+     "status": "completed",
+     "rid": "resp_dcb49c27f5b34dfc941c",
+     "done_client": 2.2505,
+     "prompt_index": 5
+    },
+    {
+     "prompt": "How do I undo my last git commit?",
+     "chunks": [
+      [
+       1.998,
+       0.59
+      ],
+      [
+       3.3626,
+       0.68
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_ed84860a3151441d9ca8",
+     "done_client": 3.3627,
+     "prompt_index": 6
+    },
+    {
+     "prompt": "Should I take a short break?",
+     "chunks": [
+      [
+       2.1158,
+       0.59
+      ],
+      [
+       2.3827,
+       0.48
+      ],
+      [
+       2.5653,
+       0.48
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_e9ff2b6ad47148fbadaa",
+     "done_client": 2.5653,
+     "prompt_index": 7
+    },
+    {
+     "prompt": "Find the file where the brain notes are scheduled.",
+     "chunks": [
+      [
+       0.6748,
+       0.58
+      ],
+      [
+       0.9109,
+       0.48
+      ],
+      [
+       1.052,
+       0.4
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_ae9394c9952c4f65b79e",
+     "done_client": 1.052,
+     "prompt_index": 8
+    },
+    {
+     "prompt": "What time zone is Sofia in?",
+     "chunks": [
+      [
+       0.8201,
+       0.585
+      ],
+      [
+       1.0526,
+       0.48
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_f51c097d645446139b18",
+     "done_client": 1.0526,
+     "prompt_index": 9
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 3935830,
+    "psi_full_total": 2172242,
+    "usage_usec": 101550658,
+    "load": [
+     28.21,
+     31.8,
+     26.51
+    ],
+    "now": 1795709920.1507397
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! How can I help you today?",
+    "status": "completed",
+    "rid": "resp_e73c3f1955404451b5e9",
+    "done_client": 1.5025
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 4275723,
+    "psi_full_total": 2258228,
+    "usage_usec": 117613289,
+    "load": [
+     28.94,
+     31.77,
+     26.58
+    ],
+    "now": 1795709932.2534823
+   },
+   "load_samples": [
+    [
+     1795709919.5411637,
+     28.21,
+     31.8,
+     26.51
+    ],
+    [
+     1795709924.5488408,
+     27.15,
+     31.52,
+     26.45
+    ],
+    [
+     1795709929.5647752,
+     28.42,
+     31.71,
+     26.54
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 5,
+   "arm": "A",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 22879928320,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 1024,
+   "cpu_weight": 100,
+   "replies": [
+    {
+     "prompt": "Hi Harbor! How are you doing today?",
+     "chunks": [
+      [
+       1.0251,
+       0.5925
+      ],
+      [
+       1.2502,
+       0.48
+      ],
+      [
+       1.8126,
+       0.48
+      ],
+      [
+       2.4232,
+       0.48
+      ],
+      [
+       3.022,
+       0.48
+      ],
+      [
+       3.2648,
+       0.48
+      ],
+      [
+       3.5036,
+       0.48
+      ],
+      [
+       3.8212,
+       0.48
+      ],
+      [
+       4.0668,
+       0.48
+      ]
+     ],
+     "text": "Hey there, I'm doing great! How about you? What's on your mind today?",
+     "status": "completed",
+     "rid": "resp_9c16ee4d9b1e4da68348",
+     "done_client": 4.0668,
+     "prompt_index": 0
+    },
+    {
+     "prompt": "Which branch is the platform repo on?",
+     "chunks": [
+      [
+       0.6999,
+       0.59
+      ],
+      [
+       0.9642,
+       0.48
+      ],
+      [
+       1.0856,
+       0.4
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_6b282606d8054a6d9ba6",
+     "done_client": 1.0856,
+     "prompt_index": 1
+    },
+    {
+     "prompt": "Can you check whether the CI passed on my latest pull request?",
+     "chunks": [
+      [
+       0.841,
+       0.5775
+      ],
+      [
+       1.0963,
+       0.48
+      ],
+      [
+       1.2187,
+       0.4
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_0eb80ec4fbdc4eee890d",
+     "done_client": 1.2187,
+     "prompt_index": 2
+    },
+    {
+     "prompt": "Say hello to the team for me.",
+     "chunks": [
+      [
+       0.7607,
+       0.5775
+      ],
+      [
+       0.961,
+       0.48
+      ],
+      [
+       1.1673,
+       0.48
+      ],
+      [
+       1.617,
+       0.48
+      ],
+      [
+       2.1251,
+       0.48
+      ],
+      [
+       2.3512,
+       0.48
+      ],
+      [
+       2.5363,
+       0.6
+      ]
+     ],
+     "text": "Hello everyone, this is Harbor. How's it going today?",
+     "status": "completed",
+     "rid": "resp_c113f6d5bec640da8b47",
+     "done_client": 2.5403,
+     "prompt_index": 3
+    },
+    {
+     "prompt": "What's a good name for a cat?",
+     "chunks": [
+      [
+       0.9962,
+       0.585
+      ],
+      [
+       1.3758,
+       0.48
+      ],
+      [
+       1.6108,
+       0.48
+      ],
+      [
+       1.9104,
+       0.48
+      ],
+      [
+       2.2936,
+       0.48
+      ],
+      [
+       2.6284,
+       0.4
+      ]
+     ],
+     "text": "Sure, let me think. How about Luna?",
+     "status": "completed",
+     "rid": "resp_0b354ecdafc345c4b144",
+     "done_client": 2.6284,
+     "prompt_index": 4
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 4275730,
+    "psi_full_total": 2258235,
+    "usage_usec": 117615759,
+    "load": [
+     28.94,
+     31.77,
+     26.58
+    ],
+    "now": 1795709933.313746
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! How can I help you today?",
+    "status": "completed",
+    "rid": "resp_2a34b92777354d74a3d0",
+    "done_client": 1.6324
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 4323699,
+    "psi_full_total": 2291865,
+    "usage_usec": 136337560,
+    "load": [
+     26.71,
+     31.2,
+     26.45
+    ],
+    "now": 1795709946.5879145
+   },
+   "load_samples": [
+    [
+     1795709932.8772242,
+     28.94,
+     31.77,
+     26.58
+    ],
+    [
+     1795709937.883941,
+     27.91,
+     31.51,
+     26.53
+    ],
+    [
+     1795709942.8902826,
+     26.71,
+     31.2,
+     26.45
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 6,
+   "arm": "B",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23733469184,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 8192,
+   "cpu_weight": 532,
+   "replies": [
+    {
+     "prompt": "Hi Harbor! How are you doing today?",
+     "chunks": [
+      [
+       0.7825,
+       0.56
+      ],
+      [
+       1.4948,
+       0.48
+      ],
+      [
+       1.7402,
+       0.48
+      ],
+      [
+       1.9972,
+       0.48
+      ],
+      [
+       2.2782,
+       0.48
+      ],
+      [
+       2.5366,
+       0.48
+      ],
+      [
+       2.7703,
+       0.48
+      ],
+      [
+       3.1046,
+       0.52
+      ]
+     ],
+     "text": "Hey there, I'm doing great, thanks for asking! What can I help you with today?",
+     "status": "completed",
+     "rid": "resp_b26cd3d572c4433392cf",
+     "done_client": 3.1046,
+     "prompt_index": 0
+    },
+    {
+     "prompt": "Which branch is the platform repo on?",
+     "chunks": [
+      [
+       1.0445,
+       0.59
+      ],
+      [
+       1.2918,
+       0.48
+      ],
+      [
+       1.4489,
+       0.32
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_15f4bb88ded04da48292",
+     "done_client": 1.449,
+     "prompt_index": 1
+    },
+    {
+     "prompt": "Can you check whether the CI passed on my latest pull request?",
+     "chunks": [
+      [
+       0.9692,
+       0.5925
+      ],
+      [
+       1.314,
+       0.72
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_a168467eaffb4687b272",
+     "done_client": 1.314,
+     "prompt_index": 2
+    },
+    {
+     "prompt": "Say hello to the team for me.",
+     "chunks": [
+      [
+       1.4338,
+       0.5975
+      ],
+      [
+       2.1024,
+       0.48
+      ],
+      [
+       2.3511,
+       0.48
+      ],
+      [
+       2.6629,
+       0.48
+      ],
+      [
+       2.9455,
+       0.48
+      ],
+      [
+       3.2229,
+       0.48
+      ],
+      [
+       3.7306,
+       0.48
+      ],
+      [
+       4.0915,
+       0.32
+      ]
+     ],
+     "text": "Hey team, it's me! Just wanted to say hello and see how everyone's doing today.",
+     "status": "completed",
+     "rid": "resp_6e1fc0a7e7a7481ca55c",
+     "done_client": 4.1051,
+     "prompt_index": 3
+    },
+    {
+     "prompt": "What's a good name for a cat?",
+     "chunks": [
+      [
+       1.1696,
+       0.57
+      ],
+      [
+       1.4558,
+       0.48
+      ],
+      [
+       1.808,
+       0.48
+      ],
+      [
+       2.8674,
+       0.48
+      ],
+      [
+       3.5625,
+       0.48
+      ],
+      [
+       4.2549,
+       0.48
+      ],
+      [
+       5.0277,
+       0.48
+      ],
+      [
+       5.4473,
+       0.48
+      ],
+      [
+       5.8821,
+       0.48
+      ],
+      [
+       6.2335,
+       0.48
+      ],
+      [
+       6.4541,
+       0.48
+      ]
+     ],
+     "text": "Sure, let me think. How about Luna? It's a classic cat name that always seems to fit.",
+     "status": "completed",
+     "rid": "resp_01dfdbec0ca34df8a0a8",
+     "done_client": 6.4574,
+     "prompt_index": 4
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 4323722,
+    "psi_full_total": 2291889,
+    "usage_usec": 136339750,
+    "load": [
+     26.42,
+     31.06,
+     26.43
+    ],
+    "now": 1795709947.37905
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello, how can I help you today?",
+    "status": "completed",
+    "rid": "resp_dcc1c42ac9f44966a4c7",
+    "done_client": 1.4737
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 4789162,
+    "psi_full_total": 2656033,
+    "usage_usec": 160644651,
+    "load": [
+     26.95,
+     30.96,
+     26.48
+    ],
+    "now": 1795709965.5020792
+   },
+   "load_samples": [
+    [
+     1795709946.821918,
+     26.71,
+     31.2,
+     26.45
+    ],
+    [
+     1795709951.8282845,
+     26.42,
+     31.06,
+     26.43
+    ],
+    [
+     1795709956.8350108,
+     27.18,
+     31.14,
+     26.49
+    ],
+    [
+     1795709961.8427505,
+     26.77,
+     30.99,
+     26.46
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 7,
+   "arm": "A",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23739760640,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 1024,
+   "cpu_weight": 100,
+   "replies": [
+    {
+     "prompt": "Thanks, that's all for now.",
+     "chunks": [
+      [
+       1.5923,
+       0.595
+      ],
+      [
+       2.3191,
+       0.48
+      ],
+      [
+       2.8485,
+       0.48
+      ],
+      [
+       4.735,
+       0.48
+      ],
+      [
+       5.7146,
+       0.48
+      ],
+      [
+       6.2199,
+       0.48
+      ],
+      [
+       6.6849,
+       0.48
+      ],
+      [
+       7.3219,
+       0.48
+      ],
+      [
+       8.1835,
+       0.48
+      ],
+      [
+       10.5137,
+       0.32
+      ]
+     ],
+     "text": "Anytime! Feel free to reach out if you need anything else. Have a great day!",
+     "status": "completed",
+     "rid": "resp_a8fdf7420a9c414fa7a3",
+     "done_client": 10.5227,
+     "prompt_index": 5
+    },
+    {
+     "prompt": "How do I undo my last git commit?",
+     "chunks": [
+      [
+       2.3956,
+       0.5775
+      ],
+      [
+       3.2524,
+       0.56
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_94da1ee9a4b24e409ba0",
+     "done_client": 3.2524,
+     "prompt_index": 6
+    },
+    {
+     "prompt": "Should I take a short break?",
+     "chunks": [
+      [
+       2.4514,
+       0.595
+      ],
+      [
+       3.267,
+       0.44
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_378d2b0772334ad39d8e",
+     "done_client": 3.2671,
+     "prompt_index": 7
+    },
+    {
+     "prompt": "Find the file where the brain notes are scheduled.",
+     "chunks": [
+      [
+       2.215,
+       0.5925
+      ],
+      [
+       2.6116,
+       0.48
+      ],
+      [
+       2.8711,
+       0.28
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_6900aff4f2214a90a5b4",
+     "done_client": 2.8818,
+     "prompt_index": 8
+    },
+    {
+     "prompt": "What time zone is Sofia in?",
+     "chunks": [
+      [
+       0.9843,
+       0.575
+      ],
+      [
+       1.247,
+       0.56
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_7db1c3810fd64a668784",
+     "done_client": 1.247,
+     "prompt_index": 9
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 4789168,
+    "psi_full_total": 2656040,
+    "usage_usec": 160647055,
+    "load": [
+     26.95,
+     30.96,
+     26.48
+    ],
+    "now": 1795709966.367338
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! How can I help you today?",
+    "status": "completed",
+    "rid": "resp_4885fd3490e54a1e9222",
+    "done_client": 4.0367
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 1024,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 100,
+    "psi_some_total": 8603588,
+    "psi_full_total": 5006994,
+    "usage_usec": 186340593,
+    "load": [
+     32.41,
+     31.82,
+     26.88
+    ],
+    "now": 1795709991.7453966
+   },
+   "load_samples": [
+    [
+     1795709965.8318684,
+     26.95,
+     30.96,
+     26.48
+    ],
+    [
+     1795709970.8410683,
+     26.47,
+     30.79,
+     26.45
+    ],
+    [
+     1795709975.8538184,
+     26.19,
+     30.66,
+     26.43
+    ],
+    [
+     1795709980.8669252,
+     28.42,
+     31.05,
+     26.58
+    ],
+    [
+     1795709985.882182,
+     30.71,
+     31.48,
+     26.74
+    ],
+    [
+     1795709990.8946862,
+     32.41,
+     31.82,
+     26.88
+    ]
+   ],
+   "clients_max": 1
+  },
+  {
+   "block": 8,
+   "arm": "B",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23739760640,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 8192,
+   "cpu_weight": 532,
+   "replies": [
+    {
+     "prompt": "Thanks, that's all for now.",
+     "chunks": [
+      [
+       1.0077,
+       0.575
+      ],
+      [
+       1.5452,
+       0.48
+      ],
+      [
+       1.7718,
+       0.48
+      ],
+      [
+       2.4446,
+       0.48
+      ],
+      [
+       2.9137,
+       0.48
+      ],
+      [
+       3.2486,
+       0.48
+      ],
+      [
+       3.6574,
+       0.68
+      ]
+     ],
+     "text": "No problem, feel free to reach out if you need anything else!",
+     "status": "completed",
+     "rid": "resp_e08feed86c374ce390b1",
+     "done_client": 3.6575,
+     "prompt_index": 5
+    },
+    {
+     "prompt": "How do I undo my last git commit?",
+     "chunks": [
+      [
+       0.7823,
+       0.58
+      ],
+      [
+       1.079,
+       0.48
+      ],
+      [
+       1.3466,
+       0.48
+      ],
+      [
+       1.5368,
+       0.28
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_9223d720de76479f9dfe",
+     "done_client": 1.5369,
+     "prompt_index": 6
+    },
+    {
+     "prompt": "Should I take a short break?",
+     "chunks": [
+      [
+       0.9885,
+       0.58
+      ],
+      [
+       1.572,
+       0.48
+      ],
+      [
+       2.0262,
+       0.56
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_fb4e2335090a46f284c9",
+     "done_client": 2.0262,
+     "prompt_index": 7
+    },
+    {
+     "prompt": "Find the file where the brain notes are scheduled.",
+     "chunks": [
+      [
+       0.829,
+       0.5775
+      ],
+      [
+       1.1249,
+       0.64
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_7964191988c64e7f88dc",
+     "done_client": 1.125,
+     "prompt_index": 8
+    },
+    {
+     "prompt": "What time zone is Sofia in?",
+     "chunks": [
+      [
+       1.6283,
+       0.58
+      ],
+      [
+       1.8605,
+       0.68
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_c89ab121f99b42079d40",
+     "done_client": 1.8605,
+     "prompt_index": 9
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 8603657,
+    "psi_full_total": 5007064,
+    "usage_usec": 186342899,
+    "load": [
+     31.58,
+     31.66,
+     26.85
+    ],
+    "now": 1795709992.6254334
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello, how can I help you today?",
+    "status": "completed",
+    "rid": "resp_d4f03ca898b9438cbb8a",
+    "done_client": 2.5795
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 8643026,
+    "psi_full_total": 5038800,
+    "usage_usec": 203675932,
+    "load": [
+     28.8,
+     31.06,
+     26.71
+    ],
+    "now": 1795710005.5266325
+   },
+   "load_samples": [
+    [
+     1795709992.1133358,
+     31.58,
+     31.66,
+     26.85
+    ],
+    [
+     1795709997.1210613,
+     30.17,
+     31.37,
+     26.78
+    ],
+    [
+     1795710002.1275728,
+     28.8,
+     31.06,
+     26.71
+    ]
+   ],
+   "clients_max": 1
+  }
+ ],
+ "high_load": {
+  "wait": {
+   "started": "2026-11-26T16:20:05Z",
+   "samples": [
+    [
+     1795710005.563,
+     28.8
+    ],
+    [
+     1795710020.626,
+     25.3
+    ],
+    [
+     1795710035.734,
+     22.43
+    ],
+    [
+     1795710051.166,
+     21.2
+    ],
+    [
+     1795710066.504,
+     20.34
+    ],
+    [
+     1795710081.662,
+     18.3
+    ],
+    [
+     1795710096.727,
+     19.14
+    ],
+    [
+     1795710111.81,
+     18.91
+    ],
+    [
+     1795710126.886,
+     17.65
+    ],
+    [
+     1795710141.987,
+     15.6
+    ],
+    [
+     1795710157.106,
+     13.96
+    ],
+    [
+     1795710172.194,
+     16.44
+    ],
+    [
+     1795710187.26,
+     17.3
+    ],
+    [
+     1795710202.507,
+     20.83
+    ],
+    [
+     1795710217.979,
+     18.06
+    ],
+    [
+     1795710233.49,
+     16.51
+    ],
+    [
+     1795710248.68,
+     17.02
+    ],
+    [
+     1795710263.729,
+     17.03
+    ],
+    [
+     1795710278.795,
+     24.33
+    ],
+    [
+     1795710293.849,
+     30.33
+    ],
+    [
+     1795710309.029,
+     26.51
+    ],
+    [
+     1795710324.113,
+     23.17
+    ],
+    [
+     1795710339.166,
+     19.9
+    ],
+    [
+     1795710354.364,
+     24.68
+    ],
+    [
+     1795710369.5,
+     25.21
+    ],
+    [
+     1795710384.555,
+     21.9
+    ],
+    [
+     1795710399.856,
+     20.9
+    ],
+    [
+     1795710415.3,
+     19.52
+    ],
+    [
+     1795710430.996,
+     19.27
+    ],
+    [
+     1795710446.259,
+     21.82
+    ],
+    [
+     1795710461.308,
+     24.52
+    ],
+    [
+     1795710476.402,
+     23.28
+    ],
+    [
+     1795710491.466,
+     26.56
+    ],
+    [
+     1795710506.525,
+     27.41
+    ],
+    [
+     1795710521.583,
+     27.77
+    ],
+    [
+     1795710536.651,
+     27.97
+    ],
+    [
+     1795710551.792,
+     27.12
+    ],
+    [
+     1795710566.87,
+     33.14
+    ],
+    [
+     1795710582.553,
+     36.14
+    ],
+    [
+     1795710598.01,
+     31.77
+    ],
+    [
+     1795710613.357,
+     27.55
+    ],
+    [
+     1795710628.418,
+     24.78
+    ],
+    [
+     1795710643.511,
+     22.0
+    ],
+    [
+     1795710658.566,
+     29.15
+    ],
+    [
+     1795710673.626,
+     36.48
+    ],
+    [
+     1795710688.743,
+     39.8
+    ],
+    [
+     1795710703.81,
+     45.32
+    ],
+    [
+     1795710719.046,
+     48.69
+    ]
+   ],
+   "reached": true,
+   "waited_s": 713.6
+  },
+  "block": {
+   "block": 9,
+   "arm": "B",
+   "lock_held_by_driver": true,
+   "lock_owner": "voice-campaign chunk-deploy 2026-11-26T16:16:18Z m4 first-chunk talker deploy, then A/B re-run (driver holds)",
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-26T16:17:08Z",
+    "sources": {
+     "server.py": "556a208c9460",
+     "onset.py": "ea0ec5c6e8c1",
+     "minicpm.py": "da129b44f8a7"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "min_topup_chunk": 5,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     },
+     "first_delta_min_secs": 0.56,
+     "first_delta_min_source": "first_chunk_secs"
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23739760640,
+     "peak_allocated": 24891090944
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    },
+    "text_decoding": {
+     "default": "sample",
+     "supported": [
+      "sample",
+      "greedy"
+     ],
+     "sessions": {
+      "sample": 0,
+      "greedy": 0
+     }
+    }
+   },
+   "shares_inspected": 8192,
+   "cpu_weight": 532,
+   "replies": [
+    {
+     "prompt": "Hi Harbor! How are you doing today?",
+     "chunks": [
+      [
+       3.2208,
+       0.5925
+      ],
+      [
+       4.2784,
+       0.48
+      ],
+      [
+       6.3586,
+       0.48
+      ],
+      [
+       7.3731,
+       0.48
+      ],
+      [
+       8.3485,
+       0.48
+      ],
+      [
+       9.3235,
+       0.48
+      ],
+      [
+       9.978,
+       0.48
+      ]
+     ],
+     "text": "Hey there, I'm doing great. How about you? What's up?",
+     "status": "completed",
+     "rid": "resp_781e2d91694146538804",
+     "done_client": 9.978,
+     "prompt_index": 0
+    },
+    {
+     "prompt": "Which branch is the platform repo on?",
+     "chunks": [
+      [
+       2.8842,
+       0.595
+      ],
+      [
+       3.9195,
+       0.48
+      ],
+      [
+       4.4788,
+       0.36
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_6442de89d8284d7b8eca",
+     "done_client": 4.4919,
+     "prompt_index": 1
+    },
+    {
+     "prompt": "Can you check whether the CI passed on my latest pull request?",
+     "chunks": [
+      [
+       2.8386,
+       0.59
+      ],
+      [
+       3.9006,
+       0.48
+      ],
+      [
+       4.5354,
+       0.44
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_e2097a97b1794a28b2ed",
+     "done_client": 4.5354,
+     "prompt_index": 2
+    },
+    {
+     "prompt": "Say hello to the team for me.",
+     "chunks": [
+      [
+       3.4138,
+       0.565
+      ],
+      [
+       4.7,
+       0.48
+      ],
+      [
+       5.7726,
+       0.48
+      ],
+      [
+       6.8198,
+       0.48
+      ],
+      [
+       8.868,
+       0.48
+      ],
+      [
+       9.9415,
+       0.48
+      ],
+      [
+       11.0886,
+       0.48
+      ],
+      [
+       11.717,
+       0.48
+      ],
+      [
+       12.2883,
+       0.48
+      ],
+      [
+       12.5966,
+       0.32
+      ]
+     ],
+     "text": "Hey everyone, this is Agent Harbor. Hope you're all doing well today!",
+     "status": "completed",
+     "rid": "resp_9d473eaa9b354651b9f2",
+     "done_client": 12.6008,
+     "prompt_index": 3
+    },
+    {
+     "prompt": "What's a good name for a cat?",
+     "chunks": [
+      [
+       2.0114,
+       0.59
+      ],
+      [
+       2.7841,
+       0.48
+      ],
+      [
+       3.4874,
+       0.48
+      ],
+      [
+       4.3359,
+       0.48
+      ],
+      [
+       5.0008,
+       0.48
+      ],
+      [
+       5.5754,
+       0.48
+      ],
+      [
+       6.2371,
+       0.56
+      ]
+     ],
+     "text": "How about Whiskers or Mittens? They're cute and fitting for a cat.",
+     "status": "completed",
+     "rid": "resp_8bf93af0990a420db93d",
+     "done_client": 6.2372,
+     "prompt_index": 4
+    },
+    {
+     "prompt": "Thanks, that's all for now.",
+     "chunks": [
+      [
+       1.4034,
+       0.575
+      ],
+      [
+       2.0362,
+       0.48
+      ],
+      [
+       3.0333,
+       0.48
+      ],
+      [
+       3.7337,
+       0.48
+      ],
+      [
+       4.8981,
+       0.48
+      ],
+      [
+       6.0242,
+       0.48
+      ],
+      [
+       7.087,
+       0.72
+      ]
+     ],
+     "text": "No problem, let me know if you need anything else. Have a great day!",
+     "status": "completed",
+     "rid": "resp_a1ddf3994b54405aa416",
+     "done_client": 7.0871,
+     "prompt_index": 5
+    },
+    {
+     "prompt": "How do I undo my last git commit?",
+     "chunks": [
+      [
+       3.3701,
+       0.5775
+      ],
+      [
+       4.2947,
+       0.48
+      ],
+      [
+       6.0537,
+       0.48
+      ],
+      [
+       6.534,
+       0.48
+      ],
+      [
+       6.9744,
+       0.48
+      ],
+      [
+       7.6073,
+       0.48
+      ],
+      [
+       8.2754,
+       0.48
+      ],
+      [
+       8.8691,
+       0.48
+      ]
+     ],
+     "text": "You can use git reset to undo your last commit.",
+     "status": "completed",
+     "rid": "resp_6dc35a7041a04ebea764",
+     "done_client": 8.8692,
+     "prompt_index": 6
+    },
+    {
+     "prompt": "Should I take a short break?",
+     "chunks": [
+      [
+       2.1365,
+       0.5825
+      ],
+      [
+       3.1727,
+       0.48
+      ],
+      [
+       4.6883,
+       0.48
+      ],
+      [
+       5.6682,
+       0.48
+      ],
+      [
+       6.6006,
+       0.48
+      ],
+      [
+       7.4886,
+       0.48
+      ],
+      [
+       7.9091,
+       0.32
+      ]
+     ],
+     "text": "Sure, taking a break can help you recharge. Why not?",
+     "status": "completed",
+     "rid": "resp_351e4ec542d6411cada1",
+     "done_client": 7.9121,
+     "prompt_index": 7
+    },
+    {
+     "prompt": "Find the file where the brain notes are scheduled.",
+     "chunks": [
+      [
+       1.8042,
+       0.585
+      ],
+      [
+       2.2344,
+       0.48
+      ],
+      [
+       2.4634,
+       0.36
+      ]
+     ],
+     "text": "Sure, let me check.",
+     "status": "completed",
+     "rid": "resp_deedea8a2f25401fa815",
+     "done_client": 2.4634,
+     "prompt_index": 8
+    },
+    {
+     "prompt": "What time zone is Sofia in?",
+     "chunks": [
+      [
+       1.8057,
+       0.58
+      ],
+      [
+       2.4411,
+       0.48
+      ],
+      [
+       3.2077,
+       0.48
+      ],
+      [
+       3.7713,
+       0.48
+      ],
+      [
+       4.3685,
+       0.48
+      ],
+      [
+       5.0116,
+       0.52
+      ]
+     ],
+     "text": "Sofia is in the Eastern European Time zone.",
+     "status": "completed",
+     "rid": "resp_1a86ad89abf74725a564",
+     "done_client": 5.0117,
+     "prompt_index": 9
+    }
+   ],
+   "cgroup_start": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 10600608,
+    "psi_full_total": 6996146,
+    "usage_usec": 204144568,
+    "load": [
+     48.69,
+     32.52,
+     27.5
+    ],
+    "now": 1795710720.4001799
+   },
+   "warmup": {
+    "prompt": "Hello!",
+    "text": "Hello! Nice to see you again. How are you doing today?",
+    "status": "completed",
+    "rid": "resp_5f646c91bb8e456c896e",
+    "done_client": 8.2626
+   },
+   "cgroup_end": {
+    "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+    "shares": 8192,
+    "started": "2026-11-26T16:16:36.044652332Z",
+    "weight": 532,
+    "psi_some_total": 22047672,
+    "psi_full_total": 10431582,
+    "usage_usec": 287276524,
+    "load": [
+     50.7,
+     38.16,
+     29.97
+    ],
+    "now": 1795710798.1521618
+   },
+   "load_samples": [
+    [
+     1795710719.5478363,
+     48.69,
+     32.52,
+     27.5
+    ],
+    [
+     1795710724.5619023,
+     50.0,
+     33.06,
+     27.7
+    ],
+    [
+     1795710729.5749476,
+     51.2,
+     33.59,
+     27.9
+    ],
+    [
+     1795710734.5869255,
+     54.15,
+     34.5,
+     28.22
+    ],
+    [
+     1795710739.6053922,
+     57.34,
+     35.48,
+     28.58
+    ],
+    [
+     1795710744.6236658,
+     60.12,
+     36.42,
+     28.92
+    ],
+    [
+     1795710749.645276,
+     62.35,
+     37.28,
+     29.23
+    ],
+    [
+     1795710754.6615179,
+     62.16,
+     37.66,
+     29.4
+    ],
+    [
+     1795710759.67239,
+     61.19,
+     37.86,
+     29.51
+    ],
+    [
+     1795710764.6853733,
+     60.05,
+     38.01,
+     29.6
+    ],
+    [
+     1795710769.6983416,
+     58.52,
+     38.06,
+     29.67
+    ],
+    [
+     1795710774.7208612,
+     57.52,
+     38.19,
+     29.75
+    ],
+    [
+     1795710779.7353055,
+     56.04,
+     38.21,
+     29.8
+    ],
+    [
+     1795710784.7476776,
+     54.91,
+     38.27,
+     29.87
+    ],
+    [
+     1795710789.7608466,
+     53.56,
+     38.27,
+     29.91
+    ],
+    [
+     1795710794.7739797,
+     52.07,
+     38.21,
+     29.94
+    ]
+   ],
+   "clients_max": 1
+  }
+ },
+ "final": {
+  "id": "1f6525afadd54f7ffd42f67e4b5b4ebbd7a921a78ec162edb87ca6d70005765e",
+  "shares": 8192,
+  "started": "2026-11-26T16:16:36.044652332Z",
+  "weight": 532,
+  "psi_some_total": 22049248,
+  "psi_full_total": 10433159,
+  "usage_usec": 287277062,
+  "load": [
+   50.7,
+   38.16,
+   29.97
+  ],
+  "now": 1795710798.8489027
+ },
+ "ended": "2026-11-26T16:33:18Z",
+ "log_lines": [
+  "2026-11-26 16:17:45,327 talker INFO response resp_561bf3f6e06d4d86ace2 completed: first text 1.30s, first audio 2.01s, done 3.31s, audio 2.30s, rss 12219 MB :: 'Hello! How can I help you today?'",
+  "2026-11-26 16:17:50,856 talker INFO response resp_6c0f268d682a4db28a53 completed: first text 1.68s, first audio 2.23s, done 5.51s, audio 3.16s, rss 12219 MB :: \"I'm doing great, thanks for asking! How about you?\"",
+  "2026-11-26 16:17:53,294 talker INFO response resp_9d11706b686b4c928bb3 completed: first text 0.66s, first audio 0.86s, done 2.43s, audio 1.91s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:17:54,900 talker INFO response resp_01e22c83b16d4dada617 completed: first text 0.60s, first audio 0.84s, done 1.59s, audio 1.43s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:17:58,851 talker INFO response resp_62dd582a8b844387ae0a completed: first text 0.52s, first audio 0.70s, done 3.94s, audio 1.69s, rss 12219 MB :: \"Hello everyone! How's it going?\"",
+  "2026-11-26 16:18:10,750 talker INFO response resp_778cb72aac0c43afbfa7 completed: first text 1.19s, first audio 1.50s, done 11.89s, audio 7.14s, rss 12219 MB :: 'Maybe you could call your cat Fluffy or Whiskers? Or maybe something like Luna or Mittens? What do you think?'",
+  "2026-11-26 16:18:16,018 talker INFO response resp_87cb5fcfb3f44225b4e3 completed: first text 0.87s, first audio 1.09s, done 2.83s, audio 3.29s, rss 12219 MB :: 'Hello! Nice to meet you. How can I help you today?'",
+  "2026-11-26 16:18:17,985 talker INFO response resp_2ce18183816a479c8bf6 completed: first text 0.67s, first audio 0.83s, done 1.95s, audio 2.46s, rss 12219 MB :: \"I'm doing well, thank you! How about you?\"",
+  "2026-11-26 16:18:18,960 talker INFO response resp_275d96f72f124ad59c5e completed: first text 0.46s, first audio 0.60s, done 0.96s, audio 1.39s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:19,783 talker INFO response resp_86762612cb3b4967814b completed: first text 0.46s, first audio 0.63s, done 0.81s, audio 1.22s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:26,213 talker INFO response resp_6b1aa4d9daa84e868656 completed: first text 0.67s, first audio 0.81s, done 6.41s, audio 4.49s, rss 12219 MB :: 'Hello team, hope you are doing well today. Let me know if you need anything.'",
+  "2026-11-26 16:18:29,485 talker INFO response resp_143e8024bfe44e829b34 completed: first text 0.89s, first audio 1.06s, done 3.26s, audio 2.80s, rss 12219 MB :: 'I would suggest something like Whiskers or Fluffy.'",
+  "2026-11-26 16:18:32,453 talker INFO response resp_7417873c1dbe4df6b457 completed: first text 0.74s, first audio 0.98s, done 1.81s, audio 1.98s, rss 12219 MB :: 'Hello! How can I help you today?'",
+  "2026-11-26 16:18:34,156 talker INFO response resp_0bf4bc50c9e74509a703 completed: first text 0.75s, first audio 0.96s, done 1.70s, audio 1.87s, rss 12219 MB :: \"You're welcome! Have a great day.\"",
+  "2026-11-26 16:18:35,278 talker INFO response resp_1dacb8e14ad34f139988 completed: first text 0.52s, first audio 0.69s, done 1.11s, audio 1.19s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:36,290 talker INFO response resp_02b72953189c4b9e91ed completed: first text 0.57s, first audio 0.73s, done 1.00s, audio 1.03s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:37,670 talker INFO response resp_5e5f62de7c9a4824aa57 completed: first text 0.50s, first audio 0.67s, done 1.37s, audio 1.54s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:38,677 talker INFO response resp_245fc2a432cc4b6c8175 completed: first text 0.46s, first audio 0.61s, done 1.00s, audio 1.30s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:41,662 talker INFO response resp_e73c3f1955404451b5e9 completed: first text 0.65s, first audio 0.80s, done 1.49s, audio 2.03s, rss 12219 MB :: 'Hello! How can I help you today?'",
+  "2026-11-26 16:18:43,917 talker INFO response resp_dcb49c27f5b34dfc941c completed: first text 0.69s, first audio 0.93s, done 2.24s, audio 2.98s, rss 12219 MB :: 'No problem, feel free to reach out if you need anything else!'",
+  "2026-11-26 16:18:47,275 talker INFO response resp_ed84860a3151441d9ca8 completed: first text 1.23s, first audio 1.98s, done 3.35s, audio 1.27s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:49,845 talker INFO response resp_e9ff2b6ad47148fbadaa completed: first text 1.88s, first audio 2.09s, done 2.56s, audio 1.55s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:50,897 talker INFO response resp_ae9394c9952c4f65b79e completed: first text 0.51s, first audio 0.66s, done 1.04s, audio 1.46s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:51,947 talker INFO response resp_f51c097d645446139b18 completed: first text 0.59s, first audio 0.80s, done 1.04s, audio 1.06s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:18:54,962 talker INFO response resp_2a34b92777354d74a3d0 completed: first text 0.68s, first audio 0.93s, done 1.62s, audio 2.04s, rss 12219 MB :: 'Hello! How can I help you today?'",
+  "2026-11-26 16:18:59,024 talker INFO response resp_9c16ee4d9b1e4da68348 completed: first text 0.80s, first audio 1.01s, done 4.05s, audio 4.43s, rss 12219 MB :: \"Hey there, I'm doing great! How about you? What's on your mind today?\"",
+  "2026-11-26 16:19:00,115 talker INFO response resp_6b282606d8054a6d9ba6 completed: first text 0.53s, first audio 0.69s, done 1.08s, audio 1.47s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:01,333 talker INFO response resp_0eb80ec4fbdc4eee890d completed: first text 0.54s, first audio 0.82s, done 1.21s, audio 1.46s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:03,870 talker INFO response resp_c113f6d5bec640da8b47 completed: first text 0.60s, first audio 0.74s, done 2.53s, audio 3.58s, rss 12219 MB :: \"Hello everyone, this is Harbor. How's it going today?\"",
+  "2026-11-26 16:19:06,498 talker INFO response resp_0b354ecdafc345c4b144 completed: first text 0.75s, first audio 0.98s, done 2.61s, audio 2.90s, rss 12219 MB :: 'Sure, let me think. How about Luna?'",
+  "2026-11-26 16:19:08,865 talker INFO response resp_dcc1c42ac9f44966a4c7 completed: first text 0.72s, first audio 0.91s, done 1.46s, audio 1.79s, rss 12219 MB :: 'Hello, how can I help you today?'",
+  "2026-11-26 16:19:11,970 talker INFO response resp_b26cd3d572c4433392cf completed: first text 0.58s, first audio 0.77s, done 3.09s, audio 3.96s, rss 12219 MB :: \"Hey there, I'm doing great, thanks for asking! What can I help you with today?\"",
+  "2026-11-26 16:19:13,424 talker INFO response resp_15f4bb88ded04da48292 completed: first text 0.67s, first audio 1.03s, done 1.44s, audio 1.39s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:14,735 talker INFO response resp_a168467eaffb4687b272 completed: first text 0.76s, first audio 0.95s, done 1.30s, audio 1.31s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:18,833 talker INFO response resp_6e1fc0a7e7a7481ca55c completed: first text 1.17s, first audio 1.40s, done 4.07s, audio 3.80s, rss 12219 MB :: \"Hey team, it's me! Just wanted to say hello and see how everyone's doing today.\"",
+  "2026-11-26 16:19:25,296 talker INFO response resp_01dfdbec0ca34df8a0a8 completed: first text 0.83s, first audio 1.14s, done 6.44s, audio 5.37s, rss 12219 MB :: \"Sure, let me think. How about Luna? It's a classic cat name that always seems to fit.\"",
+  "2026-11-26 16:19:30,413 talker INFO response resp_4885fd3490e54a1e9222 completed: first text 1.38s, first audio 1.85s, done 4.02s, audio 2.35s, rss 12219 MB :: 'Hello! How can I help you today?'",
+  "2026-11-26 16:19:40,934 talker INFO response resp_a8fdf7420a9c414fa7a3 completed: first text 1.16s, first audio 1.56s, done 10.50s, audio 4.76s, rss 12219 MB :: 'Anytime! Feel free to reach out if you need anything else. Have a great day!'",
+  "2026-11-26 16:19:44,172 talker INFO response resp_94da1ee9a4b24e409ba0 completed: first text 1.59s, first audio 2.36s, done 3.21s, audio 1.14s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:47,457 talker INFO response resp_378d2b0772334ad39d8e completed: first text 1.67s, first audio 2.42s, done 3.25s, audio 1.03s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:50,319 talker INFO response resp_6900aff4f2214a90a5b4 completed: first text 1.77s, first audio 2.17s, done 2.83s, audio 1.35s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:51,581 talker INFO response resp_7db1c3810fd64a668784 completed: first text 0.65s, first audio 0.96s, done 1.23s, audio 1.14s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:19:55,220 talker INFO response resp_d4f03ca898b9438cbb8a completed: first text 0.93s, first audio 1.22s, done 2.57s, audio 2.56s, rss 12219 MB :: 'Hello, how can I help you today?'",
+  "2026-11-26 16:19:58,874 talker INFO response resp_e08feed86c374ce390b1 completed: first text 0.75s, first audio 0.99s, done 3.64s, audio 3.65s, rss 12219 MB :: 'No problem, feel free to reach out if you need anything else!'",
+  "2026-11-26 16:20:00,406 talker INFO response resp_9223d720de76479f9dfe completed: first text 0.56s, first audio 0.74s, done 1.51s, audio 1.82s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:20:02,436 talker INFO response resp_fb4e2335090a46f284c9 completed: first text 0.62s, first audio 0.98s, done 2.01s, audio 1.62s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:20:03,556 talker INFO response resp_7964191988c64e7f88dc completed: first text 0.66s, first audio 0.81s, done 1.11s, audio 1.22s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:20:05,423 talker INFO response resp_c89ab121f99b42079d40 completed: first text 1.07s, first audio 1.59s, done 1.85s, audio 1.26s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:32:08,684 talker INFO response resp_5f646c91bb8e456c896e completed: first text 1.23s, first audio 1.71s, done 8.24s, audio 3.54s, rss 12219 MB :: 'Hello! Nice to see you again. How are you doing today?'",
+  "2026-11-26 16:32:18,654 talker INFO response resp_781e2d91694146538804 completed: first text 2.51s, first audio 3.19s, done 9.95s, audio 3.47s, rss 12219 MB :: \"Hey there, I'm doing great. How about you? What's up?\"",
+  "2026-11-26 16:32:23,150 talker INFO response resp_6442de89d8284d7b8eca completed: first text 2.14s, first audio 2.86s, done 4.47s, audio 1.44s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:32:27,691 talker INFO response resp_e2097a97b1794a28b2ed completed: first text 2.06s, first audio 2.82s, done 4.51s, audio 1.51s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:32:40,293 talker INFO response resp_9d473eaa9b354651b9f2 completed: first text 2.40s, first audio 3.38s, done 12.58s, audio 4.72s, rss 12219 MB :: \"Hey everyone, this is Agent Harbor. Hope you're all doing well today!\"",
+  "2026-11-26 16:32:46,528 talker INFO response resp_8bf93af0990a420db93d completed: first text 1.36s, first audio 1.99s, done 6.22s, audio 3.55s, rss 12219 MB :: \"How about Whiskers or Mittens? They're cute and fitting for a cat.\"",
+  "2026-11-26 16:32:53,617 talker INFO response resp_a1ddf3994b54405aa416 completed: first text 1.05s, first audio 1.38s, done 7.07s, audio 3.69s, rss 12219 MB :: 'No problem, let me know if you need anything else. Have a great day!'",
+  "2026-11-26 16:33:02,478 talker INFO response resp_6dc35a7041a04ebea764 completed: first text 2.46s, first audio 3.35s, done 8.85s, audio 3.94s, rss 12219 MB :: 'You can use git reset to undo your last commit.'",
+  "2026-11-26 16:33:10,407 talker INFO response resp_351e4ec542d6411cada1 completed: first text 1.49s, first audio 2.12s, done 7.90s, audio 3.30s, rss 12219 MB :: 'Sure, taking a break can help you recharge. Why not?'",
+  "2026-11-26 16:33:12,869 talker INFO response resp_deedea8a2f25401fa815 completed: first text 1.20s, first audio 1.78s, done 2.45s, audio 1.42s, rss 12219 MB :: 'Sure, let me check.'",
+  "2026-11-26 16:33:17,881 talker INFO response resp_1a86ad89abf74725a564 completed: first text 1.49s, first audio 1.79s, done 5.00s, audio 3.02s, rss 12219 MB :: 'Sofia is in the Eastern European Time zone.'"
+ ],
+ "summary": {
+  "arms": {
+   "A": {
+    "replies": 20,
+    "completed": 20,
+    "logged": 20,
+    "rtf_undefined": 0,
+    "rtf": {
+     "n": 20,
+     "median": 1.9533,
+     "p10": 0.6717,
+     "p90": 3.7738,
+     "min": 0.5216,
+     "max": 4.2222
+    },
+    "rtf_client": {
+     "n": 20,
+     "median": 1.9632,
+     "p10": 0.6722,
+     "p90": 3.8631,
+     "min": 0.5254,
+     "max": 4.3205
+    },
+    "first_audio": {
+     "n": 20,
+     "median": 0.91,
+     "p10": 0.688,
+     "p90": 2.243,
+     "min": 0.61,
+     "max": 2.42
+    },
+    "first_delta": {
+     "n": 20,
+     "median": 0.9247,
+     "p10": 0.6987,
+     "p90": 2.2647,
+     "min": 0.6283,
+     "max": 2.4514
+    },
+    "audio": {
+     "n": 20,
+     "median": 1.505,
+     "p10": 1.129,
+     "p90": 4.463,
+     "min": 1.03,
+     "max": 7.14
+    },
+    "stalls": 27,
+    "stall_s": 11.9502,
+    "stages": {
+     "llm": null,
+     "tts": null,
+     "token2wav": null
+    },
+    "stages_first_chunk": {
+     "llm": null,
+     "tts": null,
+     "token2wav": null
+    },
+    "tts_ms_per_token": null,
+    "load1": {
+     "n": 17,
+     "median": 28.42,
+     "p10": 26.494,
+     "p90": 30.434,
+     "min": 26.19,
+     "max": 32.41
+    },
+    "usage_s": 88.711,
+    "psi_some_s": 6.483,
+    "psi_full_s": 4.102,
+    "some_per_usage": 0.0731,
+    "first_delta_audio": {
+     "n": 20,
+     "median": 0.5887,
+     "p10": 0.5773,
+     "p90": 0.595,
+     "min": 0.575,
+     "max": 0.595
+    }
+   },
+   "B": {
+    "replies": 20,
+    "completed": 20,
+    "logged": 20,
+    "rtf_undefined": 0,
+    "rtf": {
+     "n": 20,
+     "median": 2.3192,
+     "p10": 1.0046,
+     "p90": 4.4596,
+     "min": 0.8018,
+     "max": 6.7778
+    },
+    "rtf_client": {
+     "n": 20,
+     "median": 2.3462,
+     "p10": 1.007,
+     "p90": 4.6652,
+     "min": 0.8033,
+     "max": 6.5451
+    },
+    "first_audio": {
+     "n": 20,
+     "median": 0.94,
+     "p10": 0.657,
+     "p90": 1.629,
+     "min": 0.6,
+     "max": 2.09
+    },
+    "first_delta": {
+     "n": 20,
+     "median": 0.957,
+     "p10": 0.6712,
+     "p90": 1.6653,
+     "min": 0.6187,
+     "max": 2.1158
+    },
+    "audio": {
+     "n": 20,
+     "median": 1.585,
+     "p10": 1.22,
+     "p90": 4.013,
+     "min": 1.06,
+     "max": 5.37
+    },
+    "stalls": 10,
+    "stall_s": 4.1833,
+    "stages": {
+     "llm": null,
+     "tts": null,
+     "token2wav": null
+    },
+    "stages_first_chunk": {
+     "llm": null,
+     "tts": null,
+     "token2wav": null
+    },
+    "tts_ms_per_token": null,
+    "load1": {
+     "n": 14,
+     "median": 28.04,
+     "p10": 26.728,
+     "p90": 30.327,
+     "min": 26.42,
+     "max": 31.58
+    },
+    "usage_s": 78.892,
+    "psi_some_s": 1.257,
+    "psi_full_s": 0.514,
+    "some_per_usage": 0.0159,
+    "first_delta_audio": {
+     "n": 20,
+     "median": 0.58,
+     "p10": 0.5723,
+     "p90": 0.593,
+     "min": 0.56,
+     "max": 0.5975
+    }
+   }
+  },
+  "blocks": [
+   {
+    "block": 1,
+    "arm": "A",
+    "cpu_shares": 1024,
+    "cpu_weight": 100,
+    "wall_s": 29.259,
+    "load1": {
+     "n": 6,
+     "median": 28.09,
+     "p10": 26.535,
+     "p90": 29.12,
+     "min": 26.51,
+     "max": 29.7
+    },
+    "usage_s": 32.243,
+    "psi_some_s": 2.527,
+    "psi_full_s": 1.626,
+    "some_per_usage": 0.0784
+   },
+   {
+    "block": 2,
+    "arm": "B",
+    "cpu_shares": 8192,
+    "cpu_weight": 532,
+    "wall_s": 16.472,
+    "load1": {
+     "n": 4,
+     "median": 29.06,
+     "p10": 27.317,
+     "p90": 30.327,
+     "min": 27.08,
+     "max": 30.36
+    },
+    "usage_s": 21.191,
+    "psi_some_s": 0.413,
+    "psi_full_s": 0.032,
+    "some_per_usage": 0.0195
+   },
+   {
+    "block": 3,
+    "arm": "A",
+    "cpu_shares": 1024,
+    "cpu_weight": 100,
+    "wall_s": 8.221,
+    "load1": {
+     "n": 2,
+     "median": 29.76,
+     "p10": 29.368,
+     "p90": 30.152,
+     "min": 29.27,
+     "max": 30.25
+    },
+    "usage_s": 12.052,
+    "psi_some_s": 0.094,
+    "psi_full_s": 0.091,
+    "some_per_usage": 0.0078
+   },
+   {
+    "block": 4,
+    "arm": "B",
+    "cpu_shares": 8192,
+    "cpu_weight": 532,
+    "wall_s": 12.103,
+    "load1": {
+     "n": 3,
+     "median": 28.21,
+     "p10": 27.362,
+     "p90": 28.378,
+     "min": 27.15,
+     "max": 28.42
+    },
+    "usage_s": 16.063,
+    "psi_some_s": 0.34,
+    "psi_full_s": 0.086,
+    "some_per_usage": 0.0212
+   },
+   {
+    "block": 5,
+    "arm": "A",
+    "cpu_shares": 1024,
+    "cpu_weight": 100,
+    "wall_s": 13.274,
+    "load1": {
+     "n": 3,
+     "median": 27.91,
+     "p10": 26.95,
+     "p90": 28.734,
+     "min": 26.71,
+     "max": 28.94
+    },
+    "usage_s": 18.722,
+    "psi_some_s": 0.048,
+    "psi_full_s": 0.034,
+    "some_per_usage": 0.0026
+   },
+   {
+    "block": 6,
+    "arm": "B",
+    "cpu_shares": 8192,
+    "cpu_weight": 532,
+    "wall_s": 18.123,
+    "load1": {
+     "n": 4,
+     "median": 26.74,
+     "p10": 26.507,
+     "p90": 27.057,
+     "min": 26.42,
+     "max": 27.18
+    },
+    "usage_s": 24.305,
+    "psi_some_s": 0.465,
+    "psi_full_s": 0.364,
+    "some_per_usage": 0.0192
+   },
+   {
+    "block": 7,
+    "arm": "A",
+    "cpu_shares": 1024,
+    "cpu_weight": 100,
+    "wall_s": 25.378,
+    "load1": {
+     "n": 6,
+     "median": 27.685,
+     "p10": 26.33,
+     "p90": 31.56,
+     "min": 26.19,
+     "max": 32.41
+    },
+    "usage_s": 25.694,
+    "psi_some_s": 3.814,
+    "psi_full_s": 2.351,
+    "some_per_usage": 0.1485
+   },
+   {
+    "block": 8,
+    "arm": "B",
+    "cpu_shares": 8192,
+    "cpu_weight": 532,
+    "wall_s": 12.901,
+    "load1": {
+     "n": 3,
+     "median": 30.17,
+     "p10": 29.074,
+     "p90": 31.298,
+     "min": 28.8,
+     "max": 31.58
+    },
+    "usage_s": 17.333,
+    "psi_some_s": 0.039,
+    "psi_full_s": 0.032,
+    "some_per_usage": 0.0023
+   }
+  ],
+  "comparison": {
+   "median": {
+    "diff": 0.3659,
+    "ci95": [
+     -0.6551,
+     2.0569
+    ]
+   },
+   "p10": {
+    "diff": 0.3329,
+    "ci95": [
+     -0.3619,
+     0.8862
+    ]
+   },
+   "block_pair_mean_diffs": [
+    1.9229,
+    0.01,
+    -0.2945,
+    0.9689
+   ]
+  },
+  "load1_all": {
+   "n": 31,
+   "median": 28.21,
+   "p10": 26.51,
+   "p90": 30.36,
+   "min": 26.19,
+   "max": 32.41
+  },
+  "high_load": {
+   "reached": true,
+   "waited_s": 713.6,
+   "load1_wait": {
+    "n": 48,
+    "median": 23.225,
+    "p10": 17.027,
+    "p90": 34.04,
+    "min": 13.96,
+    "max": 48.69
+   },
+   "replies": 10,
+   "completed": 10,
+   "logged": 10,
+   "rtf_undefined": 0,
+   "rtf": {
+    "n": 10,
+    "median": 0.7778,
+    "p10": 0.5133,
+    "p90": 1.0587,
+    "min": 0.513,
+    "max": 2.1194
+   },
+   "rtf_client": {
+    "n": 10,
+    "median": 0.778,
+    "p10": 0.5143,
+    "p90": 1.064,
+    "min": 0.5139,
+    "max": 2.1617
+   },
+   "first_audio": {
+    "n": 10,
+    "median": 2.47,
+    "p10": 1.74,
+    "p90": 3.353,
+    "min": 1.38,
+    "max": 3.38
+   },
+   "first_delta": {
+    "n": 10,
+    "median": 2.4875,
+    "p10": 1.7641,
+    "p90": 3.3745,
+    "min": 1.4034,
+    "max": 3.4138
+   },
+   "first_delta_audio": {
+    "n": 10,
+    "median": 0.5837,
+    "p10": 0.574,
+    "p90": 0.5927,
+    "min": 0.565,
+    "max": 0.595
+   },
+   "stalls": 45,
+   "stall_s": 19.4016,
+   "load1": {
+    "n": 16,
+    "median": 56.69,
+    "p10": 50.6,
+    "p90": 61.675,
+    "min": 48.69,
+    "max": 62.35
+   }
+  }
+ },
+ "verdict": {
+  "pass": false,
+  "reasons": [
+   "B has 10 stalls (max 0)"
+  ],
+  "b_rtf_p10": 1.0046,
+  "d_indicated": true,
+  "high_load": {
+   "pass": false,
+   "reasons": [
+    "high-load p10 rtf 0.5133 < 1.0",
+    "the high-load block has 45 stalls (max 0)"
+   ],
+   "rtf_p10": 0.5133,
+   "reached": true
+  }
+ },
+ "validity": []
+}

@@ -863,6 +863,12 @@ impl RemoteProxyServer {
         if let Some(dir) = config.credentials.health_store() {
             accounts.book.health().attach_store(dir);
         }
+        // M6c: each account's plan, for the `plan` label of its token
+        // counter, resolved once before the first request; every scrape
+        // resolves it again (`RemoteStatus`). Without this a request served
+        // before the first scrape would count as `unmapped`, leaving a stale
+        // `unmapped` set of series beside the plan's after every restart.
+        accounts.usage_metrics.set_plans(accounts.source.served_plan_tiers().await);
         let generation =
             Generation::build(ca, second_ca.as_ref(), &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {

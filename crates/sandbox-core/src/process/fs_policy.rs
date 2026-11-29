@@ -62,7 +62,262 @@ pub(crate) fn top_level_under(dir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
     top
 }
 
+/// `path` with every symbolic link resolved when it exists, else as given.
+///
+/// The whole-root hiding compares state roots with the paths it carries
+/// across them, and mounts over the root; the kernel resolves links on both
+/// (a mount lands on the link's target). A root reached through a link
+/// (`~/.agent-harbor` pointing to `/data/ah`) and a grant given in the
+/// resolved form (`/data/ah/agents/claude`), or the other way round, must
+/// compare as the same place, so both sides are resolved the same way. A
+/// path that does not exist has nothing to resolve and keeps its text.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Why the Agent Harbor state root `root` cannot be hidden whole (see
+/// [`ProcessManager::hide_state_roots_whole`]), or `None` when it can.
+/// `grants` are the paths the launch itself makes reachable (its mounts and
+/// overlays, its read-only and writable areas, its working directory), not
+/// counting the endpoint directories; `user_home` is the `HOME` the roots
+/// were resolved from (the launcher's), and `workload_home` the one the
+/// workload runs with. Every path is compared as given, so the caller
+/// passes them all [`resolved`].
+///
+/// - `/` is never a root to hide: it would take the whole tree with it.
+/// - A root the launch grants itself (a `--mount-rw` of `$AH_HOME`) is the
+///   caller's explicit decision to expose it: it cannot be both covered and
+///   granted.
+/// - A root that is the user's `HOME` or an ancestor of it would hide the
+///   user's files, not only Agent Harbor's.
+/// - A root that is the workload's `HOME` would take the home with it
+///   (`AH_HOME` set to `HOME`). A workload home strictly inside a root (an
+///   agent's managed home under `$AH_HOME/agents/`) is carried instead.
+///
+/// Such a root keeps the entry-by-entry hiding, which covers only what
+/// exists when the sandbox starts. An endpoint directory that is the root
+/// (the transition path `$AH_HOME/task-manager.sock`) is no reason: its one
+/// socket is carried on its own.
+pub(crate) fn whole_root_hiding_blocker(
+    root: &Path,
+    grants: &[PathBuf],
+    user_home: Option<&Path>,
+    workload_home: Option<&Path>,
+) -> Option<&'static str> {
+    if root.parent().is_none() {
+        return Some("the root is `/`");
+    }
+    if grants.iter().any(|path| path == root) {
+        return Some("the launch grants the root itself");
+    }
+    if user_home.is_some_and(|home| home.starts_with(root)) {
+        return Some("the root is the user's HOME or contains it");
+    }
+    if workload_home == Some(root) {
+        return Some("the root is the workload's HOME");
+    }
+    None
+}
+
 impl ProcessManager {
+    /// Hide each existing Agent Harbor state root whole, behind an empty
+    /// tmpfs, carrying across it only what the launch hands the workload
+    /// inside it (SDS1, note of 2026-11-25; `Local-Sandboxing-on-Linux.md`
+    /// §5.4.1). Returns the roots hidden and the endpoint files carried
+    /// across them on their own, which [`Self::apply_sealing`] seals again
+    /// last.
+    ///
+    /// A mount can only cover a path that exists, so covering each sensitive
+    /// entry (what [`Self::hide_agent_harbor_state`] does for the rest of
+    /// the set) leaves visible an entry created after the sandbox started:
+    /// the daemon's `daemon.sock`, `acp.sock` and `server.pid`, bound or
+    /// written by a daemon that starts during the session, and the same
+    /// entries after a restart, because unlinking or renaming over a mount
+    /// point from another mount namespace detaches that namespace's mount
+    /// (Linux 3.18 and later). A read-only mount does not stop `connect(2)`
+    /// to a pathname socket, so even a read-only view of the root would hand
+    /// the workload the control socket. A tmpfs over the root itself covers
+    /// whatever the daemon creates in it later, at any time. The launcher
+    /// created the missing roots before it forked
+    /// (`ah_domain_types::agent_harbor_state::ensure_state_roots_exist`), so
+    /// each has something to cover.
+    ///
+    /// What a workload legitimately uses inside a state root is carried, as
+    /// [`Self::hide_carrying`] carries any sandbox mount:
+    ///
+    /// - the sandbox's own mounts and overlays (the AH-managed agent home
+    ///   `$AH_HOME/agents/<agent>`, the session's
+    ///   `recordings/<session>/artifacts`, the safety preflight's scratch
+    ///   directory, any `--mount-rw`/`--mount-ro` path);
+    /// - the Agent Harbor endpoint directories (`run/task-manager/`,
+    ///   `Auto-Daemonization.md` AD-AREQ10) and preserved endpoints, which
+    ///   [`Self::apply_sealing`] then seals read-only as before. When an
+    ///   endpoint directory is the root itself (an `AH_HOME` too long for the
+    ///   leaf's socket path, whose launch hands the workload the transition
+    ///   path `$AH_HOME/task-manager.sock`), only that socket is carried, as
+    ///   a bind of the one path, read-only. A bind is of the socket's inode:
+    ///   a daemon that unlinks and binds it again during the session detaches
+    ///   the bind, and the new socket is not reachable from this sandbox;
+    /// - the planned read-only and writable areas, the working directory and
+    ///   the workload's `HOME` when it lies inside a root;
+    /// - the user configuration files under the root (`$AH_HOME/config.toml`),
+    ///   which [`Self::protect_agent_harbor_config`] then seals read-only as
+    ///   before.
+    ///
+    /// Everything else in a root is the daemon's or the launcher's and is
+    /// not the workload's to read: databases, keys, recordings, the
+    /// endpoints, PID and lock files, logs and caches. A root that
+    /// [`whole_root_hiding_blocker`] refuses keeps the entry-by-entry
+    /// hiding. Roots, grants and carried paths are compared [`resolved`], so
+    /// a root reached through a symbolic link is covered at its target and
+    /// a path given in either form is carried. A carried path that holds a
+    /// daemon directory (`daemon_state_dir_at_or_below`) is logged. The tmpfs is `0755` so that a carried path stays reachable
+    /// when the mount is made as namespace root (subordinate ID maps); it is
+    /// empty, so the mode reveals nothing. Fails closed.
+    pub(super) fn hide_state_roots_whole(
+        &self,
+        roots: &[PathBuf],
+        user_home: Option<&Path>,
+        workload_home: Option<&Path>,
+        plan: &WritePlan,
+        protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
+        mounted_overlays: &[PathBuf],
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        use ah_domain_types::agent_harbor_state::{
+            TASK_MANAGER_TRANSITION_SOCKET_FILE_NAME, daemon_state_dir_at_or_below,
+        };
+        let mut given_grants = self.sandbox_mount_targets();
+        given_grants.extend(mounted_overlays.iter().cloned());
+        given_grants.extend(plan.readonly_paths.iter().cloned());
+        given_grants.extend(plan.writable.iter().cloned());
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            given_grants.extend(fs.working_dir.iter().map(PathBuf::from));
+        }
+        given_grants.extend(self.config.working_dir.iter().map(PathBuf::from));
+        given_grants.retain(|path| path.is_absolute());
+        // Every comparison below is between resolved paths (see [`resolved`]).
+        let absolute_resolved =
+            |path: Option<&Path>| path.filter(|p| p.is_absolute()).map(resolved);
+        let grants: Vec<PathBuf> = given_grants.iter().map(|path| resolved(path)).collect();
+        let user_home = absolute_resolved(user_home);
+        let workload_home = absolute_resolved(workload_home);
+        // Every endpoint directory the launch asked for, carried by the write
+        // plan or not: one that is a root is reachable through the root only.
+        let endpoint_dirs: Vec<PathBuf> = plan
+            .ipc_endpoint_dirs
+            .iter()
+            .chain(&plan.skipped_ipc_endpoint_dirs)
+            .map(|dir| resolved(dir))
+            .collect();
+        // What is carried, in both forms: the resolved one is what lies under
+        // a resolved root, and the given one keeps a carried path that is
+        // itself a link reachable at its own path, as any covering mount in
+        // this module carries it.
+        let mut carry: Vec<PathBuf> = Vec::new();
+        for path in given_grants
+            .iter()
+            .chain(&plan.ipc_endpoint_dirs)
+            .chain(&plan.preserved_ipc_paths)
+            .chain(&protected.config_files)
+            .chain(workload_home.as_ref())
+            .filter(|path| path.is_absolute())
+        {
+            for form in [path.clone(), resolved(path)] {
+                if !carry.contains(&form) {
+                    carry.push(form);
+                }
+            }
+        }
+
+        // Outermost first: a root inside one already hidden no longer exists
+        // in this view (unless it is carried) and is skipped. Two roots that
+        // resolve to the same directory are one.
+        let mut roots: Vec<PathBuf> =
+            roots.iter().filter(|r| r.is_absolute()).map(|r| resolved(r)).collect();
+        roots.sort_by(|a, b| {
+            (a.components().count(), a.as_path()).cmp(&(b.components().count(), b.as_path()))
+        });
+        roots.dedup();
+        let mut hidden = Vec::new();
+        let mut carried_endpoints = Vec::new();
+        for root in roots {
+            if !root.is_dir() {
+                debug!(root = %root.display(), "state root absent from the view; nothing to hide whole");
+                continue;
+            }
+            if let Some(reason) = whole_root_hiding_blocker(
+                &root,
+                &grants,
+                user_home.as_deref(),
+                workload_home.as_deref(),
+            ) {
+                warn!(
+                    root = %root.display(),
+                    reason,
+                    "Agent Harbor state root not hidden whole: only the sensitive entries that \
+                     exist now are hidden, and an endpoint the daemon binds later is visible"
+                );
+                continue;
+            }
+            // A carried directory comes with everything below it. One that
+            // holds a daemon's state (another worktree's daemon directory as
+            // the working directory) hands the workload that daemon's
+            // endpoints, which hiding the root was meant to cover; the
+            // caller chose the path, so this is a warning, not a refusal.
+            for path in grants
+                .iter()
+                .chain(workload_home.as_ref())
+                .filter(|path| path.starts_with(&root) && **path != root)
+            {
+                if let Some(daemon_dir) = daemon_state_dir_at_or_below(path) {
+                    warn!(
+                        root = %root.display(),
+                        carried = %path.display(),
+                        daemon_dir = %daemon_dir.display(),
+                        "a path carried across a hidden Agent Harbor state root holds a \
+                         daemon's directory: that daemon's endpoints there stay reachable"
+                    );
+                }
+            }
+            // The root itself is never carried across its own cover (it is
+            // here as an endpoint directory, the launch did not grant it);
+            // the transition socket in it is carried instead, on its own.
+            let mut root_carry: Vec<PathBuf> =
+                carry.iter().filter(|path| **path != root).cloned().collect();
+            let mut transition = None;
+            if endpoint_dirs.contains(&root) {
+                let socket = root.join(TASK_MANAGER_TRANSITION_SOCKET_FILE_NAME);
+                if std::fs::symlink_metadata(&socket).is_ok() {
+                    root_carry.push(socket.clone());
+                    transition = Some(socket);
+                } else {
+                    warn!(
+                        root = %root.display(),
+                        "the launch's task-manager socket directory is a state root without \
+                         a transition socket in it; nothing in the root is carried"
+                    );
+                }
+            }
+            self.hide_carrying(&root, "0755", &root_carry).map_err(|e| {
+                Error::Execution(format!(
+                    "failed to hide the Agent Harbor state root {}: {e}",
+                    root.display()
+                ))
+            })?;
+            if let Some(socket) = transition {
+                // A mount point: the workload cannot unlink, rename or bind
+                // over it; read-only, it cannot change its mode either.
+                mount_api::set_readonly_recursive(&socket, true)
+                    .map_err(|e| fs_err("seal the carried transition socket read-only", e))?;
+                debug!(socket = %socket.display(), "transition socket carried across its root");
+                carried_endpoints.push(socket);
+            }
+            debug!(root = %root.display(), "Agent Harbor state root hidden whole");
+            hidden.push(root);
+        }
+        Ok((hidden, carried_endpoints))
+    }
+
     /// Whether this launch mounts a private `/tmp` (disabled by `tmpfs_size = "0"`).
     pub(super) fn private_tmp_enabled(&self) -> bool {
         let size = self.config.tmpfs_size.as_deref().unwrap_or("256m");
@@ -446,10 +701,16 @@ impl ProcessManager {
     /// Seal the tree (static mode) or the configured read-only paths (dynamic
     /// mode), then the Agent Harbor endpoint directories (every posture).
     /// Must run after every other mount of the sandbox setup.
+    ///
+    /// `carried_endpoints` are the endpoint files carried across a hidden
+    /// state root on their own ([`Self::hide_state_roots_whole`]): sealed
+    /// read-only again here, after the writable areas are re-opened, for the
+    /// same reason as the endpoint directories.
     pub(super) fn apply_sealing(
         &self,
         plan: &WritePlan,
         mounted_overlays: &[PathBuf],
+        carried_endpoints: &[PathBuf],
     ) -> Result<()> {
         self.seal_tree(plan, mounted_overlays)?;
         // Re-opening a writable area is recursive, so a read-only bind whose
@@ -481,6 +742,14 @@ impl ProcessManager {
                     )
                 })?;
             debug!(dir = %dir.display(), "Agent Harbor endpoint directory sealed read-only");
+        }
+        for socket in carried_endpoints {
+            mount_api::set_readonly_recursive(socket, true).map_err(|e| {
+                fs_err(
+                    &format!("seal the carried endpoint {} read-only", socket.display()),
+                    e,
+                )
+            })?;
         }
         Ok(())
     }
@@ -758,6 +1027,82 @@ mod tests {
             vec![p("/tmp/ws")]
         );
         assert!(top_level_under(Path::new("/srv"), &mounts).is_empty());
+    }
+
+    /// A state root is hidden whole unless it is `/`, the launch grants the
+    /// root itself, it is the user's `HOME` or an ancestor of it, or it is
+    /// the workload's `HOME`; grants inside it, grants that contain it and a
+    /// workload home inside it do not block it.
+    #[test]
+    fn whole_root_hiding_is_blocked_only_by_the_listed_cases() {
+        let root = Path::new("/home/u/.ah");
+        let user_home = Some(Path::new("/home/u"));
+        let managed_home = p("/home/u/.ah/agents/claude");
+        let grants = vec![managed_home.clone(), p("/home/u/work/repo")];
+        assert_eq!(
+            whole_root_hiding_blocker(root, &grants, user_home, Some(&managed_home)),
+            None
+        );
+        assert_eq!(
+            whole_root_hiding_blocker(root, &grants, user_home, user_home),
+            None
+        );
+        assert_eq!(whole_root_hiding_blocker(root, &grants, None, None), None);
+        // A workload home inside the root that the launch does not mount is
+        // carried.
+        assert_eq!(
+            whole_root_hiding_blocker(root, &[], user_home, Some(Path::new("/home/u/.ah/h"))),
+            None
+        );
+        // A grant that contains the root (a workspace at `$HOME`) is no blocker.
+        assert_eq!(
+            whole_root_hiding_blocker(root, &[p("/home/u")], user_home, None),
+            None
+        );
+        // The root granted itself, or `AH_HOME` at the workload's home.
+        assert!(whole_root_hiding_blocker(root, &[p("/home/u/.ah")], user_home, None).is_some());
+        assert!(whole_root_hiding_blocker(root, &grants, user_home, Some(root)).is_some());
+        // The user's HOME, an ancestor of it, and `/` (a daemon directory
+        // `AH_DAEMON_DB_PATH` put there), even with the workload's HOME
+        // elsewhere.
+        for refused in ["/home/u", "/home", "/"] {
+            assert!(
+                whole_root_hiding_blocker(
+                    Path::new(refused),
+                    &grants,
+                    user_home,
+                    Some(&managed_home)
+                )
+                .is_some(),
+                "{refused}"
+            );
+        }
+        assert!(whole_root_hiding_blocker(Path::new("/"), &[], None, None).is_some());
+        // A sibling of the user's HOME is not its ancestor.
+        assert_eq!(
+            whole_root_hiding_blocker(Path::new("/home/u2"), &[], user_home, None),
+            None
+        );
+    }
+
+    /// [`resolved`] follows a symbolic link anywhere in an existing path and
+    /// keeps a missing path's text, so a root reached through a link and a
+    /// path below its target compare as nested.
+    #[test]
+    fn resolved_follows_links_and_keeps_missing_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().expect("canonical");
+        let target = base.join("data").join("ah");
+        std::fs::create_dir_all(target.join("agents").join("claude")).expect("dirs");
+        let link = base.join(".agent-harbor");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert_eq!(resolved(&link), target);
+        assert_eq!(
+            resolved(&link.join("agents/claude")),
+            target.join("agents/claude")
+        );
+        assert!(resolved(&link.join("agents/claude")).starts_with(resolved(&link)));
+        assert_eq!(resolved(&base.join("missing/x")), base.join("missing/x"));
     }
 
     /// The ancestors pinned for the protected configuration: each once,
