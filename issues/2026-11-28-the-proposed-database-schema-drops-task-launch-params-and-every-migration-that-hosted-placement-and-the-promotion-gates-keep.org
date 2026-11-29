@@ -1,0 +1,159 @@
+#+TITLE: The proposed database schema still tells implementers to drop task_launch_params and replace every migration, which hosted placement and the promotion gates require to stay
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 63b049eee
+  :area: specs/Proposed-Database-Schema.md, specs/Hosted-Tenant-Isolation.md, specs/Database-Promotion-Gates.md, specs/Superseded-Models.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the platform-tenancy-isolation cluster, batch ahp-b3), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading specs, then demonstrated by a comparison over them
+  (§ "Confirmation").
+
+  =specs/Proposed-Database-Schema.md= presents itself as the schema to build.
+  § "Overview" (lines 5-7 at 63b049eee): "This document proposes a
+  simplified, multi-tenant database schema for the Agent Harbor access point.
+  It replaces the existing 9-migration schema with a clean, unified design";
+  its "Key Changes" list (line 17): "- Merge `task_launch_params` into
+  `tasks`". § "Dropped Tables" (line 704): "| `task_launch_params` | Merged
+  into `tasks` table |". § "Migration Strategy" (lines 718-720): "Since there
+  are no production deployments: 1. **Drop all existing migrations** -
+  Replace with single unified schema".
+
+  Two current specs require the opposite.
+
+  - =specs/Hosted-Tenant-Isolation.md= § "Placement is atomic with the
+    session" (lines 926-929): "The `sessions` row, its `task_launch_params`
+    row and its `hosted_executor_assignments` row commit in one signed
+    transaction of the session's organization (`place_session`)."
+  - =specs/Database-Promotion-Gates.md= § "Rules", rule 1 (lines 40-43): "A
+    migration file in the freeze set never changes version, name or
+    normalized SQL, and is never deleted, except by a registered flatten";
+    and the introduction (lines 33-34): "The one sanctioned way to rewrite a
+    frozen migration is a flatten."
+
+  The proposal carries no banner and =specs/Superseded-Models.md= has no row
+  for it, so nothing tells a reader that these instructions are retired.
+  That index's § "Purpose" (lines 20-21): "A spec that still describes a
+  superseded model MUST carry a banner pointing here. When you supersede a
+  model, add a row below in the same change." The proposal is instead still
+  cited as the design: =docs/Security-Model.md= line 12, "-
+  `specs/Proposed-Database-Schema.md` (Multi-tenancy design)";
+  =crates/ah-rest-server/src/config.rs= line 27, "specs/Proposed-Database-Schema.md
+  for design rationale"; and =specs/Organizations-and-Teams.md= § "Spec
+  vocabulary migration" (lines 428-429) names it "the structural source" of a
+  planned documentation sweep, a sweep that renames columns and does not
+  touch =task_launch_params= or the migration strategy.
+
+  Only one of its divergences from the implemented schema is marked. § 13
+  (line 649): "In the implemented schema the tenant column is `org_id`, not
+  `tenant_id`". The =task_launch_params= merge and the migration strategy are
+  not.
+
+  The reasoning. An implementer who follows the proposal removes a table
+  that the atomic placement transaction writes, or rewrites the frozen
+  genesis. The second is refused mechanically by the range check and hooks of
+  =Database-Promotion-Gates.md=, so it costs a rejected change; the first is
+  a schema change that hosted placement depends on, and nothing in the
+  proposal warns against it.
+
+* Expected
+
+  The project's documents agree on one schema. =Hosted-Tenant-Isolation.md=
+  (placement) and =Database-Promotion-Gates.md= (rule 1) describe what is
+  built and enforced, so the proposal's "Key Changes", "Dropped Tables" and
+  "Migration Strategy" either match them or are marked retired, with a row in
+  =Superseded-Models.md= as that index's § "Purpose" requires.
+
+* Evidence
+
+  Inferred from reading the documents at agent-harbor =63b049eee= (branch
+  =agents=); the review snapshot =d99fdcbdc6= (=dev=) has the same text in
+  every quoted passage. Nothing was run at filing.
+
+  An independent checker (a fresh sub-agent given only the claim and its
+  citations) found every quote and upheld the claim with two corrections,
+  both applied here: the banner rule of =Superseded-Models.md= binds only
+  models its index lists, so the defect is that the proposal is neither
+  indexed nor bannered; and rewriting a frozen migration is refused by the
+  implemented range check, so the remaining harm is a misled implementer,
+  not a shipped rewrite. It rated the severity =medium= (the finder said
+  high).
+
+  Searched =issues/= at 63b049eee (live files) for =Proposed-Database-Schema=,
+  =task_launch_params=, =Superseded-Models=; and the 521 deleted records of
+  =git log --diff-filter=D origin/agents -- issues= for the same terms: no
+  record of this defect. =task_launch_params= appears in three live records
+  about other defects (REST task delivery, pre-genesis binaries, usage
+  records).
+
+* Suggested direction
+
+  Two ways, for the owner of the schema docs. Rewrite the proposal's
+  "Key Changes", "Dropped Tables" and "Migration Strategy" against the
+  implemented genesis (keep =task_launch_params=; forward migrations only, a
+  flatten through =Database-Promotion-Gates.md=), which keeps it the
+  "structural source" that =Organizations-and-Teams.md= uses. Or retire it:
+  add a =Superseded-Models.md= row and a banner, and repoint the three
+  citations to the implemented schema. The first keeps one schema document;
+  the second needs another document to take its place.
+
+* Related
+
+  - [[file:../specs/Proposed-Database-Schema.md][Proposed-Database-Schema.md]] § "Overview", § "Dropped Tables", § "Migration Strategy".
+  - [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]] § "Placement is atomic with the session".
+  - [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]] § "Rules", rule 1.
+  - [[file:../specs/Superseded-Models.md][Superseded-Models.md]] § "Purpose".
+  - [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]] § "Spec vocabulary migration".
+
+* Confirmation
+
+  Confirmed 2026-11-28 by a comparison over the documents at agent-harbor
+  =63b049eee= (=agents=), Linux. It prints the proposal's
+  =task_launch_params= merge and its "drop all existing migrations" step
+  beside the placement transaction that writes a =task_launch_params= row and
+  rule 1 that forbids deleting a frozen migration, then counts the
+  retirement markers: none. The implemented genesis creates the table it
+  would drop (=crates/ah-local-db/migrations/20260921000001_genesis.up.sql=
+  line 1511: "CREATE TABLE task_launch_params ("). The check fails while all
+  four groups print and the two counts are 0; it passes once the proposal
+  agrees with the placement and rule 1, or is marked retired. Run from the
+  repository root:
+
+  #+begin_src bash
+  cd specs
+  echo "--- Proposed-Database-Schema.md: task_launch_params and migration strategy"
+  grep -n -E 'Merge `task_launch_params`|^\| `task_launch_params`|Drop all existing migrations' Proposed-Database-Schema.md
+  echo "--- Hosted-Tenant-Isolation.md: placement writes task_launch_params"
+  grep -n -A1 'The `sessions` row, its `task_launch_params` row' Hosted-Tenant-Isolation.md
+  echo "--- Database-Promotion-Gates.md rule 1"
+  grep -n -A2 'never changes version, name or' Database-Promotion-Gates.md
+  echo "--- retirement marker: Superseded-Models.md rows naming the proposal; banner in the proposal"
+  grep -c 'Proposed-Database-Schema' Superseded-Models.md || true
+  grep -c -i -E 'superseded|Superseded-Models' Proposed-Database-Schema.md || true
+  #+end_src
+
+  Output:
+
+  #+begin_example
+  --- Proposed-Database-Schema.md: task_launch_params and migration strategy
+  17:- Merge `task_launch_params` into `tasks`
+  704:| `task_launch_params` | Merged into `tasks` table                                                          |
+  720:1. **Drop all existing migrations** - Replace with single unified schema
+  --- Hosted-Tenant-Isolation.md: placement writes task_launch_params
+  926:The `sessions` row, its `task_launch_params` row and its
+  927-`hosted_executor_assignments` row commit in one signed transaction of the
+  --- Database-Promotion-Gates.md rule 1
+  41:   [freeze set](#the-freeze-set) never changes version, name or normalized
+  42-   SQL, and is never deleted, except by a registered flatten. Migrations reach `stable`
+  43-   only through `dev`: every migration file in the head of a pull request into
+  --- retirement marker: Superseded-Models.md rows naming the proposal; banner in the proposal
+  0
+  0
+  #+end_example
