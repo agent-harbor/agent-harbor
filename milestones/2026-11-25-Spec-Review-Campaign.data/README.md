@@ -201,3 +201,27 @@ Open:
   until independently verified.
 - The <zaharyk@gmail.com> browser profile fails in automation (a page dialog).
 - Host disk: the workstation volume is far under the 42 GiB floor, filled by the `repro` caches.
+
+### Confirmation by project (clusters batched to a confirmation session, all rounds)
+
+Each cluster was batched at least once; a cluster appears again in a later round when its specs changed and were
+reviewed again from a clean state. Each batch confirmed its ten best findings and listed the rest in the ledger.
+
+| Project                                        | Clusters batched, by round                                  |
+| ---------------------------------------------- | ----------------------------------------------------------- |
+| agent-harbor                                   | 47 (r1 18, r2 wave 2 17, r4 12)                             |
+| agent-harbor and platform                      | 58 (r1 8, r2 wave 2 7, r3 33, r4 10)                        |
+| codetracer-specs                               | 62 (r1 3, r2 1, r3 34, r4 13, r5 3, r6 1, r7 2, r8 1, r9 4) |
+| metacraft-specs                                | 30 (r1 9, r2 7, r3 1, r4 6, r5 3, r6 3, r9 1)               |
+| metacraft-dev-guidelines                       | 14 (r1 5, r2 2, r3 1, r4 3, r5 1, r6 1, r9 1)               |
+| reprobuild-specs                               | 71 (r1 18, r2 13, r3 15, r4 9, r5 5, r6 5, r7 1, r9 5)      |
+| reprobuild-specs and the run-quota library     | 15 (r1 2, r2 2, r3 2, r4 3, r5 2, r6 2, r9 2)               |
+| reprobuild and reprobuild-specs                | 11 (r1 5, r2 3, r3 2, r4 1)                                 |
+| io-mon                                         | 5 (r1 1, r2 1, r3 3)                                        |
+| reprobuild                                     | 2 (r1)                                                      |
+| nixos-modules, reprobuild and reprobuild-specs | 2 (r1 1, r3 1)                                              |
+| reproos                                        | 2 (r1 1, r3 1)                                              |
+| the two shared-memory libraries                | 1 (r1)                                                      |
+
+The last gap record of the campaign (the fifth gap-record session, reprobuild-pm `d921de9c26`) was checked against the remote: the commit
+exists and is an ancestor of `latest`.
