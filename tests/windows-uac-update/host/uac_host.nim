@@ -15,7 +15,8 @@
 ## it: it does not prove other UAC policies, the real publisher name (a test
 ## certificate until a signed release candidate), or reading other than by
 ## OCR. The spec text describing the check (Packaging.md, "Windows
-## Updates") is still proposed, pending his approval.
+## Updates") and BPP-M2u row (k) were approved by him as written, also on
+## 2026-11-29 (bpp-answers-2026-11-29-uac-5.md).
 ##
 ## Key input decided by Zahary Karadjov, 2026-11-29
 ## (bpp-answers-2026-11-29-uac-4.md): keep `virsh send-key` through gosti's

@@ -5,7 +5,7 @@
 name: Windows UAC update
 
 # windows_uac_update (BPP-M2u row (k); specs/Packaging.md, "Windows Updates",
-# the UAC paragraph, proposed 2026-11-29 and pending operator approval): a
+# the UAC paragraph, approved by Zahary Karadjov on 2026-11-29): a
 # per-machine update asks UAC through Windows Installer's prompt for the
 # signed package, on the secure desktop; declining leaves the old version
 # installed and running, accepting upgrades in place.
