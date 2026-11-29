@@ -38,9 +38,9 @@ use std::collections::HashMap;
 
 use crate::account_limits::AccountLimits;
 use crate::admission::{
-    AccountGateInput, AdmissionConfig, FIVE_HOUR_WINDOW_MS, GateStateRow, GateWindow, GatingWindow,
-    LiveSession, ResetRule, SessionForecast, UnavailableReason, WindowReading, admission_windows,
-    default_forecast, gating_window,
+    AccountGateInput, AdmissionConfig, AdmissionDecision, FIVE_HOUR_WINDOW_MS, GateStateRow,
+    GateWindow, GatingWindow, LiveSession, ResetRule, SessionForecast, UnavailableReason,
+    WindowReading, admission_windows, default_forecast, gating_window,
 };
 use crate::types::RateLimitInfo;
 use ah_account_limits::{FiveHourLimitState, WindowKind};
@@ -323,6 +323,24 @@ pub struct AdmittedSelection {
     /// reset-order outcome and the per-account cap in force); nothing in the
     /// selection reads it back.
     pub bounds: Vec<(String, u32)>,
+    /// The gate's own decision on every account stage 2 tested for the first
+    /// slot, in the order it tested them (`MAS-AREQ9` Observation, `MAS-CON1`):
+    /// the window that gated it, the outcome and the terms it was decided
+    /// on. The status surfaces show these, so what they print is what the
+    /// gate decided, never a re-evaluation. Empty without the stage.
+    pub evaluations: Vec<AccountEvaluation>,
+}
+
+/// The gate's decision on one account for the first slot of a selection
+/// ([`AdmittedSelection::evaluations`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountEvaluation {
+    /// The account's registry name.
+    pub account_name: String,
+    /// The live sessions on it the decision counted (the candidate aside).
+    pub live_sessions: u32,
+    /// The decision [`crate::admission::admit`] returned.
+    pub decision: AdmissionDecision,
 }
 
 /// The gate inputs of one account from its account-limits telemetry, and the
