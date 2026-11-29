@@ -136,10 +136,7 @@ fn test_agent_capabilities_minimax_code() {
     assert_eq!(agent.acp_args(), vec!["acp"]);
     assert_eq!(agent.proxy_agent_type(), "minimax-code");
     assert!(agent.supports_acp());
-    assert!(
-        !agent.supports_native_tui(),
-        "the native TUI path is M9/M12"
-    );
+    assert!(agent.supports_native_tui(), "the native TUI path is M12's");
     assert_eq!(
         AgentType::from(ah_domain_types::AgentSoftware::MinimaxCode),
         agent

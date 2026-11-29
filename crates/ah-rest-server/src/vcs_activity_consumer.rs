@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! **VCS activity metrics consumer** (`specs/VCS-Activity-Metrics.md`
-//! § "Computation and cost"; milestones VAM-M1 and VAM-M2): a consumer of the
+//! § "Computation and cost"; milestones VAM-M1, VAM-M2 and VAM-M4): a consumer of the
 //! repository state fetcher, started beside the badge periodic merge
 //! detector on a single-tenant server (the per-user daemon included), the
 //! pattern of `specs/Repository-State-Fetcher.md` § "Badge merge
@@ -35,6 +35,17 @@
 //! `refresh-interval`, so a Prometheus backend keeps the series fresh
 //! between passes.
 //!
+//! **Forge import** (VAM-M4, § "Forge import"). With `forge-import = true`,
+//! every pass is followed by an import run ([`ah_vcs_activity::ForgeImporter`])
+//! over the registry the pass used and the authors it could not resolve; the
+//! importer asks only what is due (the self and keys lookups once a day, an
+//! unknown email when it first appears), at most `forge-import-max-requests`
+//! requests per forge, and stops a forge's run at its rate-limit headers. A
+//! run that stored a feature calls for another pass (after
+//! `min-pass-interval`), so the imported features take effect. It is the
+//! one network access of the consumer's own; a multi-tenant server never
+//! runs it (and refuses `forge-import = true`, below).
+//!
 //! **Privacy.** The counts stay in this machine's database (the report
 //! `ah vcs-activity show` prints) unless the user turned export on in a host
 //! file (export is off by default, decided 2026-11-26, Q10); nothing here
@@ -46,7 +57,9 @@ use std::time::{Duration, Instant};
 
 use ah_otel::TelemetryEmitter;
 use ah_repository_fetcher::{FetcherService, RepositoryEvent};
-use ah_vcs_activity::{Engine, EngineSettings, OtlpRecorder, RecordSummary, Report};
+use ah_vcs_activity::{
+    Engine, EngineSettings, ForgeImporter, ImportSummary, OtlpRecorder, RecordSummary, Report,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, info, warn};
 
@@ -64,6 +77,16 @@ pub fn check_vcs_activity_deployment(
     settings: Option<&EngineSettings>,
     mode: DeploymentMode,
 ) -> Result<(), String> {
+    if matches!(mode, DeploymentMode::MultiTenant)
+        && settings.is_some_and(|s| s.forge_import.enabled)
+    {
+        return Err(
+            "vcs-activity-metrics.forge-import = true is refused on a multi-tenant server: the \
+             forge import asks forges about one host's authors with that host's token and has \
+             no hosted design yet (specs/VCS-Activity-Metrics.md, Forge import)"
+                .to_string(),
+        );
+    }
     if matches!(mode, DeploymentMode::MultiTenant) && settings.is_some_and(|s| s.enabled) {
         return Err(
             "vcs-activity-metrics.enabled = true is refused on a multi-tenant server: VCS \
@@ -84,6 +107,8 @@ pub struct VcsActivityConsumer {
     otlp: Option<OtlpRecorder>,
     /// The last pass's report, recorded again every `refresh-interval`.
     latest: std::sync::Mutex<Option<Report>>,
+    /// The forge import, when `forge-import = true`.
+    forge: Option<ForgeImporter>,
 }
 
 impl std::fmt::Debug for VcsActivityConsumer {
@@ -109,12 +134,21 @@ impl VcsActivityConsumer {
         service: Arc<FetcherService>,
         settings: EngineSettings,
     ) -> anyhow::Result<Self> {
+        let forge = if settings.forge_import.enabled {
+            Some(ForgeImporter::new(
+                Arc::clone(&db),
+                settings.forge_import.clone(),
+            )?)
+        } else {
+            None
+        };
         let engine = Engine::new(db, Arc::clone(service.fetcher()), settings)?;
         Ok(Self {
             engine,
             service,
             otlp: None,
             latest: std::sync::Mutex::new(None),
+            forge,
         })
     }
 
@@ -168,7 +202,20 @@ impl VcsActivityConsumer {
         Some(recorder.record(&latest))
     }
 
-    async fn pass_logged(&self) {
+    /// Run the forge import over the last pass's registry and unresolved
+    /// authors; `None` when the import is off (module documentation).
+    pub async fn import(&self) -> anyhow::Result<Option<ImportSummary>> {
+        let Some(forge) = &self.forge else {
+            return Ok(None);
+        };
+        let registry = self.engine.registry().await?;
+        let unresolved = self.engine.unresolved().await;
+        Ok(Some(forge.run(&registry, &unresolved, unix_now()).await))
+    }
+
+    /// A pass, then the forge import; answers whether the import stored a
+    /// feature (so another pass is due).
+    async fn pass_logged(&self) -> bool {
         match self.pass().await {
             Ok(report) => debug!(
                 series = report.series.len(),
@@ -176,7 +223,25 @@ impl VcsActivityConsumer {
                 backlog = report.pending.get("backlog").copied().unwrap_or(0),
                 "vcs activity: pass done"
             ),
-            Err(error) => warn!("vcs activity: pass failed: {error:#}"),
+            Err(error) => {
+                warn!("vcs activity: pass failed: {error:#}");
+                return false;
+            }
+        }
+        match self.import().await {
+            Ok(Some(summary)) => {
+                debug!(
+                    requests = summary.requests(),
+                    stored = summary.stored(),
+                    "vcs activity: forge import done"
+                );
+                summary.stored() > 0
+            }
+            Ok(None) => false,
+            Err(error) => {
+                warn!("vcs activity: forge import failed: {error:#}");
+                false
+            }
         }
     }
 
@@ -190,9 +255,8 @@ impl VcsActivityConsumer {
             let mut refresh = tokio::time::interval(self.engine.settings().refresh_interval);
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             refresh.tick().await;
-            self.pass_logged().await;
+            let mut dirty = self.pass_logged().await;
             let mut last_pass = Instant::now();
-            let mut dirty = false;
             loop {
                 let due = if dirty {
                     last_pass + min_interval
@@ -204,9 +268,10 @@ impl VcsActivityConsumer {
                         self.refresh();
                     }
                     _ = tokio::time::sleep_until(due.into()) => {
-                        self.pass_logged().await;
+                        // An import that stored features calls for one more
+                        // pass, so they take effect.
+                        dirty = self.pass_logged().await;
                         last_pass = Instant::now();
-                        dirty = false;
                     }
                     event = events.recv() => match event {
                         Ok(RepositoryEvent::RemoteChanged(changed)) => {

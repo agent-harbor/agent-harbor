@@ -3747,6 +3747,19 @@ impl AgentLaunch {
             return self.run_on_server(&server).await;
         }
 
+        // `--label k=v` labels the task a server launch creates. A launch on
+        // this machine creates no such task, so a label here would be dropped,
+        // and a detached launch would only fail later in its child's log.
+        // Refused HERE, before the detach decision, as the syntax is.
+        crate::agent::start::AgentStartArgs::parse_launch_labels(&self.common.labels)?;
+        if !self.common.labels.is_empty() {
+            anyhow::bail!(
+                "--label labels the task a server launch creates; name the server with \
+                 --server, --api-base-url or AH_API_BASE_URL (a launch on this machine records \
+                 no labels)"
+            );
+        }
+
         // SH-AREQ5: a `--name` a live session holds, without `--replace`,
         // refuses the launch HERE — before the detach decision, so a detached
         // and a foreground launch refuse alike, and before a recorded launch

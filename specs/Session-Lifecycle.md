@@ -251,6 +251,13 @@ on `SessionRecord` (`crates/ah-local-db/src/models.rs`) and in the `.ahr` stream
   and the parent's current `associated_account` (verified against the child's effective
   repository policy) so the fork's first turn hits the parent's warm prompt cache without
   violating repository exposure boundaries.
+
+  For `--seed-from` the warm-cache reason does not apply: "Seeding carries knowledge, not the
+  parent's cache" ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)), so a seeded
+  session's first turn is a cache write. It still inherits the parent's history exposure and, when
+  permitted, its account, and it is made by an AHR import, not by `SessionForker` (approved
+  2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 14).
+
 - **Executor migration (`switch-os`)**: When leadership migrates to another executor
   ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the target executor
   resumes the `Session` under the same `associated_account`.
@@ -389,6 +396,34 @@ task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
   `ah-background`, in the extension-id form, rather than a new built-in value.
   This is a provisional manager decision (Note 368, 2026-11-26, under
   ACI-AREQ4), awaiting the operator's approval.
+
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-27 at the manager's
+request, Note 418, awaiting the operator's approval):_ origins and front-end
+descriptors. An `originFrontEnd` value is an **origin kind**: where the
+session was started. A front-end descriptor id (FES-M0 front-end descriptors)
+names a **front-end with presence**, which presence and attention reports
+carry as `front_end_id`, with the client instance in a field of its own. The
+two vocabularies map one way:
+
+| `originFrontEnd`            | Front-end descriptor id |
+| --------------------------- | ----------------------- |
+| `webui`                     | `ah-webui`              |
+| `tui`                       | `ah-tui`                |
+| an extension's id           | the same id             |
+| `cli`, `ah-lite`, `manager` | none                    |
+| `unknown`                   | none                    |
+
+- An extension's origin _is_ its descriptor id: one namespace, one spelling
+  rule, no translation (`ah-background` is both).
+- A built-in front-end without an origin kind of its own (`telegram`,
+  `ah-gui`) records its descriptor id as its origin, like an extension.
+- The descriptor ids of the front-ends that do have one, `ah-webui` and
+  `ah-tui`, read as `webui` and `tui` wherever an `originFrontEnd` is named.
+  So a client that knows only its descriptor id still records the right
+  origin, the wire always spells the origin kind, and no extension can claim
+  those ids.
+- `cli`, `ah-lite` and `manager` are origins without a front-end with
+  presence; nothing reports presence for them.
 
 **Through the local daemon.** A front-end usually follows the daemon on its
 own machine, which follows its connected servers' sessions in its federated

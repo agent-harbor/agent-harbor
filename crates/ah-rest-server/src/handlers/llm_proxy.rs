@@ -188,7 +188,9 @@ fn require_authenticated_deployment(state: &AppState) -> ServerResult<()> {
 /// to put a token value in a response that would cross a network in plain
 /// HTTP, unless the server's `[llm-proxy] allow-plain-http` allows it.
 ///
-/// This server never terminates TLS itself, so a request is taken to have
+/// A request that arrived on this server's own TLS listener
+/// (`--rest-tls-dir`, [`crate::tls_serve::arrived_over_tls`]) is accepted. Any
+/// other request is taken to have
 /// arrived in plain HTTP from another host when
 ///
 /// - its peer address is not a loopback address (or is unknown), or
@@ -211,7 +213,7 @@ pub fn require_token_channel(
     headers: &HeaderMap,
     allow_plain_http: bool,
 ) -> ServerResult<()> {
-    if allow_plain_http {
+    if allow_plain_http || crate::tls_serve::arrived_over_tls(headers) {
         return Ok(());
     }
     let refused = |why: &str| {

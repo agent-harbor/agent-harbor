@@ -282,6 +282,10 @@ pub(crate) struct ScopeCaps {
     /// [`ScopeCaps::branch_limits`].
     branch: BranchCaps,
     pub(crate) policy: SpendEnforcerPolicy,
+    /// `[spend] paused_process_retire_after_secs` as the layers resolve it:
+    /// the grace before the idle agent process of a session paused by budget
+    /// is retired (`crate::budget_pause::retire_paused_processes`).
+    pub(crate) paused_process_retire_after_secs: u64,
 }
 
 /// The `per_branch` caps of each scope, with the thresholds they run under.
@@ -588,10 +592,16 @@ pub(crate) async fn scope_caps(
             .unwrap_or_default(),
         subscription_window_max_percent: None,
     };
+    let paused_process_retire_after_secs =
+        resolved.numeric.get("paused_process_retire_after_secs").map_or(
+            ah_org_context::spend_policy::DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS,
+            |resolved| resolved.value,
+        );
     Ok(ScopeCaps {
         limits,
         branch,
         policy,
+        paused_process_retire_after_secs,
     })
 }
 

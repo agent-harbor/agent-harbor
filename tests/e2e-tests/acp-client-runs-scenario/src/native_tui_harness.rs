@@ -329,6 +329,7 @@ fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
             | AgentType::AntiGravity
             | AgentType::Goose
             | AgentType::Zcode
+            | AgentType::MinimaxCode
     )
 }
 use crate::test_harness::{TestEvent, TestHarness, TestState};
@@ -6869,6 +6870,16 @@ impl NativeTuiHarness {
     /// with the permission mode (`╭─ Yolo ─…`) holds the `Type a prompt`
     /// placeholder (measured; specs/3rd-Party-Agents/Zai-ZCode.md § Measured
     /// behaviour).
+    /// MiniMax Code's composer is mounted once its empty-prompt placeholder is
+    /// drawn, which 0.7.9 does only after its "Starting server..." spinner.
+    /// Input written before that reaches a PTY still in cooked mode, where
+    /// the line discipline turns the submit `\r` into `\n` (MiniMax Code's
+    /// Ctrl+J newline), so the prompt lands as a two-line "Long draft" and is
+    /// never sent.
+    fn minimax_code_composer_ready_on_screen(screen: &str) -> bool {
+        screen.contains("Ask Mcode to do anything") && !screen.contains("Starting server")
+    }
+
     fn zcode_composer_ready_on_screen(screen: &str) -> bool {
         screen.contains("\u{256d}\u{2500} Yolo") && screen.contains("Type a prompt")
     }
@@ -6906,6 +6917,7 @@ impl NativeTuiHarness {
                 .is_some_and(|version| Self::copilot_composer_ready_in_output(output, version)),
             AgentType::Goose => Self::goose_composer_ready_on_screen(output),
             AgentType::Zcode => Self::zcode_composer_ready_on_screen(output),
+            AgentType::MinimaxCode => Self::minimax_code_composer_ready_on_screen(output),
             _ => false,
         };
         self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
@@ -7024,6 +7036,7 @@ impl NativeTuiHarness {
                     | AgentType::AntiGravity
                     | AgentType::Goose
                     | AgentType::Zcode
+                    | AgentType::MinimaxCode
             ),
             "rendered prompt gate is unsupported for {:?}",
             self.agent_type
@@ -7035,6 +7048,7 @@ impl NativeTuiHarness {
             AgentType::AntiGravity => "AntiGravity",
             AgentType::Goose => "Goose",
             AgentType::Zcode => "ZCode",
+            AgentType::MinimaxCode => "MiniMax Code",
             _ => unreachable!("validated screen-gated prompt agent"),
         };
         self.write_screen_gated_prompt_text(input)?;
@@ -7090,6 +7104,7 @@ impl NativeTuiHarness {
             // wait (`wait_for_antigravity_composer`) rather than this one.
             AgentType::AntiGravity => "AntiGravity",
             AgentType::Zcode => "ZCode",
+            AgentType::MinimaxCode => "MiniMax Code",
             _ => unreachable!("validated composer-gated agent"),
         };
         let wait_budget = deadline.saturating_duration_since(Instant::now());
@@ -8254,7 +8269,11 @@ impl TestHarness for NativeTuiHarness {
             self.send_ink_prompt(prompt).await?;
         } else if matches!(
             self.agent_type,
-            AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot | AgentType::Zcode
+            AgentType::Codex
+                | AgentType::ClaudeCode
+                | AgentType::Copilot
+                | AgentType::Zcode
+                | AgentType::MinimaxCode
         ) {
             self.wait_for_native_composer().await?;
             self.send_screen_gated_prompt(prompt).await?;
@@ -8499,10 +8518,7 @@ impl NativeTuiHarness {
                         || screen.contains('┃')
                         || screen.contains('❯'))
             }
-            AgentType::MinimaxCode => {
-                !screen.trim().is_empty()
-                    && (screen.contains('❯') || screen.contains('›') || screen.contains('>'))
-            }
+            AgentType::MinimaxCode => Self::minimax_code_composer_ready_on_screen(screen),
             AgentType::MockAgent => false,
         }
     }
@@ -8540,7 +8556,10 @@ impl NativeTuiHarness {
         if matches!(self.agent_type, AgentType::Gemini | AgentType::Qwen) {
             self.wait_for_native_composer_until(deadline).await?;
             self.send_ink_prompt(prompt).await?;
-        } else if matches!(self.agent_type, AgentType::Codex | AgentType::ClaudeCode) {
+        } else if matches!(
+            self.agent_type,
+            AgentType::Codex | AgentType::ClaudeCode | AgentType::MinimaxCode
+        ) {
             self.wait_for_native_composer_until(deadline).await?;
             self.send_screen_gated_prompt_until(prompt, deadline).await?;
         } else {
@@ -9047,6 +9066,33 @@ async fn send_recorder_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt MiniMax Code receives while its "Starting server..." spinner
+    /// runs becomes a two-line "Long draft" that is never sent, and a bare
+    /// `>`/`›` (the banner, a typed draft) is no proof of a mounted composer.
+    /// Only the empty-prompt placeholder with the spinner gone counts.
+    #[test]
+    fn minimax_code_composer_ready_only_after_server_start() {
+        let starting = "\u{2827} Starting server...\n\u{203a} Ask Mcode to do anything\n";
+        let ready = "Start \u{b7} @ file or Plugin \u{b7} / autocomplete\n\
+                     \u{203a} Ask Mcode to do anything\n~ \u{2502} Full access\n";
+        let typed = "Prompt \u{b7} Enter send\n\u{203a} Add authentication to the API\n";
+        let banner_only = "\u{256d}\u{2500} v0.7.9 \u{2500} \u{25cf} Ready \u{2500}\u{256e}\n>";
+        assert!(!NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            starting
+        ));
+        assert!(NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            ready
+        ));
+        assert!(!NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            typed
+        ));
+        assert!(!NativeTuiHarness::minimax_code_composer_ready_on_screen(
+            banner_only
+        ));
+        assert!(uses_recorder_screen_gate(AgentType::MinimaxCode));
+    }
+
     #[test]
     fn claude_onboarding_seed_carries_caller_supplied_release_version() {
         let log =

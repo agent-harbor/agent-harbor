@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """The talkers a staged call may use, as the page offers them.
 
-Two are built in: MiniCPM-o speech-to-speech ("minicpm") and the English
-cascade ("cascade": Whisper -> Qwen -> Kokoro). More come from a JSON file
+Two are built in: the English cascade ("cascade": Whisper -> Qwen -> Kokoro),
+the default, and MiniCPM-o speech-to-speech ("minicpm"), for experiments only
+(the operator after window 4b, 2026-11-28: the cascade "still works best", and
+MiniCPM-o "still had noticeable gaps"). More come from a JSON file
 (call_server.py --talkers FILE), a list of entries:
 
     {"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)", "kind": "cascade",
@@ -54,9 +56,10 @@ class TalkerChoice:
 
 
 BUILT_IN = (
-    TalkerChoice("minicpm", "MiniCPM-o speech-to-speech", "realtime"),
     TalkerChoice("cascade", "Cascaded (Whisper → Qwen → Kokoro)", "cascade"),
+    TalkerChoice("minicpm", "MiniCPM-o speech-to-speech (experimental)", "realtime"),
 )
+DEFAULT = "cascade"  # a staged call that names no talker; the page offers it first
 
 
 def _choice(entry) -> TalkerChoice:

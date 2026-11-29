@@ -26,7 +26,14 @@ because the model serves the connections one job at a time.
 
 Replies start at their first sound: the leading silence the model generates
 is dropped before it is sent (onset.py; `--trim-rms 0` disables it), and an
-`x.talker.timing` `leading_silence_trimmed` event says how much. GET /health
+`x.talker.timing` `leading_silence_trimmed` event says how much. The trim
+shortens the first chunk, so the first audio delta is held until it carries
+at least `first_delta_min_secs` of audio after the trim (onset.py,
+`FirstDeltaBuffer`; by default the backend's own first chunk length,
+`first_chunk_secs`, and off for a backend without one), and a backend that
+can size its next chunk is told how much is missing (minicpm.py,
+`ChunkSchedule`). An `x.talker.timing` `first_delta_audio` event says how
+long the first delta was. GET /health
 also reports the settings the talker runs with and when it started, so a
 measurement can say which deploy it used, and the GPU memory the backend's
 allocator holds (`gpu_memory`).
@@ -47,6 +54,7 @@ import base64
 import concurrent.futures
 import hashlib
 import http
+import inspect
 import json
 import logging
 import os
@@ -63,7 +71,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from onset import LeadingSilenceTrimmer, TrimSettings
+from onset import FirstDeltaBuffer, LeadingSilenceTrimmer, TrimSettings
 
 log = logging.getLogger("talker")
 SAMPLE_RATE = 24000
@@ -82,6 +90,39 @@ def trim_settings(args) -> TrimSettings:
     d = TrimSettings()
     return TrimSettings(rms=getattr(args, "trim_rms", d.rms), lookback=getattr(args, "trim_lookback", d.lookback),
                         max_trim=getattr(args, "trim_max", d.max_trim))
+
+
+def first_delta_min(args, backend_settings: dict) -> tuple[float, str]:
+    """The least audio, in seconds, the first delta of a reply carries after
+    the leading-silence trim, and where the value came from: the command
+    line (`--first-delta-min`, TALKER_FIRST_DELTA_MIN; 0 disables the
+    buffer), else the backend's first chunk length (`first_chunk_secs` in
+    its settings(): the first chunk is then as long after the trim as the
+    backend's setting says it is before), else 0 (a backend that names no
+    first chunk, such as lfm_mlx.py, keeps sending each chunk as it comes).
+    An argparse namespace without the option, as the tests pass, gets the
+    default."""
+    explicit = getattr(args, "first_delta_min", None)
+    if explicit is not None:
+        if explicit < 0:
+            raise ValueError(f"--first-delta-min must be >= 0, not {explicit}")
+        return float(explicit), "option"
+    secs = backend_settings.get("first_chunk_secs")
+    if isinstance(secs, (int, float)) and secs > 0:
+        return float(secs), "first_chunk_secs"
+    return 0.0, "off"
+
+
+def takes_first_delta_missing(backend) -> bool:
+    """Whether the backend's generate() accepts `first_delta_missing` (a
+    callable returning the seconds of audio the first delta still lacks), so
+    that it can size the chunk it makes next. Looked up on the class, as
+    settings() is; a backend without the parameter is never passed it."""
+    fn = getattr(type(backend), "generate", None)
+    try:
+        return fn is not None and "first_delta_missing" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def source_digest() -> dict:
@@ -254,6 +295,8 @@ class Talker:
         settings = getattr(type(self.backend), "settings", None)
         self.backend_settings = settings(self.backend) if settings else {}
         self.text_decodings = backend_text_decodings(self.backend)
+        self.first_delta_min, self.first_delta_source = first_delta_min(args, self.backend_settings)
+        self.backend_sizes_chunks = takes_first_delta_missing(self.backend)
         self.owner: Session | None = None
         # The model holds conversation state (its own, or what a failed
         # reset or a finished session left in it) until it is released.
@@ -276,7 +319,9 @@ class Talker:
             in_use[conn.session.text_decoding] = in_use.get(conn.session.text_decoding, 0) + 1
         return {"status": "ok", "model": self.backend.name, "clients": len(self.connections),
                 "started": self.started, "sources": self.sources,
-                "settings": dict(self.backend_settings, trim=self.trim.as_dict()),
+                "settings": dict(self.backend_settings, trim=self.trim.as_dict(),
+                                 first_delta_min_secs=self.first_delta_min,
+                                 first_delta_min_source=self.first_delta_source),
                 "gpu_memory": self.memory(),
                 "conversations": {"held": self.holding, "parked": len(self.parked)},
                 "text_decoding": {"default": DEFAULT_TEXT_DECODING, "supported": list(self.text_decodings),
@@ -566,12 +611,15 @@ class Talker:
     def generate(self, session: Session, cancel: threading.Event, emit) -> tuple[str, bool]:
         """Run one reply, calling emit(kind, value) per chunk. Audio goes
         through the leading-silence trimmer: a chunk that is still silence is
-        held back (not emitted), and the first chunk with sound is emitted at
-        once, from just before its onset."""
+        held back (not emitted), and the first chunk with sound is kept from
+        just before its onset. Then through the first-delta buffer: the
+        first audio is emitted once it holds `first_delta_min` seconds (or
+        the reply ends), and every later chunk at once."""
         text = ""
         emitted = False
         for attempt in (0, 1):
             trim = LeadingSilenceTrimmer(self.trim, SAMPLE_RATE)  # a retry starts the reply again
+            first = FirstDeltaBuffer(self.first_delta_min, SAMPLE_RATE)
             try:
                 self._sync(session)
                 if session.model_utt is not None:
@@ -588,19 +636,24 @@ class Talker:
                 # session update refuses a value it does not implement).
                 decoding = ({} if session.text_decoding == DEFAULT_TEXT_DECODING
                             else {"text_decoding": session.text_decoding})
+                # Likewise the first-delta hint: passed only to a backend that
+                # takes it, and only while the buffer is on.
+                if self.backend_sizes_chunks and not first.released:
+                    decoding["first_delta_missing"] = lambda first=first: first.missing_secs
                 for kind, value in self.backend.generate(cancel.is_set, **decoding):
                     if cancel.is_set():
                         break
                     if kind == "text":
                         text += value
                     elif kind == "audio":
-                        value = trim.feed(value)
+                        value = first.feed(trim.feed(value))
                         if not len(value):
-                            continue  # still the reply's leading silence
+                            continue  # still the leading silence, or a first delta that is too short
                     emit(kind, value)
                     emitted = True
                 if not cancel.is_set():
-                    tail = trim.finish()
+                    tail = first.feed(trim.finish())
+                    tail = np.concatenate([tail, first.finish()])
                     if len(tail):
                         emit("audio", tail)
                 break
@@ -613,6 +666,9 @@ class Talker:
             session.outbox.append(timing("leading_silence_trimmed", trim.trimmed_secs,
                                          onset_secs=None if trim.onset_at is None else trim.onset_at / SAMPLE_RATE,
                                          sound=trim.started))
+        if self.first_delta_min > 0 and first.first_delta_samples is not None and not cancelled:
+            session.outbox.append(timing("first_delta_audio", first.first_delta_samples / SAMPLE_RATE,
+                                         min_secs=self.first_delta_min, chunks=first.chunks))
         session.items.append(Item(new_id("item"), "assistant", "text", text=text))
         return text, cancelled
 
@@ -1035,6 +1091,11 @@ def main() -> None:
                     help="seconds kept before the first frame with sound (default %(default)s)")
     ap.add_argument("--trim-max", type=float, default=float(os.environ.get("TALKER_TRIM_MAX", d.max_trim)),
                     help="never trim more than this many seconds (default %(default)s)")
+    fd = os.environ.get("TALKER_FIRST_DELTA_MIN", "")
+    ap.add_argument("--first-delta-min", type=float, default=float(fd) if fd.strip() else None,
+                    help="seconds of audio the first delta of a reply carries at least, after the leading-silence "
+                         "trim (default: the backend's first_chunk_secs, 0.56 for minicpm; off for lfm-mlx; "
+                         "0 disables; onset.py FirstDeltaBuffer)")
     ap.add_argument("--host", default=os.environ.get("TALKER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("TALKER_PORT", "8770")))
     args = ap.parse_args()

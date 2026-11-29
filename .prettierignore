@@ -43,3 +43,9 @@ specs/evidence/**
 # SOURCE.toml checksums byte for byte (Enabled-Practices EP3); a reformat
 # would break the checksums.
 fixtures/metacraft-branching-policy/**
+
+# Generated study results pages: check_integ_results.py compares each page's
+# generated part byte for byte with integ_analysis.py's render_md, and both
+# scripts are pinned by the study's pre-registration, so a reformat would make
+# a valid export fail its own check.
+PoC/voice-mode/talker/integ/results/*.md

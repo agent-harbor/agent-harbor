@@ -929,10 +929,11 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
                 Allow => spawn_fire(row, /* allow_concurrent */ true).await?,
                 Forbid => {
                     if has_in_flight_run(&row).await? {
+                        // A skipped fire still advances next_fire_at below.
                         record_skip(&row, "ConcurrencyForbid").await?;
-                        continue;
+                    } else {
+                        spawn_fire(row, /* allow_concurrent */ false).await?;
                     }
-                    spawn_fire(row, /* allow_concurrent */ false).await?;
                 }
                 Replace => {
                     cancel_in_flight_runs(&row).await?;
