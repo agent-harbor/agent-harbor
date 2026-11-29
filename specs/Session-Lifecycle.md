@@ -320,12 +320,12 @@ Unix milliseconds so question and resume events within one second retain their o
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
 ✓ Approved (operator, 2026-11-26). A session started through any Agent Harbor surface, direct launches
-(`ah claude`, `ai --ah-lite`) included, appears to every front-end that follows
+(`ah claude`, `ah <agent>` in a tmux pane) included, appears to every front-end that follows
 the server's sessions as soon as the server learns of it, shows its status as
 it changes, and disappears when it is deleted. Why: the operator follows all
 running work from whichever front-end is in front of them; a session that only
 its own terminal knows about is invisible work. Observed: with the WebUI open,
-starting `ai --ah-lite` in a terminal adds the session to the WebUI's list
+starting `ah <agent>` in a tmux pane adds the session to the WebUI's list
 within one registration round trip, without a reload.
 
 ### FES-AREQ10: A session shows the front-end it was started from
@@ -360,7 +360,7 @@ FES-AREQ9.
 
 **The originating front-end.** A session carries `originFrontEnd`, set once when
 the session is created and never changed: `cli` (an `ah` launcher in a
-terminal, including `ah claude`), `ah-lite` (`ai --ah-lite`), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
+terminal, including `ah claude`), `ah-lite` (an `ah` launcher started by a wrapper that sets it, below), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
 or a front-end id an extension contributes (front-end descriptors, FES-M0). It
 is stored on the session row, returned on every row of `GET /api/v1/sessions`
 and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
@@ -385,8 +385,8 @@ operator's approval):_ how a session learns its origin.
   sessions the Manager host launches `manager`.
 - **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
 task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
-  and sends it with the session's direct registrations. `ai --ah-lite` sets
-  `AH_ORIGIN_FRONT_END=ah-lite`. The launcher takes the variable out of its
+  and sends it with the session's direct registrations. The fleet's tmux launcher sets
+  `AH_ORIGIN_FRONT_END=ah-lite`. The `ah` launcher takes the variable out of its
   agent's environment, so a session the agent starts records `cli`, not the
   front-end that started the agent. The exception is `manager`, which stays:
   the server puts it in the agent environment of a session the Manager host

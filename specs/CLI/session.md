@@ -595,7 +595,9 @@ DESCRIPTION
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
   with the session's workspace as its working directory: directly for a local
-  session, inside the container or VM for a devcontainer or VM session, and on
+  session (for a snapshot session, whose workspace is a clone bound over the
+  source path, in a path-preserving view of that workspace, where `sudo` is
+  unavailable), inside the container or VM for a devcontainer or VM session, and on
   the session's executor over its terminal channel for a remote one. `--tty`
   allocates a terminal for an interactive tool. It runs with the caller's
   rights, not under the agent's sandbox policy. This is how the session TUI's

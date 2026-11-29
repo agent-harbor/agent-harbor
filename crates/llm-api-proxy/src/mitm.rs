@@ -7510,7 +7510,7 @@ fn apply_note_stage(
         return (body, None);
     };
     // Parsing every inference body only to look for a note would tax every
-    // exchange of every session; the ASCII begin marker is a cheap test.
+    // exchange of every session; the ASCII element tag is a cheap test.
     if context.notification_injector.is_none()
         && (context.recorded_notes.is_none() || !notes::may_carry_note(&decoded))
     {

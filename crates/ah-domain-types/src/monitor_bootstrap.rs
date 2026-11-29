@@ -37,9 +37,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_version::{check_version_in_range, user_agent_product_version};
 
-/// The assistant text of the synthesized turn, verbatim from the spec.
-pub const BOOTSTRAP_ASSISTANT_TEXT: &str =
-    "I'm working in Agent Harbor, so I must launch the event notification monitor.";
+/// The assistant text of the synthesized turn, verbatim from the spec
+/// (`specs/Agent-Notification-Channel.md` ANC-AREQ6).
+pub const BOOTSTRAP_ASSISTANT_TEXT: &str = "I'll enable all agent-harbor notifications.";
+
+/// The assistant texts earlier releases gave the synthesized turn. A
+/// conversation recorded by one of them and resumed under this release
+/// replays its turn with that text, and the fold removes it just as it
+/// removes [`BOOTSTRAP_ASSISTANT_TEXT`], so the provider is sent the same
+/// request either way (`specs/Agent-Notification-Channel.md` § "What the
+/// provider is sent: the fold"). Append to it whenever the text changes;
+/// never remove an entry, since old transcripts never go away.
+pub const EARLIER_BOOTSTRAP_ASSISTANT_TEXTS: &[&str] =
+    &["I'm working in Agent Harbor, so I must launch the event notification monitor."];
+
+/// Whether `text` is the synthesized turn's assistant text, current or from an
+/// earlier release.
+#[must_use]
+pub fn is_bootstrap_assistant_text(text: &str) -> bool {
+    text == BOOTSTRAP_ASSISTANT_TEXT || EARLIER_BOOTSTRAP_ASSISTANT_TEXTS.contains(&text)
+}
 
 /// The `description` the synthesized tool call gives the monitor; Claude Code
 /// shows it in every notification the monitor raises.

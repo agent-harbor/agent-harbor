@@ -45,9 +45,8 @@ use ah_agents::notification_capability::{
 };
 use ah_core::AgentType;
 use ah_domain_types::monitor_bootstrap::{
-    BOOTSTRAP_ASSISTANT_TEXT, MONITOR_DESCRIPTION, MonitorBootstrapSpec,
-    SYNTHESIZED_MONITOR_BOOTSTRAP, SYNTHESIZED_RESPONSE_HEADER, SYNTHETIC_MESSAGE_ID_PREFIX,
-    SYNTHETIC_TOOL_USE_ID_PREFIX,
+    MONITOR_DESCRIPTION, MonitorBootstrapSpec, SYNTHESIZED_MONITOR_BOOTSTRAP,
+    SYNTHESIZED_RESPONSE_HEADER, SYNTHETIC_MESSAGE_ID_PREFIX, SYNTHETIC_TOOL_USE_ID_PREFIX,
 };
 use llm_api_proxy::mitm::{MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca, write_ca_to_dir};
 use llm_api_proxy::monitor_bootstrap::{
@@ -90,6 +89,13 @@ const CLAUDE_VERSION: &str = "2.1.272";
 
 /// What the fake provider answers every forwarded request with.
 const UPSTREAM_TEXT: &str = "upstream model reply";
+
+/// The synthetic turn's assistant text as ANC-AREQ6 states it
+/// (`specs/Agent-Notification-Channel.md`). Spelt out here rather than taken
+/// from `ah_domain_types::monitor_bootstrap::BOOTSTRAP_ASSISTANT_TEXT`, so the
+/// tests check the delivered bytes against the requirement and not against the
+/// code's own constant.
+const ANC_AREQ6_BOOTSTRAP_TEXT: &str = "I'll enable all agent-harbor notifications.";
 
 // ---------------------------------------------------------------------------
 // Test log (one file per test; path and size printed only on failure)
@@ -839,7 +845,8 @@ fn assert_bootstrap_turn(message: &Value, spec: &MonitorBootstrapSpec, declared:
     );
     assert_eq!(
         blocks[0],
-        json!({"type": "text", "text": BOOTSTRAP_ASSISTANT_TEXT})
+        json!({"type": "text", "text": ANC_AREQ6_BOOTSTRAP_TEXT}),
+        "ANC-AREQ6: the synthetic turn's text is exactly the requirement's"
     );
     let call = &blocks[1];
     assert_eq!(call["name"], "Monitor", "{message}");
@@ -1031,7 +1038,7 @@ async fn test_proxy_first_response_bootstraps_ah_agent_monitor() {
         let text = upstream_text(request);
         assert!(
             !text.contains(SYNTHETIC_TOOL_USE_ID_PREFIX)
-                && !text.contains(BOOTSTRAP_ASSISTANT_TEXT),
+                && !text.contains(ANC_AREQ6_BOOTSTRAP_TEXT),
             "{variant}: the provider is never shown the synthesized turn as model output: {text}"
         );
         assert_folded_second_turn(&request.body, &second, &spec, variant);
@@ -1429,6 +1436,62 @@ async fn test_a_proxy_without_a_bootstrap_still_folds_the_synthesized_turn() {
         !serde_json::to_string(folded_by_restarted)
             .expect("encode")
             .contains(SYNTHETIC_TOOL_USE_ID_PREFIX)
+    );
+}
+
+/// A conversation resumed across an upgrade replays the synthetic turn with
+/// the assistant text an earlier release gave it. The fold must remove that
+/// text too and send the provider exactly the request it sends for the
+/// current text (`specs/Agent-Notification-Channel.md` § "What the provider is
+/// sent: the fold"); left in place, the earlier text would reach the provider
+/// as the model's own output.
+#[tokio::test]
+async fn test_a_turn_synthesized_by_an_earlier_release_is_folded_the_same_way() {
+    /// The text releases before ANC-AREQ6 gave the synthetic turn, spelt out
+    /// here so the test does not depend on the code's own list of them.
+    const EARLIER_BOOTSTRAP_TEXT: &str =
+        "I'm working in Agent Harbor, so I must launch the event notification monitor.";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec =
+        launcher_spec(dir.path(), AgentType::ClaudeCode, CLAUDE_VERSION, None).expect("verified");
+    let tools = main_loop_tools(Some(monitor_tool(true)));
+    let user_agent = claude_user_agent(CLAUDE_VERSION);
+
+    let original = ProxiedSession::start(Some(bootstrap_for(spec))).await;
+    let response = original.send(&first_turn(true, tools.clone()), &user_agent).await;
+    let message =
+        assemble_anthropic_stream(&response.text().await.expect("body")).expect("valid SSE");
+    let current = second_turn(true, tools, &message, HARNESS_RESULT);
+
+    // The same request as an earlier release's transcript holds it: only the
+    // synthetic turn's text differs.
+    let mut earlier = current.clone();
+    let text_block = &mut earlier["messages"][1]["content"][0];
+    assert_eq!(
+        text_block,
+        &json!({"type": "text", "text": ANC_AREQ6_BOOTSTRAP_TEXT}),
+        "the synthetic turn opens with its text: {current}"
+    );
+    text_block["text"] = json!(EARLIER_BOOTSTRAP_TEXT);
+    assert_ne!(earlier, current);
+
+    let resumed_current = ProxiedSession::start(None).await;
+    let _ = resumed_current.send(&current, &user_agent).await.text().await;
+    let resumed_earlier = ProxiedSession::start(None).await;
+    let _ = resumed_earlier.send(&earlier, &user_agent).await.text().await;
+
+    let folded_current = &resumed_current.upstream.requests()[0].body;
+    let folded_earlier = &resumed_earlier.upstream.requests()[0].body;
+    let encoded = serde_json::to_string(folded_earlier).expect("encode");
+    assert!(
+        !encoded.contains(EARLIER_BOOTSTRAP_TEXT)
+            && !encoded.contains(SYNTHETIC_TOOL_USE_ID_PREFIX),
+        "the provider is never shown the earlier synthetic turn: {encoded}"
+    );
+    assert_eq!(
+        folded_earlier, folded_current,
+        "a turn with the earlier text is folded to the same request as one with the current text"
     );
 }
 
@@ -2083,7 +2146,7 @@ async fn proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds() {
         "the bound command, from the last event the monitor delivered"
     );
     assert_input_satisfies_schema(&call["input"], &monitor_tool(false));
-    assert_eq!(rearm["content"][0]["text"], json!(BOOTSTRAP_ASSISTANT_TEXT));
+    assert_eq!(rearm["content"][0]["text"], json!(ANC_AREQ6_BOOTSTRAP_TEXT));
     let records = ledger_records(&ledger);
     let record = records.last().expect("the re-arm is recorded");
     assert_eq!(record["kind"], "monitor_rearm", "{records:?}");
@@ -2157,7 +2220,7 @@ async fn proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds() {
     let mut ended = second_call;
     for (n, task) in [(3, "bwatch3"), (4, "bwatch4")] {
         main.messages.push(json!({"role": "assistant", "content": [
-            {"type": "text", "text": BOOTSTRAP_ASSISTANT_TEXT}, ended.clone()
+            {"type": "text", "text": ANC_AREQ6_BOOTSTRAP_TEXT}, ended.clone()
         ]}));
         main.messages.push(tool_result_turn(
             &ended["id"],

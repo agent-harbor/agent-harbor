@@ -8,6 +8,7 @@
 
 pub mod docset_ingester;
 pub mod embedding;
+pub mod evaluation;
 #[cfg(feature = "fastembed")]
 mod onnx_runtime;
 pub mod scanner;
