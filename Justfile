@@ -5412,6 +5412,12 @@ test-macos-release-codex-contract:
 test-macos-fleet-signing-contract:
     @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
 
+# The emergency lane's device gate (specs/Packaging.md PKG-AREQ8 items 3 and
+# 8, BPP-M4 (a) and (d)): a development profile that does not list the Mac's
+# provisioning UDID is refused, naming the UDID and the last CI-signed app.
+test-macos-dev-profile-device-gate:
+    @python3 "{{root-dir}}/tests/macos_dev_profile_device_gate_test.py"
+
 # The post-deploy check `ah system check-macos-install` (specs/Packaging.md
 # PKG-AREQ8, BPP-M4 (c)) against a scripted Mac, and the privileged daemon's
 # installer against a temporary root (it stages the daemon out of the bundle

@@ -525,6 +525,10 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-fs-snapshots-daemon's installer embeds the LaunchDaemon plist the
+        # bundles ship and installs only a bundle copy equal to it
+        # (crates/ah-fs-snapshots-daemon/src/install.rs, DAEMON_PLIST).
+        ../electron-app/build-resources/daemons/com.agentharbor.daemon.plist
         # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
         # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
         ../packaging/cloud-launchers/common
