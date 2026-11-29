@@ -6553,7 +6553,7 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   batches or off the request path. Auth reads never wait behind them. If a
   server-side admission limit on imports is needed, Fleet-Session-Archive.md
   §3 "Bulk import" states it. Spec amended first.
-- [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
+- [X] Memory: the hub's RSS under a backfill stays bounded, with the bound
   stated, or the growth is explained. (Partly: one rebuild in memory at a
   time; the hub's 1.1 GiB growth is not reproduced locally, see below.)
   Measured 2026-11-25 on gpu-server-002 from this host's sessions in a
@@ -6575,7 +6575,18 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
   FSA8's first backfill. — Reopened 2026-11-27 (fsa-mgr): the bound is not yet shown on a build
   of this tree, and no test fails without it. Moved to a new driver on
   nixos-ci-bare-003 (executor table): find what grew, bound it, with a
-  test that fails without the bound.
+  test that fails without the bound. — 2026-11-29 (fsa13-memory, high-mem-server):
+  measured with a release =ah server start= built from agents at
+  =800af2ad17= over a synthetic import, the limit as =ah server start= set
+  it bounded nothing: it ran in =run_server_start=, after the runtime's
+  workers had taken arenas of their own (410 MiB peak, against 393 MiB with
+  no limit and 241 MiB with =MALLOC_ARENA_MAX=2= from process start). =ah=
+  now sets it in =main=, before the runtime, for every command that runs
+  the daemon; spec amended. The release build of this tree with it peaked
+  at 233 MiB over the same import (403 MiB with the limit made a no-op by
+  an =LD_PRELOAD=ed =mallopt=). The test =session_index_memory= fails without
+  it (363 MiB anonymous) and passes with it (235 MiB); see Verification.
+  The hub confirms the bound in FSA8's first backfill.
 - [X] Blind-index growth: rows and bytes per indexed session are measured
   and compared with the spec (Encrypted-Chat-History-Database.md). A
   capacity estimate for the fleet's history (about 65 GB of native stores)
@@ -6589,6 +6600,9 @@ and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
 - test_name: an_import_under_load_leaves_token_introspection_responsive (ah-cli, =tests/session_import_load.rs=)
   description: The real =ah session import --upload --all= at the default =[import]= limits into a real single-user SQLite server with upload-time indexing, twelve concurrent REST writers, introspection probed every 20 ms; every probe active, p99 ≤ 250 ms, worst ≤ 2 s. In ah-cli rather than ah-rest-server because it runs the real importer binary.
   status: passing (fails before the fix: p99 714 ms, worst 7.2 s)
+- test_name: the_hubs_resident_memory_while_indexing_an_import_stays_bounded (ah-cli, =tests/session_index_memory.rs=)
+  description: The real =ah server start= (SQLite, upload-time indexing) takes the real =ah session import --upload --all= of a synthetic Claude Code store (24 sessions, 113 MB), then a search; the server's anonymous resident set, sampled every 100 ms until it is idle, stays under 300 MiB. Linux with glibc only.
+  status: passing (fails before the fix: 363 MiB with the limit set in =run_server_start=; 235 MiB with it in =main=; debug build, 32-core host)
 
 *** Implementation Details
 
