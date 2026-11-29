@@ -13,9 +13,19 @@
 #   (https://nixos.org/manual/nixpkgs/stable/#ssec-pkgs-dockerTools-streamLayeredImage).
 #   `maxLayers = 120` follows the agreement with BPP (Docker's limit is 127).
 #
-# The GPU variants (`llm`, `voice`, `all`) need the CUDA closure and the
-# voice engines' Python environments, and are not public until the NVIDIA
-# licence check is approved (IN-AREQ10); they follow in a later change.
+# - `inference-node-image-llm`: the `llm` variant, the node plus the fleet's
+#   CUDA llama.cpp with only NVIDIA's shared runtime libraries, the CUDA EULA,
+#   a NOTICE and a CycloneDX SBOM of the NVIDIA components. The operator
+#   approved this licence position on 2026-11-29 (Inference-Node.md §
+#   Packaging, "NVIDIA licences").
+# - `inference-node-image-llm-closure-check`: fails if the `llm` image's
+#   closure holds an NVIDIA header, static library, tool, cuda_cccl or a CUDA
+#   library outside Attachment A's list; it also proves it refuses a fixture
+#   closure that holds cuda_cccl.
+#
+# The `voice` and `all` variants need the voice engines' Python environments
+# and their own licence check (cuDNN, PyTorch's `nvidia-*` wheels); they
+# follow in a later change.
 #
 # Image rules (Packaging.md § Server role images, as agreed with BPP): uid
 # and gid 65532, no shell, no package manager, state in /var/lib/ah-inference,
@@ -239,29 +249,126 @@ let
     };
   };
 
-  # The NVIDIA licence text and a NOTICE, as question 5's option (a) requires.
+  # One SBOM entry per NVIDIA component in the image, in CycloneDX 1.5 JSON
+  # (https://cyclonedx.org/docs/1.5/json/). The EULA has no SPDX identifier,
+  # so each licence is named and points at the copy in the image.
+  nvidiaComponent = pkg: files: {
+    type = "library";
+    name = pkg.pname;
+    version = pkg.version;
+    supplier.name = "NVIDIA Corporation";
+    licenses = [
+      {
+        license = {
+          name = "NVIDIA CUDA Toolkit End User License Agreement";
+          url = "https://docs.nvidia.com/cuda/eula/index.html";
+        };
+      }
+    ];
+    properties = map (f: {
+      name = "agent-harbor:file";
+      value = f;
+    }) files;
+  };
+  nvidiaSbom = pkgs.writeText "nvidia-components.cdx.json" (
+    builtins.toJSON {
+      bomFormat = "CycloneDX";
+      specVersion = "1.5";
+      version = 1;
+      metadata.component = {
+        type = "container";
+        name = "ghcr.io/agent-harbor/inference-node";
+        version = "${agentHarborVersion}-llm";
+      };
+      components = [
+        (nvidiaComponent cuda.cuda_cudart [ "libcudart.so" ])
+        (nvidiaComponent cuda.libcublas [
+          "libcublas.so"
+          "libcublasLt.so"
+        ])
+      ];
+    }
+  );
+
+  # The NVIDIA licence text, a NOTICE and the SBOM, as question 5's option (a)
+  # requires (approved 2026-11-29).
   nvidiaNotices = pkgs.runCommand "inference-node-nvidia-notices" { } ''
     mkdir -p $out/usr/share/licenses/nvidia-cuda
     cp ${cuda.cuda_cccl}/LICENSE $out/usr/share/licenses/nvidia-cuda/CUDA-EULA.txt
+    cp ${nvidiaSbom} $out/usr/share/licenses/nvidia-cuda/nvidia-components.cdx.json
     cat > $out/usr/share/licenses/nvidia-cuda/NOTICE <<'NOTE'
     This image contains NVIDIA CUDA runtime libraries (libcudart, libcublas,
     libcublasLt), which are NVIDIA's and are redistributed under the CUDA
-    Toolkit End User License Agreement (CUDA-EULA.txt, Attachment A).
+    Toolkit End User License Agreement (CUDA-EULA.txt, Attachment A). They are
+    listed in nvidia-components.cdx.json.
     NOTE
   '';
+
+  llmContents = [
+    ah-inference-node
+    llamaCudaRuntime
+    pkgs.cacert
+    pkgs.tzdata
+    stateDirs
+    nvidiaNotices
+  ];
+
+  # The closure rule of the operator's 2026-11-29 approval: no NVIDIA header,
+  # static library, tool or cuda_cccl, and every NVIDIA CUDA shared library
+  # one that Attachment A of the CUDA EULA lists as distributable
+  # (https://docs.nvidia.com/cuda/eula/index.html#attachment-a). It reads
+  # every file of every store path in a closure, so a reference that slips
+  # past `disallowedReferences` (a path baked into a data file, say) is still
+  # caught.
+  nvidiaClosureCheck = pkgs.writeShellScript "nvidia-closure-check" ''
+    set -u
+    bad=0
+    while read -r path; do
+      case "$(basename "$path")" in
+        *-cuda_cccl-* | *-cuda_nvcc-* | *-cuda_cudart-*-dev | *-cuda_cudart-*-static | *-libcublas-*-dev | *-libcublas-*-static)
+          echo "refused store path: $path"; bad=1 ;;
+      esac
+      while IFS= read -r f; do
+        name=$(basename "$f")
+        case "$name" in
+          cuda*.h | cuda*.hpp | cublas*.h | cudart*.h | nvrtc*.h | *.cuh)
+            echo "refused NVIDIA header: $f"; bad=1 ;;
+          libcu*_static.a | libcudadevrt.a | libculibos.a | libnv*_static.a)
+            echo "refused NVIDIA static library: $f"; bad=1 ;;
+          nvcc | ptxas | fatbinary | nvlink | cuobjdump | nvdisasm | nvprune | cudafe++ | cu++filt)
+            echo "refused NVIDIA tool: $f"; bad=1 ;;
+          libcudart.so* | libcublas.so* | libcublasLt.so* | libnvblas.so*) ;;
+          libcu*.so* | libnv*.so* | libcudnn*.so*)
+            echo "refused: $f is not on Attachment A's list for this image"; bad=1 ;;
+        esac
+      done < <(find "$path" \( -type f -o -type l \) 2>/dev/null)
+    done < "$1/store-paths"
+    exit $bad
+  '';
+
+  inference-node-image-llm-closure-check =
+    pkgs.runCommand "inference-node-image-llm-closure-check"
+      {
+        image = pkgs.closureInfo { rootPaths = llmContents; };
+        # A closure the check must refuse, so a check that passes everything
+        # cannot pass silently.
+        fixture = pkgs.closureInfo { rootPaths = [ cuda.cuda_cccl ]; };
+      }
+      ''
+        if ${nvidiaClosureCheck} "$fixture" > fixture.log; then
+          echo "the check accepted a closure holding cuda_cccl" >&2
+          exit 1
+        fi
+        grep -q 'refused store path: .*cuda_cccl' fixture.log
+        ${nvidiaClosureCheck} "$image"
+        echo ok > $out
+      '';
 
   inference-node-image-llm = pkgs.dockerTools.streamLayeredImage {
     name = "ghcr.io/agent-harbor/inference-node";
     tag = "${agentHarborVersion}-llm";
     maxLayers = 120;
-    contents = [
-      ah-inference-node
-      llamaCudaRuntime
-      pkgs.cacert
-      pkgs.tzdata
-      stateDirs
-      nvidiaNotices
-    ];
+    contents = llmContents;
     fakeRootCommands = ''
       chown -R ${toString uid}:${toString uid} ./var/lib/ah-inference ./tmp
       chmod 0750 ./var/lib/ah-inference
@@ -273,5 +380,10 @@ let
   };
 in
 {
-  inherit ah-inference-node inference-node-image-cpu inference-node-image-llm;
+  inherit
+    ah-inference-node
+    inference-node-image-cpu
+    inference-node-image-llm
+    inference-node-image-llm-closure-check
+    ;
 }

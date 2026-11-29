@@ -8,6 +8,7 @@
 ## Overview
 
 The inference node serves models on a GPU host for Agent Harbor:
+
 - the fleet's LLM;
 - embeddings;
 - speech-to-text;
@@ -15,6 +16,7 @@ The inference node serves models on a GPU host for Agent Harbor:
 - the speech-to-speech talker.
 
 It composes upstream engines behind one control and health API, and it manages the model files those engines load:
+
 - llama.cpp;
 - faster-whisper through Speaches;
 - Kokoro;
@@ -25,6 +27,7 @@ It does **not** implement an inference engine. The engines stay replaceable.
 Agent Harbor also works with inference stacks it does not ship: Ollama, vLLM, LocalAI, a cloud endpoint. It pairs with them by URL, per capability ([External inference stacks](#external-inference-stacks)).
 
 The node starts as the migration target for the stack that runs today on the fleet's GPU servers:
+
 - `mcl.llm-serve` on gpu-server-001;
 - the voice containers on gpu-server-002.
 
@@ -34,27 +37,28 @@ It is also the inference workload that AgentHarborOS's privacy-preserving infere
 
 These are the documented consumers. The node adds no purpose of its own.
 
-| Purpose | Consumer | Spec |
-| --- | --- | --- |
-| The fleet's `local-default` LLM | `llm-api-proxy` backends, fleet agents, voice brain and judges | [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md) |
-| Talker, speech-to-text, text-to-speech | the voice channel | [Voice-Channel.md](Voice-Channel.md), [Voice-Backend-System.md](Voice-Backend-System.md) |
-| Self-hosted models for restricted data | sensitive data sources | [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS-AREQ3 |
-| Embeddings on a fleet GPU host | the semantic index | [Semantic-Index.md](Semantic-Index.md) SI-AREQ2 |
-| Privacy-preserving inference | AgentHarborOS | platform `specs/AgentHarborOS-Privacy-Preserving-Inference.md` (proposed) |
+| Purpose                                | Consumer                                                       | Spec                                                                                     |
+| -------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| The fleet's `local-default` LLM        | `llm-api-proxy` backends, fleet agents, voice brain and judges | [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)                                               |
+| Talker, speech-to-text, text-to-speech | the voice channel                                              | [Voice-Channel.md](Voice-Channel.md), [Voice-Backend-System.md](Voice-Backend-System.md) |
+| Self-hosted models for restricted data | sensitive data sources                                         | [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) SDS-AREQ3                         |
+| Embeddings on a fleet GPU host         | the semantic index                                             | [Semantic-Index.md](Semantic-Index.md) SI-AREQ2                                          |
+| Privacy-preserving inference           | AgentHarborOS                                                  | platform `specs/AgentHarborOS-Privacy-Preserving-Inference.md` (proposed)                |
 
 ## Why not an off-the-shelf server
 
 Off-the-shelf servers do the engine part well, and the node uses them as engines. None of them is the node:
 
-| Server | What it gives | What it lacks for Agent Harbor |
-| --- | --- | --- |
-| llama.cpp server | OpenAI-compatible LLM serving, GGUF, quantised KV cache, many slots, `/props`, `/slots` | Text (and vision) only; one model per process; no speech; no policy for sharing a GPU |
-| Ollama | One-command model pulls; OpenAI-compatible; wraps llama.cpp | Its llama.cpp fork lags upstream, which matters for new architectures. It hides flags we rely on (layer split, K/V quantisation, slots × context, batch sizes). It has its own model registry rather than a pinned catalog. Its CUDA build is also larger: 2.6 GiB, against llama.cpp's 1.3 GiB (measured by BPP, 2026-11-27). No speech, no CPU or GPU co-tenancy control |
-| vLLM, SGLang | Highest throughput, continuous batching | Memory-hungry on 24 GB cards. Their omni variants publish no single-24 GB layout for MiniCPM-o |
-| TGI | Production LLM serving | LLM only; no speech |
-| LocalAI | The closest all-in-one: llama.cpp, Whisper and TTS behind one OpenAI-compatible API | No speech-to-speech talker and no Realtime session protocol. Its own gallery and pinning model. Nothing for GPU sharing with CI, CPU weight or hub registration |
+| Server           | What it gives                                                                           | What it lacks for Agent Harbor                                                                                                                                                                                                                                                                                                                                             |
+| ---------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| llama.cpp server | OpenAI-compatible LLM serving, GGUF, quantised KV cache, many slots, `/props`, `/slots` | Text (and vision) only; one model per process; no speech; no policy for sharing a GPU                                                                                                                                                                                                                                                                                      |
+| Ollama           | One-command model pulls; OpenAI-compatible; wraps llama.cpp                             | Its llama.cpp fork lags upstream, which matters for new architectures. It hides flags we rely on (layer split, K/V quantisation, slots × context, batch sizes). It has its own model registry rather than a pinned catalog. Its CUDA build is also larger: 2.6 GiB, against llama.cpp's 1.3 GiB (measured by BPP, 2026-11-27). No speech, no CPU or GPU co-tenancy control |
+| vLLM, SGLang     | Highest throughput, continuous batching                                                 | Memory-hungry on 24 GB cards. Their omni variants publish no single-24 GB layout for MiniCPM-o                                                                                                                                                                                                                                                                             |
+| TGI              | Production LLM serving                                                                  | LLM only; no speech                                                                                                                                                                                                                                                                                                                                                        |
+| LocalAI          | The closest all-in-one: llama.cpp, Whisper and TTS behind one OpenAI-compatible API     | No speech-to-speech talker and no Realtime session protocol. Its own gallery and pinning model. Nothing for GPU sharing with CI, CPU weight or hub registration                                                                                                                                                                                                            |
 
 What the node adds, and none of them provides:
+
 1. **The talker on one 24 GB card**, with the Realtime-subset session protocol of [Voice-Channel.md](Voice-Channel.md).
 2. **Streaming speech-to-text and text-to-speech next to the LLM**, under one health contract.
 3. **Pinned engines and pinned weights**, as the first step towards an attested build: every engine build and every model file is named by revision and sha256.
@@ -62,6 +66,7 @@ What the node adds, and none of them provides:
 5. **A GPU plan** across engines.
 
    The fleet's 2026-10-20 incident shows why. Two independently deployed services shared one GPU, and the LLM restarted about 250 times an hour for eleven days.
+
 6. **CPU weighting against co-located CI.** On the fleet's CI-loaded GPU hosts, a higher CPU weight measurably cut speech-to-text latency and talker stalls.
 7. **Model management:** download, verification, cache and pruning from one catalog.
 8. **Hub registration** under the fleet's existing device identity.
@@ -78,6 +83,7 @@ Namespace `IN`. IN-AREQ1 to IN-AREQ11 record the operator's direction of 2026-11
 ### IN-AREQ1: The node composes upstream engines and does not implement one `[status:approved]`
 
 **Outcome.** Each capability is served by an upstream engine that the node starts, supervises and reports on:
+
 - llama.cpp for the LLM and embeddings;
 - Speaches (faster-whisper) for speech-to-text;
 - Kokoro for text-to-speech, plus optional Piper in its own process;
@@ -100,6 +106,7 @@ Replacing an engine changes the node's configuration and catalog, not its API.
 ### IN-AREQ3: The node manages its model files `[status:approved]`
 
 **Outcome.** Model files are managed through the node from its catalog. It can:
+
 - download them, resumable, from the source named in the catalog or from a configured mirror;
 - verify them by size and sha256;
 - cache them under one directory (a volume in the Docker image);
@@ -111,6 +118,7 @@ It does this through `ah inference-node models list|pull|verify|prune` and the s
 **Why.** The operator added model management to the node's scope ("we may also have features for managing model downloads and the like", 2026-11-27, Q2). Today this is a shell script in infra and the PoC deploy scripts.
 
 **Observed by.** Integration tests against a local HTTP fixture source:
+
 - resume after an interrupted download;
 - reject a wrong digest;
 - refuse to prune an in-use file;
@@ -119,6 +127,7 @@ It does this through `ah inference-node models list|pull|verify|prune` and the s
 ### IN-AREQ4: `GET /v1/node` describes what the node serves `[status:approved]`
 
 **Outcome.** The manifest lists:
+
 - each enabled capability (`llm`, `embeddings`, `stt`, `tts`, `dialogue`);
 - its protocol (`openai-chat`, `openai-embeddings`, `openai-audio-transcriptions`, `openai-audio-speech`, `realtime-ws`) and its URL;
 - its models, with id, digest and engine revision;
@@ -134,6 +143,7 @@ The schema is versioned: `agent-harbor.inference-node.manifest.v1`.
 ### IN-AREQ5: Configuration can supply everything discovery reports, and wins `[status:approved]`
 
 **Outcome.** Any field of the manifest can also be set in configuration on any backend URL that Agent Harbor reaches:
+
 - capabilities;
 - protocol;
 - models;
@@ -144,6 +154,7 @@ Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what co
 **Why.** The operator: "(b), but what discovery would discover can also be pre-configured in configuration" (2026-11-27, Q1).
 
 **Observed by.** Tests that cover three cases:
+
 - a fully configured backend with no discovery endpoint;
 - a partly configured backend filled in by discovery;
 - a conflicting value, where configuration wins and the warning is printed once.
@@ -151,12 +162,14 @@ Agent Harbor reads `/v1/node` when the endpoint exists and fills in only what co
 ### IN-AREQ6: Health and load report revisions and occupancy `[status:approved]`
 
 **Outcome.** `GET /health` aggregates the engines. For each one it reports:
+
 - status;
 - engine revision;
 - model digests;
 - the digest of its settings.
 
 For the talker it also reports its source digest. `GET /v1/node/load` reports:
+
 - busy slots and clients per capability;
 - host load1;
 - per-GPU utilisation and memory.
@@ -177,11 +190,11 @@ For the talker it also reports its source digest. `GET /v1/node/load` reports:
 
 **Outcome.** Each engine has a CPU weight and a nice value in configuration. The defaults follow the fleet's measurements:
 
-| Engine | CPU weight | Nice |
-| --- | --- | --- |
-| Talker | 8192 | −20 |
-| Speech-to-text, text-to-speech | 8192 | 0 |
-| LLM | 1024 | 0 |
+| Engine                         | CPU weight | Nice |
+| ------------------------------ | ---------- | ---- |
+| Talker                         | 8192       | −20  |
+| Speech-to-text, text-to-speech | 8192       | 0    |
+| LLM                            | 1024       | 0    |
 
 **Why.** On hosts shared with CI, the measured gains were STT 0.5–0.8 s → 0.3–0.4 s, and talker stalls 15 → 4.
 
@@ -198,6 +211,7 @@ For the talker it also reports its source digest. `GET /v1/node/load` reports:
 ### IN-AREQ10: The node ships as a NixOS module and as Docker images built from the same recipes `[status:approved]`
 
 **Outcome.** One set of package recipes builds:
+
 - the engines;
 - the node binary;
 - the NixOS module;
@@ -208,7 +222,7 @@ Every use of the image is a one-line `docker run`, documented with the GPU flags
 
 **Why.** The operator: "Ideally, the inference node images are build from the same recipes that build AgentHarborOS, which in turn is build from ReproOS modules and packages" (2026-11-27, Q4).
 
-**Observed by.** A check that the image's engine store paths equal the NixOS module's for the same revision, and a CI smoke test of each documented one-liner on a CPU fixture profile.
+**Observed by.** A check that the image's engine store paths equal the NixOS module's for the same revision, and a CI smoke test of each documented one-liner on a CPU fixture profile. Each GPU variant also passes the closure test of its approved NVIDIA licence check (§ Packaging and build, "NVIDIA licences"; `llm` approved 2026-11-29).
 
 ### IN-AREQ11: The node can enroll with a hub `[status:approved]`
 
@@ -222,12 +236,12 @@ Every use of the image is a one-line `docker run`, documented with the GPU flags
 
 Agent Harbor pairs with an inference stack it does not ship by URL, per capability. No stack-wide backend trait exists. The extension points are the per-capability registries Agent Harbor already has:
 
-| Capability | Where it is configured | Implementation |
-| --- | --- | --- |
-| LLM | `[[llm-provider]] base-url` ([Configuration.md](Configuration.md)); `llm-api-proxy --backends` | existing |
-| Embeddings | the semantic index's endpoint ([Semantic-Index.md](Semantic-Index.md)) | existing |
-| Speech-to-text, text-to-speech | `[[voice.backends.asr]]` / `[[voice.backends.tts]]` with `kind = "openai-audio-http"`, `url` | **new** `ah-voice` backends |
-| Talker | `[[voice.backends.dialogue]]` with `kind = "realtime-ws"`, `url` | **new** `ah-voice` backend |
+| Capability                     | Where it is configured                                                                         | Implementation              |
+| ------------------------------ | ---------------------------------------------------------------------------------------------- | --------------------------- |
+| LLM                            | `[[llm-provider]] base-url` ([Configuration.md](Configuration.md)); `llm-api-proxy --backends` | existing                    |
+| Embeddings                     | the semantic index's endpoint ([Semantic-Index.md](Semantic-Index.md))                         | existing                    |
+| Speech-to-text, text-to-speech | `[[voice.backends.asr]]` / `[[voice.backends.tts]]` with `kind = "openai-audio-http"`, `url`   | **new** `ah-voice` backends |
+| Talker                         | `[[voice.backends.dialogue]]` with `kind = "realtime-ws"`, `url`                               | **new** `ah-voice` backend  |
 
 Each of these entries accepts the manifest fields of IN-AREQ4 as configuration (IN-AREQ5). An inference node is configured with its URL alone. Ollama, vLLM or LocalAI is configured with its URL plus whatever it cannot report. A stack without a talker simply has no `dialogue` entry.
 
@@ -235,13 +249,13 @@ A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It wo
 
 ## Components
 
-| Component | Engine or code | Exposed as | Default port |
-| --- | --- | --- | --- |
-| LLM, embeddings | llama.cpp `llama-server` | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080 |
-| Speech-to-text | Speaches (faster-whisper) | OpenAI `/v1/audio/transcriptions` | 8771 |
-| Text-to-speech | Kokoro-FastAPI; Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech` | 8772 |
-| Talker | Agent Harbor's talker server (MiniCPM-o 4.5) | `/v1/realtime` WebSocket | 8770 |
-| Control | `ah inference-node` | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health` | 8769 |
+| Component       | Engine or code                                                      | Exposed as                                                                       | Default port |
+| --------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ------------ |
+| LLM, embeddings | llama.cpp `llama-server`                                            | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
+| Speech-to-text  | Speaches (faster-whisper)                                           | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
+| Text-to-speech  | Kokoro-FastAPI; Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
+| Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                        | `/v1/realtime` WebSocket                                                         | 8770         |
+| Control         | `ah inference-node`                                                 | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
 
 The ports are today's, so that consumers need no change during the migration. A single front port with path routing is future work.
 
@@ -276,6 +290,7 @@ nice = -20
 ## Packaging and build
 
 **Recipes.** IN-AREQ10 requires the image, the NixOS module and the AgentHarborOS profile to share recipes. That chain depends on two things that do not exist yet:
+
 - reprobuild recipes for inference engines (`reprobuild-packages` has none; reprobuild-pm `Reprobuild-LLM-Server-Packages` plans them);
 - an Agent Harbor build on reprobuild.
 
@@ -299,11 +314,13 @@ Until both exist, the engines are Nix derivations in the product repository, and
   - The key is mounted at `/run/secrets/inference-node-key`.
   - `HEALTHCHECK` runs `ah-inference-node healthcheck`.
   - State and models live in `/var/lib/ah-inference`.
-- **NVIDIA licences.** No GPU variant is pushed publicly until the operator approves a licence check that shows four things:
-  - every CUDA or cuDNN file in the closure is a runtime file the CUDA EULA's Attachment A or the cuDNN supplement lists as distributable, or is open source (CCCL, NCCL);
+- **NVIDIA licences.** No GPU variant is pushed publicly until the operator approves a licence check for it that shows four things:
+  - every CUDA or cuDNN file in the closure is a runtime file the CUDA EULA's Attachment A or the cuDNN supplement lists as distributable, or is open source (NCCL);
   - the image is an application with material additional functionality, not a stand-alone redistribution of the SDK;
   - PyTorch's bundled `nvidia-*` wheels' own licences are honoured;
   - NVIDIA's notices are in the image and every NVIDIA component is in the SBOM.
+
+  **`llm`: approved by Zahary Karadjov, 2026-11-29** (inference-node question 5, Q18 (a)). The image bundles only NVIDIA's shared runtime libraries (`libcudart`, `libcublas`, `libcublasLt`; `libnvblas` is also allowed), with the CUDA EULA, a NOTICE and a CycloneDX SBOM entry per NVIDIA component in `/usr/share/licenses/nvidia-cuda/`. A closure test (`inference-node-image-llm-closure-check`) refuses any NVIDIA header, static library or tool, `cuda_cccl` (its headers are under the EULA, not open source), and any CUDA library outside that list. The EULA's condition that the image not be a stand-alone SDK redistribution is accepted as a residual risk. **`voice` and `all`** need their own check (Q19), covering the cuDNN supplement and PyTorch's `nvidia-*` wheels, before either is pushed publicly.
 
 **One-liners.** Each documented use is one line:
 
@@ -321,6 +338,7 @@ On hosts that use the NVIDIA Container Device Interface, `--device nvidia.com/gp
 Privacy-preserving inference is part of the AgentHarborOS vision (operator, 2026-11-27). Its spec text and milestones live in the platform repository (`specs/AgentHarborOS-Privacy-Preserving-Inference.md`, proposed, and milestone M8 of `specs/AgentHarborOS.milestones.org`).
 
 This node is the workload that AgentHarborOS's inference profile is built from:
+
 - the same engines;
 - the same catalog;
 - the same pinned model digests.
@@ -329,12 +347,12 @@ The node itself makes no confidentiality claim. Pinning (IN-AREQ2) and revision 
 
 ## Code layout
 
-| What | Where |
-| --- | --- |
-| `crates/ah-inference-node`: control API, supervisor, model manager, GPU plan, auth, enrollment | agent-harbor |
-| `services/voice-talker/`, moved from `PoC/voice-mode/talker` with its history | agent-harbor |
-| The model catalog | agent-harbor |
-| `openai-audio-http` and `realtime-ws` backends | agent-harbor `crates/ah-voice` |
-| NixOS module and image derivations | agent-harbor `nix/` |
-| Host choices: profile, GPUs, models, keys | infra `machines/server/` |
-| Experiments and benchmarks | agent-harbor `PoC/voice-mode` |
+| What                                                                                           | Where                          |
+| ---------------------------------------------------------------------------------------------- | ------------------------------ |
+| `crates/ah-inference-node`: control API, supervisor, model manager, GPU plan, auth, enrollment | agent-harbor                   |
+| `services/voice-talker/`, moved from `PoC/voice-mode/talker` with its history                  | agent-harbor                   |
+| The model catalog                                                                              | agent-harbor                   |
+| `openai-audio-http` and `realtime-ws` backends                                                 | agent-harbor `crates/ah-voice` |
+| NixOS module and image derivations                                                             | agent-harbor `nix/`            |
+| Host choices: profile, GPUs, models, keys                                                      | infra `machines/server/`       |
+| Experiments and benchmarks                                                                     | agent-harbor `PoC/voice-mode`  |

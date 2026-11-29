@@ -157,10 +157,13 @@
           BPP's =mkServerImage=, from the module's derivations (IN-AREQ10): the
           runtime-only closure test, =maxLayers= 120 with cuBLAS, cuDNN and PyTorch
           in their own layers, variant-suffixed tags, amd64 only for GPU variants.
-    - [ ] The NVIDIA licence check (Attachment A and the cuDNN supplement per file,
-          the stand-alone question, PyTorch's =nvidia-*= wheels, notices and SBOM),
-          approved by the operator; until then GPU variants are built and tested but
-          not pushed publicly.
+    - [X] The NVIDIA licence check for =llm= (Attachment A per file, the stand-alone
+          question, notices and SBOM), approved by the operator on 2026-11-29 (Q18 (a));
+          the closure test is =inference-node-image-llm-closure-check=.
+    - [ ] The NVIDIA licence check for =voice= and =all= (the cuDNN supplement per
+          file, PyTorch's =nvidia-*= wheels, notices and SBOM), approved by the
+          operator (Q19); until then those variants are built and tested but not
+          pushed publicly.
     - [ ] A smoke run on gpu-server-002 GPU 1 on spare ports under =gpu2-lock=,
           recording model-load time for IN4's and IN5's windows.
 
