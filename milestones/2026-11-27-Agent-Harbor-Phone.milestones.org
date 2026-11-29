@@ -4,7 +4,7 @@
   :PROPERTIES:
   :manager: @voice-mgr
   :next_steps: PHN-S1 applied 2026-11-27. Next PHN-M1 (manifest, service worker, microphone=(self), mobile-emulation Playwright) and PHN-M4 (rough-note capture) in parallel; PHN-M2 after Notification-Routing's Push sink; PHN-M3 after VCP-1. PHN-O1: origin B approved, its host name awaited from the operator; A (the private-root home.arpa name) is the development stopgap on the operator's own phone.
-  :last_updated: 2026-11-27
+  :last_updated: 2026-11-29
   :current_milestone: PHN-M1
   :executive_summary: The phone experience in two phases. P1 is the hub WebUI as an installable PWA, with Web Push, the call surfaces on a phone and rough-note capture. P2 is a Capacitor shell for a locked-phone ring and an Action Button or Quick Settings note.
   :END:
@@ -80,25 +80,25 @@
 
 ** PHN-M1: The installable shell
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: PHN-S1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
-    - [ ] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue
+    - [X] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
+    - [ ] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue. The shell cache is built (keyed by the bundle hash, =/api/= never cached); the push and notificationclick handlers come with PHN-M2 and the queue with PHN-M4
     - [ ] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt
-    - [ ] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
+    - [X] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
     - [ ] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner
 
 *** Verification
     - test_name: phn_m1_installability_e2e
       description: Playwright, Pixel 7 emulation: the manifest parses with every required member, the service worker registers and controls the page, the shell loads offline from the cache, and no API response is ever cached
-      status: pending
+      status: passing (2026-11-29, phone-android and phone-ios profiles at 570e750db4; the offline reload is checked on Chromium only, see the spec's comment on WebKit)
     - test_name: phn_m1_permissions_policy
       description: The hub's responses allow the microphone for self only; a cross-origin iframe cannot obtain it
-      status: pending
+      status: passing (2026-11-29, phone-android and phone-ios profiles, against an =ah= built at 570e750db4)
 
 ** PHN-M2: Web Push on the phone
    :PROPERTIES:
