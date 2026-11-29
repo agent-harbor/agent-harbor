@@ -16662,8 +16662,24 @@ pub async fn get_session_events_history(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<EventHistoryQuery>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> ServerResult<Json<serde_json::Value>> {
-    require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
+    match require_tenant_session_row(&state, &tenant_ctx, &session_id).await {
+        Ok(()) => {}
+        // FES-AREQ9 (the daemon federation issue, item 7): on the daemon, a
+        // session of one of its connected servers has its recordings on that
+        // server; its history page is that server's own, relayed.
+        Err(ServerError::SessionNotFound(missing)) => {
+            if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
+                let page = upstream
+                    .session_history_page(&entry.server, &entry.session_id, raw_query.as_deref())
+                    .await?;
+                return Ok(Json(page));
+            }
+            return Err(ServerError::SessionNotFound(missing));
+        }
+        Err(error) => return Err(error),
+    }
     let limit = query.limit.min(200);
 
     let all_events = load_session_events(&state, &session_id).await;

@@ -125,6 +125,9 @@
     - Fix: on the daemon, =/events/history= of a fleet session is the
       server's own, read over the daemon's connection, as
       =GET /api/v1/sessions/{id}= already is.
+      Done (FES-M2 driver, 2026-11-29): =FleetUpstream::session_history_page=
+      relays the server's page with the caller's query, checked in
+      =crates/ah-rest-server/tests/fleet_lifecycle_relay.rs=.
     - Fix: its =/events= replays the server's stream while a local surface
       follows it, the session raised to its full stream (the elevation the
       terminal panel already uses), instead of index-only status frames.

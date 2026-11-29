@@ -150,6 +150,35 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// `server`'s own `GET /api/v1/sessions/{id}/events/history?{query}`
+    /// answer, over the pooled connection, as it is: the daemon relays a
+    /// fleet session's history page. A session id with characters a path
+    /// segment would need escaped is refused as unknown (the index never
+    /// holds one), so the relayed path is always the one intended.
+    pub async fn fleet_session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        if session_id.is_empty()
+            || !session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(FleetUpstreamError::UnknownServer(server.to_string()));
+        }
+        let client = self.fleet_client(server)?;
+        let path = match query.filter(|query| !query.is_empty()) {
+            Some(query) => format!("/api/v1/sessions/{session_id}/events/history?{query}"),
+            None => format!("/api/v1/sessions/{session_id}/events/history"),
+        };
+        client
+            .get_json::<serde_json::Value>(&path)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// Claim `item_id` on `server` for `claimant` (its
     /// `POST /api/v1/inbox/items/{itemId}/claim`): the claim is taken on the
     /// server that owns the item.

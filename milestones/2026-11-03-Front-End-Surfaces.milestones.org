@@ -288,7 +288,7 @@
       vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
     - test_name: test_daemon_lifecycle_feed_carries_its_federated_fleet
       file: crates/ah-rest-server/tests/fleet_lifecycle_relay.rs
-      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label.
+      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query.
       status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
       vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
       negative_control: An id no server holds is still answered 404.

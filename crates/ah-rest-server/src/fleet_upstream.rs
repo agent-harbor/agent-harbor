@@ -265,6 +265,21 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// `server`'s own answer to `GET /api/v1/sessions/{id}/events/history`
+    /// with the caller's `query` (`limit`, `before`, `view`, `redact`, as
+    /// sent), relayed as it is: the daemon's `/events/history` of a fleet
+    /// session, whose recordings are on its server (FES-AREQ9; the daemon
+    /// federation issue, item 7).
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (session_id, query);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
     /// Claim `server`'s inbox item `item_id` for `claimant` (its
     /// `POST /api/v1/inbox/items/{itemId}/claim`): a scheduler claims another
     /// server's item on that server ("The claim is taken on the owning

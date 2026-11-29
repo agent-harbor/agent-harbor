@@ -86,6 +86,8 @@ struct OneHub {
     changes: Mutex<Option<mpsc::UnboundedReceiver<FleetSessionChange>>>,
     /// Every `(server, session)` the daemon asked the hub for.
     asked: Mutex<Vec<(String, String)>>,
+    /// Every `(session, query)` the daemon asked the hub's history for.
+    history_asked: Mutex<Vec<(String, Option<String>)>>,
 }
 
 fn row(session_id: &str, status: SessionStatus, origin: OriginFrontEnd) -> FleetSession {
@@ -147,6 +149,29 @@ impl FleetUpstream for OneHub {
         let mut session = session_from_fleet(&entry);
         session.task.labels.clear();
         Ok(session)
+    }
+
+    /// The hub's own history page of a session, marked so the test can see
+    /// it was relayed unchanged.
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        self.history_asked
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), query.map(str::to_string)));
+        if server != "hub" {
+            return Err(FleetUpstreamError::UnknownServer(server.to_string()));
+        }
+        Ok(serde_json::json!({
+            "events": [{"type": "log", "level": "info", "message": "from the hub", "timestamp": 1}],
+            "has_more": false,
+            "oldest_timestamp": 1,
+            "total_count": 1,
+        }))
     }
 
     fn session_changes(&self) -> BoxStream<'static, FleetSessionChange> {
@@ -231,6 +256,7 @@ async fn test_daemon_lifecycle_feed_carries_its_federated_fleet() {
         )]),
         changes: Mutex::new(Some(receive)),
         asked: Mutex::new(Vec::new()),
+        history_asked: Mutex::new(Vec::new()),
     });
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -262,6 +288,29 @@ async fn test_daemon_lifecycle_feed_carries_its_federated_fleet() {
     let relay = spawn_fleet_lifecycle_relay(store, hub.clone()).expect("relay");
     let mut feed = feed_from_the_start(&base).await;
     let mut seen = vec![next_change(&mut feed, &mut log).await];
+
+    // Item 7 of the daemon federation issue: a fleet session's history is its
+    // server's, relayed unchanged with the caller's query; before, the daemon
+    // answered 404.
+    let history = reqwest::get(format!(
+        "{base}/api/v1/sessions/s-tui/events/history?limit=5"
+    ))
+    .await
+    .expect("history");
+    let history_status = history.status().as_u16();
+    let history_body: serde_json::Value = history.json().await.unwrap_or_default();
+    log.record(format!("history: {history_status} {history_body}"));
+    assert_eq!(
+        history_status, 200,
+        "a fleet session's history is not relayed: {history_body}"
+    );
+    assert_eq!(history_body["events"][0]["message"], "from the hub");
+    assert_eq!(history_body["total_count"], 1);
+    assert_eq!(
+        hub.history_asked.lock().unwrap().clone(),
+        vec![("s-tui".to_string(), Some("limit=5".to_string()))],
+        "the hub was not asked for the session's page with the caller's query"
+    );
     let indexed = reqwest::get(format!("{base}/api/v1/sessions/s-tui")).await.expect("get");
     let indexed_status = indexed.status().as_u16();
     log.record(format!(
