@@ -96,6 +96,14 @@ pub struct OutputGuardConfig {
     /// Default: 64 MiB.
     #[serde(default = "default_max_redirect_file_bytes")]
     pub max_redirect_file_bytes: usize,
+
+    /// Most bytes one process's generated logs keep on disk together. Starting
+    /// a log removes the process's own oldest finished logs until they fit
+    /// ([`retention::trim_own_logs`]), so a long-lived session cannot fill a
+    /// shared `/tmp` one capped log at a time.
+    /// Default: 256 MiB.
+    #[serde(default = "default_max_redirect_bytes_per_writer")]
+    pub max_redirect_bytes_per_writer: usize,
 }
 
 /// Where generated redirect logs go unless [`OutputGuardConfig::redirect_dir`]
@@ -104,6 +112,10 @@ pub const DEFAULT_REDIRECT_DIR: &str = "/tmp";
 
 fn default_max_redirect_file_bytes() -> usize {
     64 * 1024 * 1024
+}
+
+fn default_max_redirect_bytes_per_writer() -> usize {
+    256 * 1024 * 1024
 }
 
 impl Default for OutputGuardConfig {
@@ -117,6 +129,7 @@ impl Default for OutputGuardConfig {
             redirect_path: None,
             redirect_dir: None,
             max_redirect_file_bytes: default_max_redirect_file_bytes(),
+            max_redirect_bytes_per_writer: default_max_redirect_bytes_per_writer(),
         }
     }
 }
@@ -177,6 +190,13 @@ impl OutputGuardConfig {
         self
     }
 
+    /// Sets the most bytes one process's generated logs keep on disk together.
+    #[must_use]
+    pub fn with_max_redirect_bytes_per_writer(mut self, max_bytes: usize) -> Self {
+        self.max_redirect_bytes_per_writer = max_bytes;
+        self
+    }
+
     /// Creates a configuration optimized for small outputs.
     ///
     /// Lower limits for testing or constrained environments.
@@ -191,6 +211,7 @@ impl OutputGuardConfig {
             redirect_path: None,
             redirect_dir: None,
             max_redirect_file_bytes: default_max_redirect_file_bytes(),
+            max_redirect_bytes_per_writer: default_max_redirect_bytes_per_writer(),
         }
     }
 
@@ -208,6 +229,7 @@ impl OutputGuardConfig {
             redirect_path: None,
             redirect_dir: None,
             max_redirect_file_bytes: default_max_redirect_file_bytes(),
+            max_redirect_bytes_per_writer: default_max_redirect_bytes_per_writer(),
         }
     }
 }
@@ -511,15 +533,22 @@ impl OutputGuard {
             Some(path) => (FileRedirect::create_capped(path, max_bytes)?, path.clone()),
             None => {
                 // A generated log is this process's to clean up: sweep the
-                // dead writers' logs first, and remove this one at exit.
+                // dead writers' logs, make room within this process's budget,
+                // and remove the new log at exit.
                 let dir = self
                     .config
                     .redirect_dir
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_REDIRECT_DIR));
                 retention::sweep_dead_writer_logs(&dir, SystemTime::now());
+                retention::trim_own_logs(
+                    &dir,
+                    u64::try_from(self.config.max_redirect_bytes_per_writer).unwrap_or(u64::MAX),
+                    u64::try_from(max_bytes).unwrap_or(u64::MAX),
+                );
                 let path = generate_temp_path(&dir);
-                let redirect = FileRedirect::create_capped(&path, max_bytes)?;
+                let mut redirect = FileRedirect::create_capped(&path, max_bytes)?;
+                redirect.mark_active();
                 retention::remove_at_exit(path.clone());
                 (redirect, path)
             }
@@ -1194,6 +1223,63 @@ mod retention_tests {
             on_disk <= CAP as u64,
             "{on_disk} bytes on disk for a {CAP}-byte cap"
         );
+    }
+
+    /// arch's tmpfs `/tmp`: one long-lived session held 52 logs, 2.5 GB.
+    #[test]
+    fn a_long_lived_writer_keeps_its_logs_within_its_budget() {
+        const BUDGET: usize = 4 * CAP;
+        let dir = TempDir::new().unwrap();
+        for _ in 0..12 {
+            let mut guard = OutputGuard::new(
+                OutputGuardConfig::small()
+                    .with_redirect_dir(dir.path().to_path_buf())
+                    .with_max_redirect_file_bytes(CAP)
+                    .with_max_redirect_bytes_per_writer(BUDGET),
+            );
+            flood(&mut guard, 4 * CAP);
+            let _ = guard.finish();
+            // Distinct creation times, so the oldest log is well defined.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let logs = logs_in(dir.path());
+        let on_disk: u64 = logs.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+        assert!(
+            on_disk <= BUDGET as u64,
+            "{on_disk} bytes in {} files",
+            logs.len()
+        );
+        assert!(logs.len() >= 2, "the newest logs stay: {logs:?}");
+    }
+
+    #[test]
+    fn the_budget_spares_a_log_another_command_is_still_writing() {
+        let dir = TempDir::new().unwrap();
+        let config = OutputGuardConfig::small()
+            .with_redirect_dir(dir.path().to_path_buf())
+            .with_max_redirect_file_bytes(CAP)
+            .with_max_redirect_bytes_per_writer(2 * CAP);
+        let mut long_running = OutputGuard::new(config.clone());
+        // Past the redirect threshold (10 KiB), short of a rotation, so the
+        // log is one file.
+        flood(&mut long_running, CAP / 4);
+        let still_written = logs_in(dir.path());
+        assert_eq!(still_written.len(), 1);
+
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(2));
+            let mut guard = OutputGuard::new(config.clone());
+            flood(&mut guard, 2 * CAP);
+            let _ = guard.finish();
+        }
+
+        assert!(
+            still_written[0].exists(),
+            "a log still being written was trimmed"
+        );
+        flood(&mut long_running, CAP);
+        assert!(long_running.finish().truncated);
     }
 
     #[test]

@@ -36,6 +36,12 @@ mod multiplexer_navigation;
 #[path = "../ah-config-types/src/status_bar_gutter.rs"]
 mod status_bar_gutter;
 
+// `[workspace-tools]` is included from its one declaration too, so the
+// checked-in schema is generated from the runtime type (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/workspace_tools.rs"]
+mod workspace_tools;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -86,6 +92,10 @@ mod schema {
         pub terminal_multiplexer: Option<String>,
         pub editor: Option<String>,
         pub service_base_url: Option<String>,
+        /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
+        /// the terminal workspace tool's command when `workspace-tools.terminal`
+        /// is unset; an explicit `workspace-tools.terminal` wins.
+        pub tui_user_shell: Option<String>,
     }
 
     /// Minimal repo section for schema generation
@@ -1065,6 +1075,104 @@ mod schema {
         pub from_links: Option<IntentsFromLinks>,
     }
 
+    /// Minimal VCS activity metrics section for schema generation (mirrors
+    /// `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`,
+    /// field for field and with the same descriptions). Every key is
+    /// security-critical (`TrustedScopesOnly`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityMetrics {
+        /// Count every author's commits and lines from the repository state
+        /// fetcher's mirrors at all, the local `ah vcs-activity` report included
+        /// (default false).
+        pub enabled: Option<bool>,
+        /// Repositories counted, as globs over their canonical form
+        /// (github.com/org/*; `*` stays within one path component, `**` crosses
+        /// them); default ["**"].
+        pub include_repos: Option<Vec<String>>,
+        /// Repositories never counted, as globs over their canonical form
+        /// (default none).
+        pub exclude_repos: Option<Vec<String>>,
+        /// The most commits a pass reads (diffs), 1 to 100000 (default 2000); the
+        /// rest wait for the next pass and are reported as backlog.
+        #[schemars(range(min = 1, max = 100000))]
+        pub max_commits_per_pass: Option<u32>,
+        /// The least time between two passes, at least 10s (default 5m).
+        pub min_pass_interval: Option<String>,
+        /// The surfaces the series are exported to: "otlp", the daemon's OTLP
+        /// exporter of [telemetry.otel] ("prometheus" is accepted once the
+        /// daemon's Prometheus surface exists); default none, so nothing leaves
+        /// the machine.
+        pub export: Option<Vec<VcsActivityExportSurface>>,
+        /// How often every exported series is recorded again, unchanged, so a
+        /// Prometheus backend keeps it fresh: at least 5s and below 5m (default
+        /// 60s).
+        pub refresh_interval: Option<String>,
+        /// The most per-author series exported (default 20000); past it whole
+        /// (repository, author) pairs are dropped, least active first, and
+        /// counted in ah_vcs_activity_series_dropped.
+        #[schemars(range(min = 1))]
+        pub max_series: Option<u32>,
+        /// The author label of an author no registry entry names: "email" (the
+        /// normalized email, the default), "other" (the one label _unresolved)
+        /// or "drop" (not exported).
+        pub unresolved_authors: Option<VcsActivityUnresolvedAuthors>,
+        /// Author labels exported, as globs (`*` matches any characters);
+        /// default ["*"].
+        pub include_authors: Option<Vec<String>>,
+        /// Author labels never exported, as globs (default none); their changes
+        /// are still deduplicated against.
+        pub exclude_authors: Option<Vec<String>>,
+        /// The authors of the registry's configuration source, by author key
+        /// (`[vcs-activity-metrics.authors.<key>]`): each with its display name,
+        /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
+        /// wins every conflict with the other sources.
+        pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct VcsActivityAuthorConfig {
+        /// The author's name for display (`ah vcs-activity authors list`); never
+        /// exported.
+        pub display_name: Option<String>,
+        /// The author's commit email addresses (matched trimmed and without
+        /// regard to case, after the repository's .mailmap).
+        pub emails: Option<Vec<String>>,
+        /// The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a
+        /// 16-hex key id, with or without 0x and spaces.
+        pub openpgp_keys: Option<Vec<String>>,
+        /// The author's SSH signing keys, as SHA256: fingerprints (what
+        /// `ssh-keygen -l` prints).
+        pub ssh_keys: Option<Vec<String>>,
+        /// The author's forge accounts: "github:<numeric id>", "gitlab:<numeric
+        /// id>" (gitlab.com) or "gitlab:<host>:<numeric id>".
+        pub forge_accounts: Option<Vec<String>>,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityExportSurface {
+        /// The daemon's OTLP exporter (`[telemetry.otel]`).
+        Otlp,
+        /// The daemon's Prometheus surface; refused until it exists (VAM-M5).
+        Prometheus,
+    }
+
+    /// Mirrors `ah_config_types::vcs_activity_metrics::UnresolvedAuthors`.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    pub enum VcsActivityUnresolvedAuthors {
+        /// The normalized email (`_invalid` for one outside RFC 5322 `atext`).
+        Email,
+        /// The one label `_unresolved`.
+        Other,
+        /// Not exported (still deduplicated against).
+        Drop,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -1102,6 +1210,10 @@ mod schema {
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         pub tui: Option<TuiSection>,
+        // Mirrors `SchemaRoot::workspace_tools` (attributes included).
+        #[serde(default, rename = "workspace-tools")]
+        #[schemars(with = "super::workspace_tools::WorkspaceToolsConfig")]
+        pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
@@ -1123,6 +1235,8 @@ mod schema {
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
         pub badges: Option<Badges>,
+        #[serde(rename = "vcs-activity-metrics")]
+        pub vcs_activity_metrics: Option<VcsActivityMetrics>,
         pub intents: Option<Intents>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
@@ -1196,6 +1310,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

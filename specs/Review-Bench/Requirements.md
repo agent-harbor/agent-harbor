@@ -235,8 +235,8 @@ snapshot was published.
 ## RVB-AREQ18: Production reviews record judgments from the fleet's move to Agent Harbor
 
 Production reviews start producing finding records and judgments soon after
-the operator's fleet moves to Agent Harbor, which happens when the
-`ai --ah-lite` launcher becomes the default. Nothing in the measurement path
+the operator's fleet moves to Agent Harbor, which happens when launching
+agents through `ah <agent>` becomes the fleet's default. Nothing in the measurement path
 waits for a later phase of this initiative to be built first. Rationale: the
 operator wants the measurement to collect evidence from the reviews that the
 move makes routine, and every review not recorded is evidence lost. Observed:

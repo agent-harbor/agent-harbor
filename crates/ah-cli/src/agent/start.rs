@@ -1011,6 +1011,26 @@ pub(crate) async fn proxy_note_for_launch(
     })
 }
 
+/// Whether the notification hook `hook` describes is one the adapter installs:
+/// the agent's reported version is inside the hook contract's verified range
+/// (`NotificationCapability::verified_hook`). A hook launch is configured for
+/// every Codex and Gemini CLI launch; the adapter installs it only then.
+pub(crate) fn notification_hook_is_verified(
+    agent: AgentSoftware,
+    hook: &ah_agents::notification_capability::NotificationHookLaunch,
+) -> bool {
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    ah_agents::notification_capability::notification_capability_for_key(
+        &key,
+        hook.agent_version.as_deref(),
+    )
+    .verified_hook()
+    .is_some()
+}
+
 /// The TUI-injection decision for this launch (Agent Notification Channel M6,
 /// `inject-next-turn` / `inject-mid-turn`; `specs/Agent-Notification-Channel.md`
 /// § "TUI injection"), which `ah agent start` hands the recorder that owns the
@@ -3115,17 +3135,15 @@ async fn mint_limit_ingest_capability(
     session_id: String,
     account: String,
     bind_to_connection: bool,
-) -> Option<(
-    ah_server::rpc::client::SessionIngestCapability,
-    Option<LimitIngestLeaseConnection>,
-)> {
+) -> LimitIngestMint {
+    use ah_server::rpc::client::MintFailure;
     let mint = async {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
-            .map_err(|error| format!("{error:#}"))?;
+            .map_err(|error| MintFailure::Unavailable(format!("{error:#}")))?;
         let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
-            .map_err(|error| format!("{error:#}"))?;
-        let capability = ah_server::rpc::client::request_session_capability_on_stream(
+            .map_err(|error| MintFailure::Unavailable(format!("{error:#}")))?;
+        let capability = ah_server::rpc::client::request_session_capability_typed(
             &mut stream,
             &session_id,
             std::slice::from_ref(&account),
@@ -3135,28 +3153,48 @@ async fn mint_limit_ingest_capability(
         let lease = bind_to_connection.then(|| {
             LimitIngestLeaseConnection(std::sync::Arc::new(std::sync::Mutex::new(stream)))
         });
-        Ok::<_, String>((capability, lease))
+        Ok::<_, MintFailure>((capability, lease))
     };
     match tokio::time::timeout(LIMIT_INGEST_MINT_TIMEOUT, mint).await {
-        Ok(Ok(minted)) => Some(minted),
-        Ok(Err(reason)) => {
+        Ok(Ok((capability, lease))) => LimitIngestMint::Minted(capability, lease),
+        Ok(Err(MintFailure::Unavailable(reason))) => {
             tracing::debug!(
                 %account,
                 %reason,
-                "account limits: the daemon gave no limit-ingest capability, so the sandboxed \
-                 capture wrapper records no limits"
+                "account limits: the daemon was not reached for a limit-ingest capability"
             );
-            None
+            LimitIngestMint::NotReached
+        }
+        Ok(Err(MintFailure::Refused(reason))) => {
+            tracing::debug!(
+                %account,
+                %reason,
+                "account limits: the daemon refused a limit-ingest capability"
+            );
+            LimitIngestMint::Refused
         }
         Err(_) => {
             tracing::debug!(
                 %account,
-                "account limits: the daemon did not answer in time, so the sandboxed capture \
-                 wrapper records no limits"
+                "account limits: the daemon did not answer in time for a limit-ingest capability"
             );
-            None
+            LimitIngestMint::NotReached
         }
     }
+}
+
+/// How the daemon answered a request for a limit-ingest capability
+/// ([`mint_limit_ingest_capability`]): it minted one, it was not reached (none
+/// runs, or it did not answer in time), or it answered and refused. A launch on
+/// the host writes the database itself only in the second case (RA-M1b S4a: a
+/// refusal is not a daemon to go around).
+enum LimitIngestMint {
+    Minted(
+        ah_server::rpc::client::SessionIngestCapability,
+        Option<LimitIngestLeaseConnection>,
+    ),
+    NotReached,
+    Refused,
 }
 
 /// The ingest coordinates a sandboxed capture wrapper gets on Linux
@@ -4302,6 +4340,14 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The session prompt's notification section (ANC-AREQ4;
+    /// [`super::notification_prompt`]) when it could not be delivered at
+    /// launch because the launch had no initial turn: it rides the first
+    /// follow-up with the rest of the system text
+    /// ([`Self::role_preamble_for_first_follow_up`]). Set by `run`, not a flag.
+    #[arg(skip)]
+    pub notification_section_follow_up: Option<String>,
+
     /// The session row this launch registered for itself and must settle when
     /// its agent exits: under a bare recorder that reports to the local daemon,
     /// an unrecorded launch registers the row with its level
@@ -4468,16 +4514,15 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     // (so its priority is stored); true of this hop only, never of a launch
     // the agent makes of its own.
     crate::session_priority::LAUNCH_SESSION_REGISTERED_ENV,
-    // The command supervisor that started this launch, named to it on macOS
-    // so that a stop the supervisor sent the whole tree is not forwarded to
-    // the agent a second time (`ah_proc_contain::walk::tree_signal_sender`).
-    // Read once, at this scrub, and kept for the launch's own stop-signal
-    // handling and its capture wrapper (`launch_tree_signal_sender`); true of
-    // this hop only — an agent's own launches run under no
-    // such supervisor, and one that inherited the pid would read that
-    // process's every `kill(2)` as tree-wide and swallow it. Spelled out
-    // because the constant's module is Unix-only; a test pins the two.
-    "AH_TREE_SIGNAL_SENDER",
+    // The record of the tree-wide stops of the command supervisor that
+    // started this launch, named to it on macOS so that a stop the supervisor
+    // sent the whole tree is not forwarded to the agent a second time
+    // (`ah_proc_contain::tree_stops`). Read once, at this scrub, and kept for
+    // the launch's own stop-signal handling and its capture wrapper
+    // (`launch_tree_stop_record`); true of this hop only — an agent's own
+    // launches run under no such supervisor. Spelled out because the
+    // constant's module is Unix-only; a test pins the two.
+    "AH_TREE_STOP_RECORD",
     // Consumed by the re-run they were meant for; never the agent's.
     RERUN_PREPARED_WORKSPACE_ENV,
     // SDS7: the daemon's data-source grant for this launch, read before the
@@ -4530,7 +4575,7 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
 fn scrub_internal_env_vars() {
     // Read before it goes: the launch still needs it after the scrub.
     #[cfg(unix)]
-    let _ = launch_tree_signal_sender();
+    let _ = launch_tree_stop_record();
     crate::agent_launchers::withhold_shield_values_from_the_environment();
     crate::telemetry::withhold_vendor_credentials_from_the_environment();
     for var in INTERNAL_ENV_VARS {
@@ -4555,36 +4600,37 @@ fn scrub_internal_env_vars_after<T>(resolve: impl FnOnce() -> T) -> T {
     resolved
 }
 
-/// The command supervisor this launch runs under, as it named itself in
-/// `AH_TREE_SIGNAL_SENDER` (macOS; `ah_proc_contain::walk::tree_signal_sender`),
-/// read once: [`scrub_internal_env_vars`] takes the variable out of this
-/// process's environment, and the launch still needs it afterwards, to tell
-/// the supervisor's tree-wide stop from one addressed to it alone.
+/// The record of the tree-wide stops of the command supervisor this launch
+/// runs under, as it named it in `AH_TREE_STOP_RECORD` (macOS;
+/// `ah_proc_contain::tree_stops::tree_stop_record`), read once:
+/// [`scrub_internal_env_vars`] takes the variable out of this process's
+/// environment, and the launch still needs it afterwards, to tell the
+/// supervisor's tree-wide stop from one addressed to it alone.
 #[cfg(unix)]
-pub(crate) fn launch_tree_signal_sender() -> Option<libc::pid_t> {
-    static SENDER: std::sync::OnceLock<Option<libc::pid_t>> = std::sync::OnceLock::new();
-    *SENDER.get_or_init(ah_proc_contain::walk::tree_signal_sender)
+pub(crate) fn launch_tree_stop_record() -> Option<&'static std::path::Path> {
+    static RECORD: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    RECORD.get_or_init(ah_proc_contain::tree_stops::tree_stop_record).as_deref()
 }
 
-/// Name `sender`, the command supervisor this launch runs under, to the
-/// request-capture wrapper `command` starts (`llm-api-proxy
-/// raw-tls-mitm-launch`), which forwards stops to the agent as this launch
-/// forwards them to it, and must tell the supervisor's tree-wide stop apart
-/// as well (specs/LLM-Request-Capture.md, "When capture runs"). The wrapper
-/// reads the name and does not pass it to the agent. A command that is the
-/// agent itself is not given it: the agent's own launches run under no such
-/// supervisor ([`INTERNAL_ENV_VARS`]).
+/// Name `record`, the record of the tree-wide stops of the command supervisor
+/// this launch runs under, to the request-capture wrapper `command` starts
+/// (`llm-api-proxy raw-tls-mitm-launch`), which forwards stops to the agent as
+/// this launch forwards them to it, and must tell the supervisor's tree-wide
+/// stop apart as well (specs/LLM-Request-Capture.md, "When capture runs").
+/// The wrapper reads the name and does not pass it to the agent. A command
+/// that is the agent itself is not given it: the agent's own launches run
+/// under no such supervisor ([`INTERNAL_ENV_VARS`]).
 #[cfg(unix)]
-pub(crate) fn name_tree_signal_sender_to_capture_wrapper(
+pub(crate) fn name_tree_stop_record_to_capture_wrapper(
     command: &mut std::process::Command,
-    sender: Option<libc::pid_t>,
+    record: Option<&std::path::Path>,
 ) {
-    let Some(sender) = sender else {
+    let Some(record) = record else {
         return;
     };
     // The subcommand `agent_launchers` builds the wrapper with.
     if command.get_args().any(|arg| arg == "raw-tls-mitm-launch") {
-        command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+        command.env(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, record);
     }
 }
 
@@ -5841,7 +5887,7 @@ impl AgentStartArgs {
         }
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         #[cfg(unix)]
-        name_tree_signal_sender_to_capture_wrapper(cmd.as_std_mut(), launch_tree_signal_sender());
+        name_tree_stop_record_to_capture_wrapper(cmd.as_std_mut(), launch_tree_stop_record());
         // Stdin is the one stream that must NOT be blindly inherited: agents that
         // take their prompt on stdin (Claude Code / Codex in `--print` mode) have
         // a redirect to a prompt file, and an unconditional `Stdio::inherit()`
@@ -5900,11 +5946,11 @@ impl AgentStartArgs {
             Some(waited) => waited.exit_code(),
             None => {
                 let mut std_cmd = cmd.into_std();
-                let tree_sender = launch_tree_signal_sender();
+                let tree_stops = launch_tree_stop_record();
                 let status = tokio::task::spawn_blocking(move || {
                     ah_proc_contain::forward_signals::run_as_stand_in_under(
                         &mut std_cmd,
-                        tree_sender,
+                        tree_stops,
                     )
                 })
                 .await
@@ -6017,14 +6063,14 @@ impl AgentStartArgs {
         // The re-run is this launch again, under the same supervisor: it
         // reads the name and takes it out of its environment as this one did.
         #[cfg(unix)]
-        if let Some(sender) = launch_tree_signal_sender() {
-            command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+        if let Some(record) = launch_tree_stop_record() {
+            command.env(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, record);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let tree_sender = launch_tree_signal_sender();
+            let tree_stops = launch_tree_stop_record();
             let status = tokio::task::spawn_blocking(move || {
-                ah_proc_contain::forward_signals::run_as_stand_in_under(&mut command, tree_sender)
+                ah_proc_contain::forward_signals::run_as_stand_in_under(&mut command, tree_stops)
             })
             .await
             .context("the launch thread panicked")?
@@ -6878,6 +6924,12 @@ impl AgentStartArgs {
             repository = %source_path.display(),
             "running the agent launch inside the clone's path-preserving view"
         );
+        // Recorded before the agent starts (`specs/CLI/README.md` § "Session
+        // Workspace Recording"): the row the launcher registered names the
+        // source checkout and no provider, and the re-run, which only finds
+        // itself inside a branch, prepares nothing it could record.
+        self.record_bound_launch_workspace(provider, &workspace, exec_path, source_path)
+            .await;
         // The re-run sees a branch it did not prepare, and so would not know
         // the workspace exists; what it reports about it (the ACP
         // `WorkspacePrepared` event) is handed to it. Ownership is not: this
@@ -6930,6 +6982,58 @@ impl AgentStartArgs {
             }
         }
         crate::agent::launch_wait::exit_like(ended.status)
+    }
+
+    /// Record the clone this launch prepared, and bound over `source_path` for
+    /// its agent, on the session row its launcher registered for it
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"): the resolved
+    /// `provider` and working-copy mode, `source_path` as the workspace path
+    /// (where the agent sees its files, and the checkout the session's other
+    /// readers keep using once the clone is gone), and the clone's own path
+    /// and dataset as its bound clone. `ah session show` reports it as an
+    /// isolated run, and `ah session run` enters the same view of it
+    /// (`crate::session_run`).
+    ///
+    /// Only a row registered for this very launch is written: the recording
+    /// launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached launch's, or
+    /// the one this launch adopted. An inherited `AH_SESSION_ID` may name an
+    /// enclosing session, whose workspace this is not. Without such a row
+    /// (a bare `--no-record` launch) nothing is recorded.
+    async fn record_bound_launch_workspace(
+        &self,
+        provider: &str,
+        workspace: &PreparedWorkspace,
+        exec_path: &Path,
+        source_path: &Path,
+    ) {
+        let session_id = self
+            .adopted_session_row
+            .as_ref()
+            .map(|row| row.session_id.clone())
+            .or_else(crate::detach::detached_child_session_id)
+            .or_else(crate::session_priority::launch_registered_session_id);
+        let Some(session_id) = session_id else {
+            tracing::debug!(
+                clone = %exec_path.display(),
+                "no session row was registered for this launch; its workspace is not recorded"
+            );
+            return;
+        };
+        let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await else {
+            return;
+        };
+        // Empty when the provider's cleanup token names no dataset; the
+        // contract says so (`BoundClone::dataset`).
+        let dataset =
+            crate::run_sessions::clone_dataset_from_cleanup_token(&workspace.cleanup_token)
+                .unwrap_or_default();
+        runs.record_workspace(
+            provider,
+            source_path,
+            Some((exec_path, dataset.as_str())),
+            Some(workspace.working_copy.as_str()),
+        )
+        .await;
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
@@ -8679,10 +8783,69 @@ impl AgentStartArgs {
         if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
         }
-        match self.resolve_prompt_snapshot()? {
-            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent),
-            None => Ok(None),
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let preamble = match &snapshot {
+            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent)?,
+            None => None,
+        };
+        // The notification section rides with the system text it belongs
+        // after (ANC-AREQ4), when the launch had no initial turn to carry it.
+        Ok(match (&self.notification_section_follow_up, preamble) {
+            (Some(section), Some(preamble)) => {
+                Some(super::notification_prompt::insert_after_system_text(
+                    &preamble,
+                    snapshot.as_ref().map_or("", |snapshot| snapshot.system_text.as_str()),
+                    section,
+                ))
+            }
+            (Some(section), None) => Some(section.clone()),
+            (None, preamble) => preamble,
+        })
+    }
+
+    /// Deliver the session prompt's notification section for `tier`
+    /// (ANC-AREQ4; [`super::notification_prompt`]) on the channel the
+    /// session's system text travels on. A `none` session gets none.
+    ///
+    /// # Errors
+    ///
+    /// A section that cannot be loaded, and a prompt snapshot whose recorded
+    /// delivery is unknown.
+    pub(crate) fn deliver_notification_section(
+        &mut self,
+        config: &mut AgentLaunchConfig,
+        tier: ah_agents::notification_capability::NotificationTier,
+    ) -> anyhow::Result<()> {
+        use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        let Some(section) = load_section(&self.ah_lib, tier)? else {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_prompt",
+                tier = tier.as_str(),
+                "no notification reader reaches the session, so its prompt has no notification \
+                 section"
+            );
+            return Ok(());
+        };
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let delivery = deliver_section(
+            config,
+            self.agent,
+            snapshot.as_ref(),
+            self.resume_session_file.is_some(),
+            &section,
+        )?;
+        if delivery == SectionDelivery::FirstFollowUp {
+            self.notification_section_follow_up = Some(section);
         }
+        tracing::info!(
+            component = "ah-cli",
+            operation = "notification_prompt",
+            tier = tier.as_str(),
+            delivery = ?delivery,
+            "the session prompt carries the notification section of its tier"
+        );
+        Ok(())
     }
 
     /// Resolve the model string for the remote `AgentChoice`.
@@ -10231,15 +10394,36 @@ impl AgentStartArgs {
         // Hand the decision to the recorder that owns the agent's PTY now,
         // before the agent starts: the recorder accepts one decision per
         // recording, and its IPC socket is reachable from the agent.
-        if let Some(decision) = tui_inject.as_ref() {
-            send_tui_inject_decision(
-                decision,
-                std::env::var_os("AH_RECORDER_IPC_SOCKET")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from),
-            )
-            .await;
-        }
+        let tui_inject_accepted = match tui_inject.as_ref() {
+            Some(decision) => {
+                send_tui_inject_decision(
+                    decision,
+                    std::env::var_os("AH_RECORDER_IPC_SOCKET")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from),
+                )
+                .await
+            }
+            None => false,
+        };
+
+        // ANC-AREQ4: the session prompt's notification section, for the tier
+        // the readers armed above deliver at — now that every one of them is
+        // decided (the note and TUI injection can still be withheld just
+        // above) and before the agent starts.
+        let armed_readers = super::notification_prompt::ArmedReaders {
+            monitor_bootstrap: self.monitor_bootstrap.is_some(),
+            verified_hook: config
+                .notification_hook
+                .as_ref()
+                .is_some_and(|hook| notification_hook_is_verified(agent_software, hook)),
+            proxy_note: self.proxy_note.is_some(),
+            tui: tui_inject
+                .as_ref()
+                .filter(|_| tui_inject_accepted)
+                .and_then(|decision| decision.boundary),
+        };
+        self.deliver_notification_section(&mut config, armed_readers.tier())?;
 
         // Handle LLM API proxy configuration. In remote mode the flag names
         // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
@@ -12775,16 +12959,26 @@ impl AgentStartArgs {
                         projected_account,
                         self.launch_affinity.daemon_database.as_deref(),
                         |account| async {
-                            let (capability, connection) = mint_limit_ingest_capability(
+                            match mint_limit_ingest_capability(
                                 session_id,
                                 account,
                                 LIMIT_INGEST_BIND_TO_CONNECTION,
                             )
-                            .await?;
-                            if let Ok(mut slot) = lease.lock() {
-                                *slot = connection;
+                            .await
+                            {
+                                LimitIngestMint::Minted(capability, connection) => {
+                                    if let Ok(mut slot) = lease.lock() {
+                                        *slot = connection;
+                                    }
+                                    crate::agent_launchers::CapabilityAnswer::Minted(capability)
+                                }
+                                LimitIngestMint::NotReached => {
+                                    crate::agent_launchers::CapabilityAnswer::NotReached
+                                }
+                                LimitIngestMint::Refused => {
+                                    crate::agent_launchers::CapabilityAnswer::Refused
+                                }
                             }
-                            Some(capability)
                         },
                         Self::proxy_limit_device_id,
                     )
@@ -12819,12 +13013,16 @@ impl AgentStartArgs {
                         agent_software,
                         projected_account,
                         |account| async {
-                            let (capability, connection) = mint_limit_ingest_capability(
-                                session_id,
-                                account,
-                                LIMIT_INGEST_BIND_TO_CONNECTION,
-                            )
-                            .await?;
+                            let LimitIngestMint::Minted(capability, connection) =
+                                mint_limit_ingest_capability(
+                                    session_id,
+                                    account,
+                                    LIMIT_INGEST_BIND_TO_CONNECTION,
+                                )
+                                .await
+                            else {
+                                return None;
+                            };
                             if let Ok(mut slot) = lease.lock() {
                                 *slot = connection;
                             }
@@ -18294,7 +18492,13 @@ impl AgentStartArgs {
             if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
                 let bound =
                     clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
-                runs.record_workspace(&recorded_provider, &ws.exec_path, bound).await;
+                runs.record_workspace(
+                    &recorded_provider,
+                    &ws.exec_path,
+                    bound,
+                    Some(ws.working_copy.as_str()),
+                )
+                .await;
             }
         }
 
@@ -21168,7 +21372,10 @@ fn task_event_to_session_event(
                 ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
             ))
         } // Resolved in the viewing process; it has no wire form.
-        CoreSessionEvent::CostLineage { .. } => None,
+        CoreSessionEvent::CostLineage { .. }
+        // The published prevented-halts level (PHM-AREQ1) travels the other
+        // way: a host publishes it TO a view, which never re-emits it.
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -22010,6 +22217,7 @@ pub(crate) fn cli_launcher_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: None,
+        name: None,
         working_copy: (working_copy != WorkingCopyMode::Isolated)
             .then(|| working_copy.as_str().to_string()),
         fs_snapshots: (fs_snapshots != FsSnapshotsType::Auto)

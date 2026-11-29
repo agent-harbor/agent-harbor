@@ -1999,6 +1999,16 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
     assert!(direct_acp_structured_prompt_enabled(false, false));
 }
 
+/// Whether `config`'s system prompt carries the sub-session reporting
+/// fragment. Every launch has a system prompt now (the base prompt,
+/// ANC-AREQ4), so "not a sub-session" is the fragment's absence.
+fn carries_reporting_fragment(config: &AgentLaunchConfig) -> bool {
+    config
+        .system_prompt
+        .as_ref()
+        .is_some_and(|system| system.text.contains("Your final report is your deliverable"))
+}
+
 /// An empty start's role prompt is resolved for its **first follow-up**,
 /// and is stated on that turn only.
 ///
@@ -2051,11 +2061,20 @@ fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
     args.prompt = Some("work".to_string());
     assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
 
-    // And no `--role` resolves to nothing, which keeps every existing
-    // launch unchanged.
+    // And no `--role` resolves to the base prompt alone (ANC-AREQ4), on the
+    // same route.
     args.prompt = None;
     args.role = None;
-    assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+    let base = args
+        .role_preamble_for_first_follow_up()
+        .expect("resolves")
+        .expect("a launch without --role is delivered the base prompt");
+    assert!(
+        base.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && !base.contains("Adversarial Code Reviewer"),
+        "the base prompt and no role prompt: {}",
+        &base[..base.len().min(120)]
+    );
 
     // Once, not on every turn.
     let mut pending = Some("ROLE PROMPT".to_string());
@@ -2938,9 +2957,21 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
     let args: Vec<String> =
         cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
+    // Grok has no system-prompt channel Agent Harbor delivers on, so the
+    // base prompt every launch receives (ANC-AREQ4) rides in front of the
+    // task in the headless prompt.
+    let prompt = args
+        .windows(2)
+        .find(|pair| pair[0] == "-p")
+        .map(|pair| pair[1].as_str())
+        .unwrap_or_else(|| {
+            panic!("direct Grok launcher must pass the prompt in headless mode: {args:?}")
+        });
     assert!(
-        args.windows(2).any(|pair| pair == ["-p", "hello"]),
-        "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && prompt.ends_with("\n\nhello"),
+        "direct Grok launcher must pass the base prompt, then the task, in headless mode: \
+         {args:?}"
     );
     assert!(
         args.iter().any(|arg| arg == "--no-memory"),
@@ -3008,7 +3039,24 @@ async fn sub_session_reporting_launch_contract() {
             system.text.matches("Your final report is your deliverable").count(),
             1
         );
-        assert_eq!(config.prompt.as_deref(), Some("do the task"));
+        // Claude Code carries the system text on its own channel; Codex has
+        // none Agent Harbor delivers on, so the base prompt every launch
+        // receives (ANC-AREQ4) rides in front of the task.
+        let prompt = config.prompt.as_deref().expect("the task");
+        match software {
+            AgentSoftware::Claude => assert_eq!(prompt, "do the task"),
+            _ => {
+                assert!(
+                    prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+                        && prompt.ends_with("\n\ndo the task"),
+                    "{software:?}: the base prompt, then the task: {prompt}"
+                );
+                assert_eq!(
+                    prompt.matches("Your final report is your deliverable").count(),
+                    0
+                );
+            }
+        }
         let env: BTreeMap<_, _> = config.env_vars.iter().cloned().collect();
         let artifacts = PathBuf::from(&env["AH_SESSION_ARTIFACTS_DIR"]);
         let report = PathBuf::from(&env["AH_SESSION_REPORT_FILE"]);
@@ -3082,7 +3130,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            fork.system_prompt.is_none(),
+            !carries_reporting_fragment(&fork),
             "fork must inherit its prompt unchanged"
         );
         assert!(crate::sub_session_reporting::artifacts_dir(&fork).is_none());
@@ -3183,7 +3231,7 @@ async fn sub_session_reporting_launch_contract() {
         )
         .await
         .unwrap();
-    assert!(config.system_prompt.is_none());
+    assert!(!carries_reporting_fragment(&config));
     assert!(crate::sub_session_reporting::artifacts_dir(&config).is_none());
     {
         let _context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -3246,7 +3294,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            config.system_prompt.is_none(),
+            !carries_reporting_fragment(&config),
             "recording a top-level launch cannot make it its own child"
         );
     }
@@ -8359,6 +8407,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8516,6 +8565,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -9104,12 +9154,12 @@ async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_i
     );
 }
 
-/// The command supervisor's pid a launch is named on macOS
-/// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`) is read when the launch
-/// installs its stop-signal handling and scrubbed before the agent starts: an
-/// agent, its tools, or an `ah` launch the agent makes that inherited it would
-/// read every `kill(2)` from that pid as a tree-wide stop and swallow it.
-/// Through the production scrub, with the value the supervisor exports.
+/// The record of the command supervisor's tree-wide stops a launch is named
+/// on macOS (`ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`) is read
+/// when the launch installs its stop-signal handling and scrubbed before the
+/// agent starts: a stop recorded for the launch is not the agent's, and the
+/// agent's own launches run under no such supervisor. Through the production
+/// scrub, with a value the supervisor exports.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -9117,46 +9167,49 @@ async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_i
 #[cfg(unix)]
 #[test]
 #[serial_test::serial(env)]
-fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
+fn test_the_tree_stop_record_is_scrubbed_before_the_agent_starts() {
+    const RECORD: &str = "/tmp/ah-tree-stops-test/stops";
     let _env = crate::test_env::EnvSnapshot::take();
-    let _sender = EnvVarGuard::set(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV, "4242");
+    let _record = EnvVarGuard::set(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, RECORD);
     assert_eq!(
-        ah_proc_contain::walk::tree_signal_sender(),
-        Some(4242),
-        "vacuity: the launch reads the supervisor it runs under"
+        ah_proc_contain::tree_stops::tree_stop_record().as_deref(),
+        Some(std::path::Path::new(RECORD)),
+        "vacuity: the launch reads the record of the supervisor it runs under"
     );
     scrub_internal_env_vars();
     assert_eq!(
-        std::env::var_os(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+        std::env::var_os(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV),
         None,
-        "the supervisor's pid does not reach the agent"
+        "the record's name does not reach the agent"
     );
     assert_eq!(
-        launch_tree_signal_sender(),
-        Some(4242),
+        launch_tree_stop_record(),
+        Some(std::path::Path::new(RECORD)),
         "the launch still knows it after the scrub: its stand-in and its wait read it then"
     );
 }
 
-/// The supervisor a launch runs under is named to the request-capture
-/// wrapper it starts, which forwards stops to the agent and must tell the
-/// supervisor's tree-wide stop apart too; never to the agent itself, whose
-/// own launches run under no such supervisor; and to nothing when the launch
-/// runs under none.
+/// The record of the supervisor a launch runs under is named to the
+/// request-capture wrapper it starts, which forwards stops to the agent and
+/// must tell the supervisor's tree-wide stop apart too; never to the agent
+/// itself, whose own launches run under no such supervisor; and to nothing
+/// when the launch runs under none.
 ///
 /// @tag unit
 /// @spec specs/LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs
 #[cfg(unix)]
 #[test]
-fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
+fn test_the_tree_stop_record_is_named_to_the_capture_wrapper_only() {
+    const RECORD: &str = "/tmp/ah-tree-stops-test/stops";
     let named = |command: &std::process::Command| {
         command
             .get_envs()
             .find(|(key, _)| {
-                *key == std::ffi::OsStr::new(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV)
+                *key == std::ffi::OsStr::new(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV)
             })
             .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
     };
+    let record = Some(std::path::Path::new(RECORD));
     let mut wrapper = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
     wrapper.args([
         "raw-tls-mitm-launch",
@@ -9164,21 +9217,21 @@ fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
         "--",
         "claude",
     ]);
-    name_tree_signal_sender_to_capture_wrapper(&mut wrapper, Some(4242));
+    name_tree_stop_record_to_capture_wrapper(&mut wrapper, record);
     assert_eq!(
         named(&wrapper).as_deref(),
-        Some("4242"),
+        Some(RECORD),
         "the wrapper is named it"
     );
 
     let mut agent = std::process::Command::new("claude");
     agent.args(["--print", "hi"]);
-    name_tree_signal_sender_to_capture_wrapper(&mut agent, Some(4242));
+    name_tree_stop_record_to_capture_wrapper(&mut agent, record);
     assert_eq!(named(&agent), None, "the agent is not");
 
     let mut unsupervised = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
     unsupervised.args(["raw-tls-mitm-launch", "--", "claude"]);
-    name_tree_signal_sender_to_capture_wrapper(&mut unsupervised, None);
+    name_tree_stop_record_to_capture_wrapper(&mut unsupervised, None);
     assert_eq!(
         named(&unsupervised),
         None,
@@ -12300,6 +12353,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,

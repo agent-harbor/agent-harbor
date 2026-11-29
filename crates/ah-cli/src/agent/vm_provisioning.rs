@@ -348,6 +348,7 @@ impl AgentStartArgs {
             prefix_normalization: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            notification_section_follow_up: None,
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,

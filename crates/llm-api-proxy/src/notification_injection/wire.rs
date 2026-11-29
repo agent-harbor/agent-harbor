@@ -274,30 +274,35 @@ pub struct FoldedNote {
     pub placed: bool,
 }
 
-/// [`fold_injected_notes_where`] admitting every well-formed note: the fold's
-/// mechanics, for the wire tests. No proxy path folds this way — a path folds
-/// only what its session's ledger records (`LedgerNotes::confirms`).
+/// [`fold_injected_notes_where`] admitting every note-shaped text as the note
+/// `note_id`: the fold's mechanics, for the wire tests. No proxy path folds
+/// this way — a path folds only what its session's ledger records
+/// (`LedgerNotes::fold`).
 #[cfg(test)]
-fn fold_injected_notes(wire: NoteWire, payload: &mut Value) -> Vec<FoldedNote> {
-    fold_injected_notes_where(wire, payload, &|_, _| true)
+fn fold_injected_notes(wire: NoteWire, payload: &mut Value, note_id: &str) -> Vec<FoldedNote> {
+    fold_injected_notes_where(wire, payload, &|_| Some(note_id.to_string()))
 }
 
 /// Fold the delivered notes `accept` admits out of the assistant turn each
 /// was delivered in, into the turn that follows, as [`folded_note_text`].
 /// Returns the notes folded; an empty list means the payload is untouched.
 ///
-/// `accept` admits a note as one Agent Harbor delivered: the proxy admits only
-/// the notes its session's audit ledger records (`LedgerNotes::confirms`).
-/// Note-shaped text it refuses stays in the model's turn as the model's own:
-/// moving it into the following turn under Agent Harbor's name would hand
-/// text the model was induced to write the substrate's authority.
+/// `accept` admits a note-shaped text as a note Agent Harbor delivered, naming
+/// its id: the proxy admits only the notes its session's audit ledger records
+/// with exactly that text (`LedgerNotes::fold`). Note-shaped text it refuses —
+/// harness elements the model echoed — stays in the model's turn as the
+/// model's own: moving it into the following turn under Agent Harbor's name
+/// would hand text the model was induced to write the substrate's authority.
+/// Only assistant (model) turns are searched, so an element a user turn or a
+/// tool result holds is never touched.
 ///
 /// The fold is a pure function of the request and the ledger, keyed by the
-/// note markers, so it yields the same bytes on every request of the
-/// conversation (the provider's prompt cache sees an append-only history) and
-/// it holds across a proxy restart. Removing the note restores the model's
-/// turn to what the provider produced, which also keeps a signed thinking
-/// block valid for the turn it belongs to.
+/// note's text where the proxy put it
+/// (`ah_domain_types::proxy_note::find_note`), so it yields the same bytes on
+/// every request of the conversation (the provider's prompt cache sees an
+/// append-only history) and it holds across a proxy restart. Removing the
+/// note restores the model's turn to what the provider produced, which also
+/// keeps a signed thinking block valid for the turn it belongs to.
 pub fn fold_injected_notes_where(
     wire: NoteWire,
     payload: &mut Value,
@@ -325,20 +330,6 @@ fn content_blocks(message: &mut Value) -> Option<&mut Vec<Value>> {
     content.as_array_mut()
 }
 
-/// Whether any text in `message`'s content carries a note, without changing
-/// it.
-fn anthropic_message_has_note(message: &Value, accept: NoteFilter<'_>) -> bool {
-    let has = |text: &str| !strip_notes_where(text, accept).1.is_empty();
-    match message.get("content") {
-        Some(Value::String(text)) => has(text),
-        Some(Value::Array(blocks)) => blocks.iter().any(|block| {
-            block.get("type").and_then(Value::as_str) == Some("text")
-                && block.get("text").and_then(Value::as_str).is_some_and(has)
-        }),
-        _ => false,
-    }
-}
-
 fn fold_anthropic(payload: &mut Value, accept: NoteFilter<'_>) -> Vec<FoldedNote> {
     let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
         return Vec::new();
@@ -346,15 +337,31 @@ fn fold_anthropic(payload: &mut Value, accept: NoteFilter<'_>) -> Vec<FoldedNote
     let mut folded = Vec::new();
     let mut index = 0;
     while index < messages.len() {
-        if role_of(&messages[index]) != Some("assistant")
-            || !anthropic_message_has_note(&messages[index], accept)
-        {
+        if role_of(&messages[index]) != Some("assistant") {
             index += 1;
             continue;
         }
+        // Each text is offered to `accept` once: the ledger's filter counts
+        // what it admits (`LedgerFold`), so a second look would fold a note
+        // twice or not at all.
         let mut notes: Vec<StrippedNote> = Vec::new();
-        let assistant_empty = match content_blocks(&mut messages[index]) {
-            Some(blocks) => {
+        let assistant_empty = match messages[index].get_mut("content") {
+            Some(Value::String(text)) => {
+                let (stripped, found) = strip_notes_where(text, accept);
+                notes = found;
+                let empty = stripped.is_empty();
+                if !notes.is_empty() {
+                    // As a block array, the shape the turn takes once it is
+                    // folded, as the API accepts either.
+                    messages[index]["content"] = if empty {
+                        json!([])
+                    } else {
+                        json!([{"type": "text", "text": stripped}])
+                    };
+                }
+                empty
+            }
+            Some(Value::Array(blocks)) => {
                 blocks.retain_mut(|block| {
                     if block.get("type").and_then(Value::as_str) != Some("text") {
                         return true;
@@ -375,8 +382,12 @@ fn fold_anthropic(payload: &mut Value, accept: NoteFilter<'_>) -> Vec<FoldedNote
                 });
                 blocks.is_empty()
             }
-            None => false,
+            _ => false,
         };
+        if notes.is_empty() {
+            index += 1;
+            continue;
+        }
 
         // The note goes into the next user turn, after its leading
         // tool_result blocks: the API requires tool results to come first.
@@ -697,38 +708,43 @@ fn fold_gemini(payload: &mut Value, accept: NoteFilter<'_>) -> Vec<FoldedNote> {
 }
 
 /// Whether `body` may carry a delivered note: a cheap byte test that spares
-/// parsing every request of every session. The begin marker is ASCII, so a
-/// client that escapes non-ASCII text still carries it verbatim.
+/// parsing every request of every session. It looks for the harness element's
+/// tag prefix — verbatim, or with its `<` as the `\u003c` escape a JSON
+/// encoder that escapes HTML characters writes — and for the begin marker of
+/// a note an earlier release delivered. All are ASCII, so a client that
+/// escapes non-ASCII text still carries them.
 pub fn may_carry_note(body: &[u8]) -> bool {
-    let marker = ah_domain_types::proxy_note::NOTE_BEGIN_MARKER.as_bytes();
-    body.windows(marker.len()).any(|window| window == marker)
+    let contains = |needle: &[u8]| body.windows(needle.len()).any(|window| window == needle);
+    contains(ah_domain_types::notification_notice::HARNESS_ELEMENT_PREFIX.as_bytes())
+        || contains(b"\\u003charness-")
+        || contains(b"\\u003Charness-")
+        || contains(ah_domain_types::proxy_note::EARLIER_NOTE_BEGIN_MARKER.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ah_domain_types::notification_notice::{AgentNotice, NoticeTrust};
-    use ah_domain_types::proxy_note::{FOLDED_NOTE_LEAD, NOTE_SEPARATOR, render_proxy_note};
+    use ah_domain_types::proxy_note::{
+        EARLIER_FOLDED_NOTE_LEAD, EARLIER_NOTE_BEGIN_MARKER, EARLIER_NOTE_END_MARKER,
+        NOTE_SEPARATOR, render_proxy_note,
+    };
 
     const ID: &str = "ahnote_00000000000000000000000000000001";
 
     fn note() -> String {
-        render_proxy_note(
-            ID,
-            &[AgentNotice {
-                id: 4,
-                kind: "session.finished".into(),
-                severity: "info".into(),
-                source: "executor:a".into(),
-                summary: "run finished".into(),
-                follow_up: None,
-                trust: NoticeTrust::Substrate,
-                retracted: false,
-                supersedes: None,
-                supersession: None,
-            }],
-            0,
-        )
+        render_proxy_note(&[AgentNotice {
+            id: 4,
+            kind: "session.finished".into(),
+            severity: "info".into(),
+            source: "executor:a".into(),
+            summary: "run finished".into(),
+            follow_up: None,
+            trust: NoticeTrust::Substrate,
+            retracted: false,
+            supersedes: None,
+            supersession: None,
+        }])
         .expect("note")
     }
 
@@ -875,7 +891,7 @@ mod tests {
             ]})
         };
         let mut payload = build();
-        let folded = fold_injected_notes(NoteWire::AnthropicMessages, &mut payload);
+        let folded = fold_injected_notes(NoteWire::AnthropicMessages, &mut payload, ID);
         assert_eq!(
             folded,
             vec![FoldedNote {
@@ -895,9 +911,9 @@ mod tests {
         assert_eq!(user[1]["text"], json!(folded_note_text(&note())));
         assert_eq!(user[2]["text"], "<system-reminder>r</system-reminder>");
         let mut again = build();
-        fold_injected_notes(NoteWire::AnthropicMessages, &mut again);
+        fold_injected_notes(NoteWire::AnthropicMessages, &mut again, ID);
         assert_eq!(payload, again, "the fold is deterministic");
-        assert!(fold_injected_notes(NoteWire::AnthropicMessages, &mut again).is_empty());
+        assert!(fold_injected_notes(NoteWire::AnthropicMessages, &mut again, ID).is_empty());
     }
 
     #[test]
@@ -911,7 +927,7 @@ mod tests {
              "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "sh", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "call_2", "content": "ok"}
         ]});
-        let folded = fold_injected_notes(NoteWire::OpenAiChatCompletions, &mut payload);
+        let folded = fold_injected_notes(NoteWire::OpenAiChatCompletions, &mut payload, ID);
         assert_eq!(folded.len(), 2);
         let messages = payload["messages"].as_array().expect("messages");
         let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
@@ -929,7 +945,12 @@ mod tests {
         );
         assert_eq!(messages[1]["content"], "Running it.");
         assert_eq!(messages[4]["content"], Value::Null);
-        assert!(messages[3]["content"].as_str().unwrap().starts_with(FOLDED_NOTE_LEAD));
+        assert_eq!(
+            messages[3]["content"],
+            json!(note()),
+            "the note, exactly as delivered, with nothing around it"
+        );
+        assert_eq!(messages[6]["content"], json!(note()));
     }
 
     #[test]
@@ -944,7 +965,7 @@ mod tests {
             {"role": "user", "parts": [{"functionResponse": {"name": "run_shell_command",
                                                               "response": {"output": "ok"}}}]}
         ]}});
-        let folded = fold_injected_notes(NoteWire::GeminiGenerateContent, &mut payload);
+        let folded = fold_injected_notes(NoteWire::GeminiGenerateContent, &mut payload, ID);
         assert_eq!(
             folded,
             vec![FoldedNote {
@@ -971,7 +992,7 @@ mod tests {
              "content": [{"type": "output_text", "text": note(), "annotations": []}]},
             {"type": "function_call_output", "call_id": "c1", "output": "ok"}
         ]});
-        let folded = fold_injected_notes(NoteWire::OpenAiResponses, &mut payload);
+        let folded = fold_injected_notes(NoteWire::OpenAiResponses, &mut payload, ID);
         assert_eq!(folded.len(), 1);
         let types: Vec<_> = payload["input"]
             .as_array()
@@ -995,5 +1016,57 @@ mod tests {
             ]
         );
         assert!(!serde_json::to_string(&payload).unwrap().contains(RESPONSES_NOTE_ITEM_PREFIX));
+    }
+
+    /// A request replaying a note an earlier release delivered (begin and end
+    /// markers carrying its id) is folded as that release folded it, lead
+    /// line included, so a conversation resumed across the upgrade keeps its
+    /// bytes.
+    #[test]
+    fn a_note_an_earlier_release_delivered_is_folded_with_its_lead() {
+        let earlier = format!(
+            "{EARLIER_NOTE_BEGIN_MARKER}{ID}]\nAdded to this response by Agent Harbor.\n  \
+             done\n{EARLIER_NOTE_END_MARKER}{ID}]"
+        );
+        let mut payload = json!({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": format!("Done.{NOTE_SEPARATOR}{earlier}")},
+            {"role": "user", "content": "next"}
+        ]});
+        let folded =
+            fold_injected_notes_where(NoteWire::OpenAiChatCompletions, &mut payload, &|text| {
+                (text == earlier).then(|| ID.to_string())
+            });
+        assert_eq!(
+            folded,
+            vec![FoldedNote {
+                note_id: ID.into(),
+                placed: true
+            }]
+        );
+        assert_eq!(payload["messages"][1]["content"], "Done.");
+        assert_eq!(
+            payload["messages"][2]["content"],
+            json!(format!("{EARLIER_FOLDED_NOTE_LEAD}\n{earlier}"))
+        );
+    }
+
+    /// The cheap test finds a note however the client encoded the request:
+    /// the element tag verbatim, with its `<` JSON-escaped, or an earlier
+    /// release's begin marker; and passes over a request with none.
+    #[test]
+    fn may_carry_note_sees_every_encoding_of_a_note() {
+        let element = serde_json::to_vec(&json!({"text": note()})).expect("encode");
+        assert!(may_carry_note(&element));
+        let escaped = String::from_utf8(element).expect("utf-8").replace('<', "\\u003c");
+        assert!(escaped.contains("\\u003charness-"), "{escaped}");
+        assert!(may_carry_note(escaped.as_bytes()));
+        assert!(may_carry_note(escaped.replace("u003c", "u003C").as_bytes()));
+        assert!(may_carry_note(
+            format!("{{\"text\":\"{EARLIER_NOTE_BEGIN_MARKER}{ID}]\"}}").as_bytes()
+        ));
+        assert!(!may_carry_note(
+            br#"{"messages":[{"role":"user","content":"<harness>"}]}"#
+        ));
     }
 }

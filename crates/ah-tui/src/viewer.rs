@@ -872,7 +872,11 @@ impl ReplayViewer {
             Some(KeyboardOperation::ShowContextBreakdown) => self.context.open_context_popup(),
             Some(KeyboardOperation::ShowCostBreakdown) => self.context.open_cost_popup(),
             Some(KeyboardOperation::ShowVersionPopup) => self.context.open_version_popup(),
-            // Meant for Agent Harbor, so never run as the viewer's own key.
+            // Meant for Agent Harbor, so never run as the viewer's own key:
+            // the leader again, the live recorder's other followers (`h`,
+            // `?`, `a`, `Tab` the switch, `t`, `g` and `e` the workspace
+            // tools, which a replay does not open from the keyboard) and
+            // its commands are discarded (LRK-AREQ9).
             _ => {}
         }
     }

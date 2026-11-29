@@ -1107,6 +1107,8 @@ struct ItemContext {
     /// The session's Manager role, when it is one of the Manager's own
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
     manager_role: Option<String>,
+    /// The session's `manager` block, when the read holds it.
+    manager: Option<ah_rest_api_contract::ManagerRequest>,
     /// The budget approval of a `budget_approval_required` item.
     budget: Option<ah_rest_api_contract::InboxBudgetApproval>,
 }
@@ -1531,6 +1533,16 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             });
             continue;
         }
+        // The session's `manager` block, when the read already holds it or
+        // the roster of active sessions does (kept current by the writes
+        // that keep its row current, `crate::roster::manager_of`): a polled
+        // read never queries the sessions for it (HHP-M3). A scheduler on
+        // another server reads the block from the session's own server when
+        // it evaluates the item (FM25).
+        let manager = session.manager.clone().or_else(|| {
+            let topics = state.session_store.active_sessions()?;
+            crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
+        });
         candidates.push(InboxCandidate {
             id: waiting.item_id(&session.id),
             session_id: session.id.clone(),
@@ -1552,6 +1564,7 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
                     .labels
                     .get(crate::manager_session::MANAGER_ROLE_LABEL)
                     .cloned(),
+                manager,
                 budget: None,
             },
         );
@@ -1645,6 +1658,8 @@ fn budget_item(
             .labels
             .get(crate::manager_session::MANAGER_ROLE_LABEL)
             .cloned(),
+        // A budget approval is a person's decision: no Manager reads it.
+        manager: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -1697,7 +1712,7 @@ fn summary(session: &Session) -> InboxSessionSummary {
     summary
 }
 
-fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
+pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
     match kind {
         ah_inbox::InboxItemKind::BlockedQuestion => InboxItemKind::BlockedQuestion,
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
@@ -1749,6 +1764,57 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         cache_warmth: context.cache_warmth,
         budget: context.budget,
         server: None,
+        request_id: context.request_id,
+        manager: context.manager,
+        manager_role: context.manager_role,
+    }
+}
+
+/// The selector's kind of a served item's kind.
+pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
+    match kind {
+        InboxItemKind::BlockedQuestion => ah_inbox::InboxItemKind::BlockedQuestion,
+        InboxItemKind::EndedTurn => ah_inbox::InboxItemKind::EndedTurn,
+        InboxItemKind::PermissionGate => ah_inbox::InboxItemKind::PermissionGate,
+        InboxItemKind::LoginRequest => ah_inbox::InboxItemKind::LoginRequest,
+        InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
+        InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
+        InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,
+    }
+}
+
+/// The estimate a connected server serves for a session, as the scheduler
+/// plans with it. The stake never leaves its server, so it is unknown here:
+/// a deadline of another server's session never qualifies by stake.
+fn fleet_warmth(warmth: &SessionCacheWarmth) -> ah_llm_cost::CacheWarmth {
+    use ah_llm_cost::{WarmthConfidence, WarmthSource, WarmthState};
+    use ah_rest_api_contract::{CacheWarmthConfidence, CacheWarmthSource, CacheWarmthState};
+    ah_llm_cost::CacheWarmth {
+        state: match warmth.state {
+            CacheWarmthState::Warm => WarmthState::Warm,
+            CacheWarmthState::Expiring => WarmthState::Expiring,
+            CacheWarmthState::Cold => WarmthState::Cold,
+            CacheWarmthState::Neutral => WarmthState::Neutral,
+            CacheWarmthState::Unknown => WarmthState::Unknown,
+        },
+        deadline: warmth.deadline,
+        confidence: match warmth.confidence {
+            CacheWarmthConfidence::Exact => WarmthConfidence::Exact,
+            CacheWarmthConfidence::Estimated => WarmthConfidence::Estimated,
+            CacheWarmthConfidence::Learned => WarmthConfidence::Learned,
+        },
+        surface: None,
+        ttl_secs: warmth.ttl_secs,
+        anchor: warmth.anchor,
+        prefix_tokens: warmth.prefix_tokens,
+        stake: None,
+        source: warmth.source.map(|source| match source {
+            CacheWarmthSource::Agent => WarmthSource::Agent,
+            CacheWarmthSource::Provider => WarmthSource::Provider,
+            CacheWarmthSource::Capture => WarmthSource::Capture,
+            CacheWarmthSource::Learned => WarmthSource::Learned,
+            CacheWarmthSource::Activity => WarmthSource::Activity,
+        }),
     }
 }
 
@@ -1944,6 +2010,34 @@ pub(crate) struct WaitingItem {
     /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]); `None` for any
     /// other session.
     pub manager_role: Option<String>,
+    /// The item's owning server: the catalog name of the connected server
+    /// whose inbox listed it, `None` for this server's own item
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers").
+    pub server: Option<String>,
+    /// The session's `manager` block when the read held it (a connected
+    /// server's item may serve it); `None` otherwise, and then the scheduler
+    /// reads the block from the session's server when it evaluates the item.
+    pub manager: Option<ah_rest_api_contract::ManagerRequest>,
+}
+
+impl WaitingItem {
+    /// A connected server's item, as `server` served it.
+    fn from_fleet(server: &str, item: InboxItem) -> Self {
+        Self {
+            id: item.id,
+            session_id: item.session.id,
+            kind: inbox_kind(item.kind),
+            entered_at: item.entered_at,
+            question: item.question,
+            request_id: item.request_id,
+            status: item.session.status,
+            warmth: item.cache_warmth.as_ref().map(fleet_warmth),
+            manager_role: item.manager_role,
+            server: Some(server.to_string()),
+            manager: item.manager,
+        }
+    }
 }
 
 /// The default inbox's items ([`default_inbox_scope`]), in the served order,
@@ -1973,9 +2067,129 @@ pub(crate) async fn default_inbox_items(
             status: context.status,
             warmth: item.candidate.warmth,
             manager_role: context.manager_role,
+            server: None,
+            manager: context.manager,
         })
         .collect();
     Ok((items, ranked.now))
+}
+
+/// What the evaluation scheduler reads: its own server's items and every
+/// connected server's (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+/// through the local daemon", "The scheduler reads this inbox").
+#[derive(Debug, Clone)]
+pub(crate) struct SchedulerInbox {
+    /// Each item once, its owning server named.
+    pub items: Vec<WaitingItem>,
+    /// This server's clock when its own inbox was read.
+    pub read_at: DateTime<Utc>,
+    /// The connected servers whose inbox could not be read.
+    pub degraded: Vec<String>,
+}
+
+impl SchedulerInbox {
+    /// Whether the item `item_id` of `server` (`None`: this server) has left
+    /// the inbox: its server was read and lists no item of that id. An item
+    /// of a degraded server has not left: its server's answer is unknown, so
+    /// its claim and evaluation record stand.
+    pub fn has_left(&self, item_id: &str, server: Option<&str>) -> bool {
+        if server.is_some_and(|server| self.is_degraded(server)) {
+            return false;
+        }
+        !self.items.iter().any(|item| item.id == item_id)
+    }
+
+    /// Whether `server` could not be read.
+    pub fn is_degraded(&self, server: &str) -> bool {
+        self.degraded.iter().any(|degraded| degraded == server)
+    }
+}
+
+/// The scheduler's inbox from this server's own items (`local`, read at
+/// `read_at`) and each connected server's read. A connected server's item
+/// whose session is among `local_sessions` (this server holds it itself: a
+/// direct session it registered with the hub) is left out, as is an item an
+/// earlier list gave already: this server's own items first, then the
+/// servers by name.
+pub(crate) fn scheduler_inbox(
+    local: Vec<WaitingItem>,
+    read_at: DateTime<Utc>,
+    mut fleet: Vec<(String, Result<InboxResponse, String>)>,
+    local_sessions: &std::collections::HashSet<String>,
+) -> SchedulerInbox {
+    fleet.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let mut seen: std::collections::HashSet<String> =
+        local.iter().map(|item| item.id.clone()).collect();
+    let mut items = local;
+    let mut degraded = Vec::new();
+    for (server, read) in fleet {
+        match read {
+            Ok(inbox) => {
+                for item in inbox.items {
+                    if local_sessions.contains(&item.session.id) || !seen.insert(item.id.clone()) {
+                        continue;
+                    }
+                    items.push(WaitingItem::from_fleet(&server, item));
+                }
+            }
+            Err(reason) => {
+                tracing::debug!(%server, %reason, "evaluation scheduler: a connected server's inbox could not be read");
+                degraded.push(server);
+            }
+        }
+    }
+    SchedulerInbox {
+        items,
+        read_at,
+        degraded,
+    }
+}
+
+/// The scheduler's inbox ([`scheduler_inbox`]): this server's default inbox
+/// ([`default_inbox_items`]) and, on a daemon with a fleet, every connected
+/// server's. A connected server's items are read as it serves them, whether
+/// or not this daemon's fleet index lists their sessions yet: the scheduler
+/// reads the owning server for everything it needs, and never opens the
+/// session through the index.
+pub(crate) async fn scheduler_inbox_items(state: &AppState) -> anyhow::Result<SchedulerInbox> {
+    let (local, read_at) = default_inbox_items(state).await?;
+    let fleet = match state.config.fleet_upstream.get() {
+        Some(upstream) => read_fleet_inboxes(upstream).await,
+        None => Vec::new(),
+    };
+    let local_sessions = local_sessions_among(state, &fleet).await;
+    Ok(scheduler_inbox(local, read_at, fleet, &local_sessions))
+}
+
+/// The sessions among the connected servers' items that this server holds
+/// itself, in its default scope ([`default_inbox_scope`]).
+async fn local_sessions_among(
+    state: &AppState,
+    fleet: &[(String, Result<InboxResponse, String>)],
+) -> std::collections::HashSet<String> {
+    let ids: Vec<String> = fleet
+        .iter()
+        .filter_map(|(_, read)| read.as_ref().ok())
+        .flat_map(|inbox| inbox.items.iter().map(|item| item.session.id.clone()))
+        .collect();
+    if ids.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let (org_id, allow_unscoped) = default_inbox_scope(state);
+    match state
+        .session_store
+        .existing_session_ids_for_team(&ids, &org_id, None, allow_unscoped)
+        .await
+    {
+        Ok(local) => local,
+        Err(error) => {
+            // Without the answer every item is kept: a session evaluated as
+            // the hub's copy is claimed on the hub, where its own scheduler's
+            // claim would be refused, so nothing is decided twice.
+            tracing::warn!(%error, "inbox: could not tell this server's sessions among the fleet's items");
+            std::collections::HashSet::new()
+        }
+    }
 }
 
 /// The `SessionCacheExpiring` notification for `item`.
@@ -2041,11 +2255,43 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
     let Some(upstream) = state.config.fleet_upstream.get() else {
         return local;
     };
-    let servers = upstream.servers();
-    if servers.is_empty() {
+    if upstream.servers().is_empty() {
         return local;
     }
-    let reads = servers.into_iter().map(|server| {
+    let mut reads = read_fleet_inboxes(upstream).await;
+    // A server's own sessions are not repeated from the hub: a direct
+    // session this daemon registered with the hub is listed there too, under
+    // the same item id, and is served once, as this daemon's own item.
+    let local_sessions = local_sessions_among(state, &reads).await;
+    // A server's inbox reads the server's own database, while this daemon
+    // opens a fleet session (`GET /api/v1/sessions/{id}` and every session
+    // route) through its index of the fleet's sessions, which follows the
+    // servers' lifecycle feeds. An item whose session the index does not list
+    // would open as "not found", so it is left out until the index lists it.
+    let openable = openable_fleet_sessions(state);
+    for (server, read) in &mut reads {
+        let Ok(inbox) = read else { continue };
+        inbox.items.retain(|item| !local_sessions.contains(&item.session.id));
+        let served = inbox.items.len();
+        inbox.items.retain(|item| openable.contains(&item.session.id));
+        let left_out = served - inbox.items.len();
+        if left_out > 0 {
+            tracing::debug!(
+                server = %server,
+                left_out,
+                "inbox: left out items whose session this daemon's fleet index does not list yet"
+            );
+        }
+    }
+    merge_fleet_inboxes(local, reads)
+}
+
+/// Every connected server's inbox, read side by side, each within
+/// [`FLEET_INBOX_TIMEOUT`], or the reason it could not be read.
+async fn read_fleet_inboxes(
+    upstream: std::sync::Arc<dyn crate::fleet_upstream::FleetUpstream>,
+) -> Vec<(String, Result<InboxResponse, String>)> {
+    let reads = upstream.servers().into_iter().map(|server| {
         let upstream = upstream.clone();
         async move {
             let read =
@@ -2061,27 +2307,7 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
             (server.name, result)
         }
     });
-    let mut reads = futures::future::join_all(reads).await;
-    // A server's inbox reads the server's own database, while this daemon
-    // opens a fleet session (`GET /api/v1/sessions/{id}` and every session
-    // route) through its index of the fleet's sessions, which follows the
-    // servers' lifecycle feeds. An item whose session the index does not list
-    // would open as "not found", so it is left out until the index lists it.
-    let openable = openable_fleet_sessions(state);
-    for (server, read) in &mut reads {
-        let Ok(inbox) = read else { continue };
-        let served = inbox.items.len();
-        inbox.items.retain(|item| openable.contains(&item.session.id));
-        let left_out = served - inbox.items.len();
-        if left_out > 0 {
-            tracing::debug!(
-                server = %server,
-                left_out,
-                "inbox: left out items whose session this daemon's fleet index does not list yet"
-            );
-        }
-    }
-    merge_fleet_inboxes(local, reads)
+    futures::future::join_all(reads).await
 }
 
 /// The fleet sessions this daemon's session routes resolve: the ones its

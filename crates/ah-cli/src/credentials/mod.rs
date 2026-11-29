@@ -22,6 +22,7 @@ pub mod email_login;
 pub mod endpoint_accounts;
 pub mod enroll;
 pub mod enroll_token;
+pub mod full_login;
 pub mod hub_view;
 pub mod import_browser;
 pub mod import_opencode;

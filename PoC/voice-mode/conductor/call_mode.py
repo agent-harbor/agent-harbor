@@ -45,10 +45,13 @@ import asyncio
 import inspect
 import re
 import time
+from dataclasses import dataclass
+from typing import Callable
 
 from audio_io import OUT_RATE
 from conductor import Conductor
 from screen import stt_prompt
+import talker_prompts_bg
 from talker_prompts import brief_item, talker_instructions
 
 KINDS = ("urgent", "call_request")
@@ -207,6 +210,94 @@ def so_far_text(done: list[dict], next_n: int, of: int) -> str:
             + f". Now comes item {next_n} of {of}. Mention what was decided only if the user asks.")
 
 
+# -- the call's language ------------------------------------------------------
+# The Bulgarian cascades (the operator, 2026-11-26) reply in Bulgarian: their
+# instructions and system items are talker_prompts_bg's translations, and the
+# user's Bulgarian words are matched for the same three things as the
+# English ones: an end phrase, "next", and a promise to check. English
+# phrases still count in a Bulgarian call (a user may say "bye").
+
+# "край на разговора", "затварям", "довиждане", "чао", "това е всичко", ...,
+# as a phrase of its own, like _END ("да затворя ли клона?" is a question).
+_END_BG = re.compile(
+    r"(?:^|[.!?,;]\s*|\b(?:добре|окей|ок|мерси|благодаря|хайде)\s*,?\s*)"
+    r"(?:край на (?:разговора|обаждането)|затварям|затвори(?:те)?|довиждане|дочуване|чао(?: чао)?"
+    r"|това (?:е|беше) всичко|приключваме|приключихме)"
+    r"(?:\s*(?:моля|сега|засега|благодаря|мерси))?\s*(?:[.!?,;]|$)",
+    re.IGNORECASE,
+)
+# "следващата точка", "нататък", "пропусни", "да минем на следващото", ...: only
+# the whole utterance, like _NEXT ("какво е следващото?" does not move on).
+_NEXT_BG = re.compile(
+    r"^\s*(?:(?:добре|окей|ок|хайде|така|чудесно)[,.!]?\s*)?"
+    r"(?:(?:да\s+)?(?:минем|минаваме|продължим|продължаваме)\s+(?:нататък\s+)?(?:на|към)\s+)?"
+    r"(?:следващ(?:ия|ият|ата|ото|ите)(?:\s+(?:точка|въпрос|тема|нещо))?|нататък|пропусни(?:\s+(?:го|я|това))?"
+    r"|продължаваме|да продължим|минаваме нататък)(?:\s*,?\s*моля)?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+# The talker's Bulgarian promises: "Нека проверя.", "Нека помисля.", "Ще проверя", "Един момент".
+PROMISE_BG = re.compile(r"\b(нека (?:проверя|помисля|погледна|видя)|ще (?:проверя|погледна|се върна)|един момент)\b",
+                        re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CallLanguage:
+    """What a call says and listens for in one language: the talker's instructions,
+    its system items, and the phrases matched in the user's and the talker's words."""
+
+    code: str
+    instructions: Callable[[str], str]  # the Manager's name -> the talker's session instructions
+    openings: dict  # kind -> the opening system item
+    note_template: str
+    follow_up: str
+    end: Callable[[str], bool]
+    next: Callable[[str], bool]
+    promise: re.Pattern | tuple
+    next_item: Callable[[int, int], str]
+    so_far: Callable[[list, int, int], str]
+    stt_hint: str | None = None  # appended to the identifier prompt for STT (stt_prompt)
+    stt_language: str = "en"  # the language STT is pinned to
+
+    def opening(self, kind: str) -> str:
+        if kind not in KINDS:
+            raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
+        return self.openings[kind]
+
+    def stt_prompt(self, ids) -> str | None:
+        """The STT prompt for a call with these identifiers: the identifier list
+        (screen.stt_prompt), then the language's hint, as the Bulgarian test's
+        "ids+bg" prompt (../bulgarian/fixture.group_prompts)."""
+        prompt = stt_prompt(list(ids)) if ids else None
+        if not self.stt_hint:
+            return prompt
+        return f"{prompt}. {self.stt_hint}" if prompt else self.stt_hint
+
+    def promised(self, text: str) -> bool:
+        patterns = self.promise if isinstance(self.promise, tuple) else (self.promise,)
+        return any(p.search(text) for p in patterns)
+
+
+def _bg_instructions(name: str) -> str:
+    return talker_prompts_bg.BG_TALKER_INSTRUCTIONS_WITH_BRIEF.format(
+        name=name, persona=talker_prompts_bg.BG_DECISION_CLAUSE + talker_prompts_bg.BG_PLAIN_VOICE_CLAUSE)
+
+
+ENGLISH = CallLanguage(
+    code="en", instructions=lambda name: call_talker_instructions(name),
+    openings={"urgent": _OPENING_URGENT, "call_request": _OPENING_REQUEST}, note_template=CALL_NOTE_TEMPLATE,
+    follow_up=FOLLOW_UP, end=lambda t: wants_to_end(t), next=lambda t: wants_next(t), promise=PROMISE,
+    next_item=lambda n, of: next_item_text(n, of), so_far=lambda d, n, of: so_far_text(d, n, of))
+BULGARIAN = CallLanguage(
+    code="bg", instructions=_bg_instructions,
+    openings={"urgent": talker_prompts_bg.BG_OPENING_URGENT, "call_request": talker_prompts_bg.BG_OPENING_REQUEST},
+    note_template=talker_prompts_bg.BG_CALL_NOTE_TEMPLATE, follow_up=talker_prompts_bg.BG_FOLLOW_UP,
+    end=lambda t: wants_to_end(t) or (bool(t) and _END_BG.search(t.strip()) is not None),
+    next=lambda t: wants_next(t) or (bool(t) and _NEXT_BG.match(t.strip()) is not None),
+    promise=(PROMISE_BG, PROMISE), next_item=talker_prompts_bg.bg_next_item_text,
+    so_far=talker_prompts_bg.bg_so_far_text, stt_hint=talker_prompts_bg.BG_STT_HINT, stt_language="bg")
+LANGUAGES = {"en": ENGLISH, "bg": BULGARIAN}
+
+
 LATE_SECS = 0.1  # a chunk counts as late when it comes more than this after the audio before it ran out
 
 
@@ -274,7 +365,7 @@ class CallConductor(Conductor):
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
                  max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
-                 primed=False, multi=False, opening=None, stitch=None):
+                 primed=False, multi=False, opening=None, stitch=None, language=None):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         if not summary or not summary.strip():
@@ -322,7 +413,11 @@ class CallConductor(Conductor):
         self.end_turn = None  # the turn whose words were an end phrase
         self._timers: list[asyncio.Task] = []
         self.state = None
-        self.note_template = CALL_NOTE_TEMPLATE
+        # The call's language (CallLanguage): its opening, note item, follow-up and the
+        # phrases matched in the user's and the talker's words. English unless a
+        # Bulgarian cascade was chosen (its talker_choices `language` option).
+        self.language = language or ENGLISH
+        self.note_template = self.language.note_template
         super().__init__(args, talker, stt, brain, timeline, detector, screen_sources=screen_sources)
 
     def audio_stats(self) -> dict:
@@ -330,9 +425,10 @@ class CallConductor(Conductor):
         return talker_audio_stats(self.responses)
 
     def stt_prompt(self):
-        """The STT prompt: the brief's identifiers, else the conductor's own (screen) prompt."""
-        if self.stt_ids:
-            return stt_prompt(self.stt_ids)
+        """The STT prompt: the brief's identifiers (with the call language's hint), else the
+        conductor's own (screen) prompt."""
+        if self.stt_ids or self.language.stt_hint:
+            return self.language.stt_prompt(self.stt_ids)
         return super().stt_prompt()
 
     def emit(self, event):
@@ -367,7 +463,8 @@ class CallConductor(Conductor):
         if self.stitch:
             await self.talker.inject_text(self.stitch, role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": 0})
-        await self.talker.inject_text(self.opening or opening_text(self.kind), role="system", respond=True)
+        await self.talker.inject_text(self.opening or self.language.opening(self.kind), role="system",
+                                     respond=True)
         if self.max_duration:
             self._timers.append(asyncio.create_task(self._end_after(self.max_duration, "max_duration")))
 
@@ -382,7 +479,7 @@ class CallConductor(Conductor):
         self.opening_from = time.time()
         await self.talker.inject_text(brief_item(summary), role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": self.turn_no})
-        await self.talker.inject_text(next_item_text(n, of), role="system", respond=True)
+        await self.talker.inject_text(self.language.next_item(n, of), role="system", respond=True)
 
     def _maybe_item_done(self):
         """An inbox item is done once its decision is confirmed or the user asked to
@@ -484,12 +581,12 @@ class CallConductor(Conductor):
             text = (event.get("text") or "").strip()
             if text:
                 self.emit({"type": "transcript", "role": "user", "turn": event.get("turn"), "text": text})
-            if wants_to_end(text) and self.end_turn is None:
+            if self.language.end(text) and self.end_turn is None:
                 self.end_turn = event.get("turn")
                 self._timers.append(asyncio.create_task(
                     self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
                 self._maybe_end_after_reply()
-            elif self.multi and wants_next(text) and self.next_turn is None:
+            elif self.multi and self.language.next(text) and self.next_turn is None:
                 self.next_turn = event.get("turn")
                 self._maybe_item_done()
         elif stage == "talker_response_done":
@@ -497,7 +594,7 @@ class CallConductor(Conductor):
             if text:
                 self.emit({"type": "transcript", "role": "assistant", "turn": event.get("turn"),
                            "kind": event.get("kind"), "text": text, "interrupted": bool(event.get("cut"))})
-            if event.get("kind") == "reply" and event.get("turn") and PROMISE.search(text):
+            if event.get("kind") == "reply" and event.get("turn") and self.language.promised(text):
                 self._promise(event["turn"])
         elif stage == "talker_audible_playback":
             # Per-turn latency (what the demo is for: the pace of the conversation):
@@ -552,7 +649,7 @@ class CallConductor(Conductor):
         item = {"turn": turn, "question": self.promised.get(turn, "")}
         self.open_items.append(item)
         self.emit({"type": "open", **item})
-        self._schedule_note(FOLLOW_UP, turn)
+        self._schedule_note(self.language.follow_up, turn)
         asyncio.get_running_loop().create_task(self.maybe_deliver())
 
     def _decision(self, event):

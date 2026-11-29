@@ -1,0 +1,22 @@
+#+TITLE: Extensions.md links Department SaaS Connectors' --with Selection section by an anchor that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents= 800af2ad17, =specs/Extensions.md= § Categories
+  :area: specs/Extensions.md; specs/Department-SaaS-Connectors.md
+  :END:
+
+* Observed
+
+  =specs/Extensions.md= § Categories links
+  =Department-SaaS-Connectors.md#with-selection=. The target heading is
+  "### `--with` Selection", whose generated anchor keeps the two leading
+  hyphens (=--with-selection=), so the link lands at the top of the file.
+  Found by a link check while adding the =voice-app= category.
+
+* Expected
+
+  The link resolves: either the link uses the generated anchor, or the
+  heading carries an explicit =<a id="with-selection"></a>=.

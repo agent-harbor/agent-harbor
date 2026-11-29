@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-26
   :observed_in: agent-harbor =wa3b-impl-6= (WA3b), home-pc, checkout =/home/zahary/ah/bg-packaging/agent-harbor-wa3b6-wt=, =just test-rust-package-focused sandbox-core --lib=
   :area: =crates/sandbox-core/src/tests.rs= (=test_sandbox_hides_the_daemon_endpoints_of_a_visible_state_root=)
@@ -31,3 +31,16 @@
 
   Build the fixture under a short temporary root, keeping the layout the
   test asserts on (=daemon.sock=, =acp.sock=, =run/task-manager/task-manager.sock=).
+
+* Resolution
+
+  Fixed 2026-11-26 (WA3b slice 9, =wa3b-impl-9=). The fixture stays under
+  =target/= (a =/tmp= root is hidden whole by the sandbox and would pass
+  vacuously), and every socket is bound and connected by a name relative
+  to the fixture root, on both sides of the sandbox: the test enters the
+  root before binding, and the sandboxed probe =cd=s there (and reports
+  that it did) before connecting. A relative name resolves through the same
+  mounts, so the sandbox's hiding is still what is tested. Passing on
+  home-pc in =/home/zahary/ah/bg-packaging/agent-harbor-wa3b9-wt=, whose
+  absolute =run/task-manager/task-manager.sock= is 119 bytes
+  (=just test-rust-package-focused sandbox-core --lib=).

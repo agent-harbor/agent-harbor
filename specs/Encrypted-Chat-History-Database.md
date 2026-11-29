@@ -3243,6 +3243,27 @@ made these choices; each is part of the rule:
   removes a copy that differs. The hub's snapshot unit runs it with the hub's
   `AH_HOME`, `HOME` and `AH_DAEMON_DB_PATH`, which select the same key storage
   as the hub's.
+- **The history backup command** (operator decision 2026-11-26).
+  `ah server backup-history-database`, with `--db-path` (the
+  `history.sqlite`), `--key-file` (its `chat-history.master.key`) and
+  `--output` (a new file), copies a hub's `history.sqlite` online, for
+  staging a release on a copy of production's
+  history. It reads the master key from the named file as it is (no OS store,
+  no provisioning, no change to the file) and derives the history key from it
+  as every opener does (HKDF of the master key alone, no input from
+  `daemon.sqlite`). It opens the file read-only on one connection keyed before
+  anything else runs on it, with statement logging off, proves the key opens
+  it, and runs `VACUUM INTO` there: one read transaction's snapshot, which in
+  WAL mode neither blocks the hub's writers nor is blocked by them. SQLCipher
+  writes the copy under the main database's key. The command refuses a
+  plaintext source and an existing output, and keeps the copy only if its
+  header is encrypted and it opens under the history key with the source's
+  schema; otherwise it removes it. The copy is made owner-only. Neither key is
+  printed or logged. It uses `VACUUM INTO` rather than the SQLite online
+  backup API between two keyed connections, as `backup-database` does: the
+  backup API copies pages as they are and needs the two files' cipher
+  settings and key material to match, while `VACUUM INTO` writes the copy
+  through the source connection's own codec and needs no second connection.
 - **Item 11: the access point keys first.** `ah server start` with an access
   point (`--fleet-listen`, or the ACP loop) runs the daemon's start-time keying
   before anything in it opens the file, and the unified server's own keying
@@ -3265,6 +3286,46 @@ same hook outside a sandbox drains it). `tests/sds3_daemon_db_keying.rs`:
 the real sandbox, makes these processes sandboxed: the daemon's route needs a
 network uplink the suites' static sandbox lacks, and the real sandbox's marking
 is measured in `sandbox_repository_boundary.rs`.
+
+**Built on Linux (2026-11-26, plan step 5).** One run with keying on, against
+one `daemon.sqlite`, found no opener refused; no opener had to change. `ah-cli`
+`tests/sds3_keying_end_to_end.rs`
+`the_daemon_a_direct_launch_a_sandboxed_agent_and_an_offline_command_share_one_keyed_file`,
+with the debug test hook on and keys injected:
+
+1. `ah server start` encrypts a plaintext file a previous build left and
+   serves on it.
+2. A direct `ah claude --non-interactive` launch (the stand-in agent through
+   `AH_CLAUDE_BINARY`), in the real Linux sandbox, loads the key itself,
+   registers its session in the file, serves its agent's monitor endpoint
+   from it and settles the session there.
+3. In that sandbox the agent is marked (`AH_AGENT_SANDBOX=1`), reads neither
+   key file nor the database, and has no key in its environment. Its
+   `ah agent monitor` streams a queued event through the launch's monitor
+   endpoint. Its `ah agent notification-hook`, which has neither an endpoint
+   nor a daemon route there, does nothing.
+4. Then the same two commands run through the daemon's session-queue route,
+   with a session token the daemon minted. They run as marked processes with
+   an empty injected keys directory. The hook drains its session's queue and
+   the monitor streams it.
+5. With the daemon stopped, `ah credentials status --json` (offline) loads the
+   key itself and reads a window from the file.
+
+The processes outside the sandbox each log their own key load. No sandboxed or
+marked process loads the key. The file keeps no plaintext header and no
+plaintext row. The run made two choices that are part of the rule:
+
+- **The daemon route serves only a recorded session.** The session-queue
+  route admits a live direct session's token (AQ6), but answers only for a
+  session recorded in `sessions`. A direct launch's session is recorded by the
+  launch, so its own direct session qualifies.
+- **A sandboxed direct launch has no daemon route today.** Its agent gets
+  a session token only through AQ6's browser session, which is refused for
+  every direct launch because the launch registers its session first
+  (`issues/2026-11-26-a-direct-launch-gets-no-browser-session-because-the-launch-registered-its-session-first.org`).
+  Its hooks use the launch's endpoints. The run plays the launcher's part of
+  AQ6 itself for the daemon-route half. `ah agent fs snapshot` is not run (no
+  ZFS dataset); its daemon route is the step 3 cell.
 
 The open items under this decision:
 
@@ -3310,7 +3371,8 @@ true in release builds only after these steps, each with its tests:
    (item 11). Built on Linux, 2026-11-25 (above).
 5. An end-to-end run with keying on: daemon, a direct `ah <agent>` launch,
    an offline CLI command and a sandboxed agent's hooks, against one keyed
-   file, with no opener refused.
+   file, with no opener refused. Built on Linux, 2026-11-26 (above): no
+   opener refused.
 6. The switch: `keying_enabled` returns true in release builds on Linux.
    macOS and Windows follow when SDS3's suites pass there (Outstanding
    Tasks), each a separate change. The test hook stays for debug builds.

@@ -163,6 +163,25 @@ case "$(cargo_subcommand "$@")" in
     echo ""
     exit 1
     ;;
+  nextest)
+    # nextest builds EVERY test target of a package before it applies a
+    # filter, so `cargo nextest run -p ah-cli -E '<two binaries>'` builds
+    # about 470 binaries, 54 GiB, and filled /home on fleet hosts overnight
+    # (issues/2026-11-27-the-focused-test-recipe-builds-every-test-binary-of-the-package-whatever-the-filter-selects.org).
+    # For a filtered run of a package with many test targets, the guard
+    # narrows the build to the binaries the filter names exactly, or refuses
+    # with the ways to bound it. Without python3 or the script (a partial
+    # checkout), the run goes on unchanged.
+    guard_script="$(dirname "${BASH_SOURCE[0]}")/../scripts/focused_test_targets.py"
+    if [[ -f "$guard_script" ]] && command -v python3 >/dev/null 2>&1; then
+      narrowed="$(AH_REAL_CARGO="$REAL_CARGO" python3 "$guard_script" guard "$@")"
+      case $? in
+        10) eval "set -- $narrowed" ;;
+        20) exit 1 ;;
+      esac
+    fi
+    exec "$REAL_CARGO" "$@"
+    ;;
   *)
     exec "$REAL_CARGO" "$@"
     ;;

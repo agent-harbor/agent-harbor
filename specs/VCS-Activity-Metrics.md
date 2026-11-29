@@ -1,17 +1,21 @@
 ---
 title: VCS Activity Metrics
 status: Approved
-last_updated: 2026-11-26
+last_updated: 2026-11-27
 ---
 
 # VCS Activity Metrics
 
-<!-- cspell:words promtool Pipfile pubspec Podfile openpgp gpgsig subpacket signingkey atext partialclonefilter blobless mailmap gitmailmap numstat noreply sshsig textconv linguist promisor PromQL kts mjs cjs mts cts nims nimble mli exs hrl psm tfvars jsonc mdx adoc asciidoc ipynb lockb pyi hxx ipp cxx dockerfile Containerfile pseudonymize -->
+<!-- cspell:words mergetag gpgsm promtool Pipfile pubspec Podfile openpgp gpgsig subpacket signingkey atext partialclonefilter blobless mailmap gitmailmap numstat noreply sshsig textconv linguist promisor PromQL kts mjs cjs mts cts nims nimble mli exs hrl psm tfvars jsonc mdx adoc asciidoc ipynb lockb pyi hxx ipp cxx dockerfile Containerfile pseudonymize -->
 
 > **Status:** Approved 2026-11-26 by operator, relayed by fm-mgr: the
 > operator accepted the recommendation of every open question, Q1 to Q12
 > ([§ Open Questions](#open)), and VAM-AREQ1 to VAM-AREQ9 are
-> `[status:approved]`. ☐ Planned: nothing here is implemented. The
+> `[status:approved]`. ◐ VAM-M1 (the counting engine, deduplication, file
+> types and the local `ah vcs-activity` report), VAM-M2 (OTLP export, the
+> series bound, the author label keys, the Grafana dashboard and recording
+> rules) and VAM-M3 (the author registry from local features) are
+> implemented; the forge import and the Prometheus scrape are planned. The
 > operator's answers of 2026-11-24 to four design questions are recorded in
 > [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator").
 >
@@ -58,9 +62,9 @@ message-digest deduplication reused here),
 | Component                                                       | Status | Milestone |
 | --------------------------------------------------------------- | ------ | --------- |
 | This spec and its milestone plan                                | ✓      | VAM-M0    |
-| Counting engine, deduplication, file types, `ah vcs-activity`   | ☐      | VAM-M1    |
-| OTLP export, Grafana dashboard and recording rules              | ☐      | VAM-M2    |
-| Author registry from local features (email, signing keys, etc.) | ☐      | VAM-M3    |
+| Counting engine, deduplication, file types, `ah vcs-activity`   | ✓      | VAM-M1    |
+| OTLP export, Grafana dashboard and recording rules              | ✓      | VAM-M2    |
+| Author registry from local features (email, signing keys, etc.) | ✓      | VAM-M3    |
 | Forge import of author features                                 | ☐      | VAM-M4    |
 | Prometheus scrape through the FOBS-M8 surface                   | ☐      | VAM-M5    |
 
@@ -225,7 +229,12 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
    the remotes the fetcher fetches for the user's own repositories
    ([Repository-State-Fetcher.md § Which repositories](Repository-State-Fetcher.md#which-repositories),
    sources 1 to 3). A remote present only through a consumer interest
-   (source 4) is not counted on its own. `include-repos` and `exclude-repos`
+   (source 4) is not counted on its own. As implemented (amended in VAM-M1, approval pending operator review): the
+   model does not record which source brought a remote in, so a remote is
+   counted when a checkout maps to it or when no live consumer interest
+   names it (an enrolled workspace's remote has no checkout mapping and no
+   interest); a remote with an interest and no checkout mapping is not
+   counted. `include-repos` and `exclude-repos`
    narrow the set ([§ Configuration](#configuration)). The remotes of every
    organization of the daemon are counted once, as one set keyed by
    canonical form: two organizations never share a mirror (RSF), but the
@@ -259,7 +268,9 @@ how a user picks surfaces. _Observed by:_ the same value through OTLP and
 6. **Empty commits** (no diff) are counted as commits with no lines.
 7. **Author date** is the commit's author date (`%at`). A date more than one
    day after the pass's `now` is not counted and is reported as
-   `reason="future_date"` ([§ Series](#series)).
+   `reason="future_date"` ([§ Series](#series)). A date at most one day
+   after `now` counts as `now` (amended in VAM-M1, approval pending operator review): the windows end at `now`, and the
+   day of slack is for the committing machine's clock.
 
 ### Deduplication (reusing the badges machinery)
 
@@ -306,7 +317,13 @@ badge ledger's behaviour is unchanged, which its existing tests
 date, then the smallest commit id. Its author, author date and line counts
 are the change's. Its remote (the `repo` label) is, among the family's
 remotes whose branches reach it: a remote whose default branch reaches it,
-else any; ties by the smallest canonical form. So a change merged upstream
+else any; ties by the smallest canonical form. As implemented (amended in VAM-M1, approval pending operator review):
+"reach it" is "reach any commit of the change" (a rebased copy merged
+upstream makes the upstream's default branch reach the change, though the
+representative may be the fork's original); a merge commit's remote is
+chosen by the same rule for the merge alone. The patch-id merge runs
+first; the message fold then takes each patch-id group as one row (its
+earliest member) beside the commits without a patch id. So a change merged upstream
 from a fork is counted under the upstream, and a change only on a fork under
 the fork.
 
@@ -331,7 +348,12 @@ git log --no-walk=unsorted -p -r -M --root --unified=0 --inter-hunk-context=0
         --format=<commit header> <commit ids…>
 ```
 
-(the badge detector's option set with zero context). Per file, each hunk
+(the badge detector's option set with zero context; `--no-show-signature`
+is added, so a user's `log.showSignature` cannot make the read run a
+signature program, (amended in VAM-M1, approval pending operator review)). The patch ids are read in a
+separate `git log -p` with the detector's own options, shared in code as
+`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS` so the two consumers
+cannot drift (amended in VAM-M1, approval pending operator review). Per file, each hunk
 header `@@ -a,s +c,t @@` (an omitted count is 1; GNU diff's unified format,
 <https://www.gnu.org/software/diffutils/manual/html_node/Detailed-Unified.html>,
 which Git's patch output follows, <https://git-scm.com/docs/diff-generate-patch>)
@@ -360,7 +382,12 @@ option A, 2026-11-26).
 - **Whitespace-only changes** are lines like any other.
 - **A diff over the reader's 64 MiB bound** (`MirrorReader::patch_ids`'
   bound, RSF): the commit is counted, its lines are not, and it is reported
-  as `reason="diff_too_large"`.
+  as `reason="diff_too_large"`. As implemented (amended in VAM-M1, approval pending operator review): the line read
+  goes through `MirrorReader::diff`, the bounded read `patch_ids` itself
+  uses, which fails with the new `GitFailureKind::OutputTooLarge` (so a
+  commit too large to read is told from one that could not be read); a
+  failing batch is halved until the failing commit is alone, and that
+  commit's metadata is read without its patch.
 
 ### Generated, vendored and lock files
 
@@ -386,7 +413,13 @@ Attributes are read from the commit's own tree with
 `git check-attr --source=<commit> linguist-generated linguist-vendored -- <paths>`
 (<https://git-scm.com/docs/git-check-attr>, Git 2.40 or later), so they are
 the repository's at that commit. `check-attr` is a read-only command that
-`MirrorReader` does not list today; VAM-M1 adds it.
+`MirrorReader` does not list today; VAM-M1 adds it. As implemented
+(amended in VAM-M1, approval pending operator review): `check-attr` also reads the mirror's `info/attributes` (empty)
+and the user's global `core.attributesFile`, as Git always does; the
+reader cannot pin the latter, so a user who sets `linguist-*` attributes
+globally changes their own classification. An attribute is set when
+`check-attr` prints `set` or `true`; `linguist-vendored=false` does not
+undo a vendored path component.
 
 <a id="file-types"></a>
 
@@ -397,7 +430,11 @@ code (`FILE_TYPE_MAP_VERSION = 1`, exported as
 `ah_vcs_activity_info{file_type_map="1"}`). The match order is: the three
 classes above; an exact file name; the lowercased last extension; else
 `other`. A changed map bumps the version and recounts the cached commits
-([§ Computation and cost](#cost)).
+([§ Computation and cost](#cost)). Exact names are compared without regard
+to ASCII case (amended in VAM-M1, approval pending operator review), so `Justfile` and `makefile`, which their
+tools accept, are `build` like `justfile` and `Makefile`; the vendored
+components are directory components (not the file name), as the badges'
+`**/vendor/**` pathspecs match them.
 
 | `file_type`                         | Extensions or names                                                                                                                                                                   |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -485,6 +522,38 @@ are not features of the author in this version: only the author is
 credited, and a separate `ah_vcs_coauthor_commits` gauge may come later
 ([Q7](#q7), decided 2026-11-26).
 
+As implemented (amended in VAM-M3, approval pending operator review):
+
+- **Reading the signature.** The signature is the commit object's `gpgsig`
+  header (`gpgsig-sha256` in a SHA-256 repository). It is read for a batch
+  of commits with one `git log --pretty=raw --no-show-signature` (and
+  `--no-walk=unsorted`) through `MirrorReader`, since `--pretty=raw` prints
+  the stored headers (<https://git-scm.com/docs/pretty-formats>), and not one
+  `cat-file` per commit. A `mergetag` header's embedded tag signature is the
+  tag's and is not read. `--no-show-signature` keeps a user's
+  `log.showSignature = true` from running a signature program; the patch-id
+  read's shared options (`MIRROR_PATCH_LOG_OPTIONS`) gain it too, because
+  without it that read ran `gpg` on every signed commit for such a user. An
+  X.509 (`gpgsm`) signature yields no feature.
+- **`openpgp_key`.** The value is uppercase hex. A version 6 signature's
+  Issuer Fingerprint is 64 hex; a version 3 signature carries only its key
+  id. Keys match by **key id**: the 16 hex digits a key id is, the last 16 of
+  a v4 fingerprint, the first 16 of a v6 one
+  (<https://www.rfc-editor.org/rfc/rfc9580#section-5.5.4>), so a signature
+  carrying only an issuer key id finds a registered fingerprint, and a
+  registered key id finds a signature's fingerprint. An 8-hex short key id is
+  not accepted as a feature, because it is trivially forged.
+- **`ssh_key`.** The fingerprint is `SHA256:` and the unpadded base64 of the
+  SHA-256 of the public key blob the SSH signature carries, which is what
+  `ssh-keygen -l` prints.
+- **`forge_account`.** A GitLab no-reply address gives `gitlab:<id>` on
+  gitlab.com and `gitlab:<host>:<id>` on another host, since ids of two
+  GitLab instances are unrelated. GitHub's older `<login>@users.noreply.github.com`
+  carries no id and gives no account. The accounts are read from the email
+  both before and after `.mailmap`. The login an address carries is not
+  kept. The `display` column of `vcs_author_features` is for VAM-M4's
+  logins.
+
 **`.mailmap`** is honoured as Git honours it
 (<https://git-scm.com/docs/gitmailmap>): the `.mailmap` blob of the
 repository's default-branch tip, read with `cat-file` and applied by the
@@ -505,6 +574,20 @@ registry per organization is a later spec ([Q8](#q8), decided 2026-11-26):
 - `vcs_author_features`: `(kind, value)` (primary key), `author_key`,
   `source`, `observed_at`; a feature belongs to at most one author.
 
+As implemented (amended in VAM-M3, approval pending operator review): the tables are
+migration `20261127000100_vcs_activity_authors` (SQLite and PostgreSQL). Each
+key leads with `org_id`, which holds the default tenant, as the report's does:
+the registry spans the daemon's organizations. Both tables take the
+**unserved** hosted posture of the commit cache. `vcs_author_features` also
+has a nullable `display` column for a feature's display data (a forge login).
+The tables hold only the **stored** sources, the CLI's rows (and VAM-M4's
+`forge` rows). The configuration and self sources are read from where they
+live, the host files and the user's global Git configuration, each time the
+registry is built: at every pass and in every `ah vcs-activity authors`
+command. They are never copied into the tables, so an edit there takes effect
+at once and leaves no stale row. `author_key` has no foreign key, because a
+CLI row may name a configured author.
+
 Sources, highest precedence first:
 
 1. **Configuration** (`[vcs-activity-metrics.authors.<key>]` with `emails`,
@@ -516,6 +599,36 @@ Sources, highest precedence first:
 3. **CLI**: `ah vcs-activity authors add|link|unlink`.
 4. **Forge import** (VAM-M4, below).
 
+As implemented (amended in VAM-M3, approval pending operator review):
+
+- **Configuration.** Layers merge author by author: a higher file's
+  `authors.<key>` table replaces a lower file's table of the same key whole.
+  A feature that two configured authors name is refused at validation, an
+  OpenPGP key by its key id. Accepted forms are in
+  [Configuration.md](Configuration.md) § "`[vcs-activity-metrics]` Section".
+- **Self.** The values are read with `git config --global --includes --get`
+  (`--type=path` for the key), with the fetcher's Git and environment.
+  "Unless configured otherwise" means that a self feature a configured
+  author already names stays that author's. `user.signingkey` names an SSH
+  key in one of four ways: a `key::` literal, a public key line, the
+  absolute path of a public key file, or the path of a private key whose
+  `.pub` file lies beside it. It names an OpenPGP key as a fingerprint or
+  16-hex key id. A user id (`Name <email>`) names no key without running
+  `gpg`, and a relative path names no file, so neither is a feature.
+- **CLI.** `add [<key>] [--display-name] [--email|--ssh-key|--openpgp-key|--forge-account …]`
+  declares an author and links what it names. Without a key, the key is
+  derived from the first `--email`. A key the configuration declares is
+  refused. `link <key> …` links features to a registered author. A feature
+  the configuration or the self source assigns to another author is refused,
+  because the higher source would win. One the CLI stored for another author
+  moves, and the move is printed. `unlink …` removes the CLI's rows and
+  refuses a feature only a higher source assigns, naming where to change it.
+  `list` prints the registry as a pass builds it, each feature with its
+  source. The writes open the daemon's database directly, opening and
+  migrating it as commands do when no daemon performs the write. The daemon
+  reads the stored rows at its next pass. `list` and `conflicts` open the
+  database read-only.
+
 **Resolution.** A commit's features are looked up in the order `ssh_key`,
 `openpgp_key`, `forge_account`, `email`; the first that belongs to an author
 decides. A key outranks an email because an email is free text in the
@@ -525,10 +638,24 @@ counted in `ah_vcs_activity_identity_conflicts`; `ah vcs-activity authors
 conflicts` lists them. A feature that two sources assign to different authors
 goes to the higher source.
 
+As implemented (amended in VAM-M3, approval pending operator review): the conflict
+count covers every counted commit, each change's representative and each
+merge, whether or not its author is exported. The pass's local report keeps
+the count and lists at most 1,000 of the commits (repository, commit id, the
+two authors and the features that named them). It never exports them.
+`ah vcs-activity authors conflicts` prints them, and also every feature that a
+lower source assigned to another author than a higher source did (a CLI link
+the configuration overrides).
+
 **Label value.** A registered author's label is their `author_key`: 1 to 64
 characters of `[a-z0-9._-]`, chosen by the user (configuration or CLI) or
 derived from the primary email's local part with a numeric suffix on
-collision. An unregistered author is labelled per `unresolved-authors`:
+collision. As implemented (amended in VAM-M3, approval pending operator review): a key
+is derived only when `ah vcs-activity authors add` is given no key, from its
+first `--email`. Every character outside the set becomes `-`, the result is cut
+to 64 characters, and the suffix is `-2`, `-3`, and so on. A registered
+author's key is subject to `include-authors` and `exclude-authors` like any
+label. An unregistered author is labelled per `unresolved-authors`:
 `email` (the default, the normalized email; an email with characters outside
 the RFC 5322 `atext` set, `@` and `.` is labelled `_invalid`), `other` (the
 one label `_unresolved`), or `drop` (not exported). Every label value is at
@@ -576,12 +703,16 @@ monotonic sums get `_total`). The FOBS-M8 scrape renders the same names.
 | `ah_vcs_author_commits`                       | `ah.vcs.author.commits` (`{commit}`)              | `repo`, `author`, `window`                        | Changes (non-merge) whose representative is the author's, in `repo`, authored in the window    |
 | `ah_vcs_author_lines`                         | `ah.vcs.author.lines` (`{line}`)                  | `repo`, `author`, `file_type`, `change`, `window` | Lines of those changes; `change` is `added`, `removed` or `edited`                             |
 | `ah_vcs_author_merges`                        | `ah.vcs.author.merges` (`{commit}`)               | `repo`, `author`, `window`                        | Merge commits authored in the window, deduplicated by commit id (merges have no patch id)      |
-| `ah_vcs_activity_info`                        | `ah.vcs.activity.info` (`1`)                      | `file_type_map`, `counting_rules`                 | `1`; the versions of the file-type map and of these counting rules                             |
+| `ah_vcs_activity_info`                        | `ah.vcs.activity.info` (`{info}`)                 | `file_type_map`, `counting_rules`                 | `1`; the versions of the file-type map and of these counting rules                             |
 | `ah_vcs_activity_pending_commits`             | `ah.vcs.activity.pending_commits` (`{commit}`)    | `reason` (`backlog`, `blob_unavailable`)          | Commits in the 90-day window not yet counted; non-zero means the other series are lower bounds |
 | `ah_vcs_activity_skipped_commits`             | `ah.vcs.activity.skipped_commits` (`{commit}`)    | `reason` (`diff_too_large`, `future_date`)        | Commits in the window counted without lines (`diff_too_large`) or not at all (`future_date`)   |
 | `ah_vcs_activity_identity_conflicts`          | `ah.vcs.activity.identity_conflicts` (`{commit}`) | —                                                 | Counted commits whose features named two authors                                               |
 | `ah_vcs_activity_series_dropped`              | `ah.vcs.activity.series_dropped` (`{series}`)     | —                                                 | Series not exported at the last pass because of `max-series`                                   |
 | `ah_vcs_activity_last_pass_timestamp_seconds` | `ah.vcs.activity.last_pass_timestamp` (`s`)       | —                                                 | Unix time of the last completed pass                                                           |
+
+The info gauge's unit is the annotation `{info}`, not `1` (amended in VAM-M2, approval pending operator review): a
+Prometheus backend receiving OTLP appends `_ratio` to a gauge whose unit is `1`,
+which would name it `ah_vcs_activity_info_ratio`; an annotation adds no suffix.
 
 **Label names are the same on every surface.** The attributes are named
 `repo`, `author`, `file_type`, `change` and `window`, not `ah.vcs.repo`: a
@@ -600,7 +731,14 @@ form (`host/path`, lowercase), `author` an author key or a normalized email,
 0 for that window while it has a change in the 90-day window, so every pair
 has all three windows; a pair with nothing in 90 days is retired (its series
 are exported at 0 once, then no longer). `ah_vcs_author_lines` has a series
-only for the `(file_type, change)` combinations the pair has in 90 days.
+only for the `(file_type, change)` combinations the pair has in 90 days. As
+implemented (amended in VAM-M2, approval pending operator review): every per-author series the OTLP export recorded
+before and the report no longer holds is retired this way, whatever the reason
+(nothing in 90 days, a `(file_type, change)` the pair no longer has, an author
+newly excluded, a pair dropped by `max-series`); the exporter sends the 0 and then
+forgets the series (`TelemetryEmitter::retire_metric`,
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Exporter Pipeline").
 
 **Freshness.** Every exported series is recorded again every
 `refresh-interval` (60 s) even when unchanged. The ah-otel `MetricStore`
@@ -608,7 +746,9 @@ exports only series marked changed (`take_changed`), and a Prometheus-style
 backend stops returning a series it has had no sample for in its lookback
 window (five minutes by default,
 <https://prometheus.io/docs/prometheus/latest/querying/basics/#staleness>),
-so a gauge recorded once would vanish from dashboards.
+so a gauge recorded once would vanish from dashboards. As implemented
+(amended in VAM-M2, approval pending operator review): the consumer records each pass's report at once and records the
+last report again on a `refresh-interval` timer, only while it exports.
 
 ### Cardinality
 
@@ -633,14 +773,24 @@ series, so every exported pair's totals stay whole: pairs are ranked by their
 and pairs are exported in that order while their series fit. Every machine
 computing the same pairs drops the same ones. The series not exported are
 `ah_vcs_activity_series_dropped`, and `ah vcs-activity status` names the
-dropped pairs.
+dropped pairs. As implemented (amended in VAM-M2, approval pending operator review): "while their series fit" stops
+at the first pair that does not fit, and that pair and every pair after it are
+dropped, so a smaller, less active pair never takes the place of a more active
+one; "90-day lines" and "commits" are the pair's `window="90d"` values of
+`ah_vcs_author_lines` (every file type and kind) and `ah_vcs_author_commits`;
+`max-series` counts the per-author series (commits, lines, merges), not the 8
+fixed ones. The bound, `unresolved-authors`, `include-authors` and
+`exclude-authors` apply in the pass, so the local report (`ah vcs-activity
+show`) holds exactly the series the export surfaces carry.
 
 The daemon's exporter keeps at most `max_queue_size` series
 (`MetricStore::new(settings.max_queue_size)`, `crates/ah-otel/src/pipeline.rs`,
 4096 by default), shared by every instrument of the pipeline. VAM-M2
 therefore gives this consumer its own series budget in the pipeline
 (`max-series` on top of `max_queue_size`), so its series cannot crowd out the
-daemon's own metrics or the reverse.
+daemon's own metrics or the reverse. As implemented (amended in VAM-M2, approval pending operator review): the
+budget (`ah-vcs-activity`) is `max-series` plus the 8 fixed series, and a
+retiring series counts against no limit.
 
 <a id="grafana"></a>
 
@@ -648,9 +798,12 @@ daemon's own metrics or the reverse.
 
 Each daemon exports under its own `instance` (VAM-M2 sets the OTLP resource
 attribute `service.instance.id`, which Prometheus maps to `instance`; the
-daemon's resource carries only `service.name` and
-`deployment.environment.name` today, `resource()` in
-`crates/ah-otel/src/pipeline.rs`). The same series from two machines, or from
+daemon's resource carried only `service.name` and
+`deployment.environment.name` before, `resource()` in
+`crates/ah-otel/src/pipeline.rs`). As implemented (amended in VAM-M2, approval pending operator review): the id is the
+host's device id (`ah_device_id`, per host and OS user, so one per user's
+daemon, stable across restarts; a hash that names neither the host nor the
+user), and a daemon that cannot derive it exports without one (logged). The same series from two machines, or from
 two teammates' daemons mirroring the same repository, are equal or one is a
 lower bound of the other (one mirrors fewer remotes or is behind by a
 fetch), so `max` across instances is the deduplicated value. Then `sum` over
@@ -672,7 +825,11 @@ sum by (repo) (
 ```
 
 Recording rules (shipped with the dashboard in VAM-M2, checked by
-`promtool test rules`) make every panel a lookup:
+`promtool test rules`) make every panel a lookup. As implemented
+(amended in VAM-M2, approval pending operator review): the rules, the dashboard and a guide are public documentation in
+`docs/guides/vcs-activity/` (`recording-rules.yaml`, `grafana-dashboard.json`)
+and `docs/guides/vcs-activity-metrics.md`; the rules test is
+`tests/vcs-activity/recording_rules_test.yaml`:
 
 ```yaml
 groups:
@@ -716,7 +873,21 @@ three windows, recomputed per pass; `1d` revisited after use).
 **Incremental.** Per commit, the consumer caches what it read, keyed by
 commit id and the two versions of `ah_vcs_activity_info`: author email and
 date, signing-key feature, parents count, patch-id digest, message digest,
-and lines per `(file_type, change)`. A commit is diffed once over its life in
+and lines per `(file_type, change)`. As implemented (amended in VAM-M1, approval pending operator review): the
+cache (`vcs_activity_commits`, migration `20261126001300`) also keeps the
+author name (`%an`), read only to match a `.mailmap` entry that names the
+commit's author (gitmailmap's fourth form) and never counted or exported;
+the signing-key feature waits for VAM-M3 (as implemented (amended in VAM-M3, approval pending operator review): migration
+`20261127000100` adds `signing_key_kind` and `signing_key`, and the counting
+rules version is now 2, because attribution goes through the registry; a row
+read under version 1 has no signing key and is read again). A second table,
+`vcs_activity_reports`, keeps the last pass's report (the series, backlog,
+skips and per-remote status), which `ah vcs-activity show` and `status`
+read from the daemon's database read-only, so the local report is exactly
+what the pass computed. Both tables take the **unserved** hosted posture
+(`UNSERVED_TENANT_TABLES`: the tenant floor with no serving authority),
+not the fetcher tables' background-login posture, because no hosted path
+runs the consumer. A commit is diffed once over its life in
 the cache; the cache drops a commit whose author date is older than 91 days
 or that no counted tip has reached for 7 days. Per pass:
 
@@ -739,7 +910,9 @@ first enablement, the blobs of every file changed in 90 days of every
 branch; afterwards only new commits. Lazily fetched blobs stay in the mirror
 (RSF: a blob-less mirror's repack keeps every object fetched from the
 promisor), which is disk the user pays for this feature; `ah vcs-activity
-status` reports it per mirror. A commit whose blobs cannot be read (offline,
+status` reports it per mirror (as implemented (amended in VAM-M1, approval pending operator review): the size of a
+daemon-owned mirror's object store, an upper bound of that cost; none for
+a Reprobuild pool, whose objects are Reprobuild's). A commit whose blobs cannot be read (offline,
 `auth_required`) is `reason="blob_unavailable"` and retried at the next pass.
 
 **Reprobuild pools.** A pool is read under RSF's rules 5 and 7 unchanged: the
@@ -789,6 +962,15 @@ The surface (VAM-4, decided 2026-11-26 by operator, relayed by fm-mgr, as
    would change (a redaction would merge distinct series) makes the consumer
    drop that pair and count it in `ah_vcs_activity_series_dropped`; the
    inputs are not secrets, so this is expected never to happen and is tested.
+   As implemented (amended in VAM-M2, approval pending operator review): the instruments are in `ah-vcs-activity`
+   (`export`), the crate of the counting engine, and the consumer in
+   `ah-rest-server` records through them; the check runs on the bounded report,
+   so a pair the scrubber drops frees no room for another, and its series are
+   added to the exported `ah_vcs_activity_series_dropped` (the local report,
+   which knows no shield, does not count them). The daemon hands the consumer
+   its host emitter (`DaemonTelemetry::emitter`, the recorder's shield) through
+   the server configuration; with `export = ["otlp"]` and no `[telemetry.otel]`
+   exporter on the host, nothing is exported (logged).
 2. **Prometheus** (VAM-M5, after FOBS-M8): the FOBS renderer gains these
    families when `vcs-activity-metrics.export` includes `prometheus`, served
    by the surfaces of §5.1 (`ah daemon metrics` always; the listener when
@@ -854,21 +1036,48 @@ point it elsewhere (CKS-AREQ3). Until CKS-M1 lands, the keys are read the way
 `[repository-fetcher]` is (system, managed and user files only;
 `TrustedScopesOnly`).
 
-| Key                                         | Type                                                                          | Default  | Purpose                                                                  |
-| ------------------------------------------- | ----------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------ |
-| `vcs-activity-metrics.enabled`              | bool                                                                          | `false`  | Count at all (the local report included)                                 |
-| `vcs-activity-metrics.export`               | array of `otlp` \| `prometheus`                                               | `[]`     | Surfaces the series go to; `prometheus` is accepted once FOBS-M8 lands   |
-| `vcs-activity-metrics.include-repos`        | array of globs                                                                | `["**"]` | Repositories counted (canonical form)                                    |
-| `vcs-activity-metrics.exclude-repos`        | array of globs                                                                | `[]`     | Repositories never counted                                               |
-| `vcs-activity-metrics.include-authors`      | array of globs                                                                | `["*"]`  | Author labels exported                                                   |
-| `vcs-activity-metrics.exclude-authors`      | array of globs                                                                | `[]`     | Author labels never exported                                             |
-| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop`                                                  | `email`  | Label of an author the registry does not know                            |
-| `vcs-activity-metrics.max-series`           | integer ≥ 1                                                                   | `20000`  | Series bound ([§ Cardinality](#cardinality))                             |
-| `vcs-activity-metrics.max-commits-per-pass` | integer ≥ 1                                                                   | `2000`   | Commits read per pass                                                    |
-| `vcs-activity-metrics.min-pass-interval`    | duration                                                                      | `5m`     | Least time between passes                                                |
-| `vcs-activity-metrics.refresh-interval`     | duration                                                                      | `60s`    | Re-recording interval of unchanged series (below the backend's lookback) |
-| `vcs-activity-metrics.forge-import`         | bool                                                                          | `false`  | VAM-M4's automatic import                                                |
-| `vcs-activity-metrics.authors.<key>`        | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none     | Authors declared in configuration                                        |
+| Key                                         | Type                            | Default  | Purpose                                                                  |
+| ------------------------------------------- | ------------------------------- | -------- | ------------------------------------------------------------------------ |
+| `vcs-activity-metrics.enabled`              | bool                            | `false`  | Count at all (the local report included)                                 |
+| `vcs-activity-metrics.export`               | array of `otlp` \| `prometheus` | `[]`     | Surfaces the series go to; `prometheus` is accepted once FOBS-M8 lands   |
+| `vcs-activity-metrics.include-repos`        | array of globs                  | `["**"]` | Repositories counted (canonical form)                                    |
+| `vcs-activity-metrics.exclude-repos`        | array of globs                  | `[]`     | Repositories never counted                                               |
+| `vcs-activity-metrics.include-authors`      | array of globs                  | `["*"]`  | Author labels exported                                                   |
+| `vcs-activity-metrics.exclude-authors`      | array of globs                  | `[]`     | Author labels never exported                                             |
+| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop`    | `email`  | Label of an author the registry does not know                            |
+| `vcs-activity-metrics.max-series`           | integer ≥ 1                     | `20000`  | Series bound ([§ Cardinality](#cardinality))                             |
+| `vcs-activity-metrics.max-commits-per-pass` | integer ≥ 1                     | `2000`   | Commits read per pass                                                    |
+| `vcs-activity-metrics.min-pass-interval`    | duration                        | `5m`     | Least time between passes                                                |
+| `vcs-activity-metrics.refresh-interval`     | duration                        | `60s`    | Re-recording interval of unchanged series (below the backend's lookback) |
+| `vcs-activity-metrics.forge-import`         | bool                            | `false`  | VAM-M4's automatic import                                                |
+
+As implemented in VAM-M1 (amended in VAM-M1, approval pending operator review): the section reads `enabled`,
+`include-repos`, `exclude-repos`, `max-commits-per-pass` (1 to 100000) and
+`min-pass-interval` (at least `10s`), the keys the milestone lists; the
+others arrive with the milestones that use them, and until then a file that
+sets one is refused as an unknown key rather than silently ignored. A
+malformed glob is refused, not dropped. As implemented in VAM-M2
+(amended in VAM-M2, approval pending operator review): the section also reads `export`, `refresh-interval` (at least
+`5s` and below `5m`, the backend's default lookback), `max-series` (at least
+1), `unresolved-authors`, `include-authors` and `exclude-authors`, every one
+`TrustedScopesOnly` like the rest; `export = ["prometheus"]` is refused (with
+the textfile alternative named) until VAM-M5, and a repeated surface counts
+once; the author globs match any character, `/` included (an email's local
+part may hold one), over the label after `unresolved-authors` (so under `other`
+they match `_unresolved`); `forge-import` and the `authors` tables are still
+refused as unknown keys until VAM-M4 and VAM-M3. As implemented in VAM-M3
+(amended in VAM-M3, approval pending operator review): the section also reads the `authors`
+tables, one templated `TrustedScopesOnly` key `vcs-activity-metrics.authors.*`
+read from host files only. The author's fields are `display-name`, `emails`,
+`openpgp-keys`, `ssh-keys` and `forge-accounts`, all optional; an unknown field
+is refused, and so are a malformed value, an invalid author key and a feature
+two configured authors both name. `forge-import` is still refused until
+VAM-M4. The table row the VAM-M0 text gave for the tables, below the
+paragraphs, is:
+
+| Key                                  | Type                                                                          | Default | Purpose                           |
+| ------------------------------------ | ----------------------------------------------------------------------------- | ------- | --------------------------------- |
+| `vcs-activity-metrics.authors.<key>` | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none    | Authors declared in configuration |
 
 ```toml
 [vcs-activity-metrics]
@@ -1071,27 +1280,32 @@ as the record of what was weighed.
 
 ## Implementation
 
-☐ Planned. Proposed layout:
+◐ VAM-M1, VAM-M2 and VAM-M3 implemented in this layout; the rest is planned:
 
 - `crates/ah-vcs-activity`: the counting engine (walk, families, changes,
   representatives, windows), the hunk parser, the file-type map, the
   signature and `.mailmap` parsers, the registry resolution, the instruments.
+  As implemented (amended in VAM-M3, approval pending operator review): `identity` holds the
+  signature and no-reply parsers, `registry` the sources and the resolution,
+  and `authors` the CLI source's operations, which `ah-cli` calls.
 - `ah-domain-types`: `fold_message_duplicates` generalized over a trait
   (VAM-M1); `BadgeWindow` reused as is.
 - `ah-repository-fetcher`: `check-attr` added to `MirrorReader`'s read-only
   commands (VAM-M1).
 - `ah-local-db`: the commit cache and the registry tables (SQLite and
-  PostgreSQL migrations, hosted posture like the fetcher's tables).
+  PostgreSQL migrations, hosted posture like the fetcher's tables; as
+  implemented, the unserved posture, amended in VAM-M1 for the cache and in
+  VAM-M3 for the registry, approval pending operator review; `VcsAuthorStore`).
 - `ah-rest-server`: the consumer started beside the badge detector; the
   multi-tenant refusal.
-- `ah-otel`: `service.instance.id` on the resource and a per-producer series
-  budget (VAM-M2).
+- `ah-otel`: `service.instance.id` on the resource, a per-producer series
+  budget and series retirement (VAM-M2).
 - `ah-cli`: `ah vcs-activity show|status|authors`, and the
   `[vcs-activity-metrics]` reader in `ah-config-types`.
 
 ## Key Integration Tests
 
-☐ Planned. Every test uses real Git repositories and local bare remotes
+◐ The VAM-M1, VAM-M2 and VAM-M3 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
 (`file://` and plain paths, with `insteadOf` where a test needs a canonical
 form), a real fetcher round, and no network, as the fetcher's own tests do
 ([Repository-State-Fetcher.md § Key Integration Tests](Repository-State-Fetcher.md#key-integration-tests)).
@@ -1113,11 +1327,15 @@ because the tests must run offline and must not depend on a live account.
 | `vam_generated_vendored_and_lock_files_are_classified`                 | VAM-M1    | `linguist-generated` from `.gitattributes` at the commit, `vendor/`, `Cargo.lock`.                                                                                                                     |
 | `vam_runs_no_git_network_command_of_its_own`                           | VAM-M1    | With a Git wrapper recording argv, every network command is the fetcher's or a lazy blob read through `MirrorReader`.                                                                                  |
 | `vam_reads_a_blobless_mirror_and_a_reprobuild_pool_without_writing_it` | VAM-M1    | A blob-less daemon mirror and a fixture pool: counts are right, the pool's configuration and refs are byte-identical after the pass.                                                                   |
+| `vam_a_label_the_scrubber_would_change_drops_its_pair`                 | VAM-M2    | Added in VAM-M2: a pair whose author label the shield redacts is not exported, and its series are counted in `series_dropped`.                                                                         |
 | `vam_exports_nothing_by_default_and_never_feeds_the_badge_ledger`      | VAM-M2    | Default configuration: no instrument recorded; with export on: badge tables unchanged.                                                                                                                 |
 | `vam_otlp_series_match_the_local_report`                               | VAM-M2    | The in-process collector receives the series of `ah vcs-activity show --format json`, re-sent every `refresh-interval`, with `service.instance.id` set.                                                |
 | `vam_series_bound_drops_the_least_active_pairs_and_counts_them`        | VAM-M2    | With `max-series` small, whole pairs are dropped in rank order and `series_dropped` equals the missing series.                                                                                         |
 | `vam_recording_rules_dedupe_two_machines`                              | VAM-M2    | `promtool test rules` over two instances' expositions of one repository.                                                                                                                               |
 | `vam_registry_merges_an_authors_features`                              | VAM-M3    | Three emails, an SSH-signed and an OpenPGP-signed commit and a GitHub no-reply address resolve to one configured author; a conflicting feature is counted; `.mailmap` applies.                         |
+| `vam_cli_source_adds_links_and_unlinks_below_the_higher_sources`       | VAM-M3    | Added in VAM-M3: the CLI source's add (a derived key), link, move and unlink, and every request a higher source would override refused.                                                                |
+| `vam_authors_cli_manages_the_registry_below_the_host_configuration`    | VAM-M3    | Added in VAM-M3: `ah vcs-activity authors add, link, unlink, list and conflicts` through the `ah` binary over a private home.                                                                          |
+| `vam_authors_are_read_from_host_files_only`                            | VAM-M3    | Added in VAM-M3: no repository, workspace, database, environment or command-line layer adds an author or claims a feature.                                                                             |
 | `vam_forge_import_adds_login_and_keys`                                 | VAM-M4    | Against the recorded-response server: an unknown email gains its account and keys; rate-limit headers stop the run.                                                                                    |
 | `vam_same_value_through_every_surface`                                 | VAM-M5    | One value through OTLP, `ah daemon metrics` and the Prometheus listener.                                                                                                                               |
 

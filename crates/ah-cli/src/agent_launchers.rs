@@ -3127,6 +3127,20 @@ pub enum AccountLimitsSink {
     },
 }
 
+/// How the daemon answered a request for a limit-ingest capability
+/// ([`AccountLimitsRecording::for_launch_via_daemon`]).
+#[derive(Debug)]
+pub enum CapabilityAnswer {
+    /// The daemon minted one.
+    Minted(ah_server::rpc::client::SessionIngestCapability),
+    /// The daemon was not reached (none runs, an older one that cannot decode the
+    /// request, no answer in time): the wrapper writes the database itself.
+    NotReached,
+    /// The daemon answered and refused: nothing is recorded, and the file is not
+    /// written around it.
+    Refused,
+}
+
 /// What a capture-wrapped launch hands the wrapper's limit recorder
 /// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
 /// proxy", milestones AL2b and AL2c): where the observations go, this
@@ -3217,7 +3231,7 @@ impl AccountLimitsRecording {
     ) -> Option<Self>
     where
         F: FnOnce(String) -> Fut,
-        Fut: std::future::Future<Output = Option<ah_server::rpc::client::SessionIngestCapability>>,
+        Fut: std::future::Future<Output = CapabilityAnswer>,
     {
         let direct = Self::for_launch(agent, account, database, device_id)?;
         let AccountLimitsSink::Database(path) = &direct.sink else {
@@ -3226,14 +3240,25 @@ impl AccountLimitsRecording {
         let qualified =
             ah_account_limits::account_id(agent, ah_domain_types::account_label(&direct.account));
         match capability(qualified).await {
-            Some(capability) => Some(Self {
+            CapabilityAnswer::Minted(capability) => Some(Self {
                 sink: AccountLimitsSink::HostViaDaemon {
                     database: path.clone(),
                     capability,
                 },
                 ..direct
             }),
-            None => Some(direct),
+            CapabilityAnswer::NotReached => Some(direct),
+            // A daemon that answered and refused is not a daemon to go around: the
+            // wrapper does not write the file itself (RA-M1b S4a). The launch goes
+            // on without recording limits, as for a sandboxed launch.
+            CapabilityAnswer::Refused => {
+                tracing::debug!(
+                    %agent,
+                    "account limits: the daemon refused the limit-ingest capability, so the \
+                     capture wrapper records no limits"
+                );
+                None
+            }
         }
     }
 
@@ -5053,7 +5078,7 @@ mod tests {
             Some(&database),
             |account: String| async move {
                 assert_eq!(account, "claude:work-fixture");
-                Some(SessionIngestCapability {
+                CapabilityAnswer::Minted(SessionIngestCapability {
                     token: token.to_string(),
                     session_url: "http://127.0.0.1:41733/api/v1".to_string(),
                 })
@@ -5078,7 +5103,7 @@ mod tests {
             AgentSoftware::Claude,
             Some("work-fixture"),
             Some(&database),
-            |_account: String| async { None },
+            |_account: String| async { CapabilityAnswer::NotReached },
             device,
         )
         .await
@@ -5089,10 +5114,25 @@ mod tests {
         assert!(!options.contains(&"--account-limits-ingest"), "{line:?}");
         assert!(with_account_limits_env(Some(&unanswered)).is_empty());
 
+        // A daemon that answers and refuses is not a daemon to go around: the launch
+        // records nothing, and the wrapper does not write the database itself.
+        assert!(
+            AccountLimitsRecording::for_launch_via_daemon(
+                AgentSoftware::Claude,
+                Some("work-fixture"),
+                Some(&database),
+                |_account: String| async { CapabilityAnswer::Refused },
+                device,
+            )
+            .await
+            .is_none(),
+            "a refusal is not read as 'no daemon'"
+        );
+
         let never = |_account: String| async {
             panic!("no capability is minted for a launch that records nothing");
             #[allow(unreachable_code)]
-            None
+            CapabilityAnswer::NotReached
         };
         assert!(
             AccountLimitsRecording::for_launch_via_daemon(
@@ -5668,8 +5708,9 @@ mod tests {
             .expect("a prompt");
         assert_ne!(implementation.system_text, resolved.system_text);
 
-        // And no `--role` at all resolves to nothing, which is what keeps every
-        // existing launch unchanged.
+        // And no `--role` at all resolves to the base prompt alone
+        // (ANC-AREQ4: every launch receives it), on the same channel: no role
+        // prompt, so none of the six roles' headings.
         let bare = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
             .try_get_matches_from(["probe"])
             .expect("no flags parses");
@@ -5677,8 +5718,40 @@ mod tests {
             .expect("ClaudeArgs")
             .common
             .into_agent_start_args(AgentSoftware::Claude)
-            .expect("mapped");
-        assert!(bare.resolve_prompt_snapshot().expect("no role resolves").is_none());
+            .expect("mapped")
+            .resolve_prompt_snapshot()
+            .expect("no role resolves")
+            .expect("a launch without --role is delivered the base prompt");
+        assert_eq!(bare.role, "");
+        let base = ah_prompt_assembly::includes::load_reference(
+            ah_prompt_assembly::base::DEFAULT_BASE_LITE_PROMPT,
+            &ah_lib_loader::AhLib::default(),
+        )
+        .expect("the built-in lite base prompt");
+        let base_heading = base.lines().next().expect("a first line");
+        assert!(
+            bare.system_text.starts_with(base_heading),
+            "the base prompt, first: {}",
+            &bare.system_text[..bare.system_text.len().min(200)]
+        );
+        for role in ah_prompt_assembly::role::BUILT_IN_ROLES {
+            let heading = ah_lib_loader::AhLib::default()
+                .role_prompt(role, "lite")
+                .expect("a built-in role prompt")
+                .lines()
+                .next()
+                .expect("a first line")
+                .to_string();
+            assert!(
+                !bare.system_text.contains(&heading),
+                "no role prompt without --role ({role}): {}",
+                bare.system_text
+            );
+        }
+        assert_eq!(
+            bare.delivery().expect("a recorded delivery"),
+            ah_prompt_assembly::role::RolePromptDelivery::Append
+        );
 
         // The refusal, which is the deliverable's own sentence.
         let error = parse("nonsense")

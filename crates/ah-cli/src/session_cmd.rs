@@ -134,6 +134,10 @@ pub enum SessionCommands {
     /// that session is running. Resolves local → fleet → share link, so
     /// locality is not something the user has to know or state.
     Attach(SessionAttachArgs),
+    /// Run a command in a session's workspace and runtime context, with your
+    /// own rights rather than the agent's sandbox: directly for a session on
+    /// this machine. Exits with the command's status.
+    Run(crate::session_run::SessionRunArgs),
     /// Internal: what a viewer's tmux pane runs when its process dies — start
     /// a crashed viewer again in the pane, or let the pane end
     /// (`specs/Live-Upgrades.md` § Restart in place).
@@ -1757,6 +1761,15 @@ pub async fn handle_session_command(
         SessionCommands::ViewerExited(args) => {
             crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
         }
+        SessionCommands::Run(args) => {
+            let code = crate::session_run::handle_session_run(config, &args).await?;
+            if code != 0 {
+                // The command's own status is this command's (CLI/session.md
+                // § "ah session run").
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         SessionCommands::Attach(args) => {
             let session_id = args.session_id.clone();
             let result = handle_session_attach(config, args).await;
@@ -2210,6 +2223,8 @@ fn session_id_slots(
                 slots.push((a.rest.clone(), LocalFirst, session_id));
             }
         }
+        // Resolved as the attach resolves: a session on this machine first.
+        SessionCommands::Run(a) => slots.push((a.rest.clone(), LocalFirst, &mut a.session_id)),
         SessionCommands::Snapshots(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Snapshot(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Moment(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -7458,6 +7473,7 @@ pub(crate) mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),

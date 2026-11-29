@@ -163,3 +163,16 @@
     (a persistent branch under a ledger the GC cannot read would otherwise be
     destroyed). =ah health= reports them for an operator to remove; only
     unattributed retained snapshots are collected (past 72 h).
+
+* Later (2026-11-27)
+
+  - The leak GC's orphan scan (=sandbox_core::orphans::read_process_table=,
+    every 600 s in the daemon) costs a quarter of the syscalls since
+    63a9cc69995d: each =/proc= file is read into one 4 KiB buffer, and
+    =status= (for the uid) is read only for setup helpers and their
+    children, every other entry carrying =UID_NOT_READ=. Read syscalls per
+    process fell from about 17 to about 4, and a pass from 111-243 ms to
+    59-68 ms at about 1,900 processes (RA-M9 of
+    =milestones/2026-11-25-Single-Instance-Work.milestones.org=). The orphans
+    found are the same. The leak sweeper is owned by agent-upgrades since
+    2026-11-27.

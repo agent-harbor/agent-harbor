@@ -587,7 +587,7 @@ fn leader_mode_row_still_names_the_switch() {
     log.line(format!("{row:?}"));
     assert!(
         row.starts_with(
-            "  h All commands   t Switch to AH TUI   c Context   $ Cost   F10 Close session"
+            "  h All commands   Tab Switch to AH TUI   c Context   $ Cost   F10 Close session"
         ),
         "{row:?}"
     );

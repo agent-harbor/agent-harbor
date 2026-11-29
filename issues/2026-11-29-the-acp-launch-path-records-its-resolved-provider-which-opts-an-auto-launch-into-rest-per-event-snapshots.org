@@ -1,0 +1,103 @@
+#+TITLE: An ACP launch records its resolved snapshot provider as the session's =snapshotProvider=, which opts an =auto= launch into the REST server's per-event snapshots
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ =1c24d47827= (agents), by reading the code; not reproduced at run time.
+  :area: =crates/ah-cli/src/agent/start.rs= (=run_acp_with_socket_forwarding=, the =record_workspace= call), =crates/ah-rest-server/src/auto_snapshot.rs= (=session_snapshot_provider=, =create_snapshot=), =crates/ah-rest-server/src/models.rs= (rehydrating a session's =workspace= from its row)
+  :END:
+
+* Observed
+
+  An ACP launch with a task-manager socket (=ah agent start= for an =acp=
+  agent, the path =run_acp_with_socket_forwarding= at
+  =crates/ah-cli/src/agent/start.rs:18120=) records the workspace it was
+  handed on its session row as soon as it emits =WorkspacePrepared=
+  (=start.rs:18387=, added by =a80a4ebdb8= on 2026-11-02 for
+  =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=):
+
+  - =snapshotProvider= is the provider that *prepared* the workspace,
+    =format!("{:?}", ws.provider).to_lowercase()=: =zfs=, =btrfs=,
+    =agentharborfs= or =git=. It is recorded whether or not the launch named
+    a provider. An =--fs-snapshots auto= launch (or one with no flag) that
+    resolved to ZFS records =zfs=.
+  - =mountPath= is =ws.exec_path=. For a ZFS clone, =boundClone.clonePath= is
+    the same path.
+
+  The REST server reads that same field as the session's opt-in to its
+  automatic per-event snapshots. =auto_snapshot::session_snapshot_provider=
+  (=auto_snapshot.rs:395=) returns the provider named there:
+  =parse_named_snapshot_provider= accepts =zfs=, =btrfs=, =agentharborfs= and
+  =git=, which are exactly the values the ACP path writes. Its only exception
+  is a clone bound over a *different* path, added on 2026-11-29 for direct
+  launches (TUI Workspace Tools M2), and it does not cover the ACP record,
+  whose clone path equals =mountPath=. =create_snapshot= (=auto_snapshot.rs:113=)
+  then snapshots =mountPath= after every completed tool event.
+
+  This applies whenever the server handling the session's events builds the
+  session from its database row. For a session missing from the server's
+  creation cache, =get_session= loads it with =load_persisted_session_from_db=,
+  and =models.rs:3692= takes =workspace= from the row's =runtime_config=. That
+  covers a session a direct launch registered and reports to the daemon. It
+  also covers an executor session after the server restarts. For an executor
+  session that is still in the cache, the cached =workspace= wins:
+  =merge_cached_session_with_persisted= does not copy the row's =workspace=.
+  So the requested =snapshot_provider= stands, and this issue does not apply.
+
+  A related effect is on a recorded direct ACP launch whose workspace is a
+  ZFS/Btrfs clone bound over the source path. Since 2026-11-29 the launcher
+  first records =mountPath= = the source path and =boundClone= = the clone
+  (=record_bound_launch_workspace=). The re-run inside the view then takes the
+  ACP path with the handed-over workspace and overwrites that record with
+  =mountPath= = the clone path. =ah session run= then runs a tool at the clone's
+  path. That still shows the agent's files, but not in the path-preserving
+  view the snapshot-session rule asks for.
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= § "Continuous snapshots are
+  opt-in" says these snapshots, including "the REST server's automatic
+  per-event snapshots of a session's workspace", are "off by default on
+  every launch path". It also says "=auto= selects a provider for workspace
+  preparation but does not opt in". A launch that did not name a provider
+  must not have per-event snapshots taken of its workspace, whichever field
+  the provider that prepared it is recorded in.
+
+  =specs/CLI/README.md= § "Session Workspace Recording" asks for the resolved
+  provider to be recorded. That is a report of what prepared the workspace,
+  not an opt-in. The two meanings now share =workspace.snapshotProvider=, and
+  that sharing is the defect.
+
+  Not specified, and proposed: for a clone bound over the source path, the
+  ACP re-run should keep the launcher's record, or record the same thing:
+  =mountPath= = the source path, =boundClone= = the clone. Then
+  =specs/CLI/session.md= § "ah session run" applies to it as it does to a
+  non-ACP direct launch.
+
+* Suggested direction
+
+  1. Record whether the launch opted in to continuous snapshots separately
+     from the resolved provider. For example, the opt-in decision
+     (=crate::continuous_snapshots=) could be written beside
+     =snapshotProvider=, and =session_snapshot_provider= would read only
+     that. Alternatively, record the resolved provider under its own key and
+     leave =snapshotProvider= to the opt-in. Every reader of
+     =snapshotProvider= (=ah session show=, the REST session label,
+     =session_git::record_session=, =managed_launch=) then needs checking.
+  2. In =run_acp_with_socket_forwarding=, do not overwrite a record the
+     launcher already wrote for a bound clone. Or record the source path as
+     =mountPath= when the handed-over workspace is a clone presented
+     through a =BoundOverSourcePath= view.
+  3. Test it end to end. Run an ACP launch with =--fs-snapshots auto= that
+     resolves to ZFS, and report its events to a daemon whose cache does not
+     hold the session. Then check that no per-event snapshot is taken.
+     Prove the test by reverting the fix and seeing it fail.
+
+* Cross-references
+  - =issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org=
+    (the recording this issue is a side effect of; its Progress section
+    names the direct-launch counterpart and its auto-snapshot exception)
+  - =milestones/2026-11-17-TUI-Workspace-Tools.milestones.org= M2 (operator's
+    decisions of 2026-11-29: snapshot sessions run =ah session run= in a
+    path-preserving view; direct launches record their workspace)

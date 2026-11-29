@@ -270,7 +270,7 @@ There used to be a third route: with nothing to keep, Codex was pinned to the
 OpenAI API origin with the non-secret `ah-mock-api-key` placeholder. That broke
 the rule above that a placeholder is never sent to a real provider: when the
 redirect was not a test's, the placeholder reached OpenAI, which answered 401
-(the first `ai --ah-lite` fleet matrix, 2026-10-24). Codex's own unattended
+(the first fleet matrix of host-home `ah <agent>` launches, 2026-10-24). Codex's own unattended
 guard did not stop it, because it treated any base URL as an endpoint of the
 caller's own. OpenAI's own origins (`api.openai.com`, `chatgpt.com`) named as
 a base URL are the real provider, so Codex refuses a known placeholder for
@@ -396,13 +396,15 @@ as it did before capture was on by default.
 The two platforms tell these cases apart differently. Linux reports where a
 signal came from (`si_code`): the kernel's Ctrl-C, a `kill(2)`, or a queued
 signal marked as the supervisor's. It kills the child with the parent-death
-signal (`PR_SET_PDEATHSIG`). Darwin reports only the sender's pid, so on macOS
-a `SIGINT` is read as the terminal's Ctrl-C, which a child in the launcher's
-process group already received. A `SIGTERM` or `SIGHUP` is passed on unless
-it came from the supervisor the launcher runs under, which the supervisor
-names in `AH_TREE_SIGNAL_SENDER`. Each launcher reads that variable for
-itself, and the agent does not inherit it. macOS has no parent-death signal,
-so a watchdog process forked from the launcher watches both the launcher and
+signal (`PR_SET_PDEATHSIG`). Darwin reports at most the sender's pid, and not
+even that for a signal that was pending, so on macOS a `SIGINT` is read as the
+terminal's Ctrl-C, which a child in the launcher's process group already
+received. A `SIGTERM` or `SIGHUP` is passed on unless
+the supervisor the launcher runs under wrote it down for that launcher before
+sending it to the whole tree, in the record it names in `AH_TREE_STOP_RECORD`
+([CLI/server.md § Signals and exit status](CLI/server.md#signals-and-exit-status)).
+Each launcher reads that variable for itself, and the agent does not inherit
+it. macOS has no parent-death signal, so a watchdog process forked from the launcher watches both the launcher and
 the child with `kqueue` and kills the child if the launcher exits first.
 For the same reason the command-trace shim that the wrapper loads into the agent
 does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
@@ -2377,7 +2379,7 @@ occupancy while it runs ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Ba
 and the account-limits store calibrates plan capacity from served usage
 ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
 Both need every request's usage live, in every proxy mode. In remote-proxy mode,
-the mode `ai` launches use, the device's relay is a CONNECT tunnel
+the mode the fleet's `ah <agent>` launches use, the device's relay is a CONNECT tunnel
 (`run_remote_relay_launch`) and the remote proxy that holds the plaintext captures
 nothing for the session, so no usage exists on the device; in local-MITM mode the
 recorder writes `LlmRequest` events to the `.ahr` but not to the live view or the

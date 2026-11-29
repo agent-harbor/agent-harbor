@@ -11,60 +11,117 @@
 
 import { describe, it, expect } from 'vitest';
 import {
-  countPreventedHaltEvents,
   deriveTaskHealthChips,
   haltsPreventedNavIntent,
   changesRecordedNavIntent,
   formatHaltsPreventedLabel,
   formatChangesRecordedLabel,
-  type PreventedHaltSourceEvent,
+  readPreventedHaltsPublication,
 } from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
 
 const MB = 1024 * 1024;
 
 describe('test_webui_task_details_health_chips_store', () => {
-  describe('countPreventedHaltEvents', () => {
-    it('counts each distinct prevented-halt source event kind', () => {
-      const events: PreventedHaltSourceEvent[] = [
-        { type: 'proxy_credential_rotated', upstreamRequestId: 'r1', accountRotatedTo: 'acct-b' },
-        { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'r2' },
-        { type: 'dispatcher_restarted', campaignId: 'c1', restartSeq: 1 },
-        { type: 'anti_halting_resume_confirmed', interventionId: 'i1' },
-        { type: 'session_resumed', deliverer: 'manager', timestamp: 100 },
-      ];
-      expect(countPreventedHaltEvents(events)).toBe(5);
+  // The replacement for the deleted client-side `countPreventedHaltEvents`
+  // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the chip now displays the
+  // count the session's host published, and updates as further publications
+  // arrive, instead of counting the events the page happened to load.
+  describe('the published prevented-halts count', () => {
+    /** The page's holding rule: the last publication seen wins. */
+    function holdPublications(events: ReadonlyArray<Record<string, unknown>>): number | undefined {
+      let held: number | undefined;
+      for (const event of events) {
+        const published = readPreventedHaltsPublication(event);
+        if (published !== undefined) held = published;
+      }
+      return held;
+    }
+
+    it('reads the count out of a publication and nothing else', () => {
+      expect(readPreventedHaltsPublication({ type: 'prevented_halts', count: 3 })).toBe(3);
+      expect(readPreventedHaltsPublication({ type: 'prevented_halts', count: 0 })).toBe(0);
+      // Source events are NOT publications: the WebUI never derives from them.
+      expect(
+        readPreventedHaltsPublication({
+          type: 'anti_halting_resume_confirmed',
+          interventionId: 'i1',
+        }),
+      ).toBeUndefined();
+      expect(readPreventedHaltsPublication({ type: 'session_resumed', deliverer: 'manager' })).toBe(
+        undefined,
+      );
+      expect(readPreventedHaltsPublication({ type: 'thought' })).toBeUndefined();
+      expect(readPreventedHaltsPublication(null)).toBeUndefined();
+      expect(readPreventedHaltsPublication(undefined)).toBeUndefined();
     });
 
-    it('dedups redundant re-records of the same episode', () => {
-      const events: PreventedHaltSourceEvent[] = [
-        // Same upstream request retried several times -> one rate-limit episode.
-        { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'r2', attempts: 1 },
-        { type: 'proxy_rate_limit_absorbed', upstreamRequestId: 'r2', attempts: 2 },
-        // Same dispatcher restart re-emitted -> one restart episode.
-        { type: 'dispatcher_restarted', campaignId: 'c1', restartSeq: 1 },
-        { type: 'dispatcher_restarted', campaignId: 'c1', restartSeq: 1 },
-        // Distinct restart of the same campaign -> a second episode.
-        { type: 'dispatcher_restarted', campaignId: 'c1', restartSeq: 2 },
-      ];
-      expect(countPreventedHaltEvents(events)).toBe(3);
+    it('ignores a malformed publication so the last known count stands', () => {
+      expect(readPreventedHaltsPublication({ type: 'prevented_halts' })).toBeUndefined();
+      expect(
+        readPreventedHaltsPublication({ type: 'prevented_halts', count: 'two' }),
+      ).toBeUndefined();
+      expect(readPreventedHaltsPublication({ type: 'prevented_halts', count: -1 })).toBeUndefined();
+      expect(
+        readPreventedHaltsPublication({ type: 'prevented_halts', count: Number.NaN }),
+      ).toBeUndefined();
+
+      expect(
+        holdPublications([
+          { type: 'prevented_halts', count: 2 },
+          { type: 'prevented_halts', count: 'oops' },
+        ]),
+      ).toBe(2);
     });
 
-    it('counts only Manager-delivered resumes, not human/system', () => {
-      const events: PreventedHaltSourceEvent[] = [
-        { type: 'session_resumed', deliverer: 'manager', timestamp: 10 },
-        { type: 'session_resumed', deliverer: 'human', timestamp: 20 },
-        { type: 'session_resumed', deliverer: 'system', timestamp: 30 },
-        // Manager continuation at a distinct instant -> a second episode.
-        { type: 'session_resumed', deliverer: 'manager', timestamp: 40 },
+    it('shows no count until the host publishes one, then shows what it published', () => {
+      // Source events alone tell the chip nothing: the page does not count.
+      const sourceEventsOnly = [
+        { type: 'anti_halting_resume_confirmed', interventionId: 'i1', timestamp: 10 },
+        { type: 'session_resumed', deliverer: 'manager', timestamp: 20 },
       ];
-      expect(countPreventedHaltEvents(events)).toBe(2);
+      expect(holdPublications(sourceEventsOnly)).toBeUndefined();
+      expect(
+        deriveTaskHealthChips({
+          sessionId: 's',
+          preventedHalts: holdPublications(sourceEventsOnly) ?? 0,
+          changesRecorded: 0,
+          diskBytes: 0,
+        }).haltsPrevented.label,
+      ).toBe('0 halts prevented');
+
+      // The host's publication is what the chip shows — including a count the
+      // page could not have reached from the two events above.
+      expect(holdPublications([...sourceEventsOnly, { type: 'prevented_halts', count: 7 }])).toBe(
+        7,
+      );
     });
 
-    it('ignores non-source events and handles empty/undefined input', () => {
-      expect(countPreventedHaltEvents([{ type: 'thought' }, { type: 'tool_use' }])).toBe(0);
-      expect(countPreventedHaltEvents([])).toBe(0);
-      expect(countPreventedHaltEvents(null)).toBe(0);
-      expect(countPreventedHaltEvents(undefined)).toBe(0);
+    it('updates live as the host republishes, after the first load', () => {
+      const label = (events: ReadonlyArray<Record<string, unknown>>) =>
+        deriveTaskHealthChips({
+          sessionId: 'sess-live',
+          preventedHalts: holdPublications(events) ?? 0,
+          changesRecorded: 0,
+          diskBytes: 0,
+        }).haltsPrevented.label;
+
+      // The stream as it arrives: the initial publication over the session's
+      // stored history, then a live episode, then another.
+      const stream: Record<string, unknown>[] = [{ type: 'prevented_halts', count: 0 }];
+      expect(label(stream)).toBe('0 halts prevented');
+
+      stream.push({ type: 'anti_halting_resume_confirmed', interventionId: 'i1', timestamp: 10 });
+      stream.push({ type: 'prevented_halts', count: 1, timestamp: 10 });
+      expect(label(stream)).toBe('1 halts prevented');
+
+      // A retried record of the same episode publishes nothing: the dedup
+      // lives in the host, so the chip simply does not move.
+      stream.push({ type: 'anti_halting_resume_confirmed', interventionId: 'i1', timestamp: 11 });
+      expect(label(stream)).toBe('1 halts prevented');
+
+      stream.push({ type: 'session_resumed', deliverer: 'manager', timestamp: 20 });
+      stream.push({ type: 'prevented_halts', count: 2, timestamp: 20 });
+      expect(label(stream)).toBe('2 halts prevented');
     });
   });
 

@@ -44,6 +44,7 @@ pub fn fleet_session_of(entry: RemoteSessionEntry) -> FleetSession {
         updated_at: entry.updated_at,
         ended_at: entry.ended_at,
         origin_front_end: entry.origin_front_end,
+        host: entry.host,
     }
 }
 
@@ -124,6 +125,90 @@ impl UpstreamBroker {
             .update_session_priority(session_id, priority)
             .await
             .map(|view| view.session)
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// `server`'s history of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/events/history`), oldest first, over the
+    /// pooled connection: what a Manager on this daemon is shown of a fleet
+    /// session (`specs/Manager-Agent.md` § The evaluation scheduler,
+    /// "Sessions on other servers").
+    pub async fn fleet_session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<ah_rest_api_contract::SessionEvent>, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .get_session_history_events(session_id, None)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Claim `item_id` on `server` for `claimant` (its
+    /// `POST /api/v1/inbox/items/{itemId}/claim`): the claim is taken on the
+    /// server that owns the item.
+    pub async fn fleet_claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<ah_rest_api_contract::InboxClaimOutcome, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .claim_inbox_item(item_id, claimant)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Release `claimant`'s claim on `item_id` on `server` (its
+    /// `DELETE /api/v1/inbox/items/{itemId}/claim`).
+    pub async fn fleet_release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .release_inbox_item_claim(item_id, claimant)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Send `server` a Manager's decision about its session `session_id` (its
+    /// `POST /api/v1/sessions/{id}/manager-decision`) over the pooled
+    /// connection, with the catalog entry's credential: the owner checks the
+    /// claim, the wait and the session's consent, and delivers
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "Sessions on
+    /// other servers").
+    pub async fn fleet_deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> Result<ah_rest_api_contract::ManagerDecisionAnswer, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .deliver_manager_decision(session_id, delivery)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Send `server` a message for its session `session_id` (its
+    /// `POST /api/v1/sessions/{id}/prompt`) over the pooled connection: a
+    /// prompt the daemon was sent for a fleet session
+    /// (`specs/REST-Service/API.md` § Send Prompt to Existing Session).
+    pub async fn fleet_prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &ah_rest_api_contract::SessionPromptRequest,
+    ) -> Result<ah_rest_api_contract::SessionPromptResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .prompt_session(session_id, request)
+            .await
             .map_err(|error| upstream_error(server, error))
     }
 
@@ -270,6 +355,7 @@ mod tests {
             ended_at: None,
             executor: Some("exec-a".to_string()),
             origin_front_end: Default::default(),
+            host: None,
         }
     }
 

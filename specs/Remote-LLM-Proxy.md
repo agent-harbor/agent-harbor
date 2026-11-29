@@ -591,7 +591,7 @@ digest, credential, device id or capture session id is exported.
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
 | `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
-| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17)                                                                                          | counter        | serve-remote |
+| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause,window}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17; `window`: MAS-AREQ9)                                                              | counter        | serve-remote |
 | `account_max_concurrent_sessions{agent,account}` (OBS-AREQ17)                                                                                                                                                                                                 | gauge          | serve-remote |
 | `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`, `account_limit_events_total{agent,window,cause}` (OBS-AREQ17)                                                                                                               | counter        | serve-remote |
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
@@ -708,7 +708,7 @@ session id, prompt, model or path.
   outside that group is `blocked` only when every one of them was refused. A
   share read from a percentage holds exactly 10% at 90% used (the comparison
   allows for the floating-point rounding of `1 - 0.90`).
-- `admission_decisions_total{agent,decision,cause}` counts one decision per
+- `admission_decisions_total{agent,decision,cause,window}` counts one decision per
   capture-session opening that reaches the admission stage; runtime switches are
   not openings, and named, affinity and associated bindings are bound without
   admission (`MAS-INV5`) and not counted. `deferred` is the
@@ -729,6 +729,16 @@ session id, prompt, model or path.
   `entitlement_unknown` (no entitlement check refuses an account today), and
   `denied` with `max_concurrent` (an opening whose candidates are all at their cap
   is bound as `cap_override` or waits, so the cap never refuses one).
+  `window` (`MAS-AREQ9`'s Observation: admissions and refusals by gating window)
+  is the window that gated the account the decision is about, `five_hour` or
+  `weekly` (`gating_window` of the admission library, `MAS-INV31`): for a
+  binding the admission stage ranked, the bound account's, whatever the
+  decision (`admitted`, `unavailable`, an override, `cap_override` included);
+  for `deferred` with `five_hour` or `weekly`, that cause's window (the gate
+  that refused the account the wait's eta belongs to). A decision about no one
+  account's gate is `none`: `denied`, the `max_concurrent` wait, and a
+  `load_fallback` binding (the stage did not rank it). Every window is exported
+  at `0` with every `decision` and `cause` pair, 90 series per agent.
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
   else the configured `max-concurrent-per-account`, for every account the proxy
@@ -768,8 +778,11 @@ session id, prompt, model or path.
   adds, when an account's account-wide weekly window enters a limit, the number of
   sessions live on the account at that instant. `five_hour_state` (`present`,
   `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
-  snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
-  `five_hour_state="absent"`.
+  snapshot the selection reads. `five_hour_state="absent"` selects the accounts
+  with no 5-hour limit; the weekly gate also decides an `unknown` account that
+  reports no window of 24 hours or less (`MAS-INV31`), which this label does not
+  tell apart from the other `unknown` accounts (per decision, the `window` label
+  of `admission_decisions_total` does).
 
 #### Usage metrics
 
