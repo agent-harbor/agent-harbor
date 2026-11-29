@@ -1,0 +1,154 @@
+#+TITLE: The sessions sidebar keeps showing a workspace's sessions after the server refuses the viewer with 403 or a step-up challenge, and its 401 rule disagrees with the sign-in gate
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision: what a 403 or step-up refusal hides)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 1281895a2f
+  :area: specs/WebUI-Task-Details-Page.md, specs/WebUI-PRD.md, specs/WebUI-Task-Page-Load-Budget.md, webui/app/src/viewmodel/session-list-state-vm.ts
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-harbor specs s2 cluster, batch r3ap-b23), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/WebUI-Task-Details-Page.md= § "TDP-AREQ12: The sessions sidebar
+  never silently empties", _Design_:
+
+  #+begin_quote
+  A response that is not a success (401, 403, 429, a step-up challenge such
+  as "Confirm it is you to keep reading your history", a network error or a
+  timeout) never replaces `items`: the previous list stays, `status` becomes
+  `stale` with the reason, and the sidebar shows a one-line notice with a
+  Retry button
+  #+end_quote
+
+  and its _Observed_: "a unit test of the list state machine over the
+  response kinds (success, empty success, 401, 403, 429 with retry-after,
+  step-up, network error) asserting `items` survives every failure". The
+  code does this: =staleMessage= in
+  =webui/app/src/viewmodel/session-list-state-vm.ts= answers a =forbidden=
+  refusal with "Not allowed to refresh this list. Showing the last list."
+
+  Two consequences.
+
+  1. *A refusal of access is handled like an outage.* When the viewer loses
+     access to the workspace (removed from it, a grant revoked, a step-up
+     not yet given), the server refuses the next list read, and the sidebar
+     goes on showing the names and states of that workspace's sessions,
+     marked stale, until a success arrives or the page is left.
+     =specs/WebUI-Task-Page-Load-Budget.md= § "PLB-AREQ4" keeps fetched
+     session details and history in a cache "keyed by session id and query
+     ... cleared on sign-out", and "A revisit or a Next press paints from
+     the cache at once and revalidates in the background", so a revisit
+     can also paint cached history before the refusal arrives. Nothing in
+     either document says what a 403 or a step-up refusal hides.
+  2. *The 401 rule is stated twice, differently.* TDP-AREQ12 keeps the
+     list on a 401. =specs/WebUI-PRD.md= § "Sign-in Gate and Unauthenticated
+     Behavior" says "a session that expired or was revoked while a page was
+     open (the page is cleared and the user lands on sign-in)", and §
+     "WSIGN-AREQ1": "A session that expires while a page is open does the
+     same on its next `401`". The code follows the sign-in gate: the API
+     client's transport (=createAuthAwareFetch=, =webui/app/src/lib/api.ts=)
+     sends the viewer to sign-in on a 401 "from ANY endpoint" when the
+     server requires sign-in. TDP-AREQ12's 401 case is therefore reached
+     only where sign-in is not required.
+
+* Expected
+
+  For part 2: one statement of what a 401 does, in the sign-in gate
+  (§ "WSIGN-AREQ1", which already says it supersedes the older local-mode
+  401 rule "for a server that requires sign-in"), and TDP-AREQ12 deferring
+  to it.
+
+  For part 1: Not specified. Proposed: the last good list survives
+  failures that say nothing about the viewer's access (429, a timeout, a
+  network error, a 5xx). A 403, or a step-up challenge that the viewer
+  has not answered, removes the refused workspace's sessions and cached
+  details from view (the focused session included) and shows the refusal
+  instead. The session cache of PLB-AREQ4 is keyed by viewer as well as by
+  session id and query. This changes the design of an operator-stated
+  requirement's outcome ("keeps the last good list when a refresh
+  fails"), so the decision is the operator's (see "Decision needed").
+
+* Evidence
+
+  Measured by comparison of the documents at agent-harbor =1281895a2f=
+  (branch =agents=); the review read =f75b7d7ab6=, and the three
+  specifications are identical at both commits (=git diff --stat
+  f75b7d7ab6 1281895a2f -- specs/WebUI-Task-Details-Page.md
+  specs/WebUI-Task-Page-Load-Budget.md= prints nothing).
+
+  #+begin_src sh
+  grep -n -E 'never replaces `items`|asserting `items` survives|the page is cleared|A session that expires while a page is open|This supersedes|is cleared on sign-out|stale while revalidate' \
+    specs/WebUI-Task-Details-Page.md specs/WebUI-PRD.md specs/WebUI-Task-Page-Load-Budget.md
+  grep -n "case 'forbidden'" -A1 webui/app/src/viewmodel/session-list-state-vm.ts
+  #+end_src
+
+  #+begin_example
+  specs/WebUI-Task-Details-Page.md:752:  timeout) never replaces `items`: the previous list stays, `status` becomes
+  specs/WebUI-Task-Details-Page.md:764:  error) asserting `items` survives every failure; a component test that the
+  specs/WebUI-Task-Page-Load-Budget.md:104:cache at once and revalidates in the background (stale while revalidate); the
+  specs/WebUI-Task-Page-Load-Budget.md:112:  is bounded (least recently used) and is cleared on sign-out. A cache miss is
+  specs/WebUI-PRD.md:2502:  expired or was revoked while a page was open (the page is cleared and the
+  specs/WebUI-PRD.md:2543:This supersedes "A 401 on another page does not redirect to the form in local
+  specs/WebUI-PRD.md:2572:- A session that expires while a page is open does the same on its next
+  133:    case 'forbidden':
+  134-      return 'Not allowed to refresh this list. Showing the last list.';
+  #+end_example
+
+  Nothing was run against a server. That a removed member keeps seeing the
+  list is read from the specification and the view model above, not
+  watched in a browser.
+
+  An independent reader (a fresh sub-agent that saw only the reviewer's
+  claim and its citations) upheld the claim in corrected form, kind
+  =design=, severity =medium=. It narrowed the reviewer's trigger: on a
+  server that requires sign-in a 401 already clears the page through the
+  transport, so the exposure is the 403 and step-up cases, and the 401
+  case only where sign-in is not required. It also found part 2. It did not
+  read the server's ETag and =304= path, the history cache's code or the
+  terminal followers after a 403; the reviewer's points about those
+  (authorize before a =304=, terminal followers) are not part of this
+  record.
+
+  Searched agent-harbor =issues/= (live files, and =git log -i -S= with
+  =--diff-filter=D= over =issues/= for =TDP-AREQ12=, =PLB-AREQ4=,
+  =step-up=) and agent-harbor-pm =issues/=: no record of this.
+
+* Suggested direction
+
+  Part 2 can be settled without the decision: TDP-AREQ12's design points
+  to § "WSIGN-AREQ1" for the 401 case instead of listing it among the
+  failures the list survives.
+
+* Related
+
+  - [[file:2026-11-06-the-inbox-lists-sessions-the-daemon-cannot-open-and-next-lands-on-task-not-found.org]] (the sidebar's list and Next; another defect).
+  - =specs/WebUI-Task-Details-Page.md= § "TDP-AREQ12", =specs/WebUI-PRD.md= § "WSIGN-AREQ1", =specs/WebUI-Task-Page-Load-Budget.md= § "PLB-AREQ4".
+
+* Confirmation
+
+  Part 2 is shown by the comparison above. For part 1, once the decision
+  is made: a WebUI e2e test against a real hub with two users in one
+  workspace. User B opens the task-details page with the sessions sidebar
+  populated; user A removes B from the workspace; B presses Next (or the
+  list's refresh fires). Assertion: with (b), the sidebar shows no session
+  of that workspace and the refusal is shown; with (a), the stale notice is
+  shown and the list stays. A second assertion revisits a cached session
+  after the removal: with (b), no cached detail is painted. Control: the
+  same sequence with the list endpoint answering 503 keeps the list, under
+  every option.
+
+* Decision needed
+
+  Which refusals may the sessions sidebar (and the session cache) survive?
+
+  - (a) All of them, as today: the list is the viewer's own recent view,
+    and the next success corrects it.
+  - (b) Failures that say nothing about access only. A 403 or an
+    unanswered step-up hides the refused workspace's sessions and cached
+    details (proposal above).
+  - (c) As (b), and a step-up challenge keeps the list blurred behind the
+    prompt rather than removed, since the viewer is expected to pass it.
