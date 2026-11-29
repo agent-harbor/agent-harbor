@@ -151,6 +151,7 @@ struct ManifestCapability {
     port: u16,
     path: &'static str,
     engine: String,
+    #[serde(flatten)]
     state: EngineState,
     model: ManifestModel,
     settings_digest: String,

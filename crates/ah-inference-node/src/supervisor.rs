@@ -153,7 +153,18 @@ pub async fn prepare(
         check_engine_gpus(&cfg.gpus, budget, &gpus, &processes, own_pids)?;
     }
     let program = node.programs.get(&cfg.engine).map(PathBuf::as_path);
-    let launch = engines::launch(cfg, model, lease.dir(), &node.listen, program)?;
+    let mut launch = engines::launch(cfg, model, lease.dir(), &node.listen, program)?;
+    if let Some(key_file) = &node.api_key_file {
+        let key = std::fs::read_to_string(key_file)?;
+        engines::apply_key(&mut launch, &cfg.engine, key_file, key.trim());
+        if !launch.key_enforced && !node.is_loopback_only() {
+            tracing::warn!(
+                engine = %cfg.engine,
+                port = cfg.port,
+                "this engine has no key support of its own, so its port is not authenticated (IN-AREQ9 gap)"
+            );
+        }
+    }
     engines::apply_plan(&launch)?;
     let settings_digest = settings_digest(cfg, &launch);
     Ok(Prepared {

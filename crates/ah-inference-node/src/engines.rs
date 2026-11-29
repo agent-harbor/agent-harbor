@@ -56,6 +56,11 @@ pub struct Launch {
     /// A `POST` path the node calls once, after the engine first answers its
     /// health endpoint (loads the model ahead of the first request).
     pub warmup_post: Option<String>,
+    /// Whether the engine's own port checks the node's key (IN-AREQ9); set by
+    /// [`apply_key`]. An engine without native key support stays open on its
+    /// port, and the node says so.
+    #[serde(default)]
+    pub key_enforced: bool,
 }
 
 /// Why an engine cannot be launched as configured.
@@ -280,6 +285,7 @@ pub fn launch(
                 links: Vec::new(),
                 writes: Vec::new(),
                 warmup_post: None,
+                key_enforced: false,
             })
         }
         "voice-talker" => {
@@ -308,6 +314,7 @@ pub fn launch(
                 links: Vec::new(),
                 writes: Vec::new(),
                 warmup_post: None,
+                key_enforced: false,
             })
         }
         "speaches" => {
@@ -361,6 +368,7 @@ pub fn launch(
                 links,
                 writes,
                 warmup_post: Some(format!("/api/ps/{repo}")),
+                key_enforced: false,
             })
         }
         "kokoro" => {
@@ -391,9 +399,35 @@ pub fn launch(
                 links,
                 writes: Vec::new(),
                 warmup_post: None,
+                key_enforced: false,
             })
         }
         other => Err(LaunchError::UnknownEngine(other.into())),
+    }
+}
+
+/// Makes the engine's own port require the node's bearer key (IN-AREQ9),
+/// where the engine supports it:
+///
+/// - `llama-cpp`: `--api-key-file <file>` (llama-server checks
+///   `Authorization: Bearer` on its API routes);
+/// - `speaches`: `API_KEY=<key>` (its `config.py` setting of that name).
+///
+/// `voice-talker` and `kokoro` have no key support of their own, so their
+/// ports stay unauthenticated until the node fronts them (an open IN1
+/// deliverable); `key_enforced` stays false and the supervisor warns.
+pub fn apply_key(launch: &mut Launch, engine: &str, key_file: &Path, key: &str) {
+    match engine {
+        "llama-cpp" => {
+            launch.args.push("--api-key-file".into());
+            launch.args.push(key_file.display().to_string());
+            launch.key_enforced = true;
+        }
+        "speaches" => {
+            launch.env.insert("API_KEY".into(), key.to_string());
+            launch.key_enforced = true;
+        }
+        _ => {}
     }
 }
 
@@ -576,5 +610,37 @@ args = { context-per-slot = 262144, slots = 8 }"#,
         assert_eq!(l.env["VOICES_DIR"], "/m/kokoro-82m-v1.0/voices");
         assert_eq!(l.env["USE_GPU"], "false");
         assert_eq!(l.env["DEFAULT_VOICE"], "af_heart");
+    }
+
+    #[test]
+    fn the_key_reaches_llama_and_speaches_but_not_engines_without_auth() {
+        let catalog = Catalog::builtin().unwrap();
+        let llama = engine(
+            "capability = \"llm\"\nengine = \"llama-cpp\"\nmodel = \"smollm2-135m-q8\"\nport = 1\n",
+        );
+        let mut l = launch(
+            &llama,
+            catalog.get("smollm2-135m-q8").unwrap(),
+            Path::new("/m"),
+            "0.0.0.0",
+            None,
+        )
+        .unwrap();
+        apply_key(&mut l, "llama-cpp", Path::new("/run/secrets/k"), "s");
+        assert!(l.args.join(" ").ends_with("--api-key-file /run/secrets/k"));
+        assert!(l.key_enforced);
+        let talker = engine(
+            "capability = \"dialogue\"\nengine = \"voice-talker\"\nmodel = \"minicpm-o-4.5\"\nport = 2\n",
+        );
+        let mut t = launch(
+            &talker,
+            catalog.get("minicpm-o-4.5").unwrap(),
+            Path::new("/m"),
+            "0.0.0.0",
+            None,
+        )
+        .unwrap();
+        apply_key(&mut t, "voice-talker", Path::new("/run/secrets/k"), "s");
+        assert!(!t.key_enforced);
     }
 }

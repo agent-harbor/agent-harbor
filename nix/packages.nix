@@ -1046,6 +1046,18 @@
       # front-end repository's tests run it, fleet scenarios included
       # (specs/Scenario-Format.md § Fleet scenarios), without building Agent
       # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
+      # The inference node and its cpu image (specs/Inference-Node.md, IN3).
+      inferenceNode = import ./inference-node.nix {
+        inherit
+          pkgs
+          lib
+          workspaceRustPlatform
+          rustWorkspaceSource
+          workspaceCargoLock
+          agentHarborVersion
+          ;
+      };
+
       ah-mock-server = workspaceRustPlatform.buildRustPackage {
         pname = "agent-harbor-mock-server";
         version = agentHarborVersion;
@@ -3513,6 +3525,8 @@
         inherit ah-release;
         # FES-M1: the mock REST server, for front-end repositories' tests.
         inherit ah-mock-server;
+        # The inference node (specs/Inference-Node.md); its images are Linux-only, below.
+        inherit (inferenceNode) ah-inference-node;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
@@ -3553,6 +3567,8 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # The inference node's cpu image (IN3; specs/Inference-Node.md).
+        inherit (inferenceNode) inference-node-image-cpu;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;

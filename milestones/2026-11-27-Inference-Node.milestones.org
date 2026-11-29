@@ -109,6 +109,11 @@
           Until then the node runs the talker from =PoC/= (the =voice-talker=
           program), and nothing edits its sources.
     - [ ] NixOS module with per-engine CPU weight and nice (IN-AREQ8).
+    - [ ] The key on every engine port (IN-AREQ9): llama.cpp (=--api-key-file=)
+          and Speaches (=API_KEY=) check it natively; the talker and
+          Kokoro-FastAPI have no key support, so the node fronts their ports
+          with a key-checking proxy. Found by IN3's smoke run on 2026-11-29: the
+          =cpu= image's port 8080 answered without the key before the fix.
 
 *** Verification
     - Integration tests with tiny models on CPU (a tiny GGUF, whisper-tiny,
