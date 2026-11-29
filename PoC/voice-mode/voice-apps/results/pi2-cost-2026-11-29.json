@@ -1,0 +1,131 @@
+{
+ "schema": "voice-apps.va-p1.pi-cost.v1",
+ "date": "2026-11-29",
+ "host": "the living-room OSMC Pi (Raspberry Pi 2 Model B Rev 1.1, glibc 2.31)",
+ "approved": "Zahary Karadjov, voice-apps question 7 answers (2026-11-29): cost only, recorded files, no microphone, no sound, nothing installed, deleted after",
+ "audio": "the first 60.0 s of VA-P1 set U in manifest order (171 items rendered on m4 with say -o, every sha256 matching va-p1-manifest.json), 16 kHz mono",
+ "binaries": "sherpa-onnx v2.0.3 linux-arm-gnueabihf-static, run through Debian 12 libc6 2.36-9+deb12u14 armhf carried in the bench directory",
+ "kodi": "idle (no active player) at the start of every run; runs niced to 19",
+ "note_max_rss": "ru_maxrss of RUSAGE_CHILDREN is the largest child so far, so only each run's first candidate's figure is its own",
+ "note_first_attempt": "a first run over the full 603.2 s was stopped after 10 min 13 s of the int8 spotter at 99.8 % of a core, unfinished",
+ "runs": [
+  {
+   "info": {
+    "model": "Raspberry Pi 2 Model B Rev 1.1",
+    "kodi_players_at_start": [],
+    "meminfo_avail_mb": 581
+   },
+   "results": [
+    {
+     "label": "C1 KWS zh-en 3M int8, 1 thread",
+     "rc": 0,
+     "stopped": null,
+     "wall_s": 75.2,
+     "cpu_s": 75.1,
+     "pct_of_one_core_realtime": 125.1,
+     "max_rss_mb": 42.1,
+     "kodi_pct_of_one_core_during": 6.2,
+     "load_before": [
+      0.92,
+      0.94,
+      0.57
+     ],
+     "hits": 0,
+     "tail": [
+      "Elapsed seconds: 62.265",
+      "RTF = 62.265/60.000 = 1.038"
+     ]
+    },
+    {
+     "label": "C1 KWS zh-en 3M fp32, 1 thread",
+     "rc": 0,
+     "stopped": null,
+     "wall_s": 77.1,
+     "cpu_s": 76.7,
+     "pct_of_one_core_realtime": 127.9,
+     "max_rss_mb": 48.9,
+     "kodi_pct_of_one_core_during": 6.2,
+     "load_before": [
+      1.02,
+      0.97,
+      0.61
+     ],
+     "hits": 0,
+     "tail": [
+      "Elapsed seconds: 66.749",
+      "RTF = 66.749/60.000 = 1.112"
+     ]
+    },
+    {
+     "label": "VAD Silero (the endpoint half of C2-C4), 1 thread",
+     "rc": 255,
+     "stopped": null,
+     "wall_s": 0.0,
+     "cpu_s": 0.0,
+     "pct_of_one_core_realtime": 0.0,
+     "max_rss_mb": 48.9,
+     "kodi_pct_of_one_core_during": 0.0,
+     "load_before": [
+      1.05,
+      1.0,
+      0.65
+     ],
+     "hits": 0,
+     "tail": [
+      "",
+      "/home/runner/work/sherpa-onnx/sherpa-onnx/sherpa-onnx/csrc/parse-options.cc:Read:357 Invalid option --num-threads=1"
+     ]
+    }
+   ]
+  },
+  {
+   "info": {
+    "model": "Raspberry Pi 2 Model B Rev 1.1",
+    "kodi_players_at_start": [],
+    "meminfo_avail_mb": 582
+   },
+   "results": [
+    {
+     "label": "C1 KWS zh-en 3M int8, 2 threads",
+     "rc": 0,
+     "stopped": null,
+     "wall_s": 58.9,
+     "cpu_s": 185.8,
+     "pct_of_one_core_realtime": 309.7,
+     "max_rss_mb": 42.3,
+     "kodi_pct_of_one_core_during": 6.5,
+     "load_before": [
+      0.83,
+      0.95,
+      0.64
+     ],
+     "hits": 0,
+     "tail": [
+      "Elapsed seconds: 45.690",
+      "RTF = 45.690/60.000 = 0.762"
+     ]
+    },
+    {
+     "label": "VAD Silero (the endpoint half of C2-C4)",
+     "rc": 0,
+     "stopped": null,
+     "wall_s": 19.8,
+     "cpu_s": 19.7,
+     "pct_of_one_core_realtime": 32.9,
+     "max_rss_mb": 42.3,
+     "kodi_pct_of_one_core_during": 6.9,
+     "load_before": [
+      2.51,
+      1.37,
+      0.8
+     ],
+     "hits": 0,
+     "tail": [
+      "51.782 -- 59.968",
+      "Saved to vad-out.wav"
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -11,6 +11,12 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+
+# A.10c Web Push sink — RFC 8291 message encryption (ECDH on P-256, HKDF,
+# AES-128-GCM) and RFC 8292 VAPID (ES256). The same versions other workspace
+# crates already use (p256 in ah-authenticator, aes-gcm and hkdf in
+# ah-vault-crypto), so nothing new enters the lockfile.
+aes-gcm = "0.10.3"
 # The `EmbeddedMigrationSet` type of the constant `build.rs` generates
 # (`store::NOTIFICATION_EMBEDDED_SET`) and the set-digest definition the
 # embedding test compares it with.
@@ -19,6 +25,9 @@ ah-db-migrations = { workspace = true }
 # (`drain_endpoint`) carries the `AgentNotice` projection every queue reader
 # renders, which lives with the rest of the shared notice types.
 ah-domain-types = { workspace = true }
+hkdf = "0.12.4"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 # Agent Notification Channel M7 — class 1. The escalation ladder's vocabulary
 # (`LadderEvent`, `StallConclusion`) and the evidence bundle it references live

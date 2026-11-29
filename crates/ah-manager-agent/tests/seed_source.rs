@@ -16,8 +16,10 @@ use std::path::Path;
 use std::process::Command;
 
 use ah_config_types::manager::ManagerContextConfig;
+use ah_lib_loader::AhLib;
 use ah_manager_agent::seed::{
-    DeltaKind, JournalItem, JournalWindow, SeedSource, build_seed, render_uncommitted,
+    DeltaKind, FocusedScope, JournalItem, JournalWindow, SeedScope, SeedSource, build_scoped_seed,
+    build_seed, render_uncommitted,
 };
 use ah_manager_agent::seed_source::read_seed_source;
 
@@ -448,4 +450,87 @@ fn a_new_file_staged_then_deleted_is_not_uncommitted_work() {
     git(root, &["add", ".ah/manager/gone.md"]);
     std::fs::remove_file(root.join(".ah/manager/gone.md")).unwrap();
     assert!(read(root).uncommitted.is_empty());
+}
+
+/// A journal entry the shipped schema accepts, with `drawer` as its drawer's
+/// lines before `:REFS:`.
+fn entry_text(name: &str, drawer: &str) -> String {
+    format!(
+        "* {name}\n:PROPERTIES:\n{drawer}\n:REFS: specs/Manager-Agent.md#fm-areq23\n:END:\n\
+         The {name} entry's first line, at agent-harbor@0123456.\n\
+         The {name} entry's second line.\n"
+    )
+}
+
+/// `FM-AREQ23`, § The seed, "Scoped seeds": as the repository grows, a
+/// focused scope's seed read from its history starts with the one before,
+/// and an entry of another campaign leaves it as it was. The scope classifies
+/// entries with the shipped entry schema, through the real `ah-lib-loader`.
+#[test]
+fn a_scoped_seed_from_history_grows_only_with_its_own_entries() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "AGENTS.md", "rules\n");
+    write(root, ".ah/workspace-index.md", "index\n");
+    commit(root, "base");
+
+    let auth = SeedScope::Focused(
+        FocusedScope::new("auth", ["api"], &AhLib::embedded())
+            .expect("the shipped entry schema resolves and compiles"),
+    );
+    let seeds = |scope: &SeedScope| {
+        build_scoped_seed(&read(root), JournalWindow::default(), scope)
+            .expect("the scope classifies")
+            .text
+    };
+    let mut previous_auth = seeds(&auth);
+    let mut previous_fleet = seeds(&SeedScope::Fleet);
+    let commits = [
+        ("fleet", ":SCOPE: fleet"),
+        ("auth", ":SCOPE: campaign\n:CAMPAIGN: auth"),
+        ("billing", ":SCOPE: campaign\n:CAMPAIGN: billing"),
+        ("auth", ":SCOPE: campaign\n:CAMPAIGN: auth"),
+        ("billing", ":SCOPE: campaign\n:CAMPAIGN: billing"),
+        ("fleet", ":SCOPE: fleet"),
+    ];
+    let mut unchanged = 0;
+    for (n, (name, drawer)) in commits.into_iter().enumerate() {
+        write(
+            root,
+            &format!("{J}/2026/11/2026-11-27T10-00-0{n}Z-{name}.org"),
+            &entry_text(&format!("{name} {n}"), drawer),
+        );
+        commit(root, &format!("{name} {n}"));
+
+        let auth_seed = seeds(&auth);
+        if name == "billing" {
+            assert_eq!(
+                auth_seed, previous_auth,
+                "the billing commit {n} moved the auth seed"
+            );
+            unchanged += 1;
+        } else {
+            assert!(
+                auth_seed.starts_with(&previous_auth) && auth_seed.len() > previous_auth.len(),
+                "the auth seed after commit {n} ({name}) does not extend the one before"
+            );
+            assert!(auth_seed.contains(&format!("* {name} {n}\n")));
+        }
+        assert!(!auth_seed.contains("billing"), "{auth_seed}");
+        previous_auth = auth_seed;
+
+        // Negative control: the fleet scope's seed grows at every commit,
+        // billing's included.
+        let fleet_seed = seeds(&SeedScope::Fleet);
+        assert!(
+            fleet_seed.starts_with(&previous_fleet) && fleet_seed.len() > previous_fleet.len(),
+            "the fleet seed after commit {n} ({name}) does not extend the one before"
+        );
+        assert_eq!(
+            fleet_seed,
+            build_seed(&read(root), JournalWindow::default()).text
+        );
+        previous_fleet = fleet_seed;
+    }
+    assert_eq!(unchanged, 2, "both billing commits were checked");
 }

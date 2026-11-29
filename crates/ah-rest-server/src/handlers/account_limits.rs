@@ -3930,26 +3930,95 @@ mod ingest_tests {
     }
 }
 
-/// `GET /api/v1/account-limits/plan-worth` (AL-AREQ12): what each priced Claude
-/// plan of this server's accounts is worth a month in API-equivalent dollars,
-/// with the estimate's basis and interval. Reads this server's own store
-/// (`ReadMode::Local`), so the accounts, the readings and the served usage
-/// come from one place. An account whose tier is unpriced, or that has no
-/// estimate, has no row.
+/// `GET /api/v1/account-limits/plan-worth` (AL-AREQ12): what each priced plan
+/// of this server's accounts is worth a month in API-equivalent dollars, per
+/// model class and speed mode, with the estimate's basis and interval. The
+/// listing computed in the last [`plan_worth::PLAN_WORTH_TTL`] is served as it
+/// is; an older one is computed again first ([`plan_worth_list`]).
 pub async fn get_plan_worth(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<crate::account_limits::plan_worth::PlanWorthList>> {
+    let list = plan_worth_list(&state, &tenant).await?;
+    Ok(Json(list.as_ref().clone()))
+}
+
+/// The organization's plan-worth listing: the kept one when it is fresh,
+/// else computed now and kept ([`compute_plan_worth`]).
+pub(crate) async fn plan_worth_list(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> ServerResult<std::sync::Arc<crate::account_limits::plan_worth::PlanWorthList>> {
+    use crate::account_limits::plan_worth::PLAN_WORTH_TTL;
+    let org_id = tenant.org_id().as_str();
+    if let Some(list) = state.plan_worth.fresh(org_id, PLAN_WORTH_TTL) {
+        return Ok(list);
+    }
+    let list = compute_plan_worth(state, tenant).await?;
+    Ok(state.plan_worth.store(org_id, list))
+}
+
+/// The plan-cost estimates a usage summary prices the organization's
+/// subscription requests with (`specs/Credentials-Management.md` § Plan cost,
+/// `specs/LLM-Request-Capture.md` LRC-AREQ2). It never waits: it takes the
+/// kept listing, however old (none: no estimates, so a subscription request
+/// keeps its `~`), and when that is missing or stale starts one computation
+/// on a task, so a later summary has it.
+pub(crate) fn plan_estimates_now(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> ah_llm_cost::session_cost::PlanEstimates {
+    use crate::account_limits::plan_worth::PLAN_WORTH_TTL;
+    let org_id = tenant.org_id().as_str().to_string();
+    let cache = &state.plan_worth;
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let claim = runtime
+        .filter(|_| cache.fresh(&org_id, PLAN_WORTH_TTL).is_none())
+        .and_then(|runtime| Some((runtime, cache.begin_refresh(&org_id)?)));
+    if let Some((runtime, claim)) = claim {
+        let (state, tenant) = (state.clone(), tenant.clone());
+        runtime.spawn(async move {
+            // Held for the task's life: released however it ends.
+            let _claim = claim;
+            match compute_plan_worth(&state, &tenant).await {
+                Ok(list) => {
+                    state.plan_worth.store(&org_id, list);
+                }
+                Err(error) => tracing::warn!(
+                    org_id = %org_id,
+                    error = %error,
+                    "the plan-worth listing for the usage summary could not be computed"
+                ),
+            }
+        });
+    }
+    cache
+        .latest(tenant.org_id().as_str())
+        .map(|list| ah_llm_usage::plan_estimates(&list))
+        .unwrap_or_default()
+}
+
+/// Compute the plan-worth listing from this server's own store
+/// (`ReadMode::Local`), so the accounts, the readings and the served usage
+/// come from one place: every account with a priced plan tier, each series
+/// the oracle prices (`plan_worth::plan_worth_rows`). An account whose tier
+/// is unpriced has no row.
+pub(crate) async fn compute_plan_worth(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> ServerResult<crate::account_limits::plan_worth::PlanWorthList> {
     use crate::account_limits::plan_worth;
     let org_id = tenant.org_id().as_str();
     let list = read_limits_list(
-        &state,
-        &tenant,
+        state,
+        tenant,
         &AccountLimitsQuery::default(),
         ReadMode::Local,
     )
     .await?;
     let priors = ah_llm_cost::plan_priors::PlanPriors::builtin().map_err(anyhow::Error::from)?;
+    let table = ah_llm_cost::PriceTable::builtin_shared()
+        .ok_or_else(|| anyhow::anyhow!("the built-in price table does not load"))?;
     let served = plan_worth::served_requests(&state.db, org_id).await?;
     let today = chrono::Utc::now().date_naive();
     let mut rows = Vec::new();
@@ -3957,7 +4026,7 @@ pub async fn get_plan_worth(
         let Some(tier) = account.plan_tier.as_deref() else {
             continue;
         };
-        if account.limit_provider != "anthropic" {
+        if ah_llm_cost::plan_priors::plan_for(&account.limit_provider, tier).is_none() {
             continue;
         }
         let readings = plan_worth::window_readings(
@@ -3970,14 +4039,21 @@ pub async fn get_plan_worth(
         )
         .await?;
         let usage = plan_worth::engine_usage(&served, &account.account_id);
-        if let Some(row) =
-            plan_worth::plan_worth_row(&priors, &account.account_id, tier, &usage, &readings, today)
-        {
-            rows.push(row);
-        }
+        rows.extend(plan_worth::plan_worth_rows(
+            &priors,
+            table,
+            &account.account_id,
+            &account.name,
+            &account.limit_provider,
+            tier,
+            &usage,
+            &served,
+            &readings,
+            today,
+        ));
     }
-    Ok(Json(plan_worth::PlanWorthList {
+    Ok(plan_worth::PlanWorthList {
         now_ms: now_ms(),
         rows,
-    }))
+    })
 }

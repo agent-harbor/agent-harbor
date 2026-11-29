@@ -165,7 +165,8 @@ def inbox_record():
     rec["items"] = [
         {"n": 1, "title": "Who may withdraw terms", "started_rel": 0.0, "ended_rel": 10.0, "end_reason": "decided",
          "decisions": ["Require the partner role."], "open": [],
-         "brief": "# Call brief: Who may withdraw terms\n\nWithdrawal needs the partner role; 1117 grants exist.\n"},
+         "brief": "# Call brief: Who may withdraw terms\n\nWithdrawal needs the partner role; 1117 grants exist. "
+                  "Today any partner may withdraw, and nobody chooses.\n"},
         {"n": 2, "title": "Compiler ticks", "started_rel": 10.0, "ended_rel": 20.0, "end_reason": "user_next",
          "decisions": [], "open": [],
          "brief": "# Call brief: Compiler ticks\n\nThe recorder counts 2021 branches.\n"},
@@ -174,7 +175,8 @@ def inbox_record():
         mark("talker_audible_playback", 12.3, 0, response_id="o2", kind="opening", item=2)]
     rec["transcript"] = [dict(e, item=1) for e in rec["transcript"]] + [
         {"type": "transcript", "role": "assistant", "turn": 0, "kind": "opening", "item": 2,
-         "text": "Now the recorder: it counts 2021 branches, and like the partner role, 1117 grants."},
+         "text": "Now the recorder: it counts 2021 branches, and like the partner role, 1117 grants. "
+                 "Nobody chooses yet."},
     ]
     return rec
 
@@ -187,6 +189,9 @@ def test_each_item_reports_its_seam_and_the_facts_that_leaked_from_another_item(
     leaks = {(leak["fact"], leak["from_item"]) for leak in rows[1]["leaks"]}
     assert ("1117", 1) in leaks and ("partner", 1) in leaks
     assert not any(leak["fact"] in ("2021", "recorder", "branches") for leak in rows[1]["leaks"])
+    # A word that appears once in another brief is not evidence (the 4a rerun flagged
+    # "choose", "require", "deciding"): it must be in that item's title or repeat there.
+    assert not any(leak["fact"] in ("chooses", "nobody") for leak in rows[1]["leaks"])
     assert rows[0]["leaks"] == []
 
 
@@ -199,3 +204,36 @@ def test_the_report_has_an_items_section_for_an_inbox_call(tmp_path):
     assert "## Items (reset arm, order [1, 0])" in text
     assert "seam 2.30 s" in text and "leaked from item 1" in text and "1117" in text
     assert "verdict-1.md" in text and "verdict-2.md: none" in text
+
+
+def test_window_4b_an_inbox_calls_verdict_section_shows_each_items_verdict(tmp_path):
+    """Window 4b: an inbox call writes verdict-<n>.md, and the Verdict section said
+    "no verdict.md in this record" for every call."""
+    call = tmp_path / "call-4"
+    call.mkdir()
+    rec = inbox_record()
+    rec["decisions"] = [{"turn": 2, "text": "Require the partner role", "item": 1}]
+    (call / "call.json").write_text(json.dumps(rec))
+    (call / "verdict-1.md").write_text("# Verdict\n\nDecision: Require the partner role.\n")
+    text = ca.report(call)
+    section = text[text.index("## Verdict"):]
+    assert "no verdict.md" not in section
+    assert "### Item 1: " in section and "Decision: Require the partner role." in section
+    assert "### Item 2: " in section and "(no verdict-2.md)" in section
+    assert "1 of 1 recorded decisions appear in the verdicts" in section
+
+
+def test_q17_a_the_report_says_whether_the_opening_was_prepared(tmp_path):
+    """The before/after of the prepared opening (question 17, A): each opening's timing
+    says whether it was made while the call rang."""
+    call = tmp_path / "call-5"
+    call.mkdir()
+    rec = inbox_record()
+    rec["timings"] = [{"type": "timing", "turn": 0, "what": "opening", "secs": 0.4, "prepared": True},
+                      {"type": "timing", "turn": 0, "what": "opening", "secs": 3.1, "prepared": False},
+                      {"type": "timing", "turn": 1, "what": "reply", "secs": 1.9}]
+    (call / "call.json").write_text(json.dumps(rec))
+    text = ca.report(call)
+    assert "page timing: turn 0 opening 0.40 s (prepared)" in text
+    assert "page timing: turn 0 opening 3.10 s (live)" in text
+    assert "page timing: turn 1 reply 1.90 s\n" in text

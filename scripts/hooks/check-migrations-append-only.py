@@ -1483,7 +1483,15 @@ def print_checksums(paths: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="The migration gates of specs/Database-Promotion-Gates.md (see the header)."
+        description="The migration gates of specs/Database-Promotion-Gates.md (see the header).",
+        # `@listfile` reads one argument per line from `listfile`: the
+        # `--checksum` caller's own file list can run past Windows'
+        # ~32,767-character CreateProcess command-line limit (the pinned
+        # migration roots alone are already ~36 KB of relative paths), which
+        # `std::process::Command` on Windows surfaces as `ERROR_FILENAME_EXCED_RANGE`.
+        # No existing caller passes an argument starting with `@` (git
+        # refspecs and migration paths never do), so this is additive.
+        fromfile_prefix_chars="@",
     )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--range", metavar="BASE..HEAD", help="compare HEAD's tree with --target's frozen tree")

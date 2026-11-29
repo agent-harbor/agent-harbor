@@ -50,6 +50,10 @@ pub struct TaskContext {
     pub name: Arc<str>,
     pool_wait_nanos: AtomicU64,
     acquisitions: AtomicU64,
+    /// Values the unit read once and its later steps reuse ([`Self::memo`]),
+    /// by key: kept for the unit alone, so nothing outlives it.
+    memos:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl TaskContext {
@@ -59,6 +63,7 @@ impl TaskContext {
             name: name.into(),
             pool_wait_nanos: AtomicU64::new(0),
             acquisitions: AtomicU64::new(0),
+            memos: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -70,6 +75,21 @@ impl TaskContext {
     /// Pooled connections acquired so far.
     pub fn acquisitions(&self) -> u64 {
         self.acquisitions.load(Ordering::Relaxed)
+    }
+
+    /// The value memoized under `key` for this unit, if any.
+    pub fn memo<T: std::any::Any + Send + Sync>(&self, key: &str) -> Option<Arc<T>> {
+        let memos = self.memos.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(memos.get(key)?).downcast::<T>().ok()
+    }
+
+    /// Memoize `value` under `key` for the rest of this unit (HHP-M6: a
+    /// request's steps read a session's row once).
+    pub fn remember<T: std::any::Any + Send + Sync>(&self, key: &str, value: Arc<T>) {
+        self.memos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.to_string(), value);
     }
 
     fn add_pool_wait(&self, wait: Duration) {
