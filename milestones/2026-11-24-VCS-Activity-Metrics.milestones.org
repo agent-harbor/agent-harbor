@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VAM-M1 to VAM-M4 completed (VAM-M4, the forge import, 2026-11-29, 369439fdae); their spec amendments were approved 2026-11-29 by operator (relayed by fm-mgr), and so were Q4 (never verify signatures) and Q2 (add *.snap and *.designer.cs to the generated list, and a documentation file type). Next: VAM-M6 (Q2) after RSF-M1, then VAM-M5 once FOBS-M8 exists.
-  :last_updated: 2026-11-27
-  :current_milestone: VAM-M6
-  :executive_summary: Approved 2026-11-26; VAM-M1 (local counting), VAM-M2 (OTLP export, Grafana recipes) and VAM-M3 (author registry from local features) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
+  :next_steps: VAM-M1 to VAM-M4 completed (VAM-M4, the forge import, 2026-11-29, 369439fdae); their spec amendments were approved 2026-11-29 by operator (relayed by fm-mgr), and so were Q4 (never verify signatures) and Q2 (add *.snap and *.designer.cs to the generated list, and a documentation file type). VAM-M6 (Q2) completed 2026-11-29 (e47fe37a82); its spec amendments (the documentation class's place, attribute-only marking, the file-type map version 2) await operator review. Next: VAM-M5 once FOBS-M8 exists.
+  :last_updated: 2026-11-29
+  :current_milestone: VAM-M5
+  :executive_summary: Approved 2026-11-26; VAM-M1 (local counting), VAM-M2 (OTLP export, Grafana recipes), VAM-M3 (author registry from local features), VAM-M4 (forge import) and VAM-M6 (Q2: snapshot and designer files generated, a documentation file type) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
   :END:
 
 * Introduction
@@ -411,7 +411,7 @@
 
 ** VAM-M6: Generated-list additions and the documentation file type (Q2)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VAM-M1
    :complexity: small
    :END:
@@ -420,12 +420,27 @@
    fm-mgr): both. Built after RSF-M1, the operator's next item.
 
 *** Deliverables
-    - [ ] The name-based =generated= list gains =*.snap= and =*.designer.cs=.
-    - [ ] A file type =documentation= for paths =.gitattributes= marks =linguist-documentation= (read with =check-attr --source= from the default-branch tip, like =linguist-generated= and =linguist-vendored=), with its place in the classification order, the =file_type= label value, and the Grafana dashboard and docs updated.
-    - [ ] The counting-rules version is bumped, so commits already cached are classified again. The =ah_vcs_activity_info= label changes.
+    - [X] The name-based =generated= list gains =*.snap= and =*.designer.cs=. As implemented: =GENERATED_SUFFIXES= in =crates/ah-vcs-activity/src/file_types.rs=, compared lowercased like the other names (=Form1.Designer.cs=), any =.snap= file, not only one under =__snapshots__=.
+    - [X] A file type =documentation= for paths =.gitattributes= marks =linguist-documentation= (read with =check-attr --source= from the default-branch tip, like =linguist-generated= and =linguist-vendored=), with its place in the classification order, the =file_type= label value, and the Grafana dashboard and docs updated. As implemented: the attribute is read like the other two, from each commit's own tree (the spec's rule since VAM-M1; "the default-branch tip" above was a slip, the tip is where =.mailmap= is read); the class comes after =vendored=, =generated= and =lockfile= and before the exact names and extensions; only a set attribute marks a path; =FILE_TYPES= has 58 values; the =check-attr= parser maps its output by the number of attributes asked. The guide (=docs/guides/vcs-activity-metrics.md=) lists the four classes and their order; the dashboard's descriptions say documentation counts as hand-written, and its queries are unchanged (=file_type!~"generated|vendored|lockfile"= still excludes what it excluded).
+    - [X] The counting-rules version is bumped, so commits already cached are classified again. The =ah_vcs_activity_info= label changes. As implemented: the version that moves is the file-type map's, =FILE_TYPE_MAP_VERSION= 1 to 2 (=file_type_map="2"=), because the spec's § File types says a changed map bumps the map version; =counting_rules= stays 2. The cache is keyed by both, so every cached commit is read again either way.
 
 *** Verification
     - test_name: vam_generated_vendored_and_lock_files_are_classified
       file: crates/ah-vcs-activity/tests/ (existing VAM-M1 test, extended)
-      description: =.snap= and =*.designer.cs= files count as =generated=; a path marked =linguist-documentation= counts as =documentation=; the other classes are unchanged.
-      status: pending
+      description: =.snap= and =*.designer.cs= files count as =generated=; a path marked =linguist-documentation= counts as =documentation=; the other classes are unchanged. As extended: a documentation path that is also generated, vendored or a lock file keeps that class; =-linguist-documentation= and =linguist-documentation=false= mark nothing. Seen red before the implementation (=generated= 4 for 9: the snapshot and designer files were not generated).
+      status: passing 2026-11-29 (e47fe37a82; =just test-rust-package-focused ah-vcs-activity -E 'test(vam_generated_vendored_and_lock_files_are_classified)'=)
+    - test_name: classes_then_names_then_extensions, documentation_comes_after_the_reserved_classes
+      file: crates/ah-vcs-activity/src/file_types.rs
+      description: Unit tests. The first gains the snapshot and designer names (and =Form1.cs= still =csharp=); the second, added in VAM-M6, checks the documentation class's place against each reserved class and an exact name.
+      status: passing 2026-11-29 (e47fe37a82; =just test-rust-package-focused ah-vcs-activity -E 'all()'=)
+    - test_name: revert probes, lint and regressions
+      file: (no file)
+      description: Each guard was broken, its test seen red, and the file restored exactly (file hash and git diff hash equal before and after). The probes: =.snap= dropped from the names (generated 7 for 9; and the unit test); =.designer.cs= dropped (generated 6 for 9; and the unit test); the documentation class disabled (documentation None for 4; and its unit test); the =check-attr= parser back to two attributes per path (generated 8 for 9); the map version back to 1 (=report::tests::the_exposition_is_the_counts_under_their_names= and ah-rest-server =vam_otlp_series_match_the_local_report=). Lint: =cargo clippy -p ah-vcs-activity --all-targets -- -D warnings= clean; the commit's pre-commit hooks (clippy over the touched packages and their dependents, cargo fmt, prettier, cspell, markdownlint) passed. Also passing: ah-vcs-activity (40) and ah-rest-server =vcs_activity_export= and =vcs_activity_consumer= (6).
+      status: passing 2026-11-29 (e47fe37a82)
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Generated, vendored and lock files; File types; Q2; Implementation; Key Integration Tests
+      summary: As implemented in VAM-M6 (amended in VAM-M6, approval pending operator review). (1) The documentation class comes after vendored, generated and lockfile and before the exact names and extensions: a documentation path that is also vendored, generated or a lock file keeps that class, so file_type!~"generated|vendored|lockfile" excludes exactly what it excluded before; Linguist applies its three attributes independently (each only removes a file from the language statistics, docs/overrides.md) and orders nothing, so the order is the label's. (2) Only a set linguist-documentation marks a path: the map adopts none of Linguist's built-in documentation paths (docs/, README, ...), which -linguist-documentation exists to undo in Linguist, because the decision names only the paths .gitattributes marks; so unset, false and unspecified mark nothing and have nothing to undo. (3) The version bumped is FILE_TYPE_MAP_VERSION (1 to 2, file_type_map="2"), by § File types' own rule, not COUNTING_RULES_VERSION as the milestone's deliverable says; counting_rules stays 2. Also recorded, as the decision's literal reading rather than an amendment: .snap is any file so named, and names are compared lowercased as before. The Q2 entry now says implemented.
+      commits: e47fe37a82 (feat(vcs-activity): snapshot and designer files, documentation class (VAM-M6))
+      approval: pending operator review
