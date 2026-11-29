@@ -120,6 +120,30 @@ pub fn user_message_payload(session_id: &str, text: &str, uuid: &uuid::Uuid) -> 
     })
 }
 
+/// The answer to a pending `can_use_tool` request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApprovalAnswer {
+    /// Run the tool with `input` (the request's own input, echoed as
+    /// `updatedInput`).
+    Allow { input: Value },
+    /// Refuse it, telling the agent `message`.
+    Deny { message: String },
+}
+
+/// The JSON payload of one approval answer (spec § Request shapes,
+/// "Answering an approval"): `{"type": "control_response", "response":
+/// {"subtype": "success", "request_id", "response": {"behavior", …}}}`.
+pub fn control_response_payload(request_id: &str, answer: &ApprovalAnswer) -> Value {
+    let behavior = match answer {
+        ApprovalAnswer::Allow { input } => json!({"behavior": "allow", "updatedInput": input}),
+        ApprovalAnswer::Deny { message } => json!({"behavior": "deny", "message": message}),
+    };
+    json!({
+        "type": "control_response",
+        "response": {"subtype": "success", "request_id": request_id, "response": behavior},
+    })
+}
+
 /// Every session of a list walk, deduplicated by id, in first-seen order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionList {
@@ -415,8 +439,54 @@ impl CloudClient {
     pub async fn post_user_message(&self, id: &str, text: &str) -> Result<SendOutcome, CloudError> {
         validate_session_id(id)?;
         let uuid = uuid::Uuid::new_v4();
-        // `{"events": [{"payload": P}]}`, one event per send.
-        let body = json!({"events": [{"payload": user_message_payload(id, text, &uuid)}]});
+        self.post_event(id, user_message_payload(id, text, &uuid), uuid).await
+    }
+
+    /// `POST …/sessions/{id}/events` with one `control_response` answering
+    /// the `can_use_tool` request `request_id` (spec § Approvals: `ah cloud
+    /// approve`). The shape follows the 2.1.322 binary; answering this way is
+    /// not yet verified live. The returned `uuid` is a local id only: the
+    /// payload carries none.
+    pub async fn post_control_response(
+        &self,
+        id: &str,
+        request_id: &str,
+        answer: &ApprovalAnswer,
+    ) -> Result<SendOutcome, CloudError> {
+        validate_session_id(id)?;
+        self.post_event(
+            id,
+            control_response_payload(request_id, answer),
+            uuid::Uuid::new_v4(),
+        )
+        .await
+    }
+
+    /// `POST /v1/code/sessions/{id}/archive` with `{}` (read from the
+    /// 2.1.322 binary; **not verified live**, so nothing calls it while
+    /// [`crate::archive::ARCHIVE_ENDPOINT_VERIFIED`] is false).
+    pub async fn archive_session(&self, id: &str) -> Result<(), CloudError> {
+        validate_session_id(id)?;
+        let url = self.endpoint(&[id, "archive"])?;
+        self.send(
+            Method::POST,
+            url,
+            Some(json!({})),
+            EVENTS_TIMEOUT,
+            Call::PostEvents(id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// `{"events": [{"payload": P}]}`, one event per post.
+    async fn post_event(
+        &self,
+        id: &str,
+        payload: Value,
+        uuid: uuid::Uuid,
+    ) -> Result<SendOutcome, CloudError> {
+        let body = json!({"events": [{"payload": payload}]});
         let url = self.endpoint(&[id, "events"])?;
         let answer = self
             .send(
@@ -496,6 +566,15 @@ impl CloudClient {
     }
 
     fn status_error(&self, status: StatusCode, body: &str, call: Call<'_>) -> CloudError {
+        // Before the 401 rule: Claude may refuse an untrusted device with a
+        // 401, and that is not an expired login.
+        if !status.is_success() {
+            if let Some(refusal) = crate::error::trusted_device_refusal(body) {
+                return CloudError::TrustedDeviceRequired {
+                    refusal: refusal.to_owned(),
+                };
+            }
+        }
         match (status.as_u16(), call) {
             (401, _) => CloudError::LoginExpired {
                 detail: "the API answered 401".to_owned(),
@@ -644,6 +723,26 @@ mod tests {
         assert_eq!(
             client.endpoint(&["session_a", "events"]).unwrap().as_str(),
             "https://relay.example.invalid/prefix/v1/code/sessions/session_a/events"
+        );
+    }
+
+    #[test]
+    fn control_response_has_the_binary_shape() {
+        let allow = ApprovalAnswer::Allow {
+            input: json!({"command": "cargo test"}),
+        };
+        assert_eq!(
+            control_response_payload("req_1", &allow),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": "req_1",
+                "response": {"behavior": "allow", "updatedInput": {"command": "cargo test"}}}})
+        );
+        let deny = ApprovalAnswer::Deny {
+            message: "no".into(),
+        };
+        assert_eq!(
+            control_response_payload("req_1", &deny)["response"]["response"],
+            json!({"behavior": "deny", "message": "no"})
         );
     }
 

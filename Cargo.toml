@@ -157,6 +157,10 @@ members = [
   "crates/ah-extensions",
   # CFG7: shared file-reference resolver (ah-db:// virtual files + ah-lib:// assets)
   "crates/ah-file-ref",
+  # The fleet balance model (specs/Fleet-Balance/Balance-Model.md, FBAL-M1):
+  # pure computation of the snapshot from verdicts and measurements; no I/O,
+  # no async runtime, the clock injected.
+  "crates/ah-fleet-balance",
   "crates/ah-fleet-orchestrator",
   "crates/ah-fleetctl",
   "crates/ah-followerd",
@@ -188,6 +192,7 @@ members = [
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
   "crates/ah-inbox",
+  "crates/ah-inference-node",
   # The intents resolver (specs/Intents.md): agent-harbor:// intents parsed
   # and decided by origin, for the URL handler, ah open, the TUI and the server.
   "crates/ah-intents",
@@ -365,8 +370,8 @@ members = [
   "crates/ah-secret-prompt",
   "crates/ah-semantic-index",
   "crates/ah-server",
+  "crates/ah-session-subset",
   "crates/ah-session-supervision",
-  "crates/ah-session-view",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
   "crates/ah-spend-gate",
@@ -404,6 +409,9 @@ members = [
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
+  # ELF/Mach-O image inspection shared by `ah branch exec` and the
+  # AgentHarborFS interpose shim (which images a bound process may start)
+  "crates/ah-unix-image",
   "crates/ah-user-presence",
   # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault",
@@ -411,6 +419,9 @@ members = [
   "crates/ah-vault-crypto",
   # Vault sync protocol client (M4 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault-sync-client",
+  # VCS activity metrics: per-author commits and lines from the repository
+  # state fetcher's mirrors (VCS-Activity-Metrics.md, VAM-M1)
+  "crates/ah-vcs-activity",
   "crates/ah-vm",
   # VM-powered Computer Use: RFB/VNC client (framebuffer capture + input)
   "crates/ah-vm-computer-use",
@@ -626,6 +637,7 @@ ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }
 ah-extras = { package = "ah-extensions", path = "./crates/ah-extensions" }
 ah-file-ref = { path = "./crates/ah-file-ref" }
+ah-fleet-balance = { path = "./crates/ah-fleet-balance" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
@@ -647,6 +659,7 @@ ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-inbox = { path = "./crates/ah-inbox" }
+ah-inference-node = { path = "./crates/ah-inference-node" }
 ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
@@ -723,8 +736,8 @@ ah-screen-archive = { path = "./crates/ah-screen-archive" }
 ah-secret-prompt = { path = "./crates/ah-secret-prompt" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
+ah-session-subset = { path = "./crates/ah-session-subset" }
 ah-session-supervision = { path = "./crates/ah-session-supervision" }
-ah-session-view = { path = "./crates/ah-session-view" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-spend-gate = { path = "./crates/ah-spend-gate" }
@@ -743,10 +756,12 @@ ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
+ah-unix-image = { path = "./crates/ah-unix-image" }
 ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }
 ah-vault-sync-client = { path = "./crates/ah-vault-sync-client" }
+ah-vcs-activity = { path = "./crates/ah-vcs-activity" }
 ah-vm = { path = "./crates/ah-vm" }
 ah-vm-computer-use = { path = "./crates/ah-vm-computer-use" }
 ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
@@ -776,6 +791,9 @@ assert_cmd = "2.0"
 # RealEmailApiClient surface is shipped so M3 can wire production.
 async-imap = "0.11"
 async-trait = "0.1"
+# The inference node's HTTP server (Inference-Node.md); the same 0.8 line
+# llm-api-proxy pins locally.
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 blake3 = "1.8"
 browser-credentials-migration = { path = "./crates/browser-credentials-migration" }
@@ -1265,7 +1283,7 @@ panic = "abort"
 # The release configuration without the release build's link-time cost, for
 # tests that must judge what a RELEASE build of a crate contains (WA3's
 # `test_preparation_abort_points_absent_from_release_builds` scans a program
-# linking `ah-session-view` for the test-only abort points). It inherits every
+# linking `ah-session-subset` for the test-only abort points). It inherits every
 # setting that decides what is compiled in — `debug-assertions = false` (the
 # `cfg(debug_assertions)` the abort points are gated on), `opt-level = 3`,
 # `panic = "abort"`, no overflow checks — and changes only how the code is

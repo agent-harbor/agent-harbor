@@ -1,0 +1,119 @@
+#+TITLE: A session's event stream numbers and resumes its events differently on the daemon than on a fresh server
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress -- fixed on the legacy stream; the topic stream was already right
+  :recorded: 2026-11-27
+  :observed_in: home-pc, the per-user daemon (ah 0.6.17-dev, release channel), against a fresh server of the same build; measured by ctf-live via the ctf-proto manager (Note 455)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (=/sessions/{id}/events=, =/events/history=), the session event hub and its ring buffer
+  :milestone: milestones/2026-11-03-Front-End-Surfaces.milestones.org (FES-AREQ9)
+  :spec: specs/REST-Service/API.md (the event hub's "Late joiners" rule; § Paginated Event History)
+  :END:
+
+* Observed
+
+  - *On a fresh server* a session numbers its events from 1, and a resume
+    (=Last-Event-ID= = n) resends nothing at or before n.
+  - *On home-pc's daemon* each session starts with one event that carries no
+    =id= but is counted by =/events/history=, and a resume resends the
+    cursor's own event, again without an =id=.
+
+** Measured on a private server, ah 0.6.17 (2026-11-28)
+
+   Reported by ctf-live, relayed by the ctf-proto manager (Notes 538 to 540).
+
+   A fresh =ah server start= (its own state directory, loopback port, API
+   key), one probe session created through =POST /api/v1/tasks=. Its stream
+   =GET /api/v1/sessions/{id}/events= was read twice with =curl -N= and no
+   =Last-Event-ID=: once from the moment the session was created (live,
+   15 s), then again after it had ended (a replay, 8 s). Only each frame's
+   id, the event's =type= and =timestamp= were compared.
+
+   - (a) Live frames carry no id after the first. Live, the stream sent
+     seven frames: the first with id 1, the six after it with no id. The
+     replay of the same session sent the same seven events with ids 1 to 7.
+   - (b) The replay is ordered by timestamp, the live stream by event order.
+     Live order: =status= (queued), =workspace= (provisioning),
+     =session_repo_inventory_sample=, =status= (failed), =workspace= (error),
+     =status= (failed), =status= (failed). Replay order:
+     =session_repo_inventory_sample= first, then the other six in their live
+     order. Its timestamp is in whole seconds (…823000) while its
+     neighbours' carry milliseconds (…823329, …823527), so a sort by
+     timestamp moves it ahead of two events that were sent before it.
+   - Consequence for a client: a session followed live and the same session
+     loaded after its end hold the same events in different orders, and a
+     reconnect cannot resume after the last id read (live, the only id is 1;
+     resuming after it resends the whole session, in replay order). A client
+     that follows a session can only read it again from its start on every
+     reconnect.
+
+   Where it comes from (FES-M2 driver, reading
+   =crates/ah-rest-server/src/handlers/sessions.rs=):
+   - Replayed events are framed with =session_event_to_sse_with_id=.
+   - Live events are framed with =session_event_to_sse=, which sets no
+     =id=.
+   - =merge_session_event_sources= sorts even a single store's events by
+     time (=chronologically_sorted_session_events=), so a whole-second
+     timestamp reorders events that store order had right.
+
+* Expected
+
+  =specs/REST-Service/API.md=, "Late joiners", already decides this:
+  - a subscriber names the last sequence number it holds (SSE
+    =Last-Event-ID=);
+  - the handover from history to live has "no gap and no duplicate";
+  - events are de-duplicated by sequence number.
+
+  So every event of a session's stream carries its sequence number as its
+  =id=, history counts exactly the events the stream numbers, and a resume
+  after =n= delivers =n+1= onwards. The fresh server's behaviour is the
+  intended one. What the spec does not say outright, and should, is that no
+  event is ever sent without an =id=, the first one included. A client
+  cannot de-duplicate an event it cannot name.
+
+* Evidence
+
+  - Observed by ctf-live, 2026-11-27, on home-pc's daemon at =127.0.0.1:3005=
+    and on a fresh server of the same build, and relayed as Note 455.
+  - The daemon runs the release 0.6.17 build of 2026-11-25. Before fixing,
+    reproduce on current =agents=: the event hub may have changed since.
+
+* Hypotheses
+
+  1. The daemon's sessions begin with an event written before the session's
+     sequence counter starts (a launch-time =session_metadata= or status
+     event), which the stream sends without an id while history counts it.
+  2. The resume path treats =Last-Event-ID= as inclusive, re-sending the
+     cursor's event, and drops the id it re-sends.
+
+* Fix (FES-M2 driver, 2026-11-28; manager Notes 538 and 539)
+
+  - *The topic stream is already right.* On current =agents=, a server's
+    =DatabaseSessionStore= serves a session's stream from its topic (HHP-M4,
+    be2c267589, 2026-11-26). Every frame carries its =session_events.seq=,
+    the replay keeps event order, and a resume is exact. The release 0.6.17
+    builds measured above predate that commit.
+    =crates/ah-rest-server/tests/session_event_ids.rs=
+    (=live_and_replayed_frames_carry_the_same_ids_in_event_order=) now
+    checks it.
+  - *The legacy stream is fixed.* It serves the stores without topics: the
+    in-memory store and the mock server's stores, which front-ends' tests
+    read.
+    - Its live timeline frames continue the replay's numbering, so every one
+      carries the id the replay gives it.
+    - A single store's history keeps its own order, so the replay is in
+      event order (=merge_session_event_sources=).
+    - =the_legacy_stream_numbers_live_frames_as_its_replay_does= failed
+      before the change ("live frame "first" carries no id") and passes
+      after it.
+  - *Derived publications stay unnumbered.* The prevented-halts publication
+    and =cache_warmth= carry no id and take no number, as
+    =specs/Prevented-Halts-Metric.md= requires.
+  - *Not changed.* A history merged from two stores (SQL rows and a
+    recording) still interleaves them by time keys, which can reorder a
+    store's own events whose timestamps go backwards.
+  - *Not changed: the source of the coarse timestamps.* The badge
+    attribution events (=session_repo_inventory_sample=, commit
+    attribution) take their time from =ah_badge_attribution::unix_now=, which
+    is whole seconds. Their consumers in =ah-analytics= read that unit, so
+    moving them to milliseconds is a follow-up of its own.

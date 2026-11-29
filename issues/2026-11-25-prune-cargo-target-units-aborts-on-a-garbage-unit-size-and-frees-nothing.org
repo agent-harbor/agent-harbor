@@ -1,0 +1,35 @@
+#+TITLE: scripts/prune-cargo-target-units.sh reports "pruned N unit(s), 0.0MiB" and frees nothing when a unit's size reads as garbage
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ manager-act 525f25648, gpu-server-002, target ~/.cache/ah/cargo-target/3b30bb7ceded48d6
+  :area: `scripts/prune-cargo-target-units.sh` line 1048
+  :END:
+
+* Observed
+
+  On 2026-11-25, with /home at 25 GB free and the target at 101 GB, two passes with
+  `--cap=30G --min-age-minutes=20 --max-unused-days=1` printed
+
+  #+begin_example
+  prune  ffc9a46c7de50bba  0.0MiB  last used 498784h ago
+  scripts/prune-cargo-target-units.sh: line 1048: pruned_total_kib + 1.47426e-306: arithmetic syntax error: invalid arithmetic operator (error token is ".4...
+  prune-cargo-target-units: pruned 2889 unit(s), 0.0MiB; deferred 0 profile(s)
+  #+end_example
+
+  The first pass freed 16.2 GiB; the second freed nothing, and `debug/deps` stayed at 84 GB. A unit
+  whose size field is a floating-point garbage value ("last used 498784h ago" means its mtime read as 0)
+  poisons the running total, and the pass ends without pruning the units after it.
+
+* Workaround used
+
+  Deleting old, large, extension-less executables in `debug/deps` (`find ... -size +80M -mmin +90 !
+  -name '*.*' -delete`) freed 20 GB; cargo relinks them on demand.
+
+* Next
+
+  Find why a unit's size is read as a float (a unit with no files left, an empty `du`, locale-dependent
+  output), guard the arithmetic, and add a case to the script's tests (`just test-*` for
+  prune-cargo-target-units).

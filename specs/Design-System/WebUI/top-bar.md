@@ -198,14 +198,16 @@ conversation and the new-conversation page show only the "every page" slots
   closes it. Max height 70 vh, scrolls inside with the quiet scrollbar.
 - **TOP-64 Theme picker.** Below the destinations, after a divider, a
   "Theme ▸" row (the shared `.popup-item`, a palette icon, the current choice
-  as its trailing meta text, a chevron; `aria-haspopup="menu"`,
+  as its trailing meta text (the theme's name; for `system` the theme it
+  shows now, "System → Graphite"), a chevron; `aria-haspopup="menu"`,
   `aria-expanded`) opens a traditional cascading submenu beside the panel
   (a `role="menu"` named "Theme", the shared `.popup-surface`), on the
   panel's right, else its left, its first row level with the row and kept
   inside the viewport (`submenuPosition` in the shared popup-position
   helper). Its items are `menuitemradio`s, the chosen one `aria-checked`
   with a leading brand check in its own 16 px column: "System (dark/light)"
-  first (the default, following `prefers-color-scheme`), then every theme of
+  first (the default, following `prefers-color-scheme`; its meta text the
+  theme it shows now, "→ Graphite"), then every theme of
   [Themes.md](../Themes.md), each its name, the editor scheme it is modelled
   on as muted meta text, and a live preview of the UI in that theme
   (`ThemePreview`, 176 px, 6 px rounded: the page and a card, a primary
@@ -649,7 +651,7 @@ just webui-screenshot-stories --group themes --sizes 1280 --themes dark \
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- | ----------- |
 | `shell`          | `shell-top-bar--task-page`, `shell-top-bar--conversation`, `pages-taskdetails--default`, `pages-home--new-conversation`, `pages-home--conversation`, `pages-dashboard--default`, `components-layout-navbar--default`                                                                                                                                                                                                                                                                      | 900, 1280, 1600, 1920 | dark, light |
 | `states-top-bar` | `shell-top-bar--task-page-six-agents`, `pages-taskdetails--one-agent`, `pages-taskdetails--six-agents`, `pages-taskdetails--narrow`, `components-layout-navbar--narrow-viewport`                                                                                                                                                                                                                                                                                                          | 900, 1280             | dark, light |
-| `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `task-details-taskprogressviewer--milestones-view`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`                                   | 1280, 1600            | dark, light |
+| `popups` (bar)   | `shell-top-bar--search-completions`, `shell-top-bar--search-fails`, `pages-taskdetails--pie-popup`, `pages-taskdetails--pie-popup-clipboard-refuses`, `pages-taskdetails--pie-popup`, `components-workspaceswitcher--dropdown-open`, `components-workspaceswitcher--with-template-picker`, `components-taskdetails-openinidebutton--story-task-details-open-ide-local-and-remote`, `task-details-sessionbreadcrumbs--dropdown-open`                                                       | 1280, 1600            | dark, light |
 | strip            | `components-taskdetails-activitystrip--default`, `components-taskdetails-activitystrip--running`, `components-taskdetails-activitystrip--viewing`, `components-taskdetails-activitystrip--idle-spans`, `components-taskdetails-activitystrip--mostly-idle`, `components-taskdetails-activitystrip--mostly-active`, `components-taskdetails-activitystrip--empty`; `components-taskdetails-timelinescrub--one-hour-terminal`, `components-taskdetails-timelinescrub--five-thousand-events` | 1280                  | dark, light |
 | `components`     | `components-taskdetails-progressdot--all-states`, `shell-top-bar--task-page`, `shell-top-bar--status-bar-row`, `task-details-instructionscard--full-featured-session`                                                                                                                                                                                                                                                                                                                     | 1280 (zoom 2×)        | dark, light |
 | legacy (popups)  | `components-layout-accountmenu--local-mode`, `components-layout-accountmenu--platform-mode`, `components-layout-accountmenu--no-executors`; `task-details-sessiontimelinescrubber--default`, `task-details-sessiontimelinescrubber--with-branch-points`                                                                                                                                                                                                                                   | 1280                  | dark        |
@@ -658,31 +660,38 @@ Also in `task-details-sessionbreadcrumbs--*` (`simple-task`, `with-active-agents
 `parallel-agents`, `large-scale`, `viewing-reviewer`, `compaction-origin`) for
 the crumbs in isolation at 1280.
 
-**Needs a popup-open story** (the capture-tooling agent adds them). The
-`Shell/Top bar` stories are the task details and home pages themselves
-(their Views and ViewModels over the stand-ins), so a popup has the whole
-page's height:
+**Popup-open stories.** The `Shell/Top bar` stories are the task details
+and home pages themselves (their Views and ViewModels over the stand-ins),
+so a popup has the whole page's height. They exist (2026-11-26):
 
 - `shell-top-bar--hamburger-open` — the menu panel open with its Theme
   submenu beside it (TOP-8, TOP-64); `-light`, the same in the light theme;
   `-narrow` and `-narrow-light`, at phone width, the submenu in place.
   `pages-taskdetails--hamburger-menu-open` shows the panel alone in the page.
-- `shell-top-bar--priority-menu-open` and `shell-top-bar--priority-change-fails`
-  (TOP-17).
-- `shell-top-bar--share-open` (GUI: Markdown + HTML downloads) and
-  `shell-top-bar--share-open-tui` (plain text) (TOP-23).
-- `shell-top-bar--open-in-ide-open` (TOP-24) in the bar context.
-- `shell-top-bar--workspace-switcher-open` (in the bar, TOP-11).
-- `shell-top-bar--strip-popup-commit` and `shell-top-bar--strip-popup-moment`
-  (Create Branch), opened by hovering/focusing a tick (TOP-31).
-- `shell-top-bar--search-loading`, `shell-top-bar--search-no-matches`
-  (TOP-27).
-- `shell-top-bar--manager-popup-open` (TOP-21) in the real bar.
-- `shell-top-bar--sidebar-maximized` (toggle pressed and maximized states,
-  TOP-5) and `shell-top-bar--keyboard-focus` (focus ring on each control).
-- `pages-taskdetails--pie-popup-sessions` (the Sessions view, TOP-15) and
-  `pages-taskdetails--pie-popup-no-branch` (Manager conversation, switch
-  only).
+- `shell-top-bar--priority-menu-open` (TOP-17),
+  `shell-top-bar--workspace-switcher-open` (TOP-11),
+  `shell-top-bar--strip-popup-commit` and `--strip-popup-moment` (Create
+  Branch), opened by focusing a tick (TOP-31).
+- `shell-top-bar--search-completions`, `--search-fails`, `--search-loading`
+  (the search never answering) and `--search-no-matches` (TOP-27).
+- `shell-top-bar--manager-popup-open` (TOP-21): the Manager chevron of the
+  six-agent pill pressed.
+- The Share and Open in IDE popups are the page's own stories, the same bar:
+  `pages-taskdetails--share-menu-open` (TOP-23) and
+  `pages-taskdetails--open-in-ide-menu-open` (TOP-24); the pie's
+  `pages-taskdetails--pie-popup` and `--pie-popup-sessions` (TOP-15).
+
+Still missing, each needing more than a stand-in option:
+
+- `shell-top-bar--priority-change-fails` (TOP-17): the stand-in inbox's
+  priority write has no failing mode yet.
+- `pages-taskdetails--share-menu-open-tui` (plain text, TOP-23): a TUI
+  session fixture with the share menu.
+- `shell-top-bar--sidebar-maximized` (TOP-5) and
+  `shell-top-bar--keyboard-focus` (the focus ring on each control): a play
+  walking every control.
+- `pages-taskdetails--pie-popup-no-branch` (a Manager conversation's pie,
+  switch only): the home page's conversation has no pie today.
 
 **Critical ids** (per-requirement pass/fail in every report): TOP-1, TOP-2,
 TOP-3, TOP-8, TOP-13, TOP-18, TOP-22, TOP-25, TOP-27, TOP-29, TOP-44, TOP-48,

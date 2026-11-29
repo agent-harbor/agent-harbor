@@ -42,6 +42,7 @@ struct Fixture {
     state: PathBuf,
     run: PathBuf,
     mountinfo: PathBuf,
+    meminfo: PathBuf,
 }
 
 impl Fixture {
@@ -61,7 +62,15 @@ impl Fixture {
             ),
         )
         .unwrap();
+        // A 16 GiB instance by default; the memory tests rewrite it.
+        let meminfo = root.join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal:       16777216 kB\nMemFree:         100000 kB\n",
+        )
+        .unwrap();
         Fixture {
+            meminfo,
             env: root.join("hub-launcher.env"),
             tls_env: root.join("hub-tls.env"),
             _tmp: tmp,
@@ -83,10 +92,21 @@ impl Fixture {
             state_dir: self.state.clone(),
             runtime_dir: self.run.clone(),
             mountinfo: self.mountinfo.clone(),
+            meminfo: self.meminfo.clone(),
+            postgres_min_memory_mib: POSTGRES_MIN_MEMORY_MIB_DEFAULT,
             owner: None,
             postgres_url: Some(POSTGRES_URL.to_string()),
             now: NOW.to_string(),
         }
+    }
+
+    /// The instance's memory, as `MemTotal` of /proc/meminfo reports it.
+    fn set_memory_mib(&self, mib: u64) {
+        fs::write(
+            &self.meminfo,
+            format!("MemTotal:       {} kB\nMemFree: 1 kB\n", mib * 1024),
+        )
+        .unwrap();
     }
 
     fn selection_dir(&self) -> PathBuf {
@@ -1903,4 +1923,109 @@ fn reset_reports_a_record_it_cannot_remove() {
         refusal.to_string().contains("hub-selection.toml"),
         "{refusal}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL below its memory minimum (decision K, approved 2026-11-26 by
+// operator, relayed by fm-mgr)
+// ---------------------------------------------------------------------------
+
+const PG_ENV: &str = "AH_DATABASE_BACKEND=postgresql\n";
+
+#[test]
+fn postgresql_is_refused_below_the_memory_minimum_and_nothing_is_written() {
+    let fixture = Fixture::new();
+    fixture.write_env(PG_ENV);
+    // A 4 GiB instance reports about 3.8 GiB of MemTotal.
+    fixture.set_memory_mib(3900);
+    let refusal = run_selection(&fixture.options()).unwrap_err();
+    assert_names(&refusal, "AH_DATABASE_BACKEND");
+    let text = refusal.to_string();
+    assert!(text.contains("8 GiB"), "{text}");
+    assert!(
+        text.contains("3900 MiB"),
+        "the message says what the instance has: {text}"
+    );
+    assert!(
+        text.contains("AH_DATABASE_BACKEND=sqlite"),
+        "the message names the remedy: {text}"
+    );
+    assert!(
+        !fixture.record_path().exists(),
+        "a refusal writes no record"
+    );
+    let tree = Fixture::tree(&fixture.selection_dir());
+    assert!(
+        tree.contains("refusal") && !tree.contains("db-postgresql"),
+        "{tree:?}"
+    );
+}
+
+#[test]
+fn an_8_gib_instance_is_accepted_although_it_reports_less_than_8_gib() {
+    // Clouds sell 8 GiB and the kernel reports 7.4 to 7.9 GiB of it.
+    let fixture = Fixture::new();
+    fixture.write_env(PG_ENV);
+    fixture.set_memory_mib(7500);
+    let outcome = run_selection(&fixture.options()).unwrap();
+    assert_eq!(outcome.record.database, DatabaseBackend::Postgresql);
+}
+
+#[test]
+fn sqlite_is_not_subject_to_the_memory_minimum() {
+    let fixture = Fixture::new();
+    fixture.write_env("");
+    fixture.set_memory_mib(512);
+    let outcome = run_selection(&fixture.options()).unwrap();
+    assert_eq!(outcome.record.database, DatabaseBackend::Sqlite);
+}
+
+#[test]
+fn a_postgresql_volume_adopted_by_a_small_instance_is_refused() {
+    let fixture = Fixture::new();
+    fixture.put_postgres_state();
+    fixture.write_env(PG_ENV);
+    fixture.set_memory_mib(2048);
+    let refusal = run_selection(&fixture.options()).unwrap_err();
+    assert_names(&refusal, "AH_DATABASE_BACKEND");
+}
+
+#[test]
+fn a_recorded_postgresql_choice_keeps_serving_on_a_smaller_instance_with_a_warning() {
+    // The record is authoritative (section 5), and refusing a hub that already
+    // serves owners because its instance was resized would be an outage.
+    let fixture = Fixture::new();
+    fixture.write_env(PG_ENV);
+    run_selection(&fixture.options()).unwrap();
+    fixture.set_memory_mib(2048);
+    let outcome = run_selection(&fixture.options()).unwrap();
+    assert!(!outcome.recorded_now);
+    assert!(
+        outcome.warnings.iter().any(|w| w.contains("2048 MiB") && w.contains("8 GiB")),
+        "{:?}",
+        outcome.warnings
+    );
+}
+
+#[test]
+fn a_minimum_of_zero_turns_the_memory_check_off() {
+    let fixture = Fixture::new();
+    fixture.write_env(PG_ENV);
+    fixture.set_memory_mib(512);
+    let mut options = fixture.options();
+    options.postgres_min_memory_mib = 0;
+    assert!(run_selection(&options).is_ok());
+}
+
+#[test]
+fn an_unreadable_or_malformed_meminfo_refuses_postgresql_closed() {
+    let fixture = Fixture::new();
+    fixture.write_env(PG_ENV);
+    fs::write(&fixture.meminfo, "nothing useful\n").unwrap();
+    let refusal = run_selection(&fixture.options()).unwrap_err();
+    assert_names(&refusal, "AH_DATABASE_BACKEND");
+    assert!(refusal.to_string().contains("MemTotal"), "{refusal}");
+    fs::remove_file(&fixture.meminfo).unwrap();
+    let refusal = run_selection(&fixture.options()).unwrap_err();
+    assert_names(&refusal, "AH_DATABASE_BACKEND");
 }

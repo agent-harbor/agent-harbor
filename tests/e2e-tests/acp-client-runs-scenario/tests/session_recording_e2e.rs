@@ -352,6 +352,7 @@ async fn create_task_with_scenario(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 

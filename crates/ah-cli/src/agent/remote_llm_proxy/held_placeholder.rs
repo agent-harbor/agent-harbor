@@ -418,16 +418,57 @@ pub(crate) fn write_placeholder_home(
 /// (`$CODEX_HOME/hooks.json`, `$CODEX_HOME/config.toml`), and the linked
 /// files of `home` are new paths, so without this every hook the user
 /// trusted would be "new" and an interactive Codex would open its hooks
-/// review at start ([`ah_agents::codex_hook_trust`]). The trust recorded for
-/// the directory the links point into (the prepared configuration
-/// directory) and for the user's own `~/.codex` (whose `config.toml` an
-/// isolated session home copies) is re-keyed onto `home`, hashes unchanged,
-/// and travels in the session-flags layer; nothing is written.
+/// review at start ([`ah_agents::codex_hook_trust`]). The trust is read by
+/// [`carried_codex_hook_trust`] and travels in the session-flags layer;
+/// nothing is written.
 pub(crate) fn codex_args_with_carried_hook_trust(
     prepared: &std::process::Command,
     home: &PlaceholderHome,
     args: Vec<std::ffi::OsString>,
 ) -> Vec<std::ffi::OsString> {
+    ah_agents::codex_hook_trust::merge_hook_states_into_args(
+        args,
+        &carried_codex_hook_trust(prepared, home),
+    )
+}
+
+/// The `CODEX_CONFIG` value for an ACP client whose agent is Codex bridged
+/// through `codex-acp` (decision Q96), with the user's hook trust carried
+/// into the session-scoped directory `home` (decision Q127), or `None` to
+/// leave the variable as `prepared` has it.
+///
+/// The bridge's command line is the client's own `--acp-agent-cmd`, and the
+/// bridge passes none of it to Codex: it starts `codex app-server` and sends
+/// the JSON object in `CODEX_CONFIG` with every thread, which Codex applies
+/// in the same session-flags layer as a `-c` override. The trust is the one
+/// [`codex_args_with_carried_hook_trust`] carries, merged into the value
+/// `prepared` sets (the ACP adapter's own carry for an isolated home) or
+/// else the one this process inherited, whose entries win
+/// ([`ah_agents::codex_hook_trust::merge_hook_states_into_codex_acp_config`]).
+pub(crate) fn codex_acp_config_with_carried_hook_trust(
+    prepared: &std::process::Command,
+    home: &PlaceholderHome,
+) -> Option<std::ffi::OsString> {
+    let name = ah_agents::codex_hook_trust::CODEX_ACP_CONFIG_ENV;
+    let existing = match prepared.get_envs().find(|(key, _)| *key == name) {
+        Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
+        None => std::env::var_os(name),
+    };
+    ah_agents::codex_hook_trust::merge_hook_states_into_codex_acp_config(
+        existing.as_deref(),
+        &carried_codex_hook_trust(prepared, home),
+    )
+}
+
+/// The user's Codex hook trust re-keyed onto the session-scoped directory
+/// `home` ([`ah_agents::codex_hook_trust::relocated_hook_states`]): the
+/// trust recorded for the directory the links point into (the prepared
+/// configuration directory) and for the user's own `~/.codex` (whose
+/// `config.toml` an isolated session home copies), hashes unchanged.
+fn carried_codex_hook_trust(
+    prepared: &std::process::Command,
+    home: &PlaceholderHome,
+) -> toml::Table {
     #[cfg(unix)]
     let origins: Vec<PathBuf> = prepared_config_dir(prepared, AgentSoftware::Codex)
         .into_iter()
@@ -440,8 +481,7 @@ pub(crate) fn codex_args_with_carried_hook_trust(
         let _ = prepared;
         Vec::new()
     };
-    let carried = ah_agents::codex_hook_trust::relocated_hook_states(&home.dir, &origins);
-    ah_agents::codex_hook_trust::merge_hook_states_into_args(args, &carried)
+    ah_agents::codex_hook_trust::relocated_hook_states(&home.dir, &origins)
 }
 
 /// Goose's variable relocating its configuration, data and state directories

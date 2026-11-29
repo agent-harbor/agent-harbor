@@ -1,0 +1,145 @@
+#+TITLE: The first hosted release makes one shards.epoch both the CAS version of every mutation and the executor's fencing epoch
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 1281895a2
+  :area: specs/Durable-Execution-State-and-HA.md, crates/ah-rest-server/src/executor_routing.rs, crates/ah-local-db/src/shards.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the durability-ha cluster, batch r2bah-b14), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Durable-Execution-State-and-HA.md= § 4 states the first-release
+  concurrency rule three times, in two different ways, and the code follows
+  neither.
+
+  § 4, "First release defers team-actor ownership":
+
+  #+begin_quote
+  compare-and-swap on a row `version` (or the `shard_epoch`), not a
+    long-lived owner lease;
+  #+end_quote
+
+  and, in the same section: "under the first-release model the \"epoch\" is
+  simply the CAS `version` rather than an owner-lease epoch."
+
+  § 4, "Deployment-mode matrix", the db-claimed active-active row:
+  "**optimistic CAS on `shards.epoch`** — the CAS version _is_ the epoch".
+
+  § 4, "Executor-side validation": the executor "**rejects any
+  `shard_epoch` lower than the highest it has accepted _for that
+  `(cell_id, shard_id)`_**". § 4, "Team/session ownership": "We start every
+  org at one partition".
+
+  Read together (an org-wide shard whose epoch is the CAS version of every
+  mutation, and an executor that fences on that epoch), a mutation of
+  session B raises the fence under a command already queued for session A
+  in the same shard. If B's command arrives first, the executor rejects A's
+  launch or teardown as stale. The other reading, a per-row =version=,
+  keeps the CAS version apart from the fence. The text allows both.
+
+  The code does a third thing. =crates/ah-rest-server/src/executor_routing.rs=
+  queues a command under a per-session shard (=shard_id_for(&org_id,
+  "session", &session_id)=) with a constant =shard_epoch: 1=, commented "A
+  session id is immutable and receives exactly one workflow owner in this
+  first BYO release". =ShardStore::cas_bump_epoch=
+  (=crates/ah-local-db/src/shards.rs=) has one caller, a test
+  (=crates/ah-cli/tests/durable_execution_m4.rs=). A per-session execution
+  epoch exists apart from the shard epoch (=crates/ah-local-db/src/session_fence.rs=,
+  =SessionEpochStore=). The scenario above cannot occur on the code path
+  that runs today; it follows if the spec is implemented as written.
+
+* Expected
+
+  One statement of what the CAS version is and what the executor fences
+  on, in one place of =Durable-Execution-State-and-HA.md= § 4, with the
+  other places pointing to it, and matching the code. Which design governs
+  is the owner's choice (see * Decision needed).
+
+* Evidence
+
+  Measured by a comparison over the document and the code at agent-harbor
+  =1281895a2= (=specs/Durable-Execution-State-and-HA.md= unchanged since the
+  review snapshot =f75b7d7ab=):
+
+  #+begin_example
+  $ rg -n 'the CAS version _is_ the epoch|rejects any .shard_epoch. lower|start every org at one partition|the "epoch" is simply the CAS|row .version. \(or the .shard_epoch.\)' specs/Durable-Execution-State-and-HA.md
+  603:   start every org at one partition and split only when DB load or session
+  640:  compare-and-swap on a row `version` (or the `shard_epoch`), not a
+  654:model the "epoch" is simply the CAS `version` rather than an owner-lease
+  665:| **db-claimed active-active** (first hosted release)                | **any** API replica                           | **optimistic CAS on `shards.epoch`** — the CAS version _is_ the epoch | implemented + tested, not on the live REST path (no concurrent in-process actor to proxy to) |
+  748:  **rejects any `shard_epoch` lower than the highest it has accepted _for
+  $ rg -n 'shard_epoch: 1,|"session",$' crates/ah-rest-server/src/executor_routing.rs
+  550:                "session",
+  557:            shard_epoch: 1,
+  $ rg -n 'cas_bump_epoch' crates | grep -v '^crates/ah-local-db/src/shards.rs'
+  crates/ah-cli/tests/durable_execution_m4.rs:1456:    let a = shards.cas_bump_epoch(CELL, &sid, current).await.unwrap();
+  crates/ah-cli/tests/durable_execution_m4.rs:1457:    let b = shards.cas_bump_epoch(CELL, &sid, current).await.unwrap();
+  #+end_example
+
+  Nothing was built or run. An independent reader (a fresh sub-agent that
+  saw only the claim and the documents) upheld the claim against the text,
+  found the code above, and lowered the severity from high to medium,
+  because the live path uses per-session shards. It also found the rule
+  restated in =milestones/Durable-Execution-State-and-HA.milestones.org=
+  ("a compare-and-swap on the row `version`/`shard_epoch`"), where the CAS
+  item is checked done.
+
+  Searched =issues/= at =1281895a2= and its history for =shard_epoch=,
+  =CAS version=, =cas_bump=. The nearest record,
+  =2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against=,
+  is about a restore rewinding the epoch, not about what the epoch means.
+
+  2026-11-29: a further deep-think review of the durability-ha cluster
+  (round 4, batch r4ah1, read at =8b3c12e15=) found the same contradiction
+  again, rated CRITICAL. =git diff --quiet 1281895a2 8b3c12e15 --
+  specs/Durable-Execution-State-and-HA.md crates/ah-rest-server/src/executor_routing.rs=
+  exits 0. Its proposed fix matches the first answer under * Decision
+  needed (a =workflow_version= for optimistic concurrency apart from an
+  authority epoch that advances only when ownership moves), and adds one
+  point for that answer: commands of one session within one authority
+  epoch are ordered by a durable per-session sequence, and the test
+  delivers two such commands in reverse order over separate QUIC streams.
+
+* Related
+
+  - [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 4.
+  - [[file:../milestones/Durable-Execution-State-and-HA.milestones.org][Durable-Execution-State-and-HA.milestones.org]] (the CAS-model item).
+  - [[file:2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against.org][A database restore rewinds shard epochs]].
+
+* Confirmation
+
+  The contradiction is confirmed by the comparison under * Evidence. A lint
+  could hold the three statements to one wording, but the wording waits on
+  the decision.
+
+  If the decision keeps an epoch shared by several sessions, a test in
+  =crates/ah-cli/tests/= next to =durable_execution_m4.rs= shows the
+  hazard: two sessions on one shard, a =cas_bump_epoch= for B before A's
+  command (queued at the old epoch) is delivered, and the executor's
+  =ExecutorEpochStore::check_and_record= must still accept A's command.
+
+* Decision needed
+
+  What does the executor fence on, and what does a mutation compare and
+  swap?
+
+  - *Ownership and execution generations (proposed).* The shard epoch
+    advances only when ownership of the shard moves (cutover, split,
+    merge); a session's commands also carry its execution epoch
+    (=SessionEpochStore=); optimistic concurrency of an API mutation uses
+    the row's own =version=. This is close to what the code does (one
+    session per shard, epoch fixed). Document change: the three § 4
+    statements become one, and the matrix row points to it; the milestone
+    item follows. Code change: none for today's per-session shards.
+  - *The CAS version is the fence.* Keep the text, and say that a shard
+    holds one session in the first release, so no unrelated mutation can
+    raise the fence. Document change: § 4 "Team/session ownership" and the
+    first-release bullets. Code change: none.
+
+  The order of authority does not settle it: the statements are all
+  design, in one document, and none is marked as governing.

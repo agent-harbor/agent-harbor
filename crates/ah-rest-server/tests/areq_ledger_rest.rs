@@ -89,6 +89,20 @@ fn roles(workspace: &Path) -> Vec<RepoRoles> {
     }]
 }
 
+/// Every `.org` file under `dir`.
+fn walk_org(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_org(&path));
+        } else if path.extension().is_some_and(|e| e == "org") {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Propose a card as `ah agent areq propose` does, returning its key.
 fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
     let input = WorkspaceReader::new(workspace, RolesSource::Fixed(roles(workspace))).read();
@@ -105,6 +119,7 @@ fn propose(workspace: &Path, title: &str, conversation: &str) -> String {
             conversation: Some(conversation.into()),
             status: CardStatus::Proposed,
             by: "manager".into(),
+            policy: Some("judgement".into()),
         },
         chrono::Utc::now(),
     )
@@ -153,6 +168,17 @@ async fn session_with_labels(harness: &RestHarness, labels: &[(&str, &str)]) -> 
         .expect("create session")
         .pop()
         .expect("session id")
+}
+
+/// A session of the Manager as the server launches one: it carries the role
+/// label and its execution contract names the Manager as its launch caller,
+/// which is what the Manager routes check (a label alone is a worker's).
+async fn launched_manager_session(harness: &RestHarness, role: &str) -> String {
+    let session = session_with_labels(harness, &[("ah.manager.role", role)]).await;
+    ah_rest_server::test_harness::record_manager_launch(harness.db.as_ref(), &session, role)
+        .await
+        .expect("record the Manager's launch contract");
+    session
 }
 
 async fn get(client: &Client, url: String) -> Value {
@@ -241,6 +267,17 @@ async fn ledger_lists_filters_and_approves_over_rest() {
         approved["approval"]["landing"]["branch"],
         "areq/approve-p-areq2"
     );
+    // The approval left a journal entry for the Manager's next fork
+    // (Manager-Agent.md § Approving: "Each action appends a journal entry").
+    let journal: Vec<String> = walk_org(&ws.path().join(".ah/manager-journal"))
+        .into_iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(
+        journal.iter().any(|e| e.starts_with("* AREQ approve: product:P-AREQ2")
+            && e.contains("branch:areq/approve-p-areq2")),
+        "{journal:?}"
+    );
     let again = client.post(format!("{base}/areqs/{key}/approve")).send().await.unwrap();
     assert_eq!(again.status(), StatusCode::CONFLICT);
     let missing = client.get(format!("{base}/areqs/product:P-AREQ9")).send().await.unwrap();
@@ -311,7 +348,7 @@ async fn conversations_start_reply_settle_and_reopen_over_rest() {
 
     // The Manager answers (as `ah agent conversation reply` posts it, with
     // its session's capability token: the author comes from the token).
-    let manager_session = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager_session = launched_manager_session(&harness, "evaluation").await;
     let manager_token = harness
         .sdk_tokens
         .mint_session_capability_token(&manager_session, &[])
@@ -437,8 +474,22 @@ async fn only_the_managers_session_posts_manager_turns() {
         .unwrap();
     assert_eq!(by_worker.status(), StatusCode::FORBIDDEN);
 
+    // A worker that carries the Manager's role label is not the Manager: a task
+    // launch can set any label, so the route checks the session's execution
+    // contract (the server's Manager launch is its only writer of the caller).
+    let spoofer = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let spoofer_token = harness.sdk_tokens.mint_session_capability_token(&spoofer, &[]).unwrap();
+    let by_spoofer = client
+        .post(format!("{base}/{id}/turns"))
+        .header("authorization", format!("AhSessionToken {spoofer_token}"))
+        .json(&json!({ "text": "I carry the label" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_spoofer.status(), StatusCode::FORBIDDEN);
+
     // The Manager's session starts one: its message is a Manager turn, origin event.
-    let manager = session_with_labels(&harness, &[("ah.manager.role", "evaluation")]).await;
+    let manager = launched_manager_session(&harness, "evaluation").await;
     let token = harness.sdk_tokens.mint_session_capability_token(&manager, &[]).unwrap();
     let started: Value = client
         .post(&base)
@@ -472,5 +523,47 @@ async fn only_the_managers_session_posts_manager_turns() {
         .await
         .unwrap();
     assert_eq!(approve.status(), StatusCode::FORBIDDEN);
+    harness.shutdown();
+}
+
+/// FM-AREQ40: an event only tells the server to recompute sooner. A commit
+/// on a branch the ledger reads (what a push does to the server's view)
+/// shows in `GET /api/v1/areqs` within the refresher's watch interval, with
+/// no `refresh=true` and long before the five-minute timer.
+#[tokio::test]
+async fn a_moved_branch_is_in_the_ledger_without_waiting_for_the_timer() {
+    let ws = workspace();
+    let conversations = tempfile::tempdir().unwrap();
+    let harness = start(ws.path(), conversations.path()).await;
+    let client = Client::new();
+    let base = format!("{}/api/v1", harness.rest_url);
+    let has = |ledger: &Value, key: &str| {
+        ledger["items"].as_array().unwrap().iter().any(|e| e["key"] == key)
+    };
+    let before = get(&client, format!("{base}/areqs")).await;
+    assert!(has(&before, "product:P-AREQ1"), "{before}");
+    assert!(!has(&before, "product:P-AREQ2"));
+
+    let repo = ws.path().join("product");
+    git(&repo, &["checkout", "-q", "agents"]);
+    std::fs::write(
+        repo.join("specs/Product.md"),
+        "# P\n\n### P-AREQ1: Ledger works\n\nText.\n\n### P-AREQ2: Pushed later\n\nNew text.\n",
+    )
+    .unwrap();
+    git(&repo, &["commit", "-q", "-am", "add P-AREQ2"]);
+
+    let deadline = std::time::Instant::now() + ah_rest_server::areq_ledger::WATCH_INTERVAL * 3;
+    loop {
+        let ledger = get(&client, format!("{base}/areqs")).await;
+        if has(&ledger, "product:P-AREQ2") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the moved branch was not picked up within three watch intervals"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
     harness.shutdown();
 }

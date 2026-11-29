@@ -1358,3 +1358,185 @@
   =cache-substitution-windows=, which is the job that would end the uncached
   preparation for good and which has been starved by the shards it queues
   behind.
+
+* 2026-11-24: the same envelope drift blocks a workstation push, and CI's containment does not cover it
+
+  Reported from the =ah-dev-stabilization= session on gpu-server-002, which
+  could not push a *documentation-only* commit to =agents= because
+  =repro check --mode=pre-push= refused it:
+
+  #+begin_example
+  repro check: agent-harbor: committed_lock_dependency_set_unverified
+      -- make the recipe readable
+  repro interface extract: error: unsupported interface envelope version
+  #+end_example
+
+  Both failure forms this file already names were reached from one
+  workstation, and which one appears depends only on the catalog's revision:
+
+  | catalog revision                                  | error                                                      |
+  |---------------------------------------------------+------------------------------------------------------------|
+  | stale (=383df06=, four weeks old)                 | =provisioning contribution interface mismatch for package "claude-code" ... expected f002b7ee0b2abf023c4736= |
+  | the revision today's lock record pins (=271c7e3adf=) | =unsupported interface envelope version=                   |
+
+  The first names the very fingerprint the table in § "The pin was the oldest
+  release that could have been chosen" is built around.
+
+** Measured, extending that table
+
+   =EnvelopeVersion= read out of
+   =libs/repro_interface_artifacts/src/repro_interface_artifacts.nim= at the
+   reprobuild revision *today's lock record pins* for agent-harbor
+   (=5985e17ac6=, in =locks/agent-harbor/agent-harbor/a2446495...toml=,
+   written 2026-11-24T05:47Z):
+
+   | revision                        | EnvelopeVersion |
+   |---------------------------------+-----------------|
+   | v0.2.3 - v0.2.10 (this file)    |              20 |
+   | v0.2.12 (this file)             |              28 |
+   | v0.2.15 - v0.2.18 (this file)   |              29 |
+   | =5985e17ac6= (lock-pinned today) |          *38* |
+
+   And the catalog at *its* lock-pinned revision (=271c7e3adf=) no longer
+   carries =f002b7ee= anywhere in its tree. So the republication this file
+   asked for -- "an llm-agent catalog republished at EnvelopeVersion 29 would
+   let this repository track =latest= again" -- has happened at some version,
+   and the pair still does not agree.
+
+** Why this is not covered by "pinning the consumer"
+
+   This file's containment for item 1 of § "Still open, restated" is to pin
+   the consumer: CI's five call sites move to v0.2.10, inside the v0.2.3-v0.2.10
+   window where the envelope agrees with the catalog. That works *in CI
+   because CI declares the version it installs*.
+
+   A workstation push has no such pin. The managed hooks resolve =repro= from
+   =PATH= at run time (AGENTS.md, "Work inside the workspace environment"), so
+   whichever build the operator's profile installs is the one the gate runs --
+   here =repro 0.2.31= from =~/.nix-profile=. The consequence is stronger than
+   a slow gate:
+
+   - the refusal is *not* bypassable by policy. =--no-verify= is forbidden by
+     the shared agent instructions and by the hook's own message, and it would
+     disable the refusals that are working;
+   - it is not specific to a change. The commit refused here adds 95 lines to
+     one =.org= file in =issues/= and touches no recipe, no lock and no code;
+   - sibling revisions are not the lever. Every sibling was set to exactly the
+     revisions today's lock record pins -- =reprobuild= =5985e17ac6=,
+     =reprobuild-llm-agent-packages= =271c7e3adf=, =platform= =2052c5d9f9= --
+     and the error is unchanged. Another session on nixos-ci-bare-004 passes
+     the same gate from the same lock record, so the difference is the =repro=
+     build, not the workspace contents.
+
+** Attribution
+
+   *This is a reading, not an established cause.* What is measured is the two
+   error texts, the EnvelopeVersion 38 above, the absence of =f002b7ee= from
+   the pinned catalog, and that the lock-pinned sibling set does not help.
+   That the mechanism is the same envelope rebinding this file records for
+   Windows CI is inference from those four facts and from the error strings
+   naming the same fingerprint. Nobody has yet established which envelope
+   version the catalog is published at, nor which =repro= builds can read it;
+   that measurement is the next step and was deliberately not attempted here.
+
+* 2026-11-29: correcting the envelope addendum, and what this job's own diagnostic shows
+
+** Correction to the 2026-11-26 addendum (=cecda9656e9=)
+
+   That addendum said the envelope drift blocks a workstation push and that
+   "a workstation's managed hooks resolve =repro= from =PATH=, so the operator's
+   profile decides and the refusal is not bypassable by policy". *The practical
+   conclusion was wrong, and the mechanism it named was not the one acting.*
+
+   What is measured now, on =agent-harbor= commit =7f5305a6e7= in
+   =/home/zahary/ah/ci-stabilization=:
+
+   - The refusing =repro= was *not* the one on =PATH=. The hook names its own
+     source: =repro hooks: pre-push above was produced by
+     /nix/store/995q1a0b5pvinrfqaff9si2b9s38rigf-reprobuild-0.2.31/bin/.reprobuild-wrapped
+     (resolved from installing-build)=, while =PATH= held 0.2.38 at that same
+     moment. Installing 0.2.38 changed nothing about the refusal, which is the
+     opposite of what the addendum predicts.
+   - Under that 0.2.31 the gate failed as
+     =committed_lock_dependency_set_unverified=, whose root line is
+     =repro interface extract: error: unsupported interface envelope version=,
+     reached through the interface-extraction edge for =agent-harbor/repro.nim=.
+     Every other hook passed, including =clippy= ("the push (1 path(s)) changes
+     no file a workspace member compiles -> nothing to lint"),
+     =submodule-checkout-current= and =migrations-release-tags=; lock coherence
+     was explicitly =ADVISORY: nothing was blocked or changed=.
+   - =repro hooks ensure --vcs= re-anchored the hooks, after which the gate ran
+     =/nix/store/bmhf0yc6hs7hxswcaqk6r05509d8jp05-reprobuild-0.2.38/bin/reprobuild=
+     and *the identical commit passed on the first attempt*, landing as
+     =9a1aef527a6=.
+
+   So for this instance the trigger was *stale hook anchoring across a
+   dev-shell change*: this host's home environment was rebuilt (=home-switch=)
+   after an out-of-memory reboot at about 05:10 on 2026-11-29, the dev shell
+   moved to 0.2.38, and the repo's installed hooks stayed anchored to the
+   pre-reboot 0.2.31 store path. That is the hook-contract mismatch
+   =AGENTS.md= already documents, and its documented remedy -- not =--no-verify=
+   -- is what cleared it. The same explanation most likely covers the original
+   2026-11-25 refusal recorded in the addendum, where =PATH='s =repro= moved
+   0.1.3 -> 0.2.31 under hooks that had been anchored earlier.
+
+   *What survives of the addendum:* a =repro= too old to support the envelope
+   version the catalog publishes does refuse, and 0.2.31 is such a build
+   against this catalog. *What is still not established:* that 0.2.31 and
+   0.2.38 differ on an identical tree under an identical invocation. The
+   comparison that would show it was attempted and botched -- the second run
+   used 0.2.38 again, because the dev shell had itself moved to 0.2.38 and I
+   had assumed it still pinned 0.2.31. The isolated A/B (one tree, one
+   invocation, two binaries) remains unmeasured.
+
+** What the Windows job's own diagnostic shows (head =908c5722490=, job 141102312411)
+
+   The shard still does not reach its test step, so this record's title holds --
+   but it now fails by *timeout*, not by refusal. On runner
+   =garm-sshfybnxxhww=, step =Set up the Reprobuild dev environment= ran
+   20:54:47Z-22:25:05Z and ended =##[error]The action has timed out=
+   (=duration_ms=4022396=); =Run Rust tests (shard 1/1)= was skipped, and the
+   job's =Why the dev environment refused the contribution (diagnostic)= step
+   then succeeded and printed:
+
+   : repro 0.2.10
+   : sibling catalog (.../reprobuild-llm-agent-packages) revision 3987e1925bd04423652744b4203b58f265c957f6
+   : 2026-09-23 19:10:27 +0300 fix(tools): include workspace-nested entries in the npm build closure
+   : -- the fingerprint it publishes for claude-code --
+   : 55:  interfaceFingerprint "f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8"
+   : extractor artifact (.repro/dev-env/default/project-interface.rbsz)
+   : bytes read: 0
+   : repro debug artifact: error: truncated string
+   : -- every 64-hex fingerprint in it, deduplicated --
+   : -- claude-code mentions --
+
+   Three things follow, each separated from what it would take to settle it.
+
+   The runner's =repro= is *0.2.10*, which the EnvelopeVersion table above
+   places at version 20 -- the range that agrees with =f002b7ee=. So Windows CI
+   is not exposed to the drift for the reason the addendum guessed (a declared
+   pin) but because the pinned build is old enough to agree. The catalog it
+   reads is at a *2026-09-23* revision, two months behind.
+
+   The extractor artifact is *empty*: =bytes read: 0=, the reader reports
+   =truncated string=, and the dump finds no 64-hex fingerprint and no
+   =claude-code= mention in it at all. *Not specified. Proposed:* a comparison
+   against an empty artifact cannot match any fingerprint, so entries above
+   that read this failure as a published-interface *mismatch* may be reading a
+   consequence of an artifact that was never written. *A reading, not
+   established:* nothing here shows why the artifact is empty, and the step that
+   would have written it is the one that timed out.
+
+   Finally, =repro dev-env: ready in 2016.7s (provider compiled, environment
+   re-derived)= is printed at 22:25:25Z, inside a diagnostic step that ran 28
+   seconds, so 2016.7 s cannot be that step's own wall clock -- it is reporting
+   the environment the timed-out step had built. *A reading:* the dev-env work
+   itself finished in about 34 minutes inside a step that was killed at 90, so
+   roughly 56 minutes of that step are unaccounted for by the dev-env build.
+   What would settle it is the timestamped =repro dev-env= progress lines inside
+   step 6's own log region, which this reading did not isolate.
+
+   One operational note for whenever the shard does reach its tests: the same
+   step warns that =Strawberry Perl is not installed, so a Windows build that
+   reaches ah-local-db (e.g. `ah-cli`) will fail compiling openssl-src's
+   vendored OpenSSL=. That is a second wall behind the current one.

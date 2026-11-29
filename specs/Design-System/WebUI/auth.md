@@ -313,37 +313,37 @@ the `phone-width` story); themes dark and light.
 
 ### `states-auth`
 
-| Story id                                        | Sizes           | Notes                   |
-| ----------------------------------------------- | --------------- | ----------------------- |
-| `sign-in-password--default`                     | 900, 1280, 1920 |                         |
-| `sign-in-password--busy`                        | 1280            |                         |
-| `sign-in-password--wrong-password`              | 1280            |                         |
-| `sign-in-password--throttled`                   | 1280            |                         |
-| `sign-in-password--throttled-long`              | 1280            |                         |
-| `sign-in-password--no-password-set`             | 1280            | longest state (AUTH-82) |
-| `sign-in-password--unreachable`                 | 1280            |                         |
-| `sign-in-password--plain-http-warning`          | 1280            |                         |
-| `sign-in-password--passkey-only-notice`         | 1280            |                         |
-| `sign-in-password--both-factors-passkey-prompt` | 1280            |                         |
-| `sign-in-password--phone-width`                 | as authored     |                         |
-| `sign-in-password--passkey-page`                | 1280            |                         |
-| `sign-in-password--passkey-page-both-factors`   | 1280            |                         |
-| `sign-in-password--passkey-insecure-origin`     | 1280            |                         |
-| `pages-auth-deviceverification--default`        | 900, 1280       |                         |
-| `pages-auth-deviceverification--approved`       | 1280            | needs play (below)      |
-| `pages-auth-deviceverification--expired`        | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--valid-invitation`     | 1280            |                         |
-| `pages-auth-inviteaccept--loading`              | 1280            |                         |
-| `pages-auth-inviteaccept--expired-invitation`   | 1280            | needs play (below)      |
-| `pages-auth-inviteaccept--invalid-link`         | 1280            |                         |
-| `pages-auth-verifyemail--loading`               | 1280            |                         |
-| `pages-auth-verifyemail--success`               | 1280            |                         |
-| `pages-auth-verifyemail--error`                 | 1280            |                         |
-| `pages-auth-verifyemail--missing-token`         | 1280            |                         |
-| `platform-upgradecta--default`                  | 1280, 1920      |                         |
-| `platform-upgradecta--auth`                     | 1280            |                         |
-| `platform-platformonly--local-fallback`         | 1280            |                         |
-| `platform-platformonly--platform-enabled`       | 1280            |                         |
+| Story id                                      | Sizes           | Notes                   |
+| --------------------------------------------- | --------------- | ----------------------- |
+| `pages-sign-in--password`                     | 900, 1280, 1920 |                         |
+| `pages-sign-in--password-busy`                | 1280            |                         |
+| `pages-sign-in--password-wrong`               | 1280            |                         |
+| `pages-sign-in--password-throttled`           | 1280            |                         |
+| `pages-sign-in--password-throttled-long`      | 1280            |                         |
+| `pages-sign-in--password-not-set`             | 1280            | longest state (AUTH-82) |
+| `pages-sign-in--password-unreachable`         | 1280            |                         |
+| `pages-sign-in--password-insecure-origin`     | 1280            |                         |
+| `pages-sign-in--passkey-only-notice`          | 1280            |                         |
+| `pages-sign-in--password-then-passkey-prompt` | 1280            |                         |
+| `pages-sign-in--password-phone-width`         | as authored     |                         |
+| `pages-sign-in--passkey`                      | 1280            |                         |
+| `pages-sign-in--passkey-both-factors`         | 1280            |                         |
+| `pages-sign-in--passkey-insecure-origin`      | 1280            |                         |
+| `pages-auth-deviceverification--default`      | 900, 1280       |                         |
+| `pages-auth-deviceverification--approved`     | 1280            | needs play (below)      |
+| `pages-auth-deviceverification--expired`      | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--valid-invitation`   | 1280            |                         |
+| `pages-auth-inviteaccept--loading`            | 1280            |                         |
+| `pages-auth-inviteaccept--expired-invitation` | 1280            | needs play (below)      |
+| `pages-auth-inviteaccept--invalid-link`       | 1280            |                         |
+| `pages-auth-verifyemail--loading`             | 1280            |                         |
+| `pages-auth-verifyemail--success`             | 1280            |                         |
+| `pages-auth-verifyemail--error`               | 1280            |                         |
+| `pages-auth-verifyemail--missing-token`       | 1280            |                         |
+| `platform-upgradecta--default`                | 1280, 1920      |                         |
+| `platform-upgradecta--auth`                   | 1280            |                         |
+| `platform-platformonly--local-fallback`       | 1280            |                         |
+| `platform-platformonly--platform-enabled`     | 1280            |                         |
 
 Story defects to fix before the baseline (the capture-tooling agent):
 
@@ -361,7 +361,7 @@ Story defects to fix before the baseline (the capture-tooling agent):
 
 ### `secondary-pages`
 
-`sign-in-password--default`, `pages-auth-deviceverification--default`,
+`pages-sign-in--password`, `pages-auth-deviceverification--default`,
 `pages-auth-inviteaccept--valid-invitation`, `pages-auth-verifyemail--success`,
 `platform-upgradecta--default` at 1280 and 1600, both themes, beside the
 other secondary briefs' representatives.

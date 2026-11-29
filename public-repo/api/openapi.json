@@ -3505,7 +3505,7 @@
       },
       "AddExtraRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.",
+        "description": "Request for `POST /api/v1/extras` (add).",
         "required": [
           "name"
         ],
@@ -10712,6 +10712,14 @@
             ],
             "description": "The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):\na slug unique among the live sessions of its scope. Without one the\nsession is given a generated name (SH-AREQ3). A name a live session\nholds is refused with `409` naming that session, unless `replace`."
           },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the session (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), recorded as its origin\n(`specs/Session-Lifecycle.md` FES-AREQ10). Absent: the origin of the\nsession `parentSessionId` names, else `unknown`.",
+            "example": "webui"
+          },
           "output": {
             "oneOf": [
               {
@@ -11021,6 +11029,14 @@
                 "description": "The channel this task arrived on (`specs/Communication-Channels.md`\n§ \"Channel Symmetry\").\n\nThe surface that submitted the task declares itself here — the\nlauncher, the WebUI, the CLI, or a chat channel together with the\nconversation the task came from. It is recorded on the task and copied\nonto every feedback request the task raises, so the request returns\nwhere the user started the work. A request that omits it arrived on\nthe REST API channel and is recorded as `rest_api`.\n\n```json\n{ \"origin\": { \"channel\": \"telegram\", \"conversationId\": \"-1001\", \"threadId\": \"42\" } }\n```"
               }
             ]
+          },
+          "originFrontEnd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The front-end that creates the task (`cli`, `webui`, `tui`,\n`manager`, an extension's front-end id), which each of its sessions\nrecords as its origin (`specs/Session-Lifecycle.md` § Every Session on\nthe Lifecycle Feed, FES-AREQ10). Absent: a session started by another\n(`parentSessionId`) records its parent's origin, any other `unknown`.\nA malformed value is rejected when the body is parsed.",
+            "example": "webui"
           },
           "output": {
             "$ref": "#/components/schemas/OutputConfig",
@@ -15267,6 +15283,13 @@
         "type": "object",
         "description": "Filtering query parameters",
         "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A keyset page: the sessions after the one this cursor names, in\nplace of `page` and `offset`. The cursor is opaque; a list's\n`nextPage` carries it. A page costs the same wherever it is in the\nlist."
+          },
           "agent": {
             "type": [
               "string",
@@ -15337,7 +15360,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "One session status, or several separated by commas\n([`parse_session_status_filter`])."
           },
           "task_id": {
             "type": [
@@ -16190,6 +16214,24 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "manager": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ManagerRequest",
+                "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `ah.manager.role` label of a Manager's own session."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -16206,6 +16248,13 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
           "server": {
             "type": [
@@ -16398,7 +16447,7 @@
             "items": {
               "type": "string"
             },
-            "description": "What the proxy may do beyond introspection and registration. The one\nscope is `account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API). None when omitted."
+            "description": "What the proxy may do beyond introspection and registration:\n`account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API), `account-limits:read`\n(read `GET /api/v1/account-limits/{account_id}/history` only,\n`specs/Loss-Metrics.md` § Design) and `llm-usage:write` (post usage\nrecords, `specs/LLM-Request-Capture.md` LRC-AREQ1). None when omitted."
           }
         },
         "additionalProperties": false
@@ -17776,7 +17825,7 @@
             "items": {
               "type": "string"
             },
-            "description": "A service token's scopes (`account-limits:write`); empty for device\ntokens."
+            "description": "A service token's scopes (`account-limits:write`,\n`account-limits:read`, `llm-usage:write`); empty for device tokens."
           },
           "token_id": {
             "type": "string",
@@ -23280,11 +23329,27 @@
                   }
                 ]
               },
+              "manager": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ManagerRequest",
+                    "description": "The session's `manager` block (its consent to the Manager and its\ntiming mode), as its own server stores it: present on a single\nsession (`GET /api/v1/sessions/{id}`) whose task stored one, absent\non a list item and on every other answer. Another server's evaluation\nscheduler reads it from here when it evaluates the session's item\n(`specs/Manager-Agent.md` § The evaluation scheduler, \"Sessions on\nother servers\")."
+                  }
+                ]
+              },
               "org_id": {
                 "type": [
                   "string",
                   "null"
                 ]
+              },
+              "originFrontEnd": {
+                "type": "string",
+                "description": "The front-end the session was started from (`cli`, `ah-lite`,\n`webui`, `tui`, `manager`, an extension's front-end id), set when the\nsession is created and never changed (`specs/Session-Lifecycle.md`\n§ Every Session on the Lifecycle Feed, FES-AREQ10). Always serialized;\na session recorded before the field, and a payload from an older\nserver that omits it, read `unknown`.",
+                "example": "cli"
               },
               "parentSessionIds": {
                 "type": "array",
@@ -23583,6 +23648,13 @@
               "type": "string"
             },
             "description": "The classes the agent's signals cannot observe."
+          },
+          "unregistered_with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The session is `running`, and these servers (catalog names, sorted)\nhave not yet accepted its registration from this host's daemon: a\nreference to the session there answers `404` until they do. The\ndaemon keeps registering it. Clients show it as\n`unregistered (<servers>)`. Set only by the daemon of the session's\nown host; empty otherwise and from servers that predate it."
           }
         }
       },
@@ -26640,6 +26712,29 @@
               }
             ],
             "description": "Badge attribution: the base (target) branch the forge CLI command that\nproduced the preceding `SessionPullRequestAttributed` named\n(`specs/Public-Telemetry-Badges.md` § \"Merges observed in Git\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and decides the request's merge by the\ndefault branch."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPreventedHaltsEvent",
+                "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "prevented_halts"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session host's **publication** of the session's prevented-halts\ncount (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): derived state the\ndisplay layers hold and render, never a source event and never stored.\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it and shows no count."
           }
         ]
       },
@@ -28734,6 +28829,28 @@
           }
         }
       },
+      "SessionPreventedHaltsEvent": {
+        "type": "object",
+        "description": "**Publication** of the session's prevented-halts count\n(`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the number\n`ah_analytics::SessionPreventedHalts` has folded out of the session's\nqualifying objective events so far, as the daemon (or the process hosting\nthe session) computed it.\n\nThis is **not** a source event and not a counted one. The counted events\nare the five objective records of the Counted-Events table\n(`ProxyCredentialRotated`, `ProxyRateLimitAbsorbed`, `DispatcherRestarted`,\n`AntiHaltingResumeConfirmed`, `SessionResumed{deliverer=Manager}`); this\ncarries the *derived level* over them, so a display layer can show the\nnumber without owning a second copy of the selection and dedup rule.\n\nIt is a `SessionEvent` variant rather than a separate SSE event type (the\n[`SessionCacheWarmthEvent`] shape) because it must reach **both** surfaces\nlive, and the TUI's session channel is typed as this enum\n(`ah_core::RestApiClient::stream_session_events`): a separate frame type\nwould be invisible to it. Like the warmth estimate it is derived server\nstate: it is published into a session's stream, never appended to the\ndurable timeline and never recorded, so it carries no SSE id and a reader\nthat does not know the variant drops it.\n\nBeing a level and not an increment, it is idempotent: a stream that\nrepublishes it (a reconnect, a second subscriber) is consistent, and the\ndisplay layer simply holds the last one it was given.",
+        "required": [
+          "count",
+          "timestamp"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Deduplicated prevented-halt episodes attributed to the session so far.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp of the event whose fold produced this count.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionPriority": {
         "type": "string",
         "description": "How soon the user wants a session handled.\n\nThe variants are declared **most urgent first**, and the ordering is derived\nfrom that declaration: `Urgent > High > Normal > Low`. Sorting a list in\ndescending order therefore puts `Urgent` first, which is the order the inbox\nshows. The declaration order is load-bearing (the ordering and the SSZ tag\nboth read it), so a new level must be inserted at its rank.",
@@ -30506,7 +30623,7 @@
           "requestsWithoutReal": {
             "type": "integer",
             "format": "int64",
-            "description": "Requests that have no real cost (a subscription plan's, whose cost is\nnot estimated, or an account the record does not name).",
+            "description": "Requests that have no real cost (a subscription plan's without a\nplan-cost estimate, or an account the record does not name).",
             "minimum": 0
           }
         }
@@ -30526,10 +30643,16 @@
             "description": "Served on an API key: the real cost is the API-equivalent cost.",
             "minimum": 0
           },
+          "planEstimate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on a subscription plan whose real cost is the plan cost of its\naccount's estimate (`specs/Credentials-Management.md` § Plan cost):\nan estimate, the `≈` of the real figure. Absent from a server that\npredates it, read as 0.",
+            "minimum": 0
+          },
           "planWithoutEstimate": {
             "type": "integer",
             "format": "int64",
-            "description": "Served on a subscription plan whose cost is not estimated: no real\ncost.",
+            "description": "Served on a subscription plan whose account has no plan-cost estimate\nfor the request's model class and mode: no real cost.",
             "minimum": 0
           },
           "unknown": {
@@ -31830,7 +31953,14 @@
               "string",
               "null"
             ],
-            "description": "`--account` for the sub-session in this slot."
+            "description": "`--account` for the sub-session in this slot: the operator's named\naccount, which the sub-session's launcher binds without its\nconcurrency bound or admission gate."
+          },
+          "accountHint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account-hint` for the sub-session in this slot: an account the\ncommand chose for it (the `ah review codebase` fan-out), which the\nsub-session's launcher takes only if, when it binds, the account is\nbelow its concurrency bound and not refused by the admission gate, and\notherwise selects another (`specs/Credentials-Management.md`\n§ Five-hour admission, \"Every binding path\"). Ignored when an\n`account` applies."
           },
           "collectOutputFiles": {
             "type": "array",

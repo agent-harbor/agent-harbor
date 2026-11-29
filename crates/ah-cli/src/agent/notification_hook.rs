@@ -382,6 +382,7 @@ async fn drain(
                 | DrainResponse::Released { .. }
                 | DrainResponse::MonitorRecorded { .. }
                 | DrainResponse::MonitorEvents { .. }
+                | DrainResponse::Waited { .. }
                 | DrainResponse::Acknowledged),
             ) => {
                 // A single-shot drain is never answered with a phase of the

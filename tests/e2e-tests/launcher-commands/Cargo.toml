@@ -21,6 +21,12 @@ path = "src/lib.rs"
 name = "signal-counting-agent"
 path = "src/bin/signal_counting_agent.rs"
 
+# The probe `launcher_acp_recorded_route.rs` runs inside a sandboxed launch in
+# front of its ACP agent (`src/bin/endpoint_probe.rs`).
+[[bin]]
+name = "endpoint-probe"
+path = "src/bin/endpoint_probe.rs"
+
 [[test]]
 name = "launcher_basic"
 path = "tests/launcher_basic.rs"
@@ -67,6 +73,16 @@ path = "tests/launcher_task_priority.rs"
 harness = true
 
 [[test]]
+name = "launcher_task_window"
+path = "tests/launcher_task_window.rs"
+harness = true
+
+[[test]]
+name = "session_run"
+path = "tests/session_run.rs"
+harness = true
+
+[[test]]
 name = "launcher_session_priority"
 path = "tests/launcher_session_priority.rs"
 harness = true
@@ -79,6 +95,11 @@ harness = true
 [[test]]
 name = "launcher_resume_carry"
 path = "tests/launcher_resume_carry.rs"
+harness = true
+
+[[test]]
+name = "fixtures_isolate_the_managed_config"
+path = "tests/fixtures_isolate_the_managed_config.rs"
 harness = true
 
 [dependencies]

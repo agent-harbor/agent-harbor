@@ -138,6 +138,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
@@ -156,7 +157,9 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
+        checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -271,6 +274,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
         notification_resolver: None,
+        notification_webpush: None,
+        notification_screens: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
@@ -312,8 +317,11 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
         ),
+        // The server's registry: the step and the connector capabilities.
         capability_registry: std::sync::Arc::new(
-            ah_rest_api_contract::CapabilityRegistry::default(),
+            ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                .await
+                .expect("the capability registry"),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
@@ -402,6 +410,7 @@ fn sample_task_request(prompt: &str, sandbox: SandboxConfig) -> CreateTaskReques
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

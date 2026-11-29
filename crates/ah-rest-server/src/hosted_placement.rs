@@ -160,12 +160,19 @@ pub fn refuse_server_filesystem(config: &ServerConfig, operation: &str) -> Serve
 /// deployment uses (`platform.canonical_origin`, default
 /// [`ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN`]).
 pub fn executor_api_base_url(config: &ServerConfig) -> String {
+    format!("{}/api/v1", executor_api_origin(config))
+}
+
+/// The origin (no `/api/v1`, no trailing `/`) an organization's executor
+/// reaches this deployment at: [`executor_api_base_url`] without its path, as
+/// a placed Manager session's CLI is told it in `AH_API_BASE_URL`.
+pub fn executor_api_origin(config: &ServerConfig) -> String {
     let origin = config
         .platform
         .canonical_origin
-        .clone()
-        .unwrap_or_else(|| ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN.to_string());
-    format!("{}/api/v1", origin.trim_end_matches('/'))
+        .as_deref()
+        .unwrap_or(ah_platform_api::front_door::DEFAULT_CANONICAL_ORIGIN);
+    origin.trim_end_matches('/').to_string()
 }
 
 /// What a session must be placed on.
@@ -1021,6 +1028,11 @@ pub async fn place_session(
     tx.commit()
         .await
         .map_err(|err| persist_failed("hosted session placement", err.to_string()))?;
+    // Before the session is published below, so its first lifecycle record
+    // names the executor (Hub Hot-Path Performance L9).
+    if let Some(journal) = state.session_store.session_lifecycle() {
+        journal.executor_placed(&session_id, &executor_id);
+    }
 
     if let Err(err) = state
         .session_store
@@ -1314,6 +1326,7 @@ async fn dispatch_request(
     *session_deadline_unix = deadline;
     if agent.as_str() != ah_executor_control_proto::MANAGER_HARNESS_AGENT {
         *prompt_snapshot = placed_prompt_snapshot(state, tenant, &job.session_id).await?;
+        push_dispatched_manager_credential(state, tenant, &job.session_id, credential_env).await?;
         return Ok(request);
     }
     let session = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
@@ -1340,6 +1353,95 @@ async fn dispatch_request(
         },
     );
     Ok(request)
+}
+
+/// FM23 step 4b (approved 2026-11-28 by operator, relayed by fm-mgr): the
+/// Manager's credential, minted for this dispatch of a Manager session placed
+/// on a remote executor, exactly as a local launch of it gets one
+/// (`TaskExecutor::push_manager_credential_env`): `AH_JWT` (the owner JWT of
+/// the Manager's installer carrying the server-set `ah_manager_session` claim
+/// naming this session, living a session capability token's lifetime) and
+/// `AH_API_BASE_URL` (the origin the executor reaches this deployment at,
+/// [`executor_api_origin`]). Only a session whose execution contract was
+/// admitted for the launch caller `manager` gets them; any other session's
+/// `credential_env` is left as it is.
+///
+/// The token travels only in this dispatch. [`place_session`] persisted the
+/// request before this runs and nothing here writes it back; the durable
+/// command carries a single-use reference, the token itself sealed in the
+/// command's grant (encrypted with the executor credential key no database
+/// holds, deleted when the command finishes), and a dispatch recovered after a
+/// restart mints a fresh one. It is never logged. A dispatch that cannot carry
+/// it (no executor credential key to seal it with, no signing key, no
+/// installer) goes without and logs why, as a local launch does.
+async fn push_dispatched_manager_credential(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    credential_env: &mut Vec<AgentCredentialEnv>,
+) -> anyhow::Result<()> {
+    let org_id = tenant.org_id().as_ref();
+    let task_id = ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
+        .get(session_id)
+        .await?
+        .and_then(|session| session.task_id);
+    let contract =
+        crate::admission::contract_for_launch(&state.db, org_id, session_id, task_id.as_deref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+    let Some(contract) = contract.filter(|contract| {
+        contract.stored.caller_kind
+            == ah_rest_api_contract::execution_profiles::LaunchCallerKind::Manager.as_str()
+    }) else {
+        return Ok(());
+    };
+    // Whatever the placed request carries under these names is not the
+    // Manager's credential.
+    credential_env.retain(|entry| {
+        entry.name != crate::manager_consent::MANAGER_JWT_ENV
+            && entry.name != crate::manager_consent::API_BASE_URL_ENV
+    });
+    if state.config.platform.executor_credential_key.is_none() {
+        // A durable command never carries a credential value, and without the
+        // key nothing can seal one: the router would refuse the whole launch.
+        tracing::warn!(
+            session_id,
+            org_id,
+            "no Manager session credentials for the remote executor: this server has no \
+             executor credential key to seal them with; the session's CLI has no credential"
+        );
+        return Ok(());
+    }
+    let environment = crate::manager_consent::manager_session_environment(
+        &state.config,
+        &executor_api_origin(&state.config),
+        state.sdk_tokens.session_capability_ttl(),
+        session_id,
+        org_id,
+        contract.stored.principal.as_deref(),
+    );
+    match environment {
+        Ok(entries) => {
+            // The session and organization only: the credential is a secret
+            // and is never logged, nor is its payload.
+            tracing::info!(
+                session_id,
+                org_id,
+                "minted Manager session credentials (AH_JWT, AH_API_BASE_URL) for the remote \
+                 executor's dispatch"
+            );
+            credential_env.extend(
+                entries.into_iter().map(|(name, value)| AgentCredentialEnv { name, value }),
+            );
+        }
+        Err(why) => tracing::warn!(
+            session_id,
+            org_id,
+            "no Manager session credentials for the remote executor: {why}; the session's CLI \
+             has no credential"
+        ),
+    }
+    Ok(())
 }
 
 /// A placed session's hard deadline in Unix seconds

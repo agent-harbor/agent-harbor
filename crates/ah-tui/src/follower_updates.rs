@@ -38,6 +38,10 @@ pub enum FollowerUpdate {
     AgentGridResize(AgentGridResize),
     /// The session's snapshot-moment index arrived.
     MomentIndex(Box<ah_rest_api_contract::RecordingMomentIndexResponse>),
+    /// An intent the daemon delivers to this viewer (M9e, `specs/Intents.md`
+    /// § "Open a session popup"): a popup to open, or Switch Account with its
+    /// account preselected.
+    Intent(ah_core::dashboard_wire::ViewerIntent),
 }
 
 /// Applies [`AgentGridResize`]s at their place in the output stream.

@@ -888,7 +888,10 @@ in
       // lib.optionalAttrs cfg.backup.enable {
         # Enable WAL archiving for pgBackRest
         archive_mode = "on";
-        archive_command = "pgbackrest --stanza=agent-harbor archive-push %p";
+        # The server runs this with its own environment, which has neither the
+        # binary on its PATH nor a config file at pgBackRest's default location,
+        # so both are given explicitly.
+        archive_command = "${pkgs.pgbackrest}/bin/pgbackrest --config=${pgbackrestConfig} --stanza=agent-harbor archive-push %p";
       };
 
       # PostgreSQL authentication configuration
@@ -955,6 +958,12 @@ in
       };
     };
 
+    # The operator's `pgbackrest` (info, restore) finds the same configuration
+    # as the units, at the path pgBackRest reads by default.
+    environment.etc."pgbackrest/pgbackrest.conf" = lib.mkIf cfg.backup.enable {
+      source = pgbackrestConfig;
+    };
+
     # pgBackRest backup service (if enabled)
     systemd.services.pgbackrest-stanza-create = lib.mkIf cfg.backup.enable {
       description = "Create pgBackRest stanza for Agent Harbor";
@@ -981,11 +990,11 @@ in
           mkdir -p ${cfg.backup.repositoryPath}
           chown postgres:postgres ${cfg.backup.repositoryPath}
 
-          # Create stanza if it doesn't exist
-          if ! ${pkgs.pgbackrest}/bin/pgbackrest --stanza=agent-harbor info &>/dev/null; then
-            ${pkgs.pgbackrest}/bin/pgbackrest --stanza=agent-harbor stanza-create
-            ${pkgs.pgbackrest}/bin/pgbackrest --stanza=agent-harbor check
-          fi
+          # `stanza-create` is idempotent. (`info` exits 0 for a stanza that
+          # does not exist, so it cannot decide whether to create one.) `check`
+          # then proves that WAL archiving reaches the repository.
+          ${pkgs.pgbackrest}/bin/pgbackrest --stanza=agent-harbor stanza-create
+          ${pkgs.pgbackrest}/bin/pgbackrest --stanza=agent-harbor check
         '';
       };
     };
@@ -1165,6 +1174,9 @@ in
     # Directory for pgBackRest
     systemd.tmpfiles.rules = lib.mkIf cfg.backup.enable [
       "d ${cfg.backup.repositoryPath} 0750 postgres postgres -"
+      # pgBackRest's own log directory (it continues without a log file, but the
+      # file is what an operator reads after a failed archive or backup).
+      "d /var/log/pgbackrest 0750 postgres postgres -"
     ];
 
     # Ensure required packages are available

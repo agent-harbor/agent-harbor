@@ -485,6 +485,50 @@ impl<'a> SessionEventStore<'a> {
             .collect()
     }
 
+    /// The session's events with `after_seq < seq <= through_seq` (no upper
+    /// bound when `through_seq` is `None`), in order, the first `limit` of
+    /// them (all for `None`): a page of a gap of the session's stream, read
+    /// on the `(session_id, seq)` primary key without the rest of the
+    /// history (HHP-M6: a topic's catch-up after a restart reads only what
+    /// its ring does not hold).
+    pub async fn read_range(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+        through_seq: Option<i64>,
+        limit: Option<i64>,
+    ) -> SessionEventResult<Vec<SessionEvent>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT session_id, seq, kind, payload, created_at
+              FROM session_events
+             WHERE session_id = ? AND seq > ? AND seq <= ?
+             ORDER BY seq ASC
+             LIMIT ?
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(after_seq)
+            .bind(through_seq.unwrap_or(i64::MAX))
+            .bind(limit.unwrap_or(i64::MAX))
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(SessionEvent {
+                    session_id: row.try_get("session_id")?,
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
     /// The durable events of `kind` whose payload contains `needle`, every
     /// session's, in session and sequence order: the session-event index the
     /// session viewer's lineage total searches (an agent's native session id
@@ -703,6 +747,30 @@ mod tests {
         assert_eq!(tail.len(), 2);
         assert_eq!(tail[0].seq, 2);
         assert_eq!(tail[1].seq, 3);
+
+        // HHP-M6: a gap of the stream, bounded on both sides.
+        let gap = store.read_range("s1", 1, Some(2), None).await.unwrap();
+        assert_eq!(
+            gap.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(store.read_range("s1", 3, Some(9), None).await.unwrap().is_empty());
+        assert_eq!(
+            store.read_range("s1", 0, None, None).await.unwrap().len(),
+            3
+        );
+        assert!(store.read_range("other", 0, Some(9), None).await.unwrap().is_empty());
+        // A page: the first `limit` of the range, in order.
+        assert_eq!(
+            store
+                .read_range("s1", 0, None, Some(2))
+                .await
+                .unwrap()
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
 
         // Durable cursor persists the consumer position.
         store.ack_cursor("s1", "consumer-a", 2).await.unwrap();

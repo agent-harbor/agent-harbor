@@ -54,6 +54,13 @@ fn entry(session_id: &str) -> FleetSession {
         created_at: None,
         updated_at: None,
         ended_at: None,
+        origin_front_end: Default::default(),
+        host: None,
+        title: None,
+        description: None,
+        handle: None,
+        branch: None,
+        withheld: Vec::new(),
     }
 }
 

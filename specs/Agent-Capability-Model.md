@@ -6,6 +6,27 @@ last_updated: 2026-07-06
 
 # Agent Capability Model
 
+## Authoritative Requirements
+
+Namespace `ACM`.
+
+### ACM-AREQ1: Every new upstream release of a supported agent is tested and adapted automatically `[status:approved]`
+
+With no person starting it, a maintenance process detects each new release of a
+supported agent as soon as it is published, runs it through Agent Harbor's
+real-agent tests, and proposes the adaptations it needs for full support (the
+capability records, fixtures and recognizers), or reports why it cannot be
+fully supported. A release in use never drops to lesser support (a lower
+notification tier, a refused feature) unreported.
+
+Rationale: support must not lag upstream releases; § "Automated
+Capability-Model Upkeep CI Workflow" is the design this makes mandatory.
+
+Observed when it holds: a release newer than every one the records cover gets a
+tracking record, a real-agent test run and either a proposed adaptation or a
+reported refusal, without a person starting them; a release in use outside the
+verified ranges is reported.
+
 ## Summary
 
 Agent Harbor drives many different third-party coding agents (Codex, Claude Code,

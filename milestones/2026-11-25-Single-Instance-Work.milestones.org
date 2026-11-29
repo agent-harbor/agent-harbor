@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: RA-M0 lands with this file. agent-upgrades launches the executors in the table below: RA-M1 once hub-perf-ingest's group committer (HHP-M5) is on =agents= (it sends the SHA), and the others at once. The audit's lead (ah-redundancy-audit) re-runs the idle-session bench after each milestone lands.
-  :last_updated: 2026-11-25
+  :last_updated: 2026-11-26
   :current_milestone: RA-M0
   :executive_summary: A host runs tens to 100+ interactive sessions, and each one is four Agent Harbor processes. Several kinds of work that are the same for all of them are done by each of them. The worst is the daemon's own database. Every session writes to it directly, and every event becomes several durable commits. At 37 sessions the daemon spends 1.2 cores, most of it waiting on locks. Other repeated work: polls of the hub, short-lived processes paying a full start per hook, per-session timers that fire while idle, a per-launch workspace hash, and process-table reads hidden in a library call. The plan makes the daemon the only writer first, with batching under synchronous=FULL. Then the shared work moves to the daemon, and the per-session work becomes event-driven.
   :END:
@@ -54,13 +54,16 @@
    | RA-M1a    | The daemon batches its own writes       | =ra-daemon-writer@agent-upgrades=           | when HHP-M5's committer is on =agents=       | M1b, M2, M4, M5, M6          | =arch:hub-perf-ingest@agent-upgrades= (the committer's API and any generalization) |
    | RA-M1b    | Other processes stop writing the DB     | =ra-db-routing@agent-upgrades=              | at once                                      | M1a, M2, M4, M5, M6          | ra-daemon-writer (the daemon routes it calls); sds3 owners (the DB key) |
    | RA-M2     | Cheap short-lived =ah=                  | =ra-cli-start@agent-upgrades=               | at once                                      | everything                   | the leak-sweeper owner                                                |
-   | RA-M3     | Hub traffic through the daemon          | =ra-hub-relay@agent-upgrades=               | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
+   | RA-M3     | Hub traffic through the daemon          | =ra-cli-start= (2026-11-27; ra-hub-relay never started) | after RA-M1a                                 | M2, M4, M5, M6               | =high-mem-server:hub-perf-lead@agent-upgrades= (HHP-M3/M4: the hub's cursor and usage filter) |
    | RA-M4     | The idle session wakes on events        | =ra-idle-floor@agent-upgrades=              | at once                                      | everything                   | =ingest-watch@ah-idle-cpu= (R3 is theirs; the same files, =record.rs=) |
    | RA-M5     | A quiet proxy                           | =ra-proxy-quiet@agent-upgrades=             | at once                                      | everything                   | the credential-broker owners (TPWI)                                   |
-   | RA-M6     | No hidden process-table walks           | =ra-proxy-quiet= (continues after RA-M5)    | after RA-M5                                  | everything                   | —                                                                     |
-   | RA-M7     | The monitor and injection are pushed to | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
+   | RA-M6     | No hidden process-table walks           | =ra-cli-start= (reassigned 2026-11-26)      | after RA-M5                                  | everything                   | —                                                                     |
+   | RA-M7a    | The monitor is pushed to (1, 2, 3a, 4)  | =ra-cli-start= (split 2026-11-26)           | at once (no RA-M1b file touched)             | everything                   | =ra-db-routing= (the drain wire); =ra-idle-floor= (3b uses 3a's wait) |
+   | RA-M7b    | The proxy's last DB reads go (5)        | =ra-db-routing= (continues after RA-M1b)    | after RA-M1a and RA-M1b                      | M2–M6                        | notification-routing owners                                           |
    | RA-M8     | Launch without unused work              | =ra-cli-start= (continues after RA-M2)      | after RA-M2                                  | everything                   | —                                                                     |
    | RA-M9     | Verified at 1, 10 and 50 sessions       | lead                                        | after each milestone, and at the end         | —                            | agent-upgrades (the pin to deploy)                                    |
+   | RA-M10    | Remote traffic report on one connection | =ra-proxy-quiet= (after RA-M5)              | at once                                      | everything                   | the remote proxy's operators (deploy of =serve-remote=)               |
+   | RA-M11    | Clients do not poll the hub in a herd   | =ra-proxy-quiet= (2026-11-27, urgent)       | at once                                      | everything                   | =ra-hub-relay= (RA-M3 later moves both reads to the daemon); =hub-perf-lead= (bench mirror) |
 
    Six executors at once at most (M1a, M1b, M2, M4, M5, and M3 after M1a).
    Files more than one track touches:
@@ -79,7 +82,7 @@
    MemoryMax=24G -p MemorySwapMax=0= with =CARGO_BUILD_JOBS=8=. Each
    executor runs the bench (=bench/idle-sessions/=) before and after its
    change and puts the two tables in its commit message.
-   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped=
+   - =ra-daemon-writer= (RA-M1a): adopt =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)= (it creates the row too)
      and =spawn_wal_checkpointer= from HHP-M5 (=wal_autocheckpoint= becomes
      4000 for every connection; without the checkpointer the WAL grows to
      about 16 MB). Keep each session's high-water mark in memory. Replace
@@ -108,6 +111,41 @@
      runtime, the traffic report's connection; then the =sysinfo= call sites
      and the stall diagnosis walk.
 
+** Worktree prerequisites
+
+   Found by ra-cli-start (RA-M2), 2026-11-25. A new =git worktree add= of
+   agent-harbor outside the main checkout (=~/ah/fixes/<name>=, for example)
+   lacks two things, and each fails late:
+   - *The submodules.* =platform= and =agent-harbor-public= are not checked
+     out, and every =cargo= command fails reading the workspace (=failed to
+     read platform/crates/ah-auth/Cargo.toml=). Check them out at the commits
+     the branch pins:
+     =git -c protocol.file.allow=always submodule update --init --reference ~/ah/agent-harbor/<s> <s>=
+     for each of the two. If you borrow objects with =--reference=, then
+     =git -C <s> repack -a -d= and delete =objects/info/alternates= in the
+     submodule's git directory, so a prune of the main checkout cannot break
+     yours.
+   - *A sibling =reprobuild-llm-agent-packages=.* =repro.nim= imports it by
+     relative path, so the =repro= pre-push gate needs it *beside the
+     worktree* (=~/ah/fixes/reprobuild-llm-agent-packages=), at the revision
+     the branch's base pins. A symlink to the workspace's own checkout is not
+     enough when that checkout is at another revision: the gate then fails
+     with =provisioning contribution interface mismatch for package
+     "claude-code"=. The base's pin is in its lock record,
+     =~/ah/.repro/records/locks/agent-harbor/agent-harbor/<base-sha>.toml=.
+     Make a detached worktree there:
+     =git -C ~/ah/reprobuild-llm-agent-packages worktree add --detach ~/ah/fixes/reprobuild-llm-agent-packages <revision>=.
+     On nixos-ci-bare-003 one already exists at =73db50af= (the pin of
+     =agents= at 92faa74486).
+
+   Also: on nixos-ci-bare-003 the =repro= 0.2.34 pre-push gate refuses
+   lock publication ("immutable record-store push refused: destination
+   already contains conflicting published record
+   locks/agent-harbor/ah-vm-image-templates/b3a0cafc….toml"), because
+   another ref of agent-harbor-manifests holds a different record. It is a
+   reprobuild defect, reported to repro-issues by agent-upgrades. Do not edit
+   the record store: push from nixos-ci-bare-002 or -004.
+
 * Milestones
 
 ** RA-M0: The audit, the spec and the bench land
@@ -130,73 +168,141 @@
 
 ** RA-M1a: The daemon batches its own writes
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: HHP-M5's group committer in ah-local-db on =agents=
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The recorder sink uses =bump_acknowledged_seq_grouped=. =ensure_row= runs on a session's first sight only, and the high-water mark is kept in memory (=ah-server/src/recorder.rs:257-262=).
-    - [ ] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=.
-    - [ ] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped.
-    - [ ] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it).
-    - [ ] The slow =UPDATE agent_session_events= statements are measured again after the batching. They are lock waits, not slow statements (=agent_event_queue.rs:954-964=).
+    - [X] The recorder sink replaces =ensure_row= + =bump_acknowledged_seq= per append (=ah-server/src/recorder.rs:257-262=) with one call, =Database::bump_acknowledged_seq_grouped(session_id, events_ahr_path, seq)=. That call creates a missing =recordings_index= row in the same grouped statement (=INSERT … ON CONFLICT(session_id) DO UPDATE … WHERE acknowledged_seq < excluded.acknowledged_seq=), so a session's first append pays no transaction of its own; a missing row is never finalized. The mark is kept in memory; when it is needed before a write, it is read on =Database::read_pool()=. Done: =ah-server/src/recordings_index_writer.rs=.
+    - [X] The daemon starts =spawn_wal_checkpointer=, and keeps =synchronous=FULL=. The daemon gets the 5 s checkpointer through =DefaultServerDependencies::build=, the same path as the hub. The test pins the pragmas.
+    - [X] There is no =tokio::spawn= per event (=recorder.rs:1776=). Each session has one writer with a bounded queue. When the queue is full, the recorder's link is slowed (backpressure); no event is dropped. As agreed with the verifier (2026-11-25): the marks coalesce, the queue is one pending mark per session, and the link needs no backpressure.
+    - [X] Checkpoint heartbeats (=checkpoint_publisher.rs:26=) update in-memory liveness. A checkpoint is persisted only when its content changes, and at shutdown, so =holds_since= survives a daemon restart (the upgrade decision reads it). Done: =ah-rest-server/src/checkpoint_liveness.rs=. The last repetition is also recorded at a recorder disconnect. The report is current only in the daemon holding the link (=specs/Live-Upgrades.md= § Safe checkpoint, amended).
+    - [ ] The slow =UPDATE agent_session_events= statements are measured again after the batching. They are lock waits, not slow statements (=agent_event_queue.rs:954-964=). Pending: measured after the deploy. Before (nixos-ci-bare-002, 2026-11-25, 07:42-17:25 UTC): 1,521 slow pool-acquire waits; 15 slow statements, 14 of them =UPDATE agent_session_events=; 20,135 failed index updates in one minute from one session's burst.
 
 *** Verification
     - test_name: idle_sessions_cost_the_daemon_no_commits
       description: 20 idle recorders connected for 60 s produce no database commit after their first one each (a commit counter from hwm_commit_breakdown); the daemon still lists all 20 as live.
-      status: pending
+      status: passed
     - test_name: checkpoint_holds_since_survives_a_daemon_restart
       description: A recorder's checkpoint is held 30 s; the daemon restarts; the restarted daemon reports the same holds_since.
-      status: pending
+      status: passed
     - test_name: a_full_session_queue_slows_its_recorder_and_drops_nothing
       description: With the writer blocked (a test hook), a recorder sends 10,000 events; all are in the database in order after the writer resumes, and the daemon's task count stays bounded.
-      status: pending
+      status: passed
     - bench: the daemon's CPU, wakeups and pool waits at 50 idle sessions, before and after. In production (nixos-ci-bare-002 or m4) after deploy: the pool-acquire warnings are gone.
+
+*** Measurements
+    The daemon bench (2026-11-26, measured by =ah-redundancy-audit=); the production reading follows the deploy.
+
+    Idle (=bench/idle-sessions/=, xps-nixos, every process from the build under test, 120 s windows after a 540 s settle, load 1.4-2.3). Daemon only, before 35c3558425 (the same daemon without RA-M1a) and after fe5e577700 (RA-M1a):
+
+    | Sessions | CPU (CPU-s/min)     | Wakeups/s         | read/write syscalls/s |
+    |----------+---------------------+-------------------+-----------------------|
+    |        1 | within noise        | within noise      | 44 -> 33              |
+    |       10 | 0.40 -> 0.32        | 171 -> 164        | 170 -> 51 (-70%)      |
+    |       50 | 1.88 -> 1.12 (-40%) | 484 -> 235 (-51%) | 307 -> 135 (-56%)     |
+
+    Under load (=LOAD=1=, 50 sessions, each appending at the rate shown; host load 2.2-2.4), daemon only, before -> after:
+
+    | Appends/s per session | CPU (CPU-s/min)     | Wakeups/s         | read/write syscalls/s |
+    |-----------------------+---------------------+-------------------+-----------------------|
+    |                     0 | 1.61 -> 0.98 (-39%) | 504 -> 232 (-54%) | 310 -> 128 (-59%)     |
+    |                    20 | 1.77 -> 1.06 (-40%) | 473 -> 206 (-56%) | 296 -> 98 (-67%)      |
+    |                   100 | 1.88 -> 1.06 (-44%) | 490 -> 219 (-55%) | 306 -> 124 (-59%)     |
+
+    In both tables the wrappers (about 50 wakeups/s each) and the proxies (about 45) do not change, as expected: RA-M1a changes only the daemon. Caveat: daemons left by earlier bench runs idled on the host during the load pass (4 during before, 6 during after; the driver's cleanup did not end the detached daemon, since fixed). They are not in any row, but they were background load, slightly more of it during after, so if anything the table understates the gain.
 
 ** RA-M1b: Only the daemon writes daemon.sqlite
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The wrapper registers and updates its session through the daemon's socket. Its own pool (=run_sessions.rs:363=, up to 10 connections, plus =state.db=) is opened only when the daemon cannot be reached, with 1 connection, and is closed when idle.
-    - [ ] The proxy's account-limit observations go to the daemon (=llm-api-proxy/src/account_limits.rs:141-190=). The daemon de-duplicates them per account and window.
-    - [ ] With no foreign writer left, =account_limit_changes.rs= is notified by the daemon's own writes, and its 1 s =data_version= poll is removed.
-    - [ ] The monitor's presence (=agent_session_presence.rs:64=) is sent to the daemon, which keeps it in memory and persists it on change.
+    Landed in four slices on 2026-11-26 (=ra-db-routing@agent-upgrades=): S1 6abd9f470491, S2 d0b674f8f7e0,
+    S3 3f9ff0ba2dc7, S3b 7a6d7a7a4255, S4 (S4a, S4b, S4c) 73d4702ccb4a. Every route keeps its fallback: the
+    wrapper, the proxy and the commands write the file themselves only when no daemon performs the write (none
+    runs, an older one that cannot decode the request, one for another database).
+    - [X] The wrapper registers and updates its session through the daemon's socket (S2: =ControlRequest::SessionWrite=,
+      =daemon/session_writer.rs=, =session_write.rs=; S1: the notification channel opens nothing until it writes,
+      =NotificationStore::lazy_at_url=). Its own pool is opened only when the daemon cannot be reached, with at most
+      two connections (the held-name check holds one while it reads on another, not the one of the brief), none kept
+      idle (5 s). The launch's account-affinity pool keeps none either (=LaunchAccountAffinity::open=), which
+      =descriptors.sh= found.
+    - [X] The proxy's account-limit observations go to the daemon (S3: a host launch mints the limit-ingest capability,
+      =AccountLimitsSink::HostViaDaemon=, =DaemonIngestSink=; no capability, the previous direct sink). The store
+      de-duplicates them per account and window (=record_observation=: equal values within the reset tolerance and
+      =HISTORY_DEDUP_PERIOD_MS=), so ten proxies' identical readings are one history row. AL22 breakage reporting
+      works on both routes.
+    - [X] The proxy's session account ledger goes through the daemon (S3b: =session_ledger_wire.rs=; the same
+      =SessionWrite= request, a =ledger_version= payload) and opens its own pool only on a first direct write.
+    - [X] What the proxy still reads (the cached windows behind =exhausted_window=, =latest_windows=) is read through
+      one read-only connection, a pool of 1 (S3: =open_sqlite_read_only_with_max=).
+    - [X] With no foreign writer left, the account-limits watcher's 1 s =data_version= poll is removed on SQLite (S4b:
+      the daemon's ingest and its commands announce through a notifying store; the PostgreSQL watcher stays for hub
+      mode, where other processes write the tables). The foreign writers that were left are routed (S4c: =ah credentials
+      usage refresh= and =verify= record through the daemon).
+    - [X] (Added) A gate refusal is a denial, not a fallback (S4a): the control socket's refusal of a sandboxed peer's
+      =QueueWrite=, =SessionWrite= or ledger write is a typed failure no client answers by writing the file. The
+      direct writes that remain while a daemon answers are version skew (=wrong_database=, =unsupported_version=,
+      =unsupported=, =not_admitted=) and =unavailable=; RA-M7's timed poll covers them
+      (=specs/Agent-Notification-Channel.md=). The sandbox half, a path that did not exist when a Linux sandbox started
+      cannot be hidden, is recorded in
+      =issues/2026-11-26-a-sandboxed-peer-the-control-socket-gate-refuses-writes-the-queue-and-session-registry-itself.org=
+      (owner: the Linux sandbox profile).
+    - [ ] Moved to RA-M7b (ra-db-routing): the proxy runs no migrations (=NotificationStore::open_at_url=,
+      =notification_injection/mod.rs:477=, and the ledger's first direct open still migrate), and
+      =MonitorPresence::open_read_only= / the injection queue read through one read-only connection. Also RA-M7b:
+      the reads the wrapper still makes (the rate-limit wait gate's read of the durable log, the queue's own reads
+      such as =publish_finished='s retraction lookup) open the file when a notification that needs them is
+      published; reads have no daemon route yet.
+    - [ ] Moved to RA-M7a (ra-cli-start): the monitor's presence (=agent_session_presence.rs:64=) is the open connection.
 
 *** Verification
     - test_name: a_session_holds_no_daemon_db_connection_while_the_daemon_runs
-      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL, checked through /proc/<pid>/fd for each of its four processes.
-      status: pending
+      description: With the daemon up, an `ah claude` session (stand-in agent) has no file descriptor on daemon.sqlite or its WAL in the outer wrapper, the inner wrapper or the supervisor (=bench/idle-sessions/descriptors.sh=; the daemon and the proxy are excluded). The proxy's own descriptors are RA-M7b's: it still opens the file for its notification cursor until then, and the check is extended to it there.
+      status: passed
+      note: nixos-ci-bare-002, 2026-11-26, a build of S2: "ok: 3 wrapper process(es) hold no descriptor on daemon.sqlite". It failed first on the inner wrapper (the launch's affinity pool, since fixed). The launch that starts the daemon registers before it answers and writes directly (the fallback), so the script starts the daemon first.
     - test_name: a_session_registers_when_the_daemon_is_down
       description: With no daemon, a session registers through the fallback pool, and the daemon adopts it on start.
-      status: pending
+      status: passed
+      note: the =run_sessions= tests write the registry directly (no daemon in them); =session_progress::lazy_open_tests::a_channel_with_no_daemon_migrates_and_writes_the_file_itself=; =limit_write::with_no_daemon_the_command_records_the_file_itself=; the daemon adopts the rows at its start by its startup reconciliation, not tested here.
     - test_name: account_limit_observations_of_one_account_are_one_write
       description: 10 proxies report the same account's windows; the daemon commits each distinct window once.
-      status: pending
+      status: passed
+      note: =ah-local-db/tests/account_limit_changes.rs= (the daemon's store: ten identical readings with ten observation ids are one history row and one latest row).
+    - test_name: a_gate_refusal_does_not_reach_the_file
+      description: A real sandboxed peer's =QueueWrite= and =SessionWrite= never reach the daemon's writers, and the reply is not one a client answers by writing the file.
+      status: passed
+      note: =ah-server/tests/control_plane_write_gate.rs=, =control_plane_steering_gate.rs=; =ah-notification-routing/tests/queue_forward.rs= (=a_failed_daemon_write_is_not_retried_directly=).
+
+    - test_name: the_idle_bench_and_descriptors_on_a_pin_with_s2_to_s4
+      description: the wrappers' and the daemon's CPU and wakeups at 50 idle sessions on a pin that contains S2 to S4 (73d4702ccb4a), against the tip before them, and =bench/idle-sessions/descriptors.sh= with the bench daemon up, on xps-nixos.
+      status: passed
+      note: measured by =ah-redundancy-audit=, 2026-11-27, release builds, =driver.sh= at 50 idle sessions, run back to back (A, B, A) at 02:25-03:14, load 0.4-0.8. Wrapper median CPU-s/min, wakeups/s and daemon CPU-s/min, wakeups/s: A1 tip 42c30129ed 0.150, 37.4 and 2.11, 226; B S4 73d4702ccb 0.133, 29.0 and 2.07, 231; A2 tip 0.150, 37.4 and 2.13, 230. No regression from S1-S4 (the wrapper is about 11% lower, with 22% fewer wakeups). The 60-90% rise between earlier tip and S4 readings was the host: the same tip binary read 0.075 and 1.27 at 18:15 on 2026-11-26 and 0.150 and 2.12 that night (cause on xps unknown; the governor is powersave), so only back-to-back runs compare. =descriptors.sh=: "ok: 3 wrapper process(es) hold no descriptor on daemon.sqlite" on the S4 binary. The check on a real host after the deploy waits for pin 25.2 or later.
 
 ** RA-M2: A short-lived =ah= costs only what it does
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
-    - [ ] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
-    - [ ] Commands that do not need many workers run on a small runtime.
+    - [X] =agent status-line=, =agent fs snapshot --activity= / =--subagent= and =agent turn-boundary= are dispatched before the tokio runtime, the config load and the lease sweep. They need only stdin, the environment and the recorder socket (=status_line.rs:47-75=). They keep their "always exit 0, never block" guarantee and their Windows quoting.
+    - [X] =reap_orphaned_processes= runs in the daemon (on start and on its own interval), not at the start of every =ah= process. Without a daemon it runs at most once per interval, recorded in a stamp file.
+    - [X] The fast-path commands run on a current-thread runtime. The general case (a per-command runtime size) moved to RA-M8.
+    - [X] Landed on =agents= as 418a618649dc (the change d9d8d0d5, ra-cli-start). =AH_HOOK_FAST_PATH=0= turns the fast path off. The daemon sweeps on start and every 30 s and stamps =<run>/leases/.last-sweep=. A short-lived =ah= sweeps only when the stamp is older than 60 s, under a non-blocking lock. Measured on nixos-ci-bare-003, 100 =status-line= runs with 30 leases (debug build): 180.0 → 67.8 ms wall median, 171 → 63 ms CPU per run. The installed 0.6.17 release build takes 66.4 ms wall and 69.4 ms CPU before the change; the release build after it is measured in RA-M9.
 
 *** Verification
     - test_name: status_line_reads_no_config_and_no_lease
-      description: With 200 lease files present and an unreadable config file, `ah agent status-line` answers from the recorder socket, and strace-free counters (a test hook) show no lease read and no config load.
-      status: pending
+      description: With 200 lease files present and an invalid config file, `ah agent status-line` answers from the recorder socket. It neither warns about the configuration layer (configuration_layer_invalid) nor touches the sweep stamp, so it loaded no config and read no lease.
+      status: passed
     - test_name: lease_sweep_runs_once_per_interval
       description: 50 `ah` invocations within one interval with no daemon run the sweep once.
-      status: pending
+      status: passed
     - bench: wall time and CPU of 100 `ah agent status-line` runs, before and after.
 
 ** RA-M3: Wrappers read the hub's account limits and usage through the daemon
@@ -213,18 +319,24 @@
    polling wrappers and 70 stream holders.
 
 *** Deliverables
-    - [ ] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
+    - [X] The account popup subscribes to the daemon's account-limits stream (=account_limits/relay.rs=, one upstream per query) instead of polling the hub every 30 s (=account_popup.rs:47=). Without a daemon, or when the daemon has no relay for the vouching hub, it polls every 5 minutes.
+      Fallback to the hub only when no daemon is reachable, the relay's origin is =local_only=, or its hub is not this launch's hub. A 429 or 503 from the daemon is not "no relay": the wrapper backs off (honouring =Retry-After=) and asks the daemon again (ruling, 2026-11-27).
+      The account picker's alternates and the account switch stay direct hub calls: they run only when the operator opens the picker or confirms a switch, so they add no idle traffic.
+      Done: the feed (=crates/ah-cli/src/agent/remote_llm_proxy/daemon_account_source.rs=) pushes the relay's lists into the model (=AccountSource::live=), which does not poll while the source is fed and polls on RA-M11's =PollPacer= every 5 minutes on the hub fallback; the feed's own reconnects use RA-M11's =StreamPacer=. For RA-M4: =AccountModel::answers()= (=Changed::arrived()=) and =next_look(has_account, now_ms)=.
     - [ ] Usage records reach the wrapper from one daemon subscription per hub, carrying a cursor; no wrapper holds a stream to the hub (=usage_feed.rs:139-185=).
+      Residual (2026-11-27): the hub has no stream that carries usage for more than one session (hub-perf-lead, read from agents 0a98ff9745: =llm_usage= is served only on the per-session stream; the usage bus is keyed by org and session), so one daemon subscription per hub cannot be built on the client. It depends on a new hub item: one subscription over the usage bus, filtered to a list of session ids or an owner, with an id cursor. hub-perf-lead offers to scope it as an HHP item; agent-upgrades assigns it. HTTP/2 is ruled out: the hub serves HTTP/1.1 and h2c with prior knowledge only, the load balancer forwards each stream as its own HTTP/1.1 request and allows 128 streams on a connection, and the hub would still hold one subscription per session and replay each after a restart.
     - [ ] The fallback stream to the hub carries a cursor and asks for usage events only, so a reconnect replays nothing (the hub side is HHP-M3, hub-perf-roster).
-    - [ ] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+      Client side done: =from== the last event id and =kinds=llm_usage=; a replay from a hub that ignores them is dropped on (event id, request id). The hub keeps the cursor and the filter since HHP-M4 (be2c267589). Open on the hub (HHP-M3, hub-perf-roster): the remote proxy's usage frames carry no id, so a reconnect is sent the hub's backlog of them again, and only the recorder's ledger removes them.
+    - [X] The proxy's traffic report rides a kept-alive connection (=traffic_report.rs:353=, =relay.rs:1793=).
+      Done by RA-M10 (fd1167b00d5e, =llm-api-proxy/src/remote/relay.rs=, =tests/relay_traffic_report.rs=).
 
 *** Verification
     - test_name: fifty_wrappers_make_one_hub_connection
       description: Against a fake hub, 50 sessions in remote-proxy mode, idle for 5 minutes, open one long-lived connection (the daemon's), and make at most one account-limits request per 30 s between them.
-      status: pending
+      status: passing (=crates/ah-cli/tests/account_limits_daemon_feed.rs=, a real hub and daemon; 320 s on gpu-server-002). Subscribers arriving together share one snapshot read: the relay's single-flight (=relay.rs=, =subscribers_arriving_together_share_one_snapshot_read=: 50 at once, 1 read; one more after the 5 s reuse window, or after a frame).
     - test_name: a_usage_stream_reconnect_replays_nothing
       description: The fallback stream drops and reconnects; the hub serves only events after the cursor.
-      status: pending
+      status: passing against a fake hub (=usage_feed.rs=, with =an_older_hubs_replay_is_dropped_on_its_event_ids=); the real hub's remote-proxy usage stream awaits HHP-M3.
     - production: =ss= on a fleet host shows no wrapper connection to the hub.
 
 ** RA-M4: An idle session wakes only on events
@@ -252,38 +364,69 @@
 
 ** RA-M5: The proxy is quiet when nothing passes through it
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
-    - [ ] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+    - [X] The notification socket's accept loop and each client's writer wait on a cancellation token in their =select!= (=notification_socket.rs:1176=, =:1218=, =:1326=), with no shutdown-flag sleep. The same change applies to the command-trace allowlist accept loop (=ah-command-trace-server/src/lib.rs:233=).
+    - [X] =raw-tls-mitm-launch= runs on two runtime workers, not one per CPU (=main.rs:1615=). The streaming throughput is measured before and after.
+    - [X] =AH_LLM_API_PROXY_WORKER_THREADS= overrides the count, the fallback on a host where two prove too few ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], developer overrides).
+
+    Landed as =dc4d2d7e0fb3= (=ra-proxy-quiet@53a0f6a225=, 2026-11-26). Measured on nixos-ci-bare-003 (32 CPUs), a launch with a connected recorder and no traffic: 45 wakeups/s on 34 threads before, 0.00 on 4 after, in socket and sink mode; the proxy still exits about 0.12 s after its child. Streaming, release build, 50 MB SSE per stream through the launch's connect redirect, median of 3: 1 stream 105 MB/s with two workers against 128 with 32; 4 streams 321 against 414; 8 streams 282 against 555. A session's LLM traffic is a few KB/s, so two workers leave orders of magnitude of headroom. Left for later: R7's traffic report on a kept-alive connection, which was not in this milestone.
 
 *** Verification
     - test_name: an_idle_proxy_has_no_timer_wakeups
       description: A raw-tls-mitm-launch proxy with a connected recorder and no traffic, for 30 s, wakes under 1 time a second (per-thread counters).
-      status: pending
+      status: passed
     - test_name: the_proxy_shuts_down_promptly_without_its_poll
       description: The child exits; the proxy exits within its current deadline with the capture flushed.
-      status: pending
+      status: passed
 
 ** RA-M6: No hidden process-table walks
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] No call to =refresh_processes_specifics(ProcessesToUpdate::Some(..))= remains for a liveness or identity check. Those calls use a pidfd and one =/proc/<pid>/stat= start-time read, at =workspace.rs:246-262= and =:561-575=, =detach.rs:218= and =:270-340=, =rest_branch_cmd.rs:1193-1214=, and =daemon/footprint.rs:515-530=. A clippy =disallowed-methods= entry keeps it out.
-    - [ ] Stall diagnosis walks the target's tree through =task/<tid>/children= (=ah-proc-inspect/src/linux/inspector.rs:230-275=).
+    - [X] No call to =refresh_processes_specifics(ProcessesToUpdate::Some(..))= remains for a liveness or identity check. Those calls use a pidfd and one =/proc/<pid>/stat= start-time read, at =workspace.rs:246-262= and =:561-575=, =detach.rs:218= and =:270-340=, =rest_branch_cmd.rs:1193-1214=, and =daemon/footprint.rs:515-530=. A clippy =disallowed-methods= entry keeps it out.
+      Landed in a4764ff0b459 (c9b63c3b): =ah_proc_contain::identity= (pidfd, one =stat= read, a pidfd poll after it
+      against pid reuse; =sysinfo= off Linux; start times in =sysinfo='s units). It lives in =ah-proc-contain=, whose
+      lock entry already lists =sysinfo=, so the =platform= workspace's lock is unchanged. =clippy.toml= bans
+      =refresh_processes_specifics= and =refresh_processes=. Converted: =workspace.rs= (heartbeat, handoff),
+      =detach.rs= (start time, ancestor walk, owner marker), =rest_branch_cmd.rs=, =agy_session/source.rs= (the
+      candidates' environment on Unix), and two test helpers. Allowed per statement, each with its reason: the
+      discovery scans (agy, AntiGravity), the off-Linux branches (=native_session_owner.rs=, =browser.rs=), the macOS
+      tree observer, =daemon/footprint.rs= (the user-run =ah daemon footprint= diagnostic, which the brief lets keep
+      =sysinfo=), and test helpers that read status or environment.
+    - [X] Stall diagnosis walks the target's tree through =task/<tid>/children= (=ah-proc-inspect/src/linux/inspector.rs:230-275=).
+      Landed in a4764ff0b459: breadth first through each found process's =children= files; the whole-table scan only
+      on a kernel without them (=CONFIG_PROC_CHILDREN= off).
 
 *** Verification
     - test_name: a_pid_liveness_check_reads_one_process
       description: The liveness helper on a host with a synthetic /proc of 2,000 processes reads only the target's entries (a counting /proc root in the test).
-      status: pending
+      status: passed
+      note: =crates/ah-proc-contain/src/identity.rs=: only =stat= and =1234/stat= are read. Beside it, a check against
+        =sysinfo= on the live system and the tree walk on a real process tree
+        (=test_linux_process_tree_descends_through_children_files=).
+    - bench: CPU per liveness check of one pid on nixos-ci-bare-003, 1,442 processes (=measure_cpu_per_liveness_check=,
+      ignored, run on request).
+      result: =sysinfo= =refresh_processes_specifics(Some)= 29.5 ms; =ah_proc_contain::identity= 16.2 us (about 1,800x).
+        How often each converted site runs, for CPU-s/min per host:
+        | site                              | runs                                                       |
+        |-----------------------------------+------------------------------------------------------------|
+        | workspace owner heartbeat         | every 5 s (=--interval-secs= default) per ZFS workspace    |
+        | heartbeat handoff                 | once per workspace prepare                                 |
+        | branch owner heartbeat            | once per ZFS branch create (it did two walks)              |
+        | detach owner-marker write         | once per launched run                                      |
+        | detach owner-marker check         | per review cleanup or lifetime check                       |
+        | detach ancestor walk              | per owner-marker check, one walk per level (3-5 levels)    |
+        | daemon upgrade predecessor check  | every 200 ms, during an upgrade's drain wait only          |
+        | agy discovery environment read    | per discovery request (its one whole-table scan stays)     |
 
 ** RA-M7: The monitor and the injection peek are pushed to
    :PROPERTIES:
@@ -293,31 +436,129 @@
    :END:
 
 *** Deliverables
-    - [ ] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
-    - [ ] Presence is the open connection, so the 5 s heartbeat is removed.
-    - [ ] The recorder's injection peek (=notification_inject.rs:115=) waits on the same push.
-    - [ ] Delivery stays at most once (=record_delivery=).
+    Split on 2026-11-26: deliverables 1, 2, 3a and 4 are RA-M7a (=ra-cli-start=); 3b, the injection peek's
+    client side in =record.rs=, is =ra-idle-floor='s inside RA-M4 (it is one of the wrapper's idle timers);
+    deliverable 5 is RA-M7b (=ra-db-routing=). Every queue write wakes a waiting monitor while the daemon is up: the daemon signals
+    its own writes, and its own 1 s =data_version= watch of the queue's SQLite file signals the ones written
+    straight to it (a write it declines with =falls_back_to_direct_write=, case (c) of ra-db-routing's survey),
+    by the rows they added. The queue is SQLite in every mode (single-owner PostgreSQL keeps it per host), so
+    the watch covers every daemon.
+    So the backstop a monitor holding waits reads at (=monitor.rs= =WAIT_BACKSTOP=) is 90 s. A monitor whose
+    wait is refused or fails polls at =POLL_INTERVAL= (250 ms) and keeps its heartbeat. S4 removes the watcher
+    only once case (c) cannot happen while the daemon is up.
+    - [X] The daemon pushes "queue S changed" to the monitor's open connection, or to the drain endpoint for a sandboxed monitor. The 250 ms poll (=monitor.rs:142=) becomes a backstop of at least 30 s.
+      Landed in d88453a7106b (82873f1fe7, e9d4ac5a3c, 374f623c83): the monitor holds a =Wait= (at most
+      =MAX_WAIT=, 8 s, per request) on the daemon's session-queue route or its drain endpoint, answered from
+      =queue_signal::QueueSignals=: per-session versions from one process-wide counter, signalled after the
+      append, supersede and retract transactions commit, so a change between a read and the next wait is not
+      lost; entries exist only while something waits. The queue foreign-write watch signals rows written
+      straight to the file. A wait for an ended session is answered at once. The backstop is 90 s
+      (=WAIT_BACKSTOP=); a refused or failed wait polls at 250 ms.
+    - [X] Presence is the open connection, so the 5 s heartbeat is removed.
+      Landed in d88453a7106b: the presence row stays (it goes in RA-M7b); the daemon refreshes it on receipt of
+      a wait, at most once per 5 s, and the monitor's own heartbeat runs only while it holds no wait.
+    - [X] (3a, RA-M7a) The daemon side of the injection peek: a wait for the =TuiInject= reader that refreshes
+      no monitor presence (a monitor's wait would mark a monitor attached and the injector's own claims would
+      be refused =MonitorAttached=), and a =TuiInject= route in =DaemonQueueReader=.
+      Landed in 6863bb5a02af (f1474fa7c5): =tui-inject= on the session-queue route is a
+      =StatelessReader::Waiter=, which may only wait. Its wait names no position
+      ({=protocol=: 1, =op=: =wait=, =version=, =max_ms=}, =DrainRequest::watch=) and writes no presence or
+      cursor. =version= is the signal version last seen, so a change between the injector's read and its next
+      wait returns at once, as for the monitor. It is capped at =MAX_WAIT=, and an ended session answers at
+      once. A position-free wait on =monitor=, or any other request on =tui-inject=, is refused. Test:
+      =a_tui_inject_wait_wakes_on_its_sessions_queue_and_records_no_presence= (a real in-process daemon).
+    - [ ] (3b, =ra-idle-floor=, inside RA-M4) The recorder's injection peek (=notification_inject.rs:115=,
+      =OFFER_INTERVAL= 500 ms) waits on 3a's wait instead of its timer.
+    - [X] Delivery stays at most once (=record_delivery=).
+      Landed in d88453a7106b: the claim path is untouched; the waits only say when to read.
+    - [X] (RA-M7b) While a daemon answers, the proxy and the wrapper hold no writable pool, run no migration and hold
+      no descriptor on =daemon.sqlite= at idle.
+      Landed in 65ddac3db64b, 4547be4deaad and cd80263c81c5 (=ra-db-routing@agent-upgrades=). The proxy's injection
+      queue and its monitor-presence check read through one shared read-only connection
+      (=llm-api-proxy/src/daemon_access.rs=, =ah_notification_routing::open_read_only_pool=): opened when a read needs
+      it, closed after 5 s idle, never creating or migrating the file. Its claims, cursor moves and delivery records go
+      to the daemon (=QueueWrite=); a writable pool is opened (=ProxyQueueForwarder=) only when no daemon was reached or
+      it declined as version skew, never on a daemon that answered with a refusal (S4a's rule). The same holds for the
+      other two daemon-down fallbacks: a host launch's limit sink is direct only when the capability mint found no daemon
+      (a refusal records nothing), and the ledger's lazy pool opens only when its route is unavailable. The proxy's
+      limit-window reader and the wrapper's two lazy read pools (the queue store, the workspace feed) close after 5 s
+      idle. =bench/idle-sessions/descriptors.sh= pins =AH_RUNTIME_ROOT=, ends every process of the run (loops until
+      none), and says whether the session proxy was among the processes it checked.
+      Opens are events, not a timer: the modules that touch the file (=notification_injection=, =monitor_bootstrap=,
+      =account_limits=, =rate_limit_wait=, =daemon_access=) hold no timer or loop. In the proxy one presence read per
+      session at its first boundary, a queue read per injection boundary, a limit-window read per rate-limit
+      occurrence, a ledger write per switch or wait; in the wrapper a read per published notification that needs one (the
+      wait gate's log, the retraction lookup). The count per hour at idle and with one injection in flight is measured
+      by =ah-redundancy-audit= (an =strace -e openat= of one proxy and one wrapper, 10 minutes idle).
+    - [ ] (RA-M7b residual, named) No read at all. The proxy and the wrapper still open =daemon.sqlite= for the instant of
+      a read: the proxy for presence, the injection queue and the cached limit windows, the wrapper for the wait gate's
+      read of the durable log and the retraction lookup. What closes it: RA-M3's account-limits stream (=ra-hub-relay=)
+      for the windows, and a daemon read route for presence, the queue and the wait gate. RA-M7a deliberately keeps the
+      two-phase =proxy-inject= peek and claim on the launch's endpoint, which alone holds that state, so the proxy's
+      queue reads need either the endpoint or a stateful daemon route. The check that it is closed: =descriptors.sh= and
+      =daemon_access::the_read_pool_holds_no_descriptor_when_idle= extended to "no descriptor even during a read" (a
+      proxy and a wrapper that hold none for a read in flight, on a session that publishes one notification).
 
 *** Verification
     - test_name: a_queued_notification_reaches_an_idle_monitor_without_a_poll
       description: A monitor idle for 60 s makes no queue query; a notification queued then is delivered within 100 ms, once.
+      status: passed
+      note: =crates/ah-cli/src/agent/monitor.rs=, on production pacing (=POLL_INTERVAL=, =WAIT_BACKSTOP=); the
+        session's end, written to its record alone, closes the stream within one wait. With it:
+        =a_direct_write_to_the_file_reaches_a_waiting_monitor_within_the_watch= (a raw INSERT on another
+        connection, delivered under 1.5 s), =a_monitor_whose_wait_is_refused_polls_and_keeps_its_heartbeat=,
+        =a_failed_wait_polls_at_the_poll_interval=, and in =ah-notification-routing=:
+        =queue_signal= unit tests (no lost wakeup, bounded map), =a_queue_write_signals_its_session_only_after_it_committed=,
+        =a_foreign_queue_write_wakes_its_sessions_waiters=, =queue_rows_are_never_deleted=.
+    - bench: test measurement, nixos-ci-bare-003. An idle monitor's queue reads 4/s -> 0 in 60 s; delivery
+      under 100 ms (under 1.5 s for a write made straight to the file); presence writes on wait receipt at
+      most once per 5 s.
+    - test_name: the_proxy_holds_no_descriptor_on_daemon_sqlite_when_idle
+      description: After a read through the proxy's read pool, no descriptor on =daemon.sqlite= is left once the pool's 5 s idle timeout has passed; the pool never creates or migrates the file and refuses a write.
+      status: passed
+      note: =llm-api-proxy/src/daemon_access.rs= (=the_read_pool_holds_no_descriptor_when_idle=, =the_read_pool_reads_and_refuses_a_write=), nixos-ci-bare-001, 2026-11-27. =descriptors.sh= checks the wrappers, and the proxy when the session starts one; the stand-in session starts none on nixos-ci-bare-001, and one on xps (=ah-redundancy-audit=, 2026-11-27), so the run on xps is the one that includes it.
+    - test_name: a_daemon_that_answers_and_refuses_is_not_gone_around
+      description: A proxy writes the file itself only when no daemon was reached or it declined as version skew; a typed refusal opens no writable pool, and a host launch whose daemon refused the limit-ingest mint records no limits.
+      status: passed
+      note: =llm-api-proxy daemon_access::a_refusal_from_a_daemon_that_answers_opens_no_writable_pool= (the three non-skew refusals open nothing, the five skew kinds fall back and write), =ah-cli a_host_launch_records_through_the_daemon_and_falls_back_to_the_database= (refused records nothing), =ah-server session_capability=.
+    - test_name: the_proxy_and_the_wrapper_hold_no_descriptor_even_during_a_read
+      description: The RA-M7b residual: with the daemon routes it names, a session that publishes one notification leaves no descriptor on =daemon.sqlite= in the proxy or the wrapper at any instant.
       status: pending
 
 ** RA-M8: A launch does no work its session does not use
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
-    - [ ] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+    - [X] A recording builds no in-memory database and no repository, workflow or agent catalogue it does not read (=tui.rs:3025-3105=). The viewer-on-demand path still gets the real ones.
+      Landed in d6bb93ff4aa8 (14fd5b7fb5): the repository, branch and agent catalogues of a headless recording are
+      empty stand-ins (=UnconsultedCatalog=), so no database is built. The workspace files, workflows and terms
+      stay real: the recorder's own viewer reads them for autocompletion.
+    - [X] Every =ah= process other than the daemon sizes its tokio runtime by command, not one worker per CPU (=ah-hub-metrics/src/runtime.rs:40-49=). Short-lived commands get a small runtime by default, and a command that needs more says so. This is the general case RA-M2 left. It also shrinks the thread count that every per-thread =/proc= scan pays for (R10).
+      Landed in d6bb93ff4aa8: =ah_cli::RuntimeSize=. The daemon keeps one worker per CPU; session commands get 4;
+      every other command 2 by default. =TOKIO_WORKER_THREADS= overrides the size, as the fallback.
+    - [X] =claude --version= is probed once per launch. The result is cached host-wide, keyed by the binary's path, inode and modification time, and the daemon serves it when it runs.
+      Landed in d6bb93ff4aa8: =ah-agents/src/version_probe_cache.rs=, in process and in the user's cache directory,
+      keyed on the canonical path, device, inode, modification time and size; failures not kept; 24 h maximum age;
+      only a digest of the key is stored. =AH_VERSION_PROBE_CACHE=0= turns it off.
+      Accepted deviation (a): the cache is a host-wide file, not served by the daemon. It gives one probe per binary
+        per host without making a launch depend on the daemon.
+      Accepted deviation (b): the daemon's own agent catalog (=ah-core/src/agent_binary.rs=) probes once per daemon
+        start, outside the cache. That is one per host, not per session, so it is outside R8.
 
 *** Verification
     - test_name: a_recording_launch_runs_no_migrations
       description: An `ah claude` launch with a stand-in agent logs no applied migration and runs the stand-in's --version at most once.
-      status: pending
+      status: passed
+      note: =crates/ah-cli/tests/recording_launch_work.rs=, the real =ah claude --non-interactive= around a stand-in
+        with the daemon up: no applied migration logged, one probe cold, none warm, more than one with the cache off.
+    - bench: nixos-ci-bare-003 (32 CPUs), this change as a debug build against the 0.6.17 release.
+      result: migrations per launch 98 -> 0; =--version= probes per launch 4-5 -> 1 cold / 0 warm; headless
+        =ah agent record= 1.40-1.74 s -> 1.00-1.09 s; workers in a short-lived =ah= 32 -> 2. The release build is
+        measured in RA-M9.
 
 ** RA-M9: Verified at 1, 10 and 50 sessions
    :PROPERTIES:
@@ -332,3 +573,149 @@
 
 *** Verification
     - bench: an idle session's own cost does not grow with N; the daemon's grows at most linearly with N; zero wrapper connections to the hub.
+
+*** Measurements
+    - 2026-11-26, daemon rw syscalls at N=10 (=ra-cli-start=, nixos-ci-bare-003, debug builds of 42c30129ed and
+      fe5e577700): the xps gap (122 vs 51/s) does not reproduce: 53.4 vs 46.7/s over 300 s, 56 vs 50 in the driver's
+      idle window. The gap is the leak sweeper's orphan scan (=sandbox_core::orphans::scan=, every 600 s), whose third
+      pass falls in the last 10 s of the N=10 idle window, so startup drift decides which run counts it. The scan
+      itself, made cheaper: 17.1-17.4 -> 3.9-4.0 read syscalls per process, and 111-243 -> 59-68 ms per pass, at
+      about 1,850-1,930 processes (one buffer per =/proc= file; =status= read only for setup helpers and their
+      children).
+
+** RA-M10: The remote traffic report reuses one connection
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+   The rest of finding R7. In remote mode each relay read the remote
+   proxy's capture log every 15 s on a new TCP and TLS connection
+   (=remote/relay.rs= =read_after=, =Connection: close=), because
+   =serve-remote= answered one request per connection. Measured on
+   nixos-ci-bare-003 (pin 0.6.17, 32 remote-mode sessions against
+   macbook-2012): an idle session's relay opens 7-8 connections per 2 min to
+   the remote proxy, about 240 handshakes an hour per session on both ends,
+   on top of the agent's own tunnels. The daemon-link alternative (R4,
+   RA-M3) is not taken here; a kept-alive connection does not block it.
+
+*** Deliverables
+    - [X] =serve-remote= answers a capture-records read that sends =Connection: keep-alive= with =connection: keep-alive= and a =content-length=, and serves the device's next request on the same connection, authenticated and routed as on a new one; idle for 60 s, it closes. Every other answer still closes ([[file:../specs/LLM-Traffic-Sources.md::### Proxy capture records][LLM-Traffic-Sources.md § Proxy capture records]]).
+    - [X] The kept connections are bounded (audit lead, 2026-11-26): the next request must arrive in full within 60 s of the answer, and at most 1024 connections are kept at once over every device; past the cap a read is answered =connection: close=, so a slow or stuck client cannot pin tasks or descriptors.
+    - [X] The relay's =CaptureRecordsReader= keeps the connection between reads, frames each answer by =content-length=, and dials again when the proxy closed it (once per read) or answers =connection: close= (a proxy that predates this: one connection per read, as before). The 15 s report interval is the backoff after a failed read.
+    - [X] Chosen: HTTP/1.1 keep-alive on the existing hand-written client and server. A long-poll or a record stream would make an idle session send nothing at all, but neither end has one; it is left for the daemon link (RA-M3) if it is wanted.
+
+    Landed as =fd1167b00d5e= (=ra-proxy-quiet@c74fc34ec3=, 2026-11-26). The gain reaches the fleet only when both ends run it: the relay with the next pin, and =serve-remote= on the remote proxy (macbook-2012:18443) when it is redeployed; either order is compatible. Before, live on nixos-ci-bare-003 (pin 0.6.17): about 240 handshakes an hour per remote-mode session from the report alone. The live after is measured once both ends are deployed.
+
+*** Verification
+    - test_name: the_remote_traffic_report_reuses_one_connection
+      description: The real =raw-tls-mitm-launch --remote-proxy= with an idle agent for 60 s against the real =serve-remote=, through a loopback forwarder that counts accepted connections (justified in =tests/relay_traffic_report.rs=): the five reads use one connection, not five, and the declaration, a final proxy batch and no failure status still arrive.
+      status: passed
+    - test_name: a_connection_is_kept_only_when_asked
+      description: The server keeps a connection only for a request whose =Connection= header names =keep-alive=.
+      status: passed
+    - test_name: kept_connections_are_bounded_and_freed_on_close
+      description: Keep-alive slots run out at their capacity, after which reads are answered and closed; a connection that closes frees its slot.
+      status: passed
+
+** RA-M11: Wrappers do not poll or reconnect to the hub in a herd
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+   The client half of the 2026-11-27 hub storms (agent-upgrades; evidence from
+   hub-perf-lead). In steady state the wrappers poll =GET
+   /api/v1/account-limits= about 600 times a minute. After the 09:16 hub
+   restart, 452 of those polls arrived in the first 70 s. They starved the
+   hub's write lock for a minute and crashed its startup at 09:17. The hourly
+   pool-exhaustion storms were 230-480 =500= answers a minute, mostly that
+   route. On a restart every wrapper's usage stream also reconnects at once:
+   a stream that had delivered a new record waits only 125-250 ms. Each
+   session's first event after a restart is the costliest request the hub
+   serves (on hub-perf's bench, fanout p99 is 10-40x and inbox p99 about 13x
+   their steady state for a minute). Nothing on the client spreads these
+   requests or slows them while the hub is failing: the poll stays at its
+   fixed 30 s period, whatever the hub answers.
+
+   This is the client's stopgap until RA-M3 moves both reads to the daemon's
+   relay. The pacing lives in one place (=ah_rest_client::herd=), so RA-M3's
+   daemon client and its no-daemon fallback reuse it. The hub side is
+   hub-perf-roster's: a 5 s TTL cache with single-flight on
+   =/account-limits=.
+
+*** Deliverables
+    - [X] =ah_rest_client::herd=, one pacing module for every per-session client of the hub:
+      - a reconnect spread: full jitter, uniform over 0-30 s;
+      - a period jitter: each wait is drawn again, uniformly within ±20 % of the period;
+      - an exponential backoff with full jitter (base 1 s, doubling, cap 60 s), reset only by a success, which never answers sooner than the hub's =Retry-After= (delta-seconds or HTTP-date);
+      - =Retry-After= honoured up to 10 min. A longer one is logged and read as 10 min, so a bad header cannot silence a client for hours (audit lead, 2026-11-27);
+      - a classification of failures. =5xx=, =429=, timeouts and connection errors are the hub failing, and are backed off. Other =4xx= answers are refusals, and keep each caller's own rule.
+    - [X] The client keeps the hub's =Retry-After= of a refused account-limits read (=RestClient::get_account_limits=) and of a refused session event stream (=SessionEventStream=), and says whether a stream connected. The generic =RestClientError= is left as it is.
+    - [X] The account-limits poll (=account_popup.rs:47=, =AccountModel::tick=):
+      - The first poll is drawn within the first period, not made at once. An opened popup still asks at once.
+      - Each later wait is the 30 s period ±20 %.
+      - After a failure the wait is the longest of: the period's draw, the backoff's draw on a 30 s base (cap 2 min), and the hub's =Retry-After=.
+      - The operator's own asks (opening the popup, after a switch) are not paced.
+    - [X] The usage stream (=usage_feed.rs= =feed_records=):
+      - The first connection waits 0-3 s. A session's usage still shows almost at once, and a fleet restart that relaunches every wrapper together spreads over 3 s (audit lead, 2026-11-27).
+      - When a stream that had connected ends (a hub restart or a disconnect), the wait is drawn over 0-30 s, or longer if the backoff has grown (a stream that keeps dropping without a new record).
+      - A connection the hub fails (=5xx=, =429=, timeout, connect error) is backed off from 1 s up to 60 s, never sooner than =Retry-After=.
+      - A refused session (=404=, not served yet) keeps today's 5-minute ceiling, now drawn with full jitter from 1 s, so a launch whose capture opens later is still connected within the current wait.
+      - Reset on a new record, as today.
+    - [X] Observable: each entry into backoff, and each reconnect delay after a disconnect, is logged with its wait and cause. The first is logged at info, and repeats at debug, as today's =FailureLog= does.
+    - [X] Every other per-wrapper hub poll found in the survey is paced the same way, or listed here with why it is not. The survey (2026-11-27) found none that repeats:
+      - The context breakdown (=HubContextSource=) asks only when the operator opens it or presses =r=.
+      - The launch-time registration, CA report and capture session (=connect_retry.rs=) run once per launch, on a fixed 250 ms-2 s schedule (3.75 s in all).
+      - Credential renewal runs only after a =401= or an expiry.
+      - The recording upload runs in the daemon, once per host.
+      - The viewing heartbeat, the traffic stream and the dashboard's account-limits stream belong to other commands, not the wrapper.
+    - [X] The parameters go to hub-perf-lead, to mirror in =ah-hub-loadgen='s restart scenario.
+    - [X] [[file:../specs/LLM-Request-Capture.md::- **Reconnecting to the hub's stream**][LLM-Request-Capture.md § Reconnecting to the hub's stream]] and Session-Viewer-Status-Bar.md § Requests describe the new rules.
+
+    Not done here, by design:
+    - One poller per process and org: a wrapper has one viewer, so one poller. Sharing a poll across wrappers is RA-M3's daemon relay.
+    - Polling only as a slow fallback behind a push stream: there is no push path for account limits yet (HHP-M3's =/account-limits/events=). RA-M3 does that.
+
+*** Verification
+    - test_name: herd::tests (=ah-rest-client=, unit)
+      description: Each rule's bounds over 2,000 draws from a seeded source:
+        - the reconnect spread within 0-30 s, with draws in every tenth of it;
+        - the period within ±20 %, with the draws differing;
+        - the backoff doubling 1 → 60 s, resetting on success, drawing with full jitter, and never answering under =Retry-After=, bounded at 10 min;
+        - =Retry-After= as seconds and as an HTTP-date, with a malformed value read as absent;
+        - the failure classes;
+        - the poll and stream pacers' first waits and backoffs.
+      status: passed
+    - test_name: two_hundred_wrappers_return_from_a_restart_spread_over_thirty_seconds
+      description: 200 simulated wrappers (the real pacers, a simulated clock and hub, a seeded source) through one hub restart. In the 30 s after it, no 1 s bucket of all their requests holds more than twice the mean; the reconnects alone stay under 2.5 times. The rule this replaces (125-250 ms) puts all 200 reconnects in the first second, and fails the same check.
+      status: passed
+    - test_name: a_failing_hub_backs_the_wrappers_off
+      description: The same 200 against a hub that answers =503= for its first minute back:
+        - no poll comes sooner than 24 s after the last;
+        - the stream attempts average at most 8 per wrapper in the failing minute, and thin out over it;
+        - every stream is back within a minute of the hub serving.
+      status: passed
+    - test_name: a_hub_asking_to_retry_later_is_not_asked_sooner
+      description: The same 200 against a hub that answers =503= with =Retry-After: 20=: no stream or poll comes back sooner than 20 s after a failure.
+      status: passed
+    - test_name: a_failing_hub_slows_the_account_poll
+      description: The real =RestAccountSource= and =RestClient= against a local hub, with the poll's clock and source injected:
+        - the first poll is scheduled within 30 s, not made at once;
+        - after a =503= with =Retry-After: 50=, the next poll waits at least 50 s;
+        - through =500= answers, each wait is within 24 s-2 min and grows past 36 s;
+        - after a =200=, the wait is back within 24-36 s.
+      status: passed
+    - test_name: first_polls_of_many_viewers_spread_over_the_period
+      description: 200 viewers ticked at the same instant schedule their first polls across the 30 s, with no second holding a burst.
+      status: passed
+    - test_name: a_restarted_hub_is_reconnected_with_a_spread_wait, a_failing_hub_is_backed_off_and_its_retry_after_honoured
+      description: =feed_records= against a real local hub:
+        - a stream that delivers a new record and ends reconnects after a wait within 0-30 s, spread across it;
+        - =503= answers are backed off 1, 2, 4 … s up to 60 s;
+        - =Retry-After: 20= is honoured.
+        The existing refusal, reset and logging tests pass against the new rules.
+      status: passed
+    - production: the peak per second of =GET /api/v1/account-limits= and of usage-stream connections (=GET /api/v1/sessions/{id}/events= from wrappers), in the minute after a hub restart, before and after the pin carrying this. Both come from the hub's access log. Before: 452 account-limits requests in the first 70 s at 09:16 on 2026-11-27. The steady rate (about 600/min) is expected to stay the same until RA-M3: a wrapper still polls about every 30 s. A flat steady rate is therefore not a failure of this milestone; the peak after a restart is what it changes.

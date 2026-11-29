@@ -145,8 +145,9 @@ the operator's primary workspace, with no AMPA adapters involved.
 │      b. Insert scheduled_task_runs row (state = Pending).             │
 │      c. Flip the run row to Running; dispatch the target             │
 │         (POST /api/v1/tasks for a task payload).                      │
-│      d. Write Succeeded + target_task_id / target_session_id,        │
-│         or Failed + error / failure_reason.                           │
+│      d. Record target_task_id / target_session_id, or Failed +       │
+│         error / failure_reason. A task fire's run stays Running       │
+│         until its task ends (see Run history).                        │
 │      e. Recompute next_fire_at; sleep.                                │
 │   - On Runner startup:                                                │
 │      a. Per row, evaluate misfire_policy against missed fires.        │
@@ -695,8 +696,8 @@ string is stored in the `state` column:
 pub enum RunState {
     Pending,        // claimed by the scheduler, not yet dispatched
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
-    Running,        // dispatcher is processing the fire
-    Succeeded,      // the dispatch succeeded (task created / inbound accepted)
+    Running,        // dispatched; a `task` fire's run stays here until its task ends
+    Succeeded,      // a `task` fire's task succeeded; a `delegated_agent_inbound` fire's inbound was accepted
     Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
@@ -716,6 +717,11 @@ status):
 - otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
   notification is published.
 - otherwise `Succeeded`.
+
+A `delegated_agent_inbound` fire's run ends `Succeeded` when the inbound
+is accepted, with the session it reached recorded as `target_session_id`.
+The delegated session's later work is not part of the run, so the
+concurrency policy, `cancel-run` and `timeout_secs` do not govern it.
 
 _Operator decision, 2026-11-13:_ **a crashed scheduled run still
 alerts.** An `interrupted` session is one whose execution was lost and
@@ -923,10 +929,11 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
                 Allow => spawn_fire(row, /* allow_concurrent */ true).await?,
                 Forbid => {
                     if has_in_flight_run(&row).await? {
+                        // A skipped fire still advances next_fire_at below.
                         record_skip(&row, "ConcurrencyForbid").await?;
-                        continue;
+                    } else {
+                        spawn_fire(row, /* allow_concurrent */ false).await?;
                     }
-                    spawn_fire(row, /* allow_concurrent */ false).await?;
                 }
                 Replace => {
                     cancel_in_flight_runs(&row).await?;
@@ -1253,6 +1260,14 @@ Berlin")` returns the cron `0 9 * * 1-5` with
   extensions
 - [WebUI-PRD](WebUI-PRD.md) — Scheduled Tasks dashboard view +
   Options dialog extensions
+- [Browser-Command § On a schedule](Browser-Automation/Browser-Command.md#on-a-schedule)
+  and [Extensions § Health checks (SP3)](Extensions.md#health-checks-sp3) —
+  not a scheduled task: the real-site suite and the installed site packs'
+  health checks (SITE-AREQ5) run a local `ah browser` command, which refuses
+  to run inside an agent session, so their schedule is the operator's
+  per-user supervisor job, not this scheduler. What a broken workspace pack
+  raises is a task **draft** for its workspace, launched by a person, not a
+  scheduled task.
 
 ## Planned Changes: Extension-Owned Schedules
 

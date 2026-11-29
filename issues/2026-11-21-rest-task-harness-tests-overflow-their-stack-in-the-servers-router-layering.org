@@ -111,3 +111,13 @@
   (issues/2026-11-25-the-rest-cache-warmth-e2e-tests-fail-on-their-assertions-once-the-router-layering-no-longer-overflows.org);
   the e2e crate's other =RestTaskHarness= tests and the full =ah-rest-server=
   package were not run, so the other tests this issue lists are not confirmed.
+
+  Also (milestone M6b of
+  milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, merged
+  onto this fix): the three state-reading middlewares share one
+  =Arc<AppState>= instead of each holding an =AppState=, so neither a
+  layering frame nor a request's middleware future holds a copy of it.
+  Before this fix landed, that change alone took the =account_limits_api=
+  standings test's server start from 2.1 MiB to 1.25 MiB of stack
+  (issues/2026-11-24-ten-account-limits-api-e2e-tests-overflow-their-test-thread-stack.org).
+  The post-merge checks of M6b are in its review notes in that plan.

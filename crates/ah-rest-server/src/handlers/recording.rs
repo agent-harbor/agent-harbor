@@ -695,7 +695,7 @@ struct PersistedFrames {
     frame_count: usize,
     max_written_seq: u64,
     /// The decoded events not yet published ([`Publish::Deferred`]).
-    deferred: Vec<SessionEvent>,
+    deferred: Vec<(u64, SessionEvent)>,
     /// The written `AgentEvent` frames, for the session index (a live
     /// session's append on a server that indexes uploads).
     indexed: Vec<session_index::IndexedFrame>,
@@ -746,7 +746,9 @@ impl FrameSink {
 /// once it is written.
 struct PlannedFrame {
     seq: Option<u64>,
-    event: Option<SessionEvent>,
+    /// The frame's decoded event with its record's `event_idx`: the
+    /// producer's number for it, under which it is published to the topic.
+    event: Option<(u64, SessionEvent)>,
     indexed: Option<session_index::IndexedFrame>,
 }
 
@@ -827,9 +829,15 @@ async fn persist_frames(
             }),
             _ => None,
         };
+        let event = match (&record, decoded) {
+            (Record::AgentEvent(agent_event), Some(event)) => {
+                Some((u64::from(agent_event.event_idx), event))
+            }
+            _ => None,
+        };
         planned.push(PlannedFrame {
             seq: frame_seq,
-            event: decoded,
+            event,
             indexed,
         });
         records.push(record);
@@ -899,14 +907,18 @@ async fn persist_frames(
     Ok((persisted, sink))
 }
 
-/// Hand uploaded events to the session's live subscribers. The session's
+/// Hand uploaded events to the session's live subscribers, each under its
+/// record's `event_idx`: the producer's number for it (1-based and gapless on
+/// a daemon's live upload), which the session's topic uses as its sequence
+/// number (HHP-M4, `SessionStore::publish_session_event_at`). The session's
 /// persisted wait state is not advanced here: the recording-summary
 /// maintainer advances it from the server's `events.ahr`, which these frames
 /// were just written to, in the file's one order ([`crate::recording_summaries`];
 /// review finding H1 of milestone M16).
-async fn publish_events(state: &AppState, session_id: &str, events: Vec<SessionEvent>) {
-    for event in events {
-        if let Err(err) = state.session_store.publish_session_event(session_id, event).await {
+async fn publish_events(state: &AppState, session_id: &str, events: Vec<(u64, SessionEvent)>) {
+    for (seq, event) in events {
+        if let Err(err) = state.session_store.publish_session_event_at(session_id, seq, event).await
+        {
             warn!(
                 session_id = %session_id,
                 error = %err,

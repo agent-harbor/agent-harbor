@@ -23,10 +23,21 @@ pub struct ScenarioRecord {
     pub path: PathBuf,
 }
 
-/// Helper that loads and stores scenarios from multiple locations.
+/// A loaded fleet scenario along with its origin path
+/// (`specs/Scenario-Format.md` § Fleet scenarios).
+#[derive(Debug, Clone)]
+pub struct FleetScenarioRecord {
+    pub scenario: crate::fleet::FleetScenario,
+    pub path: PathBuf,
+}
+
+/// Helper that loads and stores scenarios from multiple locations. A file
+/// with a top-level `sessions:` list is a fleet scenario and goes to
+/// [`Self::fleets`]; every other file loads as a [`Scenario`], as before.
 #[derive(Debug, Default)]
 pub struct ScenarioLoader {
     scenarios: Vec<ScenarioRecord>,
+    fleets: Vec<FleetScenarioRecord>,
     symbols: SymbolTable,
 }
 
@@ -37,6 +48,7 @@ impl ScenarioLoader {
     {
         let mut loader = Self {
             scenarios: Vec::new(),
+            fleets: Vec::new(),
             symbols: SymbolTable::new(),
         };
         loader.load_sources(sources)?;
@@ -49,6 +61,7 @@ impl ScenarioLoader {
     {
         let mut loader = Self {
             scenarios: Vec::new(),
+            fleets: Vec::new(),
             symbols,
         };
         loader.load_sources(sources)?;
@@ -62,7 +75,7 @@ impl ScenarioLoader {
         for source in sources {
             self.load_source(source)?;
         }
-        if self.scenarios.is_empty() {
+        if self.scenarios.is_empty() && self.fleets.is_empty() {
             return Err(ScenarioError::Empty);
         }
         Ok(())
@@ -72,16 +85,35 @@ impl ScenarioLoader {
         &self.scenarios
     }
 
+    /// The fleet scenarios among the sources.
+    pub fn fleets(&self) -> &[FleetScenarioRecord] {
+        &self.fleets
+    }
+
     pub fn into_records(self) -> Vec<ScenarioRecord> {
         self.scenarios
     }
 
+    /// The single-session scenarios and the fleet scenarios.
+    pub fn into_parts(self) -> (Vec<ScenarioRecord>, Vec<FleetScenarioRecord>) {
+        (self.scenarios, self.fleets)
+    }
+
+    /// Load one file, as a fleet scenario when it is one.
+    fn load_file(&mut self, path: PathBuf) -> Result<()> {
+        if crate::fleet::is_fleet_scenario_file(&path) {
+            let scenario = crate::fleet::FleetScenario::from_file(&path)?;
+            self.fleets.push(FleetScenarioRecord { scenario, path });
+        } else {
+            let scenario = Scenario::from_file_with_symbols(&path, &self.symbols)?;
+            self.scenarios.push(ScenarioRecord { scenario, path });
+        }
+        Ok(())
+    }
+
     fn load_source(&mut self, source: ScenarioSource) -> Result<()> {
         match source {
-            ScenarioSource::File(path) => {
-                let scenario = Scenario::from_file_with_symbols(&path, &self.symbols)?;
-                self.scenarios.push(ScenarioRecord { scenario, path });
-            }
+            ScenarioSource::File(path) => self.load_file(path)?,
             ScenarioSource::Directory(dir) => {
                 self.load_directory(&dir)?;
             }
@@ -98,8 +130,7 @@ impl ScenarioLoader {
             }
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if matches!(ext, "yaml" | "yml") {
-                    let scenario = Scenario::from_file_with_symbols(&path, &self.symbols)?;
-                    self.scenarios.push(ScenarioRecord { scenario, path });
+                    self.load_file(path)?;
                 }
             }
         }

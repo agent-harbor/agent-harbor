@@ -181,6 +181,9 @@ pub fn validate_sub_session_launch_envelope(
         if let Some(account) = assignment.account.as_deref() {
             validate_launch_value("slots.account", account)?;
         }
+        if let Some(hint) = assignment.account_hint.as_deref() {
+            validate_launch_value("slots.accountHint", hint)?;
+        }
         for file in &assignment.collect_output_files {
             validate_collect_output_file(slot, file)?;
         }
@@ -308,6 +311,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -372,6 +376,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -485,6 +490,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -787,6 +793,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
 
@@ -928,6 +935,7 @@ mod tests {
             name: None,
             replace: false,
             manager: None,
+            origin_front_end: None,
         };
 
         // Verify serialization includes taskExecutor

@@ -397,6 +397,11 @@ export interface CreateTaskRequest {
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
+  /**
+   * The front-end that creates the task, which its sessions record as their
+   * origin (specs/Session-Lifecycle.md FES-AREQ10). The WebUI sends `webui`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
 }
 
 /**
@@ -1134,6 +1139,20 @@ export interface VcsConfig {
  *
  * Represents a single agent execution session.
  */
+/**
+ * The front-end a session was started from (specs/Session-Lifecycle.md
+ * FES-AREQ10): a built-in value, or the id of a front-end an extension
+ * contributes. `unknown` when it was not recorded; show no label for it.
+ */
+export type OriginFrontEnd =
+  | 'cli'
+  | 'ah-lite'
+  | 'webui'
+  | 'tui'
+  | 'manager'
+  | 'unknown'
+  | (string & Record<never, never>);
+
 export interface Session {
   /** Unique session identifier */
   id: string;
@@ -1232,6 +1251,11 @@ export interface Session {
   contextReconstructionWarning?: string | undefined;
   /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
   priority?: SessionPriority | undefined;
+  /**
+   * The front-end the session was started from (specs/Session-Lifecycle.md
+   * FES-AREQ10). Absent from an older server: read it as `unknown`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
   /**
@@ -1392,6 +1416,15 @@ export interface InboxItem {
    * identifies the item.
    */
   server?: string;
+  /**
+   * The request the agent parked under, when it named one: the feedback
+   * request an answer to the item resolves (not an LLM request id).
+   */
+  requestId?: string;
+  /** The session's `manager` block (`autoAnswer`, `autoAnswerTiming`), when it has one. */
+  manager?: { autoAnswer: string[]; questionAutomation?: string; autoAnswerTiming?: string };
+  /** The `ah.manager.role` label of a Manager's own session. */
+  managerRole?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -1911,6 +1944,28 @@ export interface SessionAccountSwitchedEvent {
   timestamp: number;
 }
 
+/**
+ * The session host's **publication** of the session's prevented-halts count
+ * (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). Matches the Rust
+ * `SessionPreventedHaltsEvent`.
+ *
+ * Derived state, not a source event: the Agent Harbor daemon (or the process
+ * hosting the session) folds the session's qualifying objective events through
+ * `ah_analytics::SessionPreventedHalts` and publishes the resulting number on
+ * the session event stream. The WebUI holds the last `count` it was given and
+ * renders it; it never counts events itself, and there is no second copy of
+ * the selection or dedup rule in TypeScript.
+ *
+ * Being a level and not an increment, the last publication received wins.
+ */
+export interface SessionPreventedHaltsEvent {
+  type: 'prevented_halts';
+  /** Deduplicated prevented-halt episodes attributed to the session. */
+  count: number;
+  /** Unix timestamp of the event whose fold produced this count. */
+  timestamp: number;
+}
+
 export type SessionEvent =
   | StatusEvent
   | LogEvent
@@ -1940,7 +1995,8 @@ export type SessionEvent =
   | WireToolUseEvent
   | WireToolResultEvent
   | LlmUsageEvent
-  | SessionActivityObservationEvent;
+  | SessionActivityObservationEvent
+  | SessionPreventedHaltsEvent;
 
 /**
  * The agent's reasoning as the server publishes it on
@@ -2844,7 +2900,7 @@ export interface ExtrasListResponse {
 }
 
 /**
- * Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.
+ * Request for `POST /api/v1/extras` (add).
  */
 export interface AddExtraRequest {
   /** The Extra reference to add: `name` (add) or `name[@version]` (install). */
@@ -2869,6 +2925,142 @@ export interface ExtrasMutationResponse {
   default: string[];
   /** An honest warning when a privileged Extra is added at an untrusted scope. */
   floorWarning?: string;
+}
+
+// =============================================================================
+// Extension install and grants (`/api/v1/extensions/install`,
+// `/api/v1/extensions/{name}/grants`): the one install path
+// =============================================================================
+
+/** The type of a capability-bearing part of an Extension. */
+export type ExtensionPartType =
+  | 'credential'
+  | 'mcp-server'
+  | 'agent-native'
+  | 'ui-plugin'
+  | 'active-proxy'
+  | 'payload';
+
+/**
+ * One capability access, `{ name, scope }`, as `extensions.<name>.grants`
+ * records it: e.g. `{ name: 'intent.session.open-popup', scope: { kind:
+ * 'intent-sessions', sessions: 'viewed' } }`.
+ */
+export interface CapabilityAccessDocument {
+  /** The capability's name. */
+  name: string;
+  /** Its scope, tagged by `kind`. */
+  scope: { kind: string; [field: string]: unknown };
+}
+
+/** Request for `POST /api/v1/extensions/install/plan`. */
+export interface ExtensionInstallPlanRequest {
+  /** `name[@version]`. */
+  name: string;
+  /** The signed registry root to fetch and verify from. */
+  marketplace: string;
+}
+
+/** One capability-bearing part of an Extension and what it requests. */
+export interface ExtensionPartRequests {
+  partType: ExtensionPartType;
+  /** The part's id (a `ui_plugin`'s `path`). */
+  partId: string;
+  /** For a `ui-plugin` part, the `ah-plugin.json` id the plugin host runs it under. */
+  pluginId?: string;
+  /** Everything the part requests, intent forms included. */
+  requested: CapabilityAccessDocument[];
+  /** The requests it cannot load without. */
+  required: CapabilityAccessDocument[];
+}
+
+/** Response of `POST /api/v1/extensions/install/plan`. */
+export interface ExtensionInstallPlanResponse {
+  extension: string;
+  version: string;
+  /** The revision every approval binds to. */
+  revision: string;
+  /** The account that signed it; absent for a legacy artifact, which cannot install. */
+  publisher?: string;
+  parts: ExtensionPartRequests[];
+}
+
+/** One part's approval: anything it requests and this does not list is denied. */
+export interface ExtensionPartApproval {
+  partType: ExtensionPartType;
+  partId: string;
+  approved: CapabilityAccessDocument[];
+}
+
+/** Request for `POST /api/v1/extensions/install`. */
+export interface ExtensionInstallRequest {
+  name: string;
+  marketplace: string;
+  /** A part not listed is denied whole. */
+  approvals: ExtensionPartApproval[];
+  /** The scope whose `[extensions] default` set the Extension joins (`user` default). */
+  scope?: string;
+  /** `only-manual-update` (default), `auto-update-only-with-the-same-capabilities`
+   *  or `auto-update-always`. */
+  updatePolicy?: string;
+}
+
+/** One part's state after an install. */
+export interface ExtensionPartState {
+  partType: ExtensionPartType;
+  partId: string;
+  state: 'granted' | 'grant-blocked' | 'not-selected';
+  missingRequired: CapabilityAccessDocument[];
+}
+
+/** Response of `POST /api/v1/extensions/install`. */
+export interface ExtensionInstallResponse {
+  extension: string;
+  version: string;
+  revision: string;
+  publisher: string;
+  parts: ExtensionPartState[];
+  /** The `ah-plugin.json` ids staged into the plugin host. */
+  stagedPlugins: string[];
+  default: string[];
+  floorWarning?: string;
+}
+
+/** One part of an installed Extension, its requests, approval and grant. */
+export interface ExtensionPartGrant {
+  partType: ExtensionPartType;
+  partId: string;
+  pluginId?: string;
+  requested: CapabilityAccessDocument[];
+  required: CapabilityAccessDocument[];
+  /** What the organization approved. */
+  approved: CapabilityAccessDocument[];
+  state?: 'granted' | 'grant-blocked' | 'not-selected';
+  /** The approvals within the administrator ceiling. */
+  effective: CapabilityAccessDocument[];
+  missingRequired: CapabilityAccessDocument[];
+}
+
+/** Response of `GET /api/v1/extensions/{name}/grants` and the routes that change them. */
+export interface ExtensionGrantsResponse {
+  extension: string;
+  version: string;
+  revision: string;
+  publisher: string;
+  parts: ExtensionPartGrant[];
+}
+
+/** Request for `PUT /api/v1/extensions/{name}/grants`. */
+export interface ExtensionApprovalsRequest {
+  /** Each listed part's approval becomes exactly its `approved` set. */
+  approvals: ExtensionPartApproval[];
+}
+
+/** Request for `POST /api/v1/extensions/{name}/grants/revoke`. */
+export interface ExtensionRevokeRequest {
+  partType: ExtensionPartType;
+  partId: string;
+  access: CapabilityAccessDocument;
 }
 
 // =============================================================================
@@ -9283,20 +9475,35 @@ export interface AccountSubscriptionView {
 }
 
 /**
- * One priced plan of an account, for one model class (`GET
+ * One priced plan of an account, for one model class and speed mode (`GET
  * /api/v1/account-limits/plan-worth`, AL-AREQ12). `assumed_tier` is true for
- * a bare `max` priced as Claude Max by default; every surface shows it.
+ * a plan-tier mapping the operator has not confirmed (a bare `max` priced as
+ * Claude Max, a label mapped by the provider's own naming of the plan); every
+ * surface shows it. The optional fields are absent from a server that
+ * predates milestone M6b.
  */
 export interface PlanWorthRow {
   account_id: string;
+  /** The account's registry name, which a usage record may name it by. */
+  account_name?: string;
+  /** The prior rows' provider (`anthropic`, `openai`). */
+  provider?: string;
   plan: string;
   assumed_tier: boolean;
+  /** The evidence the plan-tier mapping rests on. */
+  mapping_source?: string;
   model_class: string;
+  /** `standard` (the default) or `fast`. */
+  mode?: string;
   window: string;
   plan_price_usd_month: number;
   k_usd: number;
   k_interval_90_usd: [number, number];
   state: 'prior' | 'blended' | 'measured';
+  /** A `prior` row whose prior is not rescaled to the account's cache mix. */
+  unrescaled?: boolean;
+  /** The prior is derived from another series' row by the priors' weights. */
+  prior_derived?: boolean;
   observations: number;
   worth_month_usd: number;
   worth_per_dollar: number | null;
@@ -11369,6 +11576,11 @@ export interface SessionUsageCostByBasis {
   apiKey: number;
   planWithoutEstimate: number;
   unknown: number;
+  /**
+   * Subscription requests whose real cost is their account's plan-cost
+   * estimate (the real figure's `≈`); absent from a server that predates it.
+   */
+  planEstimate?: number;
 }
 
 /** The session's cost in both figures, and the cost popup's breakdowns. */

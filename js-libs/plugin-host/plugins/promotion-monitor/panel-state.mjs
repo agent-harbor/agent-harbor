@@ -18,7 +18,7 @@
  */
 
 import { PHASES, UNCLASSIFIED, byUrgency } from './phases.mjs';
-import { parseRepo } from './github-graphql.mjs';
+import { parseRepo } from './forge-reader.mjs';
 
 /**
  * @typedef {{

@@ -1574,6 +1574,13 @@ async fn the_post_record_viewer_of_a_live_session_has_the_button_too() {
     )
     .expect("client");
     session.set_account_source(RestAccountSource::new(client, SESSION));
+    // The first poll is drawn within the poll interval (RA-M11): a test's
+    // short interval puts it within moments.
+    session
+        .activity_mut()
+        .session_usage_mut()
+        .account_mut()
+        .set_poll_interval(Duration::from_millis(50));
     session.set_context_source(Arc::new(SharedStub(Arc::clone(&stub))));
     draw_until(
         &mut session,

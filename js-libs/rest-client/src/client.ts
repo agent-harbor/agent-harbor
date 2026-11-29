@@ -31,6 +31,7 @@
 
 import { ApiClientError, assertDeliveryAccepted } from './errors.js';
 import type {
+  OriginFrontEnd,
   ApproveBudgetRequest,
   ApproveBudgetResponse,
   InboxResponse,
@@ -117,6 +118,13 @@ import type {
   ExtrasListResponse,
   AddExtraRequest,
   ExtrasMutationResponse,
+  ExtensionInstallPlanRequest,
+  ExtensionInstallPlanResponse,
+  ExtensionInstallRequest,
+  ExtensionInstallResponse,
+  ExtensionGrantsResponse,
+  ExtensionApprovalsRequest,
+  ExtensionRevokeRequest,
   ExtraOptionsResponse,
   SetExtraOptionsRequest,
   ExtraOptionsScope,
@@ -1111,6 +1119,14 @@ export interface ApiClientOptions {
    * Useful for testing or for environments where global fetch is not available.
    */
   fetch?: typeof fetch;
+
+  /**
+   * The front-end this client belongs to (`webui`, an extension's front-end
+   * id, ...). `createTask` sends it as the request's `originFrontEnd` when the
+   * request names none, so every session the front-end starts records it
+   * (specs/Session-Lifecycle.md FES-AREQ10).
+   */
+  originFrontEnd?: OriginFrontEnd;
 }
 
 // =============================================================================
@@ -1136,6 +1152,8 @@ export class ApiClient {
   private readonly baseUrl: string;
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
+  /** See {@link ApiClientOptions.originFrontEnd}. */
+  private readonly originFrontEnd: OriginFrontEnd | undefined;
   /**
    * Browser-selected team routing hint. It is deliberately mutable because the
    * singleton WebUI client survives route navigation. The server treats the
@@ -1156,12 +1174,14 @@ export class ApiClient {
       // Use arrow function wrapper to avoid "Illegal invocation" errors
       // that occur when fetch loses its window context
       this.fetchFn = (...args: Parameters<typeof fetch>) => fetch(...args);
+      this.originFrontEnd = undefined;
     } else {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.headers = options.headers ?? {};
       // Wrap custom fetch or default fetch to preserve context
       const baseFetch = options.fetch ?? fetch;
       this.fetchFn = (...args: Parameters<typeof fetch>) => baseFetch(...args);
+      this.originFrontEnd = options.originFrontEnd;
     }
   }
 
@@ -1337,9 +1357,13 @@ export class ApiClient {
    * @throws ApiClientError if the request fails
    */
   async createTask(data: CreateTaskRequest): Promise<CreateTaskResponse> {
+    const body: CreateTaskRequest =
+      data.originFrontEnd === undefined && this.originFrontEnd !== undefined
+        ? { ...data, originFrontEnd: this.originFrontEnd }
+        : data;
     return this.request('/tasks', {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify(body),
     });
   }
 
@@ -6138,6 +6162,89 @@ export class ApiClient {
     return this.request('/user/preferences', {
       method: 'PUT',
       body: JSON.stringify(prefs),
+    });
+  }
+
+  // ===========================================================================
+  // Extension install and grants — the one install path
+  // ===========================================================================
+
+  /**
+   * What installing an Extension would request, part by part, intent forms
+   * included, without installing it.
+   *
+   * Backed by `POST /api/v1/extensions/install/plan`.
+   */
+  async planExtensionInstall(
+    request: ExtensionInstallPlanRequest,
+  ): Promise<ExtensionInstallPlanResponse> {
+    return this.request('/extensions/install/plan', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Installs an Extension for the caller's organization with the given
+   * approvals, staging its UI plugins into the plugin host.
+   *
+   * Backed by `POST /api/v1/extensions/install` (organization owner or operator).
+   */
+  async installExtension(request: ExtensionInstallRequest): Promise<ExtensionInstallResponse> {
+    return this.request('/extensions/install', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Removes an Extension from the caller's organization.
+   *
+   * Backed by `POST /api/v1/extensions/uninstall`.
+   */
+  async uninstallExtension(name: string): Promise<{ extension: string; removed: boolean }> {
+    return this.request('/extensions/uninstall', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  /**
+   * An installed Extension's parts: requests, approvals and effective grants.
+   *
+   * Backed by `GET /api/v1/extensions/{name}/grants`.
+   */
+  async getExtensionGrants(name: string): Promise<ExtensionGrantsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/grants`);
+  }
+
+  /**
+   * Approves, narrows or denies parts of an installed Extension.
+   *
+   * Backed by `PUT /api/v1/extensions/{name}/grants`.
+   */
+  async setExtensionApprovals(
+    name: string,
+    request: ExtensionApprovalsRequest,
+  ): Promise<ExtensionGrantsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/grants`, {
+      method: 'PUT',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Revokes one grant of a part of an installed Extension.
+   *
+   * Backed by `POST /api/v1/extensions/{name}/grants/revoke`.
+   */
+  async revokeExtensionGrant(
+    name: string,
+    request: ExtensionRevokeRequest,
+  ): Promise<ExtensionGrantsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/grants/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(request),
     });
   }
 

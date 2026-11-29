@@ -30,7 +30,8 @@ received so the test can assert on the agent's own view of its input:
   (sub-agent) session's busy/idle inside the turn;
 - as Codex (FAKE_TUI_MODE=codex) text submitted during a turn steers it
   (`turn/steer`) and is recorded as such;
-- it answers `--version` with FAKE_TUI_VERSION, and `--help` with a usage text.
+- it answers `--version` with FAKE_TUI_VERSION, and `--help` with a usage text;
+- its `ready` event records the command line it was started with.
 
 Every event is one JSON line in FAKE_TUI_LOG.
 """
@@ -436,7 +437,10 @@ def main():
     try:
         sys.stdout.write("\x1b[?2004h")
         agent.render()
-        log("ready", mode=MODE, version=VERSION)
+        # The command line, for the session-prompt cells: Claude Code takes its
+        # system prompt as `--append-system-prompt <text>`, Codex its first
+        # user turn as the last argument.
+        log("ready", mode=MODE, version=VERSION, args=ARGS)
         while time.time() - started < MAX_SECONDS:
             readable, _, _ = select.select([fd], [], [], 0.05)
             if readable:

@@ -830,6 +830,50 @@ async fn occurrences_in_entry(h: &Harness, org_id: &str, session_id: &str, marke
         .sum()
 }
 
+/// [`occurrences_in_entry`] once the session's entry holds `marker`, or
+/// after 20 seconds: a live append is acknowledged before its frames reach
+/// the index (Hub Hot-Path Performance HHP-M5, I8: a session's flusher adds
+/// them after a debounce window, `ah_rest_server::session_index::APPEND_DEBOUNCE`),
+/// so a test that reads the entry without searching waits for it.
+async fn occurrences_once_indexed(
+    h: &Harness,
+    org_id: &str,
+    session_id: &str,
+    marker: &str,
+) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if entry_exists(h, org_id, session_id).await {
+            let found = occurrences_in_entry(h, org_id, session_id, marker).await;
+            if found > 0 || tokio::time::Instant::now() >= deadline {
+                return found;
+            }
+        } else if tokio::time::Instant::now() >= deadline {
+            return occurrences_in_entry(h, org_id, session_id, marker).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether the session has an index entry.
+async fn entry_exists(h: &Harness, org_id: &str, session_id: &str) -> bool {
+    let store = ah_local_db::history::open_history_backend(
+        EncryptedChatHistoryStore::open_for_session_index(h.db.pool().clone(), Arc::new(FixedKeys))
+            .await
+            .expect("open the index"),
+    )
+    .await
+    .expect("open the index store")
+    .into_index();
+    let mut tx = h.db.begin_tenant_tx(org_id).await.expect("tx");
+    let entry = store
+        .session_index_entry(tx.as_mut(), org_id, session_id)
+        .await
+        .expect("read the entry");
+    tx.commit().await.expect("commit");
+    entry.is_some()
+}
+
 fn default_org() -> String {
     TenantContext::default().org_id().as_str().to_string()
 }
@@ -1218,7 +1262,7 @@ async fn repeated_appends_and_finalizes_never_index_an_event_twice() {
     }
     for marker in ["UNIQUE-OCELOT-2", "UNIQUE-OCELOT-3", "UNIQUE-OCELOT-4"] {
         assert_eq!(
-            occurrences_in_entry(&h, &org, "fsa5-live-2", marker).await,
+            occurrences_once_indexed(&h, &org, "fsa5-live-2", marker).await,
             1,
             "{marker} after the appends"
         );
@@ -2114,6 +2158,32 @@ impl CliEnv {
             .env("TMPDIR", &self.tmpdir)
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
+        // `env_clear` alone leaves Windows unable to open a socket at all:
+        // Winsock's provider catalog expands registry-stored paths against
+        // `%SystemRoot%` in the PROCESS environment, not a global default, so
+        // a child missing it fails every connection with
+        // `WSAEPROVIDERFAILEDINIT` ("the requested service provider could
+        // not be loaded or initialized", os error 10106) before it ever
+        // reaches our code. Same OS-essential set as
+        // `ah_sandbox_windows::env_policy::ESSENTIAL_VARS`, minus the ones
+        // already set above.
+        #[cfg(windows)]
+        for name in [
+            "SystemRoot",
+            "SystemDrive",
+            "windir",
+            "PATHEXT",
+            "COMSPEC",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
     }
 

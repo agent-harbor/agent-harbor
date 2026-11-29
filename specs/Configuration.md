@@ -1,4 +1,4 @@
-<!-- cspell:words RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
 
 ## AH Configuration
 
@@ -620,7 +620,7 @@ Configuration keys are therefore split into two classes:
     The daemon goes further and reads the section only from the system,
     managed and user files.
   - `[badges] merge-detector-interval` and `merge-detector-lookback`
-    (☐ badge M6, approval pending) — honoured only from trusted scopes
+    (☐ badge M6, approved 2026-11-26 by operator, relayed by fm-mgr) — honoured only from trusted scopes
     (`TrustedScopesOnly`), and read by the daemon only from the system,
     managed and user files, as `[repository-fetcher]` is: a repository could
     otherwise stop the periodic merge detector watching the user's requests
@@ -1581,6 +1581,28 @@ key-storage = "os-store"   # default; or "file"
 - `"file"`: Linux keeps the key in a `0600` key file (the OS store is still
   consulted first). macOS and Windows ignore the value with a warning.
 
+`index-features` lists the indexing and search features the history store
+builds
+([Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md),
+"Index features are configurable"):
+
+```toml
+[history]
+index-features = ["words", "identifier-parts", "full-trigrams"]
+```
+
+- `"words"`: stemmed words, phrases and short words. Always on.
+- `"identifier-parts"`: camelCase, PascalCase, snake_case, kebab-case, dotted
+  and path terms are indexed as their parts too.
+- `"vocabulary-trigrams"`: trigrams of the distinct indexed words, for
+  substrings inside words and did-you-mean suggestions.
+- `"full-trigrams"`: trigrams of all the text, for substrings anywhere.
+
+Absent, a store keeps the features it was built with; a new store builds
+`words` and `full-trigrams`. A server that opens a store built with other
+features rebuilds the affected index tables. A search reports the features
+its store has, and names the parts of a query the store cannot serve.
+
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
 
@@ -1737,7 +1759,24 @@ New keys:
 ```toml
 [cloud]
 registry-server = ""   # the [servers.<name>] holding the hub's cloud-session registry; empty = local only
+
+[cloud.events]         # where `ah cloud watch` publishes (CLD-M4)
+silent-after = "30m"
+coordinator-command = ["sh", "-c", "ai --record-event --type \"$AH_CLOUD_EVENT_KIND\" --summary \"$AH_CLOUD_EVENT_SUMMARY\""]
+attention-log = "~/.local/state/fleet-attention/cloud-mgr/events.log"
+limit-follow-up = true
+
+[[cloud.approval.rules]]   # what `ah cloud approve` may allow (CLD-M4)
+repo = "github.com/metacraft-labs/accounting-pm"
+tools = ["Bash"]
+commands = ["cargo test", "cargo test *"]
+auto = false
 ```
+
+The whole `[cloud]` section is read from the user configuration only: a
+repository's `.agents/config.toml` does not choose where session records go,
+which commands the watcher runs, or what a cloud session of that same
+repository may be allowed to run.
 
 - `cloud.registry-server`: the `[servers.<name>]` catalog entry whose
   `/api/v1/cloud-sessions` registry this device shares its session records
@@ -1745,6 +1784,32 @@ registry-server = ""   # the [servers.<name>] holding the hub's cloud-session re
   the registry local only (the `cloud_sessions` table of the CLI's own
   database). A catalog name, never a URL; read from the user configuration
   only, like `credentials.account-limits.sync-server`.
+- `cloud.events.silent-after`: a duration (default `30m`): how long a
+  `running` session may show no new event before `ah cloud watch` publishes
+  it as `cloud.silent` (`--silent-after` overrides it).
+- `cloud.events.coordinator-command`: an argv list, run with no shell once
+  per event; the event JSON is on stdin and `AH_CLOUD_EVENT_KIND`,
+  `AH_CLOUD_EVENT_SUMMARY`, `AH_CLOUD_SESSION_ID` and `AH_CLOUD_BATCH_ID` are
+  in its environment. Exit 0 within 30 seconds is a delivery; anything else
+  is retried from that event at the next pass. Absent, it defaults to the
+  fleet's `ai --record-event --type=<kind> --summary=<summary> --host=<host>`
+  when `ai` is on `PATH` (otherwise the watcher warns and has no coordinator
+  sink); `[]` turns the sink off.
+- `cloud.events.attention-log`: a file path (default none; a leading `~/` is
+  the home directory) to which the watcher appends one fleet-attention
+  `events.log` line per `waiting-approval`, `waiting-limit`,
+  `waiting-github`, `failed`, `unknown`, `silent` and `batch-complete` event.
+- `cloud.events.limit-follow-up`: boolean (default `true`): whether a
+  `waiting-limit` session gets the follow-up message once its reset time
+  passed (`--no-limit-follow-up` turns it off for one run).
+- `cloud.approval.rules`: an array of tables (default none), first match
+  wins: `repo` (`host/owner/name`, or `host/owner/*`), `tools` (the tools the
+  rule may approve), `commands` (for a shell tool, `*`-patterns the whole
+  command must match; a pattern other than exactly `*` never matches a
+  command holding a shell control character) and `auto` (boolean, default
+  `false`: the watcher answers a matching request itself). No rule allows
+  nothing; `ah cloud approve --deny` needs none. See
+  [Claude-Code-Web.md § Approvals](3rd-Party-Agents/Claude-Code-Web.md#approvals-ah-cloud-approve-cld-areq3-cld-areq11).
 
 ### `[bundles.<name>]` Sections
 
@@ -2368,11 +2433,16 @@ checked: a misspelled one applies to no agent.
 The soft threshold after which a running command reports itself as `session.slow`
 on the agent notification channel
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "2. Progress
-from sessions this agent spawned").
+from sessions this agent spawned"), and the bounds on the LLM API proxy's
+re-arm of an ended monitor watch
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
+monitor armed: proxy re-arm after expiry").
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
+monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
+monitor-rearm-max = 200                     # re-arms per session
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2403,6 +2473,35 @@ runs — so turning it off would quietly convert "nothing to report" into "nothi
 is watching". A malformed value is reported against the layer that set it rather
 than silently replaced, so a typo in a repo config cannot restore the default
 while the file says otherwise.
+
+The two re-arm keys:
+
+- `notifications.monitor-rearm-min-interval`: a duration in the same syntax
+  (default **5 minutes**). The proxy never re-arms one session's monitor twice
+  within it; a re-arm it holds back waits for the next request that starts a
+  turn after the interval.
+- `notifications.monitor-rearm-max`: a whole number (default **200**, enough
+  for four days of 30-minute watches), the most re-arms one session gets.
+
+How the two keys are resolved and checked (FM2 Spec Changes record 5, approved
+2026-11-29 by the operator, relayed by fm-mgr, with the malformed-value rule
+below): `monitor-rearm-max` accepts a TOML integer or a string of digits.
+`ah agent start` resolves both through the standard chain (no flag or
+environment variable maps them: file layers > built-in default) when it arms the
+monitor bootstrap, and hands them to the proxy in the session's bootstrap spec
+(`MonitorBootstrapSpec::rearm`). A malformed value follows the `slow-threshold`
+rule above: it is reported against the layer that set it rather than silently
+replaced, so the launch is refused with an error naming the key and that layer
+(`invalid [notifications] monitor-rearm-max in the repo configuration layer: …`),
+and a typo in a repo config cannot restore the default while the file says
+otherwise. Every layer's value is checked, including one a higher layer
+overrides, and a value of a type the schema rejects (`monitor-rearm-max = -3`),
+which drops its whole layer, is refused the same way. `0` is honoured for both: an interval of `0` leaves only the other
+bounds, and a maximum of `0` turns re-arm off for the session. The root key
+`notifications` is shared with the boolean or string toggle that
+`ah task --notifications <yes|no>` writes ([CLI/task.md](CLI/task.md)), so the
+schema admits a scalar there beside this table, and a scalar leaves both re-arm
+keys at their defaults.
 
 ### `[task]` Section
 
@@ -2606,7 +2705,7 @@ mirror-location = "reprobuild-clones"
 
 ☐ Badge milestone M6 (operator decision 2026-11-24, D7: make the periodic merge
 detector's cadence and lookback configurable; relayed by fm-mgr. The section
-name, the key names, the bounds and the readers below: approval pending). The
+name, the key names, the bounds and the readers below: approved 2026-11-26 by operator, relayed by fm-mgr). The
 daemon-wide settings of the
 [periodic git merge detector](Public-Telemetry-Badges.md) (`DetectorSettings`
 in `ah-rest-server`; `BadgesConfig` in `ah-config-types`).
@@ -2674,6 +2773,127 @@ merge-detector-lookback = "30d"
   the user chose not to, or at a cadence they turned down. A session's
   finalization still observes merges (M3). The standalone `ah-rest-server`
   refuses to start, as for `[repository-fetcher]`.
+
+### `[vcs-activity-metrics]` Section
+
+◐ VAM-M1, VAM-M2, VAM-M3 and VAM-M4 (the keys below; the VAM-M2 keys were
+added in VAM-M2, the `authors` tables in VAM-M3 and the `forge-import-*` keys
+in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). The settings of the
+[VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
+per-author commits and lines counted from the repository state fetcher's
+mirrors (`EngineSettings` in `ah-vcs-activity`;
+`VcsActivityMetricsConfig` in `ah-config-types`). Counting is off by
+default, and so is export (decided 2026-11-26, VCS-Activity-Metrics Q10).
+
+Every key is `host` scope in the
+[Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys) proposal: the
+daemon computes one set of counts for the whole host, so no workspace or
+repository file may switch counting on or widen what it counts. Until that
+proposal is implemented the keys are read exactly as `[repository-fetcher]`
+and `[badges]` are, by the same reader (`ah_config_types::host_section`): from
+the system file, the account's managed file and the user's own file only; a
+value in any other layer is ignored and logged with its scope. Every key is
+also [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
+with the `TrustedScopesOnly` rule.
+
+| Key                                                   | Type                         | Purpose                                                                                                                                         | Default  |
+| ----------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `vcs-activity-metrics.enabled`                        | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
+| `vcs-activity-metrics.include-repos`                  | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
+| `vcs-activity-metrics.exclude-repos`                  | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
+| `vcs-activity-metrics.max-commits-per-pass`           | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
+| `vcs-activity-metrics.min-pass-interval`              | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
+| `vcs-activity-metrics.export`                         | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
+| `vcs-activity-metrics.refresh-interval`               | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
+| `vcs-activity-metrics.max-series`                     | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
+| `vcs-activity-metrics.unresolved-authors`             | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
+| `vcs-activity-metrics.include-authors`                | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
+| `vcs-activity-metrics.exclude-authors`                | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
+| `vcs-activity-metrics.authors.<key>`                  | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
+| `vcs-activity-metrics.forge-import`                   | bool                         | The forge import (VAM-M4): accounts, public signing keys and the token's verified emails from GitHub and GitLab; only with `enabled = true`     | `false`  |
+| `vcs-activity-metrics.forge-import-max-requests`      | integer                      | Requests one import run sends each forge (1 to 5000); the forge's rate-limit headers stop it sooner                                             | `100`    |
+| `vcs-activity-metrics.forge-import-github-api-url`    | URL                          | GitHub REST API base URL (`https://`, or `http://` to a loopback host only; no user info, query or fragment)                                    | GitHub's |
+| `vcs-activity-metrics.forge-import-github-token-env`  | environment variable name    | The variable holding the GitHub import token (a reference, never the token); none: unauthenticated                                              | none     |
+| `vcs-activity-metrics.forge-import-github-token-file` | absolute or `~/` path        | The file holding the GitHub import token; at most one of `-token-env` and `-token-file`                                                         | none     |
+| `vcs-activity-metrics.forge-import-gitlab-api-url`    | URL                          | GitLab REST API base URL (as for GitHub)                                                                                                        | GitLab's |
+| `vcs-activity-metrics.forge-import-gitlab-token-env`  | environment variable name    | The variable holding the GitLab import token                                                                                                    | none     |
+| `vcs-activity-metrics.forge-import-gitlab-token-file` | absolute or `~/` path        | The file holding the GitLab import token                                                                                                        | none     |
+
+```toml
+[vcs-activity-metrics]
+enabled = true
+export = ["otlp"]
+exclude-repos = ["github.com/some-client/*"]
+unresolved-authors = "other"
+
+[vcs-activity-metrics.authors.zahary]
+display-name = "Zahary"
+emails = ["zahary@example.com", "12345+zah@users.noreply.github.com"]
+ssh-keys = ["SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM"]
+openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
+forge-accounts = ["github:12345"]
+```
+
+- **Authors** (VAM-M3, added in VAM-M3, approved 2026-11-29 by operator, relayed by fm-mgr). Each
+  `[vcs-activity-metrics.authors.<key>]` table declares one author of the
+  [registry](VCS-Activity-Metrics.md#the-registry)'s configuration source,
+  which wins every conflict with the registry's other sources (the user's own
+  global `user.email` and `user.signingkey`, `ah vcs-activity authors`, the
+  forge import). `<key>` is 1 to 64 characters of `[a-z0-9._-]`. Its fields,
+  each optional: `display-name` (1 to 128 printable characters, never
+  exported), `emails` (matched trimmed and without regard to case, after the
+  repository's `.mailmap`), `openpgp-keys` (a 40- or 64-hex fingerprint or a
+  16-hex key id, with or without `0x` and spaces; an 8-hex short id is
+  refused), `ssh-keys` (`SHA256:` fingerprints as `ssh-keygen -l` prints them)
+  and `forge-accounts` (`github:<id>`, `gitlab:<id>` for gitlab.com, or
+  `gitlab:<host>:<id>`). A malformed value, an unknown field, an invalid key,
+  or a feature two configured authors both name (an OpenPGP key by its key id)
+  is refused with the key that names it. The tables are one templated
+  `TrustedScopesOnly` key, `vcs-activity-metrics.authors.*`: a repository or
+  workspace file can neither add an author nor claim a feature. Layers merge
+  author by author: the user's `authors.<key>` table replaces the system
+  file's table of the same key whole, and the system file's other authors
+  stand.
+- **Forge import** (VAM-M4, amended in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). `forge-import = true` turns on the
+  [forge import](VCS-Activity-Metrics.md#forge-import-vam-m4), which takes
+  effect only with `enabled = true`. A forge's token is named by reference
+  only, as `[telemetry.otel]` names its credentials:
+  `forge-import-<forge>-token-env` (a variable of the daemon's environment)
+  or `forge-import-<forge>-token-file` (an absolute or `~/` path), not both; a
+  higher layer that sets either replaces the lower layer's reference whole.
+  An inline token key (`forge-import-github-token`) is refused as unknown,
+  and an error never repeats a refused value. The token is read at each run;
+  one that cannot be read stops that forge's run (logged) rather than running
+  it unauthenticated. The API URL keys exist for a proxy and for tests; the
+  forges are github.com and gitlab.com, by the host of the repository's
+  canonical form. Every `forge-import-*` key is `TrustedScopesOnly`. A
+  multi-tenant server refuses `forge-import = true`.
+
+  ```toml
+  [vcs-activity-metrics]
+  enabled = true
+  forge-import = true
+  forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
+  ```
+
+- Repository globs use the repository state fetcher's syntax: `*`, `?` and
+  `[…]` never match a `/`; `**` matches any number of path components. Author
+  globs match the label, and their `*` matches any character. A malformed or
+  empty pattern is refused, not dropped: a dropped exclusion would count or
+  export what the user excluded.
+- **Export.** With `export = ["otlp"]` the series go through the daemon's own
+  exporter, from the host's `[telemetry.otel]` table; with no such exporter
+  nothing leaves the machine (logged).
+- **Readers.** The device daemon and `ah server start` read the section from
+  their host configuration as above; the standalone `ah-rest-server` reads a
+  `[vcs-activity-metrics]` table from its own TOML file (unknown keys
+  refused). A multi-tenant server refuses to start with `enabled = true` or
+  `forge-import = true` (in its TOML file and at boot), as it refuses `mirror-location =
+"reprobuild-clones"`.
+- **Refusal.** A malformed or out-of-range value in the files the daemon
+  reads (or one of those files that does not load at all) turns the consumer
+  off, logged with the key or the file, and the rest of the daemon runs. The
+  standalone `ah-rest-server` refuses to start.
 
 ### Repository LLM Provider/Account Policy and Credential Switching
 

@@ -1153,6 +1153,24 @@ the operator's act (`push`, or the seal `mint`/`add`/`import` perform), and the
 daemon never starts fanning out a login that the sync policy or a proxy's
 custody keeps local.
 
+**Which server and credential** (decision, 2026-10-31). The pass syncs with
+the server and presents the credential that `ah credentials pull` without
+`--server` would: the configured server (`--remote-server`, `remote-server`,
+`AH_REMOTE_SERVER`/`AH_REST_BASE_URL`, or the single enabled
+`[servers.<name>]` entry), authenticated by that catalog entry's API key
+(`Authorization: ApiKey`; `api_key_file`, else `api_key`) when it has one, and
+otherwise by the session `ah login` stored for the server
+(`Authorization: Bearer`). The daemon starts the pass on every vault device
+that holds either credential, so a self-hosted single-user `ah server`,
+registered with `ah servers add <name> <url> --api-key-file <file>` and never
+logged in to, is synced in the background like a platform. The pass needs no
+other credential: an LLM-proxy device token authenticates to the proxy only,
+and an executor's enrollment identity (SVID) to the fleet listener only;
+neither is accepted by the vault endpoints. A daemon that does not start the
+pass logs why once at startup — no server configured, no vault on this host,
+or a vault device with no credential for the server, the last naming
+`ah servers add … --api-key-file` and `ah login --server` as the remedies.
+
 #### 3.6.3 Deleting an account across devices (G9c)
 
 `ah credentials remove` of an account that this vault has sealed also seals a

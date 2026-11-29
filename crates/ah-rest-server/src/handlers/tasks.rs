@@ -171,12 +171,15 @@ fn requested_hosted_executor_id(labels: &HashMap<String, String>) -> Option<&str
 /// [`crate::hosted_placement::place_session`]'s.
 ///
 /// `priority` is the level the session starts at, resolved by the caller with
-/// [`crate::models::creation_priority`] (`specs/Inbox-Prioritization.md`).
+/// [`crate::models::creation_priority`] (`specs/Inbox-Prioritization.md`), and
+/// `origin_front_end` the front-end it records as its origin, resolved with
+/// [`crate::models::creation_origin_front_end`] (FES-AREQ10).
 pub(crate) fn hosted_task_session(
     session_id: &str,
     request: &CreateTaskRequest,
     agent: &AgentChoice,
     priority: ah_domain_types::SessionPriority,
+    origin_front_end: &ah_domain_types::OriginFrontEnd,
 ) -> InternalSession {
     let session_id = session_id.to_string();
     let now = chrono::Utc::now();
@@ -243,12 +246,14 @@ pub(crate) fn hosted_task_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority,
+            origin_front_end: origin_front_end.clone(),
             allowed_tools: request.allowed_tools.clone(),
         },
         logs: Vec::new(),
@@ -311,6 +316,14 @@ async fn task_repository_id(
         .map(|repo| repo.id))
 }
 
+/// What a session starts with that the request may leave to its parent
+/// (`parentSessionId`): its priority ([`crate::models::creation_priority`])
+/// and its origin ([`crate::models::creation_origin_front_end`]).
+struct CreationDefaults<'a> {
+    priority: ah_domain_types::SessionPriority,
+    origin_front_end: &'a ah_domain_types::OriginFrontEnd,
+}
+
 /// The durable row of a session `POST /api/v1/tasks` creates. `repo_id` is the
 /// task's catalog repository ([`task_repository_id`]).
 fn task_session_record(
@@ -319,9 +332,13 @@ fn task_session_record(
     request: &CreateTaskRequest,
     agent: Option<&AgentChoice>,
     is_executor_startup_anchor: bool,
-    priority: ah_domain_types::SessionPriority,
+    defaults: CreationDefaults<'_>,
     repo_id: Option<i64>,
 ) -> SessionRecord {
+    let CreationDefaults {
+        priority,
+        origin_front_end,
+    } = defaults;
     ah_local_db::SessionRecord {
         id: session_id.to_string(),
         task_id: Some(task_id.to_string()),
@@ -388,6 +405,7 @@ fn task_session_record(
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority,
+        origin_front_end: origin_front_end.clone(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -440,18 +458,25 @@ async fn place_hosted_task_session(
     let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
         .await
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    let origin_front_end =
+        crate::models::creation_origin_front_end(state.session_store.as_ref(), request)
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     crate::hosted_placement::place_session(
         state,
         tenant_ctx,
         crate::hosted_placement::PlacedSession {
-            internal: hosted_task_session(session_id, request, agent, priority),
+            internal: hosted_task_session(session_id, request, agent, priority, &origin_front_end),
             record: task_session_record(
                 session_id,
                 task_id,
                 request,
                 Some(agent),
                 false,
-                priority,
+                CreationDefaults {
+                    priority,
+                    origin_front_end: &origin_front_end,
+                },
                 repo_id,
             ),
             launch_params: Some(task_launch_params(session_id, request, Some(agent))),
@@ -562,6 +587,10 @@ async fn create_executor_startup_anchor_session(
     let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
         .await
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    let origin_front_end =
+        crate::models::creation_origin_front_end(state.session_store.as_ref(), request)
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let now_ms = now.timestamp_millis() as u64;
@@ -643,12 +672,14 @@ async fn create_executor_startup_anchor_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority,
+            origin_front_end: origin_front_end.clone(),
             allowed_tools: request.allowed_tools.clone(),
         },
         logs: vec![],
@@ -2645,6 +2676,12 @@ pub(crate) async fn create_task_from_body(
     let session_priority = crate::models::creation_priority(state.session_store.as_ref(), &request)
         .await
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    // Likewise the origin each session records (FES-AREQ10); the row's
+    // upsert keeps the one the store wrote first in any case.
+    let session_origin =
+        crate::models::creation_origin_front_end(state.session_store.as_ref(), &request)
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     for (idx, session_id) in session_ids.iter().enumerate() {
         if hosted_byo_jobs.iter().any(|job| job.session_id() == session_id) {
             // Placed: its row, launch parameters and executor assignment were
@@ -2667,7 +2704,10 @@ pub(crate) async fn create_task_from_body(
             &request,
             agent,
             is_executor_startup_anchor,
-            session_priority,
+            CreationDefaults {
+                priority: session_priority,
+                origin_front_end: &session_origin,
+            },
             repository_id,
         );
 
@@ -5761,6 +5801,7 @@ fn merge_context_files(
             score: 1.0,
             snippet,
             match_type: MatchType::Keyword,
+            section: None,
         });
     }
 
@@ -7196,6 +7237,7 @@ mod tests {
                 score: 0.8,
                 snippet: "Auth snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
             RankedResult {
                 document: DocumentMeta {
@@ -7209,6 +7251,7 @@ mod tests {
                 score: 0.6,
                 snippet: "Other snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
         ];
 

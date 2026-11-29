@@ -26,13 +26,11 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
-use ah_process_output::ReliableOutput;
 pub mod stuck_commands;
 
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
@@ -86,6 +84,78 @@ pub fn tool_from_path(name: &str) -> PathBuf {
                     .any(|system| candidate.starts_with(system))
         })
         .unwrap_or_else(|| panic!("no {name} outside the system directories is on PATH; run inside the development shell"))
+}
+
+/// The program directories a generated stand-in harness must never name.
+///
+/// [`tool_from_path`] skips exactly these when it resolves a tool, for the
+/// reason this list exists: on NixOS `/bin` holds one file, `sh`, and the
+/// rest are absent altogether. A hardcoded path into them fails inside
+/// Node's `spawn` with `ENOENT`, the harness exits, and the test that waits
+/// for its result reports only a tool call that never completed — nothing in
+/// the failure names the cause. Three shapes of [`write_harness`] and three
+/// of `ah-cli`'s probe harness were written that way and could not run on
+/// any NixOS host.
+pub const SYSTEM_PROGRAM_DIRS: [&str; 4] = ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"];
+
+/// Assert that `script` — a generated stand-in harness — can actually run on
+/// this host: its shebang interpreter exists, and every program a `spawn`
+/// names by absolute path exists and lies outside [`SYSTEM_PROGRAM_DIRS`].
+///
+/// This is the guard for the mistake described on `SYSTEM_PROGRAM_DIRS`: it
+/// fails in the generator's own test, naming the path and the rule, instead
+/// of as a tool call that mysteriously never completes several minutes into
+/// a recorder test. `what` names the harness for the message.
+pub fn assert_harness_names_runnable_programs(script: &str, what: &str) {
+    let shebang = script.lines().next().unwrap_or_default();
+    let interpreter = shebang
+        .strip_prefix("#!")
+        .unwrap_or_else(|| panic!("{what} must start with a shebang, not {shebang:?}"));
+    assert!(
+        Path::new(interpreter).is_file(),
+        "{what} runs under {interpreter}, which does not exist on this host; \
+         resolve it with tool_from_path"
+    );
+
+    // The first argument of each `spawn(...)`, which is the program: either a
+    // quoted path or an expression that falls back to one. No first argument
+    // in these harnesses contains a comma, so it ends at the first one.
+    let mut spawned = Vec::new();
+    for (at, _) in script.match_indices("spawn(") {
+        let rest = &script[at + "spawn(".len()..];
+        let program_argument = rest.split(',').next().unwrap_or(rest);
+        // The quoted literals in it, of which the absolute ones are program
+        // paths. Both quote styles: a generator interpolates a resolved path
+        // as a JSON string (double-quoted) and writes a literal one
+        // single-quoted, and a hardcoded path must be caught either way.
+        for quote in ['\'', '"'] {
+            spawned.extend(
+                program_argument
+                    .split(quote)
+                    .skip(1)
+                    .step_by(2)
+                    .filter(|literal| literal.starts_with('/')),
+            );
+        }
+    }
+    assert!(
+        !spawned.is_empty(),
+        "{what} spawns nothing by absolute path, so this assertion is \
+         checking nothing — did the generator change shape?"
+    );
+    for program in spawned {
+        assert!(
+            !SYSTEM_PROGRAM_DIRS.iter().any(|dir| program.starts_with(dir)),
+            "{what} spawns {program}, a hardcoded path in a system directory: \
+             NixOS has no such program there, so the harness dies with ENOENT \
+             far from any message that says so. Resolve it with \
+             tool_from_path and interpolate the result."
+        );
+        assert!(
+            Path::new(program).is_file(),
+            "{what} spawns {program}, which does not exist on this host"
+        );
+    }
 }
 
 pub fn make_executable(path: &Path) {
@@ -326,6 +396,9 @@ impl HarnessShape {
 /// recorder is still running).
 pub fn write_harness(dir: &Path) -> PathBuf {
     let node = tool_from_path("node");
+    // The shell each shape spawns, resolved per host rather than named
+    // outright: see `assert_harness_names_runnable_programs`.
+    let bash = tool_from_path("bash");
     let path = dir.join("harness.js");
     std::fs::write(
         &path,
@@ -372,7 +445,7 @@ if (spec.shape === 'claude') {{
   // the spawn, the one regular file for both output streams, the exit-only
   // completion, the re-read and the delete — is unchanged.
   const stdin = spec.stdinFromAgent ? "" : " < /dev/null";
-  const child = spawn('/bin/bash', ['-c', '-l', "eval '" + spec.command + "'" + stdin + " && pwd -P >| '" + spec.cwdFile + "'"], {{
+  const child = spawn('{bash}', ['-c', '-l', "eval '" + spec.command + "'" + stdin + " && pwd -P >| '" + spec.cwdFile + "'"], {{
     detached: true,
     stdio: ['pipe', out, out],
     env: {{ ...process.env, AI_AGENT: 'claude-code_2-1-272_agent' }},
@@ -386,7 +459,7 @@ if (spec.shape === 'claude') {{
     finish({{ code: reported, signal: signal || null, text }});
   }});
 }} else if (spec.shape === 'codex') {{
-  const child = spawn('/bin/bash', ['-lc', spec.command], {{
+  const child = spawn('{bash}', ['-lc', spec.command], {{
     detached: true,                      // ProcessMode::NewSession
     stdio: ['ignore', 'pipe', 'pipe'],   // stdin /dev/null, two pipes
   }});
@@ -403,7 +476,7 @@ if (spec.shape === 'claude') {{
 }} else if (spec.shape === 'gemini') {{
   // A subshell, never exec'd in place, and `close`: exit AND EOF on both
   // pipes, with no cap.
-  const child = spawn('/bin/bash', ['-c', '( ' + spec.command + ' )\nexit $?'], {{
+  const child = spawn('{bash}', ['-c', '( ' + spec.command + ' )\nexit $?'], {{
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   }});
@@ -412,7 +485,7 @@ if (spec.shape === 'claude') {{
     finish({{ code, signal: signal || null, text: text() }});
   }});
 }} else if (spec.shape === 'opencode') {{
-  const child = spawn(process.env.SHELL || '/bin/bash', ['-c', spec.command], {{
+  const child = spawn(process.env.SHELL || '{bash}', ['-c', spec.command], {{
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   }});
@@ -428,7 +501,8 @@ if (spec.shape === 'claude') {{
   throw new Error('unknown shape ' + spec.shape);
 }}
 "#,
-            node = node.display()
+            node = node.display(),
+            bash = bash.display()
         ),
     )
     .expect("write the stand-in harness");
@@ -477,14 +551,13 @@ pub fn write_takeover_config(dir: &Path, evidence: &Path) -> PathBuf {
     path
 }
 
-/// Whether `pid` is gone (or an unreaped zombie).
+/// Whether `pid` has terminated (gone, or an unreaped zombie).
+///
+/// Read from the process table directly, never through a `ps` subprocess: a
+/// `ps` that cannot be run is no evidence of death, and on NixOS there is no
+/// `/bin/ps` to run (`ah_test_process_tree::state`).
 pub fn process_gone(pid: u32) -> bool {
-    let state = Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .reliable_output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default();
-    state.is_empty() || state.starts_with('Z')
+    ah_test_process_tree::pid_terminated(pid)
 }
 
 pub fn poll_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -496,4 +569,47 @@ pub fn poll_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     done()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The regression test for the hardcoded `/bin/bash` spawns: every
+    /// program the generated harness runs must exist on this host.
+    ///
+    /// Before this was fixed, three of the four shapes spawned `/bin/bash`,
+    /// so on any NixOS host `test_a_claude_code_bash_tool_call_...`,
+    /// `..._codex_unified_exec_call_...` and `..._gemini_cli_child_process_...`
+    /// failed with a tool call that "must complete once its command is taken
+    /// over" — a message that names neither the shell nor the missing path.
+    #[test]
+    fn the_stand_in_harness_names_programs_that_exist() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let harness = write_harness(dir.path());
+        let script = std::fs::read_to_string(&harness).expect("read the harness back");
+        assert_harness_names_runnable_programs(&script, "the stand-in agent harness");
+    }
+
+    /// Every shape spawns a shell, so the resolved path appears once per
+    /// shape: a shape added without one would otherwise go unnoticed by the
+    /// test above, which only checks the paths that are there.
+    #[test]
+    fn every_shape_of_the_stand_in_harness_spawns_a_resolved_shell() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let harness = write_harness(dir.path());
+        let script = std::fs::read_to_string(&harness).expect("read the harness back");
+        let shapes = ["'claude'", "'codex'", "'gemini'", "'opencode'"];
+        for shape in shapes {
+            assert!(
+                script.contains(shape),
+                "the harness still implements the {shape} shape"
+            );
+        }
+        assert_eq!(
+            script.matches("spawn(").count(),
+            shapes.len(),
+            "one spawn per shape, each with a resolved program"
+        );
+    }
 }

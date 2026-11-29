@@ -133,7 +133,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 32] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -159,6 +159,8 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 30] = [
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
+    ("history_index_segments", "DELETE,INSERT,SELECT", ""),
+    ("history_index_words", "DELETE,INSERT,SELECT", ""),
     ("history_sync_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("image_gc_reconciliation_runs", "SELECT", ""),
     ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
@@ -231,14 +233,21 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261120000200_session_wait_state`), which only a single-user server
 /// keeps, the cloud-session registry
 /// (`20261125000100_cloud_sessions`), whose routes the open server alone
-/// mounts, and the recorded workspace circuit-breaker states
+/// mounts, the cloud-session watcher's state
+/// (`20261126000100_cloud_session_watch`), which only `ah cloud watch` keeps
+/// in a device's own database, and the recorded workspace circuit-breaker states
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
-/// writes beside the spend ledger and no hosted path reads or writes yet. The
+/// writes beside the spend ledger and no hosted path reads or writes yet, and
+/// the VCS activity metrics' commit cache and last report
+/// (`20261126001300_vcs_activity_metrics`), author registry
+/// (`20261127000100_vcs_activity_authors`) and forge import lookups
+/// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
+/// or server keeps (a multi-tenant server refuses to run the consumer). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 51] = [
     "agents",
     "runtimes",
     "operations",
@@ -263,6 +272,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "account_limit_latest_bindings",
     "account_standings",
     "cloud_sessions",
+    "cloud_session_watch",
+    "cloud_session_events",
+    "cloud_event_sink_checkpoints",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -281,6 +293,12 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 42] = [
     "email_thread_replies",
     "session_wait_state",
     "workspace_breaker_states",
+    "vcs_activity_commits",
+    "vcs_activity_reports",
+    "vcs_authors",
+    "vcs_author_features",
+    "vcs_forge_lookups",
+    "extension_owner_grants",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -591,6 +609,18 @@ pub trait TaskController: Send + Sync {
     /// Returns whether a live process was retired. Controllers that own no
     /// processes have nothing to retire.
     async fn park_task(&self, _session_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Retire the live agent process of a session paused by budget
+    /// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`",
+    /// the paused-process retirement): as [`Self::park_task`] retires it,
+    /// keeping the session's workspace, snapshots and history, but leaving its
+    /// status as it is, so the session stays `paused_by_budget` and an
+    /// approval resumes it through the dormant continuation. Returns whether a
+    /// live process was retired. Controllers that own no processes have
+    /// nothing to retire.
+    async fn retire_agent_process(&self, _session_id: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
 
@@ -939,6 +969,10 @@ impl TaskController for TaskExecutor {
 
     async fn park_task(&self, session_id: &str) -> anyhow::Result<bool> {
         self.park_task(session_id).await
+    }
+
+    async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.retire_agent_process(session_id).await
     }
 
     async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
@@ -4838,6 +4872,13 @@ impl DefaultServerDependencies {
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
         let start_executor = options.start_executor;
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry =
+            crate::handlers::connector_catalog::load_capability_registry().await?;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -4988,6 +5029,25 @@ impl DefaultServerDependencies {
         // X3); `wal_autocheckpoint` only bounds it should this fall behind.
         // Nothing on PostgreSQL or in-memory SQLite.
         let _wal_checkpointer = db.spawn_wal_checkpointer(HUB_WAL_CHECKPOINT_INTERVAL);
+        // HHP-M5: the appends' group commits, totals since start, read at
+        // each scrape: how many appends a commit carries, and where its time
+        // goes (the write lock against the fsync). Weak: the collector never
+        // keeps a closed database alive.
+        {
+            let db = Arc::downgrade(&db);
+            ah_hub_metrics::register_collector("group_commit", move || {
+                if let Some(db) = db.upgrade() {
+                    let totals = db.hwm_commit_breakdown();
+                    ah_hub_metrics::set_group_commit_totals(
+                        totals.commits,
+                        totals.bumps,
+                        totals.acquire,
+                        totals.statements,
+                        totals.commit,
+                    );
+                }
+            });
+        }
         if real_hosted {
             let names = config
                 .hosted_pg_names
@@ -5208,16 +5268,43 @@ impl DefaultServerDependencies {
             }
         }
 
+        // Notification-Routing A.10c: the Web Push provider and the `push`
+        // sink, when a VAPID key is configured. The private key is a server
+        // credential (`specs/Notification-Routing.md` § Database Schema: never
+        // a table column), read through `server_secrets` like the Twilio
+        // credentials; the subject is the hub's origin or a `mailto:` contact
+        // (RFC 8292 § 2.1), which push services require. Without both, push
+        // stays off: the key endpoint answers 503 and a route to `push`
+        // falls through.
+        let notification_webpush = webpush_provider_from_env();
+        if let (Some(store), Some(provider)) = (&notification_routes, &notification_webpush) {
+            let providers: Vec<std::sync::Arc<dyn ah_notification_routing::PushProvider>> =
+                vec![provider.clone() as std::sync::Arc<dyn ah_notification_routing::PushProvider>];
+            let push_sink = std::sync::Arc::new(ah_notification_routing::PushSink::new(
+                store.clone(),
+                providers,
+            ));
+            notification_sinks
+                .register(push_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+        }
+
         // Notification-Routing A.3: build the route resolver alongside
         // the store + sink registry so the publish path consults the
         // full DelegatedAgent → User → Tenant → BuiltInDefault
         // precedence chain.  The resolver holds the shipped built-in
         // routes in-memory (see `ah_notification_routing::builtin`); no
         // DB writes are required at boot.
+        // Notification-Routing A.10a/A.10b: the live client attention state the
+        // PresenceTracker reads (fed by `PUT /api/v1/ui/clients/{id}`).
+        let notification_screens = ah_notification_routing::InMemoryScreens::new();
         let notification_resolver: Option<Arc<ah_notification_routing::RouteResolver>> =
-            notification_routes
-                .as_ref()
-                .map(|store| Arc::new(ah_notification_routing::RouteResolver::new(store.clone())));
+            notification_routes.as_ref().map(|store| {
+                // A.10a: `presence_state` route filters read the live attention state.
+                Arc::new(
+                    ah_notification_routing::RouteResolver::new(store.clone())
+                        .with_screens(notification_screens.clone()),
+                )
+            });
 
         // Notification-Routing A.6: shared awaiters registry threaded
         // through every per-request router.  Always present so
@@ -5239,6 +5326,10 @@ impl DefaultServerDependencies {
                 notification_awaiters.clone(),
             );
             let _handle = reaper.spawn(ah_notification_routing::DEFAULT_REAPER_INTERVAL);
+            // RA-M7a: queue writes the daemon did not make wake their
+            // sessions' waiting monitors. Runs for the process's lifetime.
+            let _watch =
+                crate::session_queue::spawn_foreign_queue_write_watch(store.pool().clone());
         }
 
         // Create AHR event writer registry if recordings directory is configured
@@ -5383,6 +5474,15 @@ impl DefaultServerDependencies {
             background_abort_handles.push(projection_recovery.abort_handle());
         }
 
+        // HHP-M4 F5: topics of ended sessions are evicted a while after they
+        // end (`ActiveSessionConfig::linger_after_end`). A serving hub only:
+        // read-only dependencies start no tasks (their callers drop the
+        // handles), and a short-lived reader's topics end with it.
+        if let Some(topics) = session_store.active_sessions().filter(|_| start_executor) {
+            let eviction = topics.spawn_eviction(crate::active_session::EVICTION_INTERVAL);
+            background_abort_handles.push(eviction.abort_handle());
+        }
+
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
 
         // For now, use the baked-in default catalog; once remote discovery is wired,
@@ -5501,7 +5601,17 @@ impl DefaultServerDependencies {
                     config.session_listener_addr,
                 )
                 .with_data_access_policy(config.data_access_policy.clone())
-                .with_endpoint_brokers(Arc::clone(&endpoint_brokers)),
+                .with_endpoint_brokers(Arc::clone(&endpoint_brokers))
+                // FM23 (B38): a Manager session also gets a Bearer JWT of its
+                // installer and the server's URL, minted here (the executor
+                // holds no `jwt_secret`), living as long as the session's
+                // capability token.
+                .with_manager_credentials(
+                    crate::manager_consent::ManagerCredentials::for_session_tokens(
+                        &config,
+                        &sdk_tokens,
+                    ),
+                ),
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
@@ -5601,6 +5711,40 @@ impl DefaultServerDependencies {
                 (*rbac_store).clone(),
             )
         };
+
+        // Notification-Routing A.10b: reach the user where they are. One
+        // CommunicationChannel sink per connected chat channel, and the
+        // escalation engine — the presence-aware walk over the user's reach
+        // order and failover execution — installed on the shared sink
+        // registry so every router consults it, with its sweep spawned for
+        // the process's lifetime. Live screens start empty (A.10a feeds
+        // them); push devices come from the store; the last-seen chat
+        // channel from the background binding store (the sweep runs outside
+        // any request).
+        if let (Some(store), Some(resolver)) = (&notification_routes, &notification_resolver) {
+            crate::notification_reach::register_channel_sinks(&channel_router, &notification_sinks);
+            let channels: Arc<dyn ah_notification_routing::ChannelPresence> =
+                Arc::new(crate::notification_reach::BindingChannelPresence::new(
+                    background_chat_bindings.clone(),
+                ));
+            let tracker: Arc<dyn ah_notification_routing::PresenceTracker> =
+                Arc::new(ah_notification_routing::HubPresenceTracker::new(
+                    notification_screens.clone(),
+                    store.clone(),
+                    Some(channels),
+                ));
+            let escalator = Arc::new(ah_notification_routing::Escalator::new(
+                store.clone(),
+                notification_sinks.clone(),
+                resolver.clone(),
+                tracker,
+                None,
+            ));
+            notification_sinks.set_escalator(&escalator);
+            let _escalation_sweep =
+                escalator.spawn(ah_notification_routing::DEFAULT_ESCALATION_INTERVAL);
+        }
+
         let chat_rbac_policy = Some(Arc::new(crate::chat_rbac::ChatRbacPolicy::new(
             background_chat_rbac_store,
         )));
@@ -5853,6 +5997,13 @@ impl DefaultServerDependencies {
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // HHP-M4 F7: one router hands each warmth update to its session's
+        // topic, so a follower wakes for its own session's updates only.
+        // A serving hub only, as the eviction above.
+        if let Some(topics) = session_store_trait.active_sessions().filter(|_| start_executor) {
+            let router = topics.spawn_warmth_router(cache_warmth.subscribe());
+            background_abort_handles.push(router.abort_handle());
+        }
         // What each session waits on, for the inbox (Inbox Prioritization M4).
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         // A single-user server's inbox reads each session's persisted wait
@@ -5949,6 +6100,7 @@ impl DefaultServerDependencies {
             server_port: None,
             ahr_event_writers,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -5969,11 +6121,13 @@ impl DefaultServerDependencies {
             side_effects,
             cache_warmth,
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             inbox,
             reconnect_window: Default::default(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -6143,6 +6297,10 @@ impl DefaultServerDependencies {
             notification_resolver,
             // Notification-Routing A.6 — shared awaiters registry
             // threaded through every per-request router.
+            // Notification-Routing A.10c — the Web Push provider, when a VAPID key is configured.
+            notification_webpush,
+            // Notification-Routing A.10a — the live attention state the tracker reads.
+            notification_screens,
             notification_awaiters,
             // AMPA v1.1 E.2 — manifest store starts empty.  The
             // discovery loader (E.4) will populate it at startup;
@@ -6241,9 +6399,7 @@ impl DefaultServerDependencies {
             sudo_approvals: crate::sudo_approvals::SudoApprovalBridge::new(),
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
-            capability_registry: std::sync::Arc::new(
-                ah_rest_api_contract::CapabilityRegistry::default(),
-            ),
+            capability_registry: std::sync::Arc::new(capability_registry),
         };
 
         // Best-effort: pick up adapter manifests from
@@ -6257,6 +6413,38 @@ impl DefaultServerDependencies {
         // (Session-Activity-States.md § "Recording summaries are kept as
         // recordings are written"): kept from here on, and backfilled now.
         crate::recording_summaries::start(&state);
+        // The session lifecycle journal continues from before the restart
+        // (HHP-M3 L9): its epoch and replay window, and the changes made to
+        // the sessions it published as active while the server was down. A
+        // daemon following the feed reconnects with its cursor instead of
+        // resyncing. Boxed: a debug build's start-up frame is near the 2 MiB
+        // stack limit (`issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org`).
+        Box::pin(crate::session_lifecycle_persist::restore(&state)).await;
+        // Its records name each session's executor when they are published
+        // (L9): the router reports its routes from now on, and the open
+        // placements are entered.
+        Box::pin(crate::session_lifecycle_persist::index_executors(&state)).await;
+        // The roster of active sessions (HHP-M3): the sessions active before
+        // this start, entered once (a task that ends when it has); it answers
+        // the running list from then on.
+        {
+            let seed_state = state.clone();
+            // Scheduled before the task is spawned, so a request that arrives
+            // before the task runs waits for it (bounded) instead of finding
+            // the roster unseeded (`roster::await_seed`).
+            crate::roster::seed_scheduled(&seed_state);
+            tokio::spawn(async move { crate::roster::seed(&seed_state).await });
+        }
+        // A server that runs (not a read-only replay, which starts no task and
+        // writes nothing) writes the journal beside its database as it
+        // changes, and compares the active sessions' rows with the roster for
+        // the writers that change a row without the store.
+        if start_executor {
+            let persist = tokio::spawn(crate::session_lifecycle_persist::run(state.clone()));
+            background_abort_handles.push(persist.abort_handle());
+            let checks = tokio::spawn(crate::roster::run_row_checks(state.clone()));
+            background_abort_handles.push(checks.abort_handle());
+        }
         // The rows of the sessions that have none yet, or an incomplete or
         // outdated one (Session-Activity-States.md § "The wait state is kept
         // per session", "Backfill"). A read-only server runs no backfill,
@@ -6712,6 +6900,12 @@ async fn backfill_recordings_index_from_events_ahr(
     };
 
     let store = RecordingsIndexStore::new(db.pool());
+    // Each recording is decoded on the blocking pool, one at a time, and the
+    // pass rests after each, yielding to the hub's requests
+    // (crate::background_pace): run back to back on an async worker over
+    // every recording, these decodes held the runtime for minutes after a
+    // start (25.2 staging, 2026-11-27).
+    let pace = crate::background_pace::Pace::new(Some(db.pool().clone()));
     let mut backfilled = 0usize;
     let mut scanned = 0usize;
     let mut non_regular_candidates = 0usize;
@@ -6756,7 +6950,17 @@ async fn backfill_recordings_index_from_events_ahr(
             continue;
         }
 
-        let event_count = match ahr_events::visit_session_info_events(&events_path, |_| {}) {
+        let decode_started = std::time::Instant::now();
+        let decoded = {
+            let events_path = events_path.clone();
+            tokio::task::spawn_blocking(move || {
+                ahr_events::visit_session_info_events(&events_path, |_| {})
+            })
+            .await
+            .unwrap_or_else(|error| Err(anyhow::anyhow!("the decode task failed: {error}")))
+        };
+        pace.rest_after(decode_started.elapsed()).await;
+        let event_count = match decoded {
             Ok(0) => continue,
             Ok(count) => count as i64,
             Err(err) => {
@@ -7841,6 +8045,122 @@ mod tests {
         Ok(())
     }
 
+    /// 25.2 staging (2026-11-27): the recordings-index backfill decoded every
+    /// recording on an async worker, back to back, so the hub's requests
+    /// starved for minutes after a start. It now decodes them on the blocking
+    /// pool, one at a time, paced (crate::background_pace). On a runtime of one
+    /// worker, a probe that sleeps 5 ms in a loop is never late by a third of
+    /// one recording's decode while the backfill decodes 8 large recordings
+    /// (decoded on the async worker, each holds the one worker that long), and
+    /// every one of them gets its index row.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn recordings_index_backfill_decodes_off_the_async_worker() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir()?;
+            let recordings_dir = tmp.path().join("recordings");
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut noise = |len: usize| -> String {
+                (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        char::from(b'a' + (state % 26) as u8)
+                    })
+                    .collect()
+            };
+            let sessions: Vec<String> = (0..8).map(|n| format!("backfilled-{n}")).collect();
+            for session_id in &sessions {
+                let events_path = ahr_events::events_ahr_path(&recordings_dir, session_id);
+                let mut writer = AhrWriter::create(&events_path, WriterConfig::default())?;
+                writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+                    1_700_000_000_000_000_000,
+                    1,
+                    EVENT_TAG_SESSION_INFO,
+                    serde_json::to_vec(&SessionEvent::status(SessionStatus::Running, 1))?,
+                )))?;
+                for n in 0..1000_u32 {
+                    writer.append_record(Record::AgentEvent(RecAgentEvent::new(
+                        1_700_000_000_000_000_000 + u64::from(n),
+                        n + 2,
+                        EVENT_TAG_SESSION_INFO,
+                        serde_json::to_vec(&SessionEvent::log(
+                            ah_rest_api_contract::SessionLogLevel::Info,
+                            noise(8 * 1024),
+                            None,
+                            u64::from(n),
+                        ))?,
+                    )))?;
+                }
+                writer.finalize()?;
+            }
+            let database_path = tmp.path().join("daemon.sqlite");
+            let db = Database::open(
+                &format!("sqlite:{}", database_path.display()),
+                &Default::default(),
+            )
+            .await?;
+            // What one recording's decode costs here: the bound below is in
+            // proportion to it, and it must be large enough to tell a held
+            // worker from scheduling noise.
+            let decode = {
+                let events = ahr_events::events_ahr_path(&recordings_dir, &sessions[0]);
+                tokio::task::spawn_blocking(move || {
+                    let started = std::time::Instant::now();
+                    ahr_events::visit_session_info_events(&events, |_| {}).expect("decode");
+                    started.elapsed()
+                })
+                .await?
+            };
+            assert!(
+                decode >= std::time::Duration::from_millis(60),
+                "premise: a recording decodes in {decode:?}, too fast to tell a held worker"
+            );
+
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probe = tokio::spawn({
+                let stop = Arc::clone(&stop);
+                async move {
+                    let mut worst = std::time::Duration::ZERO;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let asked = std::time::Instant::now();
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        worst = worst.max(
+                            asked.elapsed().saturating_sub(std::time::Duration::from_millis(5)),
+                        );
+                    }
+                    worst
+                }
+            });
+            // On the runtime's one worker, beside the probe: `block_on` runs
+            // its own future on the test's thread, which no probe shares.
+            let backfilled = tokio::spawn({
+                let (db, recordings_dir) = (db.clone(), recordings_dir.clone());
+                async move { backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await }
+            })
+            .await??;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let worst = probe.await?;
+            assert_eq!(backfilled, sessions.len(), "every recording is indexed");
+            assert!(
+                worst < decode / 3,
+                "an async worker was held {worst:?} while the backfill decoded the recordings \
+                 (one decode takes {decode:?})"
+            );
+            let store = RecordingsIndexStore::new(db.pool());
+            for session_id in &sessions {
+                assert!(store.get(session_id).await?.is_some(), "{session_id}'s row");
+            }
+            db.close().await;
+            Ok(())
+        })
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn production_dependency_build_spawns_recordings_index_backfill() -> anyhow::Result<()> {
@@ -7962,5 +8282,35 @@ mod notification_store_url_tests {
             err.to_string().contains("per-host database path"),
             "the refusal names what is missing: {err}"
         );
+    }
+}
+
+/// The Web Push provider configured through the environment
+/// (Notification-Routing A.10c): `AH_NOTIFICATION_VAPID_PRIVATE_KEY` (the
+/// base64url P-256 private scalar, a server secret) and
+/// `AH_NOTIFICATION_VAPID_SUBJECT`. `None`, with the reason logged, when
+/// either is missing or the key is malformed.
+fn webpush_provider_from_env() -> Option<std::sync::Arc<ah_notification_routing::WebPushProvider>> {
+    let key = ah_proc_contain::server_secrets::var("AH_NOTIFICATION_VAPID_PRIVATE_KEY").ok()?;
+    let Ok(subject) = std::env::var("AH_NOTIFICATION_VAPID_SUBJECT") else {
+        tracing::warn!(
+            "AH_NOTIFICATION_VAPID_PRIVATE_KEY is set but AH_NOTIFICATION_VAPID_SUBJECT is not; \
+             Web Push stays off (push services require a VAPID subject, RFC 8292 section 2.1)"
+        );
+        return None;
+    };
+    let vapid = match ah_notification_routing::webpush_crypto::VapidKey::from_private_b64(&key) {
+        Ok(vapid) => vapid,
+        Err(err) => {
+            tracing::warn!(error = %err, "the VAPID private key is malformed; Web Push stays off");
+            return None;
+        }
+    };
+    match ah_notification_routing::WebPushProvider::new(vapid, subject) {
+        Ok(provider) => Some(std::sync::Arc::new(provider)),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot build the Web Push provider; Web Push stays off");
+            None
+        }
     }
 }

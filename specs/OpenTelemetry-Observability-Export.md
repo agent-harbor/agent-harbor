@@ -866,7 +866,14 @@ exists between them.
   It installs its exporter from that table
   (`ah_cli::telemetry::DaemonTelemetry`, status component `ah-server`) and flushes
   it in the `otel-flush` shutdown phase, bounded at 2 s (the shutdown watchdog of
-  [Auto-Daemonization.md](Auto-Daemonization.md)). The daemon's only span is the
+  [Auto-Daemonization.md](Auto-Daemonization.md)). Its resource also carries
+  `service.instance.id`, the host's device id (`ah_device_id`, one per host and OS
+  user, stable across restarts), so a Prometheus backend receiving OTLP keeps two
+  machines' daemons apart as two `instance`s; the daemon's own producers record
+  through its host emitter (`DaemonTelemetry::emitter`: the recorder's shield, no
+  content), the VCS activity metrics consumer under a series budget of its own
+  ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Cardinality") (amended in
+  VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr). The daemon's only span is the
   `ah.campaign` span its REST executor emits (below, "The campaign span"), and it
   does not go through this exporter.
   Its REST executor (`TaskExecutor::session_telemetry_env`) adds to every session
@@ -1036,6 +1043,18 @@ inside a trace (`TelemetryEmitter::record_metric_in`; the recorder passes its
 current turn) leaves that trace's `trace_id` and `span_id` as the OTLP `Exemplar`
 of its series' point (the latest per series) when the preset asks for exemplars
 (`grafana`).
+
+A producer with many series of its own records them under a **named series
+budget** (`TelemetryEmitter::with_series_budget`, `ExportPipeline::set_series_budget`):
+its series count against that budget's limit only and never against
+`max_queue_size`, so neither the producer nor the process's other metrics can crowd
+out the other (a measurement past a budget is dropped and counted as `queue_full`,
+like one past the shared limit). A gauge series its producer no longer reports is
+**retired** (`TelemetryEmitter::retire_metric`): it is exported once more with its
+last value and removed once that export is accepted, and while it waits it counts
+against no limit (amended in VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr; the VCS
+activity metrics consumer is the one user,
+[VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Series").
 
 ### Preset Behavior Matrix
 

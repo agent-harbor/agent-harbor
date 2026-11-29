@@ -234,6 +234,17 @@ export const CodingTaskChosen: Story = {
 /** A Manager conversation with turns from two forks (TDP-AREQ17). */
 export const Conversation: Story = { render: () => page({ conversationId: 'conv-areq-ledger' }) };
 
+/** The status bar's bell pressed on the Manager conversation: the inbox list over the page. */
+export const ConversationInboxOpen: Story = {
+  render: () => page({ conversationId: 'conv-areq-ledger' }),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('input-required-trigger'));
+    await expect(
+      await within(canvasElement.ownerDocument.body).findByTestId('inbox-list'),
+    ).toBeVisible();
+  },
+};
+
 /**
  * A conversation the Manager started on an event (HOME-22): the event row with
  * a link to its source, then the Manager's turn, and its waiting question at

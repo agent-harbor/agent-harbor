@@ -86,14 +86,15 @@ pub use fragment::{
     effective_enabled_set, enabled_flags, has_enabled_key, option_value, remove_enabled,
 };
 pub use grants::{
-    ApprovalStatus, GrantBinding, GrantError, GrantRole, PartGrant, PartGrantState,
+    ApprovalStatus, GrantBinding, GrantError, GrantLayer, GrantRole, PartGrant, PartGrantState,
     RepositoryNarrowing, ResolvedPart, RuntimeSupport, TrustedGrants, TrustedScope, resolve_part,
 };
 pub use install::{
     FileFragmentStore, FragmentDocument, FragmentGeneration, FragmentStore, InstallError,
     InstallOutcome, InstallRequest, JournalRead, LoadedFragment, PendingEntry, PendingInstall,
-    RecoveryReport, UnresolvedJournal, install_verified_extension, install_verified_extra,
-    pending_installs, recover_interrupted_installs,
+    RecoveryReport, RegrantRequest, UI_PLUGINS_KEY, UiPluginLink, UnresolvedJournal,
+    forget_installed, install_verified_extension, install_verified_extra, installed_part_envelopes,
+    pending_installs, recover_interrupted_installs, regrant_installed, ui_plugin_link,
 };
 pub use manage::{
     ExtensionCredentialSummary, ExtensionInfoData, ExtensionMcpSummary, ExtensionsScope,
@@ -121,15 +122,15 @@ pub use runtime_grant_projection::{
     UseDecision,
 };
 pub use schema::{
-    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, AutonomyMode, CONNECTOR_APPROVAL_CATEGORIES,
-    ConnectorPolicy, Credential, CredentialKind, DEPARTMENT_PRESET_CATEGORY, Extension,
-    ExtensionError, ExtensionManifest, ExtensionOption, Extra, ExtraError, ExtraManifest,
-    ExtraOption, FORBID_ALL_TOOLS, InjectTarget, McpServer, OptionType, OptionValue, PROMPT_TIERS,
-    Plugin, Pricing, ProjectMaterializerPart, PromptFragment, PromptFragmentTarget, Requires,
-    SAAS_CONNECTOR_CATEGORY, Skill, TemplateDirectorySpec, TemplateRoleSpec, TemplateScheduleSpec,
-    TemplateTriggerSpec, TriggerAdapterSpec, UiPlugin, VersionIdentity,
-    WORKSPACE_TEMPLATE_CATEGORY, WorkspaceTemplateSpec, WriteGatedToolRule, interpolate_options,
-    load_extension, load_extension_payload, load_extra, validate_egress_host,
+    AH_LIB_INCLUDE_MARKER, ActiveProxyPlugin, AutonomyMode, ConnectorPolicy, Credential,
+    CredentialKind, DEPARTMENT_PRESET_CATEGORY, Extension, ExtensionError, ExtensionManifest,
+    ExtensionOption, Extra, ExtraError, ExtraManifest, ExtraOption, FORBID_ALL_TOOLS, InjectTarget,
+    McpServer, OptionType, OptionValue, PROMPT_TIERS, Plugin, Pricing, ProjectMaterializerPart,
+    PromptFragment, PromptFragmentTarget, Requires, SAAS_CONNECTOR_CATEGORY, Skill,
+    TemplateDirectorySpec, TemplateRoleSpec, TemplateScheduleSpec, TemplateTriggerSpec,
+    TriggerAdapterSpec, UiPlugin, VersionIdentity, WORKSPACE_TEMPLATE_CATEGORY,
+    WorkspaceTemplateSpec, WriteGatedToolRule, interpolate_options, load_extension,
+    load_extension_payload, load_extra, validate_egress_host,
 };
 pub use store::{
     DirExtensionStore, DirExtraStore, ExtensionStore, ExtraStore, extensions_store_root,

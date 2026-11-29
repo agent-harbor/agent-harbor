@@ -238,6 +238,7 @@ pub(crate) fn mint_session(
             },
             api_key_name: named_key.map(|key| key.name.clone()),
             api_key_binding: named_key.map(|key| key.binding.clone()),
+            manager_session: None,
         },
         iat: now as usize,
         jti: grant_id.clone(),

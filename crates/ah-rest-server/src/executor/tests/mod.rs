@@ -283,6 +283,7 @@ fn session_record_with(status: &str, role: Option<&str>) -> SessionRecord {
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }
@@ -505,8 +506,8 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
 
 /// A dormant session resumes under the agent CLI it was launched with: the
 /// canonical software-to-type conversion and the relaunch's launcher word
-/// (the registry recipe's program) agree for every agent with a session
-/// writer.
+/// (the registry recipe's program, in its canonical spelling) agree for
+/// every agent with a session writer.
 #[test]
 #[serial_test::parallel(env)]
 fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
@@ -520,6 +521,8 @@ fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
         AgentSoftware::Qwen,
         AgentSoftware::Grok,
         AgentSoftware::AntiGravity,
+        // The recipe's program is `mcode`, the alias of `ah minimax-code`.
+        AgentSoftware::MinimaxCode,
     ] {
         let agent_type = AgentType::for_software(software);
         assert_eq!(
@@ -1627,6 +1630,7 @@ fn workspace_provisioning_retains_cleanup_ownership() -> anyhow::Result<()> {
         cleanup_token: Some("zfs:cow:zpool/test@ah_snapshot_1:zpool/test-ah_clone_1".to_string()),
         task_branch: None,
         branch_id: None,
+        interpose: None,
     };
 
     let cleanup = ProvisionedWorkspaceCleanup::from_output(&output)
@@ -2295,6 +2299,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2425,6 +2430,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2617,6 +2623,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2818,6 +2825,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -2931,6 +2939,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
     let session_id = store.create_session(&request).await?.pop().unwrap();
@@ -5626,6 +5635,7 @@ fn make_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -10188,6 +10198,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     };
 
@@ -10402,6 +10413,7 @@ fn m64_request_with_runtime(
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -15473,6 +15485,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         };
     let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();
@@ -16587,6 +16600,76 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
             "park: {park}"
         );
     }
+    Ok(())
+}
+
+/// Spend Circuit-Breakers M5-4 (round G1): retiring the agent process of a
+/// session paused by budget asks its recorder to stop and retires the process
+/// this executor owns, as a rate-limit park does, but writes no status: the
+/// session stays `paused_by_budget`, so an approval resumes it through the
+/// dormant continuation. A second retirement finds no process to retire.
+///
+/// The real task-manager listener and recorder control connection; the agent
+/// task is a pending future standing in for the process this executor owns,
+/// as in `test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop`, which
+/// is this test's negative control for the status (a park writes `paused`).
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Spend-Circuit-Breakers.md#sessionstatuspausedbybudget
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_budget_retirement_keeps_the_pause() -> anyhow::Result<()> {
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::PausedByBudget).await?;
+    let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
+    let (started_tx, started_rx) = oneshot::channel();
+    let handle = agent_task_fixture(async move {
+        let _ = started_tx.send(());
+        std::future::pending::<AgentProcessOutcome>().await
+    });
+    started_rx.await?;
+    executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+    assert!(
+        executor.retire_agent_process(&session_id).await?,
+        "the executor owns the process"
+    );
+    assert_eq!(
+        read_signal(&mut recorder).await?,
+        libc::SIGTERM as u32,
+        "the recorder is asked to stop"
+    );
+    assert!(
+        !executor.running_tasks.read().await.contains_key(&session_id),
+        "the process is retired"
+    );
+    let status = store.get_session(&session_id).await?.expect("session").session.status;
+    assert_eq!(
+        status,
+        SessionStatus::PausedByBudget,
+        "the pause is kept: a retirement writes no status"
+    );
+    assert!(
+        !executor.retire_agent_process(&session_id).await?,
+        "nothing is left to retire"
+    );
+
+    // Negative control (round G1 review): a session an approval has resumed
+    // is `running` in its live process, which a retirement never ends.
+    let (executor, _store, running_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    let handle = agent_task_fixture(std::future::pending::<AgentProcessOutcome>());
+    executor.running_tasks.write().await.insert(running_id.clone(), handle);
+    assert!(
+        !executor.retire_agent_process(&running_id).await?,
+        "a resumed session's process is not retired"
+    );
+    assert!(
+        executor.running_tasks.read().await.contains_key(&running_id),
+        "the resumed session keeps its process"
+    );
     Ok(())
 }
 

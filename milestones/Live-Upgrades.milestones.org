@@ -146,7 +146,7 @@
 
 ** LU-M2: Daemon restarts never mark live sessions stopped, never downgrade, and never die with one session
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :implementer: the live-upgrades worker session on nixos-ci-bare-003
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M1
@@ -186,7 +186,7 @@
       Observed on m4 on 2026-11-23: the switch to pin 24.1 handed the per-user
       daemon over (=server.pid.handover= phase =serving=), and the sessions
       started under pin 24 still ran under the successor.
-    - [ ] From the hub's SDS3 cutover (added 2026-11-24, approved by the
+    - [X] From the hub's SDS3 cutover (added 2026-11-24, approved by the
       manager agent-upgrades; issue
       =2026-11-22-the-hubs-sds3-cutover-copied-the-history-but-never-dropped-41-gb-of-legacy-tables-from-daemon-sqlite=):
       the hub's first history open after the cutover backed =daemon.sqlite= up
@@ -203,10 +203,23 @@
         (committed 2026-11-23) the first open copies in the background and
         never drops or vacuums =daemon.sqlite= online, so it takes no write
         lock there.
-      - *Failed drop.* A successor whose history open finds a failed earlier
-        drop still answers and re-registers its sessions while the retry
-        runs. How often the drop is retried is
-        Encrypted-Chat-History-Database.md's (SDS3 step 3), not LU-M2's.
+      - *Failed drop.* Dropped as superseded by ff83cc5bcc, decided by the
+        operator (Zahary) on 2026-11-26 ("Drop it, close LU-M2"), relayed by
+        the manager agent-upgrades. Since ff83cc5bcc the first open never drops or
+        vacuums =daemon.sqlite= online, so there is no drop left to fail or
+        retry
+        (=open_migrates_without_dropping_legacy_tables_and_records_a_marker=).
+        The remaining cases are tested:
+        =interrupted_migration_resumes_and_keeps_one_copy= and
+        =a_stale_marker_without_its_history_file_migrates_again=
+        (=crates/ah-local-db/tests/sds3_migration.rs=). Cleaning up the
+        legacy tables the copy leaves is Encrypted-Chat-History-Database.md's
+        (SDS3), not LU-M2's.
+
+    Closed 2026-11-26. The known limits Live-Upgrades.md § Daemon
+    replacement records stay there: what a displaced daemon cuts off when it
+    leaves, and isolated daemons, which are never handed over and are
+    reported when they hold sessions.
 
 *** Verification
     - test_name: older_client_does_not_downgrade_the_current_daemon
@@ -1016,6 +1029,41 @@
       work as a =systemd-run --user= unit under =flock=, never by stopping
       processes; the standalone codex 0.165.0 release refuses its app-server.
 
+*** Hand-off update (written 2026-11-26 by fleet session lu-m5, high-mem-server)
+    - Steps 1-2 are still *not landed*: the LU lead keeps the code commit local
+      until the operator approves the two Live-Upgrades.md § Generic signals
+      amendments (in the lead's batch, both marked proposed). The work is the
+      staged tree of =~/ah/lu-m5-wt= (branch =lu-m5=, from agents b69068b3d2),
+      kept whole in =refs/lu-m5/wip-snapshot= (=dcaeeddce0= at writing, made by
+      =git stash create=, no hooks). The local commit is queued as
+      =lu-m5-commit2.service= (=flock -o ~/.heavy-build.lock=,
+      =CARGO_TARGET_DIR=~/ah/lu-target=); it refuses if the tree differs from
+      the snapshot. Its first try (2026-11-25) was refused by the pre-commit
+      clippy (=Command::output= in a test helper, fixed).
+    - Verified 2026-11-26 on that tree: =ah-tui= =activity_tree= 10/10,
+      =ah-agent-activity= 234/234, and on codex 0.167.1 the relay check and
+      the whole probe: codex 0.167.1 is =probed=, the first agent to reach it.
+      The red runs of 2026-11-25 failed as expected; the red run of the
+      gone-root fix is queued (=lu-m5-red.service=).
+    - Found by the first green run and fixed: when the tree's root is gone the
+      reader stopped without ending the tools it listed, so a command that
+      ended with its agent stayed in the record. A gone root now ends its tool
+      executions and keeps its background (an adopted process can outlive the
+      supervisor); spec amendment 2026-11-26, proposed.
+    - Issue filed: =2026-11-26-the-version-probe-fails-codex-0-154-0-at-resume-restores-history=
+      (0.154.0 is the dev shell's pinned codex; cause not chased, by the
+      lead's decision).
+    - Landing: never push =agents= directly (main-manager, 2026-11-25). Docs go
+      through =lu-m5-docs=, registered with the queue
+      (=~/ah/lu-m5-records/{.repro/records,docs}=, session
+      =high-mem-server:lu-m5@agent-upgrades=, hub =macbook-2012=).
+    - Step 3 (dialogs), started: on codex 0.167.1 the scenario's question still
+      does not reach codex (it answers the next step; the mock sends a
+      question only in plan mode, and neither =enterPlanMode= nor Shift+Tab
+      put codex in it). Installed lab versions now: claude 2.1.322, codex
+      0.167.1, grok 1.0.77, opencode 1.19.5, agy 1.5.5 (all past their
+      declarations). Steps 4-6 not started; amp blocked as before.
+
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
    :status: in_progress
@@ -1540,6 +1588,20 @@
         approval.
       - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
         agent upgrade states in the column (the ones a policy acting gives).
+        Amended (Approved by the operator (Zahary) on 2026-11-26 ("Approve as written"), via the manager agent-upgrades; points given by the
+        lead ah-live-upgrades, 2026-11-26), in § CLI's step (3) bullet: the
+        step reads the daemon step (1) left running once its PID file
+        advertises a REST endpoint, waiting at most 10 s; with none, one line
+        =not available on this daemon (<why>)=, not a failure. A session
+        whose upgrade is under way prints its state, not a plan. =--json=
+        names each session's =policy= and =policy_source= (=flag= |
+        =config=). Until the route is built, an =eager= session reads
+        =eager: not asked (not available in this build)=. Added by the review
+        of lu-m7-step3 (2026-11-26, reported to the operator, not part of the
+        approved text): the under-way state needs LU-M6 item 8, and until then
+        the plan is printed. A PID file that cannot be read, or a daemon that
+        exits during the wait, also reads =not available on this daemon=, and
+        with no daemon the line is =agents<TAB>not judged (no daemon runs)=.
       - [ ] From infra's executor hosts (infra issue
         =2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply=,
         infra PR #2491): =nix/nixos-modules/ah-user-daemon.nix='s user
@@ -1571,6 +1633,31 @@
 *** Verification
     - =upgrade_apply_end_to_end=, =upgrade_asap_waits_and_now_interrupts=;
       the Fleet Test Plan's three stages.
+    - test_name: apply_plans_the_agent_step_from_the_policy_in_force
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: Under the policy in force (--policy for the run, else [upgrades] per agent), each pending session is Ask (eager), Kept (new-sessions) or PolicyUnreadable; --policy needs no readable configuration.
+      status: passing (failed with the fix disabled, 2026-11-26: every session Kept)
+    - test_name: apply_takes_the_policy_for_this_run
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: --policy <new-sessions|eager> is the policy of one apply run, and a word that is not a policy is refused before any step runs.
+      status: passing (failed with the fix disabled, 2026-11-27: '--policy' an unexpected argument)
+    - test_name: apply_reports_each_pending_session_under_the_policy_in_force
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: Step (3) prints one agents line per pending session under --policy, else [upgrades]; the JSON names each session's policy and policy_source; no pending session prints "no agent upgrade pending".
+      status: passing (failed with the fix disabled, 2026-11-27: --policy new-sessions ignored)
+    - test_name: apply_waits_a_bounded_time_for_the_daemons_rest_endpoint
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: Step (3) waits for the daemon's PID file to advertise its REST endpoint, at most the given time, and finds one published late.
+      status: passing (failed with the fix disabled, 2026-11-27: it did not wait)
+    - test_name: apply_reads_sessions_only_from_a_daemon_that_advertises_its_endpoint
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: Through apply's wiring, no daemon reads "not judged (no daemon runs)"; a PID file that cannot be read, or a daemon that exits during the wait, reads "not available on this daemon"; only the daemon step fails apply.
+      status: passing (failed with the fix disabled, 2026-11-27: an unreadable PID file read as no daemon)
+    - Note on the four unit tests above: they last ran, and passed, on the tree before DaemonEndpoint::Ready was boxed (clippy::large_enum_variant, 2026-11-28). The box changed only the variant's type and its one construction (Box::new). The tests' patterns and field reads compile unchanged through the box, and the commit's clippy check compiled the test targets after it. Not rerun after the box, by the LU lead's decision of 2026-11-28.
+    - test_name: upgrade_apply_hands_an_older_daemon_over_to_the_installed_version (step (3)'s agents lines)
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: The idle apply ends "agents not judged (no daemon runs)"; after the hand-over, step (3) reads the successor and prints "agents no agent upgrade pending".
+      status: pending (not verified under load). On high-mem-server the test's older daemon N wrote no daemon.pid within the test's 15 s deadline in all three runs, before the hand-over step: lu-m7-step3 at 14:13 (load about 300) and 19:46 (load 218) on 2026-11-27, and base agents 5fca46c8a7 at 20:53 (load 254). Each time N's stdout and stderr were empty, and it had created daemon.sqlite and daemon.sqlite.migrate.lock but no daemon.pid: it had opened its database (every open takes that lock file) and not yet written its PID file. A slow fresh-database migration is suspected, not confirmed. Base fails the same way, so the failure is not lu-m7-step3's. The idle apply's line was checked in both step3 runs. Evidence: /tmp/ahm3-1076506-1795784743011008412, /tmp/ahm3-1231696-1795804761154331459, /tmp/ahm3-3550018-1795817735145412010 (high-mem-server). The 15 s deadline is unchanged. A rerun on a quiet host is owed. Issue 2026-11-27-a-fresh-daemon-opens-daemon-sqlite-but-writes-no-daemon-pid-within-15-s-on-a-loaded-host.
     - test_name: a_session_awaiting_its_live_recorder_reads_reconnecting
       file: crates/ah-server/tests/daemon_restart_adoption.rs
       description: After a restart, a session whose recorder lives reads running and reconnecting over REST until its control link is back; one whose recorder is gone reads stopped.
@@ -1669,6 +1756,25 @@
     - After a merge, the post-merge hook rewrites =repro.lock='s =self= pin.
       Discard it (=git checkout -- repro.lock=) before pushing.
     - =~/ah/lu-m7= is a dead fork for a person to remove.
+
+    Step-3 status (updated 2026-11-26 by lu-m7). The route
+    =POST /api/v1/upgrades/agents= (=specs/REST-Service/API.md=) and the § CLI
+    step (3) bullet were approved by the operator on 2026-11-26. On branch
+    =lu-m7-step3=, landed through the queue:
+    - =plan_agents_step=, =--policy=, and step (3) of =apply= as it runs
+      before the route: one =agents= line per pending session under the
+      policy in force, the bounded wait for the daemon's REST endpoint, and
+      =policy= and =policy_source= in the JSON.
+    Still to write:
+    - the REST handler (an =Option<Arc<dyn AgentUpgradeRequester>>= in
+      =AppState=, =None= on the hub);
+    - =EagerUpgrades::request_now= (an mpsc + oneshot that
+      =run_eager_upgrades= selects on);
+    - step (3) asking the daemon;
+    - the agent forms =ah upgrade <AGENT>…=.
+    The =UPGRADE= column's =waiting for checkpoint= and =upgrading <from>→<to>=,
+    and step (3) printing an upgrade under way in place of a plan, wait for
+    lu-m6's item 8. They are on local branch =lu-m7-column= and land after it.
 
 ** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
    :PROPERTIES:

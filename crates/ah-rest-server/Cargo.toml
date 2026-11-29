@@ -130,6 +130,7 @@ ah-history-adapters = { workspace = true }
 ah-hub-metrics = { workspace = true }
 # The next-item selector that orders `GET /api/v1/inbox`.
 ah-inbox = { workspace = true }
+ah-intents = { workspace = true }
 ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).
@@ -186,7 +187,10 @@ ah-rest-api-contract = { workspace = true }
 # NSP3: named starting-point maintenance publishes WA3 baselines through the
 # session-view store and the snapshots daemon's ZFS provider
 # (`named_starting_point_maintenance`).
-ah-session-view = { workspace = true }
+ah-session-subset = { workspace = true }
+# VAM-M1: the VCS activity metrics consumer of the repository state fetcher
+# (`vcs_activity_consumer`).
+ah-vcs-activity = { workspace = true }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }
@@ -304,6 +308,13 @@ hmac = "0.12"
 http-body = "1"
 httpdate = "1.0"
 hyper = "1.5"
+hyper-util = { version = "0.1", features = [
+  "server",
+  "server-auto",
+  "http1",
+  "http2",
+  "tokio",
+] }
 # The host's IANA zone name, which the passive agent-output collector checks
 # a limit message's named zone against (milestone AL19b; already in the tree
 # through chrono).

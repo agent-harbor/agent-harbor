@@ -1,0 +1,498 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The wrapper's half of "the daemon is the only writer of `daemon.sqlite`"
+//! for the session registry (RA-M1b S2,
+//! `milestones/2026-11-25-Single-Instance-Work.milestones.org`;
+//! `specs/Auto-Daemonization.md` § "Work that runs once per host").
+//!
+//! [`crate::run_sessions::RunSessions`] registers a run's session, records its
+//! owner pid and workspace, and settles it. Each of those used to be a write
+//! this process made on a pool of its own (up to 10 connections, plus
+//! `state.db`). While a daemon runs, each is now one [`SessionWriteRequest`]
+//! over the daemon's control socket (`ControlRequest::SessionWrite`), and the
+//! daemon (`crate::daemon::session_writer`) performs it with the same code on
+//! its own pool. The request names the operation, not SQL: the registry's
+//! rules (name handles, terminal ordering, the Git baseline) stay in
+//! `RunSessions`, which runs on whichever side owns the file.
+//!
+//! ## When the daemon is not there
+//!
+//! [`SessionWriteRoute::call`] answers [`Unavailable`] when no daemon runs,
+//! its control socket cannot be dialled, the daemon predates the request (it
+//! closes the connection on the unknown union tag), it declines the peer (a
+//! sandboxed process) or declines the request ([`SessionWriteReply::Unsupported`]).
+//! `RunSessions` then does the write itself, on a pool it opens at that moment
+//! with one connection ([`crate::run_sessions`]), exactly as before. A daemon
+//! that accepted the request and did not answer in time is *busy*, not absent:
+//! writing the same file from here would queue behind the same lock, so that
+//! is a failure the caller reports, as the queue forwarder does.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ah_domain_types::{AgentSoftware, SessionPriority};
+use ah_notification_routing::{ChildSessionStatus, TerminalOutcome};
+use serde::{Deserialize, Serialize};
+
+/// The version of the request this module and the daemon's executor speak. A
+/// daemon that speaks another version answers [`SessionWriteReply::Unsupported`]
+/// and the wrapper writes the registry itself.
+pub const SESSION_WRITE_PROTOCOL_VERSION: u32 = 1;
+
+/// How long a wrapper waits for the daemon to perform an operation that does
+/// no Git capture. Past it the daemon is busy on its own database, which is a
+/// failure, not an absence ([module docs](self)).
+pub const SESSION_WRITE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// [`TerminalOutcome`] on the wire (the notification crate keeps it free of
+/// serde).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Stopped,
+    Interrupted,
+}
+
+impl From<TerminalOutcome> for WireOutcome {
+    fn from(outcome: TerminalOutcome) -> Self {
+        match outcome {
+            TerminalOutcome::Succeeded => Self::Succeeded,
+            TerminalOutcome::Failed => Self::Failed,
+            TerminalOutcome::Cancelled => Self::Cancelled,
+            TerminalOutcome::Stopped => Self::Stopped,
+            TerminalOutcome::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+impl From<WireOutcome> for TerminalOutcome {
+    fn from(outcome: WireOutcome) -> Self {
+        match outcome {
+            WireOutcome::Succeeded => Self::Succeeded,
+            WireOutcome::Failed => Self::Failed,
+            WireOutcome::Cancelled => Self::Cancelled,
+            WireOutcome::Stopped => Self::Stopped,
+            WireOutcome::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+/// [`ChildSessionStatus`] on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireChildStatus {
+    Running,
+    Finished,
+    Released(WireOutcome),
+    Reclaimed,
+}
+
+impl From<ChildSessionStatus> for WireChildStatus {
+    fn from(status: ChildSessionStatus) -> Self {
+        match status {
+            ChildSessionStatus::Running => Self::Running,
+            ChildSessionStatus::Finished => Self::Finished,
+            ChildSessionStatus::Released(outcome) => Self::Released(outcome.into()),
+            ChildSessionStatus::Reclaimed => Self::Reclaimed,
+        }
+    }
+}
+
+impl From<WireChildStatus> for ChildSessionStatus {
+    fn from(status: WireChildStatus) -> Self {
+        match status {
+            WireChildStatus::Running => Self::Running,
+            WireChildStatus::Finished => Self::Finished,
+            WireChildStatus::Released(outcome) => Self::Released(outcome.into()),
+            WireChildStatus::Reclaimed => Self::Reclaimed,
+        }
+    }
+}
+
+/// [`crate::run_sessions::LaunchRunDescriptor`] with owned fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchWire {
+    pub unit: String,
+    pub role: String,
+    pub worker_noun: String,
+    pub prompt: String,
+    pub workspace_path: PathBuf,
+    pub workspace_provider: Option<String>,
+    pub agent: Option<AgentSoftware>,
+    pub workers: Vec<String>,
+    pub priority: SessionPriority,
+    /// Absent from a launcher that predates it, whose session then reads
+    /// `unknown` (FES-AREQ10).
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    pub description: Option<String>,
+    pub name: Option<crate::run_sessions::RequestedName>,
+    pub manager: Option<ah_rest_api_contract::ManagerRequest>,
+}
+
+/// One operation of [`crate::run_sessions::RunSessions`], named by the method
+/// it is the call of.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SessionOp {
+    /// Does nothing: asks whether the daemon performs session writes at all.
+    /// A wrapper sends it when it opens, to choose between the daemon and a
+    /// pool of its own before it has anything to write.
+    Hello,
+    RegisterRun {
+        summary: String,
+        repo_root: PathBuf,
+        agent: AgentSoftware,
+        reviewers: Vec<String>,
+    },
+    /// `register_launch` is `try_register_launch` plus a complaint, so one
+    /// operation carries both.
+    TryRegisterLaunch {
+        descriptor: LaunchWire,
+    },
+    RegisterReviewers {
+        reviewers: Vec<String>,
+        workspace: PathBuf,
+        agent: AgentSoftware,
+    },
+    RegisterReviewer {
+        reviewer: String,
+        workspace: PathBuf,
+        console_log: Option<PathBuf>,
+        agent: AgentSoftware,
+    },
+    SetReviewerState {
+        reviewer: String,
+        state: WireChildStatus,
+    },
+    FinishReviewer {
+        reviewer: String,
+        outcome: WireOutcome,
+    },
+    ReviewerWorkEnded {
+        reviewer: String,
+    },
+    FinishRun {
+        outcome: WireOutcome,
+        children_released: bool,
+        pending_phases: Vec<String>,
+    },
+    /// `finish_run` and `stop_run` end in these two, so they have none of their
+    /// own.
+    EndRunDormant {
+        end: crate::run_sessions::DormantEnd,
+    },
+    SpawnedBy,
+    RunStatus,
+    RunPriority,
+    RecordOwnerPid {
+        pid: u32,
+    },
+    RecordWorkspace {
+        provider: String,
+        mount_path: PathBuf,
+        bound_clone: Option<(PathBuf, String)>,
+        /// Absent from a launcher that predates it, which records none.
+        #[serde(default)]
+        working_copy: Option<String>,
+    },
+    /// `RunSessions::refuse_a_held_name_for_launch`: the early name check of a
+    /// launch (SH-AREQ5).
+    RefuseAHeldName {
+        requested: crate::run_sessions::RequestedName,
+    },
+    FinishLaunchBaseline {
+        session_id: String,
+    },
+    ReconcileParentTask {
+        session_id: String,
+    },
+}
+
+impl SessionOp {
+    /// How long a wrapper waits for the daemon to perform this operation.
+    /// `None` for the ones that capture Git state, which take as long as the
+    /// workspace needs and bound themselves (`launch_baseline_wait`); the
+    /// others are a few statements, so a daemon that has not answered in
+    /// [`SESSION_WRITE_DEADLINE`] is waiting on its own database.
+    pub fn deadline(&self) -> Option<Duration> {
+        match self {
+            Self::RegisterRun { .. }
+            | Self::TryRegisterLaunch { .. }
+            | Self::FinishRun { .. }
+            | Self::EndRunDormant { .. }
+            | Self::FinishLaunchBaseline { .. } => None,
+            _ => Some(SESSION_WRITE_DEADLINE),
+        }
+    }
+
+    /// Whether the operation ends the run, after which the daemon may forget
+    /// what it holds for it (unless a Git baseline is still being captured).
+    pub fn ends_run(&self) -> bool {
+        matches!(self, Self::FinishRun { .. } | Self::EndRunDormant { .. })
+    }
+}
+
+/// What a wrapper sends: one operation of one run, with the reviewers the
+/// wrapper knows (the daemon keeps no state a wrapper cannot rebuild, so a
+/// daemon that restarted mid-run still orders a parent's end after its
+/// children's).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionWriteRequest {
+    pub version: u32,
+    /// The database the wrapper means. The daemon performs the write only on
+    /// the file it owns.
+    pub database: PathBuf,
+    pub run_id: String,
+    pub reviewers: Vec<String>,
+    /// How long the launch waits for its Git baseline before its agent starts
+    /// (`RunSessions::wait_for_launch_baselines_at_most`), when it said; the
+    /// daemon's copy of the run applies it.
+    pub launch_baseline_wait_ms: Option<u64>,
+    pub op: SessionOp,
+}
+
+/// What the daemon answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum SessionWriteReply {
+    /// Performed; the operation returns nothing.
+    Done,
+    /// [`SessionOp::SpawnedBy`].
+    Strings { values: Vec<String> },
+    /// [`SessionOp::RunStatus`].
+    Status { value: Option<String> },
+    /// [`SessionOp::RunPriority`]: `error` is set when the read failed.
+    Priority {
+        value: Option<SessionPriority>,
+        error: Option<String>,
+    },
+    /// The launch's name is held by a live session
+    /// ([`ah_local_db::Error::SessionNameHeld`]).
+    NameHeld {
+        name: String,
+        holder_session_id: String,
+    },
+    /// The operation returns an error (`anyhow`), whose text this is.
+    Failed { message: String },
+    /// The daemon will not perform this: another database, another protocol
+    /// version. The wrapper writes the registry itself.
+    Unsupported { message: String },
+}
+
+/// The daemon did not perform the write and the wrapper should: the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable(pub String);
+
+/// Why [`SessionWriteRoute::exchange`] returned no answer.
+#[derive(Debug)]
+pub(crate) enum Exchange {
+    /// The daemon did not take the request; the caller writes the file.
+    Unavailable(Unavailable),
+    /// The daemon took it and did not answer in time; not retried, because the
+    /// caller would wait on the same lock.
+    TimedOut(std::time::Duration),
+}
+
+/// The route to the running daemon for one database.
+#[derive(Debug, Clone)]
+pub struct SessionWriteRoute {
+    database: PathBuf,
+    pid_file: PathBuf,
+}
+
+impl SessionWriteRoute {
+    /// A route for `database` to the daemon this process resolves from its
+    /// environment (`AH_DAEMON_PID_FILE`, then the default pid file).
+    #[must_use]
+    pub fn for_database(database: &Path) -> Self {
+        Self::new(database, ah_server::paths::resolve_active_pid_file_path())
+    }
+
+    /// A route to the daemon named by `pid_file`. Exposed so a test can aim it
+    /// at a daemon it started.
+    #[must_use]
+    pub fn new(database: &Path, pid_file: PathBuf) -> Self {
+        Self {
+            database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
+            pid_file,
+        }
+    }
+
+    /// The control socket of the daemon the pid file names, when it is alive.
+    fn running_control_socket(&self) -> Result<PathBuf, Unavailable> {
+        match ah_server::pidfile::read_pid_file_opt(&self.pid_file) {
+            Ok(Some(pid_file)) if ah_server::pidfile::is_pid_alive(pid_file.pid) => {
+                Ok(pid_file.control_sock)
+            }
+            Ok(_) => Err(Unavailable(format!(
+                "no daemon is running (pid file {})",
+                self.pid_file.display()
+            ))),
+            Err(error) => Err(Unavailable(format!(
+                "the daemon's pid file {} cannot be read: {error:#}",
+                self.pid_file.display()
+            ))),
+        }
+    }
+
+    /// Ask whether a daemon performs session writes: [`SessionOp::Hello`].
+    pub async fn probe(&self, run_id: &str) -> Result<(), Unavailable> {
+        match self.call(run_id, &[], None, SessionOp::Hello).await? {
+            SessionWriteReply::Done => Ok(()),
+            other => Err(Unavailable(format!(
+                "the daemon answered Hello with {other:?}"
+            ))),
+        }
+    }
+
+    /// Send `payload` to the running daemon as a `SessionWrite` request and
+    /// return the `Ok` value of its answer. The transport every kind of write
+    /// that rides this request shares (the registry's, and RA-M1b S4c's limit
+    /// observations).
+    pub(crate) async fn exchange(
+        &self,
+        payload: Vec<u8>,
+        deadline: Option<std::time::Duration>,
+    ) -> Result<serde_json::Value, Exchange> {
+        let socket = self.running_control_socket().map_err(Exchange::Unavailable)?;
+        let stream = ah_ipc::connect(&socket).await.map_err(|error| {
+            Exchange::Unavailable(Unavailable(format!(
+                "the daemon's control socket {} cannot be dialled: {error}",
+                socket.display()
+            )))
+        })?;
+        let mut stream: ah_ipc::BoxedIpcStream = Box::new(stream);
+        let exchange = ah_server::rpc::client::session_write_on_stream(&mut stream, payload);
+        let answer = match deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, exchange).await {
+                Ok(answer) => answer,
+                Err(_elapsed) => return Err(Exchange::TimedOut(deadline)),
+            },
+            None => exchange.await,
+        };
+        answer.map_err(|message| Exchange::Unavailable(Unavailable(message)))
+    }
+
+    /// Send `op` of `run_id` to the daemon and return its reply.
+    ///
+    /// `Err` means the daemon did not perform it and the caller writes the
+    /// registry itself (see the module docs); `Ok` is the daemon's answer,
+    /// which may itself be a failure ([`SessionWriteReply::Failed`]).
+    pub async fn call(
+        &self,
+        run_id: &str,
+        reviewers: &[String],
+        launch_baseline_wait_ms: Option<u64>,
+        op: SessionOp,
+    ) -> Result<SessionWriteReply, Unavailable> {
+        let deadline = op.deadline();
+        let payload = serde_json::to_vec(&SessionWriteRequest {
+            version: SESSION_WRITE_PROTOCOL_VERSION,
+            database: self.database.clone(),
+            run_id: run_id.to_string(),
+            reviewers: reviewers.to_vec(),
+            launch_baseline_wait_ms,
+            op,
+        })
+        .map_err(|error| Unavailable(format!("encode the session write: {error}")))?;
+        let value = match self.exchange(payload, deadline).await {
+            Ok(value) => value,
+            Err(Exchange::Unavailable(unavailable)) => return Err(unavailable),
+            Err(Exchange::TimedOut(deadline)) => {
+                return Ok(SessionWriteReply::Failed {
+                    message: format!(
+                        "the daemon did not perform the registry write within {}s: its \
+                         database (daemon.sqlite) is locked by another writer or is slow; \
+                         the write was not retried from this process because it would wait \
+                         on the same lock",
+                        deadline.as_secs()
+                    ),
+                });
+            }
+        };
+        serde_json::from_value::<SessionWriteReply>(value)
+            .map_err(|error| Unavailable(format!("decode the daemon's reply: {error}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_outcome_round_trips_through_the_wire() {
+        for outcome in [
+            TerminalOutcome::Succeeded,
+            TerminalOutcome::Failed,
+            TerminalOutcome::Cancelled,
+            TerminalOutcome::Stopped,
+            TerminalOutcome::Interrupted,
+        ] {
+            assert_eq!(TerminalOutcome::from(WireOutcome::from(outcome)), outcome);
+        }
+    }
+
+    #[test]
+    fn every_child_status_round_trips_through_the_wire() {
+        for status in [
+            ChildSessionStatus::Running,
+            ChildSessionStatus::Finished,
+            ChildSessionStatus::Released(TerminalOutcome::Cancelled),
+        ] {
+            assert_eq!(
+                ChildSessionStatus::from(WireChildStatus::from(status)),
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_survives_json() {
+        let request = SessionWriteRequest {
+            version: SESSION_WRITE_PROTOCOL_VERSION,
+            database: PathBuf::from("/tmp/daemon.sqlite"),
+            run_id: "run-1".to_string(),
+            reviewers: vec!["security".to_string()],
+            launch_baseline_wait_ms: Some(2_000),
+            op: SessionOp::FinishRun {
+                outcome: WireOutcome::Succeeded,
+                children_released: true,
+                pending_phases: vec!["end".to_string()],
+            },
+        };
+        let json = serde_json::to_vec(&request).expect("encode");
+        let back: SessionWriteRequest = serde_json::from_slice(&json).expect("decode");
+        assert_eq!(back.run_id, "run-1");
+        assert!(back.op.ends_run());
+        assert_eq!(
+            back.op.deadline(),
+            None,
+            "a run's end has no wrapper-side deadline"
+        );
+    }
+
+    #[test]
+    fn a_registry_write_without_git_capture_has_a_deadline() {
+        assert_eq!(
+            SessionOp::RecordOwnerPid { pid: 1 }.deadline(),
+            Some(SESSION_WRITE_DEADLINE)
+        );
+    }
+
+    #[test]
+    fn a_missing_daemon_is_unavailable_not_a_failure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let route = SessionWriteRoute::new(
+            &dir.path().join("daemon.sqlite"),
+            dir.path().join("no-such.pid"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let answer = runtime.block_on(route.call("run-1", &[], None, SessionOp::Hello));
+        assert!(matches!(answer, Err(Unavailable(_))), "{answer:?}");
+    }
+}
