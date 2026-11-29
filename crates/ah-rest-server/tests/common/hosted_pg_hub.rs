@@ -36,7 +36,7 @@ use sqlx::any::{AnyPoolOptions, install_default_drivers};
 
 use crate::manager_hub::{Auth, Hub};
 
-const JWT_SECRET: &str = "manager-hosted-pg-test-secret-long-enough-for-hmac-256-bits";
+pub const JWT_SECRET: &str = "manager-hosted-pg-test-secret-long-enough-for-hmac-256-bits";
 /// The deployment key the hosted server signs session capability tokens with:
 /// a test mints the token of a session it found with it.
 pub const SDK_TOKEN_KEY: [u8; 32] = [0x5d; 32];

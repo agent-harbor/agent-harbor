@@ -90,9 +90,7 @@ use ah_rest_server::Server;
 use ah_rest_server::config::{ExecutionConfig, NamedStartingPointsConfig, ServerConfig};
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::state::AppState;
-use ah_session_subset::{
-    CowProvider, InstancePhase, InstanceRecord, SessionSubsetStore, ZfsDaemonProvider,
-};
+use ah_session_subset::{InstancePhase, InstanceRecord, SessionSubsetStore, SubsetOperations};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 
@@ -280,7 +278,6 @@ struct Env {
     zfs: tempfile::TempDir,
     fixture: WorkspaceFixture,
     ah: PathBuf,
-    client: DaemonClient,
     token: String,
 }
 
@@ -294,7 +291,7 @@ impl Env {
             .with_writer(std::io::stderr)
             .try_init();
         assert!(ah_repo::test_helpers::git_available(), "git is required");
-        let (mountpoint, client) = zfs_test_environment(&mut log);
+        let (mountpoint, _client) = zfs_test_environment(&mut log);
         let temp = tempfile::tempdir().expect("temp dir");
         let mut builder = WorkspaceFixture::builder();
         for member in MEMBERS {
@@ -368,7 +365,6 @@ impl Env {
             zfs,
             fixture,
             ah,
-            client,
             token,
         }
     }
@@ -574,10 +570,10 @@ impl Env {
     fn preparer(&self) -> Preparer {
         let state = PreparationState::open(self.org_root()).expect("state");
         let backend = shipped_backend(&state, CacheMode::Composable).expect("backend");
-        let owner = std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".into());
-        let provider: Arc<dyn CowProvider> =
-            Arc::new(ZfsDaemonProvider::new(self.client.clone(), owner, 3600));
-        let views = SessionSubsetStore::new(state.subsets_dir(), Some(provider)).expect("views");
+        let ops: Arc<dyn SubsetOperations> = Arc::new(
+            ah_rest_server::subset_operations::AhSubsetOperations::new(&self.ah),
+        );
+        let views = SessionSubsetStore::new(state.subsets_dir(), Some(ops)).expect("views");
         Preparer::new(
             state,
             ProjectMaterializerPreparer::new(

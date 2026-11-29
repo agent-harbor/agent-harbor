@@ -4044,6 +4044,28 @@ refused. Absent, the session records the origin of its `parentSessionId`, else
 object, `session_removed` included; a client reading a server that predates it
 treats a missing field as `unknown`.
 
+_Amendment (FES-M2, proposed by the FES-M2 driver 2026-11-27, awaiting the
+operator's approval; serves the operator direction of 2026-11-27 that the
+local daemon be properly federated):_
+
+- **`host`.** A `lifecycle` frame carries `host` (optional string): the
+  machine the session runs on, as its `workspace.host` names it. That is the
+  host a direct registration names, or, on the workstation's daemon, the
+  daemon's own device name for a session it runs. It is absent when the
+  server does not know it. A daemon keeps it in its index of remote
+  sessions, and lists a fleet session with that host, falling back to the
+  server's catalog name only when the server named none.
+- **Fleet sessions on the daemon's feed.** The daemon's own feed carries the
+  sessions of its fleet index, as
+  [Session-Lifecycle.md § Every Session on the Lifecycle Feed](../Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0)
+  ("Through the local daemon") describes.
+- **Lookup fallback.** On the daemon, `GET /api/v1/sessions/{id}` of an id
+  that neither it nor its fleet index holds asks each online connected
+  server in turn, by name, waiting 5 s for each. The first server that
+  answers the session is taken to hold it, and the daemon answers with that
+  server's view plus the server's `agentHarbor.server` label. When no server
+  answers, the daemon answers `404`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording
@@ -6133,16 +6155,39 @@ updates. Interventions record consent-aware proposed actions; consented
 - `GET /api/v1/voice/calls/{callId}/context` — return live call context metadata for manager orchestration.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
+- `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav`, with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note), `X-AH-Captured-At` and `X-AH-Surface`; returns `201 { id, status }`.
+- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts: `id`, `captured_at`, `surface`, `transcript`, `status`.
+- `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
+- `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
+- `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
+- `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
+
+_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
 - `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
-- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call.
-- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later".
+- `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call. The body names the answering surface (`{ "surface": { "id": "...", "label": "Firefox on Linux" } }`); the response gives the call's `callId`. Only the first response to a ringing call request or urgent call wins: a later one gets `409` with the outcome and the surface that gave it.
+- `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later". It names the surface, as accept does.
 - `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
 - `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief; refused over budget.
-- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`.
+- `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
+- The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
+- `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt` and whether the call engine is ready ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
+- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. A ring ends on every subscriber within 1 s of its first response.
+- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds), `timing`, `readback`, `decision`, `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number and state). On connect it replays the call's events so far.
+- `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
+- `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
+- `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its text and state (`to_confirm`, `confirmed`, `discarded`, `delegated`).
+- `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)); a second confirm is a no-op.
+- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
+- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
+
+_The rings, the first response winning, the service-worker responses, the call's
+event stream and media socket, hang-up, the verdicts, the inbox voice mode and the
+call records: approved 2026-11-27 by Zahary Karadjov (call-surfaces question 1, D1;
+relayed by voice-mgr)._
 
 Voice audio endpoints currently accept WAV input. Chunk uploads support raw WAV
 with sequence headers or JSON base64 payloads. Responses include audio hashes and
@@ -6444,6 +6489,15 @@ credential, stay the later issue
 What keeps other processes on the machine from reading the token is the sandbox profile
 the Manager session is configured with (B39: the Manager follows the configured sandbox
 profile like any session).
+
+A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` holds it and
+`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
+session's capability token, and each launch or relaunch of the session mints a new one (no live
+refresh: the running process's environment is fixed). The token is never part of a session's
+stored launch record, an event, an API answer or a log line. On a real-hosted server the platform
+router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
+middleware, answers `403` `a Manager token may not call the platform routes` to a token that
+carries the claim.
 
 ###### `POST /api/v1/areqs/{key}/reject`
 

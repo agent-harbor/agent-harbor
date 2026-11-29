@@ -93,6 +93,24 @@ def test_vuc_d1_summary_within_talker_context(kind):
 
 
 @pytest.mark.parametrize("kind", KINDS)
+def test_the_bulgarian_summary_leads_with_valid_bulgarian_plain_words(kind):
+    # The Bulgarian cascades' brief item (call_server.summary_for): PLAIN_BG is a
+    # valid plain layer (every option has a meaning, no identifier named), it comes
+    # first, and the English facts follow it unchanged.
+    from tokens import TalkerTokenizer
+
+    assert plain.validate(demo_brief.PLAIN_BG, demo_brief.brief(kind)) == []
+    bg = demo_brief.talker_summary_bg(kind)
+    head, facts = bg.split("\n\n", 1)
+    assert head.startswith(demo_brief.BG_PLAIN_HEADING) and re.search("[а-я]{5}", head)
+    assert not plain.identifiers_in(head) and not re.search("[A-Za-z]{3}", head.split("\n", 1)[1])
+    assert facts == demo_brief.talker_summary(kind).split("\n\n", 1)[1]
+    for option in "ABC":
+        assert f"Вариант {option} означава:" in head
+    assert 0 < TalkerTokenizer().talker_item_tokens(bg) <= 4000
+
+
+@pytest.mark.parametrize("kind", KINDS)
 def test_vuc_d1_brief_holds_no_secret_or_address(kind):
     for text in (demo_brief.markdown(kind), demo_brief.talker_summary(kind), json.dumps(SNAPSHOT)):
         assert not SECRET.search(text)

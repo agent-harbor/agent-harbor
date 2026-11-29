@@ -2939,6 +2939,13 @@
         "null"
       ]
     },
+    "tui-user-shell": {
+      "description": "Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`): the terminal workspace tool's command when `workspace-tools.terminal` is unset; an explicit `workspace-tools.terminal` wins.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "ui": {
       "description": "Minimal UI enum for schema generation",
       "enum": [
@@ -2960,6 +2967,67 @@
       "additionalProperties": false,
       "description": "Minimal VCS activity metrics section for schema generation (mirrors `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
       "properties": {
+        "authors": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.",
+            "properties": {
+              "display-name": {
+                "description": "The author's name for display (`ah vcs-activity authors list`); never exported.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "emails": {
+                "description": "The author's commit email addresses (matched trimmed and without regard to case, after the repository's .mailmap).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "forge-accounts": {
+                "description": "The author's forge accounts: \"github:<numeric id>\", \"gitlab:<numeric id>\" (gitlab.com) or \"gitlab:<host>:<numeric id>\".",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "openpgp-keys": {
+                "description": "The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a 16-hex key id, with or without 0x and spaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "ssh-keys": {
+                "description": "The author's SSH signing keys, as SHA256: fingerprints (what `ssh-keygen -l` prints).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "The authors of the registry's configuration source, by author key (`[vcs-activity-metrics.authors.<key>]`): each with its display name, emails, OpenPGP and SSH signing keys and forge accounts. Configuration wins every conflict with the other sources.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "enabled": {
           "description": "Count every author's commits and lines from the repository state fetcher's mirrors at all, the local `ah vcs-activity` report included (default false).",
           "type": [
@@ -3105,6 +3173,62 @@
         "object",
         "null"
       ]
+    },
+    "workspace-tools": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[workspace-tools]`: the tools the session TUI opens in a task's workspace. Every key is optional; an unset key takes its default.",
+      "properties": {
+        "changes": {
+          "description": "The VCS changes viewer's command template, e.g. `lazygit` (`keys:open-workspace-changes`, leader `g`). Default: none, and the tool is not configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "editor": {
+          "description": "The editor's command template (`keys:open-workspace-editor`, leader `e`). Default: `{editor} .`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "description": "`workspace-tools.placement`.",
+              "oneOf": [
+                {
+                  "description": "A new multiplexer window named after the session and the tool (or a full-screen view with no external multiplexer).",
+                  "enum": [
+                    "new-window"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Beside the session, through the viewer's one split routine.",
+                  "enum": [
+                    "split"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a tool opens: `new-window` (default) or `split` (the viewer's one split routine, `specs/Clickable-Identifiers.md` § Split routine)."
+        },
+        "terminal": {
+          "description": "The terminal's command template (`keys:open-workspace-terminal`, leader `t`). Default: the login shell. `tui-user-shell` is its deprecated alias.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "title": "SchemaRoot",

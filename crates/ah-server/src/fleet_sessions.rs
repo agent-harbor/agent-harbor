@@ -44,6 +44,7 @@ pub fn fleet_session_of(entry: RemoteSessionEntry) -> FleetSession {
         updated_at: entry.updated_at,
         ended_at: entry.ended_at,
         origin_front_end: entry.origin_front_end,
+        host: entry.host,
     }
 }
 
@@ -354,6 +355,7 @@ mod tests {
             ended_at: None,
             executor: Some("exec-a".to_string()),
             origin_front_end: Default::default(),
+            host: None,
         }
     }
 

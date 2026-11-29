@@ -5,6 +5,7 @@ last_updated: 2026-09-23
 ---
 
 <!-- cspell:words ICRNL -->
+<!-- cspell:ignore federeted -->
 
 # Session Lifecycle and the Session Abstraction
 
@@ -301,16 +302,23 @@ Unix milliseconds so question and resume events within one second retain their o
 > OPERATOR DIRECTION (2026-11-26, Note 349): FES-AREQ9 and FES-AREQ10
 > approved; `session_removed` is emitted at server deletion; `manager` is its
 > own `originFrontEnd` value.
+>
+> OPERATOR DIRECTION (2026-11-27, Note 373, relayed by the manager): the
+> local ah daemon is the default AH server of a front-end, and it must be
+> "properly federeted. If it isn't, I would consider this a bug". Fleet
+> sessions, direct sessions, `originFrontEnd` and `session_removed` reach a
+> front-end through the daemon's federated fleet index, not only through the
+> hub.
 
 ### FES-AREQ9: Every session appears live to every front-end, direct sessions included
 
 ✓ Approved (operator, 2026-11-26). A session started through any Agent Harbor surface, direct launches
-(`ah claude`, `ai --ah-lite`) included, appears to every front-end that follows
+(`ah claude`, `ah <agent>` in a tmux pane) included, appears to every front-end that follows
 the server's sessions as soon as the server learns of it, shows its status as
 it changes, and disappears when it is deleted. Why: the operator follows all
 running work from whichever front-end is in front of them; a session that only
 its own terminal knows about is invisible work. Observed: with the WebUI open,
-starting `ai --ah-lite` in a terminal adds the session to the WebUI's list
+starting `ah <agent>` in a tmux pane adds the session to the WebUI's list
 within one registration round trip, without a reload.
 
 ### FES-AREQ10: A session shows the front-end it was started from
@@ -345,7 +353,7 @@ FES-AREQ9.
 
 **The originating front-end.** A session carries `originFrontEnd`, set once when
 the session is created and never changed: `cli` (an `ah` launcher in a
-terminal, including `ah claude`), `ah-lite` (`ai --ah-lite`), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
+terminal, including `ah claude`), `ah-lite` (an `ah` launcher started by a wrapper that sets it, below), `webui`, `tui`, `manager` (a session a Manager agent launched, whatever launcher it used),
 or a front-end id an extension contributes (front-end descriptors, FES-M0). It
 is stored on the session row, returned on every row of `GET /api/v1/sessions`
 and in every `lifecycle` frame of `GET /api/v1/session-lifecycle/events`
@@ -370,8 +378,8 @@ operator's approval):_ how a session learns its origin.
   sessions the Manager host launches `manager`.
 - **The launchers.** An `ah` launcher (`ah <agent>`, `ah session new`, `ah
 task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
-  and sends it with the session's direct registrations. `ai --ah-lite` sets
-  `AH_ORIGIN_FRONT_END=ah-lite`. The launcher takes the variable out of its
+  and sends it with the session's direct registrations. The fleet's tmux launcher sets
+  `AH_ORIGIN_FRONT_END=ah-lite`. The `ah` launcher takes the variable out of its
   agent's environment, so a session the agent starts records `cli`, not the
   front-end that started the agent. The exception is `manager`, which stays:
   the server puts it in the agent environment of a session the Manager host
@@ -381,6 +389,21 @@ task`, `ah exec`) records the value of `AH_ORIGIN_FRONT_END`, else `cli`,
   `ah-background`, in the extension-id form, rather than a new built-in value.
   This is a provisional manager decision (Note 368, 2026-11-26, under
   ACI-AREQ4), awaiting the operator's approval.
+
+**Through the local daemon.** A front-end usually follows the daemon on its
+own machine, which follows its connected servers' sessions in its federated
+index and lists them in its `GET /api/v1/sessions` beside its own. Its
+`GET /api/v1/session-lifecycle/events` carries them too: the daemon records
+each change of its index in its own journal (`session_created` when a session
+first appears, a status change or `session_completed` after, `session_removed`
+when the index drops it and no other catalog name still lists it, the
+difference after a server's sessions are rebuilt from its list), each frame
+with the session's `originFrontEnd` as its server reported it. A session the
+daemon holds itself is announced once, by its own store, even when it comes
+back through a server (a direct session the daemon registered with a hub).
+Relayed sessions are org-level, as the merged list shows them. Serves:
+FES-AREQ9, FES-AREQ10, and the operator direction of 2026-11-27.
+_Proposed by the FES-M2 driver 2026-11-27, awaiting the operator's approval._
 
 **Decisions (operator, 2026-11-26).**
 
