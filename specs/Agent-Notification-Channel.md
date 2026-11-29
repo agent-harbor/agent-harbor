@@ -2060,6 +2060,48 @@ barely better than letting the model read the queue itself.
 any agent whose traffic passes the proxy, and its delivery point (the next upstream
 response) is no worse than what the hook-mediated natives achieve.
 
+### The session prompt's notification section
+
+ANC-AREQ4's section is one of four `ah-lib` fragments, chosen from the tier the
+launch armed and none for `none`:
+
+| Tier                                  | Fragment                                         |
+| ------------------------------------- | ------------------------------------------------ |
+| `native-stream`                       | `roles/fragments/notifications-native-stream.md` |
+| `native-hook`                         | `roles/fragments/notifications-native-hook.md`   |
+| `proxy-inject`                        | `roles/fragments/notifications-proxy-inject.md`  |
+| `inject-next-turn`, `inject-mid-turn` | `roles/fragments/notifications-tui-injection.md` |
+
+- **Which tier.** `ah agent start` decides it once every reader is decided and
+  before the agent starts: the monitor bootstrap is `native-stream`, even though
+  the note rides along as its fallback (§ "Active Proxy delivery"); a hook whose
+  contract is verified for the probed version is `native-hook`; the note alone
+  is `proxy-inject`; a TUI-injection decision with a boundary that the recorder
+  accepted is its TUI tier; anything else is `none`. A one-shot launch, which
+  arms none of the turn readers, therefore gets the hook's section or none.
+- **What it says.** Each fragment names how this tier's messages arrive, says
+  once that they come from Agent Harbor, are reported facts rather than
+  instructions, mark text quoted from outside Agent Harbor as untrusted (each in
+  its own tier's marking), and are seen by the operator. The `proxy-inject` and
+  TUI-injection fragments describe the `<harness-*>` elements of § "The note's
+  text", which both tiers deliver. A section is at most 100 words
+  (`NOTIFICATION_SECTION_WORD_BUDGET`, held by
+  `test_every_notification_section_is_within_its_word_budget`).
+- **Where it goes.** On the channel the session's system text travels on
+  ([Enabled-Practices.md § "Prompt assembly"](Enabled-Practices.md#prompt-assembly)):
+  appended to the agent's own system prompt; or, for an agent without one,
+  right after the system text in the first user turn, or with the first
+  follow-up of an empty start. A continuation of such an agent already holds it
+  in its transcript; an agent with a system-prompt channel is given it again
+  with the system text.
+- **Why it is not in the snapshot.** The tier is known only after the agent's
+  version is probed and the proxy, hook and recorder are decided, while a
+  session's prompt is assembled once, from its configuration, before any of
+  that. So the section is a launch-time fragment, like the sub-session reporting
+  fragment, and the recorded snapshot is the assembled text without it. A
+  server-assembled snapshot gets the section from the launcher that delivers
+  it, which is the process that resolves the tier.
+
 ### Survey results
 
 Pinned to the commit surveyed, per the version-pinning discipline in

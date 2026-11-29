@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator approves SI-AREQ1 to SI-AREQ6 and names the GPU host and its free GPU memory; then SIE1 starts (the evaluation harness and the keyword baseline).
-  :last_updated: 2026-11-24
+  :next_steps: SIE1 is implemented (evaluation set, harness and keyword baseline recorded); SIE2 (chunking, section anchors, mirror deduplication) is next. SIE4 waits for the operator to name the GPU host and its free GPU memory.
+  :last_updated: 2026-11-26
   :current_milestone: SIE1
   :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
   :status: planned
@@ -37,25 +37,28 @@
 
 ** SIE1: Evaluation set and keyword baseline
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] A committed evaluation set of queries with known target sections: natural-language questions, identifiers (=FM-AREQ22=) and exact phrases, drawn from the specs of this repository (SI-AREQ5).
-    - [ ] A test target that runs a configuration against the set and reports recall@5 and recall@10 per query class.
-    - [ ] The keyword-only baseline recorded in =specs/Semantic-Index.md= (SI-AREQ5), and the margin on natural-language queries that later milestones must exceed.
+    - [x] A committed evaluation set of queries with known target sections: natural-language questions, identifiers (=FM-AREQ22=) and exact phrases, drawn from the specs of this repository (SI-AREQ5).
+    - [x] A test target that runs a configuration against the set and reports recall@5 and recall@10 per query class.
+    - [x] The keyword-only baseline recorded in =specs/Semantic-Index.md= (SI-AREQ5), and the margin on natural-language queries that later milestones must exceed.
 
 *** Verification
     - test_name: sie1_evaluation_reports_recall_per_query_class
       description: Runs the evaluation against a fixture corpus with known answers and checks the reported recall per class.
-      status: pending
+      status: passing
     - test_name: sie1_keyword_baseline_is_recorded
       description: The baseline recorded in the spec equals a fresh keyword-only run on the same commit.
-      status: pending
+      status: passing
 
 *** Key Source Files
+    - crates/ah-semantic-index/src/evaluation.rs
+    - crates/ah-semantic-index/eval/queries.json
+    - crates/ah-semantic-index/tests/sie1_evaluation.rs
     - crates/ah-semantic-index/src/sqlite_backend.rs
 
 ** SIE2: Chunking, section anchors and mirror deduplication
