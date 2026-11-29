@@ -60,8 +60,11 @@ use ah_local_db::{
 use ah_repository_fetcher::{GitFailure, GitFailureKind, MirrorReader, RepositoryFetcher};
 use tracing::{debug, warn};
 
-use crate::count::{AuthorPolicy, CommitFacts, CountedRemote, count, counted_date};
+use crate::count::{
+    AuthorPolicy, CommitFacts, CountedRemote, UnresolvedAuthor, count, counted_date,
+};
 use crate::file_types::{FILE_TYPE_MAP_VERSION, PathAttributes, file_type};
+use crate::forge::ForgeImportSettings;
 use crate::hunks::parse_patch;
 use crate::identity::{FeatureKind, SigningKey, signature_headers, signing_key_of_signature};
 use crate::mailmap::Mailmap;
@@ -119,6 +122,8 @@ pub struct EngineSettings {
     /// The `authors` tables: the registry's configuration source (default
     /// none).
     pub authors: Vec<ConfiguredAuthor>,
+    /// The forge import's keys (VAM-M4; default off).
+    pub forge_import: ForgeImportSettings,
 }
 
 /// The default `max-series` (spec § "Cardinality").
@@ -142,6 +147,7 @@ impl Default for EngineSettings {
             include_authors: vec!["*".to_string()],
             exclude_authors: Vec::new(),
             authors: Vec::new(),
+            forge_import: ForgeImportSettings::default(),
         }
     }
 }
@@ -192,6 +198,7 @@ impl EngineSettings {
             include_authors: settings.include_authors.clone().unwrap_or(self.include_authors),
             exclude_authors: settings.exclude_authors.clone().unwrap_or(self.exclude_authors),
             authors: settings.authors.clone().unwrap_or(self.authors),
+            forge_import: self.forge_import.with_config(settings),
         }
     }
 
@@ -238,6 +245,8 @@ struct EngineState {
     walks: HashMap<RemoteKey, Walk>,
     /// Every remote of the model the last pass considered, counted or not.
     considered: HashSet<RemoteKey>,
+    /// The authors the last pass could not resolve (for the forge import).
+    unresolved: Vec<UnresolvedAuthor>,
 }
 
 /// The counting engine (module documentation).
@@ -400,6 +409,12 @@ impl Engine {
             },
             None => reader,
         })
+    }
+
+    /// The authors the last pass could not resolve, each with a sample
+    /// commit: what the forge import asks about.
+    pub async fn unresolved(&self) -> Vec<UnresolvedAuthor> {
+        self.state.lock().await.unresolved.clone()
     }
 
     /// The author registry as a pass builds it (module documentation, step
@@ -635,6 +650,7 @@ impl Engine {
         report.pending.insert("backlog".into(), backlog as u64);
         report.pending.insert("blob_unavailable".into(), unavailable);
         report.skipped.insert("future_date".into(), future.len() as u64);
+        state.unresolved = counts.unresolved.values().cloned().collect();
         report.remotes = statuses;
         cache.store_report(now_signed, &serde_json::to_value(&report)?).await?;
         Ok(report)

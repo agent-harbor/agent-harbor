@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: VAM-M3 completed 2026-11-27 (author registry from local features: configuration, self and CLI sources, signatures parsed not verified, conflicts counted; spec amendments pending operator review). VAM-M2 completed 2026-11-27 (OTLP export, series bound, author label keys, Grafana dashboard and recording rules; spec amendments pending operator review). VAM-M1 completed 2026-11-26 (local counting, ah vcs-activity; spec amendments pending operator review). VAM-M0 completed 2026-11-26: the spec (landed on agents 2026-11-24 via c16923cb2d) was approved 2026-11-26 by operator, relayed by fm-mgr, every recommendation of Q1 to Q12 accepted. Next VAM-M4 (forge import), VAM-M5 (Prometheus scrape, after FOBS-M8).
   :last_updated: 2026-11-27
-  :current_milestone: VAM-M4
+  :current_milestone: VAM-M5
   :executive_summary: Approved 2026-11-26; VAM-M1 (local counting), VAM-M2 (OTLP export, Grafana recipes) and VAM-M3 (author registry from local features) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
   :END:
 
@@ -333,7 +333,7 @@
 
 ** VAM-M4: Forge import of author features
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VAM-M3
    :complexity: medium
    :END:
@@ -343,14 +343,54 @@
    Q4 (verification) is decided with this milestone, as its accepted
    recommendation says.
 
+   Completed 2026-11-29 under the operator's A4 rule (targeted runs, revert
+   probes and clippy; the full suite runs at the =agents= to =dev=
+   promotion). Q4 itself is not decided: VAM-M4 matches imported keys as
+   parsed claims, and whether to verify signatures is left to the operator,
+   because verifying needs a new program or library (Spec Changes item 9).
+   The runs were memory-capped =systemd-run --user= units under
+   =env -u LD_PRELOAD= and =CARGO_INCREMENTAL=0=. Some ran on
+   high-mem-server under its host lock; the rest ran on nixos-ci-bare-003,
+   after fm-mgr moved them back on 2026-11-29. No request went to a real
+   forge.
+
 *** Deliverables
-    - [ ] GitHub and GitLab import of commit-author accounts, public signing keys and the user's own verified emails, daily and on unknown emails, bounded per run and by rate-limit headers, behind =forge-import = true=.
+    - [X] GitHub and GitLab import of commit-author accounts, public signing keys and the user's own verified emails, daily and on unknown emails, bounded per run and by rate-limit headers, behind =forge-import = true=. Done: =ah_vcs_activity::forge= (=ForgeImporter=), run by the consumer after each pass; =vcs_forge_lookups= (migration =20261127000200_vcs_activity_forge_import=); the token references and the eight keys in =ah-config-types=.
 
 *** Verification
     - test_name: vam_forge_import_adds_login_and_keys
       file: crates/ah-vcs-activity/tests/forge_import.rs
       description: Against a local server replaying recorded API responses (the justified fake: offline, no live account), an unknown email gains its account and keys; rate-limit headers stop the run.
-      status: pending
+      status: passing 2026-11-29 (369439fdae; =just test-rust-package-focused ah-vcs-activity=)
+    - test_name: vam_forge_import_reads_gitlab_and_stops_at_its_rate_limit_headers
+      file: crates/ah-vcs-activity/tests/forge_import.rs
+      description: Added in VAM-M4. GitLab's public-email user search, armored GPG keys (primary and subkey fingerprints) and signing-capable SSH keys; RateLimit-Remaining 0 stops the run, nothing is sent before RateLimit-Reset, and the rest is asked after it.
+      status: passing 2026-11-29 (369439fdae; =just test-rust-package-focused ah-vcs-activity=)
+    - test_name: vam_forge_import_store_on_both_backends
+      file: crates/ah-local-db/tests/vcs_activity.rs
+      description: Added in VAM-M4. declare_forge_author and link_forge never replace another source's row, a forge row moves with the forge, and the lookups round-trip with their kind and outcome checked, on SQLite and PostgreSQL.
+      status: passing 2026-11-29 (369439fdae; =just test-rust-package-focused ah-local-db -E 'binary(vcs_activity) | binary(migration_policy)'=)
+    - test_name: revert probes, lint and regressions
+      file: (no file)
+      description: Each guard was broken, its test seen red, and the file restored exactly (git diff hash and file hash equal before and after). The probes: off by default; remaining 0 ignored; a rate-limited 403 ignored; the reset time not honoured; the request budget ignored; the token sent to a keys endpoint; the self import ignoring the account's owner; can_sign ignored; GitLab auth-only keys kept; a not-found email not remembered (each -> forge_import); link_forge overriding a CLI row (-> vam_forge_import_store_on_both_backends); a multi-tenant server accepting forge-import (-> vcs_activity_consumer); a token key not TrustedScopesOnly (-> vcs_activity_metrics); a higher layer not replacing a token-reference pair whole (-> its unit test). Lint: =cargo clippy --workspace --all-targets -- -D warnings= clean; the commit's pre-commit hooks passed, with rustfmt, cargo-sort and prettier formatting applied. Also passing: ah-vcs-activity (39), ah-config-types (410), ah-local-db vcs_activity and migration_policy (9), ah-migrate (7), ah-rest-server vcs_activity_consumer, vcs_activity_export and badge_periodic_merge_detection (15), and ah-cli vcs_activity_authors (1). The tests were written with the code in one pass, so each was seen red by its revert probe rather than before the implementation existed.
+      status: passing 2026-11-29 (369439fdae)
+
+*** Spec Changes
+    - spec: specs/VCS-Activity-Metrics.md
+      sections: Status; Implementation Status; Forge import (VAM-M4); Configuration; Implementation; Key Integration Tests
+      summary: As implemented in VAM-M4 (amended in VAM-M4, approval pending operator review). (1) The forges are github.com and gitlab.com by the canonical form's host; a self-hosted GitLab account and GitHub Enterprise are not imported; each forge's API base URL is a host key (https, or http to a loopback host). (2) GitLab's commit response names no account, so an unknown gitlab.com email is looked up with GET /users?search=<email> (public email, exactly one match); GitHub's is the author of the email's sample commit; no GraphQL; a no-reply address needs no request. (3) The user's own verified emails (GitHub verified, GitLab confirmed_at), with GET /user, only with a token, go to the author owning the account or an email, else self. (4) Keys of every known account of the forge, whatever its source; GitHub key ids of keys and subkeys that can sign and are not revoked (the login read with GET /user/{id} when none is recorded), GitLab fingerprints of the armored block's primary key and subkeys (SHA-1 for v4, SHA-256 for v6), SSH keys by fingerprint, GitLab auth-only keys skipped, one page of 100, imported keys never removed. (5) An unowned account becomes a forge author keyed by its login; a write never replaces another source's row nor writes a feature a higher source owns. (6) A run follows each pass and asks what is due: self and keys daily, an unknown email when first found and after 30 days if not found, the most active first; a run that stored calls for another pass; lookups kept in vcs_forge_lookups (migration 20261127000200, unserved posture). (7) forge-import-max-requests (default 100, 1 to 5000) per forge per run; remaining 0, a 429 or a 403 with a rate-limit header stops the forge's run until its reset (else Retry-After, else 60 s, at most a day; kept in memory); a transport error, 5xx, 401 or unparsable answer stops it too; 10 s timeout, 4 MiB answers, no redirects. (8) The token reference: forge-import-<forge>-token-env or -token-file, read at each run; unreadable stops the forge's run rather than running unauthenticated; keys requests never carry the token, self requests always do, commit and user lookups when one is configured; sensitive header only (Authorization Bearer, PRIVATE-TOKEN); no log carries a token, URL, email or login. (9) Q4: no verification in VAM-M4; whether to verify is left to the operator (it needs a new program or library). (10) The fixtures are hand-written from the public API documentation, not recorded. (11) A multi-tenant server refuses forge-import = true.
+      commits: 369439fdae
+      approval: pending; awaits the operator's review
+    - spec: specs/Configuration.md, specs/configuration-keys-inventory.md
+      sections: "[vcs-activity-metrics] Section"; §6i
+      summary: The VAM-M4 keys (forge-import, forge-import-max-requests, forge-import-github-api-url, forge-import-github-token-env, forge-import-github-token-file and the three gitlab ones), all TrustedScopesOnly and host files only; the token by reference only, one of the pair, the pair replaced whole by a higher layer; an inline token key refused as unknown; a multi-tenant server refuses forge-import = true.
+      commits: 369439fdae
+      approval: pending; awaits the operator's review
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: the table registry
+      summary: A row for vcs_forge_lookups, class U (unserved).
+      commits: 369439fdae
+      approval: pending; awaits the operator's review
 
 ** VAM-M5: Prometheus scrape through the FOBS-M8 surface
    :PROPERTIES:

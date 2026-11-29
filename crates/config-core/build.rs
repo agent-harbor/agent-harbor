@@ -1128,6 +1128,35 @@ mod schema {
         /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
         /// wins every conflict with the other sources.
         pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+        /// Ask GitHub and GitLab for the accounts and public signing keys of the
+        /// authors counted and for the user's own verified emails, once a day
+        /// and when a pass finds an unknown email (default false). The one part
+        /// of VCS activity metrics that calls a network API; it takes effect
+        /// only with enabled = true.
+        pub forge_import: Option<bool>,
+        /// The most requests one import run sends each forge, 1 to 5000 (default
+        /// 100); a forge's rate-limit headers stop a run sooner.
+        #[schemars(range(min = 1, max = 5000))]
+        pub forge_import_max_requests: Option<u32>,
+        /// The GitHub REST API base URL (default https://api.github.com); https,
+        /// or http to a loopback host only.
+        pub forge_import_github_api_url: Option<String>,
+        /// The environment variable holding the GitHub import's token (a
+        /// reference, never the token); without one the import is
+        /// unauthenticated and skips the user's own emails.
+        pub forge_import_github_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitHub
+        /// import's token.
+        pub forge_import_github_token_file: Option<String>,
+        /// The GitLab REST API base URL (default https://gitlab.com/api/v4);
+        /// https, or http to a loopback host only.
+        pub forge_import_gitlab_api_url: Option<String>,
+        /// The environment variable holding the GitLab import's token (a
+        /// reference, never the token).
+        pub forge_import_gitlab_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitLab
+        /// import's token.
+        pub forge_import_gitlab_token_file: Option<String>,
     }
 
     /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.

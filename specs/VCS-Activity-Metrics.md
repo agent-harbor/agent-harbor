@@ -14,8 +14,8 @@ last_updated: 2026-11-27
 > `[status:approved]`. ◐ VAM-M1 (the counting engine, deduplication, file
 > types and the local `ah vcs-activity` report), VAM-M2 (OTLP export, the
 > series bound, the author label keys, the Grafana dashboard and recording
-> rules) and VAM-M3 (the author registry from local features) are
-> implemented; the forge import and the Prometheus scrape are planned. The
+> rules), VAM-M3 (the author registry from local features) and VAM-M4 (the
+> forge import) are implemented; the Prometheus scrape is planned. The
 > operator's answers of 2026-11-24 to four design questions are recorded in
 > [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator").
 >
@@ -65,7 +65,7 @@ message-digest deduplication reused here),
 | Counting engine, deduplication, file types, `ah vcs-activity`   | ✓      | VAM-M1    |
 | OTLP export, Grafana dashboard and recording rules              | ✓      | VAM-M2    |
 | Author registry from local features (email, signing keys, etc.) | ✓      | VAM-M3    |
-| Forge import of author features                                 | ☐      | VAM-M4    |
+| Forge import of author features                                 | ✓      | VAM-M4    |
 | Prometheus scrape through the FOBS-M8 surface                   | ☐      | VAM-M5    |
 
 <a id="decisions"></a>
@@ -684,6 +684,89 @@ registry ([Q8](#q8)). Imported features
 are source `forge`, the lowest precedence: they never override what the user
 configured.
 
+As implemented (amended in VAM-M4, approval pending operator review):
+
+- **Which forges.** github.com and gitlab.com, chosen by the host of the
+  repository's canonical form. A GitLab account of another host
+  (`gitlab:<host>:<id>`) and GitHub Enterprise are not imported in this
+  version. Each forge's API base URL is a host key
+  (`forge-import-github-api-url`, `forge-import-gitlab-api-url`), for a proxy
+  and so the tests reach a local stand-in; it takes `https://`, or `http://`
+  to a loopback host only.
+- **GitLab commit authors.** GitLab's commit response
+  (`GET /projects/:id/repository/commits/:sha`) carries `author_name` and
+  `author_email` but no account, so it cannot name one. An unknown email on
+  gitlab.com is looked up with `GET /users?search=<email>`
+  (<https://docs.gitlab.com/api/users/#list-users>), which matches a user's
+  public email, and an account is taken only when exactly one user is
+  returned. GitHub's commit author is the `author` of
+  `GET /repos/{owner}/{repo}/commits/{sha}` for the email's sample commit,
+  which is the first counted commit seen with it. The GraphQL form is not
+  used. A no-reply address names its account with no request at all.
+- **The user's own verified emails** are those GitHub's `GET /user/emails`
+  marks `verified` and those GitLab's `GET /user/emails` gives a
+  `confirmed_at`. They are asked only with a token, with the token's account
+  (`GET /user`). They go to the author that already owns that account or one
+  of the emails (a configured `forge-accounts` entry, say), and otherwise to
+  `self`.
+- **Keys.** The import reads the keys of every account of the forge that the
+  registry knows, whatever source named it. GitHub is read with
+  `GET /users/{login}/gpg_keys` and `/ssh_signing_keys`. When no source
+  recorded the login, it is read first with `GET /user/{id}`
+  (<https://docs.github.com/en/rest/users/users#get-a-user-using-their-id>).
+  GitLab is read with `GET /users/:id/gpg_keys` and `GET /users/:id/keys`.
+  From GitHub, the OpenPGP features are the `key_id`s of the keys and
+  subkeys that can sign and are not revoked. From GitLab, they are the
+  fingerprints of each armored block's primary key and subkeys (v4 by
+  SHA-1, v6 by SHA-256, RFC 9580 § 5.5.4), since GitLab lists only the block.
+  SSH keys are recorded by fingerprint. A GitLab key whose `usage_type` is
+  `auth` is skipped. One page of 100 is read. The import never removes a key
+  it stored: a commit signed before a key was removed is still its owner's.
+- **Authors.** An account no source owns becomes an author of source
+  `forge`, its key derived from the login as `add` derives one from an email
+  (§ "Label value"). An account a source already owns keeps its author. The
+  email, the account (its `display` the login) and the keys are linked to
+  that author. A feature a higher source assigns is not written. A row
+  another source stored is never replaced (one `INSERT … ON CONFLICT … WHERE
+source = 'forge'`), so a CLI link made meanwhile stands.
+- **When.** Each pass is followed by an import run, which asks only what is
+  due. The self lookup and each account's keys are asked once a day. An
+  unknown email is asked when a pass first finds it, and again after 30 days
+  if the forge named no account. The most active emails are asked first. A run
+  that stored a feature calls for another pass. What was asked and when is
+  kept in `vcs_forge_lookups` (migration `20261127000200`, the unserved
+  hosted posture), so the cadence survives a daemon restart. A request that
+  was not answered is not recorded.
+- **Bounds and stops.** `forge-import-max-requests` (default 100, at most 5000) bounds the requests of one run, per forge. A run of a forge stops in
+  four cases: when a response reports no requests remaining
+  (`x-ratelimit-remaining: 0` on GitHub, `RateLimit-Remaining: 0` on GitLab),
+  on a 429, and on a 403 carrying either that header or `Retry-After`. Nothing
+  is then sent to that forge before its reset time (`x-ratelimit-reset`,
+  `RateLimit-Reset`, else `Retry-After`, else 60 s, at most a day). The rest
+  time is kept in memory, so after a restart one request learns it again. A
+  transport error, a 5xx, a refused token (401) or an unparsable answer also
+  stops the forge's run. Requests time out after 10 s, answers are read up to
+  4 MiB, and redirects are not followed.
+- **The token** (Q5). It is named by `forge-import-<forge>-token-env` or
+  `-token-file` (one of the two; see
+  [Configuration.md](Configuration.md) § "`[vcs-activity-metrics]` Section").
+  It is read at each run, so a rotated token takes effect at the next one. A
+  token that cannot be read stops the forge's run instead of running it
+  unauthenticated, which would record a private repository's authors as
+  unknown. "Unauthenticated where the API allows" means three things. The
+  keys requests never carry the token. The self requests always do. The
+  commit and user lookups carry it when one is configured, since the
+  repository may be private. The token travels only in a header marked
+  sensitive: GitHub's `Authorization: Bearer`, GitLab's `PRIVATE-TOKEN`. It
+  appears in no log or error, and neither do a URL, an email or a login.
+- **Verification** ([Q4](#q4)): not in VAM-M4. The imported keys are matched
+  exactly as configured ones are (OpenPGP by key id, SSH by fingerprint), and
+  a signature stays a parsed claim. Whether to verify signatures against the
+  imported keys is left to the operator. Verifying would need a new program
+  or library, which widens this milestone.
+- **Where.** The import runs in the VCS activity consumer, so a multi-tenant
+  server never runs it. Such a server also refuses `forge-import = true`.
+
 <a id="series"></a>
 
 ## Series
@@ -1072,12 +1155,30 @@ read from host files only. The author's fields are `display-name`, `emails`,
 `openpgp-keys`, `ssh-keys` and `forge-accounts`, all optional; an unknown field
 is refused, and so are a malformed value, an invalid author key and a feature
 two configured authors both name. `forge-import` is still refused until
-VAM-M4. The table row the VAM-M0 text gave for the tables, below the
-paragraphs, is:
+VAM-M4. As implemented in VAM-M4 (amended in VAM-M4, approval pending
+operator review), the section also reads `forge-import` and these keys, every
+one `TrustedScopesOnly`. `forge-import-max-requests` takes 1 to 5000.
+`forge-import-github-api-url` and `forge-import-gitlab-api-url` are checked
+as § "Forge import" says. `forge-import-<forge>-token-env` and
+`-token-file` take a variable name or an absolute (or `~/`) path, not both,
+and a higher layer's pair replaces a lower layer's pair whole. The table row
+the VAM-M0 text gave for the tables, below the paragraphs, is:
 
 | Key                                  | Type                                                                          | Default | Purpose                           |
 | ------------------------------------ | ----------------------------------------------------------------------------- | ------- | --------------------------------- |
 | `vcs-activity-metrics.authors.<key>` | table: `display-name`, `emails`, `openpgp-keys`, `ssh-keys`, `forge-accounts` | none    | Authors declared in configuration |
+
+The VAM-M4 keys (added in VAM-M4, approval pending operator review):
+
+| Key                                                   | Type                      | Default                     | Purpose                                  |
+| ----------------------------------------------------- | ------------------------- | --------------------------- | ---------------------------------------- |
+| `vcs-activity-metrics.forge-import-max-requests`      | integer 1 to 5000         | `100`                       | Requests one import run sends each forge |
+| `vcs-activity-metrics.forge-import-github-api-url`    | URL                       | `https://api.github.com`    | GitHub's API base URL                    |
+| `vcs-activity-metrics.forge-import-github-token-env`  | environment variable name | none                        | The variable holding the GitHub token    |
+| `vcs-activity-metrics.forge-import-github-token-file` | absolute or `~/` path     | none                        | The file holding the GitHub token        |
+| `vcs-activity-metrics.forge-import-gitlab-api-url`    | URL                       | `https://gitlab.com/api/v4` | GitLab's API base URL                    |
+| `vcs-activity-metrics.forge-import-gitlab-token-env`  | environment variable name | none                        | The variable holding the GitLab token    |
+| `vcs-activity-metrics.forge-import-gitlab-token-file` | absolute or `~/` path     | none                        | The file holding the GitLab token        |
 
 ```toml
 [vcs-activity-metrics]
@@ -1280,14 +1381,18 @@ as the record of what was weighed.
 
 ## Implementation
 
-◐ VAM-M1, VAM-M2 and VAM-M3 implemented in this layout; the rest is planned:
+◐ VAM-M1 to VAM-M4 implemented in this layout; the rest is planned:
 
 - `crates/ah-vcs-activity`: the counting engine (walk, families, changes,
   representatives, windows), the hunk parser, the file-type map, the
   signature and `.mailmap` parsers, the registry resolution, the instruments.
   As implemented (amended in VAM-M3, approval pending operator review): `identity` holds the
   signature and no-reply parsers, `registry` the sources and the resolution,
-  and `authors` the CLI source's operations, which `ah-cli` calls.
+  and `authors` the CLI source's operations, which `ah-cli` calls. As
+  implemented (amended in VAM-M4, approval pending operator review): `forge`
+  is the forge import (`ForgeImporter`, reqwest), which the consumer in
+  `ah-rest-server` runs after each pass, and `identity` also fingerprints an
+  armored OpenPGP public key block.
 - `ah-domain-types`: `fold_message_duplicates` generalized over a trait
   (VAM-M1); `BadgeWindow` reused as is.
 - `ah-repository-fetcher`: `check-attr` added to `MirrorReader`'s read-only
@@ -1305,7 +1410,7 @@ as the record of what was weighed.
 
 ## Key Integration Tests
 
-◐ The VAM-M1, VAM-M2 and VAM-M3 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
+◐ The VAM-M1 to VAM-M4 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
 (`file://` and plain paths, with `insteadOf` where a test needs a canonical
 form), a real fetcher round, and no network, as the fetcher's own tests do
 ([Repository-State-Fetcher.md § Key Integration Tests](Repository-State-Fetcher.md#key-integration-tests)).
@@ -1316,6 +1421,11 @@ receive with the in-process collector `ah-otel`'s own tests use
 forge tests (VAM-M4) need a stand-in for the GitHub and GitLab APIs, a local
 HTTP server replaying recorded responses; this is the one justified fake,
 because the tests must run offline and must not depend on a live account.
+As implemented (amended in VAM-M4, approval pending operator review): the
+responses are not recorded from a live API. They are written by hand from
+the public API documentation, which each fixture's header cites
+(`crates/ah-vcs-activity/tests/fixtures/forge/`), so no test ever contacts a
+forge.
 
 | Test                                                                   | Milestone | What it checks                                                                                                                                                                                         |
 | ---------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1337,6 +1447,7 @@ because the tests must run offline and must not depend on a live account.
 | `vam_authors_cli_manages_the_registry_below_the_host_configuration`    | VAM-M3    | Added in VAM-M3: `ah vcs-activity authors add, link, unlink, list and conflicts` through the `ah` binary over a private home.                                                                          |
 | `vam_authors_are_read_from_host_files_only`                            | VAM-M3    | Added in VAM-M3: no repository, workspace, database, environment or command-line layer adds an author or claims a feature.                                                                             |
 | `vam_forge_import_adds_login_and_keys`                                 | VAM-M4    | Against the recorded-response server: an unknown email gains its account and keys; rate-limit headers stop the run.                                                                                    |
+| `vam_forge_import_reads_gitlab_and_stops_at_its_rate_limit_headers`    | VAM-M4    | Added in VAM-M4: a GitLab public-email search, armored GPG keys and signing-capable SSH keys; `RateLimit-Remaining: 0` stops the run until `RateLimit-Reset`.                                          |
 | `vam_same_value_through_every_surface`                                 | VAM-M5    | One value through OTLP, `ah daemon metrics` and the Prometheus listener.                                                                                                                               |
 
 ## Cross-references
