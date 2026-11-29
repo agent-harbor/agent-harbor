@@ -380,12 +380,19 @@ release. The decision is still recorded on every conclusion
 `in_band` conclusion would publish nothing, like the ladder's.
 
 **What feeds them.** The commands come from the command-trace shim, which
-reports every command the agent spawns. Everything else comes from the
-agent's **own native session file**, which the recorder already watches
-(`AgentActivityReader`): its tool calls, the files its read-tool calls
-returned, and the human's turns. That is the only place they are visible — a
-tool call that reads a file starts no process, and a human typing is not a
-process event at all. The nine agents with a recorder session watcher (Claude
+reports every command the agent spawns it can see. Everything else comes
+from the agent's **own native session file**, which the recorder already
+watches (`AgentActivityReader`): its tool calls, the files its read-tool
+calls returned, the commands its command tool calls ran, and the human's
+turns. That is the only place most of them are visible — a tool call that
+reads a file starts no process, and a human typing is not a process event at
+all. A command tool call is also a command run for the thinking-stall
+detector, so a session that runs a command a minute and writes nothing is
+not told it ran none when the shim cannot see its commands — Claude Code on
+macOS, whose hardened-runtime binary never loads the shim
+([Agent-Anti-Halting.md § "How it is wired, and what "meaningful progress"
+means here"](Agent-Anti-Halting.md#how-it-is-wired-and-what-meaningful-progress-means-here));
+the loop detector counts the shim's reports alone. The nine agents with a recorder session watcher (Claude
 Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI,
 AntiGravity — ACP sessions among them, because the watcher reads the agent's
 file whatever transport drives it) are covered in full; for any other agent

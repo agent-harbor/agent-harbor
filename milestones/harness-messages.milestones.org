@@ -4,8 +4,8 @@
 :status: active
 :manager: @harness-mgr
 :last_updated: 2026-11-29
-:current_milestone: HMSG5
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a). Next HMSG5 (commands count as progress), then HMSG6 and the HMSG8 plan.
+:current_milestone: HMSG6
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a). HMSG5 (commands count as progress) is implemented and awaits review and landing. Next HMSG6 (Claude Code 2.1.322 uses the monitor), then the HMSG8 plan.
 :END:
 
 * Introduction
@@ -316,12 +316,12 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG5: Commands count as progress
 :PROPERTIES:
-:status: planned
+:status: completed
 :executor: harness-messages
 :depends_on: HMSG2
 :END:
 *** Deliverables
-- [ ] Fix =issues/2026-11-27-thinking-stall-fires-while-the-agent-runs-a-command-every-minute.org=: RED test with a session that runs a command each minute and writes no file, no =thinking.stall=; a session that runs nothing still gets one; issue closed.
+- [x] Fix =issues/2026-11-27-thinking-stall-fires-while-the-agent-runs-a-command-every-minute.org=: RED test with a session that runs a command each minute and writes no file, no =thinking.stall=; a session that runs nothing still gets one; issue closed (its file deleted, per =ah-lib/guides/Recording-Issues.md=: fixed by HMSG5, regression test =test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall=).
 *** Verification
 :PROPERTIES:
 :verification:
@@ -329,6 +329,47 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
   description: the RED test fails on the unfixed code with a =thinking.stall= for a session that runs a command each minute, and passes after the fix; a session that runs nothing still gets one
   evidence: test names, their RED and GREEN output, landing sha
 :END:
+- test_name: test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall
+  file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (unit tests)
+  description: the real =LiveCommands= task with a real =AntiHaltingChannel= over a real SQLite =NotificationStore=, fed as the recorder feeds it: Claude Code =Bash= =ToolUse=/=ToolResult= entries through the production =AgentActivityReader=, then a sampling tick, every =STEP= (100 ms) for 25 steps against a 1 s =stall_timeout= and 500 ms =warning_timeout= (the 10 min / 5 min defaults scaled). The commands are the observed session's kind (ssh attempts, one retried twice in a row, an sshd probe, a terminal's screen read), three results in four errors, and no shim report, as on macOS where the shim never loads into Claude Code. No =thinking.stall= may be published
+  status: passing 2026-11-29
+  falsifying_mutation: on the unfixed code (=origin/agents= =0949f7841e4c= with the test only) it fails with the observed warning, "a session that ran a command every 100ms for 2.5s (stall timeout 1s) was told it made no progress", the queue holding one =thinking.stall=, summary "the agent in session ses_hmsg5_commands has made no meaningful progress for 1s: model turns without any workspace change (analysis_paralysis) — no file written, no output produced and no new command run in that time" (exit 100)
+- test_name: test_a_session_that_runs_nothing_still_gets_a_thinking_stall
+  file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (unit tests)
+  description: the same session and pace, with =Glob= tool calls that run no command and read no file: exactly one =thinking.stall=, classified =analysis_paralysis=
+  status: passing 2026-11-29 (it passed on the unfixed code as well, as the control should)
+- test_name: test_a_session_that_reruns_one_command_still_gets_a_thinking_stall
+  file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (unit tests)
+  description: the same session and pace, every =Bash= call rerunning one command: exactly one =thinking.stall=, because running the same command again is not progress (the per-source repeat check in =LiveCommands=, which the monitor's count relies on)
+  status: passing 2026-11-29
+  falsifying_mutation: counting every command tool call as new (no =last_command_call= check), no =thinking.stall= is published and the test fails, "a session that reruns one command is told it made no progress, once: []" (exit 100)
+- test_name: the_command_tool_spellings_are_the_ones_the_watchers_emit
+  file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (unit tests)
+  description: each watched agent's command tool (=Bash=, =bash=, =exec_command=, =shell=, =shell_command=, =run_shell_command=, =developer__shell=, =run_command=) is a tool call and a =CommandRun= with its command string; =Read=, =Edit=, =Glob= and a command tool call naming no command are a tool call only
+  status: passing 2026-11-29
+- test_name: test_meaningful_change_commands_run
+  file: crates/ah-stall-detector/src/state.rs (unit tests)
+  description: a grown =commands_run= count is progress, an unchanged one is not
+  status: passing 2026-11-29
+*** Spec Changes
+- spec: specs/Agent-Anti-Halting.md
+  sections: Agent Thinking Stall Detector → How it is wired, and what "meaningful progress" means here
+  summary: A new command run is seen by either of two sources, the command-trace shim's report or the agent's own command tool call in its session file (=AgentActivity::CommandRun=); each source decides "the same command" against its own previous run, and the counter is the runs either saw as new. The session file is what makes it hold where the shim cannot see the commands (Claude Code on macOS, hardened runtime). A command tool call is still a model turn; the loop detector counts the shim's reports alone. A human's new instruction re-baselines at the counters as they stand. The section was silent on commands the shim cannot see and on the re-baseline; design text, no areq names this behaviour and none is changed.
+  commits: (this commit)
+- spec: specs/Agent-Notification-Channel.md
+  sections: The two behavioural detectors (M12) → What feeds them
+  summary: The session file also supplies the commands the agent's command tool calls ran, and a command tool call is a command run for the thinking-stall detector, so a session running a command a minute is not told it ran none when the shim cannot see its commands; the loop detector counts the shim's reports alone. Design text; no areq's wording changed.
+  commits: (this commit)
+*** Implementation Details
+- Root cause: the thinking-stall detector's "a new command was run" came from the command-trace shim alone (=LiveCommands::start_monitoring= set =last_command=, =live_anti_halting.rs:1597= on =origin/agents=, read at =:1970= into =update_workspace_progress=), while each of the agent's own tool calls was counted as a model turn without a change (=AgentActivityReader::observe=, =:2872=, =vec![AgentActivity::ToolCall]= for every =ToolUse=, Bash included; =:2301= =record_api_call=). On the observed host the shim never reaches Claude Code: its macOS binary is signed with the hardened runtime and without =com.apple.security.cs.allow-dyld-environment-variables=, so dyld drops =DYLD_INSERT_LIBRARIES= (=lsof= on m1-mini: the shim mapped into =ah= and =llm-api-proxy=, not into =claude=). Eighteen Bash calls in ten minutes were therefore eighteen turns and no command: =analysis_paralysis= after =stall_timeout=, exactly the observed summary. The tracing gap itself is recorded as =issues/2026-11-29-the-command-trace-shim-never-loads-into-claude-code-on-macos.org=.
+- Fix: =AgentActivityReader= reports a command tool call as =AgentActivity::CommandRun(<command>)= after its =ToolCall= (=command_run=, the watched agents' spellings and their command arguments). =LiveCommands= counts =new_commands=: a shim command that differs from the shim's last one, or a command call that differs from the last command call, each source compared with itself because the two spell one run differently. =AntiHaltingMonitor::update_workspace_progress= takes that count instead of the last command's text, and =WorkspaceState= gains =commands_run= (growth is progress; =#[serde(default)]= on the snapshot). The loop detector is unchanged: it still counts the shim's reports only. A user turn now re-baselines at the session's current counters after =reset_stall_baseline=; without it the next tick took the session's cumulative count for progress and cleared the reads since the instruction, which =test_loop_and_stall_detectors_publish_interventions_in_live_session= caught (no =research_loop= was published).
+- RED run (=just test-rust-package-focused ah-agents -E 'binary_id(=ah-agents) & test(/thinking_stall/)'=, unfixed code): 2 run, 1 passed (the control), 1 failed with the line above, exit 100. GREEN: =just test-rust-package-focused ah-agents -E 'binary_id(=ah-agents) & test(/thinking_stall|command_tool_spellings|agent_activity_is|loop_and_stall|read_tool_spellings/)'=, 7 passed, exit 0 (with the rerun test added in review). Without the user-turn re-baseline, =test_loop_and_stall_detectors_publish_interventions_in_live_session= fails ("the stall is published once"), reproduced in review.
+- Regressions: =just test-rust-package-focused ah-stall-detector= (whole package): 54 passed, exit 0. =ah-command-trace-server= library (=binary_id(=ah-command-trace-server)=): 121 of 123 passed with the focused recipe; the two failures (=test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process=, =test_a_progressing_command_gets_its_deadline_extended=) named fixture binaries the focused recipe does not pre-build, and both passed under =just test-rust-package=, which builds them (exit 0). =ah-agents= =command_trace_bridge= unit tests: 64 of 70 with the focused recipe, the six failures each "the ah-command-relay binary is not beside" the test; all 70 passed under =just test-rust-package ah-agents= (exit 0). =just test-rust-package-focused ah-notification-routing= (every binary): 330 of 332, exit 100, the two failures the known pre-existing =queue_rows_are_never_deleted= and =test_a_parked_safety_prompt_lands_as_one_substrate_line= (reproduced on =origin/agents= by HMSG4, issues recorded). =prek run --files= over HMSG5's files (clippy for the touched packages and their dependents included): the first run's =cargo fmt= reformatted the new code, the second passed every hook, exit 0.
+*** Key Source Files
+- =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=: =AgentActivity::CommandRun=, =command_run=, =LiveCommands= (=new_commands=, =last_command_call=, the user-turn re-baseline), and the tests.
+- =crates/ah-command-trace-server/src/anti_halting/monitor.rs=: =update_workspace_progress= takes the new-command count.
+- =crates/ah-stall-detector/src/state.rs=: =WorkspaceState::commands_run=.
+- =specs/Agent-Anti-Halting.md=, =specs/Agent-Notification-Channel.md=: the sections above.
 
 ** HMSG6: Claude Code 2.1.322 uses the monitor
 :PROPERTIES:
