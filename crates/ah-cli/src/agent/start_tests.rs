@@ -1999,6 +1999,16 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
     assert!(direct_acp_structured_prompt_enabled(false, false));
 }
 
+/// Whether `config`'s system prompt carries the sub-session reporting
+/// fragment. Every launch has a system prompt now (the base prompt,
+/// ANC-AREQ4), so "not a sub-session" is the fragment's absence.
+fn carries_reporting_fragment(config: &AgentLaunchConfig) -> bool {
+    config
+        .system_prompt
+        .as_ref()
+        .is_some_and(|system| system.text.contains("Your final report is your deliverable"))
+}
+
 /// An empty start's role prompt is resolved for its **first follow-up**,
 /// and is stated on that turn only.
 ///
@@ -2051,11 +2061,20 @@ fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
     args.prompt = Some("work".to_string());
     assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
 
-    // And no `--role` resolves to nothing, which keeps every existing
-    // launch unchanged.
+    // And no `--role` resolves to the base prompt alone (ANC-AREQ4), on the
+    // same route.
     args.prompt = None;
     args.role = None;
-    assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+    let base = args
+        .role_preamble_for_first_follow_up()
+        .expect("resolves")
+        .expect("a launch without --role is delivered the base prompt");
+    assert!(
+        base.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && !base.contains("Adversarial Code Reviewer"),
+        "the base prompt and no role prompt: {}",
+        &base[..base.len().min(120)]
+    );
 
     // Once, not on every turn.
     let mut pending = Some("ROLE PROMPT".to_string());
@@ -2938,9 +2957,21 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
     let args: Vec<String> =
         cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
+    // Grok has no system-prompt channel Agent Harbor delivers on, so the
+    // base prompt every launch receives (ANC-AREQ4) rides in front of the
+    // task in the headless prompt.
+    let prompt = args
+        .windows(2)
+        .find(|pair| pair[0] == "-p")
+        .map(|pair| pair[1].as_str())
+        .unwrap_or_else(|| {
+            panic!("direct Grok launcher must pass the prompt in headless mode: {args:?}")
+        });
     assert!(
-        args.windows(2).any(|pair| pair == ["-p", "hello"]),
-        "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && prompt.ends_with("\n\nhello"),
+        "direct Grok launcher must pass the base prompt, then the task, in headless mode: \
+         {args:?}"
     );
     assert!(
         args.iter().any(|arg| arg == "--no-memory"),
@@ -3008,7 +3039,24 @@ async fn sub_session_reporting_launch_contract() {
             system.text.matches("Your final report is your deliverable").count(),
             1
         );
-        assert_eq!(config.prompt.as_deref(), Some("do the task"));
+        // Claude Code carries the system text on its own channel; Codex has
+        // none Agent Harbor delivers on, so the base prompt every launch
+        // receives (ANC-AREQ4) rides in front of the task.
+        let prompt = config.prompt.as_deref().expect("the task");
+        match software {
+            AgentSoftware::Claude => assert_eq!(prompt, "do the task"),
+            _ => {
+                assert!(
+                    prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+                        && prompt.ends_with("\n\ndo the task"),
+                    "{software:?}: the base prompt, then the task: {prompt}"
+                );
+                assert_eq!(
+                    prompt.matches("Your final report is your deliverable").count(),
+                    0
+                );
+            }
+        }
         let env: BTreeMap<_, _> = config.env_vars.iter().cloned().collect();
         let artifacts = PathBuf::from(&env["AH_SESSION_ARTIFACTS_DIR"]);
         let report = PathBuf::from(&env["AH_SESSION_REPORT_FILE"]);
@@ -3082,7 +3130,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            fork.system_prompt.is_none(),
+            !carries_reporting_fragment(&fork),
             "fork must inherit its prompt unchanged"
         );
         assert!(crate::sub_session_reporting::artifacts_dir(&fork).is_none());
@@ -3183,7 +3231,7 @@ async fn sub_session_reporting_launch_contract() {
         )
         .await
         .unwrap();
-    assert!(config.system_prompt.is_none());
+    assert!(!carries_reporting_fragment(&config));
     assert!(crate::sub_session_reporting::artifacts_dir(&config).is_none());
     {
         let _context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -3246,7 +3294,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            config.system_prompt.is_none(),
+            !carries_reporting_fragment(&config),
             "recording a top-level launch cannot make it its own child"
         );
     }
@@ -8289,6 +8337,7 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8359,6 +8408,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8446,6 +8496,7 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8516,6 +8567,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -12233,6 +12285,7 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -12303,6 +12356,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -12555,6 +12609,63 @@ fn direct_remote_preserves_working_copy_isolation() {
             &format!("mode={mode:?} wire={:?}", request.working_copy_mode),
         );
         assert_eq!(request.working_copy_mode.as_deref(), Some(wire_mode));
+    }
+}
+
+/// FM23: `--label k=v` is carried on the task request of a server launch, and
+/// a launch on this machine refuses it instead of dropping it.
+#[test]
+#[serial_test::parallel(env)]
+fn launch_labels_ride_the_direct_remote_request_and_local_launches_refuse_them() {
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.labels = vec![
+        "ah.conversation=conv-9".to_string(),
+        "campaign=fm23".to_string(),
+    ];
+    args.server = Some("http://127.0.0.1:1".to_string());
+    let request = args.build_direct_remote_task_request().unwrap();
+    assert_eq!(
+        request.labels.get("ah.conversation").map(String::as_str),
+        Some("conv-9")
+    );
+    assert_eq!(
+        request.labels.get("campaign").map(String::as_str),
+        Some("fm23")
+    );
+
+    args.labels = vec!["no-equals".to_string()];
+    let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+    assert!(error.contains("k=v"), "{error}");
+    for bad in [
+        "=v",
+        "a b=c",
+        "ah.manager.role=x",
+        "ah.workspace.id=1",
+        "AH.Launch.slot=1",
+        "agentHarbor.budget=1",
+    ] {
+        args.labels = vec![bad.to_string()];
+        let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+        assert!(
+            error.contains(bad.split('=').next().unwrap()) || error.contains("k=v"),
+            "{bad}: {error}"
+        );
+    }
+    args.labels = vec!["a=1".to_string(), "a=2".to_string()];
+    assert!(
+        args.build_direct_remote_task_request().is_err(),
+        "conflicting duplicate"
+    );
+
+    // No server named: nothing could carry the label.
+    args.labels = vec!["a=b".to_string()];
+    args.server = None;
+    if args.direct_remote_base_url().is_none() {
+        let error = args.validate_args().unwrap_err().to_string();
+        assert!(
+            error.contains("--label") && error.contains("server"),
+            "{error}"
+        );
     }
 }
 
@@ -18630,5 +18741,137 @@ fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro
         sandbox_read_only_paths(&data, None, &[]),
         data,
         "no --mount-ro, as before"
+    );
+}
+
+/// `ah agent start` hands the proxy the re-arm bounds the session's
+/// repository configures (`[notifications] monitor-rearm-min-interval` and
+/// `monitor-rearm-max`, `specs/Configuration.md` § "`[notifications]`
+/// Section"), resolved through the real configuration loader from real
+/// files: the defaults when no layer sets them, a repository's values over
+/// the user's, and the defaults when the key holds `ah task`'s scalar toggle
+/// instead of the table (also over a lower layer's table) or the
+/// configuration does not load at all. A malformed value follows the `slow-threshold` rule
+/// (operator ruling 2026-11-29): it is reported against the layer that set
+/// it rather than silently replaced, so the launch is refused with an error
+/// naming the key and that layer, and a typo never restores the default
+/// while the file says otherwise — also when a higher layer overrides it, and
+/// when the value's type is one the schema rejects (which drops the layer).
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
+    use ah_domain_types::monitor_bootstrap::MonitorRearmBounds;
+    let _env = crate::test_env::EnvSnapshot::take();
+    let ah_home = tempfile::TempDir::new().expect("ah home");
+    let repo = tempfile::TempDir::new().expect("repo");
+    std::env::set_var("AH_HOME", ah_home.path());
+    for (key, _) in std::env::vars() {
+        if key.starts_with("AH_NOTIFICATIONS") {
+            std::env::remove_var(key);
+        }
+    }
+    let repo_config = repo.path().join(".agents").join("config.toml");
+    std::fs::create_dir_all(repo_config.parent().expect("parent")).expect("mkdir");
+    let repo_root = repo.path().to_str().expect("utf-8 path");
+    let bounds_for = |user: &str, repository: &str| {
+        std::fs::write(ah_home.path().join("config.toml"), user).expect("user config");
+        std::fs::write(&repo_config, repository).expect("repo config");
+        configured_monitor_rearm_bounds(Some(repo_root))
+    };
+    let refusal_for = |user: &str, repository: &str| match bounds_for(user, repository) {
+        Ok(bounds) => panic!("a malformed value must refuse the launch, got {bounds:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+
+    assert_eq!(
+        bounds_for("", "").expect("no layer sets them"),
+        MonitorRearmBounds::default()
+    );
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 9\nmonitor-rearm-min-interval = \"1h\"\n",
+            "[notifications]\nmonitor-rearm-max = 3\nmonitor-rearm-min-interval = \"90s\"\n",
+        )
+        .expect("valid values"),
+        MonitorRearmBounds {
+            min_interval_secs: 90,
+            max: 3
+        },
+        "the repository's values win over the user's"
+    );
+    assert_eq!(
+        bounds_for(
+            "",
+            "[notifications]\nmonitor-rearm-max = \"0\"\nmonitor-rearm-min-interval = 0\n"
+        )
+        .expect("zero is honoured"),
+        MonitorRearmBounds {
+            min_interval_secs: 0,
+            max: 0
+        },
+        "a maximum of 0 turns re-arm off, and an interval of 0 leaves the other bounds"
+    );
+
+    let interval = refusal_for(
+        "",
+        "[notifications]\nmonitor-rearm-max = 0\nmonitor-rearm-min-interval = \"5 min\"\n",
+    );
+    assert!(
+        interval.contains("[notifications] monitor-rearm-min-interval")
+            && interval.contains("the repo configuration layer")
+            && interval.contains("5 min"),
+        "the refusal names the key, the layer that set it and the value: {interval}"
+    );
+    let max = refusal_for("[notifications]\nmonitor-rearm-max = \"-1\"\n", "");
+    assert!(
+        max.contains("[notifications] monitor-rearm-max")
+            && max.contains("the user configuration layer"),
+        "the refusal names the key and the layer that set it: {max}"
+    );
+    let overridden = refusal_for(
+        "[notifications]\nmonitor-rearm-max = \"many\"\n",
+        "[notifications]\nmonitor-rearm-max = 4\n",
+    );
+    assert!(
+        overridden.contains("the user configuration layer"),
+        "a malformed value is reported even where a higher layer overrides it: {overridden}"
+    );
+    // A value of a type the schema rejects drops its whole layer in
+    // config-core, so it never reaches the provenance; it is still refused.
+    for (repository, key) in [
+        (
+            "[notifications]\nmonitor-rearm-max = -3\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-max = true\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-min-interval = 1.5\n",
+            "[notifications] monitor-rearm-min-interval",
+        ),
+    ] {
+        let refusal = refusal_for("", repository);
+        assert!(
+            refusal.contains(key) && refusal.contains("the repo configuration layer"),
+            "a value the schema rejects is refused naming the key and the layer: {refusal}"
+        );
+    }
+
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 5\n",
+            "notifications = true\n"
+        )
+        .expect("the toggle is not the table"),
+        MonitorRearmBounds::default(),
+        "ah task's scalar toggle, winning over the user's table, is not the [notifications] table"
+    );
+    assert_eq!(
+        bounds_for("", "notifications = \"no\"\n").expect("not a malformed re-arm value"),
+        MonitorRearmBounds::default(),
+        "a configuration that does not load (the string toggle fails ah-cli's typed \
+         configuration) keeps the defaults rather than refusing the launch"
     );
 }

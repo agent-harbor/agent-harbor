@@ -165,3 +165,25 @@ fn an_unreadable_journal_makes_the_ledger_incomplete_not_empty() {
     assert_eq!(ledger.errors.len(), 1);
     assert!(ledger.items.iter().any(|e| e.key == "product:P-AREQ1"));
 }
+
+#[test]
+fn the_fingerprint_changes_exactly_when_a_ref_moves() {
+    let fx = Fixture::new();
+    let mut reader = fx.reader();
+    assert_eq!(reader.fingerprint(), None, "nothing read yet");
+    let _ = reader.read();
+    let before = reader.fingerprint().expect("after a read");
+    assert_eq!(reader.fingerprint().unwrap(), before, "nothing moved");
+    // A commit on a branch (what a push or a fetch also does to a ref).
+    fx.commit_file(
+        "product",
+        "agents",
+        "milestones/Plan.milestones.org",
+        &Fixture::plan("planned", "=P-AREQ1="),
+    );
+    let moved = reader.fingerprint().unwrap();
+    assert_ne!(moved, before);
+    // A new tag moves it too.
+    fx.git("product", &["tag", "v9.9.9", "agents"]);
+    assert_ne!(reader.fingerprint().unwrap(), moved);
+}

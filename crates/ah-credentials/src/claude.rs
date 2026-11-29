@@ -34,6 +34,37 @@ pub const CLAUDE_OAUTH_SCOPES: &str =
     "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 /// The `User-Agent` of a refresh grant.
 pub const CLAUDE_OAUTH_USER_AGENT: &str = "claude-code/2.1.0";
+/// Claude's refusal codes for a host that is not a trusted device of the
+/// account (Claude Code 2.1.322: `require_trusted_devices`). Agent Harbor
+/// enrolls no trusted device, so these are a distinct failure, never an
+/// expired login (Claude-Code-Web.md § Passkeys and trusted devices).
+pub const TRUSTED_DEVICE_REFUSALS: [&str; 2] = ["untrusted_device", "no_device_proof"];
+
+/// The trusted-device refusal an answer body carries, if any: any JSON string
+/// value (at most four levels deep) or the whole plain-text body equal to a
+/// code of [`TRUSTED_DEVICE_REFUSALS`]. The wire shape of the refusal is not
+/// verified live, so no field is assumed; a message that merely mentions a
+/// code does not count. `ah-claude-cloud` applies the same rule.
+pub fn trusted_device_refusal(body: &[u8]) -> Option<&'static str> {
+    fn find(value: &Value, depth: u8) -> Option<&'static str> {
+        match value {
+            Value::String(text) => {
+                TRUSTED_DEVICE_REFUSALS.iter().copied().find(|code| text.trim() == *code)
+            }
+            Value::Object(map) if depth > 0 => map.values().find_map(|v| find(v, depth - 1)),
+            Value::Array(items) if depth > 0 => items.iter().find_map(|v| find(v, depth - 1)),
+            _ => None,
+        }
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(value) => find(&value, 4),
+        Err(_) => {
+            let text = std::str::from_utf8(body).ok()?.trim();
+            TRUSTED_DEVICE_REFUSALS.iter().copied().find(|code| text == *code)
+        }
+    }
+}
+
 const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REFRESH_RESPONSE_BYTES: usize = 64 * 1024;
@@ -807,6 +838,28 @@ async fn atomic_write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), Claude
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn trusted_device_refusals_are_recognised_in_any_field() {
+        for body in [
+            r#"{"error":"untrusted_device"}"#,
+            r#"{"error":{"type":"permission_error","code":"no_device_proof"}}"#,
+            r#"{"type":"error","error":{"details":{"error_code":"untrusted_device"}}}"#,
+            r#"{"errors":[{"code":"no_device_proof"}]}"#,
+            "untrusted_device",
+        ] {
+            assert!(trusted_device_refusal(body.as_bytes()).is_some(), "{body}");
+        }
+        for body in [
+            r#"{"error":"invalid_grant"}"#,
+            r#"{"error":{"message":"see untrusted_device docs"}}"#,
+            r#"{"a":{"b":{"c":{"d":{"e":"untrusted_device"}}}}}"#,
+            "",
+            "not json untrusted_device",
+        ] {
+            assert_eq!(trusted_device_refusal(body.as_bytes()), None, "{body}");
+        }
+    }
+
     use super::*;
     use crate::test_utils::TestLog;
     use wiremock::{

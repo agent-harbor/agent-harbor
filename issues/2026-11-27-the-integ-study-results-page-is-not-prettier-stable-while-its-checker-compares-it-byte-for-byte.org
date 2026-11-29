@@ -1,0 +1,44 @@
+#+TITLE: The integration study's results page is not prettier-stable, while its checker compares it byte for byte
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor branch =vuc-integ=, =PoC/voice-mode/talker/integ/integ_analysis.py= (=render_md()=)
+  :area: PoC/voice-mode/talker/integ/integ_analysis.py; PoC/voice-mode/talker/integ/check_integ_results.py; .prettierignore
+  :END:
+
+* Observed
+
+  =integ_analysis.py export= writes markdown tables with unpadded =| --- |=
+  rules, and a memory line with a bare =_conv_forward=. The repository's
+  prettier hook rewrites both, padding the tables and escaping the
+  underscore, when the results are committed. =check_integ_results.py=
+  then fails: "the markdown's generated part is not render_md's".
+
+  The cspell hook also refuses the page. Its generated part carries raw
+  STT transcripts cut to 40 characters (for example "fittin"), and the
+  word "integ" in its path, and neither can be edited after the export.
+
+  Both scripts are registered files of the study's pre-registration
+  (=ab3d3ffbadf=), so neither can change after the run without
+  re-registering. The 2026-11-27 results were committed with
+  =PoC/voice-mode/talker/integ/results/*.md= in =.prettierignore= and in
+  =.cspell.json='s =ignorePaths= instead, following the
+  =specs/evidence/**= precedent.
+
+* Expected
+
+  A generated page that its checker compares byte for byte is either
+  emitted prettier-stable by its renderer (padded tables, escaped
+  markdown, with a cspell directive covering transcript text), or
+  excluded from the formatter and the spell check in the same commit as
+  the renderer. A test runs prettier on a rendered page and checks that it is
+  unchanged.
+
+* Fix direction
+
+  At the next registered revision of the study code (for example, the
+  =minicpm.py= integration's own study), make =render_md()= emit
+  prettier-stable markdown with the transcripts under a cspell directive,
+  add the test, and drop the =.prettierignore= and =ignorePaths= entries.

@@ -476,6 +476,10 @@ fn failure_of(error: ExchangeError, retry_after: Duration) -> GoogleFailure {
         ExchangeError::Reuse => GoogleFailure::NeedsLogin {
             reason: "refresh_token_reused".to_string(),
         },
+        // Claude's trusted-device codes; a rejection here too.
+        ExchangeError::TrustedDevice(code) => GoogleFailure::NeedsLogin {
+            reason: code.to_string(),
+        },
         ExchangeError::BeforeDelivery(reason) | ExchangeError::AfterSend(reason) => {
             GoogleFailure::RefreshUnavailable {
                 retry_after,

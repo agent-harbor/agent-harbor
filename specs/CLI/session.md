@@ -595,7 +595,9 @@ DESCRIPTION
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
   with the session's workspace as its working directory: directly for a local
-  session, inside the container or VM for a devcontainer or VM session, and on
+  session (for a snapshot session, whose workspace is a clone bound over the
+  source path, in a path-preserving view of that workspace, where `sudo` is
+  unavailable), inside the container or VM for a devcontainer or VM session, and on
   the session's executor over its terminal channel for a remote one. `--tty`
   allocates a terminal for an interactive tool. It runs with the caller's
   rights, not under the agent's sandbox policy. This is how the session TUI's
@@ -1202,11 +1204,15 @@ DESCRIPTION
   refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises the
   session's other ceilings of one level (branch, campaign, role, department
   or org) with it: every ceiling of that level in the delta's unit that
-  would trip again, each by the same amount. When raising the tripped
-  ceiling alone would leave any other ceiling tripping again (an
-  ancestor's, a narrower level's, or another window of the tripped level),
-  the approval is refused and names each level's minimum, the largest gap
-  among its ceilings; nothing is ever topped up automatically.
+  would trip again, each by the same amount when DELTA is an addition, or
+  each to the same new ceiling when it is absolute (`org=$150`; refused
+  when it would lower any of those ceilings or leave any of them tripping
+  again). When raising the tripped ceiling alone would leave any other
+  ceiling tripping again (an ancestor's, a narrower level's, another window
+  of the tripped level, or the own ceiling of a sibling session the
+  approval resumes), the approval is refused and names each level's
+  minimum, the largest gap among its ceilings, and each such sibling;
+  nothing is ever topped up automatically.
   The approver needs `spend.approve` authority within their `[org.spend]`
   monthly envelope; --reason is kept in the override's audit row.
 
@@ -2415,7 +2421,7 @@ options) accepts:
   --replace                   Take the name over from the live session holding it
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
-  --seed-from <SESSION_ID>    Start with a fork of that session's history (`ah session new` only)
+  --seed-from <SESSION_ID>    Start with that session's history, imported (`ah session new` only)
 ```
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
@@ -2442,9 +2448,17 @@ by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
 and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
-`--seed-from` starts the new session from a fork of the named session's history at
-its latest completed turn, with the new session's own role, working directory and
-task; the named session is not changed. See
+☐ `--seed-from` starts the new session with the named session's history up to its
+latest completed turn, with the new session's own role, working directory and
+task; the named session is not changed. The history is the parent's recording,
+imported into the agent `--agent` names, which may differ from the parent's,
+through that agent's `AhrImportCapability` and its import preflight, not a process
+or reconstruction fork. A recording with no completed turn, and a launch with no
+task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
+`note: seeded from …` line to stderr and `--json` reports the import's coverage;
+the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
+the operator (relayed by fm-mgr; FM2 Spec Changes record 10); not built yet (FM2
+slice S3). See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:

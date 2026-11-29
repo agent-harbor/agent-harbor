@@ -149,3 +149,52 @@ fn manager_prompts_name_the_status_commands() {
         );
     }
 }
+
+fn all_prompt_text() -> String {
+    prompt_files()
+        .iter()
+        .map(|f| std::fs::read_to_string(f).expect("read prompt"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// FM23 part C: the prompts say how a Manager starts and drives a worker, the
+/// label convention, and what to do without a credential; and they do not
+/// promise commands that were never built or the removed "not wired" caveat.
+#[test]
+fn manager_prompts_name_the_commands_and_the_label_convention() {
+    let all = all_prompt_text();
+    let invocations = ah_invocations(&all);
+    for needle in [
+        "ah session new",
+        "ah task create",
+        "ah inbox answer",
+        "ah inbox approve",
+        // FM23 step 4a (approved 2026-11-28 by operator, relayed by fm-mgr):
+        // briefing another session; the Manager token may post it.
+        "ah agent command message",
+    ] {
+        assert!(
+            invocations.iter().any(|i| i.starts_with(needle)),
+            "no prompt documents `{needle}`"
+        );
+    }
+    assert!(
+        all.contains("ah.conversation="),
+        "the label convention `ah.conversation=<id>` is not stated"
+    );
+    assert!(
+        all.contains("AH_JWT") && all.contains("unset"),
+        "the AH_JWT-unset instruction is missing"
+    );
+    for banned in [
+        "ah inbox route",
+        "ah session rewind",
+        "ah session transcript",
+        "ah manager assign",
+        "not wired",
+        "may be refused there",
+    ] {
+        assert!(!all.contains(banned), "a prompt still contains `{banned}`");
+    }
+}
