@@ -258,6 +258,11 @@
     - spec: specs/REST-Service/API.md
       sections: Event hub, "Late joiners"
       summary: On a session's event stream every timeline frame carries its sequence number as its id, the same live and in replay. The replay is in event order (store order), not sorted by timestamp. Derived publications stay unnumbered, and a resume after n starts at n+1 (manager Notes 538 and 539).
+      commits: ed335158fe
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: List Sessions
+      summary: total counts the whole list, the same on every page: the stored sessions plus the newest 1,000 recording-only sessions, not what one page read.
       commits: this commit
       approval: pending
 
@@ -298,6 +303,11 @@
       status: passing 2026-11-28 (high-mem-server, targeted nextest -p ah-rest-server --test session_event_ids)
       falsifying_mutation: Without this commit's sessions.rs change it fails with "live frame "first" carries no id".
       negative_control: A resume after the last id sends none of the four events again.
+    - test_name: every_page_of_a_session_list_reports_the_same_total
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: 300 recording-only sessions listed at 50 and 200 per page and on later pages all report total 300.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      falsifying_mutation: Reasoned, not run (one more long build): without the fix, the 50-per-page request scans 200 recordings (50 x 4) and reports total 200.
     - test_name: test_origin_front_end_descriptor_mapping
       file: crates/ah-domain-types/src/session_origin.rs
       description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.

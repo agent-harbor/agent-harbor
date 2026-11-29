@@ -112,3 +112,18 @@
     20, which then returns no items. Legacy recordings look to be counted
     only as far as each request's prefix reads, so a client cannot trust
     =total= to size the list or to find the last page.
+
+* Fix: a stable =total= (FES-M2 driver, 2026-11-29)
+
+  - A page reads recordings only as deep as it needs
+    (=legacy_recording_scan_limit=), and =total= used to add only those. It
+    now adds the whole list's recording-only sessions (=listed_recording_only_count=):
+    the newest =LEGACY_RECORDING_SCAN_MAX= (1,000) recordings without a stored
+    row, the window an offset or keyset reader pages through.
+  - The rows are read as before, so a shallow page stays cheap. A list with a
+    status or agent filter already counted exactly what it collected.
+  - =every_page_of_a_session_list_reports_the_same_total= (300
+    recording-only sessions, at 50 and 200 per page and on later pages: all
+    report 300). A 50-session page counted only the 200 recordings its scan
+    read before.
+

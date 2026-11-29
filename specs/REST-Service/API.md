@@ -1604,6 +1604,10 @@ proposed by the FES-M2 driver 2026-11-27, awaiting approval):
 - **Unknown values.** A value that is not a session status, an empty entry
   included, is refused with `400` naming it, never answered with an empty
   list a client could not tell from "no such session".
+- **`total`.** It counts the whole list, the same on every page whatever
+  `perPage` is: the sessions the server stores, plus the newest 1,000
+  sessions that exist only as a recording (the window a reader pages
+  through). It is not the count one page happened to read.
 - **`nextPage`.** It is a path with its query, not a page number:
   `/api/v1/sessions?after=<cursor>&perPage=50`, with the request's filters
   repeated. A client follows it as given.

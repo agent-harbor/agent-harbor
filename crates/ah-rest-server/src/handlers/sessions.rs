@@ -5426,7 +5426,17 @@ pub async fn list_sessions(
         snapshot
             .total
             .saturating_sub(removed_store_candidates)
-            .saturating_add(appended_legacy)
+            .saturating_add(
+                listed_recording_only_count(
+                    &state,
+                    &tenant_ctx,
+                    &filters,
+                    from_roster,
+                    appended_legacy,
+                    (&org_id, team, allow_unscoped),
+                )
+                .await?,
+            )
             .saturating_add(appended_fleet)
     };
     if let Some(cursor) = cursor.as_ref() {
@@ -5890,6 +5900,47 @@ async fn append_legacy_recording_sessions(
         sessions.push(legacy);
     }
     sessions.len().saturating_sub(initial_len)
+}
+
+/// How many sessions that exist only as a recording the whole list holds, for
+/// its `total` (FES-AREQ9: `total` 463 at `perPage=50`, 888 at
+/// `perPage=200`, on one daemon). A page reads recordings only as deep as it
+/// needs ([`legacy_recording_scan_limit`]); the list as a whole holds the
+/// newest [`LEGACY_RECORDING_SCAN_MAX`] of them, the window an offset or
+/// keyset reader pages through, so every page of one list reports the same
+/// `total`. `appended` (what this page appended) is exact when the page's own
+/// scan already reached that window.
+async fn listed_recording_only_count(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    filters: &FilterQuery,
+    from_roster: bool,
+    appended: usize,
+    (org_id, team, allow_unscoped): (&str, Option<&str>, bool),
+) -> ServerResult<usize> {
+    let window_reached =
+        legacy_recording_scan_limit(filters).is_none_or(|limit| limit >= LEGACY_RECORDING_SCAN_MAX);
+    if from_roster
+        || window_reached
+        || !allow_unscoped_sessions(state)
+        || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
+        || state.config.recordings_dir.is_none()
+    {
+        return Ok(appended);
+    }
+    let candidates = crate::recording_summaries::listable_session_ids(
+        state,
+        legacy_recording_modified_since(filters, SystemTime::now()),
+        Some(LEGACY_RECORDING_SCAN_MAX),
+    )
+    .await;
+    let persisted = state
+        .session_store
+        .existing_session_ids_for_team(&candidates, org_id, team, allow_unscoped)
+        .await?;
+    let unlisted = candidates.iter().filter(|id| !persisted.contains(*id)).count();
+    // Never fewer than the page itself showed.
+    Ok(unlisted.max(appended))
 }
 
 /// Whether the session list's rules admit, under `filters`, the sessions
@@ -18836,6 +18887,80 @@ mod tests {
             session.status,
             SessionStatus::Failed,
             "a surviving bridge cannot resurrect a rejected turn"
+        );
+    }
+
+    /// FES-AREQ9: every page of one session list reports the same `total`,
+    /// whatever its page size: a page reads recordings only as deep as it
+    /// needs, but the count is the whole list's. 300 recording-only sessions,
+    /// listed at 50 and 200 per page and on a later page, all report 300.
+    /// Before, a 50-session page counted only the 200 recordings its scan read.
+    ///
+    /// @tag ah-rest-server sessions
+    /// @spec specs/REST-Service/API.md#list-sessions
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn every_page_of_a_session_list_reports_the_same_total() {
+        let log_path = create_test_log("every-page-same-total");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        for index in 0..300u64 {
+            let id = format!("recording-only-{index:03}");
+            writer
+                .write_event(
+                    &id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000 + index),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(&id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+        let tenant = TenantContext::default();
+        let mut totals = Vec::new();
+        for (page, per_page) in [(1, 50), (1, 200), (2, 200), (3, 50)] {
+            let Json(listed) = list_sessions(
+                Extension(tenant.clone()),
+                Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
+                State(state.clone()),
+                Query(FilterQuery {
+                    page: Some(page),
+                    per_page: Some(per_page),
+                    ..FilterQuery::default()
+                }),
+                axum::http::Extensions::new(),
+            )
+            .await
+            .expect("session list");
+            let line = format!(
+                "page {page} perPage {per_page}: total {:?} items {}\n",
+                listed.total,
+                listed.items.len()
+            );
+            let mut previous = std::fs::read_to_string(&log_path).unwrap_or_default();
+            previous.push_str(&line);
+            std::fs::write(&log_path, previous).expect("test log");
+            totals.push(listed.total);
+        }
+        assert_eq!(
+            totals,
+            vec![Some(300), Some(300), Some(300), Some(300)],
+            "a page reported another total; log: {}",
+            log_path.display()
         );
     }
 
