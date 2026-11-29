@@ -36,7 +36,8 @@ device is **explicit**.
 - One model for every spoken entry point: Manager names and app triggers alike.
 - A trigger may be an ordinary word spoken mid-sentence, because a verifier, not the word, decides.
 - Audio leaves an endpoint only after a spotter hit, and is discarded unless the trigger is
-  confirmed.
+  confirmed. The one exception is an endpoint too slow for a spotter, which the household puts in
+  [VAD-forward mode](#endpoints-too-slow-for-a-spotter).
 - Ambient input is always restricted; anything more needs the user's deliberate act on a trusted
   device.
 - Voice apps reuse [Execution Profiles](Execution-Profiles.md),
@@ -174,7 +175,8 @@ audio in a ring buffer **in memory only**:
 - The buffer is never written to disk, swap included: it is locked memory where the platform allows
   it, and it is excluded from crash dumps.
 - It is overwritten continuously and cleared when listening is switched off.
-- Without a spotter hit, no audio leaves the endpoint.
+- Without a spotter hit, no audio leaves the endpoint (in
+  [VAD-forward mode](#endpoints-too-slow-for-a-spotter), its speech segments do).
 
 On a hit, only the **excerpt** leaves the endpoint, over its paired, encrypted link to the user's
 own hub, for transcription and verification. The excerpt starts at the trigger's VAD segment start,
@@ -190,6 +192,24 @@ needs the context), and ends at the utterance's VAD end, at most 8 s after the h
 
 A capable endpoint may run the STT and the verifier itself; nothing then leaves it until a `real`
 verdict.
+
+### Endpoints too slow for a spotter
+
+An endpoint that cannot run the keyword spotter in real time beside its other work may run only
+the VAD, in **VAD-forward mode**. Each speech segment it detects goes over the same paired,
+encrypted link to the hub. The hub runs the spotter on it, and on a hit cuts the excerpt from the
+segments it holds, exactly as the endpoint would have.
+
+- **The privacy cost:** speech in that room leaves the endpoint without any trigger. It stays in
+  the home, on the user's own hub, but this is the baseline the on-device spotter exists to avoid.
+- **The hub holds no more than the endpoint would:** the segments go into a per-endpoint ring of
+  the same 30 s, under [the rolling buffer's](#the-rolling-buffer) rules (memory only, never on
+  disk, overwritten continuously). A segment without a hit is never transcribed, stored or logged.
+- **It is chosen per endpoint by the household,** and the endpoint's registry entry shows it.
+
+_VAD-forward mode for the living-room Pi (a Raspberry Pi 2: the spotter needs 125 % of one core in
+real time and the VAD 33 %, measured 2026-11-29): chosen 2026-11-29 by Zahary Karadjov (voice-apps
+question 8)._
 
 ### The verifier
 

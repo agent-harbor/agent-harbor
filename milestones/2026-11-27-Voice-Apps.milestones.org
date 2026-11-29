@@ -185,7 +185,7 @@
     - [ ] A frozen, hashed =say -o= Daria corpus: positives with "пансион" mid-sentence in varied phrasings and speeds; near-misses ("пансионът в Банско", "пансион на море"); neutral household speech; and the same items mixed with TV-like background at several SNRs
     - [ ] Candidates measured: a sherpa-onnx KWS with a Bulgarian lexicon (only if its models can represent the phones), a small streaming Bulgarian recogniser, and VAD segments sent to the hub's STT (the privacy-cost baseline)
     - [ ] On the fleet's rpi2 (the OSMC Pi's hardware), each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time, for the living-room endpoint (voice-apps question 4, D24)
-      2026-11-29, cost only, on the OSMC Pi itself with Kodi idle (operator's approval, question 7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; Silero VAD needs 33 %. So C1 does not fit a Pi 2. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (question 8). The video-decoding condition is not measured yet.
+      2026-11-29, cost only, on the OSMC Pi itself with Kodi idle (operator's approval, question 7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; Silero VAD needs 33 %. So C1 does not fit a Pi 2. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (question 8). The video-decoding condition is not measured yet. The fleet's rpi2 turned out to be a production edge appliance (the fleet's Alertmanager and probes, infra docs/dossiers/rpi2.md), so cost runs go on the OSMC Pi with the operator's approval instead.
     - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on m1-mini (measurement only, no builds there) and on the fleet's rpi2
 
 *** Verification
@@ -441,6 +441,28 @@
 
 *** Outstanding Tasks
     - [ ] Operator: choose the phone, give its Android version, approve the install (D8)
+
+** VA-I10: The living-room Pi endpoint (VAD-forward)
+   :PROPERTIES:
+   :status: proposed
+   :depends_on: VA-I1 VA-P1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An endpoint service for the OSMC Pi 2 in VAD-forward mode (Voice-Apps.md § Endpoints too slow for a spotter; chosen 2026-11-29 by the operator, question 8): the RØDE through ALSA, Silero VAD (sherpa-onnx 1.10.46, the last armv7l wheel for Python 3.9 that needs only glibc 2.29), speech segments to the hub over the paired link, the 30 s Health heartbeat, and half duplex while its speaker plays
+    - [ ] The hub side: the per-endpoint 30 s segment ring and the spotter that VA-P1 picks among C2–C4
+    - [ ] The spoken line: pause Kodi when it plays, otherwise duck the receiver and play on the speaker on the RØDE's jack (the "duck" answers, 2026-11-29; duck.py's watched test sets the numbers)
+    - [ ] Installed in a folder under /home/osmc plus one systemd unit (User=osmc, CPU and memory limits); nothing system-wide otherwise; rollback is disable, remove the unit and the folder
+
+*** Verification
+    - test_name: PoC/voice-mode/voice-apps/living-room endpoint fixture test
+      description: Corpus fixtures in place of the microphone on bare-001 give the same segments as the Pi; on the Pi, a watched run only, under the CPU limit while Kodi plays a video
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Operator: approve the install as one question with the exact steps, once the service and its hub side pass their tests
+    - [ ] Operator: VA-P1's thresholds (question 3), which choose the hub-side spotter
 
 ** VA-X1: The Пансион Extension
    :PROPERTIES:
