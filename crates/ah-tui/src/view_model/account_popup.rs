@@ -771,14 +771,18 @@ impl AccountModel {
         let plan_future = plan_due.then(|| source.plan_worth());
         handle.spawn(async move {
             let result = future.await;
-            let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.list_in_flight = false;
-            // A stream began feeding the source while the poll was out: its
-            // list stands, and no poll is scheduled.
-            if !guard.pushed {
-                apply_paced_limits(&mut guard, interval, result);
+            // The guard is released in its own block, not by `drop`: a guard
+            // dropped by name still counts as held across the plan-worth
+            // await below, and the task would not be `Send`.
+            {
+                let mut guard = inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.list_in_flight = false;
+                // A stream began feeding the source while the poll was out: its
+                // list stands, and no poll is scheduled.
+                if !guard.pushed {
+                    apply_paced_limits(&mut guard, interval, result);
+                }
             }
-            drop(guard);
             changed.set();
             // A listing that fails keeps the estimates the viewer holds.
             if let Some(Ok(listed)) = match plan_future {
