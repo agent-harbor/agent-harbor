@@ -272,22 +272,45 @@ pub(crate) async fn caller_may_address_session(
     session_id: &str,
 ) -> ServerResult<bool> {
     let tenant_ctx = team_ctx.tenant();
-    let scope = state
-        .session_store
-        .session_team_scope_for_tenant(
-            session_id,
-            tenant_ctx.org_id().as_str(),
-            allow_unscoped_sessions(state),
-        )
-        .await
-        .map_err(|error| {
-            tracing::error!(
+    // HHP-M6: the roster holds the session's row in the caller's
+    // organization with its owning team: the scope with no read. A row it
+    // does not hold, or an owner it does not know, asks the store.
+    let held = state.session_store.active_sessions().and_then(|topics| {
+        crate::roster::session_for(&topics, session_id, tenant_ctx.org_id().as_str(), None)?;
+        crate::roster::team_of(&topics, session_id)
+    });
+    // HHP-M6: a row the roster does not hold, read once on the read pool
+    // with its team (memoized for the request); a row with no organization,
+    // or none at all, asks the store.
+    let held = match held {
+        Some(team) => Some(team),
+        None => {
+            let org = tenant_ctx.org_id().as_ref();
+            match crate::wait_state::card_row_of(state, org, session_id, true).await {
+                Some(Some(row)) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
+                _ => None,
+            }
+        }
+    };
+    let scope = match held {
+        Some(team) => Some(team),
+        None => state
+            .session_store
+            .session_team_scope_for_tenant(
                 session_id,
-                error = %error,
-                "failed to resolve session team ownership"
-            );
-            ServerError::Internal("Session ownership authorization is unavailable".to_string())
-        })?;
+                tenant_ctx.org_id().as_str(),
+                allow_unscoped_sessions(state),
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    session_id,
+                    error = %error,
+                    "failed to resolve session team ownership"
+                );
+                ServerError::Internal("Session ownership authorization is unavailable".to_string())
+            })?,
+    };
 
     match scope {
         // A missing ordinary resource ends here. Allowing the handler to repeat
@@ -467,19 +490,45 @@ pub(crate) async fn session_launchers_in_org(
     if session_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    // HHP-M6: a launcher read before is kept on the session's topic (it is
+    // written once and never changes), so the restart's reconnect batch of
+    // event streams reads none for the seeded sessions
+    // ([`remember_launchers`]).
+    let topics = state.session_store.active_sessions();
+    let topic_of = |id: &str| topics.as_ref().and_then(|topics| topics.get(id));
+    let mut launchers = HashMap::new();
+    let mut unknown = Vec::with_capacity(session_ids.len());
+    for id in session_ids.iter().copied() {
+        match topic_of(id).and_then(|topic| topic.launcher_in(org_id)) {
+            Some(launcher) => {
+                launchers.insert(id.to_string(), launcher);
+            }
+            None => unknown.push(id),
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(launchers);
+    }
     let direct_sessions = !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
     let mut tx = state
         .db
         .begin_tenant_read_tx(org_id)
         .await
         .map_err(|error| unavailable(&error))?;
-    let mut launchers =
-        ah_local_db::session_launchers_on(tx.as_mut(), org_id, session_ids, direct_sessions)
-            .await
-            .map_err(|error| unavailable(&error))?;
+    let read = ah_local_db::session_launchers_on(tx.as_mut(), org_id, &unknown, direct_sessions)
+        .await
+        .map_err(|error| unavailable(&error))?;
     tx.commit().await.map_err(|error| unavailable(&error))?;
+    // Only what a row records is kept: a session without one (the store's
+    // cache-before-DB window) may still get its row, and its launcher.
+    for (id, launcher) in &read {
+        if let Some(topic) = topic_of(id) {
+            topic.remember_launcher(org_id, launcher.clone());
+        }
+    }
+    launchers.extend(read);
     let without_row: Vec<&str> =
-        session_ids.iter().copied().filter(|id| !launchers.contains_key(*id)).collect();
+        unknown.iter().copied().filter(|id| !launchers.contains_key(*id)).collect();
     if !without_row.is_empty() {
         let held = state
             .session_store
@@ -494,6 +543,32 @@ pub(crate) async fn session_launchers_in_org(
         }
     }
     Ok(launchers)
+}
+
+/// HHP-M6: read the launchers of the seeded sessions `session_ids` once, in
+/// one read per organization, and keep each on its topic, so the restart's
+/// reconnect batch of event streams asks the pools for none
+/// ([`session_launchers_in_org`]). A failed read only leaves them to be read
+/// when a stream asks.
+pub(crate) async fn remember_launchers(state: &AppState, session_ids: &[String]) {
+    let Some(topics) = state.session_store.active_sessions() else {
+        return;
+    };
+    let mut by_org: HashMap<String, Vec<&str>> = HashMap::new();
+    for id in session_ids {
+        if let Some(org_id) = topics.get(id).and_then(|topic| topic.meta().session.org_id.clone()) {
+            by_org.entry(org_id).or_default().push(id.as_str());
+        }
+    }
+    for (org_id, ids) in by_org {
+        if let Err(error) = Box::pin(session_launchers_in_org(state, &org_id, &ids)).await {
+            tracing::warn!(
+                org_id,
+                ?error,
+                "reading the seeded sessions' launchers failed"
+            );
+        }
+    }
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
@@ -3906,6 +3981,18 @@ pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
     let _ = session_id;
 }
 
+/// Count one bounded read of a session's history gap (HHP-M6: a topic's
+/// catch-up from a cursor, which reads only the events its ring does not
+/// hold, not the whole history), and the events it read.
+pub(crate) fn count_history_gap_read(events: usize) {
+    let metrics = ah_hub_metrics::hub();
+    metrics.history_gap_reads_total.with(&[]).inc();
+    metrics
+        .history_gap_read_events_total
+        .with(&[])
+        .add(u64::try_from(events).unwrap_or(u64::MAX));
+}
+
 /// Count the events a whole-history read decoded
 /// (`ah_hub_history_load_events_total`).
 pub(crate) fn count_history_load_events(events: usize) {
@@ -3929,6 +4016,17 @@ pub(crate) async fn load_session_history(
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
+}
+
+/// The path of `session_id`'s events recording from the recorder table last
+/// walked, never walking it (HHP-M6: the catch-up's ranged-read gate, which
+/// must not wait behind a walk).
+pub(crate) fn last_known_ahr_events_path(state: &AppState, session_id: &str) -> Option<PathBuf> {
+    select_ahr_events_path(
+        last_recorder_processes().out_file(session_id),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
 }
 
 /// The path of `session_id`'s events recording (the running recorder's out
@@ -8331,6 +8429,23 @@ pub(crate) async fn require_tenant_session_row(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<()> {
+    // HHP-M6: a row the roster holds in the tenant's scope answers with no
+    // read; anything else asks the store, its legacy-material probe included.
+    if roster_holds_tenant_row(state, tenant_ctx, session_id) {
+        return Ok(());
+    }
+    // HHP-M6: a row the roster does not hold, read once on the read pool
+    // (memoized for the request, so its card reads it no more).
+    let org = tenant_ctx.org_id().as_ref();
+    if let Some(Some(row)) = crate::wait_state::card_row_of(state, org, session_id, true).await {
+        if crate::models::org_matches_tenant(
+            row.org_id.as_deref(),
+            org,
+            allow_unscoped_sessions(state),
+        ) {
+            return Ok(());
+        }
+    }
     let found = state
         .session_store
         .get_session_for_tenant(
@@ -8345,6 +8460,19 @@ pub(crate) async fn require_tenant_session_row(
     } else {
         Err(ServerError::SessionNotFound(session_id.to_string()))
     }
+}
+
+/// Whether the roster holds `session_id`'s stored row in the tenant's scope
+/// ([`crate::roster::session_for`], the store's tenant rule).
+pub(crate) fn roster_holds_tenant_row(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> bool {
+    state.session_store.active_sessions().is_some_and(|topics| {
+        crate::roster::session_for(&topics, session_id, &tenant_id_string(tenant_ctx), None)
+            .is_some()
+    })
 }
 
 /// `session_id`'s row as the tenant's store holds it, with the activity its

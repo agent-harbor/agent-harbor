@@ -1022,7 +1022,15 @@ impl RecordingSummaryMaintainer {
         }
         if !rows.is_empty() {
             let transaction = std::time::Instant::now();
-            let result = self.commit_rows(&rows).await;
+            // HHP-M6: the wait rows the fold writes are installed in the
+            // startup facts once the transaction committed.
+            let (result, written_waits) =
+                crate::wait_state::collect_writes(self.commit_rows(&rows)).await;
+            if result.is_ok() {
+                crate::wait_state::install_writes(&written_waits);
+            } else {
+                crate::wait_state::forget_writes(&written_waits);
+            }
             committed = Some((rows.len(), transaction.elapsed()));
             match result {
                 Ok(written) => {
@@ -1124,6 +1132,7 @@ impl RecordingSummaryMaintainer {
             &queued.row,
         )
         .await?;
+        let mark = crate::wait_state::writes_mark();
         match self.advance_wait_state(&mut savepoint, session_id, &queued.wait, status).await {
             Ok(Some(wait_changed)) => {
                 savepoint.commit().await?;
@@ -1137,6 +1146,7 @@ impl RecordingSummaryMaintainer {
             Ok(None) => {
                 // The row was written since it was read: fold again from the
                 // row as it is now.
+                crate::wait_state::forget_writes_since(mark);
                 savepoint.rollback().await?;
                 Ok(RowKept::Again)
             }
@@ -1151,6 +1161,7 @@ impl RecordingSummaryMaintainer {
                     session_id = %session_id,
                     "advancing a session's wait state failed; it is rebuilt: {error:#}"
                 );
+                crate::wait_state::forget_writes_since(mark);
                 savepoint.rollback().await?;
                 let mut savepoint = sqlx::Connection::begin(&mut **tx).await?;
                 RecordingSummaries::upsert_in_tx(
@@ -2138,6 +2149,92 @@ pub(crate) async fn usage_fold_of(state: &AppState, session_id: &str) -> UsageFo
     .unwrap_or_default()
 }
 
+/// The list cost `row`'s stored usage fold shows (its totals, at the row's
+/// position or behind it, as [`list_costs`] shows them); `None` without a
+/// fold or a usage source.
+pub(crate) fn row_list_cost(
+    row: &RecordingSummaryRecord,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let stored: StoredUsageFold = serde_json::from_str(row.usage_fold.as_deref()?).ok()?;
+    UsageFoldState {
+        totals: stored.totals,
+        recent: VecDeque::new(),
+    }
+    .list_cost(false)
+}
+
+/// A watch card's cost (HHP-M6), with no pooled read when the hub holds it:
+/// the maintainer's ledger when it holds the session's; else `known`, the
+/// cost of the roster's recording summary (folded from the same row, kept
+/// current by each fold); else the row's stored fold, one read on the read
+/// pool. A card shows the totals only, so the usage window is never read
+/// ([`usage_fold_of`] reads both, on the main pool).
+pub(crate) async fn card_cost_of(
+    state: &AppState,
+    session_id: &str,
+    known: Option<Option<ah_rest_api_contract::SessionListCost>>,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let maintainer = state
+        .ahr_event_writers
+        .as_ref()
+        .and_then(|registry| registry.recording_summaries());
+    if let Some(ledger) = maintainer.and_then(|maintainer| maintainer.usage_ledger(session_id)) {
+        return ledger.state.list_cost(false);
+    }
+    if let Some(cost) = known {
+        return cost;
+    }
+    if let Some(cost) = crate::wait_state::startup_cost(state, session_id) {
+        return cost;
+    }
+    // Coalesced with the other cards that open at once (the restart batch):
+    // one usage_folds read on the read pool for all of them.
+    let pool = state.db.read_pool().clone();
+    CARD_COSTS
+        .load(
+            std::sync::Arc::as_ptr(&state.db) as usize,
+            session_id,
+            move |ids| {
+                Box::pin(async move {
+                    match RecordingSummaries::usage_folds(&pool, &ids).await {
+                        Ok(folds) => Some(
+                            folds
+                                .into_iter()
+                                .map(|fold| {
+                                    let cost = fold_list_cost(fold.usage_fold.as_deref());
+                                    (fold.session_id, cost)
+                                })
+                                .collect(),
+                        ),
+                        Err(error) => {
+                            warn!("reading the cards' usage folds failed: {error:#}");
+                            None
+                        }
+                    }
+                })
+            },
+        )
+        .await
+        .flatten()
+}
+
+/// The watch cards' cost reads, coalesced ([`card_cost_of`]).
+static CARD_COSTS: std::sync::LazyLock<
+    crate::coalesce::Coalescer<Option<ah_rest_api_contract::SessionListCost>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The list cost of a stored usage fold (its totals), as [`row_list_cost`].
+pub(crate) fn fold_list_cost(
+    usage_fold: Option<&str>,
+) -> Option<ah_rest_api_contract::SessionListCost> {
+    let stored: StoredUsageFold = serde_json::from_str(usage_fold?).ok()?;
+    UsageFoldState {
+        totals: stored.totals,
+        recent: VecDeque::new(),
+    }
+    .list_cost(false)
+}
+
 /// The summaries the session list shows of the recordings of `session_ids`
 /// that have a listable row, read from their rows alone.
 pub(crate) async fn listed_summaries(
@@ -2501,6 +2598,72 @@ mod tests {
             fill.order.is_empty(),
             "resumed from the row, not filled from the start: {:?}",
             fill.order
+        );
+    }
+
+    /// HHP-M6: a card's cost without a pooled read. The row's stored fold
+    /// gives the cost the whole history gives, and the roster's recording
+    /// summary of that row carries the same cost, so a card of a folded
+    /// session takes it from memory.
+    #[tokio::test]
+    async fn the_roster_recording_carries_the_rows_list_cost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let events = [
+            ah_rest_api_contract::SessionEvent::status(SessionStatus::Running, 1_000),
+            usage("req_a", "local-proxy", 1_000, 2),
+            usage("req_b", "transcript", 2_000, 3),
+        ];
+        for (index, event) in (0_u32..).zip(&events) {
+            registry.write_event("sess", event, index).expect("write event");
+        }
+        registry.flush_session("sess");
+        maintainer.settle().await;
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("read").expect("row");
+        let cost = summary_list_cost(&events);
+        assert!(cost.is_some(), "a usage source");
+        assert_eq!(row_list_cost(&row), cost, "the row's stored fold");
+        let recording = crate::roster::RosterRecording::of_row(&row).expect("listable");
+        assert_eq!(recording.list_cost, cost, "the roster's recording summary");
+    }
+
+    /// HHP-M6, keeping the startup facts current: a fold installs the wait
+    /// row it wrote once its transaction committed, so a card of a session
+    /// that appended since the seed still answers from the facts.
+    #[tokio::test]
+    async fn a_fold_installs_its_wait_row_in_the_startup_facts() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let id = "sess-fold-facts";
+        crate::wait_state::take_startup_facts(
+            &state,
+            &[id.to_string()],
+            crate::wait_state::STARTUP_FACTS_WINDOW,
+        )
+        .await;
+        assert!(
+            matches!(crate::wait_state::startup_wait(&state, id), Some(None)),
+            "no row at the seed"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, id, 3);
+        maintainer.settle().await;
+        let installed = crate::wait_state::startup_wait(&state, id)
+            .flatten()
+            .expect("the fold's row is installed");
+        let stored = ah_local_db::SessionWaitStateStore::get_many(db.pool(), &[id.to_string()])
+            .await
+            .expect("read")
+            .pop()
+            .expect("the stored row");
+        assert_eq!(
+            (installed.needs_input, &installed.status, &installed.fold),
+            (stored.needs_input, &stored.status, &stored.fold),
+            "the row the fold stored"
         );
     }
 

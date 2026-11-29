@@ -104,6 +104,7 @@ fn recording(status: SessionStatus, status_at: chrono::DateTime<Utc>) -> Arc<Ros
     Arc::new(RosterRecording {
         summary: summary(status, status_at),
         modified_ms: Utc::now().timestamp_millis(),
+        list_cost: None,
     })
 }
 
@@ -337,6 +338,50 @@ fn a_priority_change_reaches_the_row() {
     // No topic: nothing is entered.
     priority_changed(&topics, "none", raised);
     assert!(topics.get("none").is_none());
+}
+
+/// HHP-M6: `session_for` answers a stream open's row check from the roster:
+/// only once seeded, only a held stored row, by the store's scope rule.
+#[test]
+fn session_for_answers_a_held_row_in_scope_once_seeded() {
+    let topics = ActiveSessions::default();
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    session_written(
+        &topics,
+        &session("a", SessionStatus::Running),
+        &Some(Some("t1".into())),
+        ManagerWrite::Unknown,
+    );
+    assert!(
+        session_for(&topics, "a", org, None).is_none(),
+        "not seeded yet"
+    );
+    topics.roster.begin_seeding();
+    topics.roster.end_seeding(true);
+    assert!(session_for(&topics, "a", org, None).is_some(), "org-wide");
+    assert!(
+        session_for(&topics, "a", org, Some("t1")).is_some(),
+        "its team"
+    );
+    assert!(
+        session_for(&topics, "a", org, Some("t2")).is_none(),
+        "another team's"
+    );
+    assert!(
+        session_for(&topics, "a", "11111111-1111-1111-1111-111111111111", None).is_none(),
+        "another organization's"
+    );
+    assert!(
+        session_for(&topics, "missing", org, None).is_none(),
+        "not held"
+    );
+    let mut unscoped = session("u", SessionStatus::Running);
+    unscoped.org_id = None;
+    session_written(&topics, &unscoped, &Some(None), ManagerWrite::Unknown);
+    assert!(
+        session_for(&topics, "u", org, None).is_none(),
+        "a row without an organization is the store's to decide"
+    );
 }
 
 #[test]

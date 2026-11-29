@@ -115,6 +115,10 @@ pub(crate) struct RosterRecording {
     /// under an active status filter only while this is within
     /// `ACTIVE_LEGACY_RECORDING_SCAN_WINDOW`, as the store path lists it.
     pub(crate) modified_ms: i64,
+    /// The list cost of the row's stored usage fold
+    /// ([`crate::recording_summaries::row_list_cost`]): what a watch card
+    /// shows when the maintainer holds no ledger of the session (HHP-M6).
+    pub(crate) list_cost: Option<ah_rest_api_contract::SessionListCost>,
 }
 
 impl RosterRecording {
@@ -124,6 +128,7 @@ impl RosterRecording {
         Some(Self {
             summary: crate::recording_summaries::listed_summary_of(row)?,
             modified_ms: row.recording_modified_ms,
+            list_cost: crate::recording_summaries::row_list_cost(row),
         })
     }
 }
@@ -463,6 +468,13 @@ pub async fn seed(state: &crate::state::AppState) {
     topics.roster.begin_seeding();
     let seeded = seed_topics(state, &topics).await;
     topics.roster.end_seeding(seeded.is_some());
+    if seeded.is_some() {
+        // HHP-M6: the seeded sessions' wait rows and card costs, read once
+        // for the restart's reconnect batch.
+        let ids = topics.snapshot().iter().map(|topic| topic.id().to_string()).collect::<Vec<_>>();
+        crate::wait_state::take_startup_facts(state, &ids, crate::wait_state::STARTUP_FACTS_WINDOW)
+            .await;
+    }
     if let Some((rows, recordings)) = seeded {
         tracing::info!(
             rows,
@@ -818,6 +830,33 @@ async fn attach_handles(
         session.handle = handles.remove(&session.id);
     }
     Ok(())
+}
+
+/// The stored row of `session_id` when the roster holds it in the caller's
+/// scope (HHP-M6: a stream open's row check with no store read): `None`
+/// when the roster is not seeded, holds no stored row of the session, or
+/// the row is not in scope, and the caller asks the store as before. The
+/// scope is the store's own rule ([`in_scope`]), as the inbox applies it,
+/// for a session with an organization: a row with none (a single-user
+/// server's unscoped rows) is not answered here, and the store decides it
+/// by its `allow_unscoped` rule. (hub-perf-roster's planned `session_for`,
+/// with its signature, without its bounded wait for the seed yet: the
+/// bench's restart batch arrives after the seed.)
+pub(crate) fn session_for(
+    topics: &ActiveSessions,
+    session_id: &str,
+    org_id: &str,
+    team: Option<&str>,
+) -> Option<Arc<Session>> {
+    if !topics.roster.is_seeded() {
+        return None;
+    }
+    let topic = topics.get(session_id)?;
+    let meta = topic.meta();
+    let RosterRow::Present { session, .. } = &meta.roster.row else {
+        return None;
+    };
+    in_scope(session, &meta.roster.team, org_id, team, false).then(|| Arc::clone(session))
 }
 
 /// Whether a list scoped to `org_id` and the selected `team` shows a session
