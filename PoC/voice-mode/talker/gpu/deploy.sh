@@ -11,11 +11,17 @@
 #   gpu/deploy.sh status     container state + GPU memory
 #   gpu/deploy.sh download   fetch the model weights into ~/voice-poc/hf on the host
 #
+# CPU weight: the model's token loop runs on the CPU, so under the host's CI load the talker
+# needs the same weight as voice-stt and voice-tts (--cpu-shares 8192); nice only ranks
+# threads within the container. Without it the talker fell to about 0.5x real time
+# (VUC, 2026-11-26).
+#
 # Environment: TALKER_HOST (ssh host, default gpu-server-002), TALKER_PORT
 # (default 8770), TALKER_GPU (default 0), and the model settings
 # TALKER_PROFILE=1, TALKER_TTS_FP16=0|1, TALKER_FLOW_STEPS=N, TALKER_TTS_CHUNK=N,
 # TALKER_FIRST_CHUNK=N, TALKER_WAV_CHUNK=N, TALKER_TRIM_RMS / TALKER_TRIM_LOOKBACK / TALKER_TRIM_MAX
-# (leading-silence trim), TALKER_NICE, TALKER_PREFILL (../README.md). The
+# (leading-silence trim), TALKER_FIRST_DELTA_MIN (least audio in the first delta after the
+# trim; default first_chunk_secs), TALKER_NICE, TALKER_PREFILL (../README.md). The
 # deployed settings and start time are in GET /health.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +34,7 @@ remote_dir='~/voice-poc/talker-src'
 # Model settings passed through to the container when set (see minicpm.py).
 envs=""
 for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TTS_CHUNK TALKER_FIRST_CHUNK TALKER_WAV_CHUNK TALKER_TORCH_THREADS \
-  TALKER_PREFILL TALKER_TRIM_RMS TALKER_TRIM_LOOKBACK TALKER_TRIM_MAX; do
+  TALKER_PREFILL TALKER_TRIM_RMS TALKER_TRIM_LOOKBACK TALKER_TRIM_MAX TALKER_FIRST_DELTA_MIN; do
   [[ -n "${!v:-}" ]] && envs+=" -e $v=${!v}"
 done
 
@@ -57,6 +63,7 @@ ssh "$host" "cd $remote_dir && docker build -q -f gpu/Dockerfile -t $image . && 
   (docker rm -f $name >/dev/null 2>&1 || true) && \
   docker run -d --name $name --restart unless-stopped \
     --device nvidia.com/gpu=$gpu --cap-add SYS_NICE -e TALKER_NICE=${TALKER_NICE:--20}$envs \
+    --cpu-shares 8192 \
     -v \$HOME/voice-poc/hf:/hf \
     -p 0.0.0.0:$port:8770 \
     $image"
