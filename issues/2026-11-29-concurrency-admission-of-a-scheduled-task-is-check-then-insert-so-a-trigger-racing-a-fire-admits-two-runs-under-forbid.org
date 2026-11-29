@@ -121,6 +121,19 @@
   under load) was attributed to something retiring the seeded run, not to
   this race.
 
+  2026-11-29, round 2 (batch r2bah-b14): a second deep-think review of the
+  workflow-graphs-and-triggers cluster, at snapshot =f75b7d7ab=, raised the
+  same finding independently (rated high). Its scenario is the one above:
+  an automatic fire and a manual =/trigger= with different =fire_at= both
+  see no in-flight run under =Forbid=, and under =Replace= one host can
+  cancel work the other has just launched. A second independent reader
+  checked it against =specs/Scheduled-Tasks.md= at =1281895a2= and upheld
+  it (gap, medium), with one correction: two hosts are not needed, since a
+  REST trigger and the Runner on one host race the same way. The quotes of
+  § "Scheduler runtime" ("claimed by the first host to insert the matching
+  `scheduled_task_runs` row", and the =has_in_flight_run= /
+  =spawn_fire= sequence) are unchanged at =1281895a2=. Nothing was run.
+
 * Related
 
   - [[file:2026-11-18-the-scheduled-task-forbid-trigger-test-gets-200-instead-of-409-under-a-loaded-full-suite-run.org]] (a =Forbid= trigger admitted under load).
