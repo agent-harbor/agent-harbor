@@ -1773,8 +1773,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       lacks is answered honestly: the answer says which part of the query
       the store cannot serve, instead of returning a silently incomplete
       result. Changing the setting rebuilds the affected index tables. The
-      default is a measured recommendation, recorded with the numbers of
-      FSA13's re-run, not a final choice.
+      default is option (b), chosen by the operator on the numbers of
+      FSA13's re-run (2026-11-29, below).
     - **Identifier parts (operator direction, 2026-11-25).** camelCase,
       PascalCase, snake_case and kebab-case terms (and dotted or path
       segments where that is cheap) are indexed both whole and as their
@@ -1788,6 +1788,21 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     - **FSA13's re-run adds option (d)**: words plus identifier parts, with
       its size, latency, and which of the substring queries that option (a)
       misses it recovers.
+    - **The default is option (b) (operator requirement, 2026-11-29,
+      Zahary Karadjov, relayed by fsa-mgr).** A new store builds `words` and
+      `full-trigrams`: stemmed words plus a trigram table over all the
+      text. Measured, that is about 3.5 MB per session, about 119 GB for
+      the fleet's 34,000 sessions, and it answers every query class; its
+      p95 on SQLite at fleet size is at most about 372 ms. The features
+      stay configurable per store (`[history] index-features`). The
+      PostgreSQL latency issue for (b) stays open as recorded. The one
+      SQLite class over the 300 ms target, (b)'s `prefixes` (372 ms), is a
+      known gap rather than a target met: what keeps it over is mapping
+      the smallest word's segments to their records (a table page each)
+      and FTS5 reading the substring's trigram posting lists whole ("The
+      bounded candidate lookup" below), and the switch rule was already
+      chosen by measurement, so bringing it under needs a change to the
+      lookup itself, not a cheap one.
     - **As implemented (2026-11-25; amendments to the bullets above, to be
       confirmed by the operator).**
       - **The setting** is `[history] index-features` (a list of `words`,
@@ -1795,8 +1810,7 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         `ah_domain_types::history_index_features`), carried to the server as
         `ServerConfig::history_index_features`. Absent, a store keeps the
         features it was built with; a new store builds `words` and
-        `full-trigrams` (today's behaviour) until the measurement records a
-        recommendation. A search reports its store's features, the query
+        `full-trigrams`, option (b), the operator's default (2026-11-29). A search reports its store's features, the query
         words it cannot serve fully (`unserved`: the word, the feature that
         would serve it, a reason) and, with `vocabulary-trigrams`,
         did-you-mean suggestions; `GET /api/v1/search/sessions` carries them
@@ -2110,8 +2124,8 @@ list`, `search`, `show` and `status` (its record counts, storage totals
       (the lookup rule's reads of the index), the ranking of at most 2,000
       candidates, and reading the 20 shown entries. **Met at fleet size on
       SQLite in every query class but two: option (b)'s `prefixes` (p95
-      372 ms) and option (a)'s `id-substring:whole-part` (303 ms), at
-      34,000 invented sessions; not met on PostgreSQL at 10,000 ("The
+      372 ms, the default's one known gap, operator 2026-11-29) and option
+      (a)'s `id-substring:whole-part` (303 ms), at 34,000 invented sessions; not met on PostgreSQL at 10,000 ("The
       bounded lookup on PostgreSQL" above).** Measured 2026-11-26; the host
       was loaded throughout, so every number is pessimistic:
       - Before, on FSA13's store (173 entries), option (b): median 0.7 to
