@@ -1223,23 +1223,17 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
-    /// How often the workspace feed's commit sweep runs
-    /// (`specs/Coordinator-Agent.md` §"What it is fed";
-    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
-    /// tracked branches of every enrolled workspace's repositories and records
-    /// what changed. The first sweep runs when the server starts, so this
-    /// bounds how late a push reaches the workspace log.
-    pub workspace_feed_sweep_interval: std::time::Duration,
-
-    /// The non-global hosts and networks a multi-tenant server's workspace
-    /// feed sweep may fetch from (`[workspace-feed] fetch-allow`,
-    /// `specs/Configuration.md`; `specs/Hosted-Tenant-Isolation.md` § "The
-    /// server's network position"). A multi-tenant sweep resolves every
-    /// tenant repository's host and refuses it when any address is not
-    /// globally routable (loopback, private, link-local and the cloud
-    /// metadata address, unique-local, CGNAT, …) unless it is listed here —
-    /// an operator's own internal forge. Empty by default. A single-tenant
-    /// server does not vet its operator's repositories, so it ignores this.
+    /// The non-global hosts and networks a multi-tenant server's repository
+    /// state fetcher, which the workspace feed consumes, may fetch from
+    /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
+    /// `specs/Hosted-Tenant-Isolation.md` § "The server's network position";
+    /// [`crate::repository_fetcher::server_fetcher_parts`]). A multi-tenant
+    /// fetcher resolves every tenant repository's host and refuses it when
+    /// any address is not globally routable (loopback, private, link-local
+    /// and the cloud metadata address, unique-local, CGNAT, …) unless it is
+    /// listed here — an operator's own internal forge. Empty by default. A
+    /// single-tenant server does not vet its operator's repositories, so it
+    /// ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
     /// `[repository-fetcher]`: the repository state fetcher's settings
@@ -1738,7 +1732,6 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
-            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -1809,12 +1802,6 @@ impl NamedStartingPointsConfig {
 /// The environment of [`NamedStartingPointsConfig::environment`] when none is
 /// configured: the server's own executor.
 pub const DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT: &str = "local";
-
-/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
-/// reaches the workspace log within a minute, and an idle repository costs
-/// one `git ls-remote` a minute.
-pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::operation_progress_interval`]: a wait's
 /// deadline or timeout fires, and an interrupted run or abandoned dispatch is
