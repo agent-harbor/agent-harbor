@@ -3505,7 +3505,7 @@
       },
       "AddExtraRequest": {
         "type": "object",
-        "description": "Request for `POST /api/v1/extras` (add) and `POST /api/v1/extras/install`.",
+        "description": "Request for `POST /api/v1/extras` (add).",
         "required": [
           "name"
         ],
@@ -15360,7 +15360,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "One session status, or several separated by commas\n([`parse_session_status_filter`])."
           },
           "task_id": {
             "type": [
