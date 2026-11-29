@@ -36,8 +36,9 @@ use chrono::{DateTime, Utc};
 use llm_api_proxy::admin::PrometheusText;
 use llm_api_proxy::remote::observability::{SelectionCounters, render_selection_counters};
 use llm_api_proxy::remote::selection::{
-    AccountLoad, AdmissionCause, AdmissionDecision, AdmittedOrder, BindingDecision, LimitBook,
-    OrderInputs, ResetOrderOutcome, SelectionReason, SelectionSettings, candidate_order_admitted,
+    AccountLoad, AdmissionCause, AdmissionDecision, AdmissionWindow, AdmittedOrder,
+    BindingDecision, LimitBook, OrderInputs, ResetOrderOutcome, SelectionReason, SelectionSettings,
+    candidate_order_admitted,
 };
 
 #[path = "support/remote_proxy.rs"]
@@ -73,6 +74,10 @@ struct Spec {
     /// Whether the limit book read its windows (an unread account's gate
     /// cannot decide).
     read: bool,
+    /// Whether its answers carry a 5-hour window. Without one the account's
+    /// 5-hour limit is `unknown` with no `rolling_5h` row, and the weekly gate
+    /// decides it (`gating_window`, `MAS-AREQ9`).
+    five_hour_headers: bool,
 }
 
 impl Spec {
@@ -86,7 +91,16 @@ impl Spec {
             weekly_reset_secs,
             live: 0,
             read: true,
+            five_hour_headers: true,
         }
+    }
+
+    /// An account whose answers carry only its weekly window: the weekly gate
+    /// decides it.
+    const fn weekly_only(name: &'static str, weekly_used: u32, weekly_reset_secs: i64) -> Self {
+        let mut spec = Self::weekly(name, weekly_used, weekly_reset_secs);
+        spec.five_hour_headers = false;
+        spec
     }
 
     /// An account whose windows the limit book never read.
@@ -133,31 +147,36 @@ impl Fleet {
             let weekly_reset = (NOW_SECS + spec.weekly_reset_secs).to_string();
             let five_used = format!("{:.2}", f64::from(spec.five_used) / 100.0);
             let weekly_used = format!("{:.2}", f64::from(spec.weekly_used) / 100.0);
-            let recorded = book.observe_headers(
-                AgentSoftware::Claude,
-                spec.name,
-                [
-                    ("anthropic-ratelimit-unified-5h-status", "allowed"),
-                    (
-                        "anthropic-ratelimit-unified-5h-utilization",
-                        five_used.as_str(),
-                    ),
-                    ("anthropic-ratelimit-unified-5h-reset", five_reset.as_str()),
-                    ("anthropic-ratelimit-unified-7d-status", "allowed"),
-                    (
-                        "anthropic-ratelimit-unified-7d-utilization",
-                        weekly_used.as_str(),
-                    ),
-                    (
-                        "anthropic-ratelimit-unified-7d-reset",
-                        weekly_reset.as_str(),
-                    ),
-                ],
-                NOW_SECS * 1000,
-            );
+            let five_hour = [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization",
+                    five_used.as_str(),
+                ),
+                ("anthropic-ratelimit-unified-5h-reset", five_reset.as_str()),
+            ];
+            let weekly = [
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                (
+                    "anthropic-ratelimit-unified-7d-utilization",
+                    weekly_used.as_str(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-reset",
+                    weekly_reset.as_str(),
+                ),
+            ];
+            let headers: Vec<(&str, &str)> = if spec.five_hour_headers {
+                five_hour.into_iter().chain(weekly).collect()
+            } else {
+                weekly.into_iter().collect()
+            };
+            let recorded =
+                book.observe_headers(AgentSoftware::Claude, spec.name, headers, NOW_SECS * 1000);
+            let expected = if spec.five_hour_headers { 2 } else { 1 };
             assert!(
-                recorded.len() >= 2,
-                "both windows of {} were not read: {recorded:?}",
+                recorded.len() >= expected,
+                "the windows of {} were not read: {recorded:?}",
                 spec.name
             );
         }
@@ -581,6 +600,188 @@ fn test_admission_decisions_by_decision_and_cause() {
     );
 }
 
+/// The full label triple an opening's first account records: the decision
+/// and cause of [`recorded`] and the window of the account's gate.
+fn recorded_in(
+    fleet: &Fleet,
+    order: &AdmittedOrder,
+) -> Option<(AdmissionDecision, AdmissionCause, AdmissionWindow)> {
+    let first = order.ranked.first().expect("a candidate");
+    let window = BindingDecision::of_admitted(first, &order.reset_order).admission_window();
+    recorded(fleet, order).map(|(decision, cause)| (decision, cause, window))
+}
+
+/// `test_admission_decisions_by_gating_window` (SEL-T-137, EWS9 S7,
+/// `MAS-AREQ9` Observation: admissions and refusals by
+/// `window="five_hour"|"weekly"`), on the production admission-gated ranking
+/// and the rendered counter. An account whose answers carry a 5-hour window
+/// is decided by the 5-hour gate and its opening is counted under
+/// `window="five_hour"`; an account whose answers carry only its weekly
+/// window (5-hour limit `unknown`, no `rolling_5h` row) is decided by the
+/// weekly gate and counted under `window="weekly"`: admitted, refused and
+/// overridden on an interactive opening (`weekly_override`), and the wait of
+/// an automated one. The 5-hour twins are `five_hour`; the bindings the stage
+/// did not rank (a load fallback), the concurrency-cap wait and an opening
+/// refused with no account are `none`. The gate's own decision on each
+/// account (`AdmittedOrder::evaluations`, the store record of the status
+/// surfaces) carries the same window.
+///
+/// Vacuity guard: at least one admission and one refusal under each gating
+/// window, and the rendered family holds every window of the closed set.
+///
+/// Falsified by dropping the window from the decision (every opening `none`)
+/// or deriving it from one value (MUT-121).
+#[test]
+fn test_admission_decisions_by_gating_window() {
+    use AdmissionCause as C;
+    use AdmissionDecision as D;
+    use AdmissionWindow as W;
+    let mut decisions: Vec<(D, C, W)> = Vec::new();
+
+    // The 5-hour gate: admitted, and the override of an opening it refuses.
+    let five_hour = Fleet::record(&two_apart());
+    let order = five_hour.open(Hints::default());
+    let admitted = recorded_in(&five_hour, &order).expect("counted");
+    assert_eq!(admitted, (D::Admitted, C::None, W::FiveHour));
+    decisions.push(admitted);
+    let denied_all = Fleet::record(&[
+        Spec::weekly("account-A", 50, 24 * HOUR).five_hour(95, 4 * HOUR).live(1),
+        Spec::weekly("account-B", 50, 96 * HOUR).five_hour(95, 4 * HOUR).live(1),
+    ]);
+    let order = denied_all.open(Hints::default());
+    let overridden = recorded_in(&denied_all, &order).expect("counted");
+    assert_eq!(overridden, (D::Overridden, C::FiveHour, W::FiveHour));
+    decisions.push(overridden);
+    let wait = denied_all
+        .open_as(Hints::default(), LaunchClass::Automated)
+        .deferred
+        .expect("an automated opening waits");
+    assert_eq!(AdmissionWindow::of_deferral(wait.cause), W::FiveHour);
+    decisions.push((
+        D::Deferred,
+        C::of_deferral(wait.cause),
+        W::of_deferral(wait.cause),
+    ));
+
+    // The weekly gate: an account that reports only its weekly window, half
+    // spent with four days to its reset, is admitted ...
+    let weekly = Fleet::record(&[Spec::weekly_only("account-W", 50, 96 * HOUR)]);
+    let order = weekly.open(Hints::default());
+    let admitted = recorded_in(&weekly, &order).expect("counted");
+    assert_eq!(
+        admitted,
+        (D::Admitted, C::None, W::Weekly),
+        "{:?}",
+        order.ranked
+    );
+    decisions.push(admitted);
+    let evaluation = order
+        .evaluations
+        .iter()
+        .find(|evaluation| evaluation.account_name == "account-W")
+        .expect("the gate's decision on account-W");
+    assert_eq!(
+        evaluation.decision.window,
+        ah_credentials::admission::GatingWindow::Weekly
+    );
+    assert!(evaluation.decision.outcome.is_admitted());
+    let terms = evaluation.decision.weekly.expect("the weekly gate's terms");
+    let headroom = evaluation.decision.headroom.expect("the headroom");
+    assert_eq!(
+        headroom.budget,
+        terms.remaining - terms.reserve,
+        "the headroom the gate used is the remaining quota less the reserve"
+    );
+    // ... and one with 1% of its week left and four days to the reset is
+    // refused (the reserve exceeds what is left): overridden on an
+    // interactive opening, waited for on an automated one.
+    let spent = Fleet::record(&[Spec::weekly_only("account-W", 99, 96 * HOUR).live(1)]);
+    let order = spent.open(Hints::default());
+    assert_eq!(order.ranked[0].reason, SelectionReason::WeeklyOverride);
+    let overridden = recorded_in(&spent, &order).expect("counted");
+    assert_eq!(overridden, (D::Overridden, C::Weekly, W::Weekly));
+    decisions.push(overridden);
+    let refusal = order
+        .evaluations
+        .iter()
+        .find(|evaluation| evaluation.account_name == "account-W")
+        .expect("the gate's refusal of account-W");
+    assert_eq!(
+        refusal.decision.refusal_reason(),
+        Some(ah_credentials::admission::RefusalReason::NoBudget),
+        "{refusal:?}"
+    );
+    let wait = spent
+        .open_as(Hints::default(), LaunchClass::Automated)
+        .deferred
+        .expect("an automated opening waits");
+    assert_eq!(C::of_deferral(wait.cause), C::Weekly);
+    assert_eq!(W::of_deferral(wait.cause), W::Weekly);
+    decisions.push((D::Deferred, C::Weekly, W::of_deferral(wait.cause)));
+
+    // No one account's gate: the concurrency-cap wait, a load fallback the
+    // stage did not rank, an opening refused with no account.
+    assert_eq!(
+        W::of_deferral(ah_credentials::CONCURRENCY_CAP_DEFERRED_CAUSE),
+        W::None
+    );
+    let mut fallback = Fleet::record(&two_apart()).open(Hints::default()).ranked[0].clone();
+    fallback.reason = SelectionReason::LoadFallback;
+    fallback.admission = None;
+    assert_eq!(BindingDecision::of(&fallback).admission_window(), W::None);
+
+    // Vacuity guard: an admission and a refusal under each gating window.
+    for window in [W::FiveHour, W::Weekly] {
+        assert!(
+            decisions.iter().any(|(d, _, w)| *w == window && *d == D::Admitted)
+                && decisions.iter().any(|(d, _, w)| *w == window && *d != D::Admitted),
+            "an admission and a refusal under {}: {decisions:?}",
+            window.as_str()
+        );
+    }
+
+    // The rendered counter: each opening under its window, every other
+    // series of the closed set at 0.
+    let counters = SelectionCounters::default();
+    for (decision, cause, window) in &decisions {
+        counters.record_admission("claude", *decision, *cause, *window);
+    }
+    let found = samples(&render(&counters), "ah_llm_proxy_admission_decisions_total");
+    assert_eq!(
+        found.len(),
+        AdmissionDecision::ALL.len() * AdmissionCause::ALL.len() * AdmissionWindow::ALL.len()
+    );
+    let windows: HashSet<&str> =
+        found.iter().map(|(labels, _)| labels["window"].as_str()).collect();
+    assert_eq!(windows, HashSet::from(["five_hour", "weekly", "none"]));
+    for (decision, cause, window) in &decisions {
+        let expected = decisions.iter().filter(|d| *d == &(*decision, *cause, *window)).count();
+        let value = found
+            .iter()
+            .find(|(labels, _)| {
+                labels["decision"] == decision.as_str()
+                    && labels["cause"] == cause.as_str()
+                    && labels["window"] == window.as_str()
+            })
+            .map(|(_, value)| *value);
+        assert_eq!(
+            value,
+            Some(expected as f64),
+            "{decision:?} {cause:?} {window:?}"
+        );
+    }
+    let by_window = |window: &str| -> f64 {
+        found
+            .iter()
+            .filter(|(labels, _)| labels["window"] == window)
+            .map(|(_, value)| value)
+            .sum()
+    };
+    assert_eq!(by_window("five_hour"), 3.0);
+    assert_eq!(by_window("weekly"), 3.0);
+    assert_eq!(by_window("none"), 0.0);
+}
+
 /// `test_cap_gauge_and_over_cap_bindings` (EWS11 T6), on the production
 /// ranking: the bound the admission stage reports per account is the
 /// configured cap for an account its gate decided and the shipped cap of 2
@@ -743,21 +944,25 @@ fn test_selection_counters_exported_at_zero_before_the_first_event() {
     let admission = samples(&text, "ah_llm_proxy_admission_decisions_total");
     assert_eq!(
         admission.len(),
-        3 * AdmissionDecision::ALL.len() * AdmissionCause::ALL.len(),
+        3 * AdmissionDecision::ALL.len() * AdmissionCause::ALL.len() * AdmissionWindow::ALL.len(),
         "{admission:?}"
     );
     for agent in ["claude", "codex", "goose"] {
         for decision in AdmissionDecision::ALL {
             for cause in AdmissionCause::ALL {
-                assert!(
-                    admission.iter().any(|(labels, value)| labels["agent"] == agent
-                        && labels["decision"] == decision.as_str()
-                        && labels["cause"] == cause.as_str()
-                        && *value == 0.0),
-                    "{agent}/{}/{} missing",
-                    decision.as_str(),
-                    cause.as_str()
-                );
+                for window in AdmissionWindow::ALL {
+                    assert!(
+                        admission.iter().any(|(labels, value)| labels["agent"] == agent
+                            && labels["decision"] == decision.as_str()
+                            && labels["cause"] == cause.as_str()
+                            && labels["window"] == window.as_str()
+                            && *value == 0.0),
+                        "{agent}/{}/{}/{} missing",
+                        decision.as_str(),
+                        cause.as_str(),
+                        window.as_str()
+                    );
+                }
             }
         }
     }
@@ -768,7 +973,12 @@ fn test_selection_counters_exported_at_zero_before_the_first_event() {
         "{over_cap:?}"
     );
     assert!(over_cap.iter().all(|(_, value)| *value == 0.0));
-    counters.record_admission("codex", AdmissionDecision::Deferred, AdmissionCause::Weekly);
+    counters.record_admission(
+        "codex",
+        AdmissionDecision::Deferred,
+        AdmissionCause::Weekly,
+        AdmissionWindow::Weekly,
+    );
     counters.record_over_cap("codex", SelectionReason::LoadFallback);
     let text = render(&counters);
     let value = |family: &str, pairs: &[(&str, &str)]| {
@@ -783,7 +993,8 @@ fn test_selection_counters_exported_at_zero_before_the_first_event() {
             &[
                 ("agent", "codex"),
                 ("decision", "deferred"),
-                ("cause", "weekly")
+                ("cause", "weekly"),
+                ("window", "weekly")
             ]
         ),
         Some(1.0)
@@ -822,7 +1033,9 @@ fn test_selection_counter_labels_are_bounded() {
     // in its closed set.
     for decision in AdmissionDecision::ALL {
         for cause in AdmissionCause::ALL {
-            counters.record_admission("claude", decision, cause);
+            for window in AdmissionWindow::ALL {
+                counters.record_admission("claude", decision, cause, window);
+            }
         }
     }
     for reason in SelectionReason::ALL {
@@ -831,18 +1044,23 @@ fn test_selection_counter_labels_are_bounded() {
     let text = render(&counters);
     let decisions: HashSet<&str> = AdmissionDecision::ALL.iter().map(|d| d.as_str()).collect();
     let causes: HashSet<&str> = AdmissionCause::ALL.iter().map(|c| c.as_str()).collect();
+    let windows: HashSet<&str> = AdmissionWindow::ALL.iter().map(|w| w.as_str()).collect();
     let admission = samples(&text, "ah_llm_proxy_admission_decisions_total");
-    assert_eq!(admission.len(), decisions.len() * causes.len());
+    assert_eq!(
+        admission.len(),
+        decisions.len() * causes.len() * windows.len()
+    );
     for (labels, _) in &admission {
         let names: BTreeMap<&str, ()> = labels.keys().map(|k| (k.as_str(), ())).collect();
         assert_eq!(
             names.keys().copied().collect::<Vec<_>>(),
-            ["agent", "cause", "decision"],
+            ["agent", "cause", "decision", "window"],
             "{labels:?}"
         );
         assert!(
             decisions.contains(labels["decision"].as_str())
                 && causes.contains(labels["cause"].as_str())
+                && windows.contains(labels["window"].as_str())
         );
     }
     let reasons: HashSet<&str> = SelectionReason::ALL.iter().map(|r| r.as_str()).collect();
@@ -1203,10 +1421,13 @@ async fn test_admission_and_cap_counters_end_to_end() {
     // T9 for these families: the whole closed sets, at 0.
     let zero = samples(&before, ADMISSION);
     log.check(
-        zero.len() == 2 * AdmissionDecision::ALL.len() * AdmissionCause::ALL.len()
+        zero.len()
+            == 2 * AdmissionDecision::ALL.len()
+                * AdmissionCause::ALL.len()
+                * AdmissionWindow::ALL.len()
             && zero.iter().all(|(_, v)| *v == 0.0),
         format!(
-            "every decision x cause of claude and codex at 0: {} series",
+            "every decision x cause x window of claude and codex at 0: {} series",
             zero.len()
         ),
     );
@@ -1277,6 +1498,32 @@ async fn test_admission_and_cap_counters_end_to_end() {
         ) == 1.0,
         "the opening of an agent no account serves is denied",
     );
+    // MAS-AREQ9 (SEL-T-137): every account of this fleet reports a 5-hour
+    // window, so each decision on one is the 5-hour gate's; the refused
+    // opening concerns no account.
+    log.check(
+        claude(ADMISSION, &[("window", "weekly")]) == 0.0
+            && claude(
+                ADMISSION,
+                &[("decision", "admitted"), ("window", "five_hour")],
+            ) == admitted
+            && claude(ADMISSION, &[("window", "five_hour")])
+                + claude(ADMISSION, &[("window", "none")])
+                == 20.0,
+        "the claude openings are under the 5-hour window (none for a load fallback)",
+    );
+    log.check(
+        total(
+            &after,
+            ADMISSION,
+            &[
+                ("agent", "goose"),
+                ("decision", "denied"),
+                ("window", "none"),
+            ],
+        ) == 1.0,
+        "the opening refused with no account is under window none",
+    );
 
     log.check(
         claude(OVER_CAP, &[("reason", "load_fallback")])
@@ -1295,6 +1542,159 @@ async fn test_admission_and_cap_counters_end_to_end() {
     log.check(
         caps.iter().all(|(_, v)| *v == 2.0),
         format!("the cap in force stays the shipped cap: {caps:?}"),
+    );
+}
+
+/// The invented weekly-only account of the end-to-end weekly test.
+const WEEKLY_ONLY: (&str, &str) = ("account-W", "sk-ant-test-account-w");
+
+/// `test_weekly_gated_openings_end_to_end` (SEL-T-137 and SEL-T-139 through
+/// the listener, EWS9 S7): a real `serve-remote` with one Claude account whose
+/// provider answers carry only its weekly window (half spent, four days to
+/// the reset): its 5-hour limit is `unknown` with no `rolling_5h` row, so the
+/// weekly gate decides it; the configured cap is the fleet's 25. After a named opening brings the window into the
+/// limit book, each of three unnamed openings is counted as
+/// `admitted`/`none` under `window="weekly"` and none under `five_hour`; the
+/// proxy host's store holds the account's latest admission
+/// (`account-admissions.json`): the weekly window, `admitted`, and the
+/// headroom the gate used, the remaining quota less the reserve, with the
+/// reserve of `OD-37` four days out (10 points).
+///
+/// Vacuity guard: three weekly admissions counted, and a stored record.
+///
+/// Falsified by MUT-121 (the window dropped: the openings under `none`) and
+/// MUT-123 at the proxy (the record not written, or its headroom not the
+/// gate's).
+#[tokio::test]
+async fn test_weekly_gated_openings_end_to_end() {
+    let mut log = TestLog::new("test_weekly_gated_openings_end_to_end");
+    let work = tempfile::tempdir().expect("tempdir");
+    let start = chrono::Utc::now().timestamp();
+    let provider = ProviderSim::start_with(
+        work.path(),
+        Arc::new(move |request: &ObservedRequest| {
+            let mut response = SimResponse::ok();
+            let key = request.header_values("x-api-key").into_iter().next().unwrap_or_default();
+            if key == WEEKLY_ONLY.1 {
+                response.headers.extend(
+                    [
+                        (
+                            "anthropic-ratelimit-unified-7d-status",
+                            "allowed".to_string(),
+                        ),
+                        (
+                            "anthropic-ratelimit-unified-7d-utilization",
+                            "0.50".to_string(),
+                        ),
+                        (
+                            "anthropic-ratelimit-unified-7d-reset",
+                            (start + 96 * HOUR).to_string(),
+                        ),
+                    ]
+                    .map(|(name, value)| (name.to_string(), value)),
+                );
+            }
+            response
+        }),
+    )
+    .await;
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    setup
+        .add_account(
+            AgentSoftware::Claude,
+            WEEKLY_ONLY.0,
+            serde_json::json!({ "ANTHROPIC_API_KEY": WEEKLY_ONLY.1 }),
+        )
+        .await;
+    // The fleet's cap, so that the four live sessions stay below it and each
+    // unnamed opening is the gate's admission (at the shipped cap of 2 the
+    // later ones are cap overrides).
+    setup.set_config_extra("[credentials.selection]\nmax-concurrent-per-account = 25\n");
+    let hashes = work.path().join("admin-token-hashes");
+    std::fs::write(
+        &hashes,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", hashes.display()),
+    ]);
+    let proxy = setup.start(&mut log, "selmetrics-weekly").await;
+    let ca_pem = setup.ca_pem();
+    open_and_use(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({ "ah_session_id": "named-w", "agent": "claude", "account": WEEKLY_ONLY.0 }),
+    )
+    .await;
+    for index in 0..3 {
+        open_and_use(
+            &proxy,
+            &ca_pem,
+            serde_json::json!({ "ah_session_id": format!("weekly-{index}"), "agent": "claude" }),
+        )
+        .await;
+    }
+    let after = scrape(&proxy, &ca_pem).await;
+    let claude = |with: &[(&str, &str)]| {
+        let mut with = with.to_vec();
+        with.push(("agent", "claude"));
+        total(&after, ADMISSION, &with)
+    };
+    log.line(format!(
+        "counted: {:?}",
+        samples(&after, ADMISSION)
+            .into_iter()
+            .filter(|(_, value)| *value > 0.0)
+            .collect::<Vec<_>>()
+    ));
+    log.line(format!(
+        "weekly {}, five_hour {}, none {}",
+        claude(&[("window", "weekly")]),
+        claude(&[("window", "five_hour")]),
+        claude(&[("window", "none")])
+    ));
+    log.check(
+        claude(&[
+            ("decision", "admitted"),
+            ("cause", "none"),
+            ("window", "weekly"),
+        ]) == 3.0,
+        "the three unnamed openings are weekly admissions",
+    );
+    log.check(
+        claude(&[("window", "five_hour")]) == 0.0 && claude(&[("window", "none")]) == 0.0,
+        "no opening is counted under another window",
+    );
+
+    let store = ah_credentials::account_admissions::read_account_admissions(&setup.credentials_dir)
+        .expect("the proxy host's store holds the latest admissions");
+    let record = store
+        .accounts
+        .get(&format!("claude:{}", WEEKLY_ONLY.0))
+        .unwrap_or_else(|| panic!("no record of account-W: {store:?}"));
+    log.line(format!("stored: {record:?}"));
+    let weekly = record.weekly.expect("the weekly gate's terms");
+    log.check(
+        record.window == "weekly" && record.outcome == "admitted" && record.reason.is_none(),
+        "the record names the weekly gate's admission",
+    );
+    log.check(
+        weekly.capacity == 100.0
+            && weekly.remaining > 49.0
+            && weekly.remaining <= 50.0
+            && (weekly.reserve - 10.0).abs() < 1e-9,
+        "the weekly terms: capacity 100 points, 50 left (less what the live sessions spent \
+         since the reading), the full reserve four days out",
+    );
+    log.check(
+        record.budget == Some(weekly.remaining - weekly.reserve)
+            && record.projected == Some(weekly.projected),
+        "the headroom is the remaining quota less the reserve, as the gate used it",
     );
 }
 
