@@ -3861,6 +3861,12 @@ pub struct AgentStartArgs {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// Labels (`k=v`) for the task a Direct API launch creates. Set by the
+    /// launchers' `--label` ([`crate::common_agent_flags::CommonAgentFlags`]);
+    /// `ah agent start` itself takes none.
+    #[arg(skip)]
+    pub labels: Vec<String>,
+
     /// A prompt snapshot the launching server already assembled for this
     /// session (`specs/Enabled-Practices.md` § "Prompt assembly"). Its system
     /// text and task-turn text are delivered verbatim and nothing is
@@ -8973,6 +8979,50 @@ impl AgentStartArgs {
         model.unwrap_or_else(|| "default".to_string())
     }
 
+    /// `--label k=v` values as the request's label map.
+    ///
+    /// Strict: a value without `=`, an empty key, a key with whitespace or
+    /// control characters, and one key given two different values are refused
+    /// with the syntax. Keys in a namespace the server writes or polices are
+    /// refused here too (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
+    /// `agentHarbor*`, any case): the server would refuse them, and a worker
+    /// launch is the wrong place to learn that late. The dedicated flags
+    /// (`--executor`, `--role`, ...) set the labels those namespaces mean.
+    pub(crate) fn parse_launch_labels(
+        labels: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let mut parsed = std::collections::HashMap::new();
+        for label in labels {
+            let Some((key, value)) = label.split_once('=') else {
+                anyhow::bail!("Invalid label '{label}'. Use k=v syntax.");
+            };
+            if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!(
+                    "Invalid label '{label}'. Use k=v syntax: the key is non-empty and has no \
+                     whitespace."
+                );
+            }
+            let lower = key.to_ascii_lowercase();
+            if lower.starts_with("ah.manager.")
+                || lower.starts_with("ah.workspace.")
+                || lower.starts_with("ah.launch.")
+                || lower.starts_with("agentharbor")
+            {
+                anyhow::bail!(
+                    "label '{key}' is in a namespace the server owns (ah.manager.*, \
+                     ah.workspace.*, ah.launch.*, agentHarbor*) and cannot be set with --label; \
+                     use the launch flag that means it (--executor, --role, ...)"
+                );
+            }
+            if let Some(previous) = parsed.insert(key.to_string(), value.to_string()) {
+                if previous != value {
+                    anyhow::bail!("label '{key}' is given two different values");
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
     /// Build the [`CreateTaskRequest`] a Direct API `agent start` POSTs to the
     /// remote server.
     ///
@@ -9143,7 +9193,9 @@ impl AgentStartArgs {
             // already there. Inventing a second field would have given the
             // server two places to look and the two a chance to disagree.
             labels: {
-                let mut labels = std::collections::HashMap::new();
+                // The caller's `--label k=v` first, so the labels the other
+                // flags mean (placement, role) cannot be overridden by one.
+                let mut labels = Self::parse_launch_labels(&self.labels)?;
                 if let Some(executor_id) =
                     self.executor.as_deref().map(str::trim).filter(|id| !id.is_empty())
                 {
@@ -13583,6 +13635,17 @@ impl AgentStartArgs {
 
     /// Validate command-line arguments
     fn validate_args(&self) -> anyhow::Result<()> {
+        // `--label k=v` rides the task request of a server launch. A launch on
+        // this machine creates no such request, so a label there would be
+        // dropped without a word; it is refused instead.
+        Self::parse_launch_labels(&self.labels)?;
+        if !self.labels.is_empty() && self.direct_remote_base_url().is_none() {
+            anyhow::bail!(
+                "--label labels the task a server launch creates; name the server with --server, \
+                 --api-base-url or AH_API_BASE_URL (a launch on this machine records no labels)"
+            );
+        }
+
         // `--non-interactive` with no prompt is an **empty start**: a live
         // session with an id that has run no turn, waiting for
         // `ah session prompt`. It used to be refused outright here, which is

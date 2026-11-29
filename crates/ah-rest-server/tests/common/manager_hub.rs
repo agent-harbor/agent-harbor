@@ -322,6 +322,12 @@ impl Hub {
         }
     }
 
+    /// Keep `thing` alive as long as the hub, dropped before everything the
+    /// hub already keeps (a server before the fixture it serves).
+    pub fn keep(&mut self, thing: Box<dyn std::any::Any + Send>) {
+        self._keep.insert(0, thing);
+    }
+
     /// The server's origin (no `/api/v1`), as a session's CLI names it in
     /// `AH_API_BASE_URL`.
     pub fn origin(&self) -> &str {

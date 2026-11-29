@@ -6565,8 +6565,9 @@ request acts on, on `POST /api/v1/sessions/{id}/prompt`, `POST
 `POST /api/v1/tasks/{id}/feedback/{fid}/respond` and `POST
 /api/v1/sessions/{id}/permissions/{reqId}`, `POST
 /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` and `POST
-/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (the inbox answer and approve routes
-reuse the same check):
+/api/v1/sessions/{id}/domain-approvals/{rid}/decision` (`ah inbox answer` uses the session feedback respond route and
+`ah inbox approve` the same route with `confirm`: a request that is a held permission gate needs
+`permissions`, a question `questions`):
 
 - the claimed session must be a Manager session (its execution contract's launch
   caller kind is `manager`) of the caller's organization, else `403` (a worker, a
@@ -6601,21 +6602,28 @@ router is refused until it is listed. The allowlist
   `turns`, `settle` and `reopen`), and the four AREQ ledger reads, which a multi-tenant hub
   still refuses (`403`) as for a session token until FM25;
 - the seven consent-guarded acts above (enforced by `enforce_manager_consent` after this
-  gate).
+  gate);
+- briefing: `POST /sessions/{id}/messages` (`ah agent command message`), to any session of
+  the Manager's tenant with **no** consent check (approved 2026-11-28 by operator, relayed by
+  fm-mgr): a briefing is a message the receiving session may ignore (B33), unlike a prompt,
+  which it acts on and which stays consent-guarded. The handler's own tenant check still
+  answers `404` for another tenant's session.
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
 `[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
 reads); an answer that is not JSON (an event stream) is passed as it is.
 
-Not allowed, among everything else: `POST /sessions/{id}/messages`, the `/terminal` and
+Not allowed, among everything else: the `/terminal` and
 `/pty` WebSockets (they type into a session), suggestion approval, stop, pause, resume,
 delete, branch, switch-os, model, continuations, shares and participants,
 `/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
 dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
 that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
-shares). The `ah inbox answer` and `ah inbox approve` routes (FM23 step 3) join the list
-with their consent check, not before. A token without the claim (the installer's own, an
+shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
+`POST /sessions/{id}/feedback/{request}/respond`, which is on the allowlist with its consent check
+(`permissions` when the request is a held permission gate, else `questions`). An approval request's decision routes stay
+refused to a Manager token (the operator decides them). A token without the claim (the installer's own, an
 API key, a session capability token, the WebUI) is unchanged. General scoped JWTs, for any
 credential, stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`).
@@ -6627,7 +6635,13 @@ A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` 
 `AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
 session's capability token, and each launch or relaunch of the session mints a new one (no live
 refresh: the running process's environment is fixed). The token is never part of a session's
-stored launch record, an event, an API answer or a log line. On a real-hosted server the platform
+stored launch record, an event, an API answer or a log line. A Manager session placed on an
+organization's executor (FM23 step 4b, approved 2026-11-28 by operator, relayed by fm-mgr) gets
+the same two variables from the hub, minted at each dispatch and carried in the `ExecuteAgent`
+request's `credential_env`: the placement's stored request never holds them, and the durable command
+carries only its single-use credential reference (the token sealed in the command's credential grant
+until the executor redeems it). There `AH_API_BASE_URL` is the deployment's canonical origin
+(`platform.canonical_origin`), the origin executors reach the hub by (approval: pending). On a real-hosted server the platform
 router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
 middleware, answers `403` `a Manager token may not call the platform routes` to a token that
 carries the claim.
