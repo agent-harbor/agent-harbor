@@ -30,6 +30,9 @@
 {
   pkgs,
   lib,
+  # nixpkgs with the CUDA toolkit allowed (inference-node.nix): SGLang's
+  # kernels are compiled at run time (sglangJitEnv).
+  cudaPkgs,
   pyproject-nix,
   uv2nix,
   pyproject-build-systems,
@@ -1025,6 +1028,86 @@ let
     unset ah_d ah_links
   '';
 
+  # SGLang compiles some kernels when it loads a model (the AWQ Marlin repack
+  # among them, with its own ninja builder under sglang/kernels/jit), so it
+  # needs a CUDA toolkit at run time: nvcc, the runtime headers, CCCL, the
+  # libcuda link stub and a host C++ compiler nvcc supports. The wheels carry
+  # nvcc and CCCL but not the runtime headers or the stub, so the toolkit is
+  # nixpkgs' CUDA 13.2, the major version of the PyTorch cu130 wheels, joined
+  # into the layout SGLang's toolchain resolves (CUDA_HOME with bin/, include/,
+  # lib64/ and lib64/stubs/; sglang/kernels/jit/utils/compile/toolchain.py).
+  # Found by IN11's window on gpu-server-001, 2026-11-29: SGLang failed at
+  # model load with "No such file or directory: 'ninja'". This is our hosts'
+  # toolchain; public images fetch theirs on first start instead (Q36 (b)).
+  jitCuda = cudaPkgs.cudaPackages_13_2;
+  jitCudaHome = pkgs.symlinkJoin {
+    name = "inference-node-jit-cuda-home-${jitCuda.cudaMajorMinorVersion}";
+    paths = with jitCuda; [
+      cuda_nvcc
+      cuda_cudart
+      cuda_cccl
+      cuda_crt
+      libnvvm
+    ];
+    postBuild = ''
+      [ -e $out/lib64 ] || ln -s lib $out/lib64
+      for f in bin/nvcc include/cuda_runtime.h lib64/libcudart.so lib64/stubs/libcuda.so; do
+        [ -e $out/$f ] || { echo "the JIT CUDA toolkit lacks $f" >&2; exit 1; }
+      done
+    '';
+  };
+  jitHostCc = jitCuda.backendStdenv.cc;
+
+  # Sourced by ah-sglang: points SGLang's JIT at jitCudaHome, the host
+  # compiler nvcc supports, and ninja.
+  sglangJitEnv = pkgs.writeText "ah-sglang-jit-env.sh" ''
+    export CUDA_HOME=${jitCudaHome}
+    export CXX=${jitHostCc}/bin/c++
+    # nixpkgs' nvcc.profile names only nvcc's and CCCL's include directories
+    # (the runtime headers normally come from build-time setup hooks), so
+    # every nvcc call also searches the joined toolkit's include directory
+    # (NVCC_PREPEND_FLAGS: https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/#nvcc-environment-variables).
+    export NVCC_PREPEND_FLAGS="-I${jitCudaHome}/include''${NVCC_PREPEND_FLAGS:+ $NVCC_PREPEND_FLAGS}"
+    export PATH=${
+      lib.makeBinPath [
+        pkgs.ninja
+        jitHostCc
+        jitCudaHome
+      ]
+    }''${PATH:+:$PATH}
+  '';
+
+  # The check for sglangJitEnv: with exactly what the launcher sources, SGLang's
+  # toolchain resolves to jitCudaHome and the host compiler, ninja runs, and
+  # the two steps of SGLang's own build rules (compile_cuda, then the link)
+  # compile a CUDA kernel for the RTX 3090s' sm_86 and link it against
+  # libcudart, without a GPU. ninja itself runs each step through /bin/sh,
+  # which the build sandbox lacks and NixOS hosts have, so here the steps run
+  # directly; an image needs a /bin/sh for SGLang's JIT (Q36 (b)'s fetch).
+  sglang-jit-check = pkgs.runCommand "inference-node-sglang-jit-check" { } ''
+    export HOME=$TMPDIR
+    work=$TMPDIR/jit; mkdir -p $work; cd $work
+    cat > k.cu <<'EOF'
+    #include <cuda_runtime.h>
+    __global__ void add_one(int *x) { x[threadIdx.x] += 1; }
+    extern "C" int launch(int *x) { add_one<<<1, 32>>>(x); return (int) cudaGetLastError(); }
+    EOF
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${pkgs.runtimeShell} -c '
+      . ${sglangJitEnv}
+      ninja --version
+      nvcc -ccbin "$CXX" -std=c++17 -arch=sm_86 -Xcompiler -fPIC -c k.cu -o k.o
+      "$CXX" -shared k.o -L"$CUDA_HOME/lib64" -lcudart -o k.so
+    '
+    [ -s k.so ] || { echo "the JIT toolchain built no module" >&2; exit 1; }
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${pkgs.runtimeShell} -c ". ${sglangJitEnv}; ${sglang-env}/bin/python -I -c '
+    from sglang.kernels.jit.utils.compile import toolchain
+    home = toolchain.cuda_home()
+    assert home == \"${jitCudaHome}\", home
+    print(\"cuda_home\", home, \"compilers\", toolchain.compilers())
+    '"
+    echo ok > $out
+  '';
+
   # The check for driverNvml: with a fake driver directory holding a real
   # shared object named libnvidia-ml.so.1, ctypes loads it by bare name after
   # the snippet and not before; the library's other neighbours are not put on
@@ -1103,6 +1186,7 @@ let
     #!${pkgs.runtimeShell}
     set -eu
     . ${driverNvml}
+    . ${sglangJitEnv}
     exec ${sglang-env}/bin/python -m sglang.launch_server "\$@"
     EOF
     chmod +x $out/bin/ah-sglang
@@ -1114,6 +1198,7 @@ in
     ah-vllm
     driver-nvml-check
     llm-engines-check
+    sglang-jit-check
     vllm-env
     sglang-env
     voice-engines-check
