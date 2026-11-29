@@ -281,10 +281,7 @@ async fn click_in_session_viewer(
             "[{view}] screen before the click on {target}:\n{}",
             runner.screen_text()
         ));
-        let at = runner
-            .click_text(target, 0)
-            .await
-            .with_context(|| format!("click {target}"))?;
+        let at = runner.click_text(target, 0).await.with_context(|| format!("click {target}"))?;
         log.line(format!("[{view}] clicked {target} at {at:?}"));
         runner
             .wait_for_text(content, Duration::from_secs(15))
@@ -342,7 +339,9 @@ async fn wait_for_settled_view(
             "PageUp did not scroll the Agent Activity timeline and {target} is not on screen"
         );
     }
-    log.line(format!("[activity] {target} in view after {page_ups} PageUp"));
+    log.line(format!(
+        "[activity] {target} in view after {page_ups} PageUp"
+    ));
     Ok(())
 }
 

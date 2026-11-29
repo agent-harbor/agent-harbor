@@ -528,13 +528,22 @@ fn test_log_event_batch_carries_its_text() {
     let start = text.find("src/parser.rs").unwrap() as u32;
     assert_eq!(
         relative(&batch[0].spans, start),
-        vec![("file".to_string(), 0, "src/parser.rs:3".len() as u32, vec!["file:src/parser.rs".to_string()])]
+        vec![(
+            "file".to_string(),
+            0,
+            "src/parser.rs:3".len() as u32,
+            vec!["file:src/parser.rs".to_string()]
+        )]
     );
     // A `Log` batch is never written as `LinkSpans`, which a reader would
     // attach to another card.
     assert!(!batches.iter().any(|e| matches!(e, SessionEvent::LinkSpans(_))));
 
-    let thought = stage.annotate_event(&SessionEvent::thought(text.to_string(), None, 1_700_000_000_124));
+    let thought = stage.annotate_event(&SessionEvent::thought(
+        text.to_string(),
+        None,
+        1_700_000_000_124,
+    ));
     let thought = identifier_batches(&thought);
     assert!(thought[0].line_text.is_empty());
 }

@@ -27807,7 +27807,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "Grid: the logical line's text, which every span of the batch is on."
+            "description": "Grid: the logical line's text, which every span of the batch is on.\nEvent text of a `Log` event: the annotated text, which the spans count\ncharacters of (its event's millisecond timestamp can be shared)."
           },
           "retracted": {
             "type": "array",

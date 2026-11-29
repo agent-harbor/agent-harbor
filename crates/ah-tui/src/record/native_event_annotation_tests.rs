@@ -275,7 +275,11 @@ async fn test_relayed_command_output_is_marked_on_the_recording_and_the_live_str
         .with_annotation(ah_recorder::shared_stage_for_workspace(ws.path()));
     let (live_tx, mut live_rx) = mpsc::channel::<SessionEvent>(16);
     let (trace_tx, trace_rx) = tokio::sync::broadcast::channel::<CoreEvent>(16);
-    let task = tokio::spawn(annotate_relayed_command_output(trace_rx, feed, Some(live_tx)));
+    let task = tokio::spawn(annotate_relayed_command_output(
+        trace_rx,
+        feed,
+        Some(live_tx),
+    ));
 
     let ts = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
     let chunk = |text: &str| CoreEvent::CommandChunk {
@@ -305,12 +309,19 @@ async fn test_relayed_command_output_is_marked_on_the_recording_and_the_live_str
         live.push(event);
     }
     for (name, events) in [("recording", &recorded), ("live stream", &live)] {
-        assert_eq!(events.len(), 1, "one batch, for the cited chunk only, on the {name}: {events:?}");
+        assert_eq!(
+            events.len(),
+            1,
+            "one batch, for the cited chunk only, on the {name}: {events:?}"
+        );
         let SessionEvent::IdentifierSpans(batch) = &events[0] else {
             panic!("an IdentifierSpans batch on the {name}: {events:?}");
         };
         assert_eq!(batch.source, SPAN_ACTIVITY);
-        assert_eq!(batch.event_timestamp, log.timestamp, "it names the logged event");
+        assert_eq!(
+            batch.event_timestamp, log.timestamp,
+            "it names the logged event"
+        );
         assert_eq!(batch.line_text, log.message, "it carries the logged text");
         let text = String::from_utf8_lossy(&batch.line_text).into_owned();
         let marked: Vec<String> = batch

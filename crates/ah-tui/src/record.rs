@@ -9214,7 +9214,10 @@ async fn annotate_relayed_command_output(
         let event = match trace.recv().await {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                warn!(skipped, "Command output arrived faster than it was annotated; some is unmarked");
+                warn!(
+                    skipped,
+                    "Command output arrived faster than it was annotated; some is unmarked"
+                );
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => break,
@@ -10432,9 +10435,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // relayed (`annotate_relayed_command_output`). Without the bridge above
     // nothing reaches the launcher's bridge either, so nothing is annotated.
     drop(relayed_trace_tx);
-    let relayed_output_annotation = relayed_trace_rx
-        .filter(|_| anti_halting_bridge.is_some())
-        .map(|trace| {
+    let relayed_output_annotation =
+        relayed_trace_rx.filter(|_| anti_halting_bridge.is_some()).map(|trace| {
             tokio::spawn(annotate_relayed_command_output(
                 trace,
                 feed_tx.clone(),

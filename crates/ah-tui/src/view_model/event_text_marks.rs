@@ -455,12 +455,14 @@ mod tests {
         // batch's `event_timestamp` names both, and the text it carries says
         // which one its characters count.
         let mut marks = EventTextMarks::default();
-        let log = |text: &str| SessionEvent::log(
-            ah_rest_api_contract::SessionLogLevel::Info,
-            text.to_string(),
-            Some("7".to_string()),
-            5,
-        );
+        let log = |text: &str| {
+            SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                text.to_string(),
+                Some("7".to_string()),
+                5,
+            )
+        };
         marks.observe(&log("running tests"));
         marks.observe(&log("failure in src/lib.rs"));
         let SessionEvent::IdentifierSpans(mut carried) = batch(5, &[(11, 21, "src/lib.rs")]) else {
