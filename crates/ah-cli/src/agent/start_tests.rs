@@ -1999,6 +1999,16 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
     assert!(direct_acp_structured_prompt_enabled(false, false));
 }
 
+/// Whether `config`'s system prompt carries the sub-session reporting
+/// fragment. Every launch has a system prompt now (the base prompt,
+/// ANC-AREQ4), so "not a sub-session" is the fragment's absence.
+fn carries_reporting_fragment(config: &AgentLaunchConfig) -> bool {
+    config
+        .system_prompt
+        .as_ref()
+        .is_some_and(|system| system.text.contains("Your final report is your deliverable"))
+}
+
 /// An empty start's role prompt is resolved for its **first follow-up**,
 /// and is stated on that turn only.
 ///
@@ -2051,11 +2061,20 @@ fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
     args.prompt = Some("work".to_string());
     assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
 
-    // And no `--role` resolves to nothing, which keeps every existing
-    // launch unchanged.
+    // And no `--role` resolves to the base prompt alone (ANC-AREQ4), on the
+    // same route.
     args.prompt = None;
     args.role = None;
-    assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+    let base = args
+        .role_preamble_for_first_follow_up()
+        .expect("resolves")
+        .expect("a launch without --role is delivered the base prompt");
+    assert!(
+        base.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && !base.contains("Adversarial Code Reviewer"),
+        "the base prompt and no role prompt: {}",
+        &base[..base.len().min(120)]
+    );
 
     // Once, not on every turn.
     let mut pending = Some("ROLE PROMPT".to_string());
@@ -3008,7 +3027,24 @@ async fn sub_session_reporting_launch_contract() {
             system.text.matches("Your final report is your deliverable").count(),
             1
         );
-        assert_eq!(config.prompt.as_deref(), Some("do the task"));
+        // Claude Code carries the system text on its own channel; Codex has
+        // none Agent Harbor delivers on, so the base prompt every launch
+        // receives (ANC-AREQ4) rides in front of the task.
+        let prompt = config.prompt.as_deref().expect("the task");
+        match software {
+            AgentSoftware::Claude => assert_eq!(prompt, "do the task"),
+            _ => {
+                assert!(
+                    prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+                        && prompt.ends_with("\n\ndo the task"),
+                    "{software:?}: the base prompt, then the task: {prompt}"
+                );
+                assert_eq!(
+                    prompt.matches("Your final report is your deliverable").count(),
+                    0
+                );
+            }
+        }
         let env: BTreeMap<_, _> = config.env_vars.iter().cloned().collect();
         let artifacts = PathBuf::from(&env["AH_SESSION_ARTIFACTS_DIR"]);
         let report = PathBuf::from(&env["AH_SESSION_REPORT_FILE"]);
@@ -3082,7 +3118,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            fork.system_prompt.is_none(),
+            !carries_reporting_fragment(&fork),
             "fork must inherit its prompt unchanged"
         );
         assert!(crate::sub_session_reporting::artifacts_dir(&fork).is_none());
@@ -3183,7 +3219,7 @@ async fn sub_session_reporting_launch_contract() {
         )
         .await
         .unwrap();
-    assert!(config.system_prompt.is_none());
+    assert!(!carries_reporting_fragment(&config));
     assert!(crate::sub_session_reporting::artifacts_dir(&config).is_none());
     {
         let _context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -3246,7 +3282,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            config.system_prompt.is_none(),
+            !carries_reporting_fragment(&config),
             "recording a top-level launch cannot make it its own child"
         );
     }
@@ -8359,6 +8395,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8516,6 +8553,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -12303,6 +12341,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
