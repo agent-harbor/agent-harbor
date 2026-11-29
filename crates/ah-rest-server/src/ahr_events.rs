@@ -2831,6 +2831,271 @@ pub async fn session_events_after(
     .await?
 }
 
+/// The fixture of the producer-topic catch-up tests (HHP-M6, condition (A)
+/// of the lead's review): a direct session's recording and store rows as
+/// the hub writes them, and the answer today's whole read gives.
+#[cfg(test)]
+pub(crate) mod catch_up_fixture {
+    use super::*;
+    use crate::active_session::EventId;
+
+    /// How [`producer_session`] builds the session.
+    pub(crate) struct Options {
+        /// Uploads, numbered `0..uploads` by the producer.
+        pub uploads: u32,
+        /// After which upload each hub event happens (non-decreasing); hub
+        /// event `i` gets store seq `i + 1` and anchor `p` = that upload.
+        pub hub_after: Vec<u32>,
+        /// Uploads per recording block (each batch an upload flushes).
+        pub per_block: u32,
+        /// `Some((hub event, upload))`: that hub event's mirror is written
+        /// late, after the given upload, though its row is anchored at its
+        /// own `p` (the edge case of test (2)).
+        pub late_mirror: Option<(usize, u32)>,
+        /// Fold the recording, so its checkpoints exist (test (3) does not).
+        pub fold: bool,
+    }
+
+    impl Default for Options {
+        fn default() -> Self {
+            Self {
+                uploads: 10_000,
+                hub_after: (0..10).map(|i| 999 + i * 1_000).collect(),
+                per_block: 25,
+                late_mirror: None,
+                fold: true,
+            }
+        }
+    }
+
+    /// A direct session written as the hub writes one.
+    pub(crate) struct ProducerSession {
+        pub db: ah_local_db::Database,
+        pub dir: tempfile::TempDir,
+        pub session_id: String,
+        /// Each hub event's id, `p.k`, in store order.
+        pub hub_events: Vec<EventId>,
+        pub registry: AhrEventWriterRegistry,
+    }
+
+    fn upload(index: u32) -> SessionEvent {
+        SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("upload {index}"),
+            None,
+            u64::from(index),
+        )
+    }
+
+    fn hub_event(index: usize) -> SessionEvent {
+        SessionEvent::status(
+            ah_rest_api_contract::SessionStatus::Running,
+            1_000_000 + index as u64,
+        )
+    }
+
+    /// Write the session: uploads as producer records (`event_idx` = the
+    /// producer's number), each hub event as its store row (seq `k`, its
+    /// anchor `p` in the payload) and its mirror in the recording at the
+    /// hub's own count (the in-memory list's length: every event so far),
+    /// then fold the recording when asked.
+    pub(crate) async fn producer_session(options: Options) -> ProducerSession {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = ah_local_db::Database::open_in_memory().await.expect("database");
+        let registry = AhrEventWriterRegistry::new(
+            dir.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let session_id = "direct-catch-up".to_string();
+        let store = ah_local_db::SessionEventStore::new(db.pool());
+        let mut hub_events = Vec::new();
+        let mut late: Option<SessionEvent> = None;
+        let mut hub_count = 0_u32;
+        let mut next_hub = 0_usize;
+        for index in 0..options.uploads {
+            let (written, failed) = registry.write_raw_records(
+                &session_id,
+                vec![session_event_to_record(&upload(index), index, &session_id)],
+            );
+            assert!(written == 1 && failed.is_none(), "upload {index}: {failed:?}");
+            while options.hub_after.get(next_hub) == Some(&index) {
+                let event = hub_event(next_hub);
+                let (kind, payload) =
+                    crate::models::durable_session_event_kind(&event).expect("kind");
+                let payload = crate::models::with_stream_anchor(payload, u64::from(index));
+                let seq = store
+                    .append(&session_id, &kind, Some(&payload))
+                    .await
+                    .expect("store row");
+                hub_events.push(EventId::new(
+                    u64::from(index),
+                    u32::try_from(seq).expect("seq"),
+                ));
+                if options.late_mirror.map(|(hub, _)| hub) == Some(next_hub) {
+                    late = Some(event);
+                } else {
+                    registry
+                        .write_event(&session_id, &event, index + 1 + hub_count)
+                        .expect("mirror");
+                }
+                hub_count += 1;
+                next_hub += 1;
+            }
+            if let (Some((_, after)), true) = (options.late_mirror, late.is_some()) {
+                if after == index {
+                    let event = late.take().expect("late mirror");
+                    registry
+                        .write_event(&session_id, &event, index + 1 + hub_count)
+                        .expect("late mirror");
+                }
+            }
+            if index % options.per_block == options.per_block - 1 {
+                registry.flush_session(&session_id);
+            }
+        }
+        registry.flush_session(&session_id);
+        let session = ProducerSession {
+            db,
+            dir,
+            session_id,
+            hub_events,
+            registry,
+        };
+        if options.fold {
+            session.fold().await;
+        }
+        session
+    }
+
+    impl ProducerSession {
+        /// The session's `events.ahr`.
+        pub(crate) fn path(&self) -> PathBuf {
+            events_ahr_path(self.dir.path(), &self.session_id)
+        }
+
+        /// Fold the recording (summary, wait state, checkpoints).
+        pub(crate) async fn fold(&self) {
+            let maintainer = Arc::new(crate::recording_summaries::RecordingSummaryMaintainer::new(
+                self.db.pool().clone(),
+                self.dir.path().to_path_buf(),
+                tokio::runtime::Handle::current(),
+                None,
+            ));
+            maintainer.notify(&self.session_id);
+            maintainer.settle().await;
+        }
+
+        /// What today's whole read gives after `after`: every store row and
+        /// every record of the recording, merged by
+        /// [`crate::handlers::topic_event_stream::assemble_producer_history`],
+        /// in topic order.
+        pub(crate) async fn whole_answer(&self, after: EventId) -> Vec<(EventId, SessionEvent)> {
+            let rows = ah_local_db::SessionEventStore::new(self.db.pool())
+                .read_after(&self.session_id, 0)
+                .await
+                .expect("store rows")
+                .into_iter()
+                .filter_map(|row| Some((u64::try_from(row.seq).ok()?, row.payload?)))
+                .collect();
+            let mut recorded = Vec::new();
+            visit_indexed_session_events(&self.path(), |index, event| {
+                recorded.push((index, event));
+            })
+            .expect("recording");
+            crate::handlers::topic_event_stream::assemble_producer_history(rows, recorded)
+                .into_iter()
+                .filter(|(id, _)| *id > after)
+                .collect()
+        }
+    }
+
+    /// The fixture writes what it says: the whole answer holds every upload
+    /// and every hub event with its `p.k`, in order; the fold stored
+    /// checkpoints; and the reader, from the checkpoint before a late
+    /// cursor, finds the uploads the whole answer has after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_producer_fixture_writes_a_direct_session_as_the_hub_does() {
+        let session = producer_session(Options::default()).await;
+        let all = session.whole_answer(EventId::default()).await;
+        let hub: Vec<EventId> = all
+            .iter()
+            .filter(|(id, _)| id.sub > 0)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(hub, session.hub_events, "every hub event once, as p.k");
+        assert_eq!(all.len(), 10_000 - 1 + 10, "uploads after 0, and the hub events");
+        assert!(all.windows(2).all(|pair| pair[0].0 < pair[1].0), "topic order");
+        assert!(
+            !ah_local_db::RecordingEventCheckpoints::all(session.db.pool(), &session.session_id)
+                .await
+                .expect("checkpoints")
+                .is_empty()
+        );
+        let cursor = EventId::new(9_900, 0);
+        let read = session_events_after(
+            &session.db,
+            session.dir.path(),
+            &session.session_id,
+            Some(9_900),
+            usize::MAX,
+        )
+        .await
+        .expect("read");
+        // ~100 records after the cursor, a checkpoint interval (64), a block
+        // (25), and the few the mirrors' higher indexes add to the running max.
+        assert!(read.start > 0 && read.decoded <= 250, "from a checkpoint: {read:?}");
+        let uploads_after: Vec<u32> = session
+            .whole_answer(cursor)
+            .await
+            .iter()
+            .filter(|(id, _)| id.sub == 0)
+            .map(|(id, _)| u32::try_from(id.seq).expect("idx"))
+            .collect();
+        let read_uploads: Vec<u32> = read
+            .events
+            .iter()
+            .map(|(index, _)| *index)
+            .filter(|index| uploads_after.contains(index))
+            .collect();
+        assert_eq!(read_uploads, uploads_after);
+    }
+
+    /// The edge case is written as described: the late mirror lands after the
+    /// given upload, and the whole answer still has its hub event once, at
+    /// its own `p.k`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_late_mirror_lands_after_its_upload_and_keeps_its_id() {
+        let session = producer_session(Options {
+            uploads: 400,
+            hub_after: vec![99, 199, 299],
+            late_mirror: Some((1, 350)),
+            ..Options::default()
+        })
+        .await;
+        let all = session.whole_answer(EventId::default()).await;
+        let hub: Vec<EventId> = all
+            .iter()
+            .filter(|(id, _)| id.sub > 0)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(hub, session.hub_events);
+        let mut positions = Vec::new();
+        visit_indexed_session_events(&session.path(), |index, event| {
+            positions.push((index, event));
+        })
+        .expect("recording");
+        let late = positions
+            .iter()
+            .position(|(_, event)| *event == hub_event(1))
+            .expect("the late mirror is recorded");
+        let upload_350 = positions
+            .iter()
+            .position(|(_, event)| *event == upload(350))
+            .expect("upload 350");
+        assert!(late > upload_350, "written after upload 350");
+    }
+}
+
 pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
     if !events_ahr_path.exists() {
         debug!(
