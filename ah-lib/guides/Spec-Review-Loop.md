@@ -33,7 +33,7 @@ Companions: [Provisional-Issues](./Provisional-Issues.md) (the confirmation life
    explanation. Specs carry `Proposed` until a named person approves; an agent never approves.
 7. **Record the gap.** Every spec fix names an issue record or a milestones file describing how to get from
    today's implementation to the described design, or the evidence that none is needed (code already matches;
-   an existing milestone item plans it). A spec commit with neither is unfinished. Do not implement here.
+   an existing milestone item plans it). A spec commit with neither is unfinished. Do not implement here. Where the gap is observable behaviour a test can exercise, also add a strict expected-failure test in the owning repository ([Provisional-Issues](./Provisional-Issues.md), "Where the failing test lives"), so CI notices the day it passes. A fix that only edits a document needs none.
 8. **Review again, clean.** Re-pack the improved clusters from the latest text and review with the same
    prompt, mentioning no earlier round or finding. Repeat until a round finds nothing critical.
 

@@ -94,3 +94,9 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   with the gap inside an issue record, and some name no gap record at all).
 - **Landing hold on `agents`** (operator via main-manager, 2026-11-29): no direct push to the `agents` branch of agent-harbor or platform until the consolidated landing (land-queue3@agent-upgrades) reports its SHA. Campaign sessions commit locally and report SHAs under `pending push to agents`; the manager pushes after the landing. The campaign branches `bundle-m6@spec-review` and `attach-feature@spec-review` stay unregistered.
 - **Landing hold lifted** (operator via main-manager, 2026-11-29 ~20:40): the consolidated landing is on `agents` at `be610611c7`. The 32 commits held in session clones are being landed by three fleet sessions (`land-b001`, `land-b002`, `land-b003`): agent-harbor clones through a registered branch in the landing queue, platform clones by direct fast-forward push. Confirmation sessions land normally again.
+- **Pin testable behaviour with a strict expected-failure test** (operator, 2026-11-29). Whenever a gap record
+  describes observable behaviour of an implementation that a test can exercise, the confirmation session adds a
+  strict expected-failure test in the owning repository (an unexpected pass turns CI red, so the fix flips it and
+  an accidental fix is noticed), or a `provisional/<property>` branch where the framework has no such marker.
+  The rule is not universal: a fix that is only a document edit (a contradiction, a missing name, process text)
+  gets no test, and the report says `no test: <reason>`. Mechanism: `ah-lib/guides/Provisional-Issues.md`.
