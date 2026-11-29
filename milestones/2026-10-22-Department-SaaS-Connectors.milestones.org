@@ -3245,9 +3245,9 @@
 
     - spec: specs/Department-SaaS-Connectors.md
       sections: Capabilities and Grant Bundles for Connector Tool Calls (item 2 of "Argument-conditioned selection" under § The manifest rule; the M6 bullet of "What M4, M5 and M6 implement")
-      summary: Item 2 ended the Google Docs ancestor chain at "a folder that has no parent", which a folder whose parent the executor credential cannot see also satisfies, so a chain cut short below a legal ancestor would count as complete. Item 2 and the M6 bullet now run the chain up to and including the root folder of the document's My Drive or shared drive, and refuse a chain that does not end at a root, as the handler text above (db1f3f20a5, `gdocs.comments.reply` step 3) requires. This edits text approved 2026-11-28 by operator (relayed by fm-mgr); the amendment is agent-proposed and marked pending in place.
-      commits: pending commit
-      approval: pending
+      summary: Item 2 ended the Google Docs ancestor chain at "a folder that has no parent", which a folder whose parent the executor credential cannot see also satisfies, so a chain cut short below a legal ancestor would count as complete. Item 2 and the M6 bullet now run the chain up to and including the root folder of the document's My Drive or shared drive, and refuse a chain that does not end at a root, as the handler text above (db1f3f20a5, `gdocs.comments.reply` step 3) requires. This edits text approved 2026-11-28 by operator (relayed by fm-mgr); the amendment is marked in place.
+      commits: b912097a97
+      approval: approved 2026-11-29 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode

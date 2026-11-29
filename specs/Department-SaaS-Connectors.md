@@ -3499,10 +3499,10 @@ The agent can neither choose nor dodge the selection:
    equal `folder_ids`, in order, and the last is a root: a chain that stops
    at a folder whose parent the credential cannot see is refused, never
    taken as complete (§ Legal and knowledge connector handlers,
-   `gdocs.comments.reply`, step 3). _(Amended 2026-11-29, agent-proposed,
-   `approval: pending`: the chain ends at a root, as the handler text
-   requires; the approved wording ended it at "a folder that has no
-   parent", which a hidden parent also produces.)_
+   `gdocs.comments.reply`, step 3). _(Amended 2026-11-29, approved
+   2026-11-29 by operator (relayed by fm-mgr): the chain ends at a root, as
+   the handler text requires; the earlier wording ended it at "a folder that
+   has no parent", which a hidden parent also produces.)_
 
    **When the walk cannot complete.** The list has at most 100 folders, the
    nesting limit of a shared drive
