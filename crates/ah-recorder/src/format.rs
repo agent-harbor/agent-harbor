@@ -124,7 +124,8 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         | SessionEvent::AgentSessionReport(_)
-        | SessionEvent::LlmUsageTiming(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::LlmUsageTiming(_)
+        | SessionEvent::RunnerReport(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

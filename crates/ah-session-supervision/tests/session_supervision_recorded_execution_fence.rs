@@ -41,6 +41,24 @@
 //! 6. **A recorded path that is this process's own cgroup** is
 //!    `Unverifiable`, and its fence is refused before anything is signalled.
 //!
+//! The second test, `test_session_supervision_rehydration_removes_empty_cgroups_of_ended_executions`,
+//! covers §3.4 rule 4 (operator decision 2026-11-25): rehydration removes the
+//! empty cgroups of an execution it classified as ended
+//! (`ExecutionContainmentRecord::remove_ended_cgroups`), in the same
+//! isolation and with the same stand-in runner, which this time moves itself
+//! into its `runner` leaf beside the session cgroup as the real runner does
+//! (`ah_proc_contain::linux::delegation`). Cases:
+//!
+//! 1. **The runner still runs** and its agent ended: the session cgroup is
+//!    kept (the runner removes it itself), and nothing is removed.
+//! 2. **The runner is gone too**: the session cgroup, the runner's leaf and
+//!    its `ah-runner-*` subtree are removed, each recorded `Removed`.
+//! 3. **A running execution** of a lost runner is not ended: nothing is
+//!    removed; once fenced, its cgroups go.
+//! 4. **Another boot**: nothing is removed.
+//! 5. **A subtree that is a unit** (`*.service`): the session cgroup is
+//!    removed, the leaf and the unit are kept for the unit's stop.
+//!
 //! Output goes to the test's own log (`contract::TestLog`), named on stderr
 //! only when it fails.
 
@@ -53,9 +71,9 @@ use std::time::{Duration, Instant};
 
 use ah_proc_contain::contract::linux::{Isolation, LinuxHost, isolated};
 use ah_proc_contain::contract::{ContractHost as _, TestLog};
-use ah_proc_contain::linux::SessionContainer;
+use ah_proc_contain::linux::{AbsenceProof, SessionContainer};
 use ah_session_supervision::recorded_execution::{
-    FenceOutcome, FenceRefusal, RecordedExecutionState,
+    FenceOutcome, FenceRefusal, RecordedExecutionState, RemovalOutcome, RunnerCgroup,
 };
 use ah_session_supervision::session_oom::ExecutionContainmentRecord;
 
@@ -250,7 +268,13 @@ fn test_session_supervision_recorded_execution_is_validated_and_fenced() {
     }
     let fenced = recorded.fence(PATIENCE);
     log.record(format!("running: fence {fenced:?}"));
-    assert_eq!(fenced, Ok(FenceOutcome::ConfirmedGone { signalled: true }));
+    assert_eq!(
+        fenced,
+        Ok(FenceOutcome::ConfirmedGone {
+            signalled: true,
+            proved_by: AbsenceProof::SessionCgroup
+        })
+    );
     assert!(
         !running(root) && !running(child),
         "running: a member survived the fence"
@@ -280,7 +304,10 @@ fn test_session_supervision_recorded_execution_is_validated_and_fenced() {
     );
     assert_eq!(
         recorded.fence(PATIENCE),
-        Ok(FenceOutcome::ConfirmedGone { signalled: true })
+        Ok(FenceOutcome::ConfirmedGone {
+            signalled: true,
+            proved_by: AbsenceProof::SessionCgroup
+        })
     );
     assert!(!running(child), "leftover: the child survived the fence");
     case.remove();
@@ -310,7 +337,10 @@ fn test_session_supervision_recorded_execution_is_validated_and_fenced() {
     );
     assert_eq!(
         recorded.fence(PATIENCE),
-        Ok(FenceOutcome::ConfirmedGone { signalled: false })
+        Ok(FenceOutcome::ConfirmedGone {
+            signalled: false,
+            proved_by: AbsenceProof::SessionCgroup
+        })
     );
     assert!(
         running(root),
@@ -376,5 +406,259 @@ fn test_session_supervision_recorded_execution_is_validated_and_fenced() {
     unrelated.wait().expect("reap the unrelated process");
     reuser.kill().expect("kill the reuser");
     reuser.wait().expect("reap the reuser");
+    log.record("all cases passed");
+}
+
+/// An agent root that reports, then exits once the test has read its start
+/// time (it creates `$REPORT.go`), so its runner, which reaps it, cannot
+/// reap it before the test knows its identity.
+const AGENT_EXITING_ON_GO: &str = r#"echo "agent $$" >> "$REPORT"
+while [ ! -e "$REPORT.go" ]; do sleep 0.05; done
+exit 0"#;
+
+/// Let an [`AGENT_EXITING_ON_GO`] root exit and wait until it is reaped.
+fn let_exit(report: &Path, root: u32) {
+    fs::write(report.with_extension("go"), b"").expect("the go file");
+    wait_until("the root is reaped", || stat(root).is_none());
+}
+
+const CLEANUP_NAME: &str =
+    "test_session_supervision_rehydration_removes_empty_cgroups_of_ended_executions";
+
+/// A runner that moves itself into `leaf`, starts `agent` as a child that
+/// joins `session` first, reaps it when it ends, and then waits until
+/// killed. Returns the runner and the agent root's PID and start time.
+fn runner_in_leaf(report: &Path, leaf: &Path, session: &Path, agent: &str) -> (Child, u32, u64) {
+    let script = r#"echo 0 > "$LEAF/cgroup.procs" || exit 1
+( echo 0 > "$JOIN" || exit 1; exec sh -c "$AGENT" ) &
+wait
+exec sleep 3600"#;
+    let runner: Child = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("REPORT", report)
+        .env("LEAF", leaf)
+        .env("JOIN", session.join("cgroup.procs"))
+        .env("AGENT", agent)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start the runner");
+    let root = reported(report, "agent");
+    let start = stat(root).map(|(_, start)| start).expect("the root's start time");
+    (runner, root, start)
+}
+
+/// A runner's subtree named `subtree`, with its `runner` leaf and its
+/// session cgroup, as `ah_proc_contain::linux::delegation` lays it out.
+struct Layout {
+    dir: tempfile::TempDir,
+    subtree: PathBuf,
+    leaf: PathBuf,
+    session: PathBuf,
+}
+
+impl Layout {
+    fn new(root: &Path, subtree: &str) -> Self {
+        let subtree = root.join(subtree);
+        fs::create_dir(&subtree).expect("the runner's subtree");
+        let leaf = subtree.join("runner");
+        fs::create_dir(&leaf).expect("the runner's leaf");
+        let session = SessionContainer::with_cgroup(&subtree, "session")
+            .expect("session cgroup")
+            .cgroup_dir()
+            .expect("cgroup tier")
+            .to_path_buf();
+        Self {
+            dir: tempfile::tempdir().expect("tempdir"),
+            subtree,
+            leaf,
+            session,
+        }
+    }
+
+    fn report(&self) -> PathBuf {
+        self.dir.path().join("report")
+    }
+}
+
+fn outcomes(
+    cleanup: &ah_session_supervision::recorded_execution::EndedCgroupCleanup,
+) -> Vec<(RunnerCgroup, RemovalOutcome)> {
+    cleanup
+        .removals
+        .iter()
+        .map(|removal| (removal.cgroup, removal.outcome.clone()))
+        .collect()
+}
+
+fn kill_and_reap(mut child: Child) {
+    child.kill().expect("SIGKILL the runner");
+    child.wait().expect("reap the runner");
+}
+
+#[test]
+fn test_session_supervision_rehydration_removes_empty_cgroups_of_ended_executions() {
+    let Some(env) = isolated(CLEANUP_NAME, Isolation::DelegatedScopeAndPidNamespace) else {
+        return;
+    };
+    let mut log = TestLog::new(CLEANUP_NAME).expect("test log");
+
+    // 1 and 2: the agent ended; first the runner still runs, then it is gone.
+    let layout = Layout::new(&env.delegated_root, "ah-runner-ended-7");
+    let (runner, root, start) = runner_in_leaf(
+        &layout.report(),
+        &layout.leaf,
+        &layout.session,
+        AGENT_EXITING_ON_GO,
+    );
+    let_exit(&layout.report(), root);
+    let recorded = record(&layout.session, root, start);
+    let cleanup = recorded.remove_ended_cgroups();
+    log.record(format!("runner alive: {cleanup:?}"));
+    assert_eq!(cleanup.state, RecordedExecutionState::Gone);
+    let found = outcomes(&cleanup);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [(RunnerCgroup::Session, RemovalOutcome::Kept(_))]
+        ),
+        "runner alive: {found:?}"
+    );
+    assert!(
+        layout.session.is_dir() && layout.leaf.is_dir() && layout.subtree.is_dir(),
+        "runner alive: a cgroup was removed while the runner runs"
+    );
+    kill_and_reap(runner);
+    wait_until("the runner's leaf is empty", || {
+        fs::read_to_string(layout.leaf.join("cgroup.procs"))
+            .is_ok_and(|text| text.trim().is_empty())
+    });
+    let cleanup = recorded.remove_ended_cgroups();
+    log.record(format!("runner gone: {cleanup:?}"));
+    assert_eq!(
+        outcomes(&cleanup),
+        vec![
+            (RunnerCgroup::Session, RemovalOutcome::Removed),
+            (RunnerCgroup::RunnerLeaf, RemovalOutcome::Removed),
+            (RunnerCgroup::RunnerSubtree, RemovalOutcome::Removed),
+        ]
+    );
+    assert!(
+        !layout.session.exists() && !layout.leaf.exists() && !layout.subtree.exists(),
+        "runner gone: a cgroup recorded as removed is still there"
+    );
+    assert_eq!(cleanup.removals[0].path, layout.session);
+    assert_eq!(cleanup.removals[2].path, layout.subtree);
+
+    // 3: a lost runner whose agent still runs.
+    let layout = Layout::new(&env.delegated_root, "ah-runner-running-8");
+    let (runner, root, start) = runner_in_leaf(
+        &layout.report(),
+        &layout.leaf,
+        &layout.session,
+        AGENT_WITH_CHILD,
+    );
+    let child = reported(&layout.report(), "child");
+    kill_and_reap(runner);
+    let recorded = record(&layout.session, root, start);
+    let cleanup = recorded.remove_ended_cgroups();
+    log.record(format!("running: {cleanup:?}"));
+    assert!(
+        matches!(cleanup.state, RecordedExecutionState::Running { .. }),
+        "running: read as {:?}",
+        cleanup.state
+    );
+    assert!(
+        cleanup.removals.is_empty(),
+        "running: {:?}",
+        cleanup.removals
+    );
+    assert!(
+        running(root) && running(child),
+        "running: the cleanup signalled"
+    );
+    assert!(
+        layout.session.is_dir(),
+        "running: the session cgroup was removed"
+    );
+    assert!(
+        matches!(
+            recorded.fence(PATIENCE),
+            Ok(FenceOutcome::ConfirmedGone { .. })
+        ),
+        "running: the fence did not confirm"
+    );
+    let cleanup = recorded.remove_ended_cgroups();
+    log.record(format!("running, fenced: {cleanup:?}"));
+    assert!(
+        outcomes(&cleanup)
+            .iter()
+            .all(|(_, outcome)| *outcome == RemovalOutcome::Removed)
+            && cleanup.removals.len() == 3,
+        "running, fenced: {:?}",
+        cleanup.removals
+    );
+
+    // 4: another boot.
+    let layout = Layout::new(&env.delegated_root, "ah-runner-boot-9");
+    let other_boot = ExecutionContainmentRecord {
+        boot_id: "00000000-0000-0000-0000-000000000000".into(),
+        ..record(&layout.session, 4_000_000, 1)
+    };
+    let cleanup = other_boot.remove_ended_cgroups();
+    log.record(format!("other boot: {cleanup:?}"));
+    assert!(
+        matches!(cleanup.state, RecordedExecutionState::OtherBoot { .. }),
+        "other boot: read as {:?}",
+        cleanup.state
+    );
+    assert!(
+        cleanup.removals.is_empty(),
+        "other boot: {:?}",
+        cleanup.removals
+    );
+    assert!(
+        layout.session.is_dir(),
+        "other boot: the session cgroup was removed"
+    );
+    for dir in [&layout.session, &layout.leaf, &layout.subtree] {
+        fs::remove_dir(dir).expect("the test removes its own cgroup");
+    }
+
+    // 5: the runner's subtree is a unit of its own.
+    let layout = Layout::new(&env.delegated_root, "ah-runner-unit-10.service");
+    let (runner, root, start) = runner_in_leaf(
+        &layout.report(),
+        &layout.leaf,
+        &layout.session,
+        AGENT_EXITING_ON_GO,
+    );
+    let_exit(&layout.report(), root);
+    kill_and_reap(runner);
+    wait_until("the runner's leaf is empty", || {
+        fs::read_to_string(layout.leaf.join("cgroup.procs"))
+            .is_ok_and(|text| text.trim().is_empty())
+    });
+    let cleanup = record(&layout.session, root, start).remove_ended_cgroups();
+    log.record(format!("unit: {cleanup:?}"));
+    let found = outcomes(&cleanup);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [
+                (RunnerCgroup::Session, RemovalOutcome::Removed),
+                (RunnerCgroup::RunnerLeaf, RemovalOutcome::Kept(_)),
+                (RunnerCgroup::RunnerSubtree, RemovalOutcome::Kept(_)),
+            ]
+        ),
+        "unit: {found:?}"
+    );
+    assert!(
+        layout.leaf.is_dir() && layout.subtree.is_dir(),
+        "unit: the unit's cgroups were removed"
+    );
+    for dir in [&layout.leaf, &layout.subtree] {
+        fs::remove_dir(dir).expect("the test removes its own cgroup");
+    }
     log.record("all cases passed");
 }

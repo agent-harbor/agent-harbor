@@ -2730,6 +2730,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
                             "LlmUsageTiming".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
+                            "RunnerReport".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4372,6 +4375,9 @@ fn convert_api_session_event(
         // A task-manager connection's carrier (a `SessionEventSeq` frame,
         // which this socket ignores); never an event of its own.
         ApiSessionEvent::LlmUsageTiming(_) => None,
+        // A runner's report travels the same way (Agent Session Supervision
+        // §3.3); never an event of its own.
+        ApiSessionEvent::RunnerReport(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

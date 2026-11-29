@@ -77,6 +77,10 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-server = { workspace = true }
+# The runner's session cgroup and OOM evidence (`record/session_containment.rs`,
+# Linux) and its reports to the daemon (`recorder_control_link.rs`), Agent
+# Session Supervision §3.3 and §5, milestone M4.
+ah-session-supervision = { workspace = true }
 ah-sudo-broker = { workspace = true }
 ah-test-scenarios = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
@@ -199,11 +203,6 @@ which = { workspace = true }
 # `tests/dashboard_switch_reaping.rs` asks which spawned pids are still
 # children of the test process (`ah_test_process_tree::children`), and writes
 # its tmux stand-in without the `ETXTBSY` race.
-# The runner's session cgroup and its OOM evidence (`record/session_containment.rs`,
-# Agent Session Supervision §5, milestone M4) are Linux-only.
-[target.'cfg(target_os = "linux")'.dependencies]
-ah-session-supervision = { workspace = true }
-
 [target.'cfg(unix)'.dev-dependencies]
 ah-test-process-tree = { workspace = true }
 

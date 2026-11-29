@@ -203,6 +203,7 @@ pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
+pub mod supervised_launch;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor
 /// provisioning via the durable-lease + orchestrator path, source-lease

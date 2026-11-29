@@ -174,6 +174,7 @@ pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
 pub mod sub_session_reporting;
+pub mod supervised_cli_launch;
 /// Parent-only messaging over the supervisor capability.
 pub mod supervisor_message;
 pub mod supervisor_notify;

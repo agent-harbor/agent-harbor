@@ -532,9 +532,10 @@ pub use session_obligations::{
     LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
     NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
     PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
-    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RunnerReportRecording,
+    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
+    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
+    StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
     ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared

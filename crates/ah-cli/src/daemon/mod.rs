@@ -66,6 +66,7 @@ pub mod server_pool;
 pub(crate) mod shutdown;
 pub(crate) mod startup_progress;
 pub mod status;
+pub mod supervision_settings;
 pub mod test_run_binding;
 pub mod upgrade;
 pub mod vault_sync_startup;

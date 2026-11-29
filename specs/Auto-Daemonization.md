@@ -1236,6 +1236,24 @@ This preserves the "agents run in the foreground of the terminal that
 launched them" expectation. The daemon is **invisible** to the user
 during normal terminal use; it is just where bookkeeping happens.
 
+A **supervised** launch does not take steps 3 and 4: the CLI asks the daemon
+to launch the session, and the daemon commits the launch obligation, starts
+and owns the session's runner, and answers once the agent is live; the CLI
+then becomes the session's viewer through the handle in the daemon's reply
+(`ah session attach --launched <id>`). The request is the control RPC's
+`LaunchSupervisedSession`; any process of the user may send it, and a
+sub-session's agent under its parent's authority. A daemon too old to serve
+it is replaced through the discovery and on-demand spawn below; when it
+cannot be, the CLI refuses the supervised launch and never falls back to an
+unsupervised one
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decisions 2026-11-25 and 2026-11-26;
+[Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)).
+The discovery and on-demand spawn below are how it reaches the daemon.
+_Amendment (Agent Session Supervision M4 P3, 2026-11-25; the request,
+callers, handle and older-daemon behaviour recorded from the operator
+decision of 2026-11-26, M4 P3b)._
+
 **(b) Daemon-spawned (for WebUI/GUI-initiated tasks):**
 
 When the user creates a task from the WebUI, there is no inheriting

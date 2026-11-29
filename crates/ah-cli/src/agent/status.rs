@@ -717,6 +717,9 @@ impl AgentStatusArgs {
             }
             // A hop carrier, folded into its usage record before storage.
             SessionEvent::LlmUsageTiming(_) => {}
+            // A runner's report to its daemon, never stored (Agent Session
+            // Supervision §3.3).
+            SessionEvent::RunnerReport(_) => {}
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

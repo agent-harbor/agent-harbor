@@ -36,11 +36,21 @@
 //! the execution, fence it, and collect its OOM evidence
 //! (`ExecutionContainmentRecord::observe_end`).
 //!
-//! Delivering the end record to the daemon, beyond the manifest and the log,
-//! is the runner protocol's (M4 deliverable 6); deciding recovery from it is
-//! M5's.
+//! The runner also reports to its daemon (Agent Session Supervision §3.3,
+//! operator decision 2026-11-25; M4 deliverable 6): [`RunnerContainment::reporter`]
+//! makes its heartbeats, with the execution epoch its launch gave it
+//! (`ah agent record --execution-epoch`, which the daemon passes from the
+//! launch fence it consumed; also written to the manifest as
+//! `containment.execution_epoch`) and the session cgroup's state, every
+//! `--heartbeat-interval`, and
+//! [`RunnerContainment::finish_and_report`] observes the end and returns the
+//! `ended` report carrying the end record, which the runner sends on its
+//! control link. Deciding recovery from it is M5's.
 
 use std::path::{Path, PathBuf};
+
+use ah_domain_types::session_supervision::RunnerReport;
+use ah_session_supervision::runner_reports::RunnerReporter;
 
 #[cfg(target_os = "linux")]
 use tracing::info;
@@ -101,6 +111,10 @@ pub(crate) struct RunnerContainment {
     /// by the Linux end observation.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     exit: Option<(Option<u32>, bool)>,
+    /// The execution epoch the launch gave this runner, if any.
+    execution_epoch: Option<u64>,
+    /// The runner's reports to its daemon, for a runner of a session.
+    reporter: Option<RunnerReporter>,
 }
 
 /// Set `key` of the runner manifest at `path` to `value`, keeping the rest.
@@ -140,8 +154,12 @@ pub(crate) fn update_manifest(path: &Path, key: &str, value: serde_json::Value) 
     }
 }
 
-/// Set the manifest's [`MANIFEST_KEY`], when there is a manifest.
-fn write_containment(manifest: Option<&Path>, value: serde_json::Value) {
+/// Set the manifest's [`MANIFEST_KEY`], when there is a manifest, with the
+/// execution epoch the runner reports (`execution_epoch`) when it has one.
+fn write_containment(manifest: Option<&Path>, epoch: Option<u64>, mut value: serde_json::Value) {
+    if let (Some(epoch), Some(object)) = (epoch, value.as_object_mut()) {
+        object.insert("execution_epoch".to_owned(), serde_json::json!(epoch));
+    }
     if let Some(path) = manifest {
         update_manifest(path, MANIFEST_KEY, value);
     }
@@ -149,14 +167,23 @@ fn write_containment(manifest: Option<&Path>, value: serde_json::Value) {
 
 impl RunnerContainment {
     /// Establish the session cgroup of the runner of `session_id`, whose
-    /// manifest is `manifest`. Moves this process into its leaf on success.
-    /// A runner of no recorded session has no containment.
-    pub(crate) fn establish(session_id: Option<&str>, manifest: Option<&Path>) -> Self {
+    /// manifest is `manifest`, launched under `execution_epoch` (its
+    /// `--execution-epoch`) and reporting every `heartbeat_interval`. Moves
+    /// this process into its leaf on success. A runner of no recorded session
+    /// has no containment.
+    pub(crate) fn establish(
+        session_id: Option<&str>,
+        manifest: Option<&Path>,
+        execution_epoch: Option<u64>,
+        heartbeat_interval: std::time::Duration,
+    ) -> Self {
         let mut containment = Self {
             manifest: manifest.map(Path::to_path_buf),
             #[cfg(target_os = "linux")]
             established: None,
             exit: None,
+            execution_epoch,
+            reporter: None,
         };
         let Some(session_id) = session_id else {
             return containment;
@@ -171,10 +198,28 @@ impl RunnerContainment {
                         memory = established.parent.memory_unavailable.is_none(),
                         "the session cgroup is established"
                     );
+                    containment.reporter = Some(
+                        RunnerReporter::new(
+                            session_id,
+                            containment.execution_epoch,
+                            established.container.cgroup_dir().map(Path::to_path_buf),
+                            None,
+                        )
+                        .with_heartbeat_interval(heartbeat_interval),
+                    );
                     containment.established = Some(established);
                 }
                 Err(reason) => {
                     info!(%reason, "no session cgroup; the agent runs without one");
+                    containment.reporter = Some(
+                        RunnerReporter::new(
+                            session_id,
+                            containment.execution_epoch,
+                            None,
+                            Some(reason.clone()),
+                        )
+                        .with_heartbeat_interval(heartbeat_interval),
+                    );
                     containment.write(serde_json::json!({
                         "status": "unavailable",
                         "reason": reason,
@@ -184,17 +229,48 @@ impl RunnerContainment {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = session_id;
+            let reason = "session cgroups are Linux-only";
+            containment.reporter = Some(
+                RunnerReporter::new(
+                    session_id,
+                    containment.execution_epoch,
+                    None,
+                    Some(reason.to_string()),
+                )
+                .with_heartbeat_interval(heartbeat_interval),
+            );
             containment.write(serde_json::json!({
                 "status": "unavailable",
-                "reason": "session cgroups are Linux-only",
+                "reason": reason,
             }));
         }
         containment
     }
 
     fn write(&self, value: serde_json::Value) {
-        write_containment(self.manifest.as_deref(), value);
+        write_containment(self.manifest.as_deref(), self.execution_epoch, value);
+    }
+
+    /// The maker of this runner's reports to its daemon (heartbeats), for a
+    /// runner of a session.
+    pub(crate) fn reporter(&self) -> Option<RunnerReporter> {
+        self.reporter.clone()
+    }
+
+    /// Observe the end of the agent's execution now (as dropping would), and
+    /// return the `ended` report carrying its end record for the daemon.
+    /// `None` when there is nothing to report: no session cgroup, no adopted
+    /// execution, or an agent that has not ended. Call it once the agent's
+    /// exit is recorded ([`Self::record_exit`]) and before the control link
+    /// closes.
+    pub(crate) fn finish_and_report(&mut self) -> Option<RunnerReport> {
+        #[cfg(target_os = "linux")]
+        {
+            let end = self.finish()?;
+            self.reporter.as_ref().map(|reporter| reporter.ended(end))
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
     }
 
     /// Before the agent starts: confirm the session cgroup empty, take the
@@ -241,6 +317,7 @@ impl RunnerContainment {
         #[cfg(target_os = "linux")]
         {
             let manifest = self.manifest.clone();
+            let epoch = self.execution_epoch;
             let Some(established) = self.established.as_mut() else {
                 return;
             };
@@ -251,6 +328,7 @@ impl RunnerContainment {
                 warn!("the PTY layer reports no pid for the agent; its execution is not adopted");
                 write_containment(
                     manifest.as_deref(),
+                    epoch,
                     serde_json::json!({
                         "status": "not_adopted",
                         "reason": "the PTY layer reported no pid",
@@ -276,12 +354,13 @@ impl RunnerContainment {
                     });
                     established.execution = Some(execution);
                     established.joined = joined;
-                    write_containment(manifest.as_deref(), value);
+                    write_containment(manifest.as_deref(), epoch, value);
                 }
                 Err(error) => {
                     warn!(%error, pid, "the agent's execution could not be adopted");
                     write_containment(
                         manifest.as_deref(),
+                        epoch,
                         serde_json::json!({
                             "status": "not_adopted",
                             "reason": error.to_string(),
@@ -301,18 +380,18 @@ impl RunnerContainment {
         self.exit.get_or_insert((code, signaled));
     }
 
+    /// Observe the end, record it in the manifest and retire the session
+    /// cgroup; returns the end record, when an adopted execution ended.
     #[cfg(target_os = "linux")]
-    fn finish(&mut self) {
-        let Some(established) = self.established.take() else {
-            return;
-        };
+    fn finish(&mut self) -> Option<serde_json::Value> {
+        let established = self.established.take()?;
         let Some(execution) = established.execution else {
             // No agent was started in it (an error before the spawn): the
             // empty session cgroup goes.
             if let Err(error) = established.container.remove() {
                 warn!(%error, "an unused session cgroup is left in place");
             }
-            return;
+            return None;
         };
         if let Some((Some(code), false)) = self.exit {
             execution.process.record_root_termination(
@@ -324,7 +403,7 @@ impl RunnerContainment {
             // The runner ends while its agent runs (an error path): nothing
             // is observed or killed here. The manifest keeps the identity.
             warn!("the runner ends while its agent's execution runs; leaving it");
-            return;
+            return None;
         }
         let end: ExecutionEndRecord = execution.end_record();
         info!(
@@ -358,6 +437,9 @@ impl RunnerContainment {
             warn!(%reason, "the session cgroup is left in place");
         }
         let record = execution.containment_record().ok();
+        let reported = serde_json::to_value(&end)
+            .map_err(|error| warn!(%error, "cannot encode the end record for the daemon"))
+            .ok();
         self.write(serde_json::json!({
             "status": "ended",
             "unit": established.parent.unit,
@@ -371,13 +453,14 @@ impl RunnerContainment {
             "retire_error": kill.err(),
             "removed": removed.is_ok(),
         }));
+        reported
     }
 }
 
 impl Drop for RunnerContainment {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        self.finish();
+        let _ = self.finish();
     }
 }
 

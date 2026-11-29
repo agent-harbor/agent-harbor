@@ -84,6 +84,8 @@ tokio = { workspace = true, features = [
 ] }
 tracing = { workspace = true }
 url = { workspace = true }
+# Agent Session Supervision §3.2: a front-end's `control_command_id`.
+uuid = { workspace = true }
 
 [dev-dependencies]
 # WS16 cross-machine tunnel test: stand up an in-process QUIC loopback (the
@@ -97,6 +99,8 @@ ah-process-output = { workspace = true }
 # module is cfg'd out of the test build and its regression coverage silently
 # never executes. Same pattern as `ah-delegated-agent-session`.
 ah-server = { path = ".", features = ["test-support"] }
+# The completion-spool test spools through the runner's own spool.
+ah-session-supervision = { workspace = true }
 # Used to stand up an in-process mock `POST /recording/append` server for the
 # synchronous flush-and-block-until-acked tests (mock only the network boundary).
 axum = { version = "0.7", features = ["tokio", "json"] }

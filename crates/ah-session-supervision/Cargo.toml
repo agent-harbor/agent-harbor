@@ -12,6 +12,8 @@ repository.workspace = true
 [dependencies]
 ah-activation-store = { workspace = true }
 ah-background-proc = { workspace = true }
+# The duration syntax of the `[supervision]` keys (`runner_settings`).
+ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
 ah-process-output = { workspace = true }
@@ -25,6 +27,7 @@ rowan = "0.15"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

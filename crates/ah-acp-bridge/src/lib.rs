@@ -127,6 +127,9 @@ pub fn session_event_to_notification(
             "[llm_usage_timing] {}",
             bytes_to_string(&evt.request_id),
         )),
+        // A runner's report to its daemon, never stored or served (Agent
+        // Session Supervision §3.3); one that reaches a client is only noted.
+        ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
         ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
             "[llm_usage] {} {} ({})",
             bytes_to_string(&evt.model),
@@ -1336,6 +1339,12 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "llm_usage_timing",
             "requestId": bytes_to_string(&evt.request_id),
             "firstUsageAtMs": evt.first_usage_at_ms,
+            "timestamp": evt.timestamp,
+        }),
+        // Never served (Agent Session Supervision §3.3): its content (PIDs,
+        // a cgroup path) is not passed on.
+        ApiSessionEvent::RunnerReport(evt) => json!({
+            "type": "runner_report",
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LlmUsage(evt) => json!({

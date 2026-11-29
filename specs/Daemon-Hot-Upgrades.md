@@ -236,6 +236,32 @@ that do read (the ACP runner waiting for `TerminalStatusPublished`), whose
 older builds end their wait on a frame they cannot decode. The numbering
 rule above makes the carrier safe for every combination without one.
 
+**The runner-report carrier (Agent Session Supervision M4 P3, 2026-11-25).**
+A runner's heartbeats and the end record of its execution
+([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports),
+operator decision 2026-11-25) travel the same way: a `SessionEvent::RunnerReport`
+(the report as JSON) inside a `SessionEventSeq` frame numbered 0
+(`RUNNER_REPORT_CARRIER_SEQ`, the same number as the usage-timing carrier).
+
+- It is sent on the runner's **recorder control connection**
+  (`RegisterRecorderControl`), not on the event-producer connection: only that
+  connection is attested by the kernel, and a report decides whether a runner
+  looks alive. This daemon ignores a report that arrives on an event-producer
+  connection, and drops a `RunnerReport` sent outside its carrier on any
+  connection (as an event of its own, or under a sequence number of its own).
+- A daemon that predates the usage-timing carrier drops the frame unread (its
+  number is at or below every cursor). A daemon that has the usage-timing
+  carrier and not this one decodes no `SessionEvent` from it (the variant is
+  unknown to it) and drops it. Neither writes, uploads or counts it.
+- This daemon never writes, uploads or publishes it either: it stores the
+  report in the session's obligation (`latest_heartbeat_json`) when the
+  report's epoch is the obligation's, and otherwise drops it.
+- The runner keeps its latest report and resends it after every registration
+  of the control connection (an `ended` report is never replaced by a
+  heartbeat), so a report written to a daemon that died before storing it
+  reaches the next one. The daemon stores a repeated report without change.
+  _Amendment (M4 P3, 2026-11-25)._
+
 ### Local Task-Manager Socket
 
 `GenericLocalTaskManager` in `crates/ah-core/src/local_task_manager.rs` also has
@@ -602,6 +628,20 @@ holds no secret. It is what a supervisor that lost its memory reads to tell
 the execution, fence it, and collect its OOM evidence
 ([Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)).
 _Amendment (Agent Session Supervision M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
+
+The runner's reports
+([Agent-Session-Supervision.md §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports))
+may also be spooled, in `{session_id}.reports.jsonl` beside the manifest or
+in `supervision.report-spool-dir` (the id encoded as in the manifest's file
+name; owner-only, one JSON report per line, capped by
+`supervision.report-spool-max-bytes`), when `supervision.report-spool` is
+true; it is off by default. The daemon passes these keys to the runner as its
+flags ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)).
+The manifest's `containment` also records the execution epoch the runner
+reports (`execution_epoch`), which the daemon's launch gives it as
+`--execution-epoch`. _Amendment (Agent Session Supervision M4 P3,
+2026-11-25; keys and flag in place of environment variables, M4 P3b,
+2026-11-26)._
 
 ### Runner Registration
 
@@ -1235,6 +1275,22 @@ identity rather than a fresh command. This covers at least:
 - `InjectInput`
 - `Signal`
 - `PtyResize`
+- `LaunchSupervisedSession`
+
+`LaunchSupervisedSession` is the supervised launch
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decision 2026-11-26): a front-end asks the daemon to launch a
+session, and the daemon commits the obligation, starts and owns the runner,
+and answers once the agent has a verified process identity, with the session
+id and an attachable handle. It is appended to the request union, so an older
+daemon cannot decode it and closes the connection; the CLI then replaces that
+daemon through auto-daemonization, or refuses the launch, never launching
+unsupervised. While the daemon runs, its answers are kept per
+`control_command_id` (the latest 4096 ids); across a restart the launch's
+task carries `supervised-launch:<control_command_id>` as its idempotency key,
+so a retry finds the launch the first attempt made. _Amendment (Agent Session
+Supervision M4 P3b, 2026-11-26): the retention of the first form is bounded
+by the daemon's life, and the second stands in for it across a restart._
 
 The daemon stores completed `control_command_id` results with a dedupe
 retention **≥ the maximum drain + reconnect + retry window** (not a short TTL)

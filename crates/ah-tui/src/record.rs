@@ -1979,6 +1979,7 @@ mod session_metadata_tests {
             private_session_socket: false,
             parent_recorder_socket: None,
             runner_manifest: None,
+            supervision: Default::default(),
             notification_socket: None,
             initial_input: None,
             initial_input_delay_ms: 750,
@@ -5147,6 +5148,10 @@ pub struct RecordArgs {
     #[arg(long = "runner-manifest", value_name = "PATH", hide = true)]
     pub runner_manifest: Option<PathBuf>,
 
+    /// Supervision flags the daemon passes.
+    #[command(flatten)]
+    pub supervision: runner_supervision::RunnerSupervisionArgs,
+
     /// Path to the LLM proxy notification socket for receiving expected events.
     /// When set, the recorder connects to this socket to receive tool_use
     /// notifications from the LLM proxy, enabling deterministic shim snapshots
@@ -6186,6 +6191,7 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+pub mod runner_supervision;
 mod session_containment;
 mod upgrade_stop;
 use self::upgrade_stop::*;
@@ -8974,9 +8980,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     write_runner_manifest(&args, &pin_status)?;
     // The session cgroup of the agent this runner starts (Agent Session
     // Supervision §5, M4); dropped before `runner_files` (see `execute`).
+    let supervision = args.supervision.settings();
     let mut session_containment = session_containment::RunnerContainment::establish(
         args.session_id.as_deref(),
         args.runner_manifest.as_deref(),
+        args.supervision.execution_epoch,
+        supervision.heartbeat_interval,
     );
     // The upgrade driver (Live-Upgrades "Stop and resume").
     let handover_context =
@@ -9352,6 +9361,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // `/pty`) and their input back (`passthrough_control_bridge`). The stop
     // is said when the session is handed over (see where the bridge ends).
     let (control_bridge_stop, control_bridge_stop_rx) = tokio::sync::watch::channel(false);
+    let mut report_chan = runner_supervision::BridgeReportChannel::new();
     let control_bridge = match (
         args.task_manager_socket.as_ref(),
         args.session_id.as_ref(),
@@ -9370,10 +9380,16 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     }
                 }),
                 stop: control_bridge_stop_rx,
+                reports: report_chan.bridge_end(
+                    &supervision,
+                    args.runner_manifest.as_deref(),
+                    session_id,
+                ),
             })
         }
         _ => None,
     };
+    let (report_tx, report_beats) = report_chan.runner_end(session_containment.reporter());
 
     // A local agent joins the session cgroup, whose baseline is taken and
     // recorded first; a command run on a remote host has none here.
@@ -10174,6 +10190,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let _ = tokio::task::spawn_blocking(move || sampler.stop()).await;
     }
     let handed_over = matches!(&recorder_result, Ok(result) if result.handed_over);
+    // The end record (§3.3).
+    if let Ok(result) = &recorder_result {
+        session_containment.record_exit(result.exit_status.code, result.exit_status.signaled);
+    }
+    runner_supervision::end_passthrough(&mut session_containment, report_beats, report_tx).await;
     if !handed_over {
         // The session ends without handing over (a stop request after the
         // fence, or the agent ended on its own while the stop was under way):
@@ -10949,9 +10970,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Supervision §5, M4). Declared after `runner_files`, so it is dropped
     // (the execution's end observed and recorded in the manifest) before the
     // manifest is removed.
+    let supervision = args.supervision.settings();
     let mut session_containment = session_containment::RunnerContainment::establish(
         args.session_id.as_deref(),
         args.runner_manifest.as_deref(),
+        args.supervision.execution_epoch,
+        supervision.heartbeat_interval,
     );
 
     // Create autocomplete dependencies from TuiDependencies
@@ -11640,8 +11664,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         match (args.task_manager_socket.as_ref(), args.session_id.as_ref()) {
             (Some(task_manager_socket), Some(session_id)) => {
                 let capability = ah_core::recorder_control::RecorderControlCapability::mint();
-                Some(crate::recorder_control_link::RecorderControlLink::spawn(
-                    crate::recorder_control_link::LinkConfig {
+                use crate::recorder_control_link as link;
+                let manifest = args.runner_manifest.as_deref();
+                let spool = runner_supervision::report_spool(&supervision, manifest, session_id);
+                Some(link::RecorderControlLink::spawn_reporting(
+                    link::LinkConfig {
                         socket: PathBuf::from(task_manager_socket),
                         session_id: session_id.clone(),
                         session_socket: args.session_socket.as_ref().map(PathBuf::from),
@@ -11649,12 +11676,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         start_offset: 0,
                         initial_size: Some((pty_cols, pty_rows)),
                     },
-                    crate::recorder_control_link::InboundRoutes {
+                    link::InboundRoutes {
                         inject: tm_inject_tx.clone(),
                         signal: tm_signal_tx.clone(),
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
                     },
+                    spool,
                 ))
             }
             (Some(_), None) => {
@@ -11666,6 +11694,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 None
             }
         };
+
+    // The heartbeats (§3.3).
+    let reporter = session_containment.reporter();
+    let runner_heartbeats = control_link.as_ref().and_then(|link| link.start_heartbeats(reporter));
 
     // AHR-Event-Fusion spec hooks_available policy:
     //   - hooks available → shim snapshots suppressed (hooks are more precise)
@@ -16078,9 +16110,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
     }
 
+    // The end record (§3.3) goes with the last frames.
+    runner_supervision::stop_heartbeats(runner_heartbeats).await;
+    let end_report = session_containment.finish_and_report();
     // Deliver the control link's last frames (the child's exit) and close it:
     // nothing reaches this session's PTY any more.
     if let Some(link) = control_link {
+        if let Some(report) = end_report {
+            link.send_report(report).await;
+        }
         link.close(Duration::from_secs(5)).await;
     }
 

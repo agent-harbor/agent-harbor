@@ -6390,3 +6390,162 @@ async fn test_session_supervision_continuation_obligation_matrix() -> Result<()>
     .await;
     result.with_context(|| log.hint())
 }
+
+/// A runner report of `kind` for `session_id` under `epoch` (Agent Session
+/// Supervision §3.3).
+fn runner_report(
+    session_id: &str,
+    epoch: Option<u64>,
+    kind: ah_domain_types::session_supervision::RunnerReportKind,
+    sent_at_ms: u64,
+) -> ah_domain_types::session_supervision::RunnerReport {
+    use ah_domain_types::session_supervision::{
+        RUNNER_REPORT_SCHEMA, RunnerContainmentState, RunnerReport, RunnerReportKind,
+    };
+    RunnerReport {
+        schema: RUNNER_REPORT_SCHEMA,
+        kind,
+        session_id: session_id.to_string(),
+        execution_epoch: epoch,
+        runner_pid: 4242,
+        host_boot_id: "boot-fixture".to_string(),
+        sent_at_ms,
+        containment: RunnerContainmentState {
+            cgroup: Some("/sys/fs/cgroup/user.slice/ah-runner-s-1/session".to_string()),
+            populated: Some(kind == RunnerReportKind::Heartbeat),
+            oom_kill: Some(0),
+            oom_group_kill: Some(0),
+            unavailable: None,
+        },
+        end: (kind == RunnerReportKind::Ended)
+            .then(|| serde_json::json!({"evidence": {"class": "vanished_process"}})),
+    }
+}
+
+/// Agent Session Supervision §3.3 (operator decision 2026-11-25), on SQLite
+/// and PostgreSQL: the latest runner report is stored in the obligation only
+/// for its current execution epoch; an end record is not replaced by a
+/// heartbeat of its epoch; storing a report leaves `revision` alone, so a
+/// concurrent recovery claim still wins its compare-and-swap, and a report of
+/// the superseded epoch is then refused; a terminal obligation takes none.
+#[tokio::test]
+async fn test_session_supervision_runner_report_is_stored_for_the_current_epoch() -> Result<()> {
+    use ah_domain_types::session_supervision::RunnerReportKind::{Ended, Heartbeat};
+    use ah_local_db::RunnerReportRecording as Recorded;
+    let log =
+        TestLog::new("test_session_supervision_runner_report_is_stored_for_the_current_epoch");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let session_id = unique(&format!("runner-report-{backend}"));
+            store
+                .admit_start(&admission(
+                    &session_id,
+                    nonterminal_state(
+                        &session_id,
+                        9,
+                        DesiredProgress::Progressing,
+                        ObservedExecution::Absent,
+                    ),
+                ))
+                .await?;
+            let before = store.get(&session_id).await?.expect("admitted row");
+
+            let outcome = store
+                .record_runner_report(&runner_report(&session_id, None, Heartbeat, 1))
+                .await?;
+            log.record(format!("{backend}: no epoch -> {outcome:?}"));
+            anyhow::ensure!(outcome == Recorded::NoEpoch, "{backend}: {outcome:?}");
+            let outcome = store
+                .record_runner_report(&runner_report(&session_id, Some(8), Heartbeat, 1))
+                .await?;
+            log.record(format!("{backend}: epoch 8 -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::OtherEpoch { current: 9 },
+                "{backend}: a report of another epoch: {outcome:?}"
+            );
+            anyhow::ensure!(
+                store.latest_runner_report(&session_id).await?.is_none(),
+                "{backend}: a refused report was stored"
+            );
+
+            let first = runner_report(&session_id, Some(9), Heartbeat, 1);
+            anyhow::ensure!(store.record_runner_report(&first).await? == Recorded::Stored);
+            let (stored, at) =
+                store.latest_runner_report(&session_id).await?.expect("stored heartbeat");
+            anyhow::ensure!(
+                stored == first && at.is_some(),
+                "{backend}: {stored:?} at {at:?}"
+            );
+            anyhow::ensure!(
+                store.record_runner_report(&first).await? == Recorded::Unchanged,
+                "{backend}: a repeated report is not unchanged"
+            );
+            let row = store.get(&session_id).await?.expect("row after heartbeat");
+            anyhow::ensure!(
+                row.revision == before.revision
+                    && row.observed_execution() == before.observed_execution(),
+                "{backend}: a heartbeat changed the revision or the observed state"
+            );
+            anyhow::ensure!(
+                row.latest_heartbeat_at.is_some(),
+                "{backend}: no arrival time"
+            );
+
+            let end = runner_report(&session_id, Some(9), Ended, 2);
+            anyhow::ensure!(store.record_runner_report(&end).await? == Recorded::Stored);
+            let late = runner_report(&session_id, Some(9), Heartbeat, 3);
+            let outcome = store.record_runner_report(&late).await?;
+            log.record(format!("{backend}: heartbeat after the end -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::EndAlreadyRecorded,
+                "{backend}: a heartbeat replaced the end record: {outcome:?}"
+            );
+            let (stored, _) = store.latest_runner_report(&session_id).await?.expect("end");
+            anyhow::ensure!(stored == end, "{backend}: the end record is not kept");
+
+            // A claim that advances the epoch still wins after the reports,
+            // and the superseded epoch's reports are refused afterwards.
+            let claim = store
+                .claim_recovery(&session_id, 9, "supervisor", 60, RecoveryCause::AgentCrash)
+                .await?;
+            anyhow::ensure!(claim.claimed(), "{backend}: the claim lost to a report");
+            let outcome = store
+                .record_runner_report(&runner_report(&session_id, Some(9), Ended, 4))
+                .await?;
+            log.record(format!("{backend}: superseded epoch -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::OtherEpoch { current: 10 },
+                "{backend}: a superseded epoch's report: {outcome:?}"
+            );
+            let outcome = store
+                .record_runner_report(&runner_report(&unique("no-such"), Some(1), Heartbeat, 1))
+                .await?;
+            anyhow::ensure!(outcome == Recorded::NoObligation, "{backend}: {outcome:?}");
+
+            // A terminal obligation takes no report, even of its own epoch.
+            let closed = unique(&format!("runner-report-terminal-{backend}"));
+            store
+                .admit_start(&admission(
+                    &closed,
+                    terminal_state(&closed, 3, ObservedExecution::Absent),
+                ))
+                .await?;
+            let outcome = store
+                .record_runner_report(&runner_report(&closed, Some(3), Heartbeat, 1))
+                .await?;
+            log.record(format!("{backend}: terminal obligation -> {outcome:?}"));
+            anyhow::ensure!(
+                outcome == Recorded::Terminal,
+                "{backend}: a terminal obligation took a report: {outcome:?}"
+            );
+            anyhow::ensure!(
+                store.latest_runner_report(&closed).await?.is_none(),
+                "{backend}: a report was stored for a terminal obligation"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    result.map_err(|error| anyhow::anyhow!("{error:#}\n{}", log.hint()))
+}

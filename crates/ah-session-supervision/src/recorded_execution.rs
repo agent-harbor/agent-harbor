@@ -38,15 +38,25 @@
 //!   execution is not assumed dead (§4 step 6, §12.1: replacement is blocked
 //!   when control over the old execution cannot be established).
 //!
+//! - [`ExecutionContainmentRecord::remove_ended_cgroups`] removes the empty
+//!   cgroups an ended execution left (§3.4 rule 4, operator decision
+//!   2026-11-25: rehydration owns that cleanup) and records each removal.
+//!
 //! Nothing here decides to fence: claiming recovery and advancing the epoch
 //! come first (§4 step 5), and that decision is milestone M5's.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_proc_contain::ContainError;
 use ah_proc_contain::ContainedProcess as _;
-use ah_proc_contain::linux::{RecordedRoot, SessionContainer, read_recorded_execution};
+use ah_proc_contain::linux::delegation::RUNNER_LEAF;
+use ah_proc_contain::linux::{
+    AbsenceProof, RecordedCgroupRemoval, RecordedRoot, SessionContainer, read_recorded_execution,
+    recorded_cgroup_holds_processes, remove_recorded_cgroup_if_empty,
+};
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 use crate::session_oom::{ExecutionContainmentRecord, boot_id};
 
@@ -77,8 +87,15 @@ pub enum RecordedExecutionState {
 #[serde(rename_all = "snake_case")]
 pub enum FenceOutcome {
     /// The exact tree is confirmed gone. `signalled` is whether anything of
-    /// it was still present when the fence began.
-    ConfirmedGone { signalled: bool },
+    /// it was still present when the fence began; `proved_by` is the boundary
+    /// whose reading proved it gone (Agent Session Supervision §3.4 rule 3).
+    /// A recorded execution is always told through its session cgroup (a
+    /// runner records one only when it has a session cgroup), so that is the
+    /// boundary here.
+    ConfirmedGone {
+        signalled: bool,
+        proved_by: AbsenceProof,
+    },
     /// It was recorded in another boot; nothing was signalled.
     OtherBoot,
 }
@@ -116,6 +133,57 @@ impl std::fmt::Display for FenceRefusal {
 }
 
 impl std::error::Error for FenceRefusal {}
+
+/// Which cgroup of a runner's layout a [`CgroupRemoval`] is about
+/// (`ah_proc_contain::linux::delegation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerCgroup {
+    /// The session cgroup the execution ran in.
+    Session,
+    /// The runner's leaf beside it (`runner`), which held the runner process.
+    RunnerLeaf,
+    /// The runner's own subtree (`ah-runner-<session>-<pid>`) in the
+    /// daemon's unit.
+    RunnerSubtree,
+}
+
+/// What became of one cgroup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", content = "reason", rename_all = "snake_case")]
+pub enum RemovalOutcome {
+    /// It held no process and was removed.
+    Removed,
+    /// There was none at its path.
+    AlreadyAbsent,
+    /// It was left in place, for this reason.
+    Kept(String),
+}
+
+/// The record of one removal (or of why it was not made).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupRemoval {
+    pub cgroup: RunnerCgroup,
+    pub path: PathBuf,
+    #[serde(flatten)]
+    pub outcome: RemovalOutcome,
+}
+
+/// What [`ExecutionContainmentRecord::remove_ended_cgroups`] found and did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedCgroupCleanup {
+    /// How the execution was classified; only [`RecordedExecutionState::Gone`]
+    /// is ended, and only then is anything removed.
+    pub state: RecordedExecutionState,
+    /// One entry per cgroup considered, in the order considered.
+    pub removals: Vec<CgroupRemoval>,
+}
+
+/// The prefix of a runner subtree's name (`ah-runner-<session>-<pid>`,
+/// `crates/ah-tui/src/record/session_containment.rs`). Rehydration removes no
+/// other parent: a parent with another name is not a runner's subtree, and a
+/// unit's cgroup is its manager's to remove.
+const RUNNER_SUBTREE_PREFIX: &str = "ah-runner-";
 
 /// This boot's id, or why it cannot be read.
 fn current_boot() -> Result<String, String> {
@@ -189,7 +257,10 @@ impl ExecutionContainmentRecord {
         if !signalled && matches!(self.cgroup.try_exists(), Ok(false)) {
             // Root gone and no cgroup: nothing of it can be present. A cgroup
             // that cannot be stat'ed goes on to the reattach, which refuses it.
-            return Ok(FenceOutcome::ConfirmedGone { signalled });
+            return Ok(FenceOutcome::ConfirmedGone {
+                signalled,
+                proved_by: AbsenceProof::SessionCgroup,
+            });
         }
         let container = SessionContainer::reattach_cgroup(&self.cgroup)
             .map_err(|error| FenceRefusal::Unverifiable(error.to_string()))?;
@@ -205,7 +276,17 @@ impl ExecutionContainmentRecord {
             None
         };
         match execution.wait_empty(timeout) {
-            Ok(true) => Ok(FenceOutcome::ConfirmedGone { signalled }),
+            Ok(true) => match execution.absence_proof() {
+                Some(proved_by) => Ok(FenceOutcome::ConfirmedGone {
+                    signalled,
+                    proved_by,
+                }),
+                // The controller names a boundary for every confirmation; a
+                // confirmation without one is not taken as proof.
+                None => Err(FenceRefusal::Unverifiable(
+                    "the confirmation names no boundary".to_string(),
+                )),
+            },
             Ok(false) => Err(FenceRefusal::NotConfirmedGone(format!(
                 "{} still holds processes after {timeout:?}{}",
                 self.cgroup.display(),
@@ -213,6 +294,128 @@ impl ExecutionContainmentRecord {
             ))),
             Err(error) => Err(FenceRefusal::Unverifiable(error.to_string())),
         }
+    }
+}
+
+impl ExecutionContainmentRecord {
+    /// Remove the empty cgroups this execution left, when it is ended (Agent
+    /// Session Supervision §3.4 rule 4): the session cgroup, then the runner's
+    /// leaf and its subtree. Each removal, and each cgroup left in place with
+    /// the reason, is recorded in the result and logged.
+    ///
+    /// - Nothing is removed unless [`Self::inspect`] reads
+    ///   [`RecordedExecutionState::Gone`]: another boot left no cgroup to
+    ///   remove, and a running or unreadable execution is not ended.
+    /// - The session cgroup is left while the runner's leaf holds a process
+    ///   (the runner still runs and removes it itself) or cannot be read.
+    /// - The leaf and the subtree are left when the subtree is not an
+    ///   `ah-runner-*` directory (a runner started as its own unit: the unit's
+    ///   stop removes it) and when the session cgroup was not removed.
+    /// - A cgroup that holds a process or a child cgroup is never removed:
+    ///   the controller checks, and the kernel refuses (`EBUSY`).
+    #[must_use]
+    pub fn remove_ended_cgroups(&self) -> EndedCgroupCleanup {
+        let state = self.inspect();
+        let mut cleanup = EndedCgroupCleanup {
+            state,
+            removals: Vec::new(),
+        };
+        if cleanup.state != RecordedExecutionState::Gone {
+            return cleanup;
+        }
+        let session = self.cgroup.clone();
+        let Some(subtree) = session.parent().map(Path::to_path_buf) else {
+            cleanup.note(RunnerCgroup::Session, session, kept("it has no parent"));
+            return cleanup;
+        };
+        let leaf = subtree.join(RUNNER_LEAF);
+        match recorded_cgroup_holds_processes(&leaf) {
+            Ok(Some(false) | None) => {}
+            Ok(Some(true)) => {
+                cleanup.note(
+                    RunnerCgroup::Session,
+                    session,
+                    kept(format!(
+                        "the runner still runs in {}; it removes its session cgroup itself",
+                        leaf.display()
+                    )),
+                );
+                return cleanup;
+            }
+            Err(error) => {
+                cleanup.note(
+                    RunnerCgroup::Session,
+                    session,
+                    kept(format!("the runner's leaf cannot be read: {error}")),
+                );
+                return cleanup;
+            }
+        }
+        let session_outcome = removal(&session);
+        let session_gone = matches!(
+            session_outcome,
+            RemovalOutcome::Removed | RemovalOutcome::AlreadyAbsent
+        );
+        cleanup.note(RunnerCgroup::Session, session, session_outcome);
+        let is_runner_subtree =
+            subtree.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                name.starts_with(RUNNER_SUBTREE_PREFIX)
+                    && ![".service", ".scope", ".slice"].iter().any(|unit| name.ends_with(unit))
+            });
+        let left = if !session_gone {
+            Some("the session cgroup was not removed".to_string())
+        } else if !is_runner_subtree {
+            Some(format!(
+                "{} is not a runner subtree ({RUNNER_SUBTREE_PREFIX}*, not a unit); its unit's \
+                 stop removes it",
+                subtree.display()
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = left {
+            cleanup.note(RunnerCgroup::RunnerLeaf, leaf, kept(reason.clone()));
+            cleanup.note(RunnerCgroup::RunnerSubtree, subtree, kept(reason));
+            return cleanup;
+        }
+        let leaf_outcome = removal(&leaf);
+        let leaf_gone = matches!(
+            leaf_outcome,
+            RemovalOutcome::Removed | RemovalOutcome::AlreadyAbsent
+        );
+        cleanup.note(RunnerCgroup::RunnerLeaf, leaf, leaf_outcome);
+        let subtree_outcome = if leaf_gone {
+            removal(&subtree)
+        } else {
+            kept("the runner's leaf was not removed")
+        };
+        cleanup.note(RunnerCgroup::RunnerSubtree, subtree, subtree_outcome);
+        cleanup
+    }
+}
+
+impl EndedCgroupCleanup {
+    /// Record, and log, what became of one cgroup.
+    fn note(&mut self, cgroup: RunnerCgroup, path: PathBuf, outcome: RemovalOutcome) {
+        info!(?cgroup, path = %path.display(), ?outcome, "ended execution's cgroup");
+        self.removals.push(CgroupRemoval {
+            cgroup,
+            path,
+            outcome,
+        });
+    }
+}
+
+fn kept(reason: impl Into<String>) -> RemovalOutcome {
+    RemovalOutcome::Kept(reason.into())
+}
+
+/// Remove one recorded cgroup when it is empty, as a [`RemovalOutcome`].
+fn removal(dir: &Path) -> RemovalOutcome {
+    match remove_recorded_cgroup_if_empty(dir) {
+        Ok(RecordedCgroupRemoval::Removed) => RemovalOutcome::Removed,
+        Ok(RecordedCgroupRemoval::Absent) => RemovalOutcome::AlreadyAbsent,
+        Err(error) => RemovalOutcome::Kept(error.to_string()),
     }
 }
 

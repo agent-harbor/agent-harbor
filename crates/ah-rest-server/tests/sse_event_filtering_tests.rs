@@ -621,6 +621,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsage(_) => "LlmUsage",
         SessionEvent::AgentSessionReport(_) => "AgentSessionReport",
         SessionEvent::LlmUsageTiming(_) => "LlmUsageTiming",
+        SessionEvent::RunnerReport(_) => "RunnerReport",
     }
 }
 

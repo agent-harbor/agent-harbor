@@ -58,11 +58,18 @@
 //! process group) shows no member, and every member ever remembered is absent
 //! from `/proc` under its identity. A member that has exited but not been
 //! reaped by its parent (a zombie) still has a `/proc` entry and so is not
-//! yet gone: the controller takes the strictest reading, because the
-//! specification does not say whether a zombie counts as gone, and waiting
-//! for the reap can only delay a replacement, never permit an early one. Only
-//! then is the root reaped. A `/proc` this process cannot fully read (a
-//! foreign PID namespace's, `hidepid`) never confirms anything.
+//! yet gone (Agent Session Supervision §3.4 rule 1, operator decision
+//! 2026-11-25): waiting for the reap can only delay a replacement, never
+//! permit an early one. Only then is the root reaped. A `/proc` this process
+//! cannot fully read (a foreign PID namespace's, `hidepid`) never confirms
+//! anything.
+//!
+//! A confirmation names the boundary that proved the execution gone
+//! ([`SessionContainedProcess::absence_proof`], §3.4 rule 3). A confirmation
+//! of the process-group tier is accepted for a replacement (§3.4 rule 2), but
+//! it proves less: a member that double-forked out of the group between two
+//! observations was never seen, so it is outside what the confirmation proves
+//! absent ([`AbsenceProof::sees_escapees`]).
 //!
 //! # A root another owner reaps
 //!
@@ -138,6 +145,32 @@ pub enum SessionContainmentKind {
     Cgroup,
     /// The root's process group plus remembered identities.
     ProcessGroup,
+}
+
+/// The boundary whose reading proved an execution gone (Agent Session
+/// Supervision §3.4 rule 3, operator decision 2026-11-25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsenceProof {
+    /// The session cgroup was empty (`cgroup.procs` empty and `populated 0`)
+    /// and every remembered member was absent.
+    SessionCgroup,
+    /// No process of a complete `/proc` listing was in the root's process
+    /// group or descended from a remembered member, and every remembered
+    /// member was absent (tier `ProcessGroupOnly`).
+    ProcessGroup,
+}
+
+impl AbsenceProof {
+    /// Whether this proof covers a member that double-forked out of the tree
+    /// between two observations (an escapee). Only the session cgroup does:
+    /// a process born in it stays in it whatever it forks. The process-group
+    /// proof is still accepted for a replacement (§3.4 rule 2); this says
+    /// what it does not cover.
+    #[must_use]
+    pub fn sees_escapees(self) -> bool {
+        matches!(self, Self::SessionCgroup)
+    }
 }
 
 /// How the root of an execution ended, read with `waitid(WNOWAIT)` so the
@@ -524,6 +557,17 @@ impl Execution {
             // like any other member.
             let _ = signal_identity(self.root, libc::SIGKILL);
         }
+    }
+
+    /// The boundary that proved this execution gone, once it is confirmed.
+    fn absence_proof(&self) -> Option<AbsenceProof> {
+        if !self.confirmed.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(match self.boundary {
+            Boundary::Cgroup { .. } => AbsenceProof::SessionCgroup,
+            Boundary::ProcessGroup => AbsenceProof::ProcessGroup,
+        })
     }
 
     /// One confirmation attempt; reaps the root when it succeeds.
@@ -1197,6 +1241,105 @@ impl SessionContainer {
     }
 }
 
+/// What [`remove_recorded_cgroup_if_empty`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedCgroupRemoval {
+    /// The cgroup held no process and was removed.
+    Removed,
+    /// There was no cgroup at the path.
+    Absent,
+}
+
+/// Whether the cgroup a runner recorded holds any process, in it or in a
+/// cgroup below it (`cgroup.procs` and `cgroup.events`' `populated`). `dir`
+/// comes from a file and is checked as [`SessionContainer::reattach_cgroup`]
+/// checks it; `Ok(None)` when there is no cgroup at `dir`.
+///
+/// # Errors
+///
+/// [`ContainError::NotSupported`] for a path that fails the checks,
+/// [`ContainError::IoError`] when the cgroup cannot be read: its occupancy is
+/// then unknown, never taken as empty.
+pub fn recorded_cgroup_holds_processes(dir: &Path) -> Result<Option<bool>, ContainError> {
+    validate_recorded_cgroup(dir)?;
+    match dir.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(error) => {
+            return Err(ContainError::IoError(format!(
+                "cannot tell whether {} exists: {error}",
+                dir.display()
+            )));
+        }
+    }
+    match (Boundary::cgroup_pids(dir), Boundary::cgroup_populated(dir)) {
+        (Some(pids), Some(populated)) => Ok(Some(populated || !pids.is_empty())),
+        _ => Err(ContainError::IoError(format!(
+            "cannot read the occupancy of {}",
+            dir.display()
+        ))),
+    }
+}
+
+/// Remove the cgroup a runner recorded, only when it holds no process (Agent
+/// Session Supervision §3.4 rule 4: rehydration removes the empty cgroups of
+/// an execution it classified as ended). `dir` is checked as
+/// [`SessionContainer::reattach_cgroup`] checks it, including that it is its
+/// own canonical form, so nothing removed is reached through a link, a unit,
+/// a slice, or this process's own cgroup or an ancestor of it.
+///
+/// The emptiness read here is advisory: the kernel's `rmdir(2)` of a cgroup
+/// is the decision, and it refuses (`EBUSY`) a cgroup that has a process or
+/// a child cgroup at that moment, so a process that joins between the read
+/// and the removal keeps the cgroup.
+///
+/// # Errors
+///
+/// [`ContainError::NotConfirmedGone`] when the cgroup holds a process or a
+/// child cgroup, [`ContainError::NotSupported`] for a path that fails the
+/// checks, [`ContainError::IoError`] when it cannot be read or removed.
+pub fn remove_recorded_cgroup_if_empty(dir: &Path) -> Result<RecordedCgroupRemoval, ContainError> {
+    if recorded_cgroup_holds_processes(dir)?.is_none() {
+        return Ok(RecordedCgroupRemoval::Absent);
+    }
+    match fs::canonicalize(dir) {
+        Ok(canonical) if canonical == dir => {}
+        Ok(canonical) => {
+            return Err(ContainError::not_supported(format!(
+                "{} resolves to {}; a recorded cgroup is not followed through a link",
+                dir.display(),
+                canonical.display()
+            )));
+        }
+        Err(error) => {
+            return Err(ContainError::IoError(format!(
+                "cannot resolve {}: {error}",
+                dir.display()
+            )));
+        }
+    }
+    if recorded_cgroup_holds_processes(dir)? == Some(true) {
+        return Err(ContainError::NotConfirmedGone(format!(
+            "{} holds processes",
+            dir.display()
+        )));
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(RecordedCgroupRemoval::Removed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RecordedCgroupRemoval::Absent),
+        Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+            Err(ContainError::NotConfirmedGone(format!(
+                "{} is in use (a process or a child cgroup): {error}",
+                dir.display()
+            )))
+        }
+        Err(error) => Err(ContainError::IoError(format!(
+            "cannot remove {}: {error}",
+            dir.display()
+        ))),
+    }
+}
+
 /// Where a recorded root is now, read by its recorded identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedRoot {
@@ -1499,6 +1642,14 @@ impl SessionContainedProcess {
     #[must_use]
     pub fn confirmed_gone(&self) -> bool {
         self.execution.confirmed.load(Ordering::SeqCst)
+    }
+
+    /// The boundary that proved this execution gone; `None` until
+    /// [`ContainedProcess::wait_empty`] has confirmed it (module docs, "What
+    /// 'confirmed gone' means here").
+    #[must_use]
+    pub fn absence_proof(&self) -> Option<AbsenceProof> {
+        self.execution.absence_proof()
     }
 }
 

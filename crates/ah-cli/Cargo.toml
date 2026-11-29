@@ -562,6 +562,9 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+# Agent Session Supervision §3.3: the daemon reads the `[supervision]` keys
+# and hands them to the runners it starts (`daemon::supervision_settings`).
+ah-session-supervision = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }

@@ -488,7 +488,29 @@ chosen per platform:
 
 `ah <agent>` in the foreground asks for a runner this way and then becomes
 the viewer: it execs `ah session attach --launched <id>` in the same
-terminal. An `ah <agent>` started by an agent (a sub-session) and a daemon
+terminal.
+
+For a **supervised** launch, the daemon is the one that asks: the front-end
+asks the daemon to launch the session (reaching or starting the daemon through
+auto-daemonization), the daemon commits the launch obligation, starts the
+runner in the parenting model of the table above (on Linux with a user
+manager, the transient unit of rule 1 below, which the daemon now starts; the
+daemon's own double fork otherwise), owns it from then on, and answers once
+the agent has a verified process identity
+([Agent-Session-Supervision.md §3.2](Agent-Session-Supervision.md#32-the-daemon-launches-supervised-sessions),
+operator decision 2026-11-25). The front-end starts no runner itself, and the
+launcher of rules 2 and 3 below is then the daemon. The runner's lifetime is
+still independent of the daemon's: a unit of the user manager, or a double
+fork, is not the daemon's child for long. _Amendment (Agent Session
+Supervision M4 P3, 2026-11-25)._ As built (M4 P3b, 2026-11-26), the daemon's
+task executor starts the runner as its own child in the daemon's unit, the
+shape [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
+"Implementation" describes for a daemon-forked runner; the transient unit of
+rule 1 for a daemon-started runner is not built yet, and a daemon restart
+under `KillMode=control-group` would still reach such a runner. The daemon
+passes the runner its execution epoch (`--execution-epoch`) and its
+`[supervision]` settings as arguments. _Amendment (Agent Session Supervision
+M4 P3b, 2026-11-26)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts
