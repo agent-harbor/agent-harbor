@@ -429,6 +429,8 @@ let
           capability = "stt";
           engine = "speaches";
           model = "faster-whisper-large-v3-turbo";
+          # The fleet's clients also ask this port for large-v3.
+          extra-models = [ "faster-whisper-large-v3" ];
           port = 8771;
           gpus = [ 1 ];
         }
