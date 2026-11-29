@@ -7,6 +7,9 @@
 //! default-sandbox test additionally covers delegated cgroups and IPC mounts.
 #![cfg(target_os = "linux")]
 
+#[path = "support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 use sandbox_core::process::workload_observation::WorkloadObservation;
 use sandbox_core::{NamespaceConfig, ProcessConfig, ProcessManager};
 use std::io::Write as _;
@@ -30,6 +33,8 @@ impl Drop for FailureLog {
 
 #[test]
 fn namespace_teardown_reports_jobs_and_protects_its_observation_pipe() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     for missing in [false, true] {
         let log_dir =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r5");

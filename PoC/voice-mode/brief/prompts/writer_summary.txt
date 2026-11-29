@@ -5,6 +5,7 @@ Rules:
 - Start with why the call is happening{why_now_hint}.
 - Then each decision the user must make: the options with their cost, the recommendation and its reason.
 - Then the facts the user is most likely to ask about, including the answers the brief's Expected questions prepare: keep identifiers (branch names, commit hashes, PR and issue numbers, session ids, file names, versions) and figures exactly as the brief writes them.
+- Use the project's own terms as they are: the terms of its glossary and the names its specs give to components, requirements and milestones. Do not swap them for everyday words or explain them. Say a requirement or milestone by its name, not its id. The glossary terms this brief uses: {terms}.
 - End with what is not known.
 - Use only facts in the brief. Never invent anything.
 - At most {max_words} words.

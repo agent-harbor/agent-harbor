@@ -33,6 +33,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 use ci_skip_tracker::skip_in_ci;
 use sandbox_core::NamespaceConfig;
 use sandbox_core::process::{ProcessConfig, ProcessManager};
@@ -158,6 +161,8 @@ fn expected_sandbox_uid() -> u32 {
 /// sandbox infrastructure is broken.
 #[test]
 fn test_sandbox_lifecycle_basic() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let result = run_sandboxed_command(vec!["true".to_string()], minimal_namespace_config());
 
     assert!(
@@ -178,6 +183,8 @@ fn test_sandbox_lifecycle_basic() {
 /// process will see the host's /proc and report a different PID.
 #[test]
 fn test_sandbox_process_becomes_pid_1() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     skip_in_ci!("PID namespace setup differs in CI runners");
     // Script that checks if the process is PID 1 (or 2, since sh -c may fork)
     // via /proc/$$/stat. Uses input redirection instead of a pipeline so that
@@ -205,6 +212,8 @@ fn test_sandbox_process_becomes_pid_1() {
 /// - Without subordinate IDs (fallback): UID = 0 (mapped to unprivileged host user)
 #[test]
 fn test_sandbox_user_is_root_in_namespace() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let expected_uid = expected_sandbox_uid();
 
     let check_script = format!(
@@ -239,6 +248,8 @@ fn test_sandbox_user_is_root_in_namespace() {
 /// (1-10) rather than the potentially thousands on the host.
 #[test]
 fn test_sandbox_proc_isolation() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // Count numeric directories in /proc - these are PIDs
     // In an isolated namespace, this should be very small
     let check_script = r#"
@@ -266,6 +277,8 @@ fn test_sandbox_proc_isolation() {
 /// Verifies that environment variables are correctly passed to sandboxed processes.
 #[test]
 fn test_sandbox_environment_passthrough() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let config = ProcessConfig {
         command: vec![
             "sh".to_string(),
@@ -310,6 +323,8 @@ fn test_sandbox_environment_passthrough() {
 /// Verifies that the sandbox properly handles process exit codes.
 #[test]
 fn test_sandbox_exit_code_propagation() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // Test success exit
     let result_success = run_sandboxed_command(
         vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()],
@@ -341,6 +356,8 @@ fn test_sandbox_exit_code_propagation() {
 /// to prevent malicious modifications.
 #[test]
 fn test_sandbox_cannot_write_to_etc() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let unique_id = std::process::id();
     let check_script = format!(
         r#"
@@ -372,6 +389,8 @@ fn test_sandbox_cannot_write_to_etc() {
 /// Verifies that the sandbox cannot write to /usr (read-only filesystem protection).
 #[test]
 fn test_sandbox_cannot_write_to_usr() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let unique_id = std::process::id();
     let check_script = format!(
         r#"
@@ -401,6 +420,8 @@ fn test_sandbox_cannot_write_to_usr() {
 /// Verifies that the sandbox cannot write to /bin (read-only filesystem protection).
 #[test]
 fn test_sandbox_cannot_write_to_bin() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let unique_id = std::process::id();
     let check_script = format!(
         r#"
@@ -433,6 +454,8 @@ fn test_sandbox_cannot_write_to_bin() {
 /// while isolating it from the host's /tmp.
 #[test]
 fn test_sandbox_can_write_to_tmp() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let unique_id = std::process::id();
     let check_script = format!(
         r#"
@@ -474,6 +497,8 @@ fn test_sandbox_can_write_to_tmp() {
 /// because the sandbox mounts a fresh tmpfs over it.
 #[test]
 fn test_sandbox_tmp_isolation_from_host() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     skip_in_ci!("tmpfs /tmp isolation requires host mount namespace support not available in CI");
     let unique_id = std::process::id();
     let marker_file = format!("/tmp/sandbox_isolation_marker_{}", unique_id);
@@ -514,6 +539,13 @@ fn test_sandbox_tmp_isolation_from_host() {
 /// to prevent access to SSH keys, credentials, and other secrets.
 #[test]
 fn test_sandbox_hides_sensitive_paths() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let user_env = scratch_user_env::ScratchUserEnv::new();
+    // A key in the scratch `~/.ssh`, so the check below has something to
+    // hide on every host, not only where the real home has keys.
+    let ssh = user_env.home().join(".ssh");
+    std::fs::create_dir_all(&ssh).expect("fixture ~/.ssh");
+    std::fs::write(ssh.join("id_fixture"), b"FIXTURE-KEY").expect("fixture key");
     // If ~/.ssh exists inside the sandbox, it must be empty (tmpfs overlay).
     // If it doesn't exist, the test passes (nothing to protect).
     let check_script = r#"if [ -d "$HOME/.ssh" ]; then count=$(ls -A "$HOME/.ssh" 2>/dev/null | wc -l); [ "$count" = "0" ] || { echo "~/.ssh has $count visible files (tmpfs overlay not working)" >&2; exit 1; }; fi"#;
@@ -540,6 +572,8 @@ fn test_sandbox_hides_sensitive_paths() {
 /// local inter-process communication.
 #[test]
 fn test_sandbox_network_loopback_works() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let check_script = r#"
         # Verify the loopback interface is UP, not just present.
         # Primary method: use `ip link show lo` to check the interface state.
@@ -580,6 +614,8 @@ fn test_sandbox_network_loopback_works() {
 /// external IP addresses.
 #[test]
 fn test_sandbox_network_isolation_blocks_external() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let check_script = r#"
         # Verify that external network access is BLOCKED in this isolated sandbox.
         # At least one connectivity testing method must be available; otherwise the
@@ -630,6 +666,8 @@ fn test_sandbox_network_isolation_blocks_external() {
 /// The key security property is that external network access is blocked.
 #[test]
 fn test_sandbox_only_loopback_interface() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     skip_in_ci!("network namespace interface count differs in CI runners");
     // This test verifies that the sandbox's network namespace contains only
     // the expected minimal set of interfaces (lo and possibly sit0/ip6tnl0).
@@ -689,6 +727,8 @@ fn test_sandbox_only_loopback_interface() {
 /// indicates cgroup v2 is available. Resource limit tests require cgroup delegation.
 #[test]
 fn test_cgroup_v2_availability() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let cgroup_path = Path::new("/sys/fs/cgroup/cgroup.controllers");
     // Document whether cgroup v2 is available - test always passes
     // to avoid failing on systems without cgroup v2.
@@ -701,6 +741,8 @@ fn test_cgroup_v2_availability() {
 /// refusing to create more processes than allowed.
 #[test]
 fn test_sandbox_pid_limit_enforcement() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // This test would create a cgroup with pids.max=10 and try to fork bomb
     // It requires cgroup delegation which isn't available without root
     let check_script = r#"
@@ -734,6 +776,8 @@ fn test_sandbox_pid_limit_enforcement() {
 /// When a memory limit is set, processes that exceed it should be OOM killed.
 #[test]
 fn test_sandbox_memory_limit_enforcement() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // This would allocate memory until hitting the limit
     // Requires cgroup delegation
     let check_script = r#"
@@ -770,6 +814,8 @@ sys.exit(1)  # No limit hit
 /// Seccomp filtering should block dangerous syscalls but allow normal operations.
 #[test]
 fn test_sandbox_basic_syscalls_allowed() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // These syscalls should be allowed in a sandbox
     let check_script = r#"
         # read/write (via echo/cat)
@@ -807,6 +853,8 @@ fn test_sandbox_basic_syscalls_allowed() {
 #[test]
 #[ignore = "Seccomp notify handler not installed in basic sandbox mode"]
 fn test_sandbox_blocks_ptrace_by_default() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let check_script = r#"
         # Try to ptrace ourselves (should fail in secure sandbox)
         if command -v strace >/dev/null 2>&1; then
@@ -837,6 +885,8 @@ fn test_sandbox_blocks_ptrace_by_default() {
 /// Verifies that the PolicyManager correctly allows configured paths.
 #[test]
 fn test_policy_manager_allows_configured_paths() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_proto::policy::{OperationType, PolicyScope};
     use sandbox_proto::policy_manager::{PolicyBuilder, PolicyManager};
     use std::path::PathBuf;
@@ -878,6 +928,8 @@ fn test_policy_manager_allows_configured_paths() {
 /// Verifies that the PolicyManager correctly handles operation type restrictions.
 #[test]
 fn test_policy_manager_operation_type_restrictions() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_proto::policy::{OperationType, PolicyScope};
     use sandbox_proto::policy_manager::{PolicyBuilder, PolicyManager};
     use std::path::PathBuf;
@@ -911,6 +963,8 @@ fn test_policy_manager_operation_type_restrictions() {
 /// Verifies that policy scope precedence works correctly.
 #[test]
 fn test_policy_scope_precedence() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_proto::policy::{OperationType, PolicyScope};
     use sandbox_proto::policy_manager::{PolicyBuilder, PolicyManager};
     use std::path::PathBuf;
@@ -954,6 +1008,8 @@ fn test_policy_scope_precedence() {
 /// Verifies that audit entries are correctly formatted.
 #[test]
 fn test_audit_entry_format() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_proto::AuditEntry;
 
     let entry = AuditEntry {
@@ -986,6 +1042,8 @@ fn test_audit_entry_format() {
 /// The audit emission happens internally when using the full async `run` method.
 #[test]
 fn test_supervisor_evaluates_requests_correctly() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_proto::FilesystemRequest;
     use sandbox_proto::policy::PolicyScope;
     use sandbox_proto::policy_manager::{PolicyBuilder, PolicyManager};
@@ -1047,6 +1105,8 @@ fn test_supervisor_evaluates_requests_correctly() {
 /// Verifies full supervisor service flow with channel-based communication.
 #[tokio::test]
 async fn test_supervisor_full_flow_with_channel() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use sandbox_proto::FilesystemRequest;
     use sandbox_proto::policy::PolicyScope;
     use sandbox_proto::policy_manager::{PolicyBuilder, PolicyManager};
@@ -1117,6 +1177,8 @@ async fn test_supervisor_full_flow_with_channel() {
 /// Verifies that sandbox cleanup works correctly.
 #[test]
 fn test_sandbox_cleanup_on_exit() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // Run a command that exits immediately
     let result = run_sandboxed_command(vec!["true".to_string()], minimal_namespace_config());
 
@@ -1129,6 +1191,8 @@ fn test_sandbox_cleanup_on_exit() {
 /// Verifies that sandbox handles SIGTERM gracefully.
 #[test]
 fn test_sandbox_handles_signals() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let check_script = r#"
         # Set up signal handler
         trap 'exit 0' TERM INT
@@ -1156,6 +1220,8 @@ fn test_sandbox_handles_signals() {
 /// Full E2E test: Create sandbox, run complex workflow, verify isolation, cleanup.
 #[test]
 fn test_full_sandbox_workflow() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let expected_uid = expected_sandbox_uid();
 
     let check_script = format!(
@@ -1228,6 +1294,8 @@ fn test_full_sandbox_workflow() {
 /// global nextest timeout (10 min).
 #[test]
 fn test_concurrent_sandboxes() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     skip_in_ci!("user namespaces not available in CI runners");
     use std::fmt::Write as _;
     use std::io::Write;
@@ -1524,6 +1592,8 @@ fn test_concurrent_sandboxes() {
 /// Verifies that sandbox creation fails gracefully when user namespaces are unavailable.
 #[test]
 fn test_sandbox_error_handling_no_userns() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // This test can't really force user namespace failure, but we can test
     // that errors are handled gracefully
     let config = ProcessConfig {
@@ -1555,6 +1625,8 @@ fn test_sandbox_error_handling_no_userns() {
 /// Verifies that sandbox handles empty command gracefully.
 #[test]
 fn test_sandbox_error_handling_empty_command() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let config = ProcessConfig {
         command: vec![],
         working_dir: None,

@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::{ConfigFragmentsStore, Database, FragmentScope, NewConfigFragment};
+use ah_rest_server::plugin_host_supervisor::register_host_supervisor;
 use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
-use ah_rest_server::plugin_install::register_host_supervisor;
 use ah_rest_server::plugin_tenancy::{
     projected_options, regenerate_host_file_from_config, reload_plugin_options,
     set_plugin_enabled_in_config,

@@ -2309,7 +2309,10 @@ impl SessionStore for InMemorySessionStore {
             .values()
             .filter(|session| {
                 if let Some(status_filter) = &filters.status {
-                    if !session.session.status.to_string().eq_ignore_ascii_case(status_filter) {
+                    if !ah_rest_api_contract::session_status_filter_matches(
+                        status_filter,
+                        &session.session.status,
+                    ) {
                         return false;
                     }
                 }
@@ -4159,8 +4162,9 @@ impl DatabaseSessionStore {
 
     pub(crate) fn apply_session_filters(sessions: &mut Vec<Session>, filters: &FilterQuery) {
         if let Some(status_filter) = &filters.status {
-            sessions
-                .retain(|session| session.status.to_string().eq_ignore_ascii_case(status_filter));
+            sessions.retain(|session| {
+                ah_rest_api_contract::session_status_filter_matches(status_filter, &session.status)
+            });
         }
         if let Some(project_id) = &filters.project_id {
             sessions.retain(|session| session.project_id.as_ref() == Some(project_id));
@@ -9958,6 +9962,37 @@ mod tests {
         assert_eq!(sessions[0].task.prompt, "running session prompt");
         assert_eq!(sessions[0].status, SessionStatus::Running);
         assert_ne!(sessions[0].id, stopped_id);
+
+        // FES-AREQ9: several statuses separated by commas match any of them,
+        // in SQL (`status IN`) as in memory; the stopped session is still
+        // left out (negative control).
+        let mut queued_request = test_request(None);
+        queued_request.prompt = "queued session prompt".to_string();
+        let queued_id =
+            store.create_session(&queued_request).await?.pop().expect("queued session id");
+        log.record(format!("created queued session {queued_id}"))?;
+        let fresh_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let either = FilterQuery {
+            status: Some("running, queued".to_string()),
+            ..FilterQuery::default()
+        };
+        let mut listed: Vec<String> = fresh_store
+            .list_sessions_for_tenant(&either, tenant.org_id().as_str(), false)
+            .await?
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        listed.sort();
+        let mut expected = vec![running_id.clone(), queued_id.clone()];
+        expected.sort();
+        log.record(format!("running,queued listed {listed:?}"))?;
+        assert_eq!(
+            listed, expected,
+            "a status list matches any of its statuses"
+        );
+        let mut cached = vec![running.session.clone(), stopped.session.clone()];
+        DatabaseSessionStore::apply_session_filters(&mut cached, &either);
+        assert_eq!(cached.len(), 1, "the in-memory filter reads the list too");
 
         Ok(())
     }

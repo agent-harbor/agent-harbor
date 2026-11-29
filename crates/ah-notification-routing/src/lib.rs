@@ -39,17 +39,23 @@ pub mod agent_session_producers;
 pub mod agent_session_records;
 pub mod agent_session_safety_prompt;
 pub mod agent_session_workflow;
+pub mod attention_handlers;
 pub mod builtin;
 pub mod drain_endpoint;
+pub mod escalation;
 pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
 pub mod person_answer;
 pub(crate) mod postgres_inbox;
 pub mod postgres_routes;
+pub mod preference_handlers;
+pub mod presence;
 pub mod publish_await;
+pub mod push_handlers;
 pub mod queue_forward;
 pub mod queue_signal;
+pub mod reach;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
@@ -99,7 +105,7 @@ pub use agent_session_inbound::{
 };
 pub use agent_session_presence::{
     MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
-    MonitorPresence, open_read_only_pool,
+    MonitorObservation, MonitorPresence, PresenceRecord, open_read_only_pool,
 };
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
@@ -129,7 +135,11 @@ pub use agent_session_workflow::{
     LandedMilestone, WORKFLOW_MILESTONE_LANDED, milestone_landed_event, milestone_status_command,
     register_workflow_milestone_producer, workflow_milestone_landed_kind,
 };
+pub use attention_handlers::{
+    ATTENTION_LEASE_SECS, ATTENTION_REPORT_EVERY_SECS, AttentionApiState, attention_router,
+};
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
+pub use escalation::{DEFAULT_ESCALATION_INTERVAL, Escalator};
 pub use fan_out_parent::{
     Child, ChildReaping, ChildRelease, ChildSessionStatus, ChildState, FanOutParent,
 };
@@ -152,10 +162,20 @@ pub use person_answer::{
     person_answer_proof, record_person_answer, redact_person_only_extras, requires_person_answer,
     scrub_person_answer_secret, verify_person_answer,
 };
+pub use preference_handlers::{PreferenceApiState, preferences_router};
+pub use presence::{
+    ChannelPresence, ClientAttention, HubPresenceTracker, InMemoryScreens, PresenceTracker,
+    ScreenTarget,
+};
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
+pub use push_handlers::{PushApiState, push_router};
 pub use queue_forward::{
     DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
     QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+};
+pub use reach::{
+    CHANNEL_SINK_PREFIX, ReachEntry, ReachOrderError, ReachTarget, SCREEN_SINK_ID,
+    parse_reach_order,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use request_attention::{
@@ -173,6 +193,10 @@ pub use router::{
     retract_open_notification, retract_siblings,
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
+pub use sinks::push::{
+    PUSH_SINK_ID, PushError, PushMessage, PushProvider, PushSendOutcome, PushSink, WebPushProvider,
+    webpush_crypto,
+};
 pub use sinks::{
     AGENT_SESSION_SINK_ID, ActiveSession, AgentSessionDispatch, AgentSessionSink, AttachedMonitor,
     CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError, EMAIL_SINK_ID,
@@ -189,6 +213,7 @@ pub use state_machine::{
     notification_transition_allowed,
 };
 pub use store::{
-    DEFAULT_LIST_LIMIT, ListNotificationsFilters, ListRoutesFilter, MIGRATION_0002_SQL,
-    NotificationStore, StoreError,
+    DEFAULT_LIST_LIMIT, EscalationRow, ListNotificationsFilters, ListRoutesFilter,
+    MIGRATION_0002_SQL, NewPushSubscription, NotificationStore, PushRegistration, PushSubscription,
+    StoreError,
 };

@@ -1,0 +1,35 @@
+#+TITLE: ah account-limits plan-worth reads the local daemon, not the hub, and ignores the hub options
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor =origin/agents= 9146825c79 (milestone M6b of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, describing the verb in specs/CLI/account-limits.md)
+  :area: =crates/ah-cli/src/account_limits.rs= (=run_plan_worth=)
+  :spec: specs/CLI/account-limits.md (§ "Hub selection and the local copy": "Every form takes these options"; AL42: every form reads the hub); specs/Account-Limits-Dashboard.md AL-AREQ12
+  :END:
+
+* Observed
+
+  =ah account-limits plan-worth= resolves its server with
+  =RestTargetArgs::default().client_or_observe_local_daemon(..)=: with no
+  target given that is this machine's daemon. The =--hub=, =--local=,
+  =--no-fallback= and =--hub-timeout= options parse and have no effect, and no
+  local-copy fallback, marker or exit status 3 or 4 applies. On a workstation
+  whose daemon is not the hub the listing is computed from the daemon's own
+  store: its sessions' usage records and its own window readings, not the
+  fleet's.
+
+* Expected
+
+  As every other form of =ah account-limits= since AL42: the hub, through the
+  hub-view reader, with the hub options, the marked local copy when the hub
+  cannot be read, and the exit statuses of § Exit status. The session viewer
+  already reads the listing from the hub (milestone M6b).
+
+* Notes
+
+  M6b describes the verb as it behaves (specs/CLI/account-limits.md
+  § =ah account-limits plan-worth=) and does not change it: reading the hub is
+  outside M6b's brief. The fix belongs with the account-limits CLI (AL42's
+  reader), and its spec text then drops the sentence that names this issue.

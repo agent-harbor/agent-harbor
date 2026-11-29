@@ -1048,8 +1048,13 @@ pub(crate) async fn inbox_sessions(
 
 /// Whether `status` (a list's filter) names a status a session has while
 /// active.
+/// Whether every status the `status` filter names is active (a list of
+/// statuses, `running,queued`, as well as one), so the roster holds all the
+/// sessions it can match.
 fn is_active_status(status: &str) -> bool {
-    active_statuses().any(|active| active.to_string().eq_ignore_ascii_case(status))
+    status.split(',').all(|entry| {
+        active_statuses().any(|active| active.to_string().eq_ignore_ascii_case(entry.trim()))
+    })
 }
 
 fn recording_window_start_ms(now: SystemTime) -> i64 {

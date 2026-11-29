@@ -34,6 +34,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Write as _;
@@ -53,6 +56,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[test]
 fn branch_view_receives_host_unmount_and_keeps_its_binds_private() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     if let Some(dir) = std::env::var_os(HOST_ROLE_ENV) {
         play_host(Path::new(&dir));
         return;

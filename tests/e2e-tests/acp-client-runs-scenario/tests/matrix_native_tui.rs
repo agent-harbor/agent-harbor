@@ -2843,6 +2843,69 @@ human_question_agent_test!(e2e_native_tui_question_human_path_grok, AgentType::G
 human_question_agent_test!(e2e_native_tui_question_human_path_gemini, AgentType::Gemini);
 human_question_agent_test!(e2e_native_tui_question_human_path_qwen, AgentType::Qwen);
 
+/// MiniMax Code campaign M12, human path: the real `mcode` TUI parks on the
+/// scenario's `ask_user` card under the production recorder pipe, and
+/// continues once the answer is delivered. Unlike the agents above, `mcode`
+/// is not on every gate host's PATH, so its absence records a tracked skip
+/// rather than a failure; an `mcode` that is present and misbehaves still
+/// fails the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_human_path_minimax_code() -> Result<()> {
+    init_logging();
+    skip_if_binary_unavailable!(
+        AgentType::MinimaxCode.binary_name(),
+        "the MiniMax Code native-TUI question human path needs the real mcode"
+    );
+    if let Some(reason) = AgentType::MinimaxCode.native_tui_host_unavailable_reason() {
+        skip!(&reason);
+    }
+    run_native_tui_human_question_agent(AgentType::MinimaxCode).await
+}
+
+/// MiniMax Code campaign M12, Manager path: the real `mcode` TUI, under the
+/// production recorder pipe against the scenario LLM mock, renders the
+/// scenario's `ask_user` card, the pipe recognizes it
+/// (`recognize_minimax_code`) and answers it, and `mcode` continues past the
+/// answer. A host without `mcode` records a tracked skip. 0.7.6 aborted in
+/// its teardown under the recorder; the window's 0.7.9 runs clean there
+/// (`issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org`,
+/// re-measured for M21).
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_native_tui_question_real_agent_minimax_code() -> Result<()> {
+    init_logging();
+    skip_if_binary_unavailable!(
+        AgentType::MinimaxCode.binary_name(),
+        "the MiniMax Code native-TUI question Manager path needs the real mcode"
+    );
+    if let Some(reason) = AgentType::MinimaxCode.native_tui_host_unavailable_reason() {
+        skip!(&reason);
+    }
+    which::which("llm-api-proxy")
+        .map_err(|error| anyhow::anyhow!("llm-api-proxy is unavailable: {error}"))?;
+    let scenario_path = native_tui_question_scenario(AgentType::MinimaxCode)
+        .expect("MiniMax Code has a native-TUI question scenario");
+    anyhow::ensure!(
+        scenario_path.exists(),
+        "MiniMax Code native-TUI question scenario not found: {}",
+        scenario_path.display()
+    );
+    let (recognized_prompt, continued) = drive_native_tui_question_roundtrip(
+        AgentType::MinimaxCode,
+        scenario_path,
+        ah_scenario_format::agent_question::QuestionAgent::MinimaxCode,
+        true,
+        None,
+    )
+    .await
+    .map_err(|error| error.context("real MiniMax Code native-TUI round trip did not complete"))?;
+    anyhow::ensure!(
+        recognized_prompt.is_some(),
+        "real mcode did not render a recognizable native-TUI question"
+    );
+    anyhow::ensure!(continued, "real mcode did not continue past the answer");
+    Ok(())
+}
+
 /// M14 human-path: for each supported native-TUI agent, an explicit verdict; and
 /// where a genuine structured native-TUI question surface + binary + scenario
 /// exist, the real agent renders the question under the production recorder pipe

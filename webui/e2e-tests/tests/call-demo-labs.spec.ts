@@ -110,6 +110,8 @@ test('vuc_d1_labs_page: stage, ring without capture, answer, hear the opening, h
   });
   await expect(page.getByTestId('call-demo-phase')).toHaveText('idle');
 
+  // The fake talker stands in for MiniCPM-o; the page's default is the cascade.
+  await page.getByLabel('Talker').selectOption('minicpm');
   await page.getByRole('button', { name: 'Stage call' }).click();
   const card = page.getByTestId('incoming-call');
   await expect(card).toBeVisible();
@@ -148,6 +150,7 @@ test('vuc_d1_labs_page: decline captures nothing', async ({ page }) => {
   await page.addInitScript(NO_MIC_NO_SPEAKER);
   await page.goto(`${baseUrl}/labs/call-demo`);
   await expect(page.getByTestId('call-demo-phase')).toHaveText('idle', { timeout: 60_000 });
+  await page.getByLabel('Talker').selectOption('minicpm');
   await page.getByRole('button', { name: 'Stage call' }).click();
   await expect(page.getByTestId('incoming-call')).toBeVisible();
   await page.getByRole('button', { name: 'Decline' }).click();

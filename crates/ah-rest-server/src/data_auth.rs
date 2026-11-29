@@ -1457,7 +1457,7 @@ pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
 /// ([`authorize_proxy_history_read`]), and it refuses a session capability
 /// token on every other route.
 pub async fn data_endpoint_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
