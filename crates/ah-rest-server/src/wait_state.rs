@@ -1383,17 +1383,26 @@ pub(crate) async fn take_startup_facts(
             Default::default()
         }
     };
-    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(facts) = facts.get_mut(&scope) {
-        // Keep what a committed write installed meanwhile; leave out what
-        // was written during the read and not (yet) installed.
-        for (id, wait) in waits {
-            if !facts.written.contains(&id) && !facts.waits.contains_key(&id) {
-                facts.waits.insert(id, wait);
+    {
+        let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(facts) = facts.get_mut(&scope) {
+            // Keep what a committed write installed meanwhile; leave out what
+            // was written during the read and not (yet) installed.
+            for (id, wait) in waits {
+                if !facts.written.contains(&id) && !facts.waits.contains_key(&id) {
+                    facts.waits.insert(id, wait);
+                }
             }
+            facts.costs = costs;
         }
-        facts.costs = costs;
     }
+    // And their launchers, which an event stream's open checks: kept on
+    // their topics for good (a launcher never changes).
+    Box::pin(crate::handlers::sessions::remember_launchers(
+        state,
+        session_ids,
+    ))
+    .await;
 }
 
 /// `session_id`'s wait row from the startup facts while they are trusted:

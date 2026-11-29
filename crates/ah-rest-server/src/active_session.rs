@@ -628,6 +628,12 @@ pub struct ActiveSession {
     /// What a recording append needs to know about the session (HHP-M5,
     /// owned by ingest: [`crate::ingest_facts`]).
     ingest: crate::ingest_facts::IngestSlot,
+    /// The session's launcher on record in an organization, once read
+    /// (HHP-M6, [`crate::handlers::sessions::session_launchers_in_org`]):
+    /// `(org_id, launcher)`. The store writes a launcher once (a task's
+    /// creator, a direct session's first registration) and never changes it,
+    /// so what is kept here never goes stale.
+    launcher: std::sync::OnceLock<(String, Option<String>)>,
 }
 
 impl std::fmt::Debug for ActiveSession {
@@ -669,6 +675,7 @@ impl ActiveSession {
             recorded: watch::channel(0).0,
             warmth: watch::channel(None).0,
             ingest: crate::ingest_facts::IngestSlot::default(),
+            launcher: std::sync::OnceLock::new(),
         }
     }
 
@@ -1121,6 +1128,23 @@ impl ActiveSession {
     /// memory, owned by ingest ([`crate::ingest_facts`]).
     pub fn ingest(&self) -> &crate::ingest_facts::IngestSlot {
         &self.ingest
+    }
+
+    /// The session's launcher on record in `org_id`, when it was read for
+    /// that organization ([`Self::remember_launcher`]): `Some(None)` when its
+    /// row records none, `None` when not known here.
+    pub(crate) fn launcher_in(&self, org_id: &str) -> Option<Option<String>> {
+        self.launcher
+            .get()
+            .filter(|(org, _)| org == org_id)
+            .map(|(_, launcher)| launcher.clone())
+    }
+
+    /// Keep the launcher the store holds on record for the session in
+    /// `org_id` (read from its row, never inferred). The first one kept
+    /// stays: the store never changes it.
+    pub(crate) fn remember_launcher(&self, org_id: &str, launcher: Option<String>) {
+        let _ = self.launcher.set((org_id.to_string(), launcher));
     }
 
     /// Attach (or with `None`, detach) the recording writer; returns the

@@ -1167,6 +1167,99 @@ mod facts_tests {
         state
     }
 
+    /// HHP-M6, /events in the restart batch: the launcher check of an
+    /// event stream's open is answered from the session's topic once the
+    /// startup facts read it, with every main and read connection held. A
+    /// launcher is written once, so it never goes stale. Another
+    /// organization's ask is not answered from it. Revert check: a session
+    /// whose launcher was never read waits for the read pool.
+    ///
+    /// @tag ah-rest-server
+    /// @tag performance
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_seeded_sessions_launcher_is_answered_from_its_topic() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let id = "hhp-m6-launcher";
+        let unread = "hhp-m6-launcher-unread";
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let state = ended_session_state(tmp.path(), id).await;
+        ah_local_db::test_insert_minimal_session_row(state.db.pool(), unread, org)
+            .await
+            .expect("a session row");
+        {
+            let mut conn = state.db.pool().acquire().await.expect("a connection");
+            assert!(
+                ah_local_db::DirectSessions::insert(
+                    &mut conn,
+                    org,
+                    id,
+                    "hhp-m6-device",
+                    None,
+                    Some("hhp-m6-launcher-user"),
+                )
+                .await
+                .expect("registered"),
+                "a direct session with its launcher"
+            );
+        }
+        let topics = state.session_store.active_sessions().expect("topics");
+        for session_id in [id, unread] {
+            let mut row = crate::active_session::tests::session(session_id, SessionStatus::Running);
+            row.org_id = Some(org.to_string());
+            topics.get_or_enter(session_id, || {
+                (crate::active_session::ActiveSessionMeta::new(row), 0)
+            });
+        }
+        crate::wait_state::take_startup_facts(
+            &state,
+            &[id.to_string()],
+            crate::wait_state::STARTUP_FACTS_WINDOW,
+        )
+        .await;
+
+        let _main = hold_all(state.db.pool()).await;
+        let _read = hold_all(state.db.read_pool()).await;
+        let bound = std::time::Duration::from_millis(100);
+        let launcher = tokio::time::timeout(
+            bound,
+            crate::handlers::sessions::session_launcher_in_org(&state, org, id),
+        )
+        .await
+        .expect("answered from the topic, with every connection held")
+        .expect("an answer");
+        assert_eq!(launcher, Some(Some("hhp-m6-launcher-user".to_string())));
+        assert!(
+            tokio::time::timeout(
+                bound,
+                crate::handlers::sessions::session_launcher_in_org(&state, "hhp-m6-other-org", id),
+            )
+            .await
+            .is_err(),
+            "another organization's ask reads the store"
+        );
+        assert!(
+            tokio::time::timeout(
+                bound,
+                crate::handlers::sessions::session_launcher_in_org(&state, org, unread),
+            )
+            .await
+            .is_err(),
+            "a launcher never read waits for the read pool"
+        );
+        crate::roster::session_removed(&topics, id);
+        assert!(
+            tokio::time::timeout(
+                bound,
+                crate::handlers::sessions::session_launcher_in_org(&state, org, id),
+            )
+            .await
+            .is_err(),
+            "a deleted session's launcher goes with its topic"
+        );
+    }
+
     async fn hold_all(pool: &sqlx::AnyPool) -> Vec<sqlx::pool::PoolConnection<sqlx::Any>> {
         let mut held = Vec::new();
         for _ in 0..pool.options().get_max_connections() {
