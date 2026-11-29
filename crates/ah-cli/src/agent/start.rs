@@ -1011,6 +1011,26 @@ pub(crate) async fn proxy_note_for_launch(
     })
 }
 
+/// Whether the notification hook `hook` describes is one the adapter installs:
+/// the agent's reported version is inside the hook contract's verified range
+/// (`NotificationCapability::verified_hook`). A hook launch is configured for
+/// every Codex and Gemini CLI launch; the adapter installs it only then.
+pub(crate) fn notification_hook_is_verified(
+    agent: AgentSoftware,
+    hook: &ah_agents::notification_capability::NotificationHookLaunch,
+) -> bool {
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    ah_agents::notification_capability::notification_capability_for_key(
+        &key,
+        hook.agent_version.as_deref(),
+    )
+    .verified_hook()
+    .is_some()
+}
+
 /// The TUI-injection decision for this launch (Agent Notification Channel M6,
 /// `inject-next-turn` / `inject-mid-turn`; `specs/Agent-Notification-Channel.md`
 /// § "TUI injection"), which `ah agent start` hands the recorder that owns the
@@ -4320,6 +4340,14 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The session prompt's notification section (ANC-AREQ4;
+    /// [`super::notification_prompt`]) when it could not be delivered at
+    /// launch because the launch had no initial turn: it rides the first
+    /// follow-up with the rest of the system text
+    /// ([`Self::role_preamble_for_first_follow_up`]). Set by `run`, not a flag.
+    #[arg(skip)]
+    pub notification_section_follow_up: Option<String>,
+
     /// The session row this launch registered for itself and must settle when
     /// its agent exits: under a bare recorder that reports to the local daemon,
     /// an unrecorded launch registers the row with its level
@@ -6896,6 +6924,12 @@ impl AgentStartArgs {
             repository = %source_path.display(),
             "running the agent launch inside the clone's path-preserving view"
         );
+        // Recorded before the agent starts (`specs/CLI/README.md` § "Session
+        // Workspace Recording"): the row the launcher registered names the
+        // source checkout and no provider, and the re-run, which only finds
+        // itself inside a branch, prepares nothing it could record.
+        self.record_bound_launch_workspace(provider, &workspace, exec_path, source_path)
+            .await;
         // The re-run sees a branch it did not prepare, and so would not know
         // the workspace exists; what it reports about it (the ACP
         // `WorkspacePrepared` event) is handed to it. Ownership is not: this
@@ -6948,6 +6982,58 @@ impl AgentStartArgs {
             }
         }
         crate::agent::launch_wait::exit_like(ended.status)
+    }
+
+    /// Record the clone this launch prepared, and bound over `source_path` for
+    /// its agent, on the session row its launcher registered for it
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"): the resolved
+    /// `provider` and working-copy mode, `source_path` as the workspace path
+    /// (where the agent sees its files, and the checkout the session's other
+    /// readers keep using once the clone is gone), and the clone's own path
+    /// and dataset as its bound clone. `ah session show` reports it as an
+    /// isolated run, and `ah session run` enters the same view of it
+    /// (`crate::session_run`).
+    ///
+    /// Only a row registered for this very launch is written: the recording
+    /// launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached launch's, or
+    /// the one this launch adopted. An inherited `AH_SESSION_ID` may name an
+    /// enclosing session, whose workspace this is not. Without such a row
+    /// (a bare `--no-record` launch) nothing is recorded.
+    async fn record_bound_launch_workspace(
+        &self,
+        provider: &str,
+        workspace: &PreparedWorkspace,
+        exec_path: &Path,
+        source_path: &Path,
+    ) {
+        let session_id = self
+            .adopted_session_row
+            .as_ref()
+            .map(|row| row.session_id.clone())
+            .or_else(crate::detach::detached_child_session_id)
+            .or_else(crate::session_priority::launch_registered_session_id);
+        let Some(session_id) = session_id else {
+            tracing::debug!(
+                clone = %exec_path.display(),
+                "no session row was registered for this launch; its workspace is not recorded"
+            );
+            return;
+        };
+        let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await else {
+            return;
+        };
+        // Empty when the provider's cleanup token names no dataset; the
+        // contract says so (`BoundClone::dataset`).
+        let dataset =
+            crate::run_sessions::clone_dataset_from_cleanup_token(&workspace.cleanup_token)
+                .unwrap_or_default();
+        runs.record_workspace(
+            provider,
+            source_path,
+            Some((exec_path, dataset.as_str())),
+            Some(workspace.working_copy.as_str()),
+        )
+        .await;
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
@@ -8697,10 +8783,69 @@ impl AgentStartArgs {
         if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
         }
-        match self.resolve_prompt_snapshot()? {
-            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent),
-            None => Ok(None),
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let preamble = match &snapshot {
+            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent)?,
+            None => None,
+        };
+        // The notification section rides with the system text it belongs
+        // after (ANC-AREQ4), when the launch had no initial turn to carry it.
+        Ok(match (&self.notification_section_follow_up, preamble) {
+            (Some(section), Some(preamble)) => {
+                Some(super::notification_prompt::insert_after_system_text(
+                    &preamble,
+                    snapshot.as_ref().map_or("", |snapshot| snapshot.system_text.as_str()),
+                    section,
+                ))
+            }
+            (Some(section), None) => Some(section.clone()),
+            (None, preamble) => preamble,
+        })
+    }
+
+    /// Deliver the session prompt's notification section for `tier`
+    /// (ANC-AREQ4; [`super::notification_prompt`]) on the channel the
+    /// session's system text travels on. A `none` session gets none.
+    ///
+    /// # Errors
+    ///
+    /// A section that cannot be loaded, and a prompt snapshot whose recorded
+    /// delivery is unknown.
+    pub(crate) fn deliver_notification_section(
+        &mut self,
+        config: &mut AgentLaunchConfig,
+        tier: ah_agents::notification_capability::NotificationTier,
+    ) -> anyhow::Result<()> {
+        use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        let Some(section) = load_section(&self.ah_lib, tier)? else {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_prompt",
+                tier = tier.as_str(),
+                "no notification reader reaches the session, so its prompt has no notification \
+                 section"
+            );
+            return Ok(());
+        };
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let delivery = deliver_section(
+            config,
+            self.agent,
+            snapshot.as_ref(),
+            self.resume_session_file.is_some(),
+            &section,
+        )?;
+        if delivery == SectionDelivery::FirstFollowUp {
+            self.notification_section_follow_up = Some(section);
         }
+        tracing::info!(
+            component = "ah-cli",
+            operation = "notification_prompt",
+            tier = tier.as_str(),
+            delivery = ?delivery,
+            "the session prompt carries the notification section of its tier"
+        );
+        Ok(())
     }
 
     /// Resolve the model string for the remote `AgentChoice`.
@@ -10249,15 +10394,36 @@ impl AgentStartArgs {
         // Hand the decision to the recorder that owns the agent's PTY now,
         // before the agent starts: the recorder accepts one decision per
         // recording, and its IPC socket is reachable from the agent.
-        if let Some(decision) = tui_inject.as_ref() {
-            send_tui_inject_decision(
-                decision,
-                std::env::var_os("AH_RECORDER_IPC_SOCKET")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from),
-            )
-            .await;
-        }
+        let tui_inject_accepted = match tui_inject.as_ref() {
+            Some(decision) => {
+                send_tui_inject_decision(
+                    decision,
+                    std::env::var_os("AH_RECORDER_IPC_SOCKET")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from),
+                )
+                .await
+            }
+            None => false,
+        };
+
+        // ANC-AREQ4: the session prompt's notification section, for the tier
+        // the readers armed above deliver at — now that every one of them is
+        // decided (the note and TUI injection can still be withheld just
+        // above) and before the agent starts.
+        let armed_readers = super::notification_prompt::ArmedReaders {
+            monitor_bootstrap: self.monitor_bootstrap.is_some(),
+            verified_hook: config
+                .notification_hook
+                .as_ref()
+                .is_some_and(|hook| notification_hook_is_verified(agent_software, hook)),
+            proxy_note: self.proxy_note.is_some(),
+            tui: tui_inject
+                .as_ref()
+                .filter(|_| tui_inject_accepted)
+                .and_then(|decision| decision.boundary),
+        };
+        self.deliver_notification_section(&mut config, armed_readers.tier())?;
 
         // Handle LLM API proxy configuration. In remote mode the flag names
         // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
@@ -18339,7 +18505,13 @@ impl AgentStartArgs {
             if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
                 let bound =
                     clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
-                runs.record_workspace(&recorded_provider, &ws.exec_path, bound).await;
+                runs.record_workspace(
+                    &recorded_provider,
+                    &ws.exec_path,
+                    bound,
+                    Some(ws.working_copy.as_str()),
+                )
+                .await;
             }
         }
 

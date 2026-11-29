@@ -72,8 +72,8 @@ kinds are:
   is how `ah session list` and the task feed print a session (its first
   eight characters).
 - **Session names**: the label the hub knows for a session — its
-  `description` (`ah --description`, which `ai --ah-lite` sets from `--as`
-  or `-w`, e.g. `webui-term@agent-upgrades`) — in three spellings: the label
+  `description` (`ah --description`, which the fleet's launcher sets from its
+  session alias or tmux window name, e.g. `webui-term@agent-upgrades`) — in three spellings: the label
   itself, `@<label>` (how managers address a session) and
   `<host>:<label>` (`workspace.host`, e.g.
   `nixos-ci-bare-003:webui-term@agent-upgrades`). A session the hub reports a handle for, held or superseded, is spelled with

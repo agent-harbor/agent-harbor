@@ -694,7 +694,7 @@ the recorded-changes management modal.
 ### 6.0.5 Leader Key, Command Palette and Mouse in the Live Recorder
 
 The live recorder is the third-party agent's terminal first. An interactive
-`ai --ah-lite claude` session in tmux (2026-11-01) showed three ways Agent
+host-home `ah claude` session in tmux (2026-11-01) showed three ways Agent
 Harbor got in the agent's way: the mouse wheel started tmux's own scrolling
 (copy mode) instead of reaching Claude Code, which scrolls its own UI on wheel
 events; a `?` typed in the middle of a prompt opened Agent Harbor's shortcut
@@ -1015,7 +1015,7 @@ The session viewer draws the agent's terminal itself, from its
 `TerminalState`, so the agent's cursor movements never reach the outer
 terminal as such: the viewer has to put the outer terminal's one hardware
 cursor where the agent's cursor is, the way tmux does for each of its panes.
-An `ai --ah-lite claude` session in tmux (2026-11-03) showed the cursor away
+A host-home `ah claude` session in tmux (2026-11-03) showed the cursor away
 from Claude Code's input line; the reproduction and the cause are in
 `issues/2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org`.
 The requirements below (CUR = cursor) hold for the live recorder and
