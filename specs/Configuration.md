@@ -2433,11 +2433,16 @@ checked: a misspelled one applies to no agent.
 The soft threshold after which a running command reports itself as `session.slow`
 on the agent notification channel
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "2. Progress
-from sessions this agent spawned").
+from sessions this agent spawned"), and the bounds on the LLM API proxy's
+re-arm of an ended monitor watch
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "Keeping the
+monitor armed: proxy re-arm after expiry").
 
 ```toml
 [notifications]
 slow-threshold = "1h"                       # every command
+monitor-rearm-min-interval = "5m"           # never two re-arms of one session within this
+monitor-rearm-max = 200                     # re-arms per session
 
 [notifications.slow-threshold-per-command]
 review = "2h"                               # a slow-by-design command raises its own
@@ -2468,6 +2473,35 @@ runs — so turning it off would quietly convert "nothing to report" into "nothi
 is watching". A malformed value is reported against the layer that set it rather
 than silently replaced, so a typo in a repo config cannot restore the default
 while the file says otherwise.
+
+The two re-arm keys:
+
+- `notifications.monitor-rearm-min-interval`: a duration in the same syntax
+  (default **5 minutes**). The proxy never re-arms one session's monitor twice
+  within it; a re-arm it holds back waits for the next request that starts a
+  turn after the interval.
+- `notifications.monitor-rearm-max`: a whole number (default **200**, enough
+  for four days of 30-minute watches), the most re-arms one session gets.
+
+How the two keys are resolved and checked (FM2 Spec Changes record 5, approved
+2026-11-29 by the operator, relayed by fm-mgr, with the malformed-value rule
+below): `monitor-rearm-max` accepts a TOML integer or a string of digits.
+`ah agent start` resolves both through the standard chain (no flag or
+environment variable maps them: file layers > built-in default) when it arms the
+monitor bootstrap, and hands them to the proxy in the session's bootstrap spec
+(`MonitorBootstrapSpec::rearm`). A malformed value follows the `slow-threshold`
+rule above: it is reported against the layer that set it rather than silently
+replaced, so the launch is refused with an error naming the key and that layer
+(`invalid [notifications] monitor-rearm-max in the repo configuration layer: …`),
+and a typo in a repo config cannot restore the default while the file says
+otherwise. Every layer's value is checked, including one a higher layer
+overrides, and a value of a type the schema rejects (`monitor-rearm-max = -3`),
+which drops its whole layer, is refused the same way. `0` is honoured for both: an interval of `0` leaves only the other
+bounds, and a maximum of `0` turns re-arm off for the session. The root key
+`notifications` is shared with the boolean or string toggle that
+`ah task --notifications <yes|no>` writes ([CLI/task.md](CLI/task.md)), so the
+schema admits a scalar there beside this table, and a scalar leaves both re-arm
+keys at their defaults.
 
 ### `[task]` Section
 
