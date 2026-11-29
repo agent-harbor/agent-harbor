@@ -241,13 +241,21 @@ The transport contract is:
 
 _Steps 3 and 5: from the voice prototypes' findings (SP2 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov. The call origins and step 5's read-back: approved 2026-11-21 by Zahary Karadjov._
 
-Always-on listening does not start a call: a call starts only from a call request or an
-urgent call. What a wake phrase starts is specified in
+An accepted Manager wake does not start a call. A call starts from a call request, an urgent
+call, or a voice app whose mode is `call`, once its trigger is verified
+([Voice Apps](Voice-Apps.md)). What a wake phrase starts is specified in
 [Voice Activation](Voice-Activation.md#always-on-listening). During a call, follow-up
 utterances need no leader phrase, and the call ends on an end phrase ("end call", "hang
 up", "goodbye", "that's all"), when the caller marks the situation decided, or by the idle
-or maximum-duration policy. Every origin uses the same ASR/TTS backends and
-artifact-retention policy.
+or maximum-duration policy. A whole, verified trigger of another voice app, heard on the
+call's endpoint, pauses the call: its speech stops and its brain stops receiving audio until it
+resumes ([Voice Apps → Nested triggers and task switching](Voice-Apps.md#nested-triggers-and-task-switching)).
+An endpoint that carries a call must have working echo cancellation. During a child-audience
+call, only the apps a parent listed can interrupt it. Every origin uses the same ASR/TTS backends
+and artifact-retention policy.
+
+_Voice-app calls, nested triggers and the child-session rule: approved 2026-11-27 and 2026-11-29
+by Zahary Karadjov (voice-apps questions 2, 3 and 5, D6, D18, D19; relayed by voice-mgr)._
 
 Initial implementation lives in `ah_voice::VoiceCallSession`. It is deliberately
 transport-neutral: adapters push WAV chunks into the session and consume
