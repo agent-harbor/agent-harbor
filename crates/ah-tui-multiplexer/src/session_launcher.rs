@@ -41,9 +41,21 @@ fn best_effort_set_tmux_pane_user_option(pane_id: &str, option: &str, value: &st
     let _ = tmux_command().args(["set-option", "-p", "-t", pane_id, option, value]).status();
 }
 
+/// Stamp a task's session pane with the identity markers other surfaces find
+/// it by: `@ah_task_id`, `@ah_session_id` and the attach marker
+/// `@ah_attach_session=<session id>` ([`crate::ATTACH_SESSION_MARKER`]). The
+/// attach marker is what `ah session attach`, the inbox's Next and the
+/// external focus commands look for before opening a duplicate viewer of the
+/// session (`specs/TUI-PRD.md` TWT-AREQ1; `specs/Terminal-Multiplexers/tmux.md`
+/// § Creating a Task Window).
 fn best_effort_tag_tmux_task_pane(pane_id: &str, task_id: &str, session_id: &str) {
     best_effort_set_tmux_pane_user_option(pane_id, "@ah_task_id", task_id);
     best_effort_set_tmux_pane_user_option(pane_id, "@ah_session_id", session_id);
+    best_effort_set_tmux_pane_user_option(
+        pane_id,
+        &format!("@{}", crate::ATTACH_SESSION_MARKER),
+        session_id,
+    );
 }
 
 fn best_effort_set_tmux_pane_remain_on_exit(pane_id: &str) {

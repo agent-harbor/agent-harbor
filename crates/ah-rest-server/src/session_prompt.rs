@@ -519,7 +519,7 @@ impl Prepared {
                         .map(|origin| format!("{origin} (inherited from session {parent_id})"))
                 };
                 Ok(assemble(&AssemblyRequest {
-                    role: &self.role,
+                    role: Some(&self.role),
                     agent,
                     config: &parent.config,
                     extensions: &self.extensions,
@@ -537,7 +537,7 @@ impl Prepared {
                     |scope: config_core::Scope| format!("{} scope", scope.policy_tag());
                 let config_origin = |key: &str| key_origin(&task.provenance, &describe_scope, key);
                 Ok(assemble(&AssemblyRequest {
-                    role: &self.role,
+                    role: Some(&self.role),
                     agent,
                     config: &task.merged,
                     extensions: &self.extensions,

@@ -1,0 +1,29 @@
+#+TITLE: Claude Code 2.1.322 falls back to proxy notes because the Monitor capability stops at 2.1.312
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: ah 0.6.17-dev (channel release), m1-mini, Claude Code 2.1.322 launched with =ah claude=
+  :area: crates/ah-agents/src/notification_capability/capability.rs (=VERIFIED_STREAM_WATCH_TOOLS=)
+  :END:
+
+* Observed
+
+  The capability record verifies Claude Code's =Monitor= tool for
+  claude-code 2.1.140 through 2.1.312 (specs/Agent-Notification-Channel.md
+  § "Proxy first-response monitor bootstrap"). A session on 2.1.322 is not =native-stream=: no monitor bootstrap ran, and its
+  events arrived as Active Proxy notes instead, while the =Monitor= tool was
+  offered (deferred behind tool search).
+
+* Expected
+
+  Each Claude Code release in use is verified (or refused, with a
+  reason) before it is deployed, so its sessions use the monitor.
+
+* Evidence
+
+  - Session =11aba90e-41e4-4209-8e9f-fb5b1b050a9c=: three
+    =notification_note= records in =synthesized-turns.jsonl=, no synthetic
+    monitor-launch turn; the transcript records Claude Code =version=
+    =2.1.322=.
