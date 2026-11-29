@@ -109,6 +109,12 @@ pub struct EngineConfig {
     pub engine: String,
     /// The catalog id of the model it loads.
     pub model: String,
+    /// More catalog models the same engine serves on the same port, for an
+    /// engine that loads a model per request (Speaches: clients name the
+    /// Whisper model in each request). Each is pulled, verified and leased
+    /// like `model`; only `model` is warmed up.
+    #[serde(default)]
+    pub extra_models: Vec<String>,
     /// The name clients use for the model (an LLM's `--alias`).
     #[serde(default)]
     pub alias: Option<String>,
@@ -246,6 +252,25 @@ impl NodeConfig {
                     engine.capability.as_str()
                 ));
             }
+            if !engine.extra_models.is_empty() && engine.engine != "speaches" {
+                return invalid(format!(
+                    "engine {name}: `extra-models` is for engines that load a model per request (speaches), not {:?}",
+                    engine.engine
+                ));
+            }
+            for extra in &engine.extra_models {
+                let Some(m) = catalog.get(extra) else {
+                    return invalid(format!(
+                        "engine {name}: extra model {extra:?} is not in the catalog"
+                    ));
+                };
+                if m.engine != engine.engine || extra == &engine.model {
+                    return invalid(format!(
+                        "engine {name}: extra model {extra:?} must be another {:?} model",
+                        engine.engine
+                    ));
+                }
+            }
             crate::engines::validate(engine).map_err(|e| ConfigError::Invalid(e.to_string()))?;
             if crate::front::needs_front(self, engine) {
                 let Some(internal) = crate::front::internal_port(engine) else {
@@ -335,6 +360,27 @@ mod tests {
             "{base}capability = \"tts\"\nengine = \"llama-cpp\"\nmodel = \"smollm2-135m-q8\"\n"
         ));
         assert!(wrong_cap.unwrap_err().to_string().contains("does not provide capability"));
+    }
+
+    #[test]
+    fn extra_models_are_for_speaches_and_must_be_other_speaches_models() {
+        let base = "[inference-node]\n[[inference-node.engine]]\nport = 8771\ncapability = \"stt\"\nengine = \"speaches\"\nmodel = \"faster-whisper-large-v3-turbo\"\n";
+        parse(&format!(
+            "{base}extra-models = [\"faster-whisper-large-v3\"]\n"
+        ))
+        .unwrap();
+        let unknown = parse(&format!("{base}extra-models = [\"no-such-model\"]\n"));
+        assert!(unknown.unwrap_err().to_string().contains("not in the catalog"));
+        let foreign = parse(&format!("{base}extra-models = [\"smollm2-135m-q8\"]\n"));
+        assert!(foreign.unwrap_err().to_string().contains("must be another"));
+        let itself = parse(&format!(
+            "{base}extra-models = [\"faster-whisper-large-v3-turbo\"]\n"
+        ));
+        assert!(itself.unwrap_err().to_string().contains("must be another"));
+        let llm = parse(
+            "[inference-node]\n[[inference-node.engine]]\nport = 8080\ncapability = \"llm\"\nengine = \"llama-cpp\"\nmodel = \"smollm2-135m-q8\"\nextra-models = [\"qwen3.6-35b-a3b-q4\"]\n",
+        );
+        assert!(llm.unwrap_err().to_string().contains("load a model per request"));
     }
 
     #[test]

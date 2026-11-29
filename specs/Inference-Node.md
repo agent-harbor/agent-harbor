@@ -315,6 +315,8 @@ cpu-weight = 8192
 nice = -20
 ```
 
+**One engine, several models.** Each engine loads one catalog model (`model`). An engine that loads a model per request may also serve `extra-models` on the same port, and today only Speaches does: clients name the Whisper model in each request, and the fleet's clients use two of them. Each extra model is pulled, verified and leased like `model`, and only `model` is warmed up.
+
 ## Packaging and build
 
 **Recipes.** IN-AREQ10 requires the image, the NixOS module and the AgentHarborOS profile to share recipes. That chain depends on two things that do not exist yet:

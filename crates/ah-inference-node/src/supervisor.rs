@@ -126,6 +126,8 @@ pub enum PrepareError {
 #[derive(Debug)]
 pub struct Prepared {
     pub lease: ModelLease,
+    /// The leases on the engine's `extra-models`, held as long as `lease`.
+    pub extra_leases: Vec<ModelLease>,
     pub launch: Launch,
     pub settings_digest: String,
     /// The port the engine itself listens on: its configured port, or the
@@ -152,6 +154,16 @@ pub async fn prepare(
         manager.pull(model, &|_, _| {}).await?;
     }
     let lease = manager.lease(model, node.verify_on_start)?;
+    let mut extra_entries = Vec::new();
+    let mut extra_leases = Vec::new();
+    for id in &cfg.extra_models {
+        let extra = catalog.get(id).ok_or_else(|| PrepareError::UnknownModel(id.clone()))?;
+        if node.pull_on_start && matches!(manager.state(extra)?, ModelState::Absent) {
+            manager.pull(extra, &|_, _| {}).await?;
+        }
+        extra_leases.push(manager.lease(extra, node.verify_on_start)?);
+        extra_entries.push(extra);
+    }
     if !cfg.gpus.is_empty() {
         let gpus = gpu_tool.gpus(&cfg.gpus).await?;
         let processes = gpu_tool.processes(&cfg.gpus).await?;
@@ -162,7 +174,10 @@ pub async fn prepare(
     // A fronted engine (one with no key support of its own) binds to
     // loopback on its internal port; the node's front owns its public port.
     let (effective, listen) = crate::front::effective(node, cfg);
-    let mut launch = engines::launch(&effective, model, lease.dir(), &listen, program)?;
+    let extras: Vec<(&crate::catalog::ModelEntry, &std::path::Path)> =
+        extra_entries.iter().zip(&extra_leases).map(|(m, l)| (*m, l.dir())).collect();
+    let mut launch =
+        engines::launch_with_extras(&effective, model, lease.dir(), &extras, &listen, program)?;
     let mut engine_key = None;
     if let Some(key_file) = &node.api_key_file {
         let key = std::fs::read_to_string(key_file)?;
@@ -183,6 +198,7 @@ pub async fn prepare(
     let settings_digest = settings_digest(cfg, &launch);
     Ok(Prepared {
         lease,
+        extra_leases,
         launch,
         settings_digest,
         engine_port: effective.port,
@@ -369,6 +385,7 @@ impl Supervisor {
                 )
                 .await;
             drop(prepared.lease);
+            drop(prepared.extra_leases);
             match outcome {
                 Watched::Shutdown => {
                     stop(&mut child).await;

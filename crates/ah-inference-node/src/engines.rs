@@ -213,6 +213,19 @@ pub fn launch(
     listen: &str,
     program: Option<&Path>,
 ) -> Result<Launch, LaunchError> {
+    launch_with_extras(cfg, model, model_dir, &[], listen, program)
+}
+
+/// [`launch`], with the engine's `extra-models` (each with the directory
+/// that holds its verified files) served beside `model`.
+pub fn launch_with_extras(
+    cfg: &EngineConfig,
+    model: &ModelEntry,
+    model_dir: &Path,
+    extras: &[(&ModelEntry, &Path)],
+    listen: &str,
+    program: Option<&Path>,
+) -> Result<Launch, LaunchError> {
     validate(cfg)?;
     let program = program
         .map(Path::to_path_buf)
@@ -323,15 +336,22 @@ pub fn launch(
             // An HF cache tree inside the model's directory, linked to the
             // verified files: models--<org>--<name>/refs/main holds the
             // revision, and snapshots/<rev>/<file> links to the file.
+            // The extra models (clients name them per request) get their own
+            // repository trees in the same cache.
             let cache = model_dir.join(".hf-cache");
-            let repo_dir = cache.join(format!("models--{}", repo.replace('/', "--")));
-            let snapshot = repo_dir.join("snapshots").join(&model.revision);
-            let links = model
-                .files
-                .iter()
-                .map(|f| (snapshot.join(&f.path), model_dir.join(&f.path)))
-                .collect();
-            let writes = vec![(repo_dir.join("refs/main"), model.revision.clone())];
+            let mut links = Vec::new();
+            let mut writes = Vec::new();
+            for (m, dir, repo) in std::iter::once((model, model_dir, repo.clone()))
+                .chain(extras.iter().map(|(m, d)| (*m, *d, hf_repo(m).unwrap_or_default())))
+            {
+                if repo.is_empty() {
+                    return Err(LaunchError::NotHuggingFace(m.id.clone()));
+                }
+                let repo_dir = cache.join(format!("models--{}", repo.replace('/', "--")));
+                let snapshot = repo_dir.join("snapshots").join(&m.revision);
+                links.extend(m.files.iter().map(|f| (snapshot.join(&f.path), dir.join(&f.path))));
+                writes.push((repo_dir.join("refs/main"), m.revision.clone()));
+            }
             env.insert("HF_HUB_CACHE".into(), cache.display().to_string());
             for (k, v) in [
                 ("HF_HUB_OFFLINE", "1"),
@@ -606,6 +626,44 @@ args = { context-per-slot = 262144, slots = 8 }"#,
         assert_eq!(
             l.warmup_post.as_deref(),
             Some("/api/ps/Systran/faster-whisper-large-v3")
+        );
+    }
+
+    /// A Speaches engine serves its `extra-models` beside its model: each gets
+    /// its own repository tree in the same offline cache, linked to that
+    /// model's verified files (clients name the Whisper model per request).
+    #[test]
+    fn speaches_links_its_extra_models_into_the_same_cache() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("faster-whisper-large-v3-turbo").unwrap();
+        let extra = catalog.get("faster-whisper-large-v3").unwrap();
+        let cfg = engine(
+            "capability = \"stt\"\nengine = \"speaches\"\nmodel = \"faster-whisper-large-v3-turbo\"\nextra-models = [\"faster-whisper-large-v3\"]\nport = 8771\ngpus = [1]\n",
+        );
+        let dir = Path::new("/m/turbo");
+        let extra_dir = Path::new("/m/large-v3");
+        let l =
+            launch_with_extras(&cfg, model, dir, &[(extra, extra_dir)], "0.0.0.0", None).unwrap();
+        let cache = "/m/turbo/.hf-cache";
+        assert!(l.links.contains(&(
+            PathBuf::from(format!(
+                "{cache}/models--Systran--faster-whisper-large-v3/snapshots/{}/model.bin",
+                extra.revision
+            )),
+            extra_dir.join("model.bin")
+        )));
+        assert_eq!(l.links.len(), model.files.len() + extra.files.len());
+        assert!(l.writes.contains(&(
+            PathBuf::from(format!(
+                "{cache}/models--Systran--faster-whisper-large-v3/refs/main"
+            )),
+            extra.revision.clone()
+        )));
+        assert_eq!(l.writes.len(), 2);
+        // Only the main model is warmed up.
+        assert_eq!(
+            l.warmup_post.as_deref(),
+            Some("/api/ps/deepdml/faster-whisper-large-v3-turbo-ct2")
         );
     }
 

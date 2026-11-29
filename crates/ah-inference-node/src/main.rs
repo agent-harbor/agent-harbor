@@ -351,10 +351,9 @@ async fn run_engine(config: &std::path::Path, name: &str) -> Result<()> {
     let prepared = supervisor::prepare(&node, &catalog, &manager, &GpuTool::default(), &cfg, &[])
         .await
         .with_context(|| format!("engine {name} cannot start"))?;
-    prepared
-        .lease
-        .keep_across_exec()
-        .context("keeping the model lease across exec")?;
+    for lease in std::iter::once(&prepared.lease).chain(&prepared.extra_leases) {
+        lease.keep_across_exec().context("keeping the model leases across exec")?;
+    }
     tracing::info!(engine = %name, settings = %prepared.settings_digest, "exec-ing the engine");
     // exec only returns on failure.
     let err = std::process::Command::new(&prepared.launch.program)
@@ -369,10 +368,20 @@ fn engine_command(config: &std::path::Path, name: &str) -> Result<()> {
     let cfg = find_engine(&node, name)?;
     let model = catalog.get(&cfg.model).context("the engine's model is not in the catalog")?;
     let program = node.programs.get(&cfg.engine).map(PathBuf::as_path);
-    let launch = ah_inference_node::engines::launch(
+    let extra_entries = cfg
+        .extra_models
+        .iter()
+        .map(|id| catalog.get(id).context("an extra model is not in the catalog"))
+        .collect::<Result<Vec<_>>>()?;
+    let extra_dirs: Vec<PathBuf> =
+        extra_entries.iter().map(|m| node.models_dir.join(&m.id)).collect();
+    let extras: Vec<_> =
+        extra_entries.iter().zip(&extra_dirs).map(|(m, d)| (*m, d.as_path())).collect();
+    let launch = ah_inference_node::engines::launch_with_extras(
         cfg,
         model,
         &node.models_dir.join(&model.id),
+        &extras,
         &node.listen,
         program,
     )?;
