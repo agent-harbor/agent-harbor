@@ -2744,7 +2744,7 @@ merge-detector-lookback = "30d"
 
 ◐ VAM-M1, VAM-M2, VAM-M3 and VAM-M4 (the keys below; the VAM-M2 keys were
 added in VAM-M2, the `authors` tables in VAM-M3 and the `forge-import-*` keys
-in VAM-M4, approval pending operator review). The settings of the
+in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). The settings of the
 [VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
 per-author commits and lines counted from the repository state fetcher's
 mirrors (`EngineSettings` in `ah-vcs-activity`;
@@ -2800,7 +2800,7 @@ openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
 forge-accounts = ["github:12345"]
 ```
 
-- **Authors** (VAM-M3, added in VAM-M3, approval pending operator review). Each
+- **Authors** (VAM-M3, added in VAM-M3, approved 2026-11-29 by operator, relayed by fm-mgr). Each
   `[vcs-activity-metrics.authors.<key>]` table declares one author of the
   [registry](VCS-Activity-Metrics.md#the-registry)'s configuration source,
   which wins every conflict with the registry's other sources (the user's own
@@ -2820,8 +2820,7 @@ forge-accounts = ["github:12345"]
   author by author: the user's `authors.<key>` table replaces the system
   file's table of the same key whole, and the system file's other authors
   stand.
-- **Forge import** (VAM-M4, amended in VAM-M4, approval pending operator
-  review). `forge-import = true` turns on the
+- **Forge import** (VAM-M4, amended in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). `forge-import = true` turns on the
   [forge import](VCS-Activity-Metrics.md#forge-import-vam-m4), which takes
   effect only with `enabled = true`. A forge's token is named by reference
   only, as `[telemetry.otel]` names its credentials:

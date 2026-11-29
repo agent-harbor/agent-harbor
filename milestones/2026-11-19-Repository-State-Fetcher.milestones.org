@@ -71,8 +71,8 @@
      The 200 cap lives in the capability layer, not in the crate. A remote with
      no round yet answers "not fetched yet".
   2. RSF-M1: the stage 4 tests passed in the 2026-11-23 review. What remains is
-     the stage 3 review's probes and three tests (in progress 2026-11-26), and
-     an operator decision on the keep-copy issue. RSF-M2: not started; it
+     the stage 3 review's probes and three tests (done 2026-11-26), and
+     the keep copy, decided 2026-11-29 (above) and being built. RSF-M2: not started; it
      follows RSF-M1's tests and the operator's review of the wording below. A
      multi-tenant server runs no fetcher before RSF-M2.
   3. Yes: =MirrorReader::ahead_behind= and =contains= in
@@ -97,6 +97,23 @@
     =MirrorLocationChoice::Daemon= and stays so. Amendments (35) and (36)
     and the RSF-M2 and RSF-M3 wording were not in this batch and stay
     pending.
+
+  Decisions of 2026-11-29 (operator, relayed by fm-mgr):
+  - Amendments (35) and (36) are approved.
+  - The keep copy
+    (=issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org=):
+    as robust as possible. The operator's words: "I'm happy with any
+    combination of both that would make this as robust as possible. 'Works
+    when there are internet connectivity' issues and 'doesn't spend
+    bandwith' are definitely nice bonuses." So a keep copies the commit's
+    full contents from the checkout first (offline, no bandwidth), fetches
+    missing contents from the upstream only when needed, and always verifies
+    the result. The partial-commit defect (a commit a failed copy left loose
+    is then pinned) is fixed either way. This is RSF-M1's last deliverable.
+  - The RSF-M0 Workspace-Feed wording was already approved 2026-11-24 (R8).
+    RSF-M2's "pending" note on it was stale and is corrected.
+  - The RSF-M2 and RSF-M3 wording of 2026-11-26 was not in this batch and
+    stays pending.
 
 * Milestones
 
@@ -376,12 +393,12 @@
       sections: "Reprobuild clone-cache mode", rules 2, 5 and 7; front matter (=last_updated=).
       summary: Amendment (35). A blob-less pool is fetched blob-less. When the pool's configuration file sets =remote.origin.partialclonefilter=, or =objects/pack= holds a =*.promisor= file (=pool_is_blob_less=, which reads the file with =git config --file … --get= and lists the directory, writing nothing), the round's fetch carries =-c remote.origin.partialclonefilter=blob:none= (=POOL_LAZY_FETCH_CONFIG=, the option rule 7's lazy read declares) before =fetch=, still with no =--filter= and with =GIT_NO_LAZY_FETCH=1=. A full pool's fetch is unchanged. =extensions.partialClone= and =remote.origin.promisor= are stated to be no signal, because Reprobuild gives every pool both. Rule 5 notes that a keep's copy is not covered and points to the new issue; rule 7 notes that a lazy read sends no haves, so it cannot meet the failure. Why: in a blob-less pool, an unfiltered fetch is answered with a thin pack whose delta may be based on a blob the pool lacks, and with =GIT_NO_LAZY_FETCH=1= it fails ("unresolved deltas left after unpacking"); allowing lazy fetch instead records the filter in the pool's configuration (issue =2026-11-22-a-pool-rounds-fetch-fails-on-a-delta-against-a-blob-a-blob-less-pool-lacks.org=). Measured on git 2.54.0: with the =-c= the fetch requests =filter blob:none=, succeeds and leaves the configuration byte-identical; =--filter=blob:none= beside it is not needed, and on its own it writes the key. A pool with the key already fetched blob-less before this change, because Git applies the key to an unfiltered fetch; the round failed only where promisor packs remain after the key is gone.
       commits: the commit "fix(repository-fetcher): fetch blob-less into a blob-less Reprobuild pool" on rsf-d1-blobless (amendment 35 and its review)
-      approval: the direction (Agent Harbor adapts to a blob-less pool with a blob-less fetch, the filter on the command line, nothing written to the pool) approved 2026-11-24 by operator (relayed by fm-mgr); this wording: pending operator review
+      approval: the direction (Agent Harbor adapts to a blob-less pool with a blob-less fetch, the filter on the command line, nothing written to the pool) approved 2026-11-24 by operator (relayed by fm-mgr); this wording approved 2026-11-29 by operator (relayed by fm-mgr)
     - spec: specs/Repository-State-Fetcher.md
       sections: "Reprobuild clone-cache mode", rule 5 (the "As implemented" lock paragraph); front matter (=last_updated=).
       summary: Amendment (36), from the completed stage 3 review. On Unix the fetcher opens =<pool>.repro-lock= with =O_NOFOLLOW= as well as =O_CREAT | O_RDWR= mode =0600=. A symbolic link there is not Reprobuild's lock, which Reprobuild creates as a regular file; the open fails (=ELOOP=), and so does the round, keep or retention that needed the lock, with nothing written in the pool and nothing created at the link's target. Why: the open followed a link, so a link planted beside a pool made the fetcher create (=O_CREAT=) and lock a file of the link's choosing; the pool entry itself was already checked without following links (rule 3), but its lock file was not. Not changed: the Windows arm, which still follows a link (=CreateFileW= without =FILE_FLAG_OPEN_REPARSE_POINT=); it compiles only on Linux here and could not be tested.
       commits: the commit "test(repository-fetcher): complete the RSF-M1 stage 3 review" on rsf-m1-stage3-review
-      approval: pending operator review
+      approval: approved 2026-11-29 by operator (relayed by fm-mgr)
 
 *** Implementation Details
     Stage split (RSF-M1 is delivered in four stages, each reviewed and committed separately):
@@ -423,8 +440,11 @@
 *** Outstanding Tasks
     - [ ] Before relying on Reprobuild's pool lock: have its path and primitive stated as an interface in reprobuild-pm's spec (Repository-State-Fetcher.md § Open Questions). Issue filed 2026-11-21 (RSF-M1 stage 3): reprobuild-pm =issues/2026-11-21-the-shared-clone-pool-lock-and-foreign-refs-in-a-pool-are-not-a-stated-interface.md=, pushed to reprobuild-pm =latest= as 63196bbb; stage 3 is implemented against the source reading the issue quotes.
     - [X] A blob-less pool's round fetch fails on a thin delta against a blob the pool lacks, or records a filter if lazy fetch is allowed (=issues/2026-11-22-a-pool-rounds-fetch-fails-on-a-delta-against-a-blob-a-blob-less-pool-lacks.org=); needs an operator decision. Decided 2026-11-24 and done in Spec Changes amendment (35); the issue is resolved.
-    - [ ] A keep's copy from a checkout into a blob-less mirror (pool or daemon-owned) fails on the same kind of delta, and leaves the commit object loose (=issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org=); needs a spec decision.
-    - [ ] Completion (A4, approved 2026-11-26 by operator, relayed by fm-mgr: targeted runs, revert probes and clippy suffice; the full suite runs in CI at the =agents= to =dev= promotion): the stage 3 review is done (2026-11-26, 51c5f8921f), so RSF-M1's only blocker to completion is the operator's decision on the keep-copy issue above.
+    - [ ] A keep's copy from a checkout into a blob-less mirror (pool or daemon-owned) fails on the same kind of delta, and leaves the commit object loose (=issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org=); needs a spec decision. Decided 2026-11-29 by operator (relayed by fm-mgr), see the Introduction. The keep copies the commit's full contents from the checkout first (a pack that is not thin), fetches missing contents from the upstream only when needed, and always verifies the copied closure, so a loose commit left by a failed copy is not pinned. Planned tests (test-first):
+      - =keep_copies_a_commit_that_changes_a_file_into_a_blob_less_mirror_without_the_network=: the issue's reproduction, a one-line change to a large file kept into a blob-less daemon-owned mirror and into a blob-less pool with the upstream unreachable. It succeeds from the checkout alone, and nothing but objects and the fetcher's refs is written to the pool.
+      - =keep_fetches_only_what_the_checkout_cannot_supply=: a checkout that borrows the base from elsewhere and lacks it. The keep falls back to the upstream with the filter declared on the command line and no filter recorded in a pool.
+      - =a_commit_a_failed_copy_left_loose_is_not_kept=: a copy that fails part-way leaves the commit object. A later keep treats it as absent (copies again or fails), and never pins a commit whose closure is incomplete.
+    - [ ] Completion (A4, approved 2026-11-26 by operator, relayed by fm-mgr: targeted runs, revert probes and clippy suffice; the full suite runs in CI at the =agents= to =dev= promotion): the stage 3 review is done (2026-11-26, 51c5f8921f), so RSF-M1's only blocker to completion was the operator's decision on the keep-copy issue above; decided 2026-11-29, RSF-M1 completes when the keep copy is built and verified.
     - [X] Stage 3 review, pending because the build host ran short of disk: the revert probes for the deferred-lock path, the URL, bare, ownership and symlink checks, the org segment, =GIT_NO_LAZY_FETCH= on the fetch, =in_pool='s cap and grace, retention's in-namespace deletion, re-pinning on adoption, =patch_ids='s =--no-ext-diff=/=--no-textconv=, and a re-check of the keep guard. Expected to stay green and needing a test each: the bare, ownership and symlink checks (no test covers them; a unit test of =usable_pool= with an injectable owner was drafted and withdrawn); retention and the org segment with two organizations and a foreign fetcher's refs in one pool; and =GIT_NO_LAZY_FETCH= (a thin-pack test that asserts the pool's configuration is unchanged). =O_NOFOLLOW= on =<pool>.repro-lock= is a possible hardening. Done 2026-11-26 ("Review of stage 3, completed"): every probe went red, the three missing guards got tests (five new tests in all), and =O_NOFOLLOW= was added with a test (amendment 36, pending operator review).
 
 ** RSF-M2: Workspace feed consumes the fetcher
@@ -465,7 +485,7 @@
       sections: Workspace-Feed.md "What the feed carries" (the planned paragraph, then the producer and multi-tenant paragraphs); Configuration.md "[workspace-feed] Section (server)" (planned bullet) and "[repository-fetcher] Section" (the server interval bullet)
       summary: No amendment yet beyond RSF-M0's planned text. When the producer moves, the planned paragraph is folded into the description of the implemented producer (it reads the fetcher's model and mirror; the multi-tenant rules are the fetcher's multi-tenant mode) and the planned markers are removed.
       commits: none yet
-      approval: the move approved 2026-11-19 by operator (relayed by fm-mgr) with the design; the RSF-M0 wording: pending operator review
+      approval: the move approved 2026-11-19 by operator (relayed by fm-mgr) with the design; the RSF-M0 wording approved 2026-11-24 by operator (relayed by fm-mgr) (review group, R8); the "pending" note here was stale and was corrected 2026-11-29
     - spec: specs/Repository-State-Fetcher.md
       sections: "Credentials" (the "Per-tenant credentials" paragraph after "On a multi-tenant server"); "Reading and subscribing" (the =ahead_behind= / =contains= bullet); "Implementation Status" (three rows)
       summary: Planned text for decision (c) and PMON question 3. A multi-tenant server fetches a tenant's private remote with that tenant's credential reference, from the existing repository credential store, served by a broker scoped to the remote; every other =NetworkOnly= rule stays. Two reader relations answer unknown for a commit not in the mirror.

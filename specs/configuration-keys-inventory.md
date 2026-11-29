@@ -727,7 +727,7 @@ start` it turns only the detector off (logged with the key).
 `resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
 `ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
 (`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
-`vcs_activity_config`) both use (VAM-M1, VAM-M2, VAM-M3 and VAM-M4; approval pending)
+`vcs_activity_config`) both use (VAM-M1, VAM-M2, VAM-M3 and VAM-M4; approved 2026-11-29 by operator, relayed by fm-mgr)
 
 Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user

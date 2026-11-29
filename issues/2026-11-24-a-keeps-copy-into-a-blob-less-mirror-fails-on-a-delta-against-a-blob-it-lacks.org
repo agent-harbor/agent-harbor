@@ -73,6 +73,23 @@
   - and in any case, treat a commit that a failed copy left loose as absent:
     check the copied closure, not only the commit object.
 
+* Decision
+
+  Decided 2026-11-29 by operator, relayed by fm-mgr: as robust as possible.
+  The operator's words: "I'm happy with any combination of both that would
+  make this as robust as possible. 'Works when there are internet
+  connectivity' issues and 'doesn't spend bandwith' are definitely nice
+  bonuses." So:
+  1. copy the commit's full contents from the checkout first (a pack that is
+     not thin, so it works offline and spends no bandwidth);
+  2. fetch missing contents from the upstream only when the checkout cannot
+     supply them;
+  3. always verify the result: the copied closure, not only the commit
+     object, so that a commit a failed copy left loose is not pinned.
+
+  This combines the second and first candidates above with the third. It
+  is built in RSF-M1.
+
 * Related
 
   - =issues/2026-11-22-a-pool-rounds-fetch-fails-on-a-delta-against-a-blob-a-blob-less-pool-lacks.org=

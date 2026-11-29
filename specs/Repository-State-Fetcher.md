@@ -395,7 +395,7 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    for a leaf). Retained commits are pinned at
    `<N>/keep/<consumer>/<commit>`. **A blob-less pool is fetched blob-less**
    (amendment 35; the direction approved 2026-11-24 by operator, relayed by
-   fm-mgr; this wording pending operator review): when the pool is
+   fm-mgr; this wording approved 2026-11-29 by operator, relayed by fm-mgr): when the pool is
    blob-less, the fetch above carries
    `-c remote.origin.partialclonefilter=blob:none` before `fetch`, the
    filter a lazy read declares (rule 7), and still no `--filter`. Declared
@@ -473,7 +473,7 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    `O_CREAT | O_RDWR` mode `0600` on Unix and an open with no sharing
    (`dwShareMode = 0`) on Windows, where a byte-range lock would not exclude
    Reprobuild; on Unix the open also carries `O_NOFOLLOW` (amendment 36,
-   pending operator review): Reprobuild creates the file as a regular file,
+   approved 2026-11-29 by operator, relayed by fm-mgr): Reprobuild creates the file as a regular file,
    so a symbolic link at `<pool>.repro-lock` is not its lock; the open then
    fails (`ELOOP`), and so does the round, keep or retention that needed the
    lock, with nothing written in the pool and nothing created at the link's
@@ -490,8 +490,8 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    copy run with `GIT_NO_LAZY_FETCH=1`: a lazy fetch would record a filter
    (rule 7), and a checkout that borrows from the pool would wait for the
    lock the keep holds. A round's fetch therefore needs no lazy fetch in a
-   blob-less pool: it is blob-less there (rule 2, amendment 35, pending
-   operator review). A keep's copy from a checkout is not a fetch of the
+   blob-less pool: it is blob-less there (rule 2, amendment 35, approved
+   2026-11-29 by operator, relayed by fm-mgr). A keep's copy from a checkout is not a fetch of the
    promisor remote and cannot be filtered without leaving the commit's own
    blobs behind; in a blob-less pool it can still meet a delta against a
    blob the pool lacks ([`issues/2026-11-24-a-keeps-copy-…`](../issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org)).
@@ -895,7 +895,7 @@ Vec<BranchChange { branch, old, new }> }` is sent after the transaction
   and it ends a diff that prints more than 64 MiB, failing the call, so the
   diff, and the `patch-id` input and output derived from it, are bounded
   in memory.
-  As amended in VAM-M1 (approval pending operator review): `check-attr` joins
+  As amended in VAM-M1 (approved 2026-11-29 by operator, relayed by fm-mgr): `check-attr` joins
   the reading commands (with `--source=<commit>`, Git 2.40 or later, it reads
   a commit's own `.gitattributes`; VCS activity metrics read
   `linguist-generated` and `linguist-vendored` with it); the bounded diff
@@ -924,6 +924,17 @@ commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   `release` under one key could find no other key holding a commit, a
   concurrent `keep` under another key pin and record it, and the release
   delete the pin, leaving a kept commit without its ref.
+  ☐ Planned (RSF-M1, the keep copy; decided 2026-11-29 by operator, relayed
+  by fm-mgr, from
+  `issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org`):
+  a keep is as robust as possible. It first copies the commit's full
+  contents from the checkout (a pack that is not thin, so no delta needs a
+  base the mirror lacks; this works offline and spends no bandwidth). Only
+  when that leaves contents missing does it fetch them from the upstream.
+  It always verifies the result: the commit counts as kept only when its
+  whole closure is in the mirror, so a commit object that a failed copy
+  left loose is treated as absent, not pinned. The detailed wording comes
+  with the implementation.
 
 - ☐ Planned (RSF-M2; answered 2026-11-26 to the promotion monitor, this
   wording: approval pending): `MirrorReader::ahead_behind(a, b)`, the counts
@@ -1043,8 +1054,7 @@ single-tenant server, the same binary):
    `diff-tree -p -r -M --root` gives whatever the user's diff settings (the
    porcelain `log` reads `diff.algorithm`, `diff.context` and
    `diff.interHunkContext`, which the plumbing ignores, so each is named at
-   its default). The read also takes `--no-show-signature` (amended in VAM-M3, approval
-   pending operator review): the porcelain `log` honours a user's
+   its default). The read also takes `--no-show-signature` (amended in VAM-M3, approved 2026-11-29 by operator, relayed by fm-mgr): the porcelain `log` honours a user's
    `log.showSignature = true` and would run `gpg` or `ssh-keygen` on every
    signed commit it reads.
 6. **Emit** a merge observation for each request judged merged, with the
