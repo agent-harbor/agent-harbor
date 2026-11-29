@@ -246,6 +246,17 @@ A condition can change three ways, and the queue (`AgentEventQueue`) keeps them 
   `correlation_id` (whose correlation then moves to the replacement);
 - the condition **ceasing** to hold is a retraction, also an event with `supersedes`.
 
+An entry is withdrawn **once**. Retracting an entry that is already withdrawn adds
+no line, and the in-place refresh above applies only to an entry that still stands:
+a condition that **returns** after its entry was withdrawn is a new entry at the
+tail, with a new id, which a reader past the withdrawn entry is handed and which is
+in turn withdrawn once. The withdrawn entry stays withdrawn and gives its
+`correlation_id` to the new one, as a replaced entry does. Reviving it in place
+would put the returning condition behind every cursor that had passed it, so a live
+reader would not be told the condition holds again, and its next withdrawal would be
+a second one of the old id. This is the design ANC-AREQ5 needs: one line per event,
+and no line without one.
+
 A replacement and a retraction both carry `supersedes`, and they tell a reader that
 acted on the superseded line opposite things — the condition still holds, or it is
 over — so each also carries `supersession` (`replacement` or `retraction`), and
@@ -321,7 +332,8 @@ than left to each consumer
   publishes **one** line, the first time the pattern stands;
 - the pattern stopping — the agent runs something else, writes a file, or is
   given a new instruction — **retracts** it through the queue's ordinary
-  mechanism;
+  mechanism, once; a pattern that stands again later is a new line, withdrawn
+  once in its turn (§ "The sink");
 - `correlation_id` is the detector and the session
   (`behaviour:loop:<session>`, `behaviour:thinking_stall:<session>`), never
   the pattern, so a loop that turns from a `command_loop` into an
