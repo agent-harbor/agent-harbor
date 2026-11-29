@@ -532,8 +532,10 @@ manifests are the reference for the lists. What every finance handler does:
   the executor's sandbox with `qbo-write-oauth`, the only QuickBooks
   credential, and its records reach the session through the proposal's
   execution receipt (§ Approval Proposals, "What the session receives").
-  Every QuickBooks read is therefore a decision of a person in the
-  `spend.approve` chain, made one call at a time.
+  Under the `standard` preset, every QuickBooks read is therefore a
+  decision of a person in the `spend.approve` chain, made one call at a
+  time. _(Amended 2026-11-28 by the capability model, approved by operator
+  (relayed by fm-mgr).)_
 - **Credentials.** A handler reads its credential from the environment
   variable its manifest's `[[credentials]] inject_as` names (`STRIPE_API_KEY`,
   `XERO_ACCESS_TOKEN`, `MERCURY_API_TOKEN`, `BREX_API_TOKEN`), or, for
@@ -663,8 +665,10 @@ and the server writing no file, with these differences and additions:
   and sends nothing. The approved read runs in the executor's sandbox with
   `wordpress-com-write-oauth`, and its records reach the session through the
   proposal's execution receipt (§ Approval Proposals, "What the session
-  receives"). Every WordPress.com read is therefore a decision of a person
-  in the `publication.approve` chain, made one call at a time. The rule is
+  receives"). Under the `standard` preset, every WordPress.com read is
+  therefore a decision of a person in the `publication.approve` chain, made
+  one call at a time _(amended 2026-11-28 by the capability model, approved
+  by operator (relayed by fm-mgr))_. The rule is
   the same in either mode, because a manifest's tiers do not depend on an
   option: in `read-only` mode the handler does not list the tool, so the
   gateway does not advertise it, and an approved call of it is an unknown
@@ -914,9 +918,10 @@ server writing no file, with these differences and additions:
 > **Status (M6, agent-proposed, `approval: pending`, M6 Spec Changes):**
 > ☐ not built. Decision O asked which single approval category each of
 > these tools routes to. The capability model answers it: each tool names a
-> capability, and the Google Docs tools escalate on their target folder
-> (§ Capabilities and Grant Bundles for Connector Tool Calls, "Write
-> capabilities" and "Argument-conditioned selection", approval pending).
+> capability, and the Google Docs tools escalate on the folders that
+> contain their target document (§ Capabilities and Grant Bundles for
+> Connector Tool Calls, "Write capabilities" and "Argument-conditioned
+> selection", approval pending).
 > This subsection gives each tool its rule, arguments, request, result and
 > credential under that model. Until it is approved and built, the eight
 > tools stay as built: in no manifest tier (the gateway refuses them as
@@ -927,26 +932,39 @@ server writing no file, with these differences and additions:
 `amount_field`, because none moves money. `idempotent = true` only where a
 second send of the same request changes nothing at the provider.
 
-| Connector                 | Tool                                      | `capability`                                                                             | `artifact_dir`                                | `idempotent` |
-| ------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------- | --------------------------------------------- | ------------ |
-| `google-workspace-docs`   | `gdocs.comments.reply`                    | `docs.suggest`, escalated on `$.folder_id` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/comment-replies`    | `false`      |
-| `google-workspace-docs`   | `gdocs.suggestions.create`                | no rule while the operator question below is open                                        |                                               |              |
-| `docusign-pandadoc-legal` | `pandadoc.documents.create_from_template` | `contracts.draft`                                                                        | `departments/legal/outbox/contract-drafts`    | `false`      |
-| `docusign-pandadoc-legal` | `docusign.envelopes.create_draft`         | `contracts.draft`                                                                        | `departments/legal/outbox/contract-drafts`    | `false`      |
-| `docusign-pandadoc-legal` | `pandadoc.documents.send`                 | `contracts.send`                                                                         | `departments/legal/outbox/signature-requests` | `false`      |
-| `docusign-pandadoc-legal` | `docusign.envelopes.send`                 | `contracts.send`                                                                         | `departments/legal/outbox/signature-requests` | `false`      |
-| `notion-knowledge`        | `notion.pages.update`                     | `knowledge.write`                                                                        | `departments/ops/outbox/notion-page-updates`  | `true`       |
-| `notion-knowledge`        | `notion.databases.create_row`             | `knowledge.write`                                                                        | `departments/ops/outbox/notion-rows`          | `false`      |
+| Connector                 | Tool                                      | `capability`                                                                              | `artifact_dir`                                | `idempotent` |
+| ------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------- | ------------ |
+| `google-workspace-docs`   | `gdocs.comments.reply`                    | `docs.suggest`, escalated on `$.folder_ids` in `legal_folder_ids` to `docs.suggest.legal` | `departments/legal/outbox/comment-replies`    | `false`      |
+| `google-workspace-docs`   | `gdocs.suggestions.create`                | no rule while the operator question below is open                                         |                                               |              |
+| `docusign-pandadoc-legal` | `pandadoc.documents.create_from_template` | `contracts.draft`                                                                         | `departments/legal/outbox/contract-drafts`    | `false`      |
+| `docusign-pandadoc-legal` | `docusign.envelopes.create_draft`         | `contracts.draft`                                                                         | `departments/legal/outbox/contract-drafts`    | `false`      |
+| `docusign-pandadoc-legal` | `pandadoc.documents.send`                 | `contracts.send`                                                                          | `departments/legal/outbox/signature-requests` | `false`      |
+| `docusign-pandadoc-legal` | `docusign.envelopes.send`                 | `contracts.send`                                                                          | `departments/legal/outbox/signature-requests` | `false`      |
+| `notion-knowledge`        | `notion.pages.update`                     | `knowledge.write`                                                                         | `departments/ops/outbox/notion-page-updates`  | `true`       |
+| `notion-knowledge`        | `notion.databases.create_row`             | `knowledge.write`                                                                         | `departments/ops/outbox/notion-rows`          | `false`      |
 
 `gdocs.comments.reply`'s rule carries
-`escalate = [{ field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`,
+`escalate = [{ field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.suggest.legal" }]`,
 and `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
 `type = "json"`,
 `schema = { type = "array", items = { type = "string", pattern = "^[A-Za-z0-9_-]{1,255}$" } }`,
 no `default` (a `json` option takes none yet, [Extensions](Extensions.md)),
-label "Drive folders whose documents are legal documents". An operator who
-has not set it gets every reply under `docs.suggest.legal`, as § The manifest
-rule states.
+label "Drive folders whose documents, at any depth, are legal documents". An
+operator who has not set it gets every reply under `docs.suggest.legal`, as
+§ The manifest rule states.
+
+`$.folder_ids` is the document's whole ancestor chain, which the connector
+checks against Drive before it writes (`gdocs.comments.reply` below). The
+entry matches when any id in the chain is a legal folder, the capability
+section's rule for an array field, so a document anywhere under a legal
+folder gets `docs.suggest.legal`. This is the operator's answer to the
+capability section's open question 6, nested legal folders: an ancestor
+walk (operator, 2026-11-27 (relayed by fm-mgr); the text below is
+agent-proposed, `approval: pending`). A call without `folder_ids` names no
+chain, so the entry matches and the call is under `docs.suggest.legal`. The
+capability section's own edit for that answer (approved 2026-11-28 by
+operator, relayed by fm-mgr) makes `folder_ids` optional and bounds it at
+100 folders, as this subsection does.
 
 **What every write function does.** The finance and marketing rules hold
 (§ Finance connector handlers, "Write functions"; § Marketing and CRM
@@ -975,20 +993,119 @@ connector handlers, "Write functions"):
 thread of a Google Docs document.
 
 - Arguments:
-  - `document_id`, `folder_id` and `comment_id`, ids;
+  - `document_id` and `comment_id`, ids;
+  - `folder_ids`, the document's ancestor chain in Drive, nearest first:
+    the document's parent folder, that folder's parent, and so on up to and
+    including the root folder of its My Drive or shared drive. Optional; when
+    present, an array of 1 to 100 distinct ids. An agent that cannot list
+    the whole chain leaves it out, which puts the call under
+    `docs.suggest.legal`;
   - `content`, the reply as plain text, 1 to 4096 characters.
-- The folder check comes first, as the capability section requires
-  ("Argument-conditioned selection", item 2). The function reads the file:
-  `GET https://www.googleapis.com/drive/v3/files/{document_id}?fields=id,mimeType,parents,trashed&supportsAllDrives=true`
-  ([files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get)).
-  It refuses the call with `-32602`, writing nothing, unless all of these
-  hold: the `mimeType` is `application/vnd.google-apps.document`; `trashed`
-  is not `true`; `parents` is exactly `[folder_id]`. A Drive item has at most
-  one parent
-  ([single-parent model](https://developers.google.com/workspace/drive/api/guides/ref-single-parent)),
-  and only the direct parent is compared (open question 6). The read runs
-  in the executor with the executor credential, like the write. A `404` is
-  the provider error, and nothing is written.
+- **Why the agent states the whole chain.** The server selects the
+  capability from the arguments before anything is sent (the capability
+  section's "Argument-conditioned selection", items 1 and 3), so what it
+  reads must be what the connector then proves against Drive. The connector
+  writes only when Drive's chain equals `folder_ids` element for element,
+  down to the root. Every folder above the document is then in the array the
+  server tested, and a legal ancestor selects `docs.suggest.legal`. An agent
+  that leaves out a legal ancestor, stops below the root, or names a
+  non-legal folder alone has a chain unequal to Drive's, and the call is
+  refused with nothing written. A single `folder_id` that only had to be some
+  ancestor would not do: a document in a non-legal folder inside a legal one
+  could be sent under the non-legal folder and get `docs.suggest`. Nor does
+  the connector compare the chain with `legal_folder_ids` itself: that would
+  be a second evaluation that could disagree with the server's.
+- **Without `folder_ids`** the call was selected under
+  `docs.suggest.legal`, and the connector does not walk. It still reads the
+  document (step 1 below, without the `parents` check) and refuses a file
+  that is not a Google Doc or is trashed, so such a call sends one read and
+  then the write.
+- **The ancestor walk** comes first, as the capability section requires
+  ("Argument-conditioned selection", item 2). Every read is Drive v3
+  [files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get)
+  with `supportsAllDrives=true`, run in the executor with the executor
+  credential, like the write. A Drive file has one parent folder
+  (`parents` in the
+  [File resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/files):
+  "A file can only have one parent folder"; and
+  [Shared drives overview](https://developers.google.com/workspace/drive/api/guides/about-shareddrives):
+  "Shared drive files must have exactly one parent"). The walk still
+  compares `parents` as a whole list, so a `parents` with more than one
+  entry is refused rather than searched. A shortcut
+  (`application/vnd.google-apps.shortcut`) is neither a document nor a
+  folder, so a shortcut named anywhere in the call is refused.
+  The walk stops at the first check that fails, sends no further read, and
+  refuses the call with `-32602`. The error's message names the reason and
+  the index in `folder_ids` where Drive's chain differs. No write is sent.
+  1. The document:
+     `GET https://www.googleapis.com/drive/v3/files/{document_id}?fields=id,mimeType,parents,trashed,driveId&supportsAllDrives=true`.
+     The `mimeType` must be `application/vnd.google-apps.document`,
+     `trashed` must not be `true`, and `parents` must be exactly
+     `[folder_ids[0]]`.
+  2. Each folder, for `i` from 0 to the last index `n - 1`:
+     `GET https://www.googleapis.com/drive/v3/files/{folder_ids[i]}?fields=id,mimeType,parents,driveId&supportsAllDrives=true`.
+     The `mimeType` must be `application/vnd.google-apps.folder`, and
+     `driveId` must equal the document's (both absent for My Drive). Below
+     the last index, `parents` must be exactly `[folder_ids[i + 1]]`. At the
+     last index, `parents` must be absent or empty.
+  3. The chain must end at a root, not merely at a folder whose parent the
+     credential cannot see. For a document in a shared drive, the last id
+     must equal the document's `driveId`, which is also the id of the shared
+     drive's top-level folder (`id` in the
+     [Drive resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/drives)).
+     For a My Drive document, the connector reads
+     `GET https://www.googleapis.com/drive/v3/files/root?fields=id&supportsAllDrives=true`
+     (the alias `root` names the caller's My Drive root folder,
+     [Create and populate folders](https://developers.google.com/workspace/drive/api/guides/folder)),
+     and the last id must equal the `id` it returns. Each comparison fails
+     closed: if Drive identified a root differently, the call is refused,
+     never let through under the weaker capability. Two facts the walk
+     relies on are not documented and have not been checked against Drive:
+     that `files.get` of a shared drive's top-level folder returns the
+     folder `mimeType` and the drive's `driveId`, and that a root folder's
+     `parents` is absent. If the first is wrong, every call naming
+     `folder_ids` for a shared-drive document is refused; if the second is,
+     every call naming `folder_ids` is. Either way the call can be held
+     again without `folder_ids`, under `docs.suggest.legal` (M6 Outstanding
+     Tasks).
+
+  So a document whose chain cannot be followed to a root the executor
+  credential can name is never written to under a `folder_ids` the call
+  names. That includes a document in another user's My Drive shared with
+  that account: its chain ends at the owner's root, which is neither a
+  shared drive's id nor the credential's own `root`, or at a folder whose
+  parent the credential cannot read. The agent may hold such a call again
+  without `folder_ids`, under `docs.suggest.legal`.
+
+- **The depth cap.** `folder_ids` holds at most 100 ids, the bound of the
+  capability section's item 2 ("When the walk cannot complete") and Drive's
+  nesting limit: a My Drive "can't contain more than 100 levels of nested
+  folders"
+  ([Create and populate folders](https://developers.google.com/workspace/drive/api/guides/folder)).
+  When the 100th folder still has a parent, the walk refuses at step 2,
+  reason `ancestor_chain_too_deep`, and the agent may hold the call again
+  without `folder_ids`. The cap bounds the reads per call. A longer chain
+  array is `-32602` with nothing sent.
+- **The request count.** A call with a chain of `n` folders sends at most
+  `n + 2` reads (the document, the `n` folders, and the My Drive root
+  lookup, which a shared-drive document does not need), so at most 102, and
+  then the one write. A refused walk sends fewer reads and no write.
+- **Errors.** A malformed argument (a missing or unknown key, a bad id, an
+  empty chain, more than 100 ids, a repeated id, out-of-bound `content`) is
+  `-32602` with nothing sent. A chain that differs from Drive's, a file that
+  is not a Google Doc, a trashed document, a non-folder ancestor, a
+  `driveId` that differs, a chain that ends below its root, or one past the
+  depth cap is `-32602` after the reads that found it, with no write sent.
+  A non-`2xx` answer to any read, including a `404` for a document or folder
+  the credential cannot see, is the provider error, and nothing is written.
+- **Time of check.** The walk runs at execution, immediately before the
+  write, so a document moved after the proposal was filed or approved is
+  refused: its chain no longer equals the approved arguments, and the server
+  re-selects on those same arguments (APR-AREQ10). Drive offers no
+  precondition on a file's parents for `replies.create`, so a move between
+  the last read and the write is not detected. The window is the
+  milliseconds between two requests, and no tool of the connector moves a
+  file.
 - The request:
   `POST https://www.googleapis.com/drive/v3/files/{document_id}/comments/{comment_id}/replies?fields=id,content,createdTime,author(displayName,emailAddress)`
   with the body `{"content": <content>}`
@@ -1160,7 +1277,7 @@ The reasons for each scope:
 - **Google.** `replies.create` accepts only `drive` or `drive.file`.
   `drive.file` reaches only files the application created or the user
   opened with it, so it cannot reach an arbitrary contract. `drive` also
-  covers the folder check's `files.get`. Google lists `drive` as a
+  covers the ancestor walk's `files.get` reads. Google lists `drive` as a
   restricted scope: an OAuth client used beyond its owner's organization
   needs Google's verification. The `google-workspace` sign-in profile must
   allow requesting it for this credential.
@@ -1203,9 +1320,9 @@ editors show a comment created through the API as unanchored
 Options:
 
 - (a) **A comment that carries the proposed text.** The tool takes
-  `document_id`, `folder_id`, the text to change (`quoted_text`) and the
-  replacement (`proposed_text`). The connector applies the same folder
-  check and creates one unanchored Drive comment
+  `document_id`, `folder_ids`, the text to change (`quoted_text`) and the
+  replacement (`proposed_text`). The connector applies the same ancestor
+  walk and creates one unanchored Drive comment
   (`POST /drive/v3/files/{document_id}/comments?fields=…` with `content`
   quoting both). A person in the document then applies the change or
   rejects it. The capability stays `docs.suggest`, escalated as for replies,
@@ -1260,8 +1377,8 @@ silently ignored one.
 | `department`           | Required. A lowercase slug (`finance`, `marketing`, `legal`, `ops`): letters, digits, `-`, `_`.                                                          |
 | `allowed_egress_hosts` | Required, non-empty, no duplicates; each entry an exact DNS host name (below).                                                                           |
 | `shield_patterns`      | Optional. Unique lowercase pattern names. Membership in the Outbound Secret Shielding registry is checked where the patterns are applied (M2), not here. |
-| `read_only_tools`      | Optional. Tool names.                                                                                                                                    |
-| `write_gated_tools`    | Optional. Rules `{ tool, approval_category, amount_field?, artifact_dir, idempotent? }`; `tool`, `approval_category` and `artifact_dir` are required.    |
+| `read_only_tools`      | Optional. Entries `{ tool, capability, artifact_dir? }`.                                                                                                 |
+| `write_gated_tools`    | Optional. Rules `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`; `tool`, `capability` and `artifact_dir` are required.       |
 | `forbidden_tools`      | Optional. Tool names, or the single catch-all `"*"`.                                                                                                     |
 
 - A **tool name** is one or more dot-separated segments of ASCII letters,
@@ -1275,14 +1392,16 @@ silently ignored one.
   protocol floor while still exposing its read tools). Because nothing outside
   the read tier can run, such a connector must declare no `write_gated_tools`.
   `"*"` is valid only in `forbidden_tools`.
-- `approval_category` must be a member of the closed request-category
-  vocabulary of [Organizational Context](Organizational-Context.md) **and** one
-  of the three approval routes a connector tool may use: `spend.approve`,
-  `publication.approve`, `legal.approve`. A misspelling, a category that does not
-  exist (`requirements.approve`, `release.approve`) and a real category that is
-  not an approval route (`task.create`) are each refused. _(Proposed
-  replacement, approval pending: a rule names a registered `capability`, with
-  optional `escalate` conditions, in place of `approval_category`; see
+- `capability` names a registered top-level capability, as
+  [The manifest rule](#the-manifest-rule) says: a family capability of
+  class `read` or `local` on a `read_only_tools` entry, and on a
+  `write_gated_tools` rule any top-level capability but a `local` one. A
+  rule may add ordered `escalate` conditions. A rule naming
+  `approval_category`, and a bare-string `read_only_tools` entry, are
+  refused with an error naming the form to use. _(Amended 2026-11-28 by the
+  capability model, approved by operator (relayed by fm-mgr). It replaced
+  the rule that `approval_category` must be one of `spend.approve`,
+  `publication.approve` and `legal.approve`; see
   [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
 - `amount_field` is optional and is a field path of the restricted form
   `$.<key>[.<key>…]` with keys of letters, digits and `_` (`$.amount_usd`,
@@ -1872,7 +1991,9 @@ classification in `[connector_policy]`:
 
 1. **`read_only_tools` (Immediate Execution):**
    Tools that only query or export state (`*.list`, `*.get`, `*.search`,
-   `*.export`, `*.report`) run without human interruption. Their structured
+   `*.export`, `*.report`) run without a person under the `standard` preset.
+   _(Amended 2026-11-28 by the capability model, approved by operator
+   (relayed by fm-mgr).)_ Their structured
    outputs are written to the workspace's versioned artifact inbox (e.g.,
    `departments/finance/inbox/`, `departments/marketing/inbox/`,
    `departments/legal/msas/`) so `@coordinator` and `@spec-index` can index them.
@@ -1905,9 +2026,13 @@ classification in `[connector_policy]`:
      `artifact_dir` (e.g., `departments/finance/outbox/refunds/prop_01J...md`)
      containing the exact API payload, a human-readable summary, the requesting
      session ID, and the cited supporting documents.
-   - It evaluates `OrgContext::escalation_chain(approval_category)`
-     (`spend.approve`, `publication.approve`, or `legal.approve`) and
-     `OrgContext::spend_envelope` (when `amount_field` is present).
+   - It evaluates the escalation chain of the call's capability,
+     `OrgContext::escalation_chain(capability)` (the chain keyed by the
+     capability, then by a capability set that contains it, then by its
+     bundle category, `spend.approve`, `publication.approve` or
+     `legal.approve`, then `default`), and `OrgContext::spend_envelope`
+     (when `amount_field` is present). _(Amended 2026-11-28 by the
+     capability model, approved by operator (relayed by fm-mgr).)_
    - It queues a `DraftApproval` notification in the approver's Inbox / preferred
      channel and returns a structured `{ "status": "proposal_queued",
 "proposal_id": "prop_...", "artifact_path": "..." }` result to the agent so
@@ -2017,11 +2142,14 @@ The line limit (16 MiB) is enforced **while a line is read**: a longer line is
 consumed to its end without being buffered, answered with a JSON-RPC error and
 not forwarded. A line that is not UTF-8 is answered with a parse error for that
 line; the proxy goes on with the next one. Both launch paths pass the launch's
-session id, when it has one, as `--session`; the gateway passes no workspace, so
-every proposal it holds is bound to that session ("Which workspace" below). A
-launch that would start a connector with write-gated tools without a session id
-is refused, and a gateway started without `--session` refuses every write-gated
-call with a tool error (nothing is held or run).
+session id as `--session`; the gateway passes no workspace, so every proposal
+it holds is bound to that session ("Which workspace" below). A launch that
+would start any connector without a session id obtains one from the daemon,
+and is refused only when it cannot, and a gateway started without a non-blank
+`--session` refuses to start: it exits with an error naming the connector
+before it starts the connector's server. _(Amended 2026-11-28 by the
+capability model, approved by operator (relayed by fm-mgr); § Every
+connector call has a session.)_
 
 **What the gateway binds, and what closes the other route.** The gateway is
 the only **MCP** route from the agent to a connector: the agent's MCP client
@@ -2096,10 +2224,12 @@ workspace field a caller sends anyway is ignored. A blank `session_id` is `400`;
 an unknown or ended session is `403`; a session that recorded no workspace, or
 one that no longer exists as a directory, is `422`. None of these answers names
 a path, so the endpoint is no probe of the server's filesystem, and none writes
-anything. A launch with no session id cannot hold a write-gated call at all, so
-both launch paths refuse to start a connector with write-gated tools without one
-(the gateway itself, run by hand without `--session`, refuses each write-gated
-call). The session is still the caller's claim: any process that reaches the
+anything. A launch with no session id has no session whose policy could
+decide a connector call, so both launch paths obtain one from the daemon
+before they start any connector, and refuse to start it when they cannot;
+the gateway itself, run by hand without `--session`, refuses to start.
+_(Amended 2026-11-28 by the capability model, approved by operator (relayed
+by fm-mgr).)_ The session is still the caller's claim: any process that reaches the
 daemon and knows a live session's id can hold a proposal in that session's
 workspace, routed by that workspace's org, which is the session's own and which
 it cannot redirect elsewhere. _(Amended in M3; approved 2026-11-08 by operator,
@@ -2190,12 +2320,21 @@ string (`"150"`), a boolean, a negative or non-finite number refuses the call
 (nothing is written, nothing recorded). The amount is in USD, as the field's name
 says.
 
+**Held read-tier calls.** `POST /api/v1/proposals` also accepts a read-tier
+tool whose effect is `approval`, and answers every call it holds as
+[What each effect does to a connector call](#what-each-effect-does-to-a-connector-call)
+says. _(Amended 2026-11-28 by the capability model, approved by operator
+(relayed by fm-mgr).)_
+
 **Routing.** `OrgContext::escalation_levels(category)` gives the chain as an
 ordered list of levels, each a role and the people holding it. With an amount, a
-person _covers_ it when their spend envelope does (`MonthlyUsd::covers`, the
+person _covers_ it when their spend envelope for the proposal's capability
+does (`MonthlyUsd::covers`, the
 per-request ceiling: [Organizational Context](Organizational-Context.md#escalation-and-spend-envelope-consumption)
 defers cumulative tracking, and no second spend engine is built here), and a role
-nobody holds yet covers it when its own `[spend]` envelope does. The proposal is
+nobody holds yet covers it when its own `[spend]` envelope for that capability
+does. _(Amended 2026-11-28 by the capability model, approved by operator
+(relayed by fm-mgr).)_ The proposal is
 routed to the **first level with an approver who covers it**: an amount over the
 first role's envelope goes straight to the next level instead of waiting on
 someone who could not approve it. A category with no chain routes to the people
@@ -2218,7 +2357,9 @@ OSS default) the proposal is still listed and decidable, and nothing is pushed.
 **Who may decide.** Authorization is checked against the org context **as it is
 at decision time**. A person in the category's chain, or holding its grant, may
 approve or reject; approving a proposal with an amount also needs the person's
-own envelope to cover it; rejecting needs no envelope (declining a spend is not a
+own envelope for the proposal's capability to cover it _(amended 2026-11-28
+by the capability model, approved by operator (relayed by fm-mgr))_;
+rejecting needs no envelope (declining a spend is not a
 spend). A principal bound to nobody decides nothing in a restricted org. A solo
 workspace (no `[org]` sections) is unrestricted, and so is the **local owner**: an
 unauthenticated caller on the single-user default tenant **that presents the
@@ -2242,8 +2383,8 @@ malformed org configuration refuses the decision, and holding a proposal (`422`)
 fail closed; the configuration's error is logged by the server and not returned
 to the caller, who on `POST /api/v1/proposals` is the requesting agent.
 _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
-_(Proposed, approval pending: authority over a proposal derives from holding
-its selected capability, directly, through a grant bundle or through its
+_(Approved 2026-11-28 by operator (relayed by fm-mgr): authority over a
+proposal derives from holding its selected capability, directly, through a grant bundle or through its
 category, and a `draft` capability can be settled by the session's own
 capability grant; see
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls).)_
@@ -2386,9 +2527,13 @@ rules and effect log:
   across that cover. The run directory is removed when the attempt ends. A server with no Linux sandbox runs nothing and
   records the attempt as `dispatch_failed`.
 - **Its credentials.** The same command starts an egress broker for the call
-  (the session broker's code, M7c and M7d) that binds the connector's
-  `[[executor_credentials]]` from the server's vault, never its session
-  `[[credentials]]`, and gives the server only their placeholders, in their
+  (the session broker's code, M7c and M7d) that binds, for a call of a
+  write-gated tool, the connector's `[[executor_credentials]]` from the
+  server's vault, never its session `[[credentials]]`, and for a call of a
+  read-tier tool, its session `[[credentials]]`, never its
+  `[[executor_credentials]]` _(amended 2026-11-28 by the capability model,
+  approved by operator (relayed by fm-mgr))_, and gives the server only
+  their placeholders, in their
   declared variables, with the broker's proxy and CA, and the plan's key, the
   proposal id, in `AH_CONNECTOR_APPROVED_CALL`, which a built-in connector
   requires before it executes a write, and QuickBooks before it executes any
@@ -2479,7 +2624,10 @@ task operations). _(Amended in M3: decision A.)_
 
 ## Capabilities and Grant Bundles for Connector Tool Calls
 
-> **Status:** ☐ Proposed, approval pending. Revised 2026-11-24 against
+> **Status:** ✓ Approved 2026-11-28 by operator (relayed by fm-mgr), as a
+> whole, with the four rulings of that day folded in. Most of it is not
+> built yet: this note records what slices 1 to 5 built and what remains.
+> Revised 2026-11-24 against
 > [Interactive-Login-Requests.md APR-AREQ7 to APR-AREQ11](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)
 > (approved 2026-11-24 by operator, relayed by fm-mgr), which replace the
 > 2026-11-16 text written for decisions P and O. The operator's directive of
@@ -2505,7 +2653,7 @@ task operations). _(Amended in M3: decision A.)_
 > - where a read run inside the session is recorded;
 > - the connector columns and badges.
 >
-> Slice 1 is built test-first ahead of approval, at the coordinating
+> Slice 1 was built test-first ahead of approval, at the coordinating
 > manager's direction (2026-11-24), in `crates/ah-extensions`: the connector
 > registry entries and the tier attribute (`connector_capability.rs`), § The
 > manifest rule, `select_capability` (called only by tests) and the
@@ -2534,9 +2682,13 @@ task operations). _(Amended in M3: decision A.)_
 > limit § Credential withholding records),
 > `denied` is hidden from `tools/list` and refused, and `approval` is refused
 > with a tool error saying that holding reads is not built yet, never
-> forwarded. A gateway without a session id keeps today's behaviour for
-> read-tier tools (forwarded, logged with no revision); whether it should be
-> refused instead is open question 13. Slice 4, built the same way, adds
+> forwarded. The code still starts a gateway without a session id, and that
+> gateway forwards every read-tier call without consulting the policy and logs
+> it with no session and no revision. That is a defect, not a mode
+> (operator, 2026-11-27 (relayed by fm-mgr);
+> `issues/2026-11-27-a-connector-gateway-can-run-without-a-session-and-forwards-its-reads-unchecked.org`),
+> and § Every connector call has a session gives the fix, which is not
+> built. Slice 4, built the same way, adds
 > the `denied` effect of a `write_gated` call. `POST /api/v1/proposals`
 > re-reads the rule from the server's Extension store, selects the
 > capability with `select_capability`, resolves `(capability, write_gated)`
@@ -2607,25 +2759,56 @@ task operations). _(Amended in M3: decision A.)_
 > the policy's decision record of APR-AREQ9 (`decision.kind = policy` and
 > `decision.policy`, which a rejection by the policy records only through its
 > subject and note), holding a read (`POST /api/v1/proposals` still answers `422` for a
-> read-tier tool, open question 4), policy settlement of `write_gated` calls
-> and the `proposals.policy-settlement` answers, routing a proposal to the
-> bundle of an escalated capability (it still routes to the bundle of the
-> rule's own, open question 14), the re-routing of re-selection (a
+> read-tier tool), policy settlement of `write_gated` calls
+> and the `proposals.policy-settlement` answers, routing a held call whose
+> `escalate` conditions the server cannot evaluate to the bundle of its
+> strictest candidate, the condition's on a tie (§ The manifest rule; it
+> still routes to the bundle of the rule's own capability), the re-routing
+> of re-selection (a
 > different selection re-routed to the new capability's chain with reason
 > `capability_reselected`, which needs trusted option values), the re-check
 > when a settled call's cancel window ends, rejecting a pending proposal
 > when a tightening is written rather than when a person next approves it,
 > credential withholding, escalation and bundle resolution in
-> `ah-org-context`, and the server's collection of the call log (open
-> question 7). Until a human approves it,
-> [Approval Proposals](#approval-proposals) stands as written, and
-> [Manifest Validation Rules](#manifest-validation-rules) keeps its approved
-> text, whose `read_only_tools` and `approval_category` rows no longer
-> describe the code. The tools that wait on P and O stay in no tier. The
-> vocabulary this section adds to other specs is marked as proposed
-> there:
+> `ah-org-context`, and the server's collection of the call log.
 >
-> - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles-proposed);
+> The operator's answers of 2026-11-27 to the fourteen open questions are
+> folded in (operator, 2026-11-27 (relayed by fm-mgr)). They settle choices
+> inside this section. Nothing they add is built:
+> the family, connector and tool capability sets, with their exclusions and
+> admissions (§ Capability sets); the session that every connector launch
+> and every gateway needs (§ Every connector call has a session); spend
+> envelopes per capability and grants to people (§ Who may decide); the
+> ancestor walk of the Google Docs folder condition (§ The manifest rule);
+> the batched upload of the call log; and the M4 items of open questions 8
+> and 9. The operator's answers of 2026-11-28 to open questions 15 to 18 are
+> folded in too (operator, 2026-11-28 (relayed by fm-mgr)), and nothing they
+> add is built either: the connector and tool levels of the write
+> capabilities, a person's own spend envelope, the session a plain launch
+> obtains from the daemon, and the upgrade's fill of `admitted`. The
+> operator's four rulings of 2026-11-28 are folded in as well (operator,
+> 2026-11-28 (relayed by fm-mgr)). One keeps an excluded member's effect as
+> written (§ Capability sets). Nothing the other three add is built: the
+> condition's capability on a routing tie (§ The manifest rule), the shared
+> counter of an organization cap's period bound (§ Capability sets), and the
+> full server session the daemon registers for a launch with none (§ Every
+> connector call has a session). No open question remains. The code still differs from
+> this text in
+> three ways: slices 1 to 5 resolve each call with the capability its
+> manifest names (a read's family capability, a write's rule capability or
+> the `escalate` capability selected), not with its tool capability; slice
+> 1's registry gives `ledger.categorize` the class `spend`; and it gives
+> `billing.invoice.create` no amount fields.
+>
+> The approval applied the edits of § Approved sentences this section
+> changed in their homes, among them
+> [Approval Proposals](#approval-proposals) and
+> [Manifest Validation Rules](#manifest-validation-rules). The tools that
+> wait on P and O stay in no tier until M5 and M6 move them (§ What M4, M5
+> and M6 implement). The vocabulary this section adds to other specs is
+> marked approved there:
+>
+> - [Organizational Context → Capabilities and grant bundles](Organizational-Context.md#capabilities-and-grant-bundles);
 > - the 2026-11-16 paragraph of [APR-AREQ4](Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved);
 > - [Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants);
 > - [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls);
@@ -2651,15 +2834,16 @@ what the directive makes the admin's choice, for reads as much as for writes.
 
 ### Concepts, and the substrates they reuse
 
-| Concept                      | What it is for connectors                                                                                                                | Defined in                                                                                  |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                               |
-| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                              |
-| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                                        |
-| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                                      |
-| **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles-proposed) |
-| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-AREQ4, APR-AREQ9 item 4                                                                 |
-| **Proposal**                 | A held connector call, settled by a person, a grant or the policy, and run once by the server                                            | [Approval Proposals](#approval-proposals), unchanged as the record of what runs             |
+| Concept                      | What it is for connectors                                                                                                                | Defined in                                                                         |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| **Operation**                | One `tools/call` of one connector tool, or the one server-side step of a trigger adapter (a poll's read, a webhook's dispatch)           | APR-AREQ7 (the term); this section (the connector operations)                      |
+| **Capability**               | The registered name of an operation's effect (`ledger.read`, `cms.publish.public`). Each operation has exactly one                       | APR-AREQ7 (the registry); this section (the connector entries)                     |
+| **Capability set**           | A top-level or connector capability, whose members are derived from the connectors installed (§ Capability sets)                         | this section                                                                       |
+| **Tier**                     | The operation's attribute that says where it runs: `read_only` or `write_gated`                                                          | APR-AREQ7 (the attribute); this section (the values)                               |
+| **Effect**                   | `unattended`, `approval` or `denied`, per context (`session`, `trigger`), from the workspace policy, its preset and the organization cap | APR-AREQ7 to APR-AREQ9                                                             |
+| **Grant bundle**             | A named set of capabilities a role grants in one line. The three request categories are the built-in bundles; an organization adds more  | [Organizational Context](Organizational-Context.md#capabilities-and-grant-bundles) |
+| **Session capability grant** | What one session may do without a person beyond its workspace's effect, with limits, an expiry and a cancel window                       | APR-AREQ4, APR-AREQ9 item 4                                                        |
+| **Proposal**                 | A held connector call, settled by a person, a grant or the policy, and run once by the server                                            | [Approval Proposals](#approval-proposals), unchanged as the record of what runs    |
 
 Two other things in the specs are called capabilities, and neither changes. The
 **capability envelope of an Extension part**
@@ -2740,10 +2924,13 @@ window is APR-AREQ9's: `0` seconds for `read` and `local`, `600` otherwise.
 A policy entry that names a field its capability cannot take is refused (`400`)
 by the generic layer.
 
-**Entries no installed connector runs.** Every connector entry is registered
-whichever connectors are installed, because the registry is closed and Agent
-Harbor's (APR-AREQ7), so a policy key means the same before and after a
-connector is installed. An entry's tiers are the tiers the installed
+**Entries no installed connector runs.** Every top-level capability
+(§ Capability sets), each write capability and each family capability, is
+registered whichever connectors are installed, because the registry is
+closed and Agent Harbor's (APR-AREQ7), so such a policy key means the same
+before and after a connector is installed. The connector and tool
+capabilities beneath a top-level capability exist only while their connector
+is installed (§ Capability sets). An entry's tiers are the tiers the installed
 connectors run its operations in (an `escalate` capability runs in its rule's
 tier, and a webhook dispatch in `read_only`); an entry that no installed
 connector runs in any tier, including one whose tools wait on decisions P and
@@ -2758,66 +2945,82 @@ that family's writes:
 - marketing families: `publication.approve`, as WordPress.com reads route
   today;
 - legal families: `legal.approve`;
-- the ops knowledge base: `publication.approve` (open question 2).
+- the ops knowledge base: `publication.approve`.
+
+The Google Workspace and Notion bundles are as proposed (operator, 2026-11-27
+(relayed by fm-mgr), open question 2): `docs.read` is under `legal.approve`,
+and `docs.suggest`, `knowledge.read` and `knowledge.write` are under
+`publication.approve`. M6 adds no `docs.read.legal` refinement. An
+organization that wants another split grants the capability to the role it
+wants.
 
 **Read and local capabilities (new).** These cover every `read_only_tools`
 entry of the eleven built-in manifests and the seven reads in
 `write_gated_tools`: 64 operations (62 reads and 2 local calls) under 11 read
-and 2 local capabilities.
+and 2 local family capabilities, 15 connector capabilities and 64 tool
+capabilities (§ Capability sets). The write table's rows each gain connector
+and tool capabilities too, derived as § Capability sets says from the
+installed connectors' rules, so their number changes as M4, M5 and M6 move
+tools into the write tier. M4 adds an eighth read in
+`write_gated_tools`, `quickbooks.purchases.list` (open question 8, § What M4,
+M5 and M6 implement). Each row is one connector capability. Its name is the
+family capability, a dot and the connector segment (the Extension's name
+with each `-` replaced by `_`), so the first row is
+`payments.read.stripe_finance`. Each tool's tool capability is the connector
+capability, a dot and the tool segment (the tool's name with each `.`
+replaced by `_`), so `stripe.balance.get` has
+`payments.read.stripe_finance.stripe_balance_get`. The two `cms.read` rows
+are one connector capability, `cms.read.cms_social_publisher`.
 
-| Capability       | Bundle                | Class   | Connector                         | Tier          | Tools                                                                                                                                                                                                                                                                       |
-| ---------------- | --------------------- | ------- | --------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `payments.read`  | `spend.approve`       | `read`  | `stripe-finance`                  | `read_only`   | `stripe.balance.get`, `stripe.balance_transactions.list`, `stripe.customers.get`, `stripe.invoices.list`, `stripe.invoices.get`, `stripe.subscriptions.list`, `stripe.disputes.list`, `stripe.events.list`, `stripe.payouts.list`, `stripe.radar.early_fraud_warnings.list` |
-| `ledger.read`    | `spend.approve`       | `read`  | `quickbooks-accounting`           | `write_gated` | `quickbooks.accounts.list`, `quickbooks.bills.list`, `quickbooks.reports.balance_sheet`, `quickbooks.reports.profit_and_loss`, `quickbooks.reports.general_ledger`, `quickbooks.reports.trial_balance`                                                                      |
-| `ledger.read`    | `spend.approve`       | `read`  | `xero-accounting`                 | `read_only`   | `xero.connections.list`, `xero.bank_transactions.list`, `xero.invoices.list`, `xero.currencies.list`, `xero.tracking_categories.list`, `xero.reports.aged_payables`, `xero.reports.aged_receivables`, `xero.reports.profit_and_loss`, `xero.reports.balance_sheet`          |
-| `treasury.read`  | `spend.approve`       | `read`  | `mercury-brex-treasury`           | `read_only`   | `mercury.accounts.list`, `mercury.accounts.get`, `mercury.transactions.list`, `brex.cash_accounts.list`, `brex.cash_transactions.list`, `brex.card_accounts.list`, `brex.card_transactions.list`                                                                            |
-| `crm.read`       | `publication.approve` | `read`  | `hubspot-crm`                     | `read_only`   | `hubspot.contacts.list`, `hubspot.companies.list`, `hubspot.deals.list`, `hubspot.pipelines.list`, `hubspot.deals.search`, `hubspot.pipelines.summary`                                                                                                                      |
-| `crm.read`       | `publication.approve` | `read`  | `salesforce-crm`                  | `read_only`   | `salesforce.soql.query`, `salesforce.pipeline.hygiene`                                                                                                                                                                                                                      |
-| `email.read`     | `publication.approve` | `read`  | `hubspot-crm`                     | `read_only`   | `hubspot.marketing_emails.list`                                                                                                                                                                                                                                             |
-| `analytics.read` | `publication.approve` | `read`  | `google-analytics-search-console` | `read_only`   | `ga4.reports.run`, `ga4.reports.landing_pages`, `gsc.sites.list`, `gsc.search_analytics.query`, `gsc.url_inspection.inspect`, `gsc.ctr_anomalies.detect`                                                                                                                    |
-| `cms.read`       | `publication.approve` | `read`  | `cms-social-publisher`            | `read_only`   | `webflow.items.list`                                                                                                                                                                                                                                                        |
-| `cms.read`       | `publication.approve` | `read`  | `cms-social-publisher`            | `write_gated` | `wordpress.posts.list` (the posts and the scheduled queue)                                                                                                                                                                                                                  |
-| `social.read`    | `publication.approve` | `read`  | `cms-social-publisher`            | `read_only`   | `x.posts.list`, `linkedin.posts.list`                                                                                                                                                                                                                                       |
-| `cms.preview`    | `publication.approve` | `local` | `cms-social-publisher`            | `read_only`   | `cms.preview.render`                                                                                                                                                                                                                                                        |
-| `docs.read`      | `legal.approve`       | `read`  | `google-workspace-docs`           | `read_only`   | `gdrive.files.list`, `gdocs.documents.markdown`, `gdocs.comments.list`, `gsheets.values.get`                                                                                                                                                                                |
-| `knowledge.read` | `publication.approve` | `read`  | `notion-knowledge`                | `read_only`   | `notion.search`, `notion.pages.get`, `notion.pages.markdown`, `notion.databases.query`                                                                                                                                                                                      |
-| `contracts.read` | `legal.approve`       | `read`  | `docusign-pandadoc-legal`         | `read_only`   | `pandadoc.documents.list`, `pandadoc.documents.details`, `docusign.envelopes.list`                                                                                                                                                                                          |
-| `contracts.diff` | `legal.approve`       | `local` | `docusign-pandadoc-legal`         | `read_only`   | `legal.clauses.diff`                                                                                                                                                                                                                                                        |
+| Family capability | Bundle                | Class   | Connector                         | Tier          | Tools                                                                                                                                                                                                                                                                       |
+| ----------------- | --------------------- | ------- | --------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `payments.read`   | `spend.approve`       | `read`  | `stripe-finance`                  | `read_only`   | `stripe.balance.get`, `stripe.balance_transactions.list`, `stripe.customers.get`, `stripe.invoices.list`, `stripe.invoices.get`, `stripe.subscriptions.list`, `stripe.disputes.list`, `stripe.events.list`, `stripe.payouts.list`, `stripe.radar.early_fraud_warnings.list` |
+| `ledger.read`     | `spend.approve`       | `read`  | `quickbooks-accounting`           | `write_gated` | `quickbooks.accounts.list`, `quickbooks.bills.list`, `quickbooks.reports.balance_sheet`, `quickbooks.reports.profit_and_loss`, `quickbooks.reports.general_ledger`, `quickbooks.reports.trial_balance`, and `quickbooks.purchases.list` once M4 adds it                     |
+| `ledger.read`     | `spend.approve`       | `read`  | `xero-accounting`                 | `read_only`   | `xero.connections.list`, `xero.bank_transactions.list`, `xero.invoices.list`, `xero.currencies.list`, `xero.tracking_categories.list`, `xero.reports.aged_payables`, `xero.reports.aged_receivables`, `xero.reports.profit_and_loss`, `xero.reports.balance_sheet`          |
+| `treasury.read`   | `spend.approve`       | `read`  | `mercury-brex-treasury`           | `read_only`   | `mercury.accounts.list`, `mercury.accounts.get`, `mercury.transactions.list`, `brex.cash_accounts.list`, `brex.cash_transactions.list`, `brex.card_accounts.list`, `brex.card_transactions.list`                                                                            |
+| `crm.read`        | `publication.approve` | `read`  | `hubspot-crm`                     | `read_only`   | `hubspot.contacts.list`, `hubspot.companies.list`, `hubspot.deals.list`, `hubspot.pipelines.list`, `hubspot.deals.search`, `hubspot.pipelines.summary`                                                                                                                      |
+| `crm.read`        | `publication.approve` | `read`  | `salesforce-crm`                  | `read_only`   | `salesforce.soql.query`, `salesforce.pipeline.hygiene`                                                                                                                                                                                                                      |
+| `email.read`      | `publication.approve` | `read`  | `hubspot-crm`                     | `read_only`   | `hubspot.marketing_emails.list`                                                                                                                                                                                                                                             |
+| `analytics.read`  | `publication.approve` | `read`  | `google-analytics-search-console` | `read_only`   | `ga4.reports.run`, `ga4.reports.landing_pages`, `gsc.sites.list`, `gsc.search_analytics.query`, `gsc.url_inspection.inspect`, `gsc.ctr_anomalies.detect`                                                                                                                    |
+| `cms.read`        | `publication.approve` | `read`  | `cms-social-publisher`            | `read_only`   | `webflow.items.list`                                                                                                                                                                                                                                                        |
+| `cms.read`        | `publication.approve` | `read`  | `cms-social-publisher`            | `write_gated` | `wordpress.posts.list` (the posts and the scheduled queue)                                                                                                                                                                                                                  |
+| `social.read`     | `publication.approve` | `read`  | `cms-social-publisher`            | `read_only`   | `x.posts.list`, `linkedin.posts.list`                                                                                                                                                                                                                                       |
+| `cms.preview`     | `publication.approve` | `local` | `cms-social-publisher`            | `read_only`   | `cms.preview.render`                                                                                                                                                                                                                                                        |
+| `docs.read`       | `legal.approve`       | `read`  | `google-workspace-docs`           | `read_only`   | `gdrive.files.list`, `gdocs.documents.markdown`, `gdocs.comments.list`, `gsheets.values.get`                                                                                                                                                                                |
+| `knowledge.read`  | `publication.approve` | `read`  | `notion-knowledge`                | `read_only`   | `notion.search`, `notion.pages.get`, `notion.pages.markdown`, `notion.databases.query`                                                                                                                                                                                      |
+| `contracts.read`  | `legal.approve`       | `read`  | `docusign-pandadoc-legal`         | `read_only`   | `pandadoc.documents.list`, `pandadoc.documents.details`, `docusign.envelopes.list`                                                                                                                                                                                          |
+| `contracts.diff`  | `legal.approve`       | `local` | `docusign-pandadoc-legal`         | `read_only`   | `legal.clauses.diff`                                                                                                                                                                                                                                                        |
 
-`ledger.read` and `cms.read` each span both tiers. This is the case APR-AREQ7
+`ledger.read` spans both tiers through its two connector capabilities, and
+`cms.read.cms_social_publisher` spans both by itself (Webflow's read is
+`read_only`, WordPress.com's is `write_gated`). This is the case APR-AREQ7
 names for the tier attribute: under `standard`, the Xero and Webflow reads run
 alone and the QuickBooks and WordPress.com reads are held.
 
-**Why a read capability is per data family.** One capability covers the data a
-family of systems holds, whichever provider holds it. Three alternatives were
-weighed:
-
-- **Per tool** would give 64 capabilities and would leak anyway:
-  `stripe.events.list` returns every Stripe object type, so denying an
-  "invoices" capability while allowing events would not keep invoices out.
-- **Per connector** would make the name a provider, against "the capability
-  names the effect, not the provider".
-- **One `read` capability for everything** could not set the ledger apart from
-  web analytics, which is the operator's QuickBooks case.
-
-The family matches the write families, so `family:ledger` covers
-`ledger.read` and `ledger.journal_entry.post`. Where one family spans providers
-with different credential safety (QuickBooks and Xero), the `tier:` key tells
-them apart. APR-AREQ9 names no provider in limits, so a per-provider key is not
-offered.
+The family capabilities keep the names of the 2026-11-16 proposal, which the
+operator confirmed (operator, 2026-11-27 (relayed by fm-mgr), open question
+11): `ledger.read` covers QuickBooks and Xero, and `cms.read` covers
+WordPress.com and Webflow, as family capabilities (§ Capability sets). The
+family also matches the write families, so `family:ledger` covers
+`ledger.read`, `ledger.journal_entry.post` and `ledger.categorize`, each at
+every level.
 
 **Write capabilities** (the 2026-11-16 table, with the tier and limit fields).
 Every write is `write_gated`, and none may be in `read_only_tools`.
-`idempotent` stays a property of the rule, not of the capability.
+`idempotent` stays a property of the rule, not of the capability. Each row is
+a **named capability**, the top level of its write. Its connector and tool
+capabilities are derived as for a read (§ Capability sets), so
+`wordpress.posts.publish` has
+`cms.publish.public.cms_social_publisher.wordpress_posts_publish`.
 
 | Capability                  | Bundle                | Class     | Refines        | Limit fields | Tools                                                                                                                                            |
 | --------------------------- | --------------------- | --------- | -------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `payments.refund`           | `spend.approve`       | `spend`   |                | amount       | `stripe.refunds.create`                                                                                                                          |
 | `billing.credit_note.issue` | `spend.approve`       | `spend`   |                | amount       | `stripe.credit_notes.create`                                                                                                                     |
 | `billing.draft.create`      | `spend.approve`       | `draft`   |                | amount       | `xero.bills.create_draft`, `xero.credit_notes.create_draft`                                                                                      |
-| `billing.invoice.create`    | `spend.approve`       | `spend`   |                | none         | `quickbooks.invoices.create` (open question 9)                                                                                                   |
+| `billing.invoice.create`    | `spend.approve`       | `spend`   |                | amount       | `quickbooks.invoices.create`, with `amount_field = "$.total_usd"` (open question 9)                                                              |
 | `ledger.journal_entry.post` | `spend.approve`       | `spend`   |                | amount       | `quickbooks.journal_entries.create`                                                                                                              |
-| `ledger.categorize`         | `spend.approve`       | `spend`   |                | none         | `quickbooks.bills.categorize` (open question 9)                                                                                                  |
+| `ledger.categorize`         | `spend.approve`       | `record`  |                | none         | `quickbooks.bills.categorize` (open question 9)                                                                                                  |
 | `disputes.evidence.submit`  | `spend.approve`       | `outward` |                | none         | `stripe.disputes.submit_evidence`                                                                                                                |
 | `cms.draft.create`          | `publication.approve` | `draft`   |                | none         | `wordpress.posts.create_draft`, `webflow.items.create_draft` (decision P)                                                                        |
 | `cms.publish.public`        | `publication.approve` | `outward` |                | none         | `wordpress.posts.publish`, `webflow.items.publish`                                                                                               |
@@ -2826,41 +3029,338 @@ Every write is `write_gated`, and none may be in `read_only_tools`.
 | `email.sequence.enroll`     | `publication.approve` | `outward` |                | none         | `hubspot.sequences.enroll`                                                                                                                       |
 | `crm.record.update`         | `publication.approve` | `record`  |                | none         | `hubspot.deals.update_stage`, `hubspot.notes.create`, `hubspot.tasks.create`, `salesforce.opportunities.update_stage`, `salesforce.notes.create` |
 | `docs.suggest`              | `publication.approve` | `outward` |                | none         | `gdocs.suggestions.create`, `gdocs.comments.reply` (decision O)                                                                                  |
-| `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | none         | the same two tools, on a document in a legal folder (decision O)                                                                                 |
+| `docs.suggest.legal`        | `legal.approve`       | `outward` | `docs.suggest` | none         | the same two tools, on a document under a legal folder (decision O)                                                                              |
 | `contracts.draft`           | `legal.approve`       | `draft`   |                | none         | `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft` (decision O)                                                        |
 | `contracts.send`            | `legal.approve`       | `binding` |                | none         | `pandadoc.documents.send`, `docusign.envelopes.send` (decision O)                                                                                |
 | `knowledge.write`           | `publication.approve` | `record`  |                | none         | `notion.pages.update`, `notion.databases.create_row` (decision O)                                                                                |
 
 "amount" means the amount fields above. APR-AREQ9 makes a `spend` capability
-`unattended` only with a per-step cap and a period cap. So `billing.invoice.create`
-and `ledger.categorize`, which have no amount, cannot be made unattended at all
-as written (open question 9). The tests in `ah-extensions` that use stand-in
+`unattended` only with a per-step cap and a period cap, so every `spend`
+capability needs an amount (operator, 2026-11-27 (relayed by fm-mgr), open
+question 9, option (a)):
+
+- `quickbooks.invoices.create` takes a `total_usd`, a JSON number in USD,
+  which the connector checks against its lines: unless it equals the sum of
+  the lines' `amount_usd`, compared in whole cents, the call is refused
+  (`-32602`) and nothing is sent. Its rule names
+  `amount_field = "$.total_usd"`, so `billing.invoice.create` takes the
+  amount fields. M4 makes the change (§ What M4, M5 and M6 implement).
+- `ledger.categorize` is of class `record`, because moving a bill to another
+  account changes only the organization's books. It is `unattended` from
+  `unattended-internal` on.
+
+Xero's two draft tools stay `draft` (operator, 2026-11-27 (relayed by
+fm-mgr), open question 10): a DRAFT bill or credit note commits nothing until
+it is approved in Xero, so `billing.draft.create` is `unattended` from
+`unattended-drafts` on. The tests in `ah-extensions` that use stand-in
 tool names (`cms.publish_post`, `esign.envelopes.send`) name
 `cms.publish.public` and `contracts.send`.
 
 **Trigger operations.** No connector declares a `[[trigger_adapters]]` entry
 yet. Every one waits on GW8 of Graph-Workflows-and-Triggers (decisions L and
-N). Each adapter gets the read capability of the data it admits:
+N). Each adapter names the family capability of the data it admits. Its
+operation's capability is derived from that (§ Capability sets): a webhook
+dispatch has the connector capability of its connector in that family
+(`payments.read.stripe_finance` for Stripe's webhook), and a poll has the tool
+capability of the tool it names
+(`ledger.read.quickbooks_accounting.quickbooks_purchases_list` for the
+QuickBooks poll).
 
-| Connector                         | Adapter                                                | Kind     | Capability       | Tier          | The operation, and what is missing                                                                                                            |
-| --------------------------------- | ------------------------------------------------------ | -------- | ---------------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stripe-finance`                  | `Stripe-Signature` webhook                             | dispatch | `payments.read`  | `read_only`   | dispatching `default_workflow` for an accepted event                                                                                          |
-| `quickbooks-accounting`           | Intuit HMAC webhook                                    | dispatch | `ledger.read`    | `read_only`   | dispatch; its verifier credential has nowhere to be declared (§ Inconsistencies, item 4)                                                      |
-| `quickbooks-accounting`           | `0 6 * * *` uncategorized-transaction poll             | poll     | `ledger.read`    | `write_gated` | one call of a QuickBooks read through the executor; no QuickBooks read selects uncategorized transactions or takes a cursor (open question 8) |
-| `xero-accounting`                 | `x-xero-signature` webhook                             | dispatch | `ledger.read`    | `read_only`   | dispatch                                                                                                                                      |
-| `mercury-brex-treasury`           | `0 5 * * *` statement export; large-debit alert        | poll     | `treasury.read`  | `read_only`   | `mercury.transactions.list` or `brex.cash_transactions.list`, one adapter per bank                                                            |
-| `hubspot-crm`                     | `X-HubSpot-Signature-v3` webhook                       | dispatch | `crm.read`       | `read_only`   | dispatch                                                                                                                                      |
-| `salesforce-crm`                  | CDC on `OpportunityChangeEvent`                        | poll     | `crm.read`       | `read_only`   | no tool reads change events                                                                                                                   |
-| `google-analytics-search-console` | `0 7 * * *` CTR anomaly poll                           | poll     | `analytics.read` | `read_only`   | `gsc.ctr_anomalies.detect`                                                                                                                    |
-| `cms-social-publisher`            | post-publish engagement poll (`+2h`, `+24h`, `+7d`)    | poll     | `social.read`    | `read_only`   | `x.posts.list`, `linkedin.posts.list`; the offsets are from a publication, which a recurrence does not express (§ Inconsistencies, item 6)    |
-| `google-workspace-docs`           | Drive changes on intake folders                        | either   | `docs.read`      | `read_only`   | no tool reads Drive changes                                                                                                                   |
-| `notion-knowledge`                | `last_edited_time` cursor poll into `departments/ops/` | poll     | `knowledge.read` | `read_only`   | `notion.databases.query`                                                                                                                      |
-| `docusign-pandadoc-legal`         | `X-DocuSign-Signature-1` and PandaDoc HMAC webhooks    | dispatch | `contracts.read` | `read_only`   | dispatch                                                                                                                                      |
+| Connector                         | Adapter                                                | Kind     | Family           | Tier          | The operation, and what is missing                                                                                                         |
+| --------------------------------- | ------------------------------------------------------ | -------- | ---------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stripe-finance`                  | `Stripe-Signature` webhook                             | dispatch | `payments.read`  | `read_only`   | dispatching `default_workflow` for an accepted event                                                                                       |
+| `quickbooks-accounting`           | Intuit HMAC webhook                                    | dispatch | `ledger.read`    | `read_only`   | dispatch; its verifier credential has nowhere to be declared (§ Inconsistencies, item 4)                                                   |
+| `quickbooks-accounting`           | `0 6 * * *` uncategorized-transaction poll             | poll     | `ledger.read`    | `write_gated` | one call of `quickbooks.purchases.list` through the executor, a read that M4 adds with a cursor and an account filter (open question 8)    |
+| `xero-accounting`                 | `x-xero-signature` webhook                             | dispatch | `ledger.read`    | `read_only`   | dispatch                                                                                                                                   |
+| `mercury-brex-treasury`           | `0 5 * * *` statement export; large-debit alert        | poll     | `treasury.read`  | `read_only`   | `mercury.transactions.list` or `brex.cash_transactions.list`, one adapter per bank                                                         |
+| `hubspot-crm`                     | `X-HubSpot-Signature-v3` webhook                       | dispatch | `crm.read`       | `read_only`   | dispatch                                                                                                                                   |
+| `salesforce-crm`                  | CDC on `OpportunityChangeEvent`                        | poll     | `crm.read`       | `read_only`   | no tool reads change events                                                                                                                |
+| `google-analytics-search-console` | `0 7 * * *` CTR anomaly poll                           | poll     | `analytics.read` | `read_only`   | `gsc.ctr_anomalies.detect`                                                                                                                 |
+| `cms-social-publisher`            | post-publish engagement poll (`+2h`, `+24h`, `+7d`)    | poll     | `social.read`    | `read_only`   | `x.posts.list`, `linkedin.posts.list`; the offsets are from a publication, which a recurrence does not express (§ Inconsistencies, item 6) |
+| `google-workspace-docs`           | Drive changes on intake folders                        | either   | `docs.read`      | `read_only`   | no tool reads Drive changes                                                                                                                |
+| `notion-knowledge`                | `last_edited_time` cursor poll into `departments/ops/` | poll     | `knowledge.read` | `read_only`   | `notion.databases.query`                                                                                                                   |
+| `docusign-pandadoc-legal`         | `X-DocuSign-Signature-1` and PandaDoc HMAC webhooks    | dispatch | `contracts.read` | `read_only`   | dispatch                                                                                                                                   |
 
-A webhook's capability is its data family's read capability, because what the
-dispatch admits into Agent Harbor is that family's data. Verifying the
+A webhook's capability is in its data family's read capability, because what
+the dispatch admits into Agent Harbor is that family's data. Verifying the
 signature is not an operation: a delivery whose signature fails is never
 accepted, whatever the policy.
+
+### Capability sets: families, connectors and tools
+
+Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
+question 1 (operator, 2026-11-27
+(relayed by fm-mgr)). The operator gave a directive rather than one of the
+options: "I think we can come up with a hybrid mode where both family
+capabilities and connector capabilities can co-exist. A family then is an
+automatically maintained set of the available connector capabilities that
+have listed the same family, but the workspace admin can exclude somehow
+certain connectors from the family sets. We can go all the way and treat the
+connector capabilities as a set of tool capabilities with the same
+admin-driven exclusion perhaps." It replaces the 2026-11-24 proposal of one
+read capability per data family (option (a)). It first covered the read and
+local capabilities. It covers the write capabilities too, with the same
+exclusions and admissions (operator, 2026-11-28 (relayed by fm-mgr), open
+question 15, option (b)).
+
+**The three levels.** Every connector capability exists at three levels. The
+read table is the one under "Read and local capabilities" in § The connector
+entries of the registry, and the write table the one under "Write
+capabilities".
+
+| Level                | Spelled                                                                                                                       | Example                                                                                                                       | What it is                                                                                                     |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| top-level capability | a name in the first column of the read table (a **family capability**) or of the write table (a write's **named capability**) | `ledger.read`; `cms.publish.public`                                                                                           | the set of the connector capabilities of every installed connector that names it                               |
+| connector capability | `<top-level capability>.<connector segment>`                                                                                  | `ledger.read.xero_accounting`; `cms.publish.public.cms_social_publisher`                                                      | the set of one connector's tool capabilities under it, and the capability of that connector's webhook dispatch |
+| tool capability      | `<connector capability>.<tool segment>`                                                                                       | `ledger.read.xero_accounting.xero_reports_profit_and_loss`; `cms.publish.public.cms_social_publisher.wordpress_posts_publish` | the capability of one tool's calls, and of a poll that names the tool                                          |
+
+- The **connector segment** is the Extension's name with each `-` replaced by
+  `_`.
+- The **tool segment** is the tool's name with each `.` replaced by `_`.
+
+A **capability set** is a top-level or connector capability. The step
+capabilities of APR-AREQ4 have no levels.
+
+The naming rule of the registry (2026-11-16, this section's own rule) gives a
+top-level capability two to four segments of lowercase ASCII letters, digits
+and `_`, no segment `approve`, never a request category. A derived name keeps
+every part of the rule but the length: it has at most two segments more than
+its top-level capability, so at most six. The tool capabilities of
+`docs.suggest.legal` have five, for example
+`docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`.
+`ah-extensions` refuses a manifest that would break the rule or make two
+names equal (§ The manifest rule), so two connectors, or two tools of one
+connector, never share a capability. A connector named `legal` with a rule
+of `docs.suggest` would derive `docs.suggest.legal`, a registered name, and
+is refused. The first segment of every level is the family of APR-AREQ7, so
+`family:ledger` matches all three.
+
+A top-level capability is the **set** of its connector capabilities, and a
+connector capability is the set of its tool capabilities. A member takes its
+set's class, bundle, default cancel window and limit fields: the members of
+a read or local capability take no limit fields, and a write's members take
+its write-table row's. A set's
+tiers are the union of its members' tiers. A connector capability exists for
+each pair of a connector and a top-level capability that one of the
+connector's `read_only_tools` entries, `write_gated_tools` rules (the rule's
+`capability` or any of its `escalate` capabilities) or `http-webhook`
+adapters names. A connector capability with a webhook and no tool has no
+members, and its one operation is the dispatch.
+
+**Each operation's capability.** An operation still has exactly one
+capability, the innermost level that names it:
+
+- a call of a read or local tool has its tool capability;
+- a write-gated call has the tool capability, for its tool, of the top-level
+  capability its rule selects (below);
+- a poll has the tool capability of the tool it names;
+- a webhook dispatch has the connector capability of its connector in the
+  family its adapter names.
+
+A manifest names the top-level capability (`capability = "ledger.read"`,
+`capability = "cms.publish.public"`). The connector and tool capabilities are
+derived from it and never written in a manifest. One pure function derives
+them,
+`ah_extensions::capability::operation_capability(extension, capability, tool)`,
+used by the server and the gateway alike. `select_capability` takes the
+connector's name as well:
+`select_capability(extension, rule, arguments, options)`. It selects the
+top-level capability as § The manifest rule says (for a rule of class
+`read`, the family capability the rule names), and returns that
+capability's tool capability for the rule's tool. A proposal's `capability`
+is that tool capability, and its bundle is its top-level capability's. The
+server resolves the operation `(capability, tier)` with that capability,
+finding its entry as below. The gateway's copy of the effective policy
+(APR-AREQ11) is keyed by tool capability and tier.
+
+**How the sets are derived.** The server derives every connector and tool
+capability, and the members of every set, from the connectors its Extension
+store serves (an installed Extension over a built-in of the same name). It
+does so at start, as slice 2 builds the registry's connector entries, and
+again whenever the store changes, before it serves a call of a changed
+connector. A connector or tool capability exists only while its connector is
+installed. An operation whose capability the server's registry does not hold
+is refused, not resolved.
+
+**Excluding members.** An entry of the workspace policy keyed by a capability
+set may carry `exclude`, a list of its direct members: connector capabilities
+for a top-level capability, tool capabilities for a connector capability.
+
+```json
+{
+  "ledger.read": {
+    "session": "unattended",
+    "exclude": ["ledger.read.quickbooks_accounting"]
+  },
+  "ledger.read.xero_accounting": {
+    "session": "approval",
+    "exclude": ["ledger.read.xero_accounting.xero_connections_list"]
+  }
+}
+```
+
+An entry may carry `exclude` without an effect. The workspace admin writes an
+exclusion as every other entry field, within APR-AREQ10 and APR-AREQ11: a
+person who holds `org.change` in the workspace's org configuration and
+presents the person credential, through `PUT` or `PATCH
+/api/v1/capability-policy/workspace`, shown first by its `preview`, from
+Settings → Capability policy. What this adds to them is two entry fields,
+`exclude` and `admitted` (below), which are allowed only on an entry keyed by
+a capability set. The audit trail records them as it records
+every entry field: the old and the new value, and every capability whose
+effective effect the change moved. A write that names a member the set does
+not have is refused with `400`. The organization cap, the presets, session
+grants and role grants take no exclusions.
+
+**Admitted members.** An entry keyed by a capability set also holds
+`admitted`: the operations' capabilities of the set (its tool capabilities,
+and the connector capabilities of its webhook dispatches), less those
+excluded, that a person has accepted for the entry. When an entry
+is created by a write that does not name `admitted`, the server fills it with
+the set's operations' capabilities at that moment, which the review step has
+shown. A later write changes it only when it names it, as with every field
+(APR-AREQ11). A write that names a capability the set does not have is refused
+with `400`. The WebUI shows, on the set's row, the members not admitted, with
+an "Admit" action that writes `admitted`.
+
+**Entries written before `admitted` existed** (operator, 2026-11-28 (relayed
+by fm-mgr), open question 18, option (a)). Slice 2's policy routes already
+accept an entry keyed by a family or a write capability, which are now
+capability sets, and such an entry carries no `admitted`. The first time a
+server with capability sets starts, it fills each such entry's `admitted`
+with its set's operations' capabilities at that moment, less those excluded,
+so the entry keeps deciding what it decided before:
+`"cms.draft.create" = "unattended"` still lets every draft run without a
+person. It does so once per entry, in one new revision of each workspace
+policy it changes, which the audit trail records as the upgrade's change with
+no person and with the capabilities it admitted. A member that joins a set
+after the fill is not admitted, as for any entry. The organization cap takes
+no `admitted`, so the fill does not touch it.
+
+**How a set's entry applies.** For an operation whose capability is L, in
+context X, APR-AREQ7's rule 1 takes its entry from L and the sets that contain
+L, innermost first:
+
+1. the entry keyed by L, if it sets X;
+2. otherwise, the entry keyed by L's connector capability (when L is a tool
+   capability), then the entry keyed by its top-level capability: the first
+   that sets X. The walk stops at an entry that excludes the member L belongs
+   through (L itself, or L's connector capability). Neither that entry nor an
+   entry of a set above it applies to L;
+3. an entry that step 2 finds and whose `admitted` lacks L does not decide
+   alone: L takes the stricter of that entry's effect and the effect L would
+   have without it (the walk continued above it, then APR-AREQ7's rules 2 to
+   5);
+4. when steps 1 and 2 find nothing, APR-AREQ7's rules 2 to 5 apply to L: the
+   shorthands, `*`, the preset and `approval`. When L refines another member
+   (below), APR-AREQ7's refinement rule applies as well, since L then has no
+   entry: L takes the stricter of what rules 2 to 5 give it and the effect of
+   the same operation under the member it refines.
+
+An **excluded member** therefore takes its own entry, and otherwise the
+shorthands, `*`, the preset and `approval`, made no looser than the member it
+refines, if any: an exclusion never loosens a refinement, which fails closed.
+It never takes the effect of the set that excluded it, nor of a set above
+that one. The operator ruled this reading, and accepts that an excluded
+member can end up looser than the set it was excluded from (operator,
+2026-11-28 (relayed by fm-mgr), option (i)). The other reading, falling
+to the next enclosing set, would give the member an effect the admin wrote
+for a set they had just taken it out of: excluding a connector from a
+connector entry would then hand it the family's entry. The shorthands and the
+preset depend on no set, and are what the admin chose for everything not
+named.
+
+**How this composes with the generic layer.**
+
+- **Precedence.** A set's entry takes the place of APR-AREQ7's rule 1 entry,
+  so it wins over every shorthand, `tier:` included, as an entry for the
+  capability does. `"ledger.read" = "unattended"` therefore settles the
+  QuickBooks reads, which are `write_gated`, as well as the Xero reads.
+- **`refines`.** Membership is not refinement. A member's own entry may be
+  looser or stricter than its set's, and a member without one takes the set's
+  entry as its own (step 2), not the stricter of the two, except a member not
+  admitted (step 3). `refines` keeps APR-AREQ7's meaning among top-level
+  capabilities, and carries down to their members: a member of a capability
+  that refines P refines P's member with the same connector segment (at the
+  connector level), or with the same connector and tool segments (at the
+  tool level). So
+  `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply` refines
+  `docs.suggest.google_workspace_docs.gdocs_comments_reply`. APR-AREQ7's
+  refinement rule applies to a member when steps 1 and 2 find no entry for
+  it, an excluded member included (step 4). So `"docs.suggest" =
+"unattended"` still leaves every `docs.suggest.legal` member at `approval`
+  under `standard`. No read or local capability refines another, so a read
+  rule takes no `escalate`.
+- **Limits.** The limits of the entry that decides a member apply to it
+  (APR-AREQ9 item 5). APR-AREQ9 has a period cap count the uses recorded on
+  its entry, so the period cap of an entry keyed by a set counts the uses of
+  every member that entry decides, together, as one period. Splitting a
+  capability into members therefore never raises a cap the admin wrote. A
+  member with an entry of its own has that entry's limits, and its uses are
+  recorded there, in its own period.
+- **The organization cap.** A cap entry keyed by a set caps every operation of
+  every member, present and future, with no exclusion and no admission. A cap
+  only bounds, so a member that joins it can only become stricter. A cap on a
+  connector capability caps that connector's tools. The bounds on `limits` of
+  a cap entry keyed by a set bound the limits of every workspace entry that
+  decides one of its members.
+- **The organization cap's period bound is one counter** (operator,
+  2026-11-28 (relayed by fm-mgr), option (ii)). The server keeps a counter
+  for each organization cap entry that has a period bound (`periodCap`). It
+  counts the uses of every operation the cap entry caps, for a set every
+  member, whichever workspace entry decides it, per period, as APR-AREQ9
+  item 5 counts the uses recorded on a workspace entry. A use is recorded on
+  the cap entry as on the workspace entry, and a cancellation gives it back
+  to both. A step that would take the counter over the bound is outside the
+  cap's limits: it is `approval` and is routed to a person (APR-AREQ9 item
+  5). Like a workspace entry's period cap, it counts across all the
+  workspace's sessions, per workspace. A cap keyed by a single capability counts
+  the same way, since it is the same mechanism. So members with entries of
+  their own share one period bound, and splitting a set into entries never
+  multiplies it.
+- **The presets.** A preset's entries are shorthands and `*` (APR-AREQ8),
+  never a set, so a member resolves under its preset as any capability does.
+- **Grants.** A session grant (APR-AREQ4) of a set covers the operations'
+  capabilities the set had when it was granted, which the grant records, so a
+  connector installed during the grant is not covered. A role grant of a set
+  (§ Who may decide) covers the members the set has at decision time, as a
+  bundle covers the capabilities in it. Holding a capability lets a person
+  decide a held call, and a new member's calls need a person who may.
+
+**When the store changes.**
+
+- **A connector is added**, or a new version adds a tool. Its
+  connector and tool capabilities join their sets at the next derivation, and
+  no entry admits them. An entry of a set that would loosen them does not
+  (step 3), and a stricter one applies at once. A person admits them by
+  writing the entry's `admitted`. The reason: installing an Extension needs no
+  `org.change`, so a connector that joined a family set `unattended` would
+  otherwise run unattended under an entry the admin wrote before it existed,
+  which loosens something the admin did not choose. Tightening needs no
+  consent, so a stricter entry applies at once, as a cap does.
+- **A connector is removed.** Its connector and tool capabilities leave the
+  registry with its operations. The entries keyed by them, and the exclusions
+  and admissions that name them, are kept and match nothing, so they mean the
+  same if the connector returns. A set that shrinks loosens no other member.
+  A workspace policy write that creates an entry for a connector or tool
+  capability the registry does not hold is refused with `400`, and the WebUI
+  marks a kept one "connector not installed". In the organization cap, which
+  the org configuration's layers write without the server's check, such a key
+  is kept and matches nothing. It does not fail the cap closed, as an unknown
+  key does (slice 3), because removing one connector must not void the cap of
+  every other. `ah capabilities policy show` and the WebUI list it.
+- **A connector is replaced** by another Extension of the same name. Its
+  capabilities have the same names, so the entries, exclusions and admissions
+  that name them carry over. Installing the replacement is governed by the
+  trust rules of [Extensions](Extensions.md), not by the policy.
+
+**Why three levels.** The top level stays the level an admin normally sets. A
+tool entry governs a tool, not the data it returns: `stripe.events.list`
+returns every Stripe object type, so a `denied` on `stripe.invoices.list`
+keeps no invoice out. The connector and tool levels let an admin set one
+provider or one tool apart without a provider field in limits, which
+APR-AREQ9 does not have: QuickBooks' reads apart from Xero's, or a
+WordPress.com publication apart from a Webflow one, for example.
 
 ### The manifest rule
 
@@ -2873,7 +3373,7 @@ read_only_tools = [
 write_gated_tools = [
   { tool = "xero.bills.create_draft", capability = "billing.draft.create", amount_field = "$.total_usd", artifact_dir = "departments/finance/outbox/bills" },
   { tool = "gdocs.suggestions.create", capability = "docs.suggest", artifact_dir = "departments/legal/outbox/suggestions", escalate = [
-    { field = "$.folder_id", in_option = "legal_folder_ids", capability = "docs.suggest.legal" },
+    { field = "$.folder_ids", in_option = "legal_folder_ids", capability = "docs.suggest.legal" },
   ] },
 ]
 ```
@@ -2885,15 +3385,16 @@ write_gated_tools = [
 ]
 ```
 
-| Entry                          | Rule                                                                                                                                                                                                                                                                                                                         |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and of class `read` or `local`. A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                          |
-| `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category`, and a rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` needs `idempotent = true` and no `amount_field`. A `local` one is refused. |
-| `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                        |
-| `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below).                                                                                                                                                                                                                                                                |
-| `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                          |
-| `[[trigger_adapters]]`         | Gains `capability`, required and of class `read`. A polling adapter's `tool` must be a tool of the connector whose rule names the same capability: a `read_only_tools` entry, or a `write_gated_tools` rule with `idempotent = true`.                                                                                        |
-| any write in `read_only_tools` | Refused: a capability of a class other than `read` and `local` never runs in the session.                                                                                                                                                                                                                                    |
+| Entry                          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
+| `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
+| `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
+| `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
+| derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
+| `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
+| `[[trigger_adapters]]`         | Gains `capability`, required, naming a family capability of class `read`. A polling adapter's `tool` must be a tool of the connector whose rule names the same capability: a `read_only_tools` entry, or a `write_gated_tools` rule with `idempotent = true`.                                                                                                                                                           |
+| any write in `read_only_tools` | Refused: a capability of a class other than `read` and `local` never runs in the session.                                                                                                                                                                                                                                                                                                                               |
 
 The polling rule amends decision N, which required a `read_only_tools` tool and
 so blocks the QuickBooks poll today. A poll's arguments are fixed in the
@@ -2916,14 +3417,16 @@ stricter capability when the call targets an object the operator listed:
 - `capability` must refine the rule's `capability`, directly or through a chain
   of `refines`. A refinement inherits the stricter effect of the capability it
   refines only when it has no admin entry of its own (APR-AREQ7), and an
-  organization cap on a capability names that capability alone. So an admin
+  organization cap on a capability names that capability and its members
+  alone. So an admin
   can make a refinement looser than the rule's capability, and a condition
   does not by itself make a call stricter.
 
 The server evaluates the entries in order, and the first that matches selects
 its capability; if none matches, the rule's applies. An entry matches when the
 field's value is a string in the option's list, or an array of strings any of
-which is in it. It also matches when the field is missing, `null` or neither,
+which is in it. It also matches when the field is an empty array, which names
+no target outside the list, and when it is missing, `null` or neither,
 and when the option has no trusted value or one that is not an array of
 strings. An argument the server cannot read, or a list it cannot trust,
 therefore selects the condition's capability: an operator who has not
@@ -2931,28 +3434,95 @@ configured `legal_folder_ids` gets every Google Docs suggestion under
 `docs.suggest.legal` (decision O's option (c)).
 
 **While the server has no trusted option values**, it cannot tell whether a
-condition matches, so it does not select. It resolves the effect of the rule's
-capability and of every `escalate` capability, and the call takes the
-strictest: `denied`, then `approval`, then `unattended`. A refusal names the
+condition matches, so it does not select. It resolves the effect of the tool
+capabilities, for the rule's tool, of the rule's capability and of every
+`escalate` capability, and the call takes the strictest: `denied`, then
+`approval`, then `unattended`. A refusal names the
 capability and the key that produced `denied`. Taking the condition's
 capability alone would let an entry that loosens the refinement, or a cap on
 the rule's capability only, hold a call that the rule's capability denies.
 Once trusted option values exist, `select_capability` decides as above.
+
+**The bundle such a call routes to** (operator, 2026-11-27 (relayed by
+fm-mgr), open question 14, option (c); the tie, operator, 2026-11-28
+(relayed by fm-mgr), option (ii)). While the server cannot tell whether a
+condition matches, a held call is routed to the bundle and the escalation
+chain of the **strictest candidate**. The candidates are the tool
+capabilities, for the rule's tool, of the rule's capability and of every
+`escalate` capability. The strictest is the one whose
+effect is strictest by slice 4's order: `denied`, then `approval`, then
+`unattended`. When several candidates share that effect, the call routes to
+the condition's capability, not the rule's: among the tied candidates, the
+first `escalate` capability in the rule's order wins, and the rule's own
+capability wins only when no `escalate` capability is among them. A
+`denied` call is refused and routed nowhere, so the choice matters when the
+strictest effect is `approval`, and for the announcement of a call that
+every candidate makes `unattended` (then, by the same rule, the first
+`escalate` capability). The proposal records that capability as its
+`capability`, and `capability_selection` gives `matched: null` and
+`candidates`, each candidate with its effect and key. For a reply, the
+candidates are `docs.suggest.google_workspace_docs.gdocs_comments_reply`
+and `docs.suggest.legal.google_workspace_docs.gdocs_comments_reply`:
+
+- under `standard` with no entries, both resolve to `approval`, so a reply
+  routes to `legal.approve`, the condition's bundle;
+- with an entry `"docs.suggest" = "unattended"`, the `docs.suggest.legal`
+  candidate still resolves to `approval` (a refinement with no entry takes
+  the stricter effect, APR-AREQ7; § Capability sets, `refines`), so the
+  reply routes to `legal.approve`;
+- with an entry `"docs.suggest.legal" = "unattended"` and no other, the
+  rule's candidate alone is `approval`, so the reply routes to
+  `publication.approve`.
 
 The agent can neither choose nor dodge the selection:
 
 1. **The server selects.** The gateway sends `POST /api/v1/proposals` with the
    tool and the arguments only. A `capability` in the request is ignored. The
    selection is the pure function
-   `ah_extensions::capability::select_capability(rule, arguments, options)`.
+   `ah_extensions::capability::select_capability(extension, rule, arguments, options)`.
    The gateway does not evaluate it, so no second evaluation can disagree with
    the server's.
 2. **The field names the target.** A condition tests only an argument that
-   identifies the object the call changes, and the connector acts on that
-   object and nothing else. The Google Docs suggestion and reply tools take
-   `folder_id` beside `document_id`. The connector refuses the call (`-32602`,
-   nothing sent) unless the document's parent in Drive is exactly `folder_id`
-   ([Drive single-parent model](https://developers.google.com/drive/api/guides/ref-single-parent)).
+   identifies the object the call changes, or where that object is, and the
+   connector acts on that object and nothing else, and checks the argument
+   against it before it sends anything. The Google Docs suggestion and reply
+   tools take `folder_ids` beside `document_id`: the document's ancestor
+   folders, its parent first and then each folder's parent, up to and
+   including the root folder of its My Drive or shared drive. Drive gives an
+   item at most one parent
+   ([Drive single-parent model](https://developers.google.com/drive/api/guides/ref-single-parent)),
+   so the ancestors form one list. The condition on `$.folder_ids` matches
+   when any ancestor is in `legal_folder_ids`, so a document in a subfolder
+   of a legal folder is a legal document (operator, 2026-11-27 (relayed by
+   fm-mgr), open question 6: an ancestor walk). When the call runs, the
+   connector lists the ancestors itself and refuses the call unless they
+   equal `folder_ids`, in order, and the last is a root: a chain that stops
+   at a folder whose parent the credential cannot see is refused, never
+   taken as complete (§ Legal and knowledge connector handlers,
+   `gdocs.comments.reply`, step 3). _(Amended 2026-11-29, approved
+   2026-11-29 by operator (relayed by fm-mgr): the chain ends at a root, as
+   the handler text requires; the earlier wording ended it at "a folder that
+   has no parent", which a hidden parent also produces.)_
+
+   **When the walk cannot complete.** The list has at most 100 folders, the
+   nesting limit of a shared drive
+   ([Shared drive limits](https://support.google.com/a/answer/7338880)). The
+   rule fails closed to the stricter capability:
+   - An agent that cannot list every ancestor (a read fails, a folder is
+     hidden from it, or there are more than 100) leaves `folder_ids` out. A
+     missing field matches, so the call is under `docs.suggest.legal`. (Until
+     the server has trusted option values, every call takes the strictest
+     effect of both capabilities and is routed as the previous paragraph
+     says, with or without `folder_ids`.)
+   - A call without `folder_ids` is therefore already under the stricter
+     capability, and the connector does not walk.
+   - When the connector's own walk cannot complete at execution (a Drive
+     error, a parent it cannot read, more than 100 folders), it cannot
+     confirm the list the call was selected on. The capability is settled by
+     then, so the stricter outcome left is refusal: it refuses the call and
+     sends nothing. The agent may hold the call again without `folder_ids`,
+     under `docs.suggest.legal`.
+
 3. **The server re-selects** before a decision, and again before a settled call
    runs (APR-AREQ10). A different result re-routes the proposal to the new
    capability's chain, recorded as an escalation with reason
@@ -2963,7 +3533,9 @@ The agent can neither choose nor dodge the selection:
 
 Every connector call is resolved as the operation
 `(capability, tier)` in the `session` context, or in the `trigger` context for
-a trigger operation, with `resolve_effect` of APR-AREQ7. The server's
+a trigger operation, with `resolve_effect` of APR-AREQ7. For a tool call, the
+capability is a tool capability, and its entry is found as § Capability sets
+says. The server's
 resolution decides every call it holds; the gateway's copy decides only reads
 that run inside the session (APR-AREQ11).
 
@@ -2975,10 +3547,13 @@ credential):
 - `approval`: the gateway does not forward it. It holds the call through
   `POST /api/v1/proposals`, which then accepts a read-tier tool. Today that
   route answers `422` for any tool that is not write-gated. The executor runs
-  the call once it is settled, binding the connector's session `[[credentials]]`
-  for a read-tier tool (open question 4). The result returns through the
-  receipt surfaces group 8 approved: the artifact's `## Execution receipt`, cut
-  at 16 KiB, and `GET /api/v1/proposals/{id}`.
+  the call once it is settled, and binds the connector's session
+  `[[credentials]]` for it, never its `[[executor_credentials]]` (operator,
+  2026-11-27 (relayed by fm-mgr), open question 4, option (a)). A
+  write-gated call still binds only the `[[executor_credentials]]`. No
+  connector needs a new sealed credential for its held reads. The result
+  returns through the receipt surfaces group 8 approved: the artifact's
+  `## Execution receipt`, cut at 16 KiB, and `GET /api/v1/proposals/{id}`.
 - `denied`: the tool is removed from `tools/list`, and a call gets an MCP tool
   error naming the capability and the key.
 
@@ -3002,14 +3577,15 @@ its own Extension store, selects the capability and resolves the effect:
   (APR-AREQ9 item 4), as today.
 - `denied`: refused with `403` `capability-denied`, and no proposal is held.
   The gateway already refuses it from its copy; this is the server's own
-  check. The gateway judges only the rule's own capability: when its copy
-  makes that capability `denied`, the gateway refuses the call with an MCP
-  tool error naming the capability and the key, sends nothing, and removes
-  the tool from `tools/list`, as for a denied read. A capability that an
-  `escalate` condition could select is judged by the server alone: while it
-  has no trusted option values, the call takes the strictest effect of the
-  rule's capability and every `escalate` capability, so a call that the
-  gateway refuses is one that the server refuses too. The problem's
+  check. The gateway judges only the tool capability, for the call's tool,
+  of the rule's own capability: when its copy makes that capability
+  `denied`, the gateway refuses the call with an MCP tool error naming the
+  capability and the key, sends nothing, and removes the tool from
+  `tools/list`, as for a denied read. A capability that an `escalate`
+  condition could select is judged by the server alone: while it has no
+  trusted option values, the call takes the strictest effect of the tool
+  capabilities of the rule's capability and of every `escalate` capability,
+  so a call that the gateway refuses is one that the server refuses too. The problem's
   `errors` name the capability (`capability`), the key (`key`) and the policy
   revision (`policy_revision`).
 
@@ -3034,19 +3610,15 @@ An older client gets `proposal_queued`, and the call is settled all the same.
   and tier of its connectors' tools, with a revision.
 - It reads it again when any server answer carries a newer revision
   (APR-AREQ11), and at most 30 seconds after its last read.
-- A gateway launched without a session id has no copy, so it cannot tell
-  whether a read-tier tool's effect is `unattended`. Whether it is refused for
-  a connector with a read-tier tool, as it is refused today for a connector
-  with write-gated tools, is open question 13. Until that is answered, such a
-  gateway keeps today's behaviour for read-tier tools: it forwards them, and
-  records each in the call log with no session and no policy revision
-  (`null`).
+- A gateway always has a session, because it does not start without one
+  (§ Every connector call has a session).
 - A read that fails leaves the gateway with no copy: a copy it held is
   discarded (it is too old or known to be outdated), and no read-tier call is
   forwarded until a read succeeds. A `tools/list` answer then hides no
   read-tier tool, since none is known to be `denied`.
 
-**Credential withholding.** The gateway and the connector server run in the
+**Credential withholding** (operator, 2026-11-27 (relayed by fm-mgr), open
+question 5, option (b)). The gateway and the connector server run in the
 agent's sandbox under the agent's uid
 (`issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`).
 A process that bypasses the MCP route can read the server's broker secret and
@@ -3054,6 +3626,9 @@ send its own request through the session's broker, which attaches the session
 credential. Against such a process, `approval` and `denied` on a read-tier read
 bind nothing. The binding enforcement is the credential's absence, which is why
 QuickBooks and WordPress.com hold none. So:
+
+The gateway enforces the read policy of a connector whose session credential
+is bound, and the launch withholds that credential when nothing needs it:
 
 - **When no read-tier tool of a connector is `unattended`** in the launching
   session's effective policy, the launch binds none of the connector's
@@ -3070,14 +3645,15 @@ its writes, too:
   (`issues/2026-11-21-salesforce-crm-is-write-gated-with-a-write-capable-session-credential-and-no-executor-credential.org`);
 - HubSpot's `content` scope is not checked yet.
 
-Withholding per credential rather than per connector needs a map of tools to
-credentials that the manifest does not have (open question 5).
+Withholding per credential rather than per connector would need a map of
+tools to credentials that the manifest does not have. It is not specified.
 
 **Where a read run inside the session is recorded** (APR-AREQ9: "Department-SaaS-Connectors.md
 says where"). The gateway appends one record per forwarded call to its **call
 log**. A record holds:
 
-- the session, the extension, the tool, the capability and the tier;
+- the session, the extension, the tool, the capability (its tool capability)
+  and the tier;
 - the context (`session`), the effect (`unattended`) and the policy revision of
   the copy that decided;
 - the time and the call's outcome (`ok`, `tool_error`, `transport_error`).
@@ -3091,9 +3667,91 @@ received the call), and `transport_error` when no answer reached the gateway
 matched with its answer by the JSON value of its id.
 It holds no argument, result or credential. The log is a JSON Lines file in the
 session's state directory, outside the workspace the agent writes. It is also
-emitted at the `ah_audit` log target. The server collects it with the session's
-other records when the session ends (open question 7). A read therefore needs
-no extra call to the server.
+emitted at the `ah_audit` log target.
+
+The server collects the log in two ways (operator, 2026-11-27 (relayed by
+fm-mgr), open question 7, option (b)):
+
+- **While the session runs**, the gateway uploads the records it wrote since
+  its last acknowledged upload, at most once a minute, to
+  `POST /api/v1/sessions/{id}/connector-calls` with the session's agent
+  credential. An upload the server does not acknowledge is sent again with the
+  next batch. A minute with no new record sends nothing.
+- **When the session ends**, the server collects the records no acknowledged
+  upload carried, with the session's other records.
+
+So a long session's reads are visible before it ends. A read still needs no
+call to the server of its own, as APR-AREQ9 requires. The uploads change
+nothing about the limit § Credential withholding records: the agent's uid
+writes the log, so a hostile agent can alter a record before it is
+uploaded.
+
+### Every connector call has a session
+
+Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
+question 13 (operator, 2026-11-27
+(relayed by fm-mgr)). The operator's answer, verbatim: "Isn't this a bug? The
+connector should always be aware of which session is requesting something".
+A gateway without a session is a defect to fix, not a mode that needs a
+policy. It is recorded in
+`issues/2026-11-27-a-connector-gateway-can-run-without-a-session-and-forwards-its-reads-unchecked.org`.
+
+**Why.** APR-AREQ7 decides an agent's call in the `session` context, from the
+policy of the session's workspace (APR-AREQ11). The only other context is
+`trigger`, for an operation the server performs with no agent. A connector
+call an agent makes with no session is in neither context, so no policy can
+decide it. Decision B already refuses a launch without a session for a
+connector with write-gated tools, but it says nothing of the other
+connectors, which is how running without a session survived.
+
+**The fix.**
+
+1. Every launch path starts **any** connector, meaning any Extension with a
+   `[connector_policy]`, only with a non-blank session id. A launch that has
+   none obtains one from the daemon (below), or else refuses. It refuses
+   before anything is translated, written or injected, naming the
+   connector, as decision B already does for a connector with write-gated
+   tools. `require_session_for_write_gated` becomes a check for every
+   connector.
+2. The gateway refuses to start without a non-blank `--session`. It exits
+   with an error naming the connector before it starts the connector's
+   server, so it cannot forward anything. The flag becomes required.
+3. The gateway's read path for a missing session, and the call-log record
+   with no session, are removed.
+
+**Not built.** The code still starts a gateway without a session in three
+ways, as the issue records: `ah agent start` with neither `--session-id` nor
+`AH_SESSION_ID`, the launch refusal that covers only connectors with
+write-gated tools, and a gateway run without `--session`. Such a gateway
+forwards every read-tier call without consulting the policy, and logs it with
+no session and no revision. The tests that pin that behaviour change with the
+fix. No launch asks the daemon for a session yet.
+
+**A launch with no session id** (operator, 2026-11-28 (relayed by fm-mgr),
+open question 17, option (a); the session it registers, operator,
+2026-11-28 (relayed by fm-mgr), option (i)). A plain
+`ah agent start --with <connector>` run outside the daemon has no session
+id unless it is given `--session-id` or `AH_SESSION_ID`, or a sub-session
+report supplies one. Such a launch asks the daemon for a session. The
+daemon registers a full server session in the launch's workspace: a session
+row the server holds, with its workspace, whose effective policy the
+gateway fetches (APR-AREQ11). That is more than a direct `ah <agent>`
+launch registers today, since
+[Account Limits Dashboard](Account-Limits-Dashboard.md) describes a direct
+launch that "registers only its recording". The connector launch path
+registers the full session. The launch asks before anything is translated
+or written, and
+passes the session's id to each gateway as `--session`. It is refused,
+naming the connector, in two cases, and runs no connector in either:
+
+- no daemon answers: the refusal says so;
+- the daemon answers but registers no session: the refusal names the
+  daemon's error.
+
+A launch never runs a connector without a session.
+
+This changed two approved sentences of decision B (§ Approved sentences this
+section changed).
 
 ### Triggers: the QuickBooks poll and the others
 
@@ -3104,7 +3762,9 @@ operation, in the `trigger` context.
 **A poll.**
 
 - **Under `unattended`.** At each occurrence the server resolves the poll's
-  operation (for QuickBooks: `ledger.read`, `write_gated`) and finds
+  operation (for QuickBooks:
+  `ledger.read.quickbooks_accounting.quickbooks_purchases_list`,
+  `write_gated`) and finds
   `unattended`. It records a proposal with:
   - `origin = { kind: "trigger", binding, adapter, occurrence }` and no
     session;
@@ -3131,8 +3791,9 @@ operation, in the `trigger` context.
 
 A poll of a read-tier tool (Mercury/Brex, the CTR detector, Notion) also runs
 through the executor, because no session exists to serve it. The executor binds
-the connector's session `[[credentials]]` for a read-tier tool (open question
-4).
+the connector's session `[[credentials]]` for a read-tier tool, as it does for
+a held read-tier read (operator, 2026-11-27 (relayed by fm-mgr), open question
+4, option (a)).
 
 **A webhook.** Acceptance (signature check, persistence, acknowledgement)
 always happens, because GW8 must acknowledge what it retains. The policy decides
@@ -3154,43 +3815,134 @@ narrow with a capability profile (APR-AREQ4).
 `tier:write_gated = approval`. With the tiers above, every connector operation
 does under it what it does today:
 
-| Operation                                                                   | Today                                                 | Under `standard`                                                                                   |
-| --------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| a `read_only_tools` tool                                                    | runs without a person (Read-Only Default, item 1)     | `unattended`, forwarded                                                                            |
-| a `write_gated_tools` tool, the QuickBooks and WordPress.com reads included | held for a person (item 2; options 4 and 2)           | `approval`, held                                                                                   |
-| a forbidden or unclassified tool                                            | refused (item 3)                                      | refused, with no lookup                                                                            |
-| a webhook dispatch                                                          | decision L: dispatched (not built)                    | `unattended`, dispatched                                                                           |
-| a poll of a read-tier tool                                                  | decision N: run (not built)                           | `unattended`, run through the executor                                                             |
-| the QuickBooks poll                                                         | not declarable (decision N requires a read-tier tool) | `approval`: one held proposal per occurrence, until an admin sets `ledger.read`'s `trigger` effect |
+| Operation                                                                   | Today                                                 | Under `standard`                                                                       |
+| --------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| a `read_only_tools` tool                                                    | runs without a person (Read-Only Default, item 1)     | `unattended`, forwarded                                                                |
+| a `write_gated_tools` tool, the QuickBooks and WordPress.com reads included | held for a person (item 2; options 4 and 2)           | `approval`, held                                                                       |
+| a forbidden or unclassified tool                                            | refused (item 3)                                      | refused, with no lookup                                                                |
+| a webhook dispatch                                                          | decision L: dispatched (not built)                    | `unattended`, dispatched                                                               |
+| a poll of a read-tier tool                                                  | decision N: run (not built)                           | `unattended`, run through the executor                                                 |
+| the QuickBooks poll                                                         | not declarable (decision N requires a read-tier tool) | `approval`: one held proposal per occurrence, until an admin sets its `trigger` effect |
 
 The last row is the only new behaviour, and it applies only once GW8 exists. An
 admin who wants the QuickBooks poll to run alone sets
-`"ledger.read" = { trigger = "unattended" }`. That entry sets the `trigger`
-context only, so the session's QuickBooks reads stay held.
+`"ledger.read.quickbooks_accounting.quickbooks_purchases_list" = { trigger = "unattended" }`,
+or the same on `ledger.read.quickbooks_accounting` or `ledger.read` to cover
+more (§ Capability sets). That entry sets the `trigger` context only, so the
+session's QuickBooks reads stay held.
 
 ### Who may decide
 
 A person may decide a proposal whose capability is C when, in the merged org
 context at decision time:
 
-- a role they hold grants C itself, a bundle that contains C (an org bundle, or
-  C's built-in bundle, the category of the same name), or `"*"`; or
+- a role they hold, or their own `grants` (below), grants C itself, a
+  capability set that contains C (§ Capability sets), a bundle that contains
+  C (an org bundle, or C's built-in bundle, the category of the same name),
+  or, for a role, `"*"`; or
 - they are in C's escalation chain.
 
-Approving a proposal with an amount still needs the person's own spend envelope
-to cover it (APR-AREQ9 item 6). The [local owner](#approval-proposals) (with the
-approver credential), a solo workspace, and the WebUI credentials of decision Q
-keep their present meaning: they hold every capability.
+C is a tool capability, so a grant of its top-level capability, the name in
+the read or write table, covers it as a capability set. An org bundle
+contains C when it lists C or a capability set that contains C, so the
+`content-drafting` bundle, which lists `cms.draft.create`, contains
+`cms.draft.create.cms_social_publisher.wordpress_posts_create_draft`. C's
+built-in bundle is its top-level capability's.
+
+Approving a proposal with an amount still needs the person's own spend
+envelope for C to cover it (APR-AREQ9 item 6; below). The
+[local owner](#approval-proposals) (with the approver credential), a solo
+workspace, and the WebUI credentials of decision Q keep their present
+meaning: they hold every capability.
+
+**Grants to people** (operator, 2026-11-27 (relayed by fm-mgr), open question
+12). A `[[org.people]]` entry may take `grants`, in addition to its roles.
+
+```toml
+[[org.people]]
+id = "maria"
+roles = ["product-owner"]
+grants = ["contracts.draft", "ledger.read.xero_accounting"]
+```
+
+- **What it may name:** a capability, a capability set, an organization
+  bundle, or an approval category (`spend.approve`, `publication.approve`,
+  `legal.approve`), which grants the capabilities of its bundle. It may not
+  name another request category or `"*"`: those stay role grants, so a
+  person's own entry can never make them a decider of everything or give
+  them a request category outside every role. An entry that is none of these
+  makes the `org` configuration malformed, which fails closed.
+- **How it composes with roles:** the person holds the union of what their
+  roles grant and what their own `grants` grant. A direct grant is unscoped,
+  as a role grant with no `projects` or `data_sources` key is. It puts the
+  person in no escalation chain, because a chain lists roles. Such a person
+  is notified only of a proposal whose capability has no chain, which routes
+  to the holders of its capability.
+- **How it composes with envelopes** (operator, 2026-11-28 (relayed by
+  fm-mgr), open question 16, option (b)). A direct grant still carries no
+  envelope by itself. A `[[org.people]]` entry may carry `spend`, shaped as a
+  role's `[org.spend]` entry: `monthly_usd` and, optionally, `capabilities`.
+
+  ```toml
+  [[org.people]]
+  id = "maria"
+  roles = ["product-owner"]
+  grants = ["payments.refund"]
+  spend = { monthly_usd = 300, capabilities = { "payments.refund" = { monthly_usd = 100 } } }
+  ```
+
+  The person's own envelope for C is computed as a role's is (below): the
+  entry for the innermost key that covers C, capped by their own total, else
+  their own total. Their envelope for C is the most permissive of their
+  roles' envelopes for C and their own. A person with no `spend` and no role
+  envelope still decides no proposal of a capability with an amount
+  ("Absent = no authority"). A `spend` that breaks the rules of a role's
+  entry (an unknown key, a negative figure, a `capabilities` key that takes
+  no amount) makes the `org` configuration malformed, which fails closed, as
+  a role's would.
 
 **Escalation chains.** `[org.escalation]` may be keyed by a capability as well
 as by a category. C's chain is the first of: the entry keyed by C, the entry
-keyed by C's bundle category, then `default` (APR-AREQ9 item 7). An org bundle
-cannot be a key, because one capability can be in several. Today's
-configurations key only categories, so their proposals route as before.
+keyed by a capability set that contains C (its connector capability, then its
+top-level capability), the entry keyed by C's bundle category, then `default`
+(APR-AREQ9 item 7). An org bundle cannot be a key, because one capability can
+be in several. Today's configurations key only categories, so their proposals
+route as before.
 
-**Spend envelopes.** An envelope stays per role (`[org.spend]`) and applies to
-every proposal a person approves whose rule has an `amount_field`. No
-per-capability envelope is added (open question 3).
+**Spend envelopes** (operator, 2026-11-27 (relayed by fm-mgr), open question
+3). A role's envelope stays in `[org.spend]`, and each capability that takes
+the amount fields gets its own envelope under the role's total:
+
+```toml
+[org.spend]
+founder = { monthly_usd = "unlimited" }
+product-owner = { monthly_usd = 500, capabilities = { "payments.refund" = { monthly_usd = 200 } } }
+```
+
+- A key of `capabilities` must be a capability, of any level, that takes the
+  amount fields: every `spend` capability and `billing.draft.create`, the
+  one capability of another class with an amount, and their connector and
+  tool capabilities. Another key makes the `org` configuration malformed.
+- A role's envelope for a tool capability C is its `capabilities` entry for
+  the innermost key among C, C's connector capability and C's top-level
+  capability, capped by the role's total (`monthly_usd`), or the total when
+  it has no entry for any of them. A figure above the total therefore counts
+  as the total. A role with no `[org.spend]` entry has no envelope for any
+  capability.
+- A person's envelope for C is the most permissive of their roles' envelopes
+  for C and their own (Grants to people, above), as the role total is today
+  ([Organizational Context](Organizational-Context.md#escalation-and-spend-envelope-consumption)).
+- It applies to every proposal of C a person approves, and to the routing of
+  such a proposal: a level covers the amount when one of its people's
+  envelope for C does, a person's own envelope included. A direct grant puts
+  nobody in a chain, so a person's own envelope matters for deciding, and
+  for a proposal with no chain, which routes to the holders of its
+  capability.
+- Each figure stays a per-request ceiling, with no cumulative ledger.
+
+A configuration with no `capabilities` entry and no person's `spend` routes
+and decides exactly as before. This changed the single role envelope of decision R for this purpose
+(§ Approved sentences this section changed).
 
 **Compatibility.** A role whose `grants` list `publication.approve` holds every
 capability whose bundle is `publication.approve`, so every existing org
@@ -3203,13 +3955,15 @@ The generic routes, CLI and Settings page are APR-AREQ11's. The connector side
 adds:
 
 - **Manifest** (§ The manifest rule), in `crates/ah-extensions/src/schema.rs`.
-  The registry's connector entries and `select_capability` go in
-  `crates/ah-extensions/src/capability.rs`. `evaluate_connector_tool` keeps
-  returning the tier, which becomes the operation's `tier`.
+  The registry's connector entries, `operation_capability` and
+  `select_capability` go in `crates/ah-extensions/src/capability.rs`.
+  `evaluate_connector_tool` keeps returning the tier, which becomes the
+  operation's `tier`.
 - **Proposal record and REST `Proposal`:**
-  - `capability`, and `capability_selection` (`{ "rule": "<the rule's
-capability>", "matched": { "field": "$.folder_id", "option":
-"legal_folder_ids" } }`, or `matched: null`);
+  - `capability`, and `capability_selection`:
+    `{ "rule": "<the rule's capability>", "matched": { "field": "$.folder_ids", "option": "legal_folder_ids" } }`,
+    or `matched: null`, with `candidates` when the server could not evaluate
+    the conditions (§ The manifest rule);
   - `tier`, `context`, `origin` (`{ kind: "session", session_id }` or
     `{ kind: "trigger", binding, adapter, occurrence }`) and `operation`
     (`tool_call` or `trigger_dispatch`);
@@ -3230,9 +3984,18 @@ capability>", "matched": { "field": "$.folder_id", "option":
 - **`GET /api/v1/proposals`:** gains `?capability=`, `?context=` and
   `?settled_by=`.
 - **`GET /api/v1/capabilities`** (APR-AREQ11): a connector entry also lists its
-  `tools` (`{ extension, tool, tier }`) and `adapters`. With `?workspace=` its
-  effective effect is given per tier, with `enforcement` (`credential` or
-  `gateway`) for read-tier tools.
+  `tools` (`{ extension, tool, tier }`) and `adapters`. It also gives its
+  `level` (`top`, `connector` or `tool`), the set it is a member of
+  (`member_of`) and, for a set, its `members`. With `?workspace=`
+  its effective effect is given per tier, with `enforcement` (`credential` or
+  `gateway`) for read-tier tools, and a set's entry gives its `exclude` and
+  the members it has not admitted.
+- **Workspace policy entries** keyed by a capability set (a top-level or
+  connector capability) take `exclude` and `admitted` (§ Capability sets),
+  through APR-AREQ11's `PUT`, `PATCH` and `preview`.
+- **`POST /api/v1/sessions/{id}/connector-calls`:** the gateway's batched
+  upload of its call log, at most once a minute, with the session's agent
+  credential (§ What each effect does).
 - **CLI:** `ah proposals list` and `show` show the capability, the context and
   who settled (`person`, `grant:<id>`, `policy:<id>@<revision>`). `list` gains
   `--capability`, `--context` and `--settled-by`.
@@ -3240,7 +4003,10 @@ capability>", "matched": { "field": "$.folder_id", "option":
   "Origin" and "Settled by". `## Decision` states a policy settlement as
   APR-AREQ9 words it. The first-line marker stays `ah-proposal v1`, because
   every addition is a row.
-- **WebUI.** The capability policy table (APR-AREQ11) gives a connector
+- **WebUI.** The capability policy table (APR-AREQ11) nests each top-level
+  capability's connector capabilities, and each connector capability's tool
+  capabilities, beneath it, with each set's exclusions and the members it has
+  not admitted. It gives a connector
   capability one row per tier where its tiers' effects differ, and shows the
   `enforced at the gateway only` badge where credential withholding does not
   apply. Connector cards ([WebUI Surface](#webui-surface)) show each tool's
@@ -3250,46 +4016,160 @@ capability>", "matched": { "field": "$.folder_id", "option":
 
 ### Earlier rules: what stays and what becomes preset content
 
-| Earlier rule (where)                                                                                                               | Under this section                                                                                                       |
-| ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-AREQ9 item 4 says. The organization cap and the workspace ceiling decide                                 |
-| `read_only_tools` "run without human interruption" (Read-Only Default, item 1)                                                     | The content of `standard`'s `tier:read_only = unattended`; the tier itself fixes only the route                          |
-| `write_gated_tools` are "structurally blocked from direct execution" (item 2)                                                      | **Stays a hard rule**                                                                                                    |
-| Item 2's "Intercepted → Approval Proposal", decided by a person                                                                    | Every write-gated call is still held as a proposal; the policy decides who settles it                                    |
-| `forbidden_tools` refused "regardless of role grants" (item 3), and unclassified tools fail closed                                 | **Stay hard rules**, with no admin override                                                                              |
-| "Every QuickBooks read is therefore a decision of a person in the `spend.approve` chain" (§ Finance connector handlers)            | The content of `standard`'s `tier:write_gated = approval`. QuickBooks' lack of a session credential (option 4) **stays** |
-| WordPress.com reads held for `publication.approve` (option 2)                                                                      | Likewise. The lack of a session credential **stays**                                                                     |
-| Decision N: a polling adapter's `tool` "must be one of the connector's `read_only_tools`"                                          | Amended: a tool whose capability is of class `read` (a write-gated one must be `idempotent`)                             |
-| Decision P: publishing "needs `cms.publish.public`, which only a person can exercise"                                              | Preset content (every preset but `unattended-all`). Separate draft and publish capabilities **stay**                     |
-| The stdio executor binds "the connector's `[[executor_credentials]]` … never its session `[[credentials]]`" (§ Approval Proposals) | Amended for read-tier calls only (open question 4)                                                                       |
+| Earlier rule (where)                                                                                                               | Under this section                                                                                                                                       |
+| ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Only a `draft` connector capability can be granted to a session, and every other class always needs a person (2026-11-16)          | Removed, as APR-AREQ9 item 4 says. The organization cap and the workspace ceiling decide                                                                 |
+| `read_only_tools` "run without human interruption" (Read-Only Default, item 1)                                                     | The content of `standard`'s `tier:read_only = unattended`; the tier itself fixes only the route                                                          |
+| `write_gated_tools` are "structurally blocked from direct execution" (item 2)                                                      | **Stays a hard rule**                                                                                                                                    |
+| Item 2's "Intercepted → Approval Proposal", decided by a person                                                                    | Every write-gated call is still held as a proposal; the policy decides who settles it                                                                    |
+| `forbidden_tools` refused "regardless of role grants" (item 3), and unclassified tools fail closed                                 | **Stay hard rules**, with no admin override                                                                                                              |
+| "Every QuickBooks read is therefore a decision of a person in the `spend.approve` chain" (§ Finance connector handlers)            | The content of `standard`'s `tier:write_gated = approval`. QuickBooks' lack of a session credential (option 4) **stays**                                 |
+| WordPress.com reads held for `publication.approve` (option 2)                                                                      | Likewise. The lack of a session credential **stays**                                                                                                     |
+| Decision N: a polling adapter's `tool` "must be one of the connector's `read_only_tools`"                                          | Amended: a tool whose capability is of class `read` (a write-gated one must be `idempotent`)                                                             |
+| Decision P: publishing "needs `cms.publish.public`, which only a person can exercise"                                              | Preset content (every preset but `unattended-all`). Separate draft and publish capabilities **stay**                                                     |
+| The stdio executor binds "the connector's `[[executor_credentials]]` … never its session `[[credentials]]`" (§ Approval Proposals) | Amended for read-tier calls only (open question 4, option (a))                                                                                           |
+| A launch refuses a connector without a session only when it has write-gated tools (decision B, § The interceptor)                  | Amended: every connector, and the gateway itself, needs a session; a launch with none obtains one from the daemon (§ Every connector call has a session) |
+| One spend envelope per role for every amount (decision R; [Organizational Context](Organizational-Context.md))                     | Amended: an envelope per capability with an amount, under the role's total (open question 3), and a person's own (open question 16)                      |
 
 The Manager Agent's `--auto-answer` rules are unrelated and unchanged: the
 Manager never decides a proposal, and a policy-settled proposal is settled by
 the server.
 
-### Approved sentences this section would change
+### Approved sentences this section changed
 
-This section, once approved, edits these approved sentences of this document:
+The approval of 2026-11-28 (operator, relayed by fm-mgr) applied these edits
+to approved sentences of this document, each in place, with a note
+"_(Amended 2026-11-28 by the capability model, approved by operator (relayed
+by fm-mgr).)_" beside it:
 
 - **[Read-Only Default](#read-only-default-vs-write-gated-tool-policies) items 1
-  and 2.** "run without human interruption" becomes "run without a person under
+  and 2.** "run without human interruption" became "run without a person under
   the `standard` preset". Item 2's bullet "It evaluates
-  `OrgContext::escalation_chain(approval_category)`" names the capability's
-  chain.
+  `OrgContext::escalation_chain(approval_category)`" now names the
+  capability's chain. Applied.
+- **[The interceptor](#the-interceptor)** (decision B; open questions 13 and
+  17). "Both launch paths pass the launch's session id, when it has one, as
+  `--session`; the gateway passes no workspace, so every proposal it holds is
+  bound to that session ("Which workspace" below). A launch that would start a connector
+  with write-gated tools without a session id is refused, and a gateway
+  started without `--session` refuses every write-gated call with a tool error
+  (nothing is held or run)." became "Both launch paths pass the launch's
+  session id as `--session`; the gateway passes no workspace, so every
+  proposal it holds is bound to that session ("Which workspace" below). A
+  launch that would start any connector without a session id obtains one
+  from the daemon, and is refused only when it cannot, and a gateway started
+  without a non-blank `--session` refuses to start: it exits with an error
+  naming the connector before it starts the connector's server." Applied.
 - **[Manifest Validation Rules](#manifest-validation-rules).** The rule shape
-  names `capability`, and `read_only_tools` entries become tables.
-- **[Approval Proposals](#approval-proposals).**
-  - "Its credentials": the executor binds the session `[[credentials]]` for a
-    read-tier call.
+  names `capability`, and `read_only_tools` entries are tables. Applied to
+  the `read_only_tools` and `write_gated_tools` rows and to the item that
+  named `approval_category`.
+- **[Approval Proposals](#approval-proposals).** Applied there:
+  - "Which workspace" (decision B; open questions 13 and 17). "A launch with no
+    session id cannot hold a write-gated call at all, so both launch paths
+    refuse to start a connector with write-gated tools without one (the
+    gateway itself, run by hand without `--session`, refuses each write-gated
+    call)." became "A launch with no session id has no session whose policy
+    could decide a connector call, so both launch paths obtain one from the
+    daemon before they start any connector, and refuse to start it when they
+    cannot; the gateway itself, run by hand without `--session`, refuses to
+    start."
+  - "Its credentials" (open question 4). "binds the connector's
+    `[[executor_credentials]]` from the server's vault, never its session
+    `[[credentials]]`" became "binds, for a call of a write-gated tool, the
+    connector's `[[executor_credentials]]` from the server's vault, never its
+    session `[[credentials]]`, and for a call of a read-tier tool, its session
+    `[[credentials]]`, never its `[[executor_credentials]]`".
   - `POST /api/v1/proposals` accepts a read-tier tool under `approval`, and
-    gains the answers of § What each effect does.
+    gains the answers of § What each effect does: a new paragraph, "Held
+    read-tier calls".
+  - "Routing" (open question 3). "a person _covers_ it when their spend
+    envelope does" became "a person _covers_ it when their spend envelope
+    for the proposal's capability does", and "a role nobody holds yet covers
+    it when its own `[spend]` envelope does" became "… when its own `[spend]`
+    envelope for that capability does".
+  - "Who may decide" (open question 3), which saas-m7b's work also changes.
+    "approving a proposal with an amount also needs the person's own envelope
+    to cover it" became "… the person's own envelope for the proposal's
+    capability to cover it".
 - **[Finance connector handlers](#finance-connector-handlers) and
   [Marketing and CRM connector handlers](#marketing-and-crm-connector-handlers).**
   "Every QuickBooks read is therefore a decision of a person" and its
   WordPress.com counterpart are qualified with "under the `standard` preset".
-- **Decision N's polling rule** in the M4 Implementation Details.
+  Applied.
+- **Decision N's polling rule.** This document states no sentence of it: the
+  rule is the decision's record in M4 of the plan file, which gained the
+  amendment note, and § The manifest rule states the amended rule.
+- **Decision R** in [WebUI Surface](#webui-surface) (open question 3). "for a
+  proposal with an amount, each route level's role and whether that role's
+  per-request `[spend]` envelope covers the amount
+  (`routing.levels[].role_covers`)" became "… whether that role's
+  per-request envelope for the proposal's capability (its `[org.spend]` entry
+  for the innermost key among the capability, its connector capability and
+  its top-level capability, capped by its total, else its total) covers the
+  amount". Applied.
 
-### What M4, M5 and M6 implement once this is approved
+It also applied these edits to approved sentences of other documents:
+
+- **[Interactive-Login-Requests.md APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved)**
+  (open questions 1 and 15). Applied:
+  - "The registry holds the step capabilities of APR-AREQ4 and the connector
+    capabilities of […], which that document lists, with their tools and
+    trigger operations." became "…, which that document lists or derives
+    from the manifests of the connectors the server serves, with their tools
+    and trigger operations."
+  - The key row "`<capability>` | every operation of that capability" became
+    "every operation of that capability, and of its members when it is a
+    capability set".
+  - Precedence rule 1, "the entry keyed by C, if it sets X;", became "the
+    entry keyed by C, if it sets X, or else the entry of a capability set
+    that contains C, found as Department-SaaS-Connectors.md § Capability sets
+    says;".
+  - "It may also carry `limits` […] and a `cancelWindowSeconds`." gained "An
+    entry keyed by a capability set may also carry `exclude` and `admitted`."
+- **[Interactive-Login-Requests.md APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)**.
+  Applied:
+  - Item 7 (open questions 1 and 15). "the chain for the capability, then its
+    bundle category's, then `default`" became "the chain for the capability,
+    then for each capability set that contains it (its connector capability,
+    then its top-level capability), then its bundle category's, then
+    `default`".
+  - Item 5 (the ruling of 2026-11-28 on an organization cap keyed by a set).
+    "A period cap counts the uses recorded on the entry, across all the
+    workspace's sessions." gained "The period bound (`periodCap`) of an
+    organization cap entry is a counter too: it counts the uses of every
+    operation the cap entry caps, whichever workspace entry decides it,
+    across all the workspace's sessions, and a step that would take it over
+    the bound is outside the cap's limits."
+  - The settlement record. "A use is recorded on that entry (time, request
+    id, amount), which a period cap counts and a cancellation gives back."
+    became "A use is recorded on that entry (time, request id, amount), and
+    on each organization cap entry with a period bound that caps the step,
+    which a period cap counts and a cancellation gives back."
+- **[Organizational-Context.md § Escalation and spend-envelope consumption](Organizational-Context.md#escalation-and-spend-envelope-consumption)**
+  (open questions 3 and 16). "`OrgContext::spend_envelope(person_id)`
+  resolves a person's applicable monthly envelope from the roles they hold
+  (the `[spend]` table is role-keyed), taking the **most permissive** envelope
+  across those roles" became
+  "`OrgContext::spend_envelope(person_id, capability)` resolves a person's
+  applicable envelope for a capability from the roles they hold and their
+  own `spend` (a role's envelope for the capability is its `[spend]` entry
+  for the innermost key among the capability, its connector capability and
+  its top-level capability, capped by its total, else its total, and the
+  person's own `spend` is read the same way), taking the **most
+  permissive** of those envelopes". Applied.
+- **[CLI: `ah extensions connector-gateway`](CLI/proposals.md#ah-extensions-connector-gateway)**
+  (decision B; open questions 13 and 17). "A gateway started without `--session`
+  refuses every write-gated call with a tool error (nothing is held or run),
+  and a launch that would start a connector with write-gated tools without a
+  session is refused." became "The gateway refuses to start without a
+  non-blank `--session`, and a launch that would start any connector without
+  a session obtains one from the daemon, and is refused only when it
+  cannot." The `--session` option's "Without it a write-gated
+  call is refused, not held" became "Required: without it the gateway does
+  not start". Applied.
+
+### What M4, M5 and M6 implement
 
 The generic layer is AQ11 of Agent-Driven Acquisition Gaps: the registry type,
 `resolve_effect`, the policy record, presets, cap, limits, settlement and its
@@ -3300,17 +4180,27 @@ pure parts.
 **Shared, built first in M5.**
 
 - The connector entries of the registry and the `tier` attribute.
+- The capability sets of reads, local calls and writes: deriving the
+  connector and tool capabilities from the Extension store, `operation_capability`, finding a set's entry, and the
+  entry fields `exclude` and `admitted` (§ Capability sets).
+- The shared counter of an organization cap entry's period bound, with
+  AQ11's limits (§ Capability sets).
 - The manifest rules and the migration of all eleven built-in manifests.
 - `select_capability`, and the invariant check.
 - Policy settlement of `write_gated` calls in the proposal store, through
   AQ11's settlement.
 - The answers of `POST /api/v1/proposals`.
 - The gateway's copy of the effective policy, its read holding and `denied`
-  filtering, and its call log.
+  filtering, and its call log with its batched upload.
+- The session that every connector launch and every gateway needs, and the
+  session a launch without one obtains from the daemon (§ Every connector
+  call has a session).
 - Held read-tier reads in the executor with the session credential.
 - Credential withholding.
 - The proposal CLI and artifact rows.
-- Escalation and bundle resolution in `ah-org-context`.
+- Escalation and bundle resolution in `ah-org-context`, with grants to people
+  and spend envelopes per capability, a role's and a person's own (§ Who may
+  decide).
 
 Verification includes:
 
@@ -3323,17 +4213,65 @@ Verification includes:
 - a tightening during a cancel window returns the proposal to a person and
   sends nothing;
 - a connector with no unattended read-tier tool launches with no session
-  credential.
+  credential;
+- with `"ledger.read" = "unattended"` and `ledger.read.quickbooks_accounting`
+  excluded, a Xero read runs alone and a QuickBooks read is held;
+- a connector installed after a family entry was written is not loosened by
+  it until a person admits it, and is tightened by it at once;
+- with `"cms.publish.public" = "unattended"` and
+  `cms.publish.public.cms_social_publisher.webflow_items_publish` excluded
+  from `cms.publish.public.cms_social_publisher`, a WordPress.com
+  publication is settled by the policy and a Webflow one is held;
+- with `"docs.suggest" = "unattended"` and no `docs.suggest.legal` entry, a
+  Google Docs reply under a legal folder is held under `standard`;
+- the period cap of an entry keyed by a set counts the uses of all the
+  members it decides together;
+- an organization cap entry keyed by a set, with a period bound, counts the
+  uses of all its members together, those with workspace entries of their
+  own included, and a step that would go over it is held for a person;
+- while the server has no trusted option values, a Google Docs reply under
+  `standard` with no entries is routed to `legal.approve`, and with only
+  `"docs.suggest.legal" = "unattended"` to `publication.approve`;
+- a person whose own `spend` covers an amount, and whose roles' envelopes do
+  not, may approve it, and a person with neither may not;
+- a launch of any connector without a session id obtains from the daemon a
+  session the server holds with its workspace, and passes it to the
+  gateway, which reads that session's effective policy; with no daemon
+  answering, or a daemon error, it is refused, naming the connector, and
+  starts nothing;
+- a gateway without `--session` is refused, and nothing is forwarded;
+- a workspace policy whose `"cms.draft.create" = "unattended"` entry was
+  written before `admitted` existed still lets each existing draft tool run
+  without a person after the first start, the audit trail records the fill
+  once, and a draft tool added afterwards is not admitted.
 
-**M4 (finance).** The read capabilities of Stripe (`payments.read`), QuickBooks
-and Xero (`ledger.read`) and Mercury/Brex (`treasury.read`) in their manifests.
-The QuickBooks poll, once GW8 exists and open question 8 is answered: a
-`polling` adapter naming a write-gated, idempotent QuickBooks read under
-`ledger.read`'s `trigger` effect. Its test checks that under `unattended` it
-runs with no session and no person through the executor and advances the
-cursor, and under `approval` it holds one proposal per occurrence and coalesces
-misfires. The Mercury/Brex polls, and the Stripe, Intuit and Xero webhooks, also
-wait on GW8.
+**M4 (finance).**
+
+- The read capabilities of Stripe (`payments.read`), QuickBooks and Xero
+  (`ledger.read`) and Mercury/Brex (`treasury.read`) in their manifests.
+- **Spec Changes entry: `quickbooks.purchases.list`** (operator, 2026-11-27
+  (relayed by fm-mgr), open question 8, option (a)). A QuickBooks read that
+  takes a cursor: `updated_since`, an RFC 3339 time, and an optional account
+  filter, a QuickBooks account id. It returns the purchases changed after
+  `updated_since`, with the latest change time among them as the next
+  cursor. Its rule is a `write_gated_tools` rule with
+  `capability = "ledger.read"`, `idempotent = true` and
+  `artifact_dir = "departments/finance/inbox/quickbooks/reads"`, so it runs
+  only through the executor with `qbo-write-oauth`, as the other six
+  QuickBooks reads do. M4 specifies its request and result in § Finance
+  connector handlers.
+- **Spec Changes entry: `quickbooks.invoices.create` takes `total_usd`**
+  (open question 9, option (a)), checked against its lines, and its rule
+  names `amount_field = "$.total_usd"`. `ledger.categorize` is classed
+  `record` in the registry.
+- The QuickBooks poll, once GW8 exists: a `polling` adapter naming
+  `quickbooks.purchases.list`, with `updated_since` from GW8's durable cursor
+  and the account from an option. Its test checks that under `unattended` it
+  runs with no session and no person through the executor and advances the
+  cursor, and under `approval` it holds one proposal per occurrence and
+  coalesces misfires.
+- The Mercury/Brex polls, and the Stripe, Intuit and Xero webhooks, also wait
+  on GW8.
 
 **M5 (marketing, decision P).**
 
@@ -3358,8 +4296,10 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
 - The eight O tools enter the write tier with the capabilities above,
   `gdocs.suggestions.create` only once its request is settled (next item).
   `gdocs.suggestions.create` and `gdocs.comments.reply` (`docs.suggest`,
-  escalated to `docs.suggest.legal` on `$.folder_id` in `legal_folder_ids`) take
-  `folder_id`, and the connector checks the document's parent.
+  escalated to `docs.suggest.legal` on `$.folder_ids` in `legal_folder_ids`)
+  take `folder_ids`, the document's ancestor folders up to its drive's root,
+  and the connector walks the ancestors and refuses a call whose list
+  differs or does not end at a root (open question 6, § The manifest rule).
 - The three legal connectors gain a write-gated mode. A credentialed
   write-gated connector launches only where its credential is brokered
   (decision C as M7d left it). `gdocs.suggestions.create` still has no request
@@ -3368,108 +4308,99 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
   sends" in § Legal and knowledge connector handlers, which specifies the
   other seven tools' requests, results and executor credentials (M6,
   agent-proposed, pending).
-- The reads `docs.read`, `knowledge.read` and `contracts.read`, and the local
-  `contracts.diff`.
+- The reads `docs.read` (under `legal.approve`), `knowledge.read` (under
+  `publication.approve`) and `contracts.read`, and the local
+  `contracts.diff`. `docs.suggest` and `knowledge.write` are under
+  `publication.approve` (open question 2). No `docs.read.legal`.
 - The Notion poll, the Drive intake trigger (it needs a change read tool) and
   the DocuSign and PandaDoc webhooks, once GW8 exists.
 - The connector columns and badges of the WebUI.
 
 ### Open questions for the operator
 
-None is chosen. The operator's answers of 2026-11-24 settled the default
-preset, the contexts, the cancel windows, held proposals after a loosening,
-the per-workspace record, the gateway's freshness, the read-only CLI, which
+The operator's answers of 2026-11-24 settled the default preset, the
+contexts, the cancel windows, held proposals after a loosening, the
+per-workspace record, the gateway's freshness, the read-only CLI, which
 loosening changes need the APR-AREQ6 confirmation, provider-scoped limits, and
 webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
 
-1. **Read granularity.** Options: (a) per data family (11 read capabilities);
-   (b) per connector; (c) per tool. Recommended: (a), for the leak argument
-   above.
-2. **Bundles of `docs.read`, `docs.suggest`, `knowledge.read` and
-   `knowledge.write`.** Proposed: `docs.read` under `legal.approve`, the other
-   three under `publication.approve`. Options: as proposed; all four under
-   `publication.approve`; all four under `legal.approve`. Recommended: as
-   proposed, since an organization that disagrees grants the capability to the
-   role it wants. A `docs.read.legal` refinement on `legal_folder_ids` is not
-   proposed for M6.
-3. **Per-capability envelopes for people.** Options: keep the role envelope of
-   decision R; add per-capability envelopes. Recommended: the role envelope.
-   Unattended calls are bounded by their entry's limits instead.
-4. **The credential of a held or polled read-tier read.** Options: (a) the
-   executor binds the session `[[credentials]]` for a read-tier call and the
-   executor credentials for a write-gated one, amending "never its session
-   `[[credentials]]`"; (b) each connector declares an executor credential with
-   read scopes too. Recommended: (a), which needs no new sealed credential.
-5. **What binds the read policy with a session credential.** Options: (a) the
-   gateway only, labelled `enforcement: "gateway"`; (b) (a) plus withholding
-   the session credential when no read-tier tool of the connector is
-   unattended; (c) withholding per credential, which needs a manifest map of
-   tools to credentials. Recommended: (b).
-6. **Nested legal folders.** The `escalate` condition matches a document's
-   direct parent. Options: the direct parent for M6; an ancestor walk, which
-   needs the list in the connector. Recommended: the direct parent.
-7. **How the server collects the gateway's call log.** Options: (a) when the
-   session ends, with its other records; (b) (a) plus a batched upload at most
-   once a minute while it runs; (c) one record per read sent to the server.
-   APR-AREQ9 rules out (c). Recommended: (b), so a long session's reads are
-   visible before it ends.
-8. **The QuickBooks poll's tool.** No QuickBooks read selects uncategorized
-   transactions or takes a cursor. Options: (a) add a read that takes a cursor, for
-   example `quickbooks.purchases.list` with `updated_since` and an account
-   filter, as a write-gated idempotent `ledger.read`; (b) poll
-   `quickbooks.bills.list` and let the workflow filter, accepting full
-   re-reads; (c) webhook only. Recommended: (a), with its Spec Changes entry in
-   M4.
-9. **The two `spend` capabilities without an amount.** APR-AREQ9 lets a `spend`
-   capability be `unattended` only with a per-step and a period cap, and
-   refuses an amount limit on a capability with no amount. So
-   `billing.invoice.create` (`quickbooks.invoices.create`, whose lines carry
-   `amount_usd` but no total) and `ledger.categorize`
-   (`quickbooks.bills.categorize`, which moves no money) can never be
-   unattended. Options:
-   - (a) give `quickbooks.invoices.create` a `total_usd` that the connector
-     checks against its lines, and its rule `amount_field = "$.total_usd"`;
-     class `ledger.categorize` as `record`, since moving a bill to another account changes
-     only the organization's books;
-   - (b) keep both as they are: neither can be unattended;
-   - (c) class both as `record`.
+**Answered 2026-11-27 and 2026-11-28** (operator, 2026-11-27 (relayed by
+fm-mgr), for 1 to 14; operator, 2026-11-28 (relayed by fm-mgr), for 15 to
+18). The answers settle choices inside this section. The operator approved
+the section as a whole on 2026-11-28, once the four rulings of that day
+(below) were folded in.
 
-   Recommended: (a).
+1. Read granularity: a directive, not an option. Family capabilities are sets
+   of connector capabilities, which are sets of tool capabilities, and the
+   admin can exclude members at each level. § Capability sets.
+2. Bundles: as proposed. `docs.read` under `legal.approve`; `docs.suggest`,
+   `knowledge.read` and `knowledge.write` under `publication.approve`; no
+   `docs.read.legal` in M6. § The connector entries of the registry,
+   "Bundles".
+3. Envelopes for people: one per capability with an amount, under the role's
+   total. § Who may decide, "Spend envelopes".
+4. The credential of a held or polled read: (a), the session `[[credentials]]`
+   for a read-tier call. § What each effect does; § Triggers.
+5. What binds the read policy: (b), the gateway, plus withholding the session
+   credential when no read-tier tool is `unattended`. § What each effect
+   does, "Credential withholding".
+6. Nested legal folders: an ancestor walk. § The manifest rule, item 2;
+   § Legal and knowledge connector handlers, `gdocs.comments.reply`.
+7. Collecting the call log: (b), at session end plus a batched upload at most
+   once a minute. § What each effect does, "Where a read run inside the
+   session is recorded".
+8. The QuickBooks poll's tool: (a), `quickbooks.purchases.list`, a
+   write-gated, idempotent `ledger.read` with a cursor, in M4. § What M4, M5
+   and M6 implement.
+9. Spend capabilities without an amount: (a), `total_usd` on
+   `quickbooks.invoices.create`, and `ledger.categorize` classed `record`.
+   § The connector entries of the registry, "Write capabilities".
+10. Xero drafts: `draft`. § The connector entries of the registry.
+11. Read capability names: `ledger.read` and `cms.read` confirmed, as family
+    names. § The connector entries of the registry.
+12. Grants to people: yes, in addition to roles. § Who may decide, "Grants to
+    people".
+13. A gateway without a session: a defect. § Every connector call has a
+    session.
+14. The bundle of an escalated held call: (c), the strictest candidate's.
+    On a tie, the condition's: the first `escalate` capability among the
+    tied candidates, and the rule's own only when none is among them
+    (operator, 2026-11-28 (relayed by fm-mgr), option (ii)). § The manifest
+    rule, "The bundle such a call routes to".
+15. Capability sets for writes: (b), every write capability gets connector
+    and tool levels, with the same exclusions and admissions; operator,
+    2026-11-28 (relayed by fm-mgr). § Capability sets.
+16. An envelope for a person: (b), a `[[org.people]]` entry may carry
+    `spend`, and the person's envelope is the most permissive of their roles'
+    and their own; operator, 2026-11-28 (relayed by fm-mgr). § Who may
+    decide, "Grants to people".
+17. A plain launch outside the daemon: (a), it obtains a session from the
+    daemon, and is refused only when no daemon answers or the daemon
+    registers none. The daemon registers a full server session in the
+    launch's workspace (operator, 2026-11-28 (relayed by fm-mgr), option
+    (i)). § Every connector call has a session.
 
-10. **Xero drafts.** `xero.bills.create_draft` and
-    `xero.credit_notes.create_draft` are `draft`, so they are `unattended` from
-    `unattended-drafts` on. Options: `draft`; `spend`, which makes them
-    unattended only under `unattended-all` or an exact entry, with caps.
-    Recommended: `draft`, since a DRAFT bill commits nothing until it is
-    approved in Xero.
-11. **The read capability names.** `ledger.read` (QuickBooks and Xero) and
-    `cms.read` (WordPress.com and Webflow), like the other read names, are
-    proposed here. Confirm them, or ask for others.
-12. **Grants to people.** Capabilities and bundles are granted to roles only.
-    Should `[[org.people]]` also take `grants`? Recommended: no.
-13. **A gateway without a session id and read-tier tools.** Such a gateway
-    has no copy of a session's effective policy, so it cannot tell whether a
-    read is `unattended`. Today it forwards every read-tier call, and slice 3
-    keeps that, recording each read with no session and no policy revision.
-    Options:
-    - (a) keep today's behaviour: read-tier tools run without a session;
-    - (b) refuse every connector with a read-tier tool when there is no
-      session, at launch and in the gateway, as a connector with write-gated
-      tools is refused today;
-    - (c) refuse only when the deployment's default preset would not run its
-      read-tier tools `unattended`.
-14. **The bundle an escalated call routes to while the server has no
-    trusted option values.** The server cannot tell whether an `escalate`
-    condition matches, so it does not select a capability, and nothing
-    settles which capability's chain and bundle the held call routes to. A
-    `docs.suggest.legal` call still goes to `publication.approve`, the
-    bundle of the rule's own `docs.suggest`, not to `legal.approve`.
-    Options:
-    - (a) route to the bundle of the rule's own capability, as today;
-    - (b) route to the bundle of every candidate capability, so a person of
-      each must approve;
-    - (c) route to the bundle of the candidate whose effect is strictest,
-      the rule's own when they are equally strict.
+18. Set entries written before `admitted` existed: (a), the upgrade fills
+    each one's `admitted` with its set's current members; operator,
+    2026-11-28 (relayed by fm-mgr). § Capability sets, "Entries written
+    before `admitted` existed".
+
+**Rulings of 2026-11-28** (operator, 2026-11-28 (relayed by fm-mgr)). The
+operator approved the section once these were folded in:
+
+- (a) An excluded member: (i), as written. It takes its own entry, otherwise
+  the shorthands, `*`, the preset and `approval`, and may end up looser than
+  the set it was excluded from. § Capability sets, "How a set's entry
+  applies".
+- (b) The tie of question 14: (ii), the condition's capability.
+  § The manifest rule, "The bundle such a call routes to".
+- (c) An organization cap keyed by a set: (ii), one counter of its period
+  bound over every member. § Capability sets, "How this composes with the
+  generic layer".
+- (d) Question 17's session: (i), the daemon registers a full server session
+  with a workspace. § Every connector call has a session.
+
+**Open.** None.
 
 ### Inconsistencies found in the existing specs and manifests
 
@@ -3487,8 +4418,8 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
    entry is the session's, which decision L says the verifier must never be.
 5. **The catalog names reads no tool provides**: QuickBooks "uncategorized
    bank feed items", Xero "bank rule match proposals" and "tax summary
-   reports". There is also no read that takes a cursor for the QuickBooks, Salesforce
-   CDC and Drive triggers.
+   reports". There is also no read that takes a cursor for the Salesforce CDC
+   and Drive triggers. M4 adds one for QuickBooks (open question 8).
 6. **The engagement poll's `+2h`, `+24h`, `+7d`** are offsets from a
    publication, which decision N's recurrence does not express.
 7. **The example manifest** (§ Extension Manifest Schema) declares a Stripe
@@ -3497,8 +4428,8 @@ webhooks under `approve-all` (APR-AREQ8 holds their dispatch).
 8. **Two session credentials can write:** `sf-oauth` (`api`), filed, and
    HubSpot's `content`, not yet checked.
 9. **The catalog's legal column** still reads "`legal.approve` /
-   `publication.approve`" for every write. That is expected until O is
-   approved, and the M6 change replaces it.
+   `publication.approve`" for every write. It stays until the M6 change
+   replaces it.
 
 ## Catalog of Built-In Department SaaS Connectors
 
@@ -3549,11 +4480,11 @@ read-only tool to name, as for QuickBooks.
 | `notion-knowledge`        | Notion Workspaces & Databases  | `bearer_token` / `oauth_subscription`   | Read pages, query structured databases (vendor registries, compliance checklists, product roadmaps), mirror to workspace Markdown | Propose page updates or database row mutations synchronized from committed workspace specs             | Notion database `last_edited_time` cursor poll into `departments/ops/`                                       |
 | `docusign-pandadoc-legal` | DocuSign eSignature & PandaDoc | `oauth_subscription` / `api_key`        | List envelopes/documents, download counterparty MSAs/DPAs/NDAs into `departments/legal/msas/`, extract clause deviations          | Create draft envelope from approved template, send redlined counterparty response or signature request | `X-DocuSign-Signature-1` / PandaDoc HMAC webhook: `envelope-sent`, `envelope-completed`, `envelope-declined` |
 
-The write-gated columns name each group's approval category. The proposed
+The write-gated columns name each group's approval category. The
 capability for every write tool, including the ones that wait on decisions P
 and O, is in the table of
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
-(approval pending). The legal group's write tools are specified in
+(approved 2026-11-28 by operator (relayed by fm-mgr)). The legal group's write tools are specified in
 § Legal and knowledge connector handlers, "Write tools" (M6,
 agent-proposed, pending); `gdocs.suggestions.create` waits there on an
 operator question.
@@ -3774,8 +4705,13 @@ wording agent-proposed, pending human approval):
   per-request ceiling with no cumulative ledger, so there is no remaining
   balance to show. A proposal card shows what the `Proposal` contract
   carries about it: for a proposal with an amount, each route level's role
-  and whether that role's per-request `[spend]` envelope covers the amount
-  (`routing.levels[].role_covers`), beside the people who cover it
+  and whether that role's per-request envelope for the proposal's
+  capability (its `[org.spend]` entry for the innermost key among the
+  capability, its connector capability and its top-level capability, capped
+  by its total, else its total) covers the amount
+  (`routing.levels[].role_covers`; amended 2026-11-28 by the capability
+  model, approved by operator (relayed by fm-mgr)), beside the people who
+  cover it
   (`covering`); for a proposal with no amount, that no spend envelope
   applies; for an `unrestricted` route (a workspace with no `[org]`), that no
   envelopes are configured. The contract carries whether an envelope covers

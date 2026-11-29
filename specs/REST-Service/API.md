@@ -3498,8 +3498,9 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   SQLite and PostgreSQL alike), never the workspace file, which the requesting
   agent can edit. A proposal the server cannot record is not held (`500`), and
   its artifact is removed.
-- ☐ **Capabilities (proposed, approval pending, 2026-11-16; revised
-  2026-11-24 to APR-AREQ7 to APR-AREQ11 of Interactive-Login-Requests.md).** A
+- **Capabilities (approved 2026-11-28 by operator (relayed by fm-mgr);
+  2026-11-16, revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
+  Interactive-Login-Requests.md; mostly not built).** A
   held call needs one capability, which the server selects from the rule in its
   own Extension store and the trusted option values (a `capability` in the
   request is ignored). The server resolves the call's effect for its capability
@@ -3526,7 +3527,26 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `policy:<policy id>@<revision>` (`policy:default@<revision>` when the
   workspace has no policy record). An approved call an earlier attempt may
   have sent stays `ambiguous`, its `reason` naming the capability, and is
-  never sent again. Rejecting is never checked. See
+  never sent again. Rejecting is never checked. Revised 2026-11-27 to the
+  operator's answers of that day (relayed by fm-mgr), not built: a read's
+  capability is its tool capability, a member of a connector and a family
+  capability; `GET /api/v1/capabilities` gives each connector entry its
+  `level` (`top`, `connector` or `tool`), `member_of` and `members`; a
+  workspace policy entry keyed by a capability set (a top-level or connector
+  capability) takes `exclude` and `admitted`; a held call
+  whose `escalate` conditions the server cannot evaluate routes to the bundle
+  of its strictest candidate, recorded in `capability_selection.candidates`
+  (on a tie, the first `escalate` capability among the tied candidates, and
+  the rule's own only when none is: operator, 2026-11-28 (relayed by
+  fm-mgr));
+  a held read-tier call runs with the connector's session credentials; and
+  `POST /api/v1/sessions/{id}/connector-calls` takes the gateway's call-log
+  records, at most once a minute, from the session's agent credential.
+  Revised 2026-11-28 to the operator's answers of that day (relayed by
+  fm-mgr), not built: every connector call's capability is a tool
+  capability, a write's included, so a write-gated proposal's `capability`
+  is the tool capability, for its tool, of the capability its rule selects,
+  and `capability_selection.candidates` lists tool capabilities. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)
