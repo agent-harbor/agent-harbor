@@ -1286,6 +1286,10 @@ mod tests {
             hosts_file: Some("127.0.0.1 example.org\n".into()),
             syscall_filter: Some(program.clone()),
             protected_config: protected_config.clone(),
+            state_roots: vec![
+                PathBuf::from("/home/u/.local/state/agent-harbor"),
+                PathBuf::from("/ah"),
+            ],
         };
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/not-utf8-\xff"));
         let payload = SetupPayload::new(
@@ -1320,6 +1324,13 @@ mod tests {
             Some("127.0.0.1 example.org\n")
         );
         assert_eq!(decoded.prepared.protected_config, protected_config);
+        assert_eq!(
+            decoded.prepared.state_roots,
+            [
+                PathBuf::from("/home/u/.local/state/agent-harbor"),
+                PathBuf::from("/ah")
+            ]
+        );
         let decoded_program = decoded.prepared.syscall_filter.expect("filter");
         let fields = |p: &[libc::sock_filter]| {
             p.iter().map(|i| (i.code, i.jt, i.jf, i.k)).collect::<Vec<_>>()

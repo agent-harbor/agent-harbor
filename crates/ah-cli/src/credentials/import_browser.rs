@@ -362,6 +362,9 @@ async fn import_one(
     account.credential_kind = Some(CredentialKind::BrowserSession);
     registry.add_account(account.clone()).await?;
     registry.save().await?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the imported account.
+    crate::credentials::vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
 
     // The registry key file holds only a non-secret reference to the managed
     // profile and its provenance. The session cookies live in the profile's

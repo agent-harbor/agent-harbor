@@ -45,6 +45,9 @@ ah-rest-api-contract = { workspace = true }
 # Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
 # (companion fields, dashboard URLs) are the single source of what a key needs.
 ah-subscriptions = { workspace = true }
+# Finishing or rolling back an interrupted vault passphrase change before a
+# passphrase-encrypted file is read (`passphrase_change`, CRED-AREQ12).
+ah-vault = { workspace = true }
 ah-vault-crypto = { workspace = true }
 
 # Error handling
@@ -161,4 +164,11 @@ required-features = ["test-support"]
 # `cargo run -p ah-credentials --features test-support --example ull_backtest`.
 [[example]]
 name = "ull_backtest"
+required-features = ["test-support"]
+
+# The window meter's weight per token kind, fitted from the recorded series
+# (milestone M6c, Credentials-Management.md § Plan cost, "Mix rescale"):
+# `cargo run -p ah-credentials --features test-support --example meter_weights -- <fixture>`.
+[[example]]
+name = "meter_weights"
 required-features = ["test-support"]

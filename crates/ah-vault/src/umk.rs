@@ -224,6 +224,54 @@ impl WrappedVault {
         Ok((wrapped, unlocked))
     }
 
+    /// Re-wrap the UMK under a new passphrase (`ah credentials passphrase
+    /// change`, CRED-AREQ12, `specs/Credential-Automation.md` § Changing the
+    /// passphrase).
+    ///
+    /// The UMK is unwrapped with `current` (a wrong passphrase yields
+    /// [`VaultError::Crypto`]) and checked against the identity public keys,
+    /// then wrapped under the Root Unlock Key of `new` with a **fresh**
+    /// Argon2id salt. The Secret Key, the cost parameters, the UMK itself and
+    /// the UMK-wrapped identity keys are kept, so nothing sealed under the UMK
+    /// changes. Returns the new wrapping together with the Root Unlock Keys of
+    /// the current and the new passphrase, which wrap this device's keypair
+    /// at rest as well ([`crate::ThisDevice::with_new_root_unlock_key`]).
+    pub fn with_new_passphrase(
+        &self,
+        current: &str,
+        new: &str,
+    ) -> Result<(Self, SymmetricKey, SymmetricKey)> {
+        if self.version != WRAPPED_VAULT_VERSION {
+            return Err(VaultError::Malformed("unsupported wrapped-vault version"));
+        }
+        let current_ruk = derive_root_unlock_key(current.as_bytes(), &self.secret_key, &self.kdf)?;
+        let umk = unwrap_dek(&current_ruk, &self.wrapped_umk)?;
+        // The identity keys must regenerate the published public keys: a
+        // wrapping that opens but does not belong to this identity is not
+        // re-wrapped.
+        self.unlock_with_umk(umk.clone())?;
+
+        let mut salt = vec![0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let kdf = Argon2Params {
+            salt,
+            ..self.kdf.clone()
+        };
+        let new_ruk = derive_root_unlock_key(new.as_bytes(), &self.secret_key, &kdf)?;
+        let wrapped_umk = wrap_dek(&new_ruk, &umk)?;
+        let rewrapped = WrappedVault {
+            version: self.version,
+            kdf,
+            secret_key: self.secret_key.clone(),
+            wrapped_umk,
+            wrapped_x25519_secret: self.wrapped_x25519_secret.clone(),
+            wrapped_ed25519_seed: self.wrapped_ed25519_seed.clone(),
+            x25519_public: self.x25519_public,
+            ed25519_public: self.ed25519_public,
+        };
+        Ok((rewrapped, current_ruk, new_ruk))
+    }
+
     /// The X25519 identity public key, for wrapping keys to this user.
     pub fn x25519_public(&self) -> RecipientPublicKey {
         RecipientPublicKey::from_bytes(self.x25519_public)

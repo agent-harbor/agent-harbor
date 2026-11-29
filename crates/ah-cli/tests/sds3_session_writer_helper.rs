@@ -196,8 +196,12 @@ fn history(agent: &AgentType, content: &SessionFileContent) -> Vec<Vec<Vec<Value
 /// fresh one per call in the writers, in-process as well) replaced, so two
 /// reports of the same error compare equal.
 fn without_temp_names(message: &str) -> String {
+    // Both `/` and `\`: the two tempdirs this test compares are real
+    // `tempfile::tempdir()` paths, which use `\` on Windows, so splitting on
+    // `/` alone left the whole path as one segment there and never matched
+    // `.tmp*`.
     message
-        .split('/')
+        .split(['/', '\\'])
         .map(|segment| {
             if segment.starts_with(".tmp") {
                 ".tmp*"

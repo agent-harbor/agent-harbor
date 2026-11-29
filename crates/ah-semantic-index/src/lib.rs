@@ -6,6 +6,7 @@
 //! This crate provides the [`SemanticIndex`] trait and a default SQLite+FTS5
 //! backend. See `specs/Semantic-Index.md` for the full specification.
 
+pub mod chunking;
 pub mod docset_ingester;
 pub mod embedding;
 pub mod evaluation;
@@ -14,10 +15,11 @@ mod onnx_runtime;
 pub mod scanner;
 mod sqlite_backend;
 
+pub use chunking::{ChunkConfig, Section};
 pub use embedding::EmbeddingProvider;
 #[cfg(feature = "fastembed")]
 pub use embedding::FastEmbedProvider;
-pub use sqlite_backend::SqliteSemanticIndex;
+pub use sqlite_backend::{SCHEMA_VERSION, SqliteSemanticIndex};
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -61,6 +63,23 @@ pub struct RankedResult {
     pub snippet: String,
     /// How this result was matched.
     pub match_type: MatchType,
+    /// The section of the document the result is in (SI-AREQ3), so that
+    /// `source_path#anchor` opens it. `None` for the text before a
+    /// document's first heading, and for a result that is not from the index
+    /// (absent from the JSON then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<Section>,
+}
+
+impl RankedResult {
+    /// Where the result is, as a link target relative to the repository root:
+    /// `source_path#anchor` for a section, else the path alone.
+    pub fn location(&self) -> String {
+        match &self.section {
+            Some(section) => format!("{}#{}", self.document.source_path, section.anchor),
+            None => self.document.source_path.clone(),
+        }
+    }
 }
 
 /// How a search result was matched.

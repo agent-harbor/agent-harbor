@@ -11,17 +11,17 @@
 //! the baseline the spec records ([`Baseline`]); a vector or hybrid
 //! configuration must not fall below it on any class.
 //!
-//! Scoring is by document until the index returns chunks (SIE2): a [`Hit`]
-//! without a section matches a target on its path alone, and a hit that names a
-//! section must also name the target's. That keeps the evaluation set, which
-//! already records sections, valid unchanged when chunking lands.
+//! A [`Hit`] from the index names the heading path of its chunk, and answers a
+//! target when the target's section is on that path: a hit in a subsection is
+//! inside the section. A hit before the first heading answers no section. A
+//! retriever that ranks whole documents (no heading path) answers a target on
+//! its path alone.
 //!
-//! The corpus is what `ah search reindex` indexes ([`load_corpus`]) minus the
-//! `specs/Public/` mirror, which exposes every spec a second time (SI-AREQ4;
-//! SIE2 makes the scanner itself list a document once). Without that
-//! exclusion, mirror copies would fill the top results and the report would
-//! measure that defect instead of the ranking.
+//! The corpus is what `ah search reindex` indexes ([`load_corpus`]); the
+//! scanner lists a document once although the `specs/Public` link exposes it
+//! a second time (SI-AREQ4).
 
+use crate::chunking::{Markup, headings, section_text};
 use crate::scanner::{ScannedDocument, ScannerConfig, scan_documents};
 use crate::{Result, SearchMode, SemanticIndex, SemanticIndexError, SqliteSemanticIndex};
 use serde::{Deserialize, Serialize};
@@ -147,7 +147,8 @@ impl EvalSet {
                     continue;
                 }
             };
-            let Some(section) = section_text(&content, &q.target.section) else {
+            let markup = Markup::of_path(&q.target.path);
+            let Some(section) = section_text(markup, &content, &q.target.section) else {
                 problems.push(format!(
                     "{}: {} has no heading {:?}",
                     q.id, q.target.path, q.target.section
@@ -171,59 +172,23 @@ impl EvalSet {
     }
 }
 
-/// The text of the section of a Markdown document whose heading is `heading`,
-/// from the heading line up to the next heading of the same or a higher level
-/// (so subsections belong to their section). `#` lines inside code fences are
-/// not headings. `None` when the document has no such heading.
-pub fn section_text<'a>(markdown: &'a str, heading: &str) -> Option<&'a str> {
-    let mut in_fence = false;
-    let mut start: Option<(usize, usize)> = None; // (byte offset, level)
-    let mut offset = 0;
-    for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        } else if !in_fence {
-            if let Some((level, text)) = heading_of(line) {
-                match start {
-                    Some((from, started_level)) if level <= started_level => {
-                        return Some(&markdown[from..offset]);
-                    }
-                    None if text == heading => start = Some((offset, level)),
-                    _ => {}
-                }
-            }
-        }
-        offset += line.len();
-    }
-    start.map(|(from, _)| &markdown[from..])
-}
-
-/// `(level, text)` of an ATX heading line (`## Text`), else `None`.
-fn heading_of(line: &str) -> Option<(usize, &str)> {
-    let line = line.trim_end();
-    let level = line.bytes().take_while(|b| *b == b'#').count();
-    if level == 0 || level > 6 {
-        return None;
-    }
-    let text = line[level..].strip_prefix(' ')?;
-    Some((level, text.trim()))
-}
-
 /// One retrieved place in a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     /// Path of the document relative to the repository root.
     pub path: String,
-    /// Heading text of the section, once the index returns chunks (SIE2).
-    pub section: Option<String>,
+    /// Headings from the top of the document down to the hit's section;
+    /// empty before the first heading. `None` for a retriever that ranks
+    /// whole documents.
+    pub heading_path: Option<Vec<String>>,
 }
 
 impl Hit {
-    /// Whether this hit is the place `target` names (see the module comment
-    /// for how a missing section is treated).
+    /// Whether this hit is in the place `target` names (see the module
+    /// comment).
     pub fn matches(&self, target: &EvalTarget) -> bool {
-        self.path == target.path && self.section.as_deref().is_none_or(|s| s == target.section)
+        self.path == target.path
+            && self.heading_path.as_ref().is_none_or(|p| p.contains(&target.section))
     }
 }
 
@@ -272,7 +237,7 @@ impl<I: SemanticIndex> Retriever for IndexRetriever<'_, I> {
         for result in self.index.query(query, &options).await? {
             let hit = Hit {
                 path: result.document.source_path,
-                section: None,
+                heading_path: Some(result.section.map(|s| s.heading_path).unwrap_or_default()),
             };
             if !hits.contains(&hit) {
                 hits.push(hit);
@@ -377,18 +342,9 @@ pub async fn evaluate<R: Retriever>(set: &EvalSet, retriever: &R) -> Result<Repo
     Ok(Report { outcomes })
 }
 
-/// Whether a document of the corpus is a second copy of another one, reached
-/// through the `specs/Public` link that points back at `specs/`.
-pub fn is_mirror_copy(path: &str) -> bool {
-    path.replace('\\', "/").starts_with("specs/Public/")
-}
-
 /// The documents `ah search reindex` indexes under `root`, each once.
 pub fn load_corpus(root: &Path) -> Vec<ScannedDocument> {
     scan_documents(&ScannerConfig::new(root))
-        .into_iter()
-        .filter(|d| !is_mirror_copy(&d.meta.source_path))
-        .collect()
 }
 
 /// A keyword-only index of the corpus under `root`, stored at `db_path`.
@@ -423,17 +379,18 @@ impl Baseline {
     /// The heading, a class row or the margin is missing or malformed.
     pub fn from_spec(spec: &str) -> Result<Self> {
         let bad = |what: &str| SemanticIndexError::Other(format!("baseline in the spec: {what}"));
-        let mut lines = spec.lines();
-        lines
-            .by_ref()
-            .find(|l| heading_of(l).is_some_and(|(_, t)| t == BASELINE_HEADING))
+        // The body of the baseline section: after its heading line, up to the
+        // next heading of any level.
+        let all = headings(Markup::Markdown, spec);
+        let at = all
+            .iter()
+            .position(|h| h.text == BASELINE_HEADING)
             .ok_or_else(|| bad("heading not found"))?;
+        let end = all.get(at + 1).map_or(spec.len(), |h| h.start);
+        let body = &spec[all[at].start..end];
         let mut classes = BTreeMap::new();
         let mut margin = None;
-        for line in lines {
-            if heading_of(line).is_some() {
-                break; // the next section
-            }
+        for line in body.lines().skip(1) {
             if let Some(rest) = line.strip_prefix(MARGIN_PREFIX) {
                 margin = Some(
                     rest.trim()
@@ -502,11 +459,11 @@ mod tests {
             Ok(vec![
                 Hit {
                     path: "other.md".into(),
-                    section: None,
+                    heading_path: None,
                 },
                 Hit {
                     path: q.target.path.clone(),
-                    section: None,
+                    heading_path: None,
                 },
             ])
         }
@@ -579,34 +536,27 @@ mod tests {
     }
 
     #[test]
-    fn hit_matching_requires_the_section_only_when_the_hit_names_one() {
+    fn a_hit_answers_its_section_and_the_sections_above_it() {
         let target = EvalTarget {
             path: "p.md".into(),
             section: "S".into(),
         };
-        let hit = |path: &str, section: Option<&str>| Hit {
+        let hit = |path: &str, headings: Option<&[&str]>| Hit {
             path: path.into(),
-            section: section.map(Into::into),
+            heading_path: headings.map(|h| h.iter().map(|s| s.to_string()).collect()),
         };
-        assert!(hit("p.md", None).matches(&target));
-        assert!(hit("p.md", Some("S")).matches(&target));
-        assert!(!hit("p.md", Some("T")).matches(&target));
-        assert!(!hit("q.md", None).matches(&target));
-    }
-
-    #[test]
-    fn section_text_runs_to_the_next_heading_of_the_same_or_higher_level() {
-        let md = "# T\n## A\nbody a\n### A1\nsub\n```\n## not a heading\n```\n## B\nbody b\n";
-        let a = section_text(md, "A").unwrap();
-        assert!(a.contains("body a") && a.contains("sub") && a.contains("not a heading"));
-        assert!(!a.contains("body b"));
-        assert_eq!(
-            section_text(md, "A1").unwrap(),
-            "### A1\nsub\n```\n## not a heading\n```\n"
+        assert!(hit("p.md", None).matches(&target), "a whole-document hit");
+        assert!(hit("p.md", Some(&["Top", "S"])).matches(&target));
+        assert!(
+            hit("p.md", Some(&["Top", "S", "Sub"])).matches(&target),
+            "a subsection of S"
         );
-        assert!(section_text(md, "B").unwrap().ends_with("body b\n"));
-        assert!(section_text(md, "missing").is_none());
-        assert!(section_text(md, "not a heading").is_none());
+        assert!(!hit("p.md", Some(&["Top", "T"])).matches(&target));
+        assert!(
+            !hit("p.md", Some(&[])).matches(&target),
+            "the text before the first heading"
+        );
+        assert!(!hit("q.md", None).matches(&target));
     }
 
     #[test]
@@ -647,14 +597,6 @@ mod tests {
         assert!(problems.contains("used twice"), "{problems}");
         assert!(problems.contains("blank"), "{problems}");
         assert!(problems.contains("no heading"), "{problems}");
-    }
-
-    #[test]
-    fn mirror_copies_are_recognised_but_a_file_named_public_is_not() {
-        assert!(is_mirror_copy("specs/Public/Intents.md"));
-        assert!(is_mirror_copy("specs\\Public\\Public\\Intents.md"));
-        assert!(!is_mirror_copy("specs/Public-Telemetry-Badges.md"));
-        assert!(!is_mirror_copy("specs/Intents.md"));
     }
 
     #[test]
