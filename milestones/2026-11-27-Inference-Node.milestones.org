@@ -297,3 +297,35 @@
     - The node's engines build from reprobuild recipes with the same store
       paths the image uses; the ReproOS profile boots in the mock tier and
       serves the =cpu= variant.
+
+** IN11: Prefix caching matches the hosted providers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN7
+   :complexity: large
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] vLLM and SGLang packaged with uv2nix as =llm= engines behind the
+          node, with a 4-bit safetensors build of the fleet's Qwen3.6 pinned
+          in the catalog, tensor-parallel on both cards; llama.cpp stays the
+          fallback (IN-AREQ12, operator 2026-11-29, Q26 (b)).
+    - [ ] The licence check for the engine's CUDA kernels, brought to the
+          operator as for Q24, before any image with it is pushed publicly.
+    - [ ] A measurement window on gpu-server-001 under the gpu1 lock: both
+          engines against IN-AREQ12's benchmark; the choice and its reasons
+          recorded in Inference-Node.md.
+    - [ ] Tiered offload (GPU, host RAM, NVMe) within configurable budgets
+          (32 GiB RAM and 200 GiB disk proposed per node).
+    - [ ] Tenant namespaces derived by the node or proxy from the
+          authenticated identity, a private-inference mode with a namespace
+          per request, and explicit cache handles with a TTL.
+    - [ ] Cached-token usage in the OpenAI and Anthropic fields, through
+          =llm-api-proxy=.
+
+*** Verification
+    - IN-AREQ12's benchmark: a fan-out of forks from one prefix, an
+      evict-and-reload cycle through RAM and disk against the recompute
+      baseline, and the isolation test (a second tenant sees zero cached
+      tokens and no time-to-first-token gap).

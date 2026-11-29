@@ -232,6 +232,34 @@ Every use of the image is a one-line `docker run`, documented with the GPU flags
 
 **Observed by.** A hub integration test in which a node enrolls and its capabilities appear in the hub's device listing.
 
+### IN-AREQ12: Prefix caching matches the hosted providers `[status:approved]`
+
+Approved by Zahary Karadjov, 2026-11-29 (inference-node question 10, Q25).
+
+**Outcome.**
+
+- **Automatic reuse:** a request whose prompt starts with a prefix the node has processed recently, for the same tenant, reuses that prefix instead of recomputing it. The time to first token for the cached part is at most a tenth of recomputing it.
+- **Cheap forks:** many sessions may branch from one prefix at once.
+- **Tiers:** a prefix evicted from the GPU moves to host RAM, then to disk, within configured budgets. A later match reloads it whenever reloading is faster than recomputing.
+- **API:**
+  - automatic caching, like OpenAI's;
+  - explicit caching with a TTL, like Anthropic's `cache_control` breakpoints and Gemini's `cachedContents`: a handle a client can fork from;
+  - usage reports cached-read and cache-write tokens in each API's own fields (`prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`).
+- **Isolation:**
+  - every cache entry belongs to one namespace, which the node or proxy derives from the authenticated tenant, never from the request;
+  - no hit, cached-token count or timing difference crosses namespaces;
+  - a private-inference mode gives each request its own namespace.
+
+**Why.** The operator: "Our inference node needs to be able to offer similar caching to the production-grade providers" (2026-11-29). Agents fork sessions from long shared prefixes all the time, and AgentHarborOS's private inference must not leak through the cache.
+
+**Observed by.** A benchmark of three things, against the recompute baseline:
+
+- a fan-out of forks from one prefix;
+- an evict-and-reload cycle through RAM and disk;
+- an isolation test: a second tenant sees zero cached tokens and no time-to-first-token gap on the first tenant's prefix.
+
+**Engine (operator, 2026-11-29, Q26 (b)).** Block sharing and tiered offload need a paged-KV engine, so vLLM or SGLang joins llama.cpp as an `llm` engine, and llama.cpp stays as the fallback. The engine is chosen by measurement against this requirement on gpu-server-001, running a 4-bit safetensors build of the fleet's model tensor-parallel on both cards. The fleet's model is a hybrid: 10 of its 40 layers use full attention, and 30 use linear attention with a fixed recurrent state that can't be cut back. So a cached prefix also needs a snapshot of that state at its end, and both engines still mark hybrid prefix caching experimental. The engine's CUDA kernels need a licence check, as the voice engines' wheels did.
+
 ## External inference stacks
 
 Agent Harbor pairs with an inference stack it does not ship by URL, per capability. No stack-wide backend trait exists. The extension points are the per-capability registries Agent Harbor already has:
