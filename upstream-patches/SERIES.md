@@ -49,11 +49,13 @@ Patches 1 and 2 are each standalone on the base but conflict with each other
 in `server-slot-sched.{h,cpp}`. The fork branch the node will carry applies 2,
 then 1 with the resolution that makes the disk tier honour namespaces; it is
 described in `llama.cpp-cache-disk/NOTES.md`, and whichever PR merges second
-upstream must carry it.
+upstream must carry it. Patch 3 applies on top without a conflict but would
+share cells across namespaces; the series adds the namespace check described in
+`llama.cpp-cache-share-slots/NOTES.md`.
 
-| Order | Bundle                       | Adds                                                               | Depends on | Standalone |
-| ----- | ---------------------------- | ------------------------------------------------------------------ | ---------- | ---------- |
-| 1     | `llama.cpp-cache-namespace/` | `cache_namespace`: cached prompts reused only within one namespace | nothing    | yes        |
-| 2     | `llama.cpp-cache-disk/`      | `--cache-disk`: prompt cache states evicted from RAM kept on disk  | nothing    | yes        |
-| 3     | (planned)                    | cross-slot prefix sharing with `seq_cp` in a unified KV cache      | 1          | —          |
-| 4     | (planned)                    | hybrid models: sharing from context checkpoints                    | 3          | —          |
+| Order | Bundle                         | Adds                                                                       | Depends on | Standalone |
+| ----- | ------------------------------ | -------------------------------------------------------------------------- | ---------- | ---------- |
+| 1     | `llama.cpp-cache-namespace/`   | `cache_namespace`: cached prompts reused only within one namespace         | nothing    | yes        |
+| 2     | `llama.cpp-cache-disk/`        | `--cache-disk`: prompt cache states evicted from RAM kept on disk          | nothing    | yes        |
+| 3     | `llama.cpp-cache-share-slots/` | `--cache-share-slots`: a slot starts from another slot's prefix (`seq_cp`) | nothing    | yes        |
+| 4     | (planned)                      | hybrid models: sharing from context checkpoints                            | 3          | —          |
