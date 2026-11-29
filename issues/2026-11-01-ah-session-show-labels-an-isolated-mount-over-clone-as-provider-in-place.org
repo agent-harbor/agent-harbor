@@ -117,6 +117,46 @@
      in-place one.
   4. Add the spec clause to =specs/CLI/session.md= per Expected.
 
+* Progress (2026-11-29)
+
+  Two of the launch paths now record their workspace; the issue stays open for the rest.
+
+  - ACP launches with a task-manager socket record it at workspace-prep time
+    (=RunSessions::record_workspace=, called from
+    =AgentStartArgs::run_acp_with_socket_forwarding=): the resolved provider, the
+    prepared path as =mountPath=, and the bound clone. The CLI renders it with
+    =format_session_detail= (an =Isolated:= line; an =unrecorded= provider
+    reads distinctly).
+  - **Direct launches whose workspace is a ZFS or Btrfs clone bound over the
+    source path** (=ah claude --working-copy cow-overlay --fs-snapshots zfs=, and
+    any launch whose prepared workspace is such a clone; the test covers a
+    foreground recorded launch, and a detached one takes the same path) now
+    record it too, before the agent starts (=AgentStartArgs::record_bound_launch_workspace=,
+    called from =settle_launch_workspace=). The record holds the resolved
+    provider, the resolved working-copy mode (=workingCopy=), the source path as
+    =mountPath= (where the agent sees its files), and the clone's own path and
+    dataset as =boundClone=. Only a row registered for this launch is written:
+    the recording launcher's, a detached launch's or an adopted one, never an
+    inherited =AH_SESSION_ID=. =ah session show= then prints
+    =(provider: zfs)= and the =Isolated:= line, and =ah session run= enters the
+    same path-preserving view (TUI Workspace Tools M2, operator's decisions of
+    2026-11-29). The REST server's automatic per-event snapshots skip such a
+    session (=auto_snapshot::session_snapshot_provider=): its =mountPath= is the
+    source checkout, not a dataset the session owns. Tests:
+    =crates/ah-cli/tests/session_run_snapshot.rs=
+    (=e2e_a_direct_snapshot_launch_records_its_workspace=).
+
+  Still open:
+  - A direct launch whose workspace is a Git worktree or an AgentHarborFS branch
+    still records no workspace, so its row keeps the source checkout and reads
+    as =in_place=. Recording the prepared path there needs a decision first:
+    the session's Git inspection (=session_git::record_session=) runs at
+    =mountPath= when the session ends, after the launch has removed a worktree.
+  - A row with no recorded workspace still defaults to =in_place= in the REST
+    projection (=DatabaseSessionStore= rehydration in =models.rs=), not to
+    =unrecorded=, which =specs/CLI/session.md= asks for.
+
 * Cross-references
+  - =issues/2026-11-29-the-acp-launch-path-records-its-resolved-provider-which-opts-an-auto-launch-into-rest-per-event-snapshots.org= (the ACP recording this issue introduced opts an =auto= launch into the REST per-event snapshots)
   - =issues/2026-11-01-managed-launches-nondeterministically-run-in-place-even-when-the-snapshot-provider-can-allocate.org= (the underlying isolation defect this reporting gap hides)
   - =issues/2026-10-30-an-isolated-working-copy-launch-degrades-to-in-place-in-the-canonical-checkout-when-the-snapshot-provider-cannot-allocate.org=
