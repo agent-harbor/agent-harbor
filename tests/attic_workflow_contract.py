@@ -115,6 +115,52 @@ NIX_CI_PUBLISH_ENV = {
     **PUBLISH_ENV,
 }
 
+# The single-writer rule, and the ONE approved exception to it.
+#
+# Only a workflow named here may mention an Attic WRITE credential, and the
+# value records the human approval that put it there -- widening write access
+# to the shared binary cache is not an agent's call, so an entry without a
+# dated, named approval is a defect in this file.
+#
+# Being listed is NOT permission to write anywhere in the file. Each writer
+# also has a CONFINEMENT check in `validate` that pins the credentials to
+# named steps with exact values and fails when one escapes them, so an
+# "approved writer" never decays into an unchecked one. That confinement is
+# why this is a reviewed set rather than the weakening an exemption usually
+# is: adding a name here without a confinement block below would be the
+# weakening, and `validate` fails closed on a name it has no block for.
+APPROVED_ATTIC_WRITERS = {
+    "nix-ci.yml": (
+        "the shared cache's publisher: two named steps push the dev shell's "
+        "input closure and the package closure. Confined below to those two "
+        "steps, each credential reaching exactly two steps."
+    ),
+    "cloud-launcher-release.yml": (
+        "specs/One-Click-Cloud-Launchers.md, 'Release Pipeline & "
+        "Documentation' -> 'Secrets allow-list': the `oss-hub-images` job may "
+        "hold the attic PUSH token (ATTIC_TOKEN), because the OSS Hub "
+        "appliance images are deliberately NOT release assets -- only their "
+        "SHA256SUMS are -- and a provider publisher fetches the image files "
+        "from the cache. Amended 2026-11-26 (decision I; approved 2026-11-26 "
+        "by operator, relayed by fm-mgr), which states the four-secret "
+        "allow-list and says in terms that the job may hold a token with "
+        "write permission when it is the attic push token. That allow-list is "
+        "pinned independently by crates/ah-cloud-bootstrap/tests/"
+        "cloud_launchers_validation.rs, which fails when any job names a "
+        "secret outside it or when the secrets appear outside the image job. "
+        "Confined below to the one publisher step, each credential reaching "
+        "exactly one step."
+    ),
+}
+
+# The launcher's publisher, addressed by job AND step name: the approval is of
+# one step of one job, not of the file.
+LAUNCHER_WORKFLOW = "cloud-launcher-release.yml"
+LAUNCHER_PUBLISHER_JOB = "oss-hub-images"
+LAUNCHER_PUBLISHER_STEP = "Build the images and push them to attic"
+
+ATTIC_WRITE_NAMES = ("ATTIC_TOKEN", "ATTIC_CACHE", "ATTIC_ENDPOINT")
+
 MASK_BLOCK = """  # Emit the documented workflow command before dispatch. Keeping it outside
   # cmd_build is important because cmd_metadata captures cmd_build's stdout as
   # the built store path.
@@ -454,11 +500,14 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
                 marker not in text, f"{name}: deprecated cache marker present: {marker}"
             )
 
-        if name != "nix-ci.yml":
-            for write_name in ("ATTIC_TOKEN", "ATTIC_CACHE", "ATTIC_ENDPOINT"):
+        if name not in APPROVED_ATTIC_WRITERS:
+            for write_name in ATTIC_WRITE_NAMES:
                 require(
                     write_name not in text,
-                    f"{name}: unnecessary Attic write credential {write_name}",
+                    f"{name}: unnecessary Attic write credential {write_name}. "
+                    f"Only an APPROVED_ATTIC_WRITERS entry in {CONTRACT_FILE} "
+                    f"may name one, and an entry needs a dated, named human "
+                    f"approval plus a confinement block in validate().",
                 )
 
         for number, fields in enumerate(blocks, start=1):
@@ -634,6 +683,64 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     require(
         nix_ci.count("ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}") == 2,
         "endpoint must reach exactly two steps",
+    )
+
+    # The SECOND approved writer, confined the same way, and the reason
+    # APPROVED_ATTIC_WRITERS is not a hole. The spec approves the push token
+    # for one job and one step of it; without this block the entry would let
+    # the credential appear anywhere in the file -- in a pull-request job, in
+    # a second job, in a step that does not build an image -- which is exactly
+    # the single-writer property the contract exists to hold. Every writer in
+    # the set must have a block here, and the loop below fails closed on one
+    # that does not, so the set cannot be widened by editing the dict alone.
+    launcher = workflows[LAUNCHER_WORKFLOW]
+    launcher_job = job_block(launcher, LAUNCHER_PUBLISHER_JOB, LAUNCHER_WORKFLOW)
+    launcher_source = f"{LAUNCHER_WORKFLOW}/{LAUNCHER_PUBLISHER_JOB}"
+    # Addressed through the JOB block, not the file: a step of this name added
+    # to a different job would not satisfy the lookup, and a second step of
+    # this name inside the job makes `step_block` refuse.
+    launcher_publisher = step_block(
+        launcher_job, LAUNCHER_PUBLISHER_STEP, launcher_source
+    )
+    launcher_env = mapping_from_section(
+        launcher_publisher, "env", f"{launcher_source}/{LAUNCHER_PUBLISHER_STEP}"
+    )
+    require(
+        launcher_env == NIX_CI_PUBLISH_ENV,
+        f"{launcher_source}/{LAUNCHER_PUBLISHER_STEP}: wrong Attic publisher "
+        f"env {launcher_env}",
+    )
+    non_publisher_launcher = launcher.replace(launcher_publisher, "", 1)
+    for write_name in ATTIC_WRITE_NAMES:
+        require(
+            write_name not in non_publisher_launcher,
+            f"{LAUNCHER_WORKFLOW}: {write_name} escaped the "
+            f"{LAUNCHER_PUBLISHER_STEP!r} step of {LAUNCHER_PUBLISHER_JOB}",
+        )
+        # Independent of the `escaped` check above: that one would still pass
+        # if the credential appeared twice INSIDE the publisher step. Count the
+        # whole ASSIGNMENT, as the nix-ci checks above do, and not the bare
+        # name: `ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}` contains the name
+        # twice, so a substring count of a correct file reads 2 and this
+        # check would fail on the state it is meant to accept.
+        assignment = f"{write_name}: {PUBLISH_ENV[write_name]}"
+        require(
+            launcher.count(assignment) == 1,
+            f"{LAUNCHER_WORKFLOW}: {assignment!r} must reach exactly one step, "
+            f"found {launcher.count(assignment)}",
+        )
+
+    # Fail closed on an approved writer that has no confinement block. The two
+    # names are listed literally rather than derived from the dict, so adding
+    # a third entry turns this contract RED until its confinement is written
+    # -- the dict alone cannot grant write access.
+    require(
+        set(APPROVED_ATTIC_WRITERS) == {"nix-ci.yml", LAUNCHER_WORKFLOW},
+        f"an APPROVED_ATTIC_WRITERS entry has no confinement block in "
+        f"{CONTRACT_FILE}: the set is "
+        f"{sorted(APPROVED_ATTIC_WRITERS)}, the confined writers are "
+        f"['cloud-launcher-release.yml', 'nix-ci.yml']. Write the block, "
+        f"citing the dated human approval, before adding the name.",
     )
     lint_job = job_block(workflows["ci.yml"], "lint", "ci.yml")
     contract_step = step_block(
@@ -837,6 +944,93 @@ def source_mutation_tests(workflows: dict[str, str], helper_text: str) -> int:
         1,
     )
     expect_rejected(mutated, helper_text, "leak writer token outside publisher steps")
+    mutations += 1
+
+    # The SECOND approved writer's controls. Without these the confinement
+    # block added for cloud-launcher-release.yml would be an unkilled check:
+    # the contract would be green both with it and with it deleted.
+    for key, value in NIX_CI_PUBLISH_ENV.items():
+        mutated = copy.deepcopy(workflows)
+        original = mutated[LAUNCHER_WORKFLOW]
+        job = job_block(original, LAUNCHER_PUBLISHER_JOB, LAUNCHER_WORKFLOW)
+        publisher = step_block(job, LAUNCHER_PUBLISHER_STEP, LAUNCHER_WORKFLOW)
+        needle = f"          {key}: {value}"
+        require(
+            needle in publisher,
+            f"test fixture could not find launcher publisher field {key}",
+        )
+        mutated[LAUNCHER_WORKFLOW] = original.replace(
+            publisher, publisher.replace(needle, "", 1), 1
+        )
+        expect_rejected(
+            mutated, helper_text, f"remove launcher publisher {key}"
+        )
+        mutations += 1
+
+    # A write credential in a SECOND step of the approved job: the approval is
+    # of one step, and this is the shape the `escaped` and exactly-one-step
+    # checks exist to catch. Anchored on the step that follows the publisher.
+    mutated = copy.deepcopy(workflows)
+    leak_anchor = """      # Only the checksums leave the cache: the image files"""
+    original = mutated[LAUNCHER_WORKFLOW]
+    require(
+        original.count(leak_anchor) == 1,
+        "mutation fixture missed the launcher leak anchor",
+    )
+    mutated[LAUNCHER_WORKFLOW] = original.replace(
+        leak_anchor,
+        "      - name: Leak writer credential\n"
+        "        env:\n"
+        "          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}\n"
+        "        run: true\n\n" + leak_anchor,
+        1,
+    )
+    expect_rejected(
+        mutated,
+        helper_text,
+        "leak writer token outside the launcher publisher step",
+    )
+    mutations += 1
+
+    # The approval is anchored to a NAMED step of a NAMED job. Renaming either
+    # must fail rather than silently stop checking: a check addressed by a name
+    # that no longer exists is the quietest way to lose a property.
+    for find, replace, label in (
+        (
+            f"      - name: {LAUNCHER_PUBLISHER_STEP}",
+            "      - name: Build the images",
+            "rename the launcher publisher step",
+        ),
+        (
+            f"  {LAUNCHER_PUBLISHER_JOB}:",
+            "  hub-images:",
+            "rename the launcher publisher job",
+        ),
+    ):
+        mutated = copy.deepcopy(workflows)
+        original = mutated[LAUNCHER_WORKFLOW]
+        require(original.count(find) == 1, f"mutation fixture missed {label}")
+        mutated[LAUNCHER_WORKFLOW] = original.replace(find, replace, 1)
+        expect_rejected(mutated, helper_text, label)
+        mutations += 1
+
+    # The approved set is CLOSED: a third workflow that names a write
+    # credential is refused however plausible the step looks. This is the
+    # control for APPROVED_ATTIC_WRITERS itself -- the property that makes it
+    # a reviewed set rather than a hole.
+    unapproved = next(
+        name for name in sorted(workflows) if name not in APPROVED_ATTIC_WRITERS
+    )
+    mutated = copy.deepcopy(workflows)
+    mutated[unapproved] = (
+        mutated[unapproved]
+        + "\n# - name: Push to attic\n"
+        + "#   env:\n"
+        + "#     ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}\n"
+    )
+    expect_rejected(
+        mutated, helper_text, f"name a write credential in {unapproved}"
+    )
     mutations += 1
 
     for needle, replacement, label in (

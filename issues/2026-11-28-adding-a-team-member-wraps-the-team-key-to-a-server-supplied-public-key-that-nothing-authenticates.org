@@ -98,6 +98,37 @@
   =2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.org=
   (pulling shared objects).
 
+  2026-11-28, added by a second review of the same spec (cluster
+  platform-identity-access, batch ahp-b2), which found the same gap
+  independently and was checked by another independent reader. Read at
+  agent-harbor =870cf0629= (=agents=); the cited sections are unchanged
+  from =061ffb0a03=. Nothing was run. Two additions:
+
+  - Team sharing is implemented, which settles the question left open
+    above. =milestones/Platform-Login-and-Credential-Sync.milestones.org=
+    "M6: Team Sharing (Team Key, Recipient Wrapping, Membership, Epochs)"
+    is =:status: completed=, with the deliverable "Add member (wrap Team
+    Key to new public key, no ciphertext re-encryption — byte-identical
+    asserted)" checked and =test_add_member_no_reencryption= passing.
+    =crates/ah-vault/src/team.rs= =TeamState::add_member(&mut self,
+    team_key: &TeamKey, member_id: &str, x25519_public: [u8; 32])= checks
+    only the epoch and a duplicate id, then
+    =wrap_to_recipient(&RecipientPublicKey::from_bytes(x25519_public),
+    &team_key.key)=: it wraps to whatever bytes it is given. The reader
+    therefore rated the gap =high= (a security failure on an implemented
+    path). Whether any caller fetches those bytes from the platform and
+    adds a check of its own was not searched; the M7 share commands are the
+    place to look.
+  - The second review also names the invitee's side as its own trigger: a
+    new member has no specified way to authenticate the team creator's root
+    key before it trusts a =team-membership= object signed by "a team-admin
+    key chain rooted in the team creator" (§ "Authorized refresher, shared
+    use"). It proposes an invitation that binds organization, team,
+    intended user, recipient key, creator-root fingerprint and membership
+    epoch over an independently authenticated channel, and pins that root
+    for the user's later device enrollments. This matches the last sentence
+    of =* Expected= above.
+
 * Related
 
   - [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]] § "Device Enrollment and Trust", § "Membership and rotation", § "Authorized refresher, shared use", § "Threat model".

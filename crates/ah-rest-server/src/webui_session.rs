@@ -567,7 +567,8 @@ impl RequestOrigin {
 /// of `trusted` (WSIGN-AREQ5), and only their last entry, which is the one
 /// that proxy wrote: entries before it are whatever the client sent
 /// (<https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For#security_and_privacy_concerns>).
-/// The server terminates no TLS itself, so any other request is `http`.
+/// A request on the server's own TLS listener (`--rest-tls-dir`) is `https`;
+/// any other request is `http`.
 pub fn request_origin(
     peer: Option<IpAddr>,
     headers: &HeaderMap,
@@ -577,7 +578,8 @@ pub fn request_origin(
     let proxied = peer.is_some_and(|peer| trusted.iter().any(|proxy| proxy.to_canonical() == peer));
     if !proxied {
         return RequestOrigin {
-            https: false,
+            // A request on this server's own TLS listener is HTTPS.
+            https: crate::tls_serve::arrived_over_tls(headers),
             client: peer,
         };
     }

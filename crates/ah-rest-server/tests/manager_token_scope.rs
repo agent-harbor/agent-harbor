@@ -11,10 +11,12 @@
 //!
 //! The Manager's token is owner-wide in its tenant, so the consent guards on
 //! the seven session-acting routes are not enough: every other route that acts
-//! on a session (messages, terminal, stop, delete, shares, decisions) would
-//! take it. So a request authenticated by a Manager-claim token is allowed
-//! only on `manager_token_may_call`'s explicit allowlist and answers `403`
-//! otherwise. A token without the claim (the installer's own) is untouched.
+//! on a session (terminal, stop, delete, shares, decisions) would take it.
+//! `POST /sessions/:id/messages` is allowed to any session of the tenant with
+//! no consent check (approved 2026-11-28 by operator, relayed by fm-mgr): a
+//! briefing is a message the receiving session may ignore (B33). So a request
+//! authenticated by a Manager-claim token is allowed only on
+//! `manager_token_may_call`'s explicit allowlist and answers `403` otherwise. A token without the claim (the installer's own) is untouched.
 //!
 //! The hub is the in-process multi-tenant hub of `manager_consent_routes.rs`.
 
@@ -25,6 +27,7 @@ mod manager_hub;
 use std::time::Duration;
 
 use ah_local_db::{TenantContext, TenantId};
+use ah_rest_api_contract::cross_agent_messaging::{CrossAgentRequest, RecipientDescriptor};
 use ah_rest_server::ServerConfig;
 use ah_rest_server::manager_consent::{
     MANAGER_TOKEN_ALLOWLIST, MANAGER_TOKEN_REFUSAL, manager_token_may_call, mint_manager_jwt_with,
@@ -36,6 +39,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 const ORG_A: &str = "11111111-1111-4111-8111-111111111111";
+const ORG_B: &str = "22222222-2222-4222-8222-222222222222";
 
 fn config() -> ServerConfig {
     ServerConfig {
@@ -66,6 +70,12 @@ async fn manager_session(hub: &Hub) -> String {
 
 /// An ordinary worker task of the tenant: (task id, session id).
 async fn worker(hub: &Hub) -> (String, String) {
+    worker_of(hub, ORG_A).await
+}
+
+/// An ordinary worker task of `org`, with no `manager` block (it consents to
+/// nothing): (task id, session id).
+async fn worker_of(hub: &Hub, org: &str) -> (String, String) {
     let choice = manager_choice();
     let request = json!({
         "prompt": "an ordinary worker",
@@ -77,10 +87,10 @@ async fn worker(hub: &Hub) -> (String, String) {
             "model": choice.model.clone().unwrap_or_default(),
         }],
     });
-    let (status, body) = hub.post(ORG_A, "/tasks", &request).await;
+    let (status, body) = hub.post(org, "/tasks", &request).await;
     assert!(
         (200..300).contains(&status),
-        "the worker task was refused ({status}): {body}"
+        "the worker task of {org} was refused ({status}): {body}"
     );
     (
         body["task_id"].as_str().expect("a task id").to_string(),
@@ -115,7 +125,6 @@ fn refused_by_the_rule(status: u16, body: &str) -> bool {
 fn bypass_routes() -> Vec<(Method, &'static str)> {
     let post = Method::POST;
     vec![
-        (post.clone(), "/sessions/{s}/messages"),
         (Method::GET, "/sessions/{s}/terminal"),
         (Method::GET, "/sessions/{s}/pty"),
         (post.clone(), "/sessions/{s}/suggestions/approve-batch"),
@@ -158,9 +167,10 @@ fn fill(path: &str, session: &str, task: &str) -> String {
 /// allowlist; the installer's ordinary token reaches the handler on the same
 /// table (whatever the handler answers, it is not this rule's refusal).
 ///
-/// Mutation: allow everything and this goes red; add `/sessions/:id/messages`
-/// to the allowlist and this goes red; apply the rule to every token and the
-/// installer half goes red.
+/// Mutation: allow everything and this goes red; add `/sessions/:id/terminal`
+/// (or `/stop`) to the allowlist and this goes red; apply the rule to every
+/// token and the installer half goes red. `/messages` is not in the table: it
+/// is allowed (see `a_manager_token_may_brief_any_session_by_message`).
 #[test]
 fn a_manager_token_is_refused_on_every_session_acting_route_outside_the_allowlist() {
     run_large("manager-scope-refused", || async {
@@ -190,6 +200,88 @@ fn a_manager_token_is_refused_on_every_session_acting_route_outside_the_allowlis
                 )
             });
         }
+        f.finish();
+    });
+}
+
+/// A Manager token may brief ANY session of its tenant by message, with no
+/// consent check (approved 2026-11-28 by operator, relayed by fm-mgr; B33: a
+/// briefing is a message the receiving session may ignore). The target here
+/// consents to nothing (no `manager` block). Both bodies the route takes reach
+/// the handler and are accepted: the inbound shape posted to the worker's own
+/// path, and the cross-agent shape `ah agent command message` sends, posted to
+/// the Manager's own session naming the worker as recipient. Another tenant's
+/// session answers 404 (the handler's tenant check), not the rule's 403. The
+/// other refusals stay: stop, terminal and an AREQ decision are still the
+/// rule's 403.
+///
+/// Mutation: drop the `/messages` allowlist entry and this goes red.
+#[test]
+fn a_manager_token_may_brief_any_session_by_message() {
+    run_large("manager-scope-messages", || async {
+        let hub = Hub::start(HubSpec::new(Shape::MultiTenant)).await;
+        let manager = manager_session(&hub).await;
+        let token = manager_token(&manager);
+        let (task, session) = worker(&hub).await;
+        let (_, theirs) = worker_of(&hub, ORG_B).await;
+        let mut f = Findings::default();
+
+        let briefing = json!({ "from": "manager", "message": "a briefing from the Manager" });
+        let path = format!("/sessions/{session}/messages");
+        let (status, body) = send(&hub, &token, &Method::POST, &path, &briefing).await;
+        f.check(!refused_by_the_rule(status, &body), || {
+            format!("POST {path} was refused by the Manager rule: {body}")
+        });
+        f.check(!body.contains("consent"), || {
+            format!("POST {path} was refused for consent: {status}: {body}")
+        });
+        f.check((200..300).contains(&status), || {
+            format!("POST {path} (inbound shape) was not accepted: {status}: {body}")
+        });
+
+        // The body `ah agent command message id:<worker>` builds.
+        let cross_agent = serde_json::to_value(CrossAgentRequest::new(
+            manager.clone(),
+            RecipientDescriptor::ById {
+                id: session.clone(),
+            },
+            "a briefing from the Manager",
+        ))
+        .expect("serialize the cross-agent request");
+        let path = format!("/sessions/{manager}/messages");
+        let (status, body) = send(&hub, &token, &Method::POST, &path, &cross_agent).await;
+        f.check(!refused_by_the_rule(status, &body), || {
+            format!("POST {path} (cross-agent shape) was refused by the Manager rule: {body}")
+        });
+        f.check((200..300).contains(&status), || {
+            format!("POST {path} (cross-agent shape) was not accepted: {status}: {body}")
+        });
+
+        let path = format!("/sessions/{theirs}/messages");
+        let (status, body) = send(&hub, &token, &Method::POST, &path, &briefing).await;
+        f.check(status == 404, || {
+            format!("POST {path} on another tenant's session is {status}, not 404: {body}")
+        });
+
+        for (method, path) in [
+            (Method::POST, format!("/sessions/{session}/stop")),
+            (Method::GET, format!("/sessions/{session}/terminal")),
+            (Method::POST, format!("/tasks/{task}/stop")),
+            (Method::POST, "/areqs/k-1/approve".to_string()),
+            (Method::POST, "/approval-requests/ar-1/decision".to_string()),
+        ] {
+            let (status, body) = send(&hub, &token, &method, &path, &json!({})).await;
+            f.check(refused_by_the_rule(status, &body), || {
+                format!("Manager token {method} {path}: {status}, not the rule's 403: {body}")
+            });
+        }
+        f.check(
+            may(
+                Method::POST,
+                &format!("/api/v1/sessions/{session}/messages"),
+            ),
+            || "the pure rule does not allow POST /sessions/:id/messages".to_string(),
+        );
         f.finish();
     });
 }
@@ -315,7 +407,11 @@ fn a_route_added_to_the_router_is_denied_until_allowlisted() {
         (Method::DELETE, "/api/v1/sessions/s-1"),
         (Method::GET, "/api/v1/sessions/s-1/terminal"),
         (Method::GET, "/api/v1/sessions/s-1/pty"),
-        (Method::POST, "/api/v1/sessions/s-1/messages"),
+        (Method::POST, "/api/v1/sessions/s-1/stop"),
+        (Method::GET, "/api/v1/sessions/s-1/messages"),
+        (Method::PUT, "/api/v1/sessions/s-1/messages"),
+        (Method::POST, "/api/v1/sessions/s-1/messages/m-1"),
+        (Method::POST, "/api/v1/sessions//messages"),
         (Method::GET, "/api/v1/credentials"),
         (Method::GET, "/healthz"),
         (Method::GET, "/api/v1"),
@@ -337,8 +433,11 @@ fn a_route_added_to_the_router_is_denied_until_allowlisted() {
 }
 
 /// The allowlist is pinned: a change to it is deliberate and shows here.
-/// The next entries (FM23 step 3, `ah inbox answer` and `ah inbox approve`)
-/// are not on it yet.
+/// FM23 step 3a (`ah inbox answer` and `ah inbox approve`) added no entry: they
+/// use the session question-answer and permission routes listed here. No
+/// approval-request decision route is on it (the operator decides those).
+/// `POST /sessions/:id/messages` is on it with no consent check (approved
+/// 2026-11-28 by operator, relayed by fm-mgr; B33: a briefing may be ignored).
 #[test]
 fn the_allowlist_is_exactly_the_documented_set() {
     let mut got: Vec<String> = MANAGER_TOKEN_ALLOWLIST
@@ -382,6 +481,7 @@ fn the_allowlist_is_exactly_the_documented_set() {
         "POST /sessions/:id/domain-approvals/:rid/decision",
         "POST /sessions/:id/feedback/:request/respond",
         "POST /sessions/:id/input",
+        "POST /sessions/:id/messages",
         "POST /sessions/:id/permissions/:req_id",
         "POST /sessions/:id/prompt",
         "POST /sessions/:id/sudo-approvals/:rid/decision",

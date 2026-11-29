@@ -14,6 +14,12 @@
   negative controls) fails with its own problem.
 - git_problems() on this checkout: the real pre-registration commit passes,
   a bogus commit and a run older than the commit fail.
+- the re-run (talker_first_delta_ab_prereg.json): it repeats the first
+  A/B's registered design and changes only what it says it adds; a
+  synthetic re-run export with its high-load block passes the checker, and
+  each mutation of the high-load block, the first-delta settings or the
+  prereg path fails it; the high-load verdict is separate from the main
+  one; the committed first A/B export still passes.
 
 Each test writes its own log (tests/testlog.py); on success little is printed.
 
@@ -105,10 +111,13 @@ def test_parse_probe_and_set_shares_guard(testlog):
 # --------------------------------------------------------------------------
 
 
-def make_export(rtf_a: float = 0.6, rtf_b: float = 1.6) -> dict:
+def make_export(rtf_a: float = 0.6, rtf_b: float = 1.6, rel: str = ab.PREREG_REL, rtf_hl: float = 1.4,
+                reached: bool = True) -> dict:
     """An export with the registered blocks; each reply has 3.0 s of audio,
-    first audio 1.0 s and the rtf of its arm (varied a little per reply)."""
-    prereg, sha = ab.load_prereg()
+    first audio 1.0 s and the rtf of its arm (varied a little per reply).
+    With the re-run's pre-registration (`rel`), also its high-load block at
+    `rtf_hl`, after a wait that reached the load or ran its full length."""
+    prereg, sha = ab.load_prereg(ab.PREREG_FILES[rel])
     prompts, _ = ab.fixture_prompts()
     cid, started = "c" * 64, "2026-11-26T15:25:05Z"
 
@@ -117,11 +126,13 @@ def make_export(rtf_a: float = 0.6, rtf_b: float = 1.6) -> dict:
                 "psi_full_total": 500 * k, "usage_usec": 4000 * k, "load": [20.0, 20.0, 20.0], "now": t}
 
     blocks, lines, k = [], [], 0
-    for plan in ab.plan_blocks(prereg):
+    hplan = ab.high_load_plan(prereg)
+    for plan in ab.plan_blocks(prereg) + ([hplan] if hplan else []):
         replies = []
         for j, idx in enumerate(plan["prompt_indices"]):
             k += 1
-            rtf = (rtf_a if plan["arm"] == "A" else rtf_b) + 0.01 * j
+            base = rtf_hl if plan is hplan else (rtf_a if plan["arm"] == "A" else rtf_b)
+            rtf = base + 0.01 * j
             done = round(1.0 + 3.0 / rtf, 2)
             rid = f"resp_{k:03d}"
             lines += [f"2026-11-26 16:00:{k:02d},000 talker.minicpm INFO profile: llm 0.30s/2, tts 1.50s/75, "
@@ -135,7 +146,8 @@ def make_export(rtf_a: float = 0.6, rtf_b: float = 1.6) -> dict:
                             "text": "x", "chunks": chunks, "done_client": 3.2})
         blocks.append({"block": plan["block"], "arm": plan["arm"], "lock_held_by_driver": True,
                        "lock_owner": "voice-campaign x (driver holds)",
-                       "health_before": {"clients": 0, "sources": prereg["talker"]["sources"]},
+                       "health_before": {"clients": 0, "sources": prereg["talker"]["sources"],
+                                         "settings": dict(prereg["talker"].get("health_settings") or {})},
                        "shares_inspected": plan["cpu_shares"], "cpu_weight": 100 if plan["arm"] == "A" else 532,
                        "replies": replies, "cgroup_start": cg(100.0 * k, k), "cgroup_end": cg(100.0 * k + 40, k + 9),
                        "load_samples": [[100.0 * k, 20.0 + j, 19.0, 18.0] for j in range(8)], "clients_max": 1,
@@ -145,6 +157,15 @@ def make_export(rtf_a: float = 0.6, rtf_b: float = 1.6) -> dict:
            "prereg_commit": "0" * 40, "client_host": "m4", "started": "2026-11-26T16:00:00Z",
            "ended": "2026-11-26T16:10:00Z", "container_start": cg(0.0, 0), "blocks": blocks,
            "final": final, "log_lines": lines}
+    if rel != ab.PREREG_REL:
+        doc["prereg_path"] = rel
+    if hplan:
+        reg = prereg["high_load"]
+        samples = [[5000.0 + 15 * i, 40.0 + i] for i in range(9)] if reached else \
+            [[5000.0 + 15 * i, 40.0] for i in range(reg["wait_max_s"] // reg["poll_s"] + 1)]
+        doc["high_load"] = {"wait": {"started": "2026-11-26T16:08:00Z", "samples": samples, "reached": reached,
+                                     "waited_s": 120.0 if reached else float(reg["wait_max_s"])},
+                            "block": blocks.pop()}
     return ab.finish(json.loads(json.dumps(doc)))
 
 
@@ -263,3 +284,109 @@ def test_git_problems_on_this_checkout(testlog):
         p = check.git_problems(d)
         testlog(p)
         assert p
+
+
+# --------------------------------------------------------------------------
+# the re-run with the first-delta fix and its high-load block
+# --------------------------------------------------------------------------
+
+FD = ab.PREREG_FIRST_DELTA_REL
+
+
+def test_the_rerun_repeats_the_registered_design(testlog):
+    first, _ = ab.load_prereg()
+    rerun, _ = ab.load_prereg(ab.PREREG_FILES[FD])
+    for key in ("prompts", "arms", "change", "order", "pass_bar", "comparison", "follow_up_d"):
+        assert rerun[key] == first[key], key
+    assert {k: v for k, v in rerun["metrics"].items() if k in first["metrics"]} == first["metrics"]
+    assert set(first["validity"]) <= set(rerun["validity"])
+    assert rerun["talker"]["sources"] != first["talker"]["sources"]
+    assert rerun["talker"]["health_settings"]["first_delta_min_secs"] >= 0.5
+    hl = rerun["high_load"]
+    testlog(hl)
+    assert (hl["arm"], hl["load1_min"], hl["wait_max_s"]) == ("B", 48, 1800)
+    assert sorted(hl["prompt_indices"]) == list(range(rerun["prompts"]["count"]))
+
+
+@pytest.mark.parametrize("reached", [True, False])
+def test_a_synthetic_rerun_export_passes(reached, testlog):
+    doc = make_export(rel=FD, reached=reached)
+    problems = _check(doc)
+    testlog(problems, doc["verdict"])
+    assert problems == []
+    assert doc["verdict"]["pass"] and doc["verdict"]["high_load"]["pass"]
+    assert doc["verdict"]["high_load"]["reached"] is reached
+    assert doc["summary"]["arms"]["B"]["first_delta_audio"]["median"] == pytest.approx(0.56)
+    assert "## The high-load block" in ab.render_md(doc)
+
+
+def test_the_high_load_verdict_is_separate(testlog):
+    doc = make_export(rel=FD, rtf_hl=0.8)
+    testlog(doc["verdict"])
+    assert doc["verdict"]["pass"] and not doc["verdict"]["high_load"]["pass"]
+    assert _check(doc) == []
+
+
+def _rerun_mutations():
+    def hl_stall(d):
+        d["high_load"]["block"]["replies"][0]["chunks"][3][0] = 9.0
+
+    def hl_short_wait(d):
+        d["high_load"]["wait"]["reached"] = False
+        d["high_load"]["wait"]["samples"] = [[1.0, 40.0]]
+        d["high_load"]["wait"]["waited_s"] = 60.0
+
+    def hl_missed_load(d):
+        d["high_load"]["wait"]["reached"] = False
+        d["high_load"]["wait"]["waited_s"] = 1800.0
+
+    def hl_dropped(d):
+        del d["high_load"]
+
+    def hl_prompts(d):
+        d["high_load"]["block"]["replies"].pop()
+
+    def hl_flipped(d):
+        d["verdict"]["high_load"]["pass"] = not d["verdict"]["high_load"]["pass"]
+
+    def fd_settings(d):
+        d["blocks"][2]["health_before"]["settings"]["first_delta_min_secs"] = 0.0
+
+    def hl_settings(d):
+        d["high_load"]["block"]["health_before"]["settings"]["first_delta_min_source"] = "off"
+
+    def old_sources(d):
+        d["blocks"][0]["health_before"]["sources"] = ab.load_prereg()[0]["talker"]["sources"]
+
+    def path(d):
+        d["prereg_path"] = ab.PREREG_REL
+
+    def unknown_path(d):
+        d["prereg_path"] = "elsewhere.json"
+
+    return {"hl_stall": hl_stall, "hl_short_wait": hl_short_wait, "hl_missed_load": hl_missed_load,
+            "hl_dropped": hl_dropped, "hl_prompts": hl_prompts, "hl_flipped": hl_flipped,
+            "fd_settings": fd_settings, "hl_settings": hl_settings, "old_sources": old_sources, "path": path,
+            "unknown_path": unknown_path}
+
+
+@pytest.mark.parametrize("name", sorted(_rerun_mutations()))
+def test_rerun_negative_controls(name, testlog):
+    doc = make_export(rel=FD)
+    md = ab.render_md(doc)
+    bad = copy.deepcopy(doc)
+    _rerun_mutations()[name](bad)
+    try:
+        problems = check.check(bad, md, use_git=False)
+    except (KeyError, TypeError) as e:  # a structurally broken export may not get as far as a problem list
+        problems = [f"{type(e).__name__}: {e}"]
+    testlog(name, problems)
+    assert problems, f"mutation {name} passed the checker"
+
+
+def test_the_committed_first_ab_export_still_checks(testlog):
+    path = check.HERE / "results" / "2026-11-26-gpu2-talker-cpushares-ab.json"
+    doc = json.loads(path.read_text())
+    problems = check.check(doc, path.with_suffix(".md").read_text(), use_git=False)
+    testlog(problems)
+    assert problems == []

@@ -1,0 +1,9 @@
+{
+  "method": "service/result",
+  "params": {
+    "requestId": "repo-stats:t1:9",
+    "plugin": "repo-stats",
+    "error": "plugin repo-stats does not consume forge.provider at minor 1.1 or later for tenant t1, so the core's provider core:github is not offered to it",
+    "code": "not-granted"
+  }
+}
