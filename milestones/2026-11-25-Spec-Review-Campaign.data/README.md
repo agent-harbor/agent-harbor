@@ -161,3 +161,43 @@ Open:
 - The <zaharyk@gmail.com> browser profile fails in automated runs (a page dialog) and is unused. Keychain access for
   the other profiles works.
 - Host disk: the workstation volume is under the 42 GiB floor (about 17 GiB free), filled by the `repro` caches.
+
+## Closing state, 2026-11-30 01:45 EET
+
+The loop converged at round 9. Counts come from the submission logs of all run directories and the committed
+reports in `experiment/`.
+
+| Round  | What                                                                                               | Attempts | Answers |
+| ------ | -------------------------------------------------------------------------------------------------- | -------- | ------- |
+| 1      | 74 first-round clusters (agent-harbor and platform packed from the stale `dev`)                    | 85       | 74      |
+| 2      | 30 spec-repo clusters re-packed from the latest text, then agent-harbor and platform from `agents` | 65       | 56      |
+| 3      | 95 coverage clusters, no primers                                                                   | 99       | 93      |
+| 4 to 6 | clean-state re-review of the clusters whose specs changed (57, 14, 12)                             | 93       | 83      |
+| 7, 8   | the three clusters of 0.9 to 1.2 M characters and the 1.38 M one                                   | 4        | 4       |
+| 9      | last clean-state re-review (13)                                                                    | 20       | 13      |
+
+- 366 attempts, 323 answers (9.8 M characters), 0 attempts without `--deep-think`. Median review 11 minutes,
+  90th percentile 23. About 12% of attempts hang for an hour with "nothing delivered" and succeed on a retry.
+  The <zaharyk@gmail.com> profile never worked in automation (0 of 7).
+- 107 timed confirmation sessions, median 17 minutes, 90th percentile 29, longest 58. 99 confirmation reports are
+  in `experiment/confirm-report-*.md`; landing, pilot and test reports sit beside them.
+- Stopping rule (operator-approved loop S12, rule set by the manager): stop when a round holds fewer than about one
+  finding in full per cluster. Round 9 held 0.7 per cluster, and 16 of its findings were "already specified:
+  reviewer miss". The clusters that still hold real defects are agent-harbor and codetracer-specs, and one
+  back-office cluster (`bod-*`).
+- Spec commits audited for a recorded gap: seven audits (`~/spec-review-run/reports/gap-audit*.md`), about 110
+  commits, 10 weak, all fixed by five gap-fix sessions (`experiment/confirm-report-gap-record-fix*.md`).
+- Landing: 32 commits held by the landing hold are on `origin/agents` (`pending-push.md`).
+- Failing-test pass (operator rule, 2026-11-29): pilots and two further stages added strict expected-failure
+  tests in io-mon, the shared-memory set library, reprobuild and the CodeTracer repositories (`experiment/pilot-report-*.md`,
+  `test-report-*.md`). `tests-misc` (reproos, agent-harbor, metacraft, nim-shm-lease) was the last session open.
+- The guide for other workspaces is `ah-lib/guides/Spec-Review-Loop.md` (campaign branch, not yet landed).
+
+Open:
+
+- `tests-misc` report.
+- The campaign branch `campaign/spec-review-fleet` is local; D1 (publishing the campaign data) is the operator's.
+- `bundle-m6@spec-review` and `attach-feature@spec-review` (ask attachments, bundle splitting) stay unregistered
+  until independently verified.
+- The <zaharyk@gmail.com> browser profile fails in automation (a page dialog).
+- Host disk: the workstation volume is far under the 42 GiB floor, filled by the `repro` caches.
