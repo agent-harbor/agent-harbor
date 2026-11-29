@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The operator approves VP2's CLI/credentials.md amendment (VP2 Spec Changes: the vault_passphrase_source_refused code, passphrase_change_failed for a read failure, the .enc rules) and VP3's defect-3 amendment (VP3 Spec Changes: unchanged objects under --account); VP4 next; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
+  :next_steps: The operator approves VP3's defect-3 amendment (VP3 Spec Changes: unchanged objects under --account); VP4 next; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
   :last_updated: 2026-11-29
   :current_milestone: VP4
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
@@ -318,7 +318,7 @@
       sections: ah credentials passphrase change (DESCRIPTION; ERRORS); Planned Changes
       summary: New error code vault_passphrase_source_refused for a systemd credential agent-harbor.vault-passphrase that is refused (symlink, readable by others, another user's) or empty, which the ERRORS table had no code for (the VAULT UNLOCK ORDER makes it an error); passphrase_change_failed also covers a failure to read the store before anything is written (it said "Writing failed"); the .enc files re-encrypted are regular files (a symbolic link is neither followed nor rewritten), each keeping its Argon2id cost with a fresh salt (the spec was silent on both). The Planned Changes entry marks the command implemented.
       commits: this commit (VP2, branch vault-pass-vp2)
-      approval: pending
+      approval: approved 2026-11-26 by operator (relayed by fleet-proxy)
     - spec: specs/Credential-Automation.md
       sections: Implementation Status
       summary: The vault passphrase row records CRED-AREQ12 as implemented (VP2); CRED-AREQ13 is still planned.
