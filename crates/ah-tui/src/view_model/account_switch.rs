@@ -166,6 +166,9 @@ pub struct AccountSwitchFlow {
     /// What the picker's items were last built from: the served answer and
     /// the cost the confirmation states.
     shown: Option<(Arc<AccountPickerItems>, SwitchCost)>,
+    /// The account a link or a viewer intent named, to highlight once the hub
+    /// lists the accounts. Kept until it is applied.
+    preselect: Option<String>,
 }
 
 impl AccountSwitchFlow {
@@ -175,6 +178,12 @@ impl AccountSwitchFlow {
     /// session's account is not known to the hub yet (the picker needs its
     /// agent) or the session is pinned: the button is disabled then.
     pub fn open(usage: &SessionUsage) -> Option<Self> {
+        Self::open_to(usage, None)
+    }
+
+    /// Open the picker with `to` highlighted once the hub's items arrive. An
+    /// account the hub does not list leaves the first item highlighted.
+    pub fn open_to(usage: &SessionUsage, to: Option<&str>) -> Option<Self> {
         let view = usage.account().view();
         let agent = session_agent(usage.current_account(), &view)?;
         if matches!(&view.alternates, AlternatesState::Ready(items) if items.pinned) {
@@ -189,6 +198,7 @@ impl AccountSwitchFlow {
             picker,
             agent,
             shown: None,
+            preselect: to.map(str::to_string),
         };
         flow.sync(usage);
         Some(flow)
@@ -226,6 +236,10 @@ impl AccountSwitchFlow {
                     .collect();
                 self.picker.set_items(confirm_items);
                 self.shown = Some((Arc::clone(items), cost));
+                if let Some(to) = self.preselect.take() {
+                    // A miss keeps the first item highlighted; the name is not kept.
+                    let _ = self.picker.highlight_id(&to);
+                }
             }
             AlternatesState::NotAsked => {
                 if self.shown.is_none() {

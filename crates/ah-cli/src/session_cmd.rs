@@ -125,6 +125,13 @@ pub enum SessionCommands {
     /// Open the Agent Activity TUI viewer for a remote REST session, with the
     /// Share popup (Ctrl+Alt+S) wired live to the server.
     View(SessionViewArgs),
+    /// Deliver a popup to the live viewers of a session (M9e): the most
+    /// recently focused viewer opens it. Prints `{"outcome":"delivered",…}`
+    /// or `{"outcome":"no-viewer"}`, so the app opens the task page instead.
+    Popup(SessionPopupArgs),
+    /// Deliver the Switch Account confirmation of a session to its viewers,
+    /// with `--to` preselected. Same answer as `popup`.
+    SwitchAccount(SessionSwitchAccountArgs),
     /// Join a session from a liberal `<TARGET>`: a WebUI permalink
     /// (`https://…/s/<id>?st=<token>`), an `agent-harbor://` share link, a bare
     /// `<session_id>` reached with `--token`/`--server`, or a local session
@@ -1759,6 +1766,8 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
+        SessionCommands::Popup(args) => handle_session_popup(args).await,
+        SessionCommands::SwitchAccount(args) => handle_session_switch_account(args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
         SessionCommands::ViewerExited(args) => {
             crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
@@ -2153,6 +2162,10 @@ fn session_id_slots(
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
+        // The popup and the switch name the exact session id the app holds: the
+        // daemon's viewer registry matches it, so nothing is resolved here.
+        | SessionCommands::Popup(_)
+        | SessionCommands::SwitchAccount(_)
         // `cost` resolves a bare session id to a local recording itself
         // (`session_cost::resolve_recording`), so it needs no server.
         | SessionCommands::Cost(_) => {}
@@ -3593,6 +3606,37 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     Box::pin(handle_session_view_usual(config, args)).await
 }
 
+/// Registers this viewer for `session_id` with the daemon and forwards each
+/// intent the daemon delivers into the viewer's update channel. The returned
+/// lease keeps the registration alive; dropping it ends the registration.
+async fn register_session_viewer(
+    session_id: &str,
+    updates: crossbeam_channel::Sender<ah_tui::follower_updates::FollowerUpdate>,
+) -> Option<crate::dashboard_lease::ViewerLease> {
+    let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+    let lease = match crate::dashboard_lease::register_viewer(&control_sock, session_id).await {
+        Ok(lease) => lease,
+        Err(reason) => {
+            tracing::debug!(%reason, "session viewer not registered; no intents reach this view");
+            return None;
+        }
+    };
+    if let Some(mut intents) = lease.take_intents() {
+        tokio::spawn(async move {
+            while let Some(intent) = intents.recv().await {
+                let update = ah_tui::follower_updates::FollowerUpdate::Intent(intent);
+                if updates.send(update).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Err(reason) = lease.report_focus().await {
+        tracing::debug!(%reason, "session viewer focus not reported");
+    }
+    Some(lease)
+}
+
 /// `ah session view` over a session socket, the daemon tunnel, or the REST
 /// target's terminal WebSocket (the pre-M3 path, unchanged).
 async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Result<()> {
@@ -3673,6 +3717,10 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // Self-Hosted-Fleet M5: the terminal WebSocket presents the same credential
     // (stored session or catalog API key) as the REST target.
     let terminal_client = Some(target.rest_client().clone());
+    // M9e: this viewer registers with the daemon for its session, so the intents
+    // decided for it reach this view. The lease lives as long as the view; with
+    // no daemon running, no intent reaches it and the view runs as before.
+    let _viewer_lease = register_session_viewer(&args.session_id, updates_tx.clone()).await;
     let follower_updates_tx = updates_tx;
     // The follower reports whether it reached the session BEFORE the viewer
     // starts. Otherwise a failure was only a log line and the viewer opened
@@ -10113,4 +10161,71 @@ mod attach_version_sources_tests {
         let _ = serving.await;
         Ok(())
     }
+}
+
+/// The popups a viewer can be asked to open (`specs/Intents.md` § "Open a
+/// session popup"), as the command line names them.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum SessionPopupKind {
+    Cost,
+    Context,
+    Account,
+    Version,
+}
+
+impl From<SessionPopupKind> for ah_core::dashboard_wire::ViewerPopup {
+    fn from(kind: SessionPopupKind) -> Self {
+        match kind {
+            SessionPopupKind::Cost => Self::Cost,
+            SessionPopupKind::Context => Self::Context,
+            SessionPopupKind::Account => Self::Account,
+            SessionPopupKind::Version => Self::Version,
+        }
+    }
+}
+
+/// `ah session popup <SESSION> <POPUP>`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct SessionPopupArgs {
+    /// The session whose viewers receive the popup.
+    pub session_id: String,
+    /// The popup to open.
+    #[arg(value_enum)]
+    pub popup: SessionPopupKind,
+}
+
+/// `ah session switch-account <SESSION> [--to <ACCOUNT>]`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct SessionSwitchAccountArgs {
+    /// The session whose viewers receive the confirmation.
+    pub session_id: String,
+    /// The account to preselect in the picker, as the hub names it.
+    #[arg(long, value_name = "ACCOUNT")]
+    pub to: Option<String>,
+}
+
+/// Sends one intent to the viewers of a session through the daemon and prints
+/// the daemon's answer as one JSON line. A daemon that is not running answers
+/// `no-viewer`, which is the caller's cue to open the task page.
+async fn deliver_session_intent(
+    session_id: &str,
+    intent: ah_core::dashboard_wire::ViewerIntent,
+) -> Result<()> {
+    let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+    let outcome = crate::dashboard_lease::deliver_to_viewers(&control_sock, session_id, intent)
+        .await
+        .map_err(|reason| anyhow::anyhow!(reason))?;
+    print_json(&outcome)
+}
+
+async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {
+    let intent = ah_core::dashboard_wire::ViewerIntent::Popup {
+        popup: args.popup.into(),
+    };
+    deliver_session_intent(&args.session_id, intent).await
+}
+
+async fn handle_session_switch_account(args: SessionSwitchAccountArgs) -> Result<()> {
+    let intent = ah_core::dashboard_wire::ViewerIntent::SwitchAccount { to: args.to };
+    deliver_session_intent(&args.session_id, intent).await
 }

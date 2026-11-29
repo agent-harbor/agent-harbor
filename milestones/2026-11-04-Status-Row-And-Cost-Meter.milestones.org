@@ -1177,7 +1177,7 @@
 
 ** M9e: Intent delivery to session viewers (INT-AREQ4, INT-AREQ7)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M9c
    :executor: nixos-ci-bare-002 (status-bar-q2@ah-status-row)
    :END:
@@ -1215,6 +1215,13 @@
       file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
       description: (Moved from M9c, 2026-11-26, and from M9d to M9e by the manager, 2026-11-27: opening the popup needs M9e's delivery to the session viewer.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
       status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
+
+    - test_name: end to end from an Extension (M9d's verification, moved here)
+      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension
+      description: A granted Extension's widget click opens the cost popup of the session's viewer, and a refused intent changes nothing. Written once M9d and M9f have landed, with no stub and no skip.
+      status: waiting on M9d (its deliverables 1 and 5, and M9f part A, the install record it links through)
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
 
