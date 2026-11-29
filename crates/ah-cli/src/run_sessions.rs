@@ -1426,15 +1426,20 @@ impl RunSessions {
         provider: &str,
         mount_path: &Path,
         bound_clone: Option<(&Path, &str)>,
+        working_copy: Option<&str>,
     ) {
         let op = SessionOp::RecordWorkspace {
             provider: provider.to_string(),
             mount_path: mount_path.to_path_buf(),
             bound_clone: bound_clone.map(|(path, name)| (path.to_path_buf(), name.to_string())),
+            working_copy: working_copy.map(str::to_string),
         };
         match self.routed(op).await {
             Some(reply) => Self::settle("record the workspace", reply),
-            None => self.record_workspace_direct(provider, mount_path, bound_clone).await,
+            None => {
+                self.record_workspace_direct(provider, mount_path, bound_clone, working_copy)
+                    .await
+            }
         }
     }
 
@@ -1454,11 +1459,22 @@ impl RunSessions {
     /// `runtime_config` `workspace` object here, preserving every other key the
     /// launch already wrote. `in_place` is recorded only for a genuinely
     /// in-place working copy; anything else records its real provider.
+    ///
+    /// `mount_path` is where the agent sees its workspace. For a clone bound
+    /// over the source path in the agent's mount namespace (a direct launch's
+    /// ZFS/Btrfs `cow-overlay` workspace) that is the source path, and
+    /// `bound_clone` names the clone's own path and dataset — what
+    /// `ah session run` binds over it again (`crate::session_run`).
+    /// `working_copy` is the resolved working-copy mode
+    /// (`WorkingCopyMode::as_str`: `cow-overlay`, `worktree`, `in-place`), kept
+    /// as `workingCopy` (`specs/CLI/README.md` § "Session Workspace
+    /// Recording"); the REST projection does not read it.
     pub(crate) async fn record_workspace_direct(
         &self,
         provider: &str,
         mount_path: &Path,
         bound_clone: Option<(&Path, &str)>,
+        working_copy: Option<&str>,
     ) {
         if self.writes_suspended("recording the resolved workspace provider") {
             return;
@@ -1502,6 +1518,12 @@ impl RunSessions {
                     "clonePath": clone_path.to_string_lossy(),
                     "dataset": dataset,
                 }),
+            );
+        }
+        if let Some(working_copy) = working_copy {
+            workspace.insert(
+                "workingCopy".to_string(),
+                serde_json::Value::String(working_copy.to_string()),
             );
         }
         map.insert(
@@ -2723,6 +2745,7 @@ mod tests {
                 std::path::Path::new("/home/op/agent-harbor"),
                 "zfs_root/root/home-ah_branch_branch-x",
             )),
+            Some("cow-overlay"),
         )
         .await;
         let tenant = TenantContext::default();
@@ -2743,6 +2766,8 @@ mod tests {
         assert_eq!(ws.mount_path, "/home/op/agent-harbor");
         let bound = ws.bound_clone.expect("bound clone recorded");
         assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
+        // The resolved working-copy mode is kept beside them.
+        assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
     }
 
     #[test]

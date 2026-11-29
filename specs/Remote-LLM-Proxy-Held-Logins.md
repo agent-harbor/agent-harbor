@@ -503,7 +503,7 @@ directory's SHA-256>` appended when either variable is set), falling back
   checks are there to catch.
 
 - **grok's session reports and context snapshot.** A macOS device running
-  grok 1.0.70 on a held SuperGrok login (`ai --ah-lite -p hi grok`) found
+  grok 1.0.70 on a held SuperGrok login (a host-home `ah grok -- -p hi`) found
   the proxy refusing requests on both xAI hosts. grok 1.0.52 and 1.0.70
   send them whenever their product telemetry is on, which a real SuperGrok
   account's settings turn on (measured with the real binaries against the
@@ -542,7 +542,7 @@ directory's SHA-256>` appended when either variable is set), falling back
   [Grok-Build.md § Remote LLM proxy requests](3rd-Party-Agents/Grok-Build.md#remote-llm-proxy-requests).
 
 - **Which model a device's OpenCode runs on a held login.** A macOS device
-  (`ai --ah-lite -p hi opencode`, enrolled in remote mode) found the proxy
+  (a host-home `ah opencode -- -p hi`, enrolled in remote mode) found the proxy
   selecting a held ChatGPT login for OpenCode (Q39) and OpenCode then
   sending its turn to the OpenCode Zen gateway, where the proxy does not
   present that account: `502` (`account … is not presented to
