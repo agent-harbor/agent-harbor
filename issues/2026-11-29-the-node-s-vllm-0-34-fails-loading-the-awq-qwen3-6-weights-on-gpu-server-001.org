@@ -51,6 +51,31 @@
   extension mentions a "pinned CUDA path" and =UntypedStorage.from_file=, which
   fits the CUDA context.
 
+* What reproduces it (2026-11-29, nixos-ci-bare-003, CPU)
+
+  The exact error appears when a torch dispatch mode is active around
+  =get_tensor=. In the same environment, with
+  =torch._subclasses.fake_tensor.FakeTensorMode= entered:
+
+  #+begin_example
+  plain ok
+  fake FAIL ValueError("could not determine the shape of object type 'torch.storage.UntypedStorage'")
+  #+end_example
+
+  - Upstream reports agree. A vLLM pull request
+    (https://github.com/vllm-project/vllm/pull/47629) attributes intermittent
+    failures of this same message in worker processes to a leaked dispatch
+    mode. Older reports tie it to =FakeTensorMode=
+    (https://github.com/huggingface/safetensors/issues/441,
+    https://github.com/pytorch/pytorch/issues/106732).
+  - One unconfirmed report blames safetensors 0.8.0's mmap path instead
+    (https://github.com/wtdcode/vllm-backport/issues/86). Our CPU loads with
+    0.8.0 work, so a dispatch mode is the better-supported explanation.
+  - In vLLM 0.34, the JIT warmup enters a =FakeTensorMode=
+    (=model_executor/warmup/jit_warmup_triton_helper.py=). It runs after the
+    weights load (=kernel_warmup=, =warmup_kernels=), so it doesn't explain a
+    mode active during loading. Which mode is active is still unknown.
+
 * Expected
 
   IN-AREQ12's engines paragraph (approved 2026-11-29) has vLLM serve =llm=
@@ -59,11 +84,15 @@
 
 * Next steps
 
-  1. Reproduce with a GPU, in the next IN11 window or on any free CUDA host:
-     load one shard inside a process that has initialised CUDA, as vLLM's
-     worker does, and bisect between safetensors 0.8.0 and the version vLLM
-     0.34 pins upstream.
-  2. If safetensors 0.8.0 is the cause, pin the version vLLM's own
-     requirements name in =nix/inference-node/vllm-env= and record why.
+  1. In the next IN11 window, run vLLM with a diagnostic =sitecustomize= on
+     =PYTHONPATH= (window tooling only, never shipped). It wraps
+     =safetensors.safe_open=, and when =get_tensor= fails it logs the active
+     dispatch-mode stack and the call stack, then re-raises unchanged. It is
+     tested on CPU: vLLM's =weight_utils= picks up the wrapper, normal loads
+     are unchanged, and under =FakeTensorMode= it logs the mode and re-raises.
+  2. Fix it where the mode comes from. If it is vLLM's, carry the upstream
+     fix (PR 47629 or its successor) as a pinned patch, as the llama.cpp
+     series does. Only if no mode is active, bisect safetensors 0.8.0
+     against 0.7.x under a CUDA context, and pin with a recorded reason.
   3. Add a GPU-host check that loads one tensor of a real shard under vLLM's
      loader before any window measures it.
