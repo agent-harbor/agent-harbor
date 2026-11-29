@@ -24,6 +24,8 @@ pub mod cdp_login;
 pub mod cdp_mint;
 pub mod claude;
 pub mod claude_email_login;
+pub mod claude_full_login;
+pub mod claude_full_relogin;
 pub mod claude_rotation;
 pub mod config;
 pub mod copilot_login;

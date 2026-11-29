@@ -260,7 +260,8 @@ impl CloudCommandFailed {
     /// code table): 2 usage (with `invalid_session_id` and
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
     /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
-    /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, and 5
+    /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
+    /// `trusted_device_required`, and 5
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
@@ -272,6 +273,7 @@ impl CloudCommandFailed {
             "policy_refused" => 8,
             "no_pending_approval" => 9,
             "land_refused" => 10,
+            "trusted_device_required" => 11,
             _ => 5,
         }
     }
@@ -1219,6 +1221,7 @@ mod tests {
         assert_eq!(status("policy_refused"), 8);
         assert_eq!(status("no_pending_approval"), 9);
         assert_eq!(status("land_refused"), 10);
+        assert_eq!(status("trusted_device_required"), 11);
     }
 
     #[test]

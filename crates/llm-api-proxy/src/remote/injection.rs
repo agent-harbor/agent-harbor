@@ -993,6 +993,15 @@ pub enum InjectionError {
         /// Names the agent, the account and the fix.
         message: String,
     },
+    /// The provider refused this host as an untrusted device of a held
+    /// login's account. Not an expired login: a new login does not repair it.
+    #[error("{message}")]
+    HeldTrustedDeviceRequired {
+        /// The account name.
+        account: String,
+        /// Names the agent, the account and the refusal.
+        message: String,
+    },
     /// A held login cannot be refreshed now; retry later.
     #[error("{message}")]
     HeldRefreshUnavailable {
@@ -1124,6 +1133,9 @@ impl InjectionError {
         match failure {
             HeldFailure::NeedsLogin { .. } => Self::HeldNeedsLogin { account, message },
             HeldFailure::ReuseDetected => Self::HeldReuseDetected { account, message },
+            HeldFailure::TrustedDeviceRequired { .. } => {
+                Self::HeldTrustedDeviceRequired { account, message }
+            }
             HeldFailure::RefreshUnavailable { retry_after, .. } => Self::HeldRefreshUnavailable {
                 account,
                 // Rounded up: an agent that retries at once is refused again.
@@ -1203,6 +1215,7 @@ impl InjectionError {
             _ if self.is_final_policy_refusal() => 403,
             Self::HeldNeedsLogin { .. }
             | Self::HeldReuseDetected { .. }
+            | Self::HeldTrustedDeviceRequired { .. }
             | Self::GoogleNeedsLogin { .. }
             | Self::CursorKeyRejected { .. }
             | Self::CursorLoginExpired { .. }
@@ -1306,6 +1319,7 @@ impl InjectionError {
         match self {
             Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
             Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
+            Self::HeldTrustedDeviceRequired { .. } => ah_credentials::held::TRUSTED_DEVICE_REQUIRED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
             Self::GoogleRefreshUnavailable { .. } => {
@@ -6067,6 +6081,13 @@ mod tests {
                 502,
             ),
             (
+                InjectionError::HeldTrustedDeviceRequired {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
                 InjectionError::HeldReuseDetected {
                     account: account(),
                     message: message(),
@@ -6544,5 +6565,33 @@ mod tests {
             assert_eq!(session.binding().account.as_deref(), Some("account-a"));
             assert!(accounts.coordinator.counts().switches.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod trusted_device_tests {
+    use super::*;
+
+    /// CLD-M1 (operator decision 2026-11-26): a held login refused as an
+    /// untrusted device is refused with its own code, not as a needs-login.
+    #[test]
+    fn a_trusted_device_refusal_has_its_own_code() {
+        let account = Account::new("work".to_string(), AgentSoftware::Claude);
+        let error = InjectionError::held(
+            &account,
+            &HeldFailure::TrustedDeviceRequired {
+                refusal: "untrusted_device".into(),
+            },
+        );
+        assert!(matches!(
+            error,
+            InjectionError::HeldTrustedDeviceRequired { .. }
+        ));
+        assert_eq!(error.code(), ah_credentials::held::TRUSTED_DEVICE_REQUIRED);
+        assert_ne!(error.code(), ah_credentials::held::NEEDS_LOGIN);
+        assert!(
+            error.to_string().contains("not an expired login"),
+            "{error}"
+        );
     }
 }
