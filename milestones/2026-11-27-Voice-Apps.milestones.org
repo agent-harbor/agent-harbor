@@ -482,7 +482,8 @@
       status: pending
 
 *** Outstanding Tasks
-    - [ ] Operator: the start and end phrases and forms of address (D12); where the family plays (D8)
+    - [ ] Operator: the start and end phrases and forms of address (D12)
+    - [X] Where the family plays: the first tests run in the operator's office, in silent conditions (operator, 2026-11-29); the room for later stages is asked when they come
     - [ ] Verify a product route for a session's agent on the home Qwen (D16)
 
 ** VA-X2: Adult-only sessions on m1-mini
@@ -508,7 +509,8 @@
    :END:
 
 *** Deliverables
-    - [ ] The phone among the toys as microphone and speaker; m1-mini ignores the Пансион trigger; the desk's Manager wake paused
+    - [ ] The phone among the toys as microphone and speaker, in the operator's office in silent conditions (operator, 2026-11-29): the Extension's triggers and output bound to the office's room label (Voice-Apps.md § Rooms); m1-mini ignores the Пансион trigger; the desk's Manager wake paused
+    - [ ] Later stages: the play room's own binding, and noisier rooms, once VA-P1's noise conditions and a run with his voice in the room support them
 
 *** Verification
     - test_name: manual, operator-run
