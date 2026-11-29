@@ -1298,11 +1298,6 @@ durable audit trail; the database row is the index.
    Comment: Looks good, ship it.
 ```
 
-☐ A Manager's actions on a question add their own records (approved by the operator
-(Zahary Karadjov, 2026-11-27); not built): `Reframed as fb-…`, `Answered by the Manager`,
-`Passed on by the Manager`, `Proposal by the Manager` and
-`Withdrawn (superseded)`, each with the Manager's event fork's session id.
-
 ☐ **A reframed question** is a request a Manager's event fork creates while it evaluates
 an inbox item. The server stamps it with `reframes` (`inboxItemId`, `sessionId`,
 `requestId`), naming that item, and refuses a `reframes` naming any other

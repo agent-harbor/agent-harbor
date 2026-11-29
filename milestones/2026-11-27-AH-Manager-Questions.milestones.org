@@ -22,9 +22,8 @@
    | Part                                                                   | Owner                                                   |
    |------------------------------------------------------------------------+---------------------------------------------------------|
    | Manager-Agent*.md, Inbox-Prioritization.md, Agent-Question-Automation.md, the ah-lib Manager prompts | fm-mgr (edits sent to it before landing)  |
-   | Agent-Feedback.md: related options, =reframes=, =superseded=, the Feedback Log lines | :manager: @voice-mgr (main-manager, 2026-11-27: the spec had no owner) |
+   | Agent-Feedback.md: related options, =reframes=, =superseded=                       | :manager: @voice-mgr (main-manager, 2026-11-27: the spec had no owner) |
    | The WebUI parts (TDP-AREQ26, the related-options rendering)              | reviewed by ux-home@agent-upgrades                        |
-   | The old-school manager guide (dotfiles)                                 | manager-ux (given the shared terms)                       |
 
 ** The operator's direction (2026-11-27)
 
