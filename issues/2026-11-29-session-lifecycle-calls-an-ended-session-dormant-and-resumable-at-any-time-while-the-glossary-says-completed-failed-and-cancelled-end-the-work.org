@@ -1,4 +1,4 @@
-#+TITLE: Session-Lifecycle calls a session Dormant and resumable at any time once its agent exits, and delivery resumes any Dormant session, while the Glossary and Agent-Session-Supervision say completed, failed and cancelled sessions have ended their work
+#+TITLE: Delivery resumes a completed, failed or cancelled session, because the code maps every ended status to Dormant and resumes every Dormant session, while the specs say only a session whose execution alone ended is resumed
 
 * Issue
   :PROPERTIES:
@@ -6,7 +6,7 @@
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 8b3c12e15
   :area: specs/Session-Lifecycle.md § Session State, § Unified Delivery, § Resume / Continuation and Account Affinity; crates/ah-rest-api-contract/src/types.rs (SessionStatus::liveness); crates/ah-running-agent/src/session.rs (Session::end, Session::deliver)
-  :kind: contradiction
+  :kind: divergence
   :severity: medium
   :source: spec-review campaign 2026-11 (deep-think review of the session-core cluster, batch y4ah8), checked 2026-11-29
   :END:
@@ -66,6 +66,15 @@
   unaffected.
 
 * Evidence
+
+  2026-11-29: the specification side is settled. =47e6a4a42= (not yet on
+  =agents=, see the campaign's landing queue) makes Session-Lifecycle.md
+  agree with the Glossary: the Dormant row defers resumability to
+  Terminal Status, delivery resumes only a Dormant session whose status
+  ends the execution, and a delivery to a session whose work has ended is
+  refused with its status. The quotes under * Observed are of =8b3c12e15=,
+  before that commit. What remains is the code, which still follows the
+  old Dormant row; this record is the gap from the code to the text.
 
   Demonstrated by the comparison below over the documents and the code at
   agent-harbor =8b3c12e15= (=agents=, identical to the review snapshot

@@ -1,4 +1,4 @@
-#+TITLE: § Placement has each site admit from its own snapshot with an admission owner as an option, while OD-13 and OD-18 make the hub the owner that serializes every opening, and nothing implements that owner
+#+TITLE: No admission owner exists in code, so every site admits an account's openings from its own snapshot, while OD-13 and OD-18 make the hub the owner that serializes them
 
 * Issue
   :PROPERTIES:
@@ -6,7 +6,7 @@
   :recorded: 2026-11-29
   :observed_in: agent-harbor @ 8b3c12e15
   :area: specs/Credentials-Management.md § "Placement: one planner library, two selection sites" (Concurrency; Admission, horizon and pace at both sites) and § Operator decisions OD-13, OD-18; the 5-hour admission gate at both sites (crates/ah-cli/src/agent/credential_selection.rs, crates/llm-api-proxy/src/remote/selection.rs)
-  :kind: contradiction
+  :kind: divergence
   :severity: medium
   :source: spec-review campaign 2026-11 (deep-think review of the account-selection-policy-s2 cluster, batch y4ah8), checked 2026-11-29
   :END:
@@ -78,6 +78,14 @@
   3. a two-site test (* Confirmation).
 
 * Evidence
+
+  2026-11-29: the specification side is settled. =2dc64359b= (not yet on
+  =agents=, see the campaign's landing queue) rewrites § Placement's
+  Concurrency paragraph to state the planner owner as the admission owner
+  across sites (OD-13, OD-18), with the margin and the shares only where
+  no planner owner exists. The quotes under * Observed are of =8b3c12e15=,
+  before that commit. What remains is the implementation, listed under *
+  Expected, and the hub-unreachable rule, which no decision covers yet.
 
   Demonstrated by the comparison below over the document and the code at
   agent-harbor =8b3c12e15= (=agents=, identical to the review snapshot
