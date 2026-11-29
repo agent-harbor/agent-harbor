@@ -285,12 +285,12 @@
     - spec: specs/TUI-PRD.md
       sections: Task Window and Workspace Tools ("Where the tool runs")
       summary: A snapshot session's tool runs in a path-preserving view of its workspace (the clone bound over the source path), where `sudo` is unavailable.
-      commits: this commit
+      commits: 450d718cbb
       approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
     - spec: specs/CLI/session.md
       sections: ah session run
       summary: For a snapshot session, whose workspace is a clone bound over the source path, the command runs in a path-preserving view of that workspace, where `sudo` is unavailable.
-      commits: this commit
+      commits: 450d718cbb
       approval: approved 2026-11-29 by operator (relayed by ah-fleet-mgmt)
     - spec: specs/TUI-PRD.md
       sections: Task Window and Workspace Tools ("Where the tool runs")

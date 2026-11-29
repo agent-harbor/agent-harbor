@@ -139,6 +139,13 @@
   4. Decide, in the FS-Snapshots spec, when a per-workspace on-demand FUSE host
      ends. Have the FUSE tests that create one over a temporary source unmount
      it.
+  5. Keep the end-of-session Git inspection working. A direct AgentHarborFS
+     launch now records its branch directory as the session's workspace path
+     (TUI Workspace Tools M2), and the end-of-session Git inspection reads that
+     path. It still finds the directory only because the branch outlives the
+     launch. A fix that removes the branch when the agent exits must run that
+     inspection first, or it logs a warning instead of inspecting the agent's
+     work.
 
 * Cross-references
   - =issues/2026-11-29-a-direct-agentharborfs-kernel-transport-launch-preloads-the-interpose-shim-unbound-so-the-agent-cannot-list-a-directory.org=
