@@ -1,0 +1,142 @@
+#+TITLE: Session-Lifecycle calls a session Dormant and resumable at any time once its agent exits, and delivery resumes any Dormant session, while the Glossary and Agent-Session-Supervision say completed, failed and cancelled sessions have ended their work
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Session-Lifecycle.md § Session State, § Unified Delivery, § Resume / Continuation and Account Affinity; crates/ah-rest-api-contract/src/types.rs (SessionStatus::liveness); crates/ah-running-agent/src/session.rs (Session::end, Session::deliver)
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the session-core cluster, batch y4ah8), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Session-Lifecycle.md= § "Session State", the =Dormant= row: "No
+  live process. The session's history is persisted and complete; it can be
+  resumed at any time. A session is `Dormant` after the agent exits, after
+  it parks awaiting input, or after a controlled stop."
+
+  § "Unified Delivery": "**If `Dormant`** -- append the message to the
+  durable inbox and atomically transition to `Resuming`", with no
+  condition on the session's status.
+
+  The documents that define the statuses say an ended session is not
+  resumable:
+
+  - =specs/Glossary.md= § Terminal Status: "`completed`, `failed`,
+    `cancelled`, `finished` and `reclaimed` also end the session's work.
+    `stopped` and `interrupted` end only the execution: the session is
+    `Dormant`, keeps its resources and can be resumed under the same id".
+  - =specs/Agent-Session-Supervision.md= § 2.1: the outcome statuses
+    "carry the claim that nothing of that session's is still allocated".
+  - =specs/Session-Activity-States.md=, decision 5: "A `stopped` or
+    `interrupted` session is marked resumable; a `failed`, `cancelled` or
+    `completed` one is not."
+
+  Session-Lifecycle.md itself agrees with them elsewhere: "A Dormant
+  session (`stopped`, `paused`) keeps it" (the sealed credential), and the
+  start-up reconciliation exists so that "a session that finished is not
+  made resumable". The same paragraph says "resuming a session that already
+  completed, after a restart, is refused for want of its key", which makes
+  the refusal a side effect of the deleted credential and implies that
+  before a restart the resume goes ahead.
+
+  The code follows the Dormant row. Read, not run:
+  =SessionStatus::liveness= maps =Completed=, =Failed=, =Cancelled=,
+  =Finished= and =Reclaimed= to =SessionLiveness::Dormant=; =Session::end=
+  ("the session **terminates** (completed / failed / cancelled)") calls
+  =mark_dormant=; =Session::deliver= resumes on =Dormant= with no status
+  check.
+
+  An implementer following Session-Lifecycle.md resumes a completed,
+  failed or cancelled session when a message arrives, on a session whose
+  resources the outcome status says were released.
+
+* Expected
+
+  The Glossary governs: it is the canonical vocabulary and Agent-Session-
+  Supervision § 2.1 is the status taxonomy it cites. A session is resumed
+  under its own id only while its status ends just the execution
+  (=stopped=, =interrupted=, a paused status). A message for a session whose
+  work has ended is not resumed; delivery is refused with that cause, as §
+  "Unified Delivery" already requires for a session that no transport can
+  carry. A continuation under a new id (Fleet-Session-Archive.md § 5) is
+  unaffected.
+
+* Evidence
+
+  Demonstrated by the comparison below over the documents and the code at
+  agent-harbor =8b3c12e15= (=agents=, identical to the review snapshot
+  =8b3c12e1541e=). No program was run.
+
+  #+begin_src sh
+  grep -n -E 'it can be resumed at any time|If `Dormant`|refused for want of its key' specs/Session-Lifecycle.md
+  grep -n -E 'also end the session.s work|end only the execution' specs/Glossary.md
+  grep -n -E 'carry the claim that nothing of that session.s is still' specs/Agent-Session-Supervision.md
+  grep -n 'a `failed`, `cancelled` or `completed` one is not' specs/Session-Activity-States.md
+  sed -n '329,346p' crates/ah-rest-api-contract/src/types.rs
+  #+end_src
+
+  #+begin_example
+  100:| `Dormant`  | No live process. The session's history is persisted and complete; it can be resumed at any time. A session is `Dormant` after the agent exits, after it parks awaiting input, or after a controlled stop. |
+  125:- **If `Dormant`** -- append the message to the durable inbox and atomically transition to
+  212:  resuming a session that already completed, after a restart, is refused for want of its key.
+  27:  `finished` and `reclaimed` also end the session's work. `stopped` and
+  28:  `interrupted` end only the execution: the session is `Dormant`, keeps its
+  234:work ended, and carry the claim that nothing of that session's is still
+  616:   marked resumable; a `failed`, `cancelled` or `completed` one is not.
+      pub fn liveness(&self) -> SessionLiveness {
+          match self {
+              SessionStatus::Running => SessionLiveness::Live,
+              SessionStatus::Provisioning | SessionStatus::Resuming => SessionLiveness::Resuming,
+              SessionStatus::Queued
+              | SessionStatus::Pausing
+              | SessionStatus::Paused
+              | SessionStatus::Stopping
+              | SessionStatus::Stopped
+              | SessionStatus::Completed
+              | SessionStatus::Failed
+              | SessionStatus::Cancelled
+              | SessionStatus::Finished
+              | SessionStatus::Reclaimed
+              | SessionStatus::Interrupted
+              | SessionStatus::PausedByBudget => SessionLiveness::Dormant,
+          }
+      }
+  #+end_example
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim in part and corrected it. The reviewer said
+  the model lacks the distinction. The reader found that the other specs
+  draw it, so the defect is a contradiction plus a code divergence. It
+  also found that the reviewer's proposed "Terminal: no further delivery or
+  resume" state would wrongly forbid resuming =stopped= and =interrupted=
+  sessions, which are terminal and resumable. It did not read whether the
+  REST prompt handler (=handlers/sessions.rs=) refuses a prompt to an ended
+  session before it reaches =Session::deliver=, or the second projection
+  =From<TaskState> for SessionLiveness= in =crates/ah-domain-types=.
+
+  Searched every version of every record under =issues/= of agent-harbor
+  (=agents=, full history) and the live records of agent-harbor-pm
+  (=latest= =2121109=) for =Dormant=, =terminal status= and =Resuming=. The
+  hits are about resume mechanics (ZFS, Btrfs, credentials, inbox drain) and
+  about the =resources_released= reading of =stopped=; none about resuming
+  an ended session.
+
+* Related
+
+  - [[file:2026-11-13-sessionstatus-resources-released-says-a-stopped-or-interrupted-session-gave-its-resources-back.org][2026-11-13-sessionstatus-resources-released-says-a-stopped-or-interrupted-session-gave-its-resources-back]]
+    (the resource axis of the same statuses)
+
+* Confirmation
+
+  The contradiction is demonstrated by the comparison under * Evidence; no
+  program has to run for it to show. The code divergence is read. A test
+  of it belongs in =crates/ah-running-agent= beside the =deliver= tests: a
+  session ended with =SessionEndOutcome= completed, failed and cancelled,
+  each sent a message, is not resumed, and the delivery is refused naming
+  the status. The control: a session stopped and an interrupted one, sent
+  the same message, resume under the same id. A REST test in
+  =crates/ah-rest-server= covers the same through the prompt route.
