@@ -308,6 +308,11 @@
       description: 300 recording-only sessions listed at 50 and 200 per page and on later pages all report total 300.
       status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
       falsifying_mutation: Reasoned, not run (one more long build): without the fix, the 50-per-page request scans 200 recordings (50 x 4) and reports total 200.
+    - test_name: a_terminal_status_reported_three_times_is_written_once
+      file: crates/ah-rest-server/src/models.rs
+      description: A failed status reported by a REST transition, by the recorder and by a second transition is written once; after a resume, a later failed is written again.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      negative_control: running then failed after the first failed are both written.
     - test_name: test_origin_front_end_descriptor_mapping
       file: crates/ah-domain-types/src/session_origin.rs
       description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.

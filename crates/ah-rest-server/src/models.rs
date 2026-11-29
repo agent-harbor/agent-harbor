@@ -2699,6 +2699,34 @@ type DeliveryProjectionLatch = Arc<tokio::sync::OnceCell<()>>;
 type DeliveryProjectionRegistry =
     tokio::sync::Mutex<HashMap<DeliveryProjectionKey, DeliveryProjectionLatch>>;
 
+/// Whether `event` is a terminal status the session's history (`events`, in
+/// store order) already ends its status events with: a session's transition
+/// into a final status is written once, however many of its status writers
+/// (a REST update, the status its recorder publishes, the teardown that
+/// writes its row) report it (issue
+/// `2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed`).
+/// A status between them (a resume after a stop) makes a later terminal
+/// status a new transition, written again.
+pub(crate) fn repeats_the_terminal_status(
+    events: Option<&Vec<SessionEvent>>,
+    event: &SessionEvent,
+) -> bool {
+    let SessionEvent::Status(status) = event else {
+        return false;
+    };
+    if !status.status.is_terminal() {
+        return false;
+    }
+    events
+        .and_then(|events| {
+            events.iter().rev().find_map(|earlier| match earlier {
+                SessionEvent::Status(earlier) => Some(&earlier.status),
+                _ => None,
+            })
+        })
+        .is_some_and(|last| last == &status.status)
+}
+
 pub struct DatabaseSessionStore {
     db: Arc<Database>,
     /// Where a session's LLM credential is kept at rest
@@ -4441,11 +4469,14 @@ impl DatabaseSessionStore {
 
     /// Append one event to every session representation before allowing the
     /// next producer for that session to proceed.
+    /// Store and broadcast `event`; `false` when it was dropped as a repeat
+    /// of the terminal status the session's history already ends its status
+    /// events with ([`repeats_the_terminal_status`]).
     async fn append_and_broadcast_event(
         &self,
         session_id: &str,
         event: SessionEvent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let (event_kind, tool_id) = classify_event_for_timing(&event);
         tracing::debug!(
             target: "ah_timing",
@@ -4463,6 +4494,17 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+
+        // Under the append lock, so two writers of the same terminal status
+        // cannot both pass the check.
+        if repeats_the_terminal_status(self.events.read().await.get(session_id), &event) {
+            tracing::debug!(
+                session_id = %session_id,
+                event = ?event,
+                "DatabaseSessionStore: dropping a repeat of the session's terminal status"
+            );
+            return Ok(false);
+        }
 
         let event_idx;
         {
@@ -4530,7 +4572,7 @@ impl DatabaseSessionStore {
         }
         self.event_observers.notify(session_id, &event);
 
-        Ok(())
+        Ok(true)
     }
 
     /// Broadcast an event whose durable/cache projections are already
@@ -4742,7 +4784,9 @@ impl DatabaseSessionStore {
     }
 
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        self.append_and_broadcast_event(session_id, event.clone()).await?;
+        if !self.append_and_broadcast_event(session_id, event.clone()).await? {
+            return Ok(());
+        }
 
         // Fan-out to parent session (if registered). SubAgent events are not
         // fanned out again to avoid recursive wrapping.
@@ -4768,7 +4812,7 @@ impl DatabaseSessionStore {
                 serde_json::to_string(event).unwrap_or_default(),
                 event.timestamp(),
             );
-            self.append_and_broadcast_event(&parent_id, wrapped).await?;
+            let _ = self.append_and_broadcast_event(&parent_id, wrapped).await?;
         }
         Ok(())
     }
@@ -9838,6 +9882,65 @@ mod tests {
         DatabaseSessionStore::apply_session_filters(&mut cached, &either);
         assert_eq!(cached.len(), 1, "the in-memory filter reads the list too");
 
+        Ok(())
+    }
+
+    /// A session's transition into a final status is written once, though
+    /// its status writers report it three times: a REST transition, the
+    /// status its recorder publishes, a second transition (issue
+    /// `2026-11-29-a-failed-session-writes-its-terminal-status-event-three-times-so-its-history-grows-after-it-reads-failed`).
+    /// Negative control: a resume in between makes a later `failed` a new
+    /// transition, written again.
+    ///
+    /// @tag ah-rest-server sessions
+    /// @spec specs/Session-Lifecycle.md
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_terminal_status_reported_three_times_is_written_once() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), &session_id);
+
+        let any = [
+            SessionStatus::Queued,
+            SessionStatus::Running,
+            SessionStatus::Failed,
+        ];
+        store
+            .transition_session_status(&session_id, &any, SessionStatus::Failed)
+            .await?;
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Failed, 2))
+            .await?;
+        store
+            .transition_session_status(&session_id, &any, SessionStatus::Failed)
+            .await?;
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        assert_eq!(
+            statuses(&events),
+            vec![SessionStatus::Queued, SessionStatus::Failed],
+            "a repeated terminal status was written again"
+        );
+
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Running, 3))
+            .await?;
+        store
+            .add_session_event(&session_id, SessionEvent::status(SessionStatus::Failed, 4))
+            .await?;
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        assert_eq!(
+            statuses(&events),
+            vec![
+                SessionStatus::Queued,
+                SessionStatus::Failed,
+                SessionStatus::Running,
+                SessionStatus::Failed
+            ],
+            "a terminal status after a resume is a new transition"
+        );
         Ok(())
     }
 
