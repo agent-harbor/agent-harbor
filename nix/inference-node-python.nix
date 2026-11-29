@@ -890,9 +890,22 @@ let
         });
       };
   };
+
+  # vLLM's own CLI (`vllm serve …`, the launch plan in
+  # crates/ah-inference-node/src/engines.rs), as the node's `vllm` program.
+  ah-vllm = pkgs.runCommand "ah-vllm-${vllm-env.pythonSet.vllm.version}" { } ''
+    mkdir -p $out/bin
+    cat > $out/bin/ah-vllm <<EOF
+    #!${pkgs.runtimeShell}
+    set -eu
+    exec ${vllm-env}/bin/vllm "\$@"
+    EOF
+    chmod +x $out/bin/ah-vllm
+  '';
 in
 {
   inherit
+    ah-vllm
     vllm-env
     voice-engines-check
     voice-nvidia-notices

@@ -103,6 +103,7 @@ const LLAMA_ARGS: &[&str] = &[
 const TALKER_ARGS: &[&str] = &["prefill", "keep-warm", "voice-ref"];
 const SPEACHES_ARGS: &[&str] = &["compute-type"];
 const KOKORO_ARGS: &[&str] = &["voice"];
+const VLLM_ARGS: &[&str] = &["context", "slots", "gpu-memory-utilization", "kv-type"];
 
 /// The program each engine kind runs when the configuration does not name
 /// one: found on `PATH` (the NixOS module and the image put them there).
@@ -112,6 +113,7 @@ pub fn default_program(engine: &str) -> Option<&'static str> {
         "voice-talker" => Some("ah-voice-talker"),
         "speaches" => Some("ah-speaches"),
         "kokoro" => Some("ah-kokoro-fastapi"),
+        "vllm" => Some("ah-vllm"),
         _ => None,
     }
 }
@@ -188,7 +190,29 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
             str_arg(cfg, "voice", "af_heart")?;
             Ok(())
         }
+        "vllm" => {
+            check_args(cfg, VLLM_ARGS)?;
+            int_arg(cfg, "context", 1)?;
+            int_arg(cfg, "slots", 1)?;
+            str_arg(cfg, "kv-type", "auto")?;
+            gpu_memory_fraction(cfg)?;
+            Ok(())
+        }
         other => Err(LaunchError::UnknownEngine(other.into())),
+    }
+}
+
+/// vLLM's `--gpu-memory-utilization`: a fraction in (0, 1], given as a
+/// string ("0.92") so the TOML stays exact. Defaults to vLLM's own 0.90.
+fn gpu_memory_fraction(cfg: &EngineConfig) -> Result<String, LaunchError> {
+    let v = str_arg(cfg, "gpu-memory-utilization", "0.90")?;
+    match v.parse::<f64>() {
+        Ok(f) if f > 0.0 && f <= 1.0 => Ok(v),
+        _ => Err(LaunchError::BadArg {
+            engine: cfg.engine.clone(),
+            key: "gpu-memory-utilization".into(),
+            expected: "a fraction in (0, 1], as a string such as \"0.90\"",
+        }),
     }
 }
 
@@ -402,6 +426,53 @@ pub fn launch_with_extras(
                 key_enforced: false,
             })
         }
+        "vllm" => {
+            // vLLM serves the model's directory of safetensors directly
+            // (https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html),
+            // split tensor-parallel across the engine's GPUs, with automatic
+            // prefix caching on (IN-AREQ12). The model's own tokenizer and
+            // chat template are in its directory, so nothing reaches the Hub.
+            for (k, v) in [
+                ("HF_HUB_OFFLINE", "1"),
+                ("TRANSFORMERS_OFFLINE", "1"),
+                ("VLLM_NO_USAGE_STATS", "1"),
+                ("DO_NOT_TRACK", "1"),
+            ] {
+                env.insert(k.into(), v.into());
+            }
+            let tp = cfg.gpus.len().max(1);
+            let served = cfg.alias.clone().unwrap_or_else(|| model.id.clone());
+            Ok(Launch {
+                program,
+                args: vec![
+                    "serve".into(),
+                    model_dir.display().to_string(),
+                    "--served-model-name".into(),
+                    served,
+                    "--host".into(),
+                    listen.into(),
+                    "--port".into(),
+                    cfg.port.to_string(),
+                    "--tensor-parallel-size".into(),
+                    tp.to_string(),
+                    "--max-model-len".into(),
+                    int_arg(cfg, "context", 32768)?.to_string(),
+                    "--max-num-seqs".into(),
+                    int_arg(cfg, "slots", 8)?.to_string(),
+                    "--gpu-memory-utilization".into(),
+                    gpu_memory_fraction(cfg)?,
+                    "--kv-cache-dtype".into(),
+                    str_arg(cfg, "kv-type", "auto")?,
+                    "--enable-prefix-caching".into(),
+                ],
+                env,
+                health_path: "/health".into(),
+                links: Vec::new(),
+                writes: Vec::new(),
+                warmup_post: None,
+                key_enforced: false,
+            })
+        }
         "kokoro" => {
             // MODEL_DIR/v1_0/kokoro-v1_0.pth, with config.json beside it.
             let wrap = model_dir.join(".kokoro");
@@ -456,6 +527,12 @@ pub fn apply_key(launch: &mut Launch, engine: &str, key_file: &Path, key: &str) 
         }
         "speaches" => {
             launch.env.insert("API_KEY".into(), key.to_string());
+            launch.key_enforced = true;
+        }
+        // vLLM checks `Authorization: Bearer` on its OpenAI routes when
+        // VLLM_API_KEY is set; the environment keeps it off the command line.
+        "vllm" => {
+            launch.env.insert("VLLM_API_KEY".into(), key.to_string());
             launch.key_enforced = true;
         }
         _ => {}
@@ -627,6 +704,47 @@ args = { context-per-slot = 262144, slots = 8 }"#,
             l.warmup_post.as_deref(),
             Some("/api/ps/Systran/faster-whisper-large-v3")
         );
+    }
+
+    /// vLLM serves the model's safetensors directory, tensor-parallel across
+    /// the engine's GPUs, with prefix caching on (IN-AREQ12), and takes the
+    /// node's key from the environment, never the command line.
+    #[test]
+    fn vllm_serves_the_directory_tensor_parallel_with_prefix_caching() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("qwen3.6-35b-a3b-awq4").unwrap();
+        let cfg = engine(
+            "capability = \"llm\"\nengine = \"vllm\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nalias = \"local-default\"\nport = 8080\ngpus = [0, 1]\nargs = { context = 65536, slots = 4, gpu-memory-utilization = \"0.92\", kv-type = \"fp8\" }\n",
+        );
+        let mut l = launch(&cfg, model, Path::new("/m/awq"), "0.0.0.0", None).unwrap();
+        assert_eq!(l.program, PathBuf::from("ah-vllm"));
+        let a = l.args.join(" ");
+        for want in [
+            "serve /m/awq",
+            "--served-model-name local-default",
+            "--tensor-parallel-size 2",
+            "--max-model-len 65536",
+            "--max-num-seqs 4",
+            "--gpu-memory-utilization 0.92",
+            "--kv-cache-dtype fp8",
+            "--enable-prefix-caching",
+            "--port 8080",
+        ] {
+            assert!(a.contains(want), "{want} missing from {a}");
+        }
+        assert_eq!(l.env["HF_HUB_OFFLINE"], "1");
+        apply_key(&mut l, "vllm", Path::new("/run/secrets/k"), "s3cret");
+        assert_eq!(l.env["VLLM_API_KEY"], "s3cret");
+        assert!(l.key_enforced);
+        assert!(
+            !l.args.join(" ").contains("s3cret"),
+            "the key is never an argument"
+        );
+
+        let bad = engine(
+            "capability = \"llm\"\nengine = \"vllm\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nport = 8080\nargs = { gpu-memory-utilization = \"1.5\" }\n",
+        );
+        assert!(matches!(validate(&bad), Err(LaunchError::BadArg { .. })));
     }
 
     /// A Speaches engine serves its `extra-models` beside its model: each gets
