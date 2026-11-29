@@ -153,7 +153,8 @@ pub struct Boundary {
 
 impl Boundary {
     /// The bytes that go at this boundary for `note` (a rendered note,
-    /// [`ah_domain_types::proxy_note::render_proxy_note`]) with id `note_id`.
+    /// [`ah_domain_types::proxy_note::render_proxy_note`]) with id `note_id`,
+    /// which only an OpenAI Responses item id carries: the text does not.
     pub fn render(&self, note_id: &str, note: &str) -> Vec<u8> {
         let hex = note_id.strip_prefix(NOTE_ID_PREFIX).unwrap_or(note_id);
         let item_id = format!("{RESPONSES_NOTE_ITEM_PREFIX}{hex}");

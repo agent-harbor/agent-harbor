@@ -381,7 +381,25 @@ async fn build_diff_plan(
 /// `disable` all mean no automatic snapshots. They used to mean
 /// auto-detection, which on a ZFS host snapshotted the whole dataset under an
 /// in-place session's workspace after every tool event.
+///
+/// A session whose workspace is a clone bound over its source path in the
+/// agent's own mount namespace (a direct launch's ZFS/Btrfs `cow-overlay`
+/// workspace: `workspace.boundClone` names a clone path other than
+/// `workspace.mountPath`) takes none either. Its record names the provider
+/// that made the clone, as the launch records it (`specs/CLI/README.md`
+/// § "Session Workspace Recording"), not a request for these snapshots, and
+/// its `mountPath` is the source checkout, a dataset the session does not
+/// own; the launch's own snapshot hook takes its continuous snapshots when
+/// the launch opted in (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
+/// § "Continuous snapshots are opt-in").
 pub fn session_snapshot_provider(session: &Session) -> Option<SnapshotProviderKind> {
+    let bound_over_its_source = session.workspace.bound_clone.as_ref().is_some_and(|clone| {
+        let clone_path = clone.clone_path.trim();
+        !clone_path.is_empty() && Path::new(clone_path) != Path::new(&session.workspace.mount_path)
+    });
+    if bound_over_its_source {
+        return None;
+    }
     parse_named_snapshot_provider(&session.workspace.snapshot_provider)
 }
 
@@ -845,6 +863,42 @@ leaked_readonly_mounts={leaked:?}"
                 log_path.display()
             );
         }
+    }
+
+    /// A direct launch's clone bound over its source path records the
+    /// clone's provider, but its `mountPath` is the source checkout: no
+    /// automatic snapshot may be taken of it. A clone recorded at the
+    /// workspace path itself (the executor's own sessions) still opts in by
+    /// its provider.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_clone_bound_over_its_source_takes_no_automatic_snapshots() {
+        let log_path = write_test_log(
+            "a_clone_bound_over_its_source_takes_no_automatic_snapshots",
+            "REST auto-snapshot of a bound clone\n",
+        );
+        let mut session = test_session("bound", Path::new("/w/repo"), &log_path);
+        session.workspace.snapshot_provider = "zfs".to_string();
+        session.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/tmp/ah-zfs-clones/pool-w-ah_branch_x".to_string(),
+            dataset: "pool/w-ah_branch_x".to_string(),
+        });
+        assert_eq!(
+            session_snapshot_provider(&session),
+            None,
+            "full log: {}",
+            log_path.display()
+        );
+        session.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: session.workspace.mount_path.clone(),
+            dataset: "pool/w-ah_branch_x".to_string(),
+        });
+        assert_eq!(
+            session_snapshot_provider(&session),
+            Some(SnapshotProviderKind::Zfs),
+            "full log: {}",
+            log_path.display()
+        );
     }
 
     #[tokio::test]
