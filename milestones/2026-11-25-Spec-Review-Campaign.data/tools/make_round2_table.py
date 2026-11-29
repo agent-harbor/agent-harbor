@@ -29,13 +29,29 @@ def retarget(cluster: dict, mirror_of: dict[str, tuple[str, str]],
     """Copy of `cluster` with every checkout replaced by its mirror path and re-pinned.
     `mirror_of[checkout] = (mirror path, branch)`; `tip_of[mirror path] = (commit, date)`."""
     text = json.dumps(cluster)
-    for co, (mirror, _) in mirror_of.items():
+    # Longest checkout first: ~/ah/dev/agent-harbor is a prefix of ~/ah/dev/agent-harbor/platform.
+    for co, (mirror, _) in sorted(mirror_of.items(), key=lambda kv: -len(kv[0])):
         text = text.replace(json.dumps(co)[1:-1], mirror)
     out = json.loads(text)
     for r in out.get("resolved_at") or []:
         r["commit"], r["date"] = tip_of[r["repo"]]  # `repo` is the mirror path by now
         r["ref"] = next(b for m, b in mirror_of.values() if m == r["repo"])
     return out
+
+
+def preferred_branch(mirror: Path, branch: str, unstable: str = "agents") -> str:
+    """The branch a bundle must be packed from. Product repositories land work on `unstable`
+    (`agents`) long before it reaches the mainline, so a bundle packed from the mainline reviews
+    stale specs (operator, 2026-11-29). When the mirror has `unstable` and it is not behind
+    `branch`, use it; otherwise keep `branch`."""
+    def has(ref: str) -> bool:
+        return subprocess.run(["git", "-C", str(mirror), "rev-parse", "-q", "--verify",
+                               f"refs/heads/{ref}"], capture_output=True).returncode == 0
+    if not (has(unstable) and has(branch)):
+        return branch
+    behind = subprocess.run(["git", "-C", str(mirror), "rev-list", "--count", f"{unstable}..{branch}"],
+                            check=True, capture_output=True, text=True).stdout.strip()
+    return unstable if behind == "0" else branch
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     mirror_of, tip_of = {}, {}
     for co, ref in old.items():
         remote, _, branch = ref.partition("/")
-        branch = over.get(co, branch)
+        branch = over.get(co) or preferred_branch(a.root / "mirrors" / _mirror_name(f"{co}@{remote}"), branch)
         mirror = a.root / "mirrors" / _mirror_name(f"{co}@{remote}")
         if not mirror.is_dir():
             raise SystemExit(f"no mirror for {co} at {mirror}; run round2_candidates.py first")

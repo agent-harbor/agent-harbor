@@ -72,3 +72,18 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - Re-review prompts never mention earlier rounds or findings (the first-round prompts already follow this; `make_prompts.py` refuses priming words).
 - Confirmation is fanned out over fleet hosts as reviews finish: `tools/make_filing_packages.py` cuts per-project batches, each batch is one fleet session (briefs in `experiment/filing-briefs/`).
 - The unconfirmed-issue bound (guide default 10 per project) still applies to what is filed as `provisional` at once; findings beyond it wait in the batch's `deferred` list.
+
+## 2026-11-29 Operator rules from chat (round 2)
+
+- **Bundles are packed from the latest spec text.** A review of a stale spec is an operational defect.
+  For repositories that keep their specs in-repo and have an `agents` branch, bundles are packed from
+  `agents` (`make_round2_table.py` `preferred_branch`, which picks `agents` unless the mainline holds
+  commits it lacks). Round 1 packed agent-harbor and platform from `dev`, 8,315 commits behind
+  `agents`, so those 26 clusters are re-reviewed in round 2 (wave 2, `~/spec-review-run-r2b`).
+- **Spec fixes do not inflate specs.** When the right behaviour is already sufficiently described, a
+  reviewer's miss is not a defect of the spec: no extra explanation, pointers or restatements. Follow
+  the spec-writing guides. A fix pass does check for DRY violations, which can trip a reviewer.
+  Confirmation brief Stage E amended accordingly; verdict subtypes `already specified: reviewer miss`
+  and `already specified: spec lags code`.
+- **Reviews time out after one hour by default and retry up to twice** (operator, 2026-11-29: ChatGPT
+  times out in the browser; `run_round.py` defaults 3600 s and 3 attempts).
