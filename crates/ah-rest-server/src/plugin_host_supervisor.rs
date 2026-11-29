@@ -953,19 +953,30 @@ async fn pump_stdout_with_replies<R>(
                 let Some(replies) = replies.as_ref() else {
                     continue;
                 };
-                if let crate::plugin_intents::IntentLine::Answer { tenant, result } =
-                    crate::plugin_intents::decide(
-                        envelope.scope.as_deref(),
-                        envelope.tenant.as_deref(),
-                        &envelope.params,
-                        &crate::plugin_intents::NoLinks,
-                    )
-                {
-                    let _ = replies.send(crate::plugin_intents::result_line(
-                        tenant.as_deref(),
-                        &result,
-                    ));
-                }
+                // The tenant's grants are read from the database, so the
+                // answer is decided off this loop.
+                let replies = replies.clone();
+                let (scope, tenant, params) = (
+                    envelope.scope.clone(),
+                    envelope.tenant.clone(),
+                    envelope.params,
+                );
+                tokio::spawn(async move {
+                    if let crate::plugin_intents::IntentLine::Answer { tenant, result } =
+                        crate::plugin_intent_grants::decide_with_grants(
+                            crate::plugin_tenancy::current_plugin_db(),
+                            scope.as_deref(),
+                            tenant.as_deref(),
+                            &params,
+                        )
+                        .await
+                    {
+                        let _ = replies.send(crate::plugin_intents::result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
+                    }
+                });
             }
             "slot/upsert" => {
                 if let Ok(params) = serde_json::from_value::<SlotUpsertParams>(envelope.params) {
@@ -1063,6 +1074,23 @@ fn backoff(n: usize, config: &PluginHostConfig) -> Duration {
 /// Resolve `plugins_dir` under a repo root (used by the server wiring + tests).
 pub fn default_plugins_dir_under(root: &Path) -> PathBuf {
     root.join("js-libs/plugin-host/tests/fixtures/plugins-live-x5")
+}
+
+/// The running plugin host, registered once the server spawned it so the
+/// Extension install routes and the per-tenant enablement routes can reload it.
+/// Held as a `Weak`, so it never keeps the child alive past `serve()` teardown.
+static HOST_SUPERVISOR: std::sync::RwLock<Option<std::sync::Weak<PluginHostSupervisor>>> =
+    std::sync::RwLock::new(None);
+
+/// Register the running plugin host.
+pub fn register_host_supervisor(supervisor: &std::sync::Arc<PluginHostSupervisor>) {
+    *HOST_SUPERVISOR.write().expect("host supervisor registry") =
+        Some(std::sync::Arc::downgrade(supervisor));
+}
+
+/// The running plugin host, if one is registered and still alive.
+pub(crate) fn current_supervisor() -> Option<std::sync::Arc<PluginHostSupervisor>> {
+    HOST_SUPERVISOR.read().ok()?.as_ref()?.upgrade()
 }
 
 #[cfg(test)]

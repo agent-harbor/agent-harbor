@@ -31,7 +31,7 @@
    |-------------------+-------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
    | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M15a, M15, M2c, M2d, M15b, M2e, M9b, M9c, M6b, M6c | the status row, ledger, template and popup work, in dependency order; M2c, M2d, M15b, M2e, M9b and M9c are landed, M6b and M6c are reviewed and land (M6c's real weights wait for the proxy deploy and data) |
    | nixos-ci-bare-001 | M4, M11, M6, M7                                                   | breakdown, side-call catalogue, plan cost and runway; alongside M5                                                                                              |
-   | nixos-ci-bare-002 | M9f, M9d, M9e                                                     | M9f and M9d by status-bar-m9b (manager, 2026-11-26 and 2026-11-27; locked steps on arch); M9e by status-bar-q2 after M9c (manager, 2026-11-25)                  |
+   | nixos-ci-bare-002 | M9f, M9d, M9g, M9e                                                | M9f, M9d and M9g by status-bar-m9b (manager, 2026-11-26 and 2026-11-27; locked steps on arch); M9e by status-bar-q2 after M9c (manager, 2026-11-25)             |
    | m1                | M8                                                                | the macOS terminal check, once m1's main workspace can cut a campaign again                                                                                     |
    | home-pc           | M12-spec, M13, M12d, M12a, M12e, M12b, M12c                       | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12); M12e (per-user preferences storage) after M12a, by the operator on 2026-11-14 |
    Moved 2026-11-14: M4, M11, M6 and M7 are on nixos-ci-bare-001, as the manager assigned them. They were queued on nixos-ci-bare-004 and moved after two OOM kills on that host.
@@ -80,7 +80,9 @@
    2. There is one install path. "Extras" is the old name of the Extensions system, and the extras marketplace is the Extensions marketplace; Plugin-Framework.md already retires the standalone =ah-extra.json= envelope into =extension.toml='s =[[ui_plugins]]=, but =plugin_install.rs= (X8c), =ah-agents='s =extras_install.rs= and =POST /api/v1/extras/install= never followed. The =ah-extra.json= install path is retired: the server installs Extensions through the verified EX18 transaction (=install_verified_extra=), which records =installed=, =parts= and =grants= and stages each =ui_plugin= into the plugin host under its manifest id; the link is manifest id → Extension, part path, publisher. Extras is renamed Extensions in the REST routes, the CLI, the code and the specs, replaced with no aliases unless an existing client needs one. This is its own milestone, M9f, which M9d depends on.
    3. The WebUI approval screen is part of M9d: install shows each plugin's requested capabilities, intent forms included, with approve, narrow, deny and revoke-one-grant, next to the REST routes and CLI verbs. The screen starts from the TaskDetails and Portal Storybook stories, with its stories written first.
 
-   2026-11-27 (status-bar-m9b): the rename finishes what the Extensions rebranding plan (=2026-09-25-Extensions.milestones.org=, M3 to M6, last touched 2026-10-18, no executor) left open; M9f does those items and checks them off there as they land. The rename is about 300 files, so M9f lands in parts: the install path first (part A), then the routes and CLI, then the code and specs. M9d's work starts on part A's install record and lands after M9f.
+   2026-11-27 (status-bar-m9b): the rename finishes what the Extensions rebranding plan (=2026-09-25-Extensions.milestones.org=, M3 to M6, last touched 2026-10-18, no executor) left open, and touches about 300 files. So the operator's item 2 is two milestones: M9f is the one install path and the retirement of =ah-extra.json= (what M9d's link needs), and M9g is the rename of the routes, the CLI, the code and the specs, doing those items of the rebranding plan and checking them off there as they land. M9d depends on M9f; M9g follows.
+
+   2026-11-27 (manager): the split into M9f and M9g is confirmed. M9g keeps aliases only for the two deployed clients outside this repository, the website's =GET /api/v1/marketplace/extras= and the platform's =/api/v1/catalog/extras=; the spec names each alias's client, and an issue tracks dropping each once its client moves. M9g implements the spec's unfiltered =GET /api/v1/extensions= listing and moves the Workspace Template catalog where the spec puts it (the manager is told if the spec does not say). M9d's end-to-end popup test moves to M9e (status-bar-q2), since opening the popup needs M9e's delivery; M9d closes on its route tests for the owner layer and updates. Hosted PostgreSQL without the owner grants table is acceptable while multi-tenant install is not offered; Extensions.md records it as a known limit, with an issue.
 
    2026-11-26 (manager): M9c is landed (=404a80ea99a4=). M9d moves from nixos-ci-bare-003, still busy with M6b, to status-bar-m9b on nixos-ci-bare-002, which built M9c; its locked commits and pushes run on arch while nixos-ci-bare-002's heavy-build queue is long. The operator's decision of 2026-11-25 governs it: each hosted plugin is tied to its installed Extension's =extensions.<name>.grants= record, grants are approved at install and again when an update widens them (the EX18 update policies), each grant can be revoked on its own, and a plugin's intents stay refused until the link exists for it.
 
@@ -1079,37 +1081,34 @@
       vacuity_guard: The confirmed join appears on the server's live roster; the cancelled one does not.
       negative_control: A cancelled join leaves the roster as it was.
 
-** M9f: One install path: Extensions installed through the verified transaction, =ah-extra.json= retired, extras renamed Extensions
+** M9f: One install path: Extensions installed through the verified transaction, =ah-extra.json= retired
    :PROPERTIES:
    :status: in_progress
    :depends_on: M9c
    :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
    :END:
 
-   The operator's decision of 2026-11-27 (item 2 above): "extras" is the old name of the Extensions system, and the server has one install path for an Extension and its UI plugins. Split out of M9d, which needs this install record for its link.
+   The operator's decision of 2026-11-27 (item 2 above): "extras" is the old name of the Extensions system, and the server has one install path for an Extension and its UI plugins. Split out of M9d, which needs this install record for its link; the rename is M9g.
 
-   Governing text: Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Plugin-Framework.md § Packaging: Plugins and Extensions (the =ah-extra.json= envelope retired into =extension.toml='s =[[ui_plugins]]=); REST-Service/API.md; CLI/extensions.md; the open items of =2026-09-25-Extensions.milestones.org= M3 to M6.
+   Governing text: Extensions.md § Capability-bearing parts and grants and § Per-plugin update authorization (EX18); Plugin-Framework.md § Packaging: Plugins and Extensions (the =ah-extra.json= envelope retired into =extension.toml='s =[[ui_plugins]]=); REST-Service/API.md § Extensions.
 
 *** Deliverables
-    - [ ] A. The install path. =POST /api/v1/extensions/install= (and =ah extensions add=) installs an Extension through =install_verified_extra=, recording =extensions.<name>.installed=, =.parts= and =.grants= from the request's approvals; each =[[ui_plugins]]= part is staged into the plugin host's directory under its =ah-plugin.json= id and each agent-skill part lands in the agents' skill directories, as the X8c path did; the install record keeps each staged plugin's manifest id with its Extension, part path and publisher. Disabling or removing the Extension unstages its plugins.
+    - [ ] A. The install path. =POST /api/v1/extensions/install= installs an Extension from a signed registry through =install_verified_extra= into the installing organization's owner grants record (a new table, =extension_owner_grants=), recording =extensions.<name>.installed=, =.parts= and =.grants= from the request's approvals, with the org's =extensions= fragment as the administrator ceiling; =POST /api/v1/extensions/install/plan= lists what each part requests first. Each =[[ui_plugins]]= part is staged into the plugin host's directory under its =ah-plugin.json= id and the host reloads; the install record keeps each plugin's manifest id with its part (=installed.ui-plugins=), beside the publisher. Agent skills ship as the Extension's =[[skills]]= and reach agents through the launch path's delivery, which replaces the X7d landing at install. =POST /api/v1/extensions/uninstall= removes the organization's record and unstages the plugins once no organization has it installed.
     - [ ] B. =ah-extra.json= retired. =ExtraBundle=, =plugin_install.rs='s =install_extra=, =POST /api/v1/plugin/extras/{install,disable}=, =ah-agents='s =extras_install.rs= and the plugin host's =ah-extra.json= reader are removed; their tests move to the Extension install.
-    - [ ] C. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
-    - [ ] D. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history.
 
 *** Verification
     - test_name: an Extension installed through the one path
       file: =crates/ah-rest-server= tests with a real plugin host and a fixture Extension
-      description: A signed fixture Extension with a =[[ui_plugins]]= part and an agent skill, installed through =POST /api/v1/extensions/install=, has its install, parts and grants records written, its plugin running under its manifest id, its skill landed, and its link resolved; disabling it stops the plugin and drops the link.
+      description: A signed fixture Extension with a =[[ui_plugins]]= part and an agent skill, installed through =POST /api/v1/extensions/install=, has its install, parts and grants records written in the organization's owner grants record, its plugin running under its manifest id, and its link resolved for that organization and no other; removing it stops the plugin and drops the link.
       status: pending
       vacuity_guard: The running plugin is asserted through the host's plugin list, not the staging directory.
-      negative_control: An unsigned artifact is refused =UnauthenticatedPublisher= and stages nothing.
-    - test_name: no extras surface is left
-      file: a repository check run by the test suite
-      description: No =ah-extra.json= reader, =/api/v1/extras= or =/api/v1/plugin/extras= route, =ah extras= alias or =Extra*= public type remains outside recorded history and the aliases the manager approved.
-      status: pending
-      vacuity_guard: The check finds a planted =/api/v1/extras= route.
-      negative_control: History notes in milestones and dated spec notes are not reported.
+      negative_control: An artifact signed without an authenticated publisher account is refused =UnauthenticatedPublisher= and stages nothing.
 
+    Notes for the reviewer (2026-11-27, status-bar-m9b):
+    - =crates/ah-rest-server/src/extension_install.rs= (plan, install, update, uninstall, the grants view and changes), =handlers/extension_install.rs= (the routes), =crates/ah-local-db/src/extension_owner_grants.rs= and migration =20261127000300_extension_owner_grants= (SQLite and PostgreSQL; unserved on hosted PostgreSQL like the other single-tenant tables). =ah_extensions::GrantLayer::OrgOwnerRecord= classifies the record as an owner layer outside the =config-core= scopes, so no configuration layering changes.
+    - The install record's =installed.ui-plugins= map and =ah_extensions::ui_plugin_link= are the link; two UI plugins of one Extension sharing an id are refused at load, and two installed Extensions sharing one are refused at install (=409=).
+    - Retired: =plugin_install.rs=, =POST /api/v1/plugin/extras/{install,disable}=, =POST /api/v1/extras/install=, =ah-agents='s =extras_install.rs=, =ExtraBundle= (Rust and TypeScript) and the =ah-extra.json= fixtures; =extras_rest_lifecycle= drives =POST /api/v1/extensions/install=.
+    - Tests run on arch: =ah-extensions= (=ui_plugin_link=, =intent_capabilities=, =capability_grants=, =runtime_grant_projection=, =installed_update=), =ah-local-db= (=extension_owner_grants= on SQLite and PostgreSQL, =migration_policy=), =ah-plugin-protocol=, =ah-migrate=, =ah-rest-server= (=extension_install_activation= with the real supervised host, =extras_rest_lifecycle=, =plugin_tenancy_isolation=, =plugin_options_projection=).
 ** M9d: Server-hosted plugins linked to their installed Extensions and intent grants (INT-AREQ3, INT-AREQ5)
    :PROPERTIES:
    :status: in_progress
@@ -1137,23 +1136,44 @@
       vacuity_guard: The granted intent is observed reaching its surface.
       negative_control: The manifest declaring the form without an approved grant is refused.
     - test_name: install approval and updates
-      file: =crates/ah-extensions= tests and the install path's tests
+      file: =crates/ah-extensions= tests (=intent_capabilities=, =installed_update=) and =crates/ah-rest-server/tests/extension_grants_routes.rs= (=an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants=)
       description: Install lists the intent forms and records the approval; a denied optional form is not granted; an update widening the forms stays pending under the two policies and installs under =auto-update-always= within the ceiling.
       status: pending
       vacuity_guard: The recorded grant names exactly the approved atoms.
       negative_control: An approval recorded for another part grants nothing.
     - test_name: the tenant's owner layer and the approval screen
-      file: =crates/ah-rest-server= tests for the approve and revoke routes; the screen's Storybook stories and a WebUI test
+      file: =crates/ah-rest-server/tests/extension_grants_routes.rs= (=an_owners_approval_is_the_owner_layer_within_the_org_ceiling=); the screen's stories (=ExtensionGrants.stories.tsx=) and =webui/app/src/routes/(app)/__tests__/marketplace.install.test.tsx=
       description: An org admin's approval through the route is the owner layer the broker reads; a non-admin's approval is refused and writes nothing; an approval wider than the org's =DbOrg= ceiling grants only the ceiling. The screen lists a fixture plugin's requests with its intent forms, and approve, narrow, deny and revoke-one-grant each change the record the routes return.
       status: pending
       vacuity_guard: The approved grant is observed through the broker, not only the record.
       negative_control: Another org's approval grants nothing to this org's plugin.
-    - test_name: end to end from an Extension
-      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
-      description: (Moved from M9c, 2026-11-26.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
+
+    Notes for the reviewer (2026-11-27, status-bar-m9b):
+    - Done in this change: the link (deliverable 1), the owner layer (2), install approval and the grants routes and =ah extensions grants= verbs (3), the WebUI approval screen with its stories (4), the core's grant check (5), and updates and per-grant revocation (6: =POST /api/v1/extensions/update=, =PUT /api/v1/extensions/{name}/grants=, =POST .../grants/revoke=, re-resolved by =ah_extensions::regrant_installed=).
+    - =crates/ah-rest-server/tests/plugin_intent_grants.rs= covers "the link and the grant check" with a real verified install and the real broker: granted for the viewed session (=unavailable=, nothing delivers before M9e), =not-granted= for another session, without the viewer, for an unlinked plugin, after revocation, and without an approved grant (negative control); =any= covers every session. The WebUI half is =marketplace.install.test.tsx= (approve, narrow, deny, revoke one grant). Still to come: the route-level tests for the owner layer and for updates named above, on which M9d closes; the end-to-end popup test moved to M9e.
+
+** M9g: Extras renamed Extensions in the routes, the CLI, the code and the specs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9f
+   :executor: nixos-ci-bare-002 (status-bar-m9b@ah-status-row; locked steps on arch)
+   :END:
+
+   The operator's decision of 2026-11-27 (item 2 above): "extras" is the old name of the Extensions system, replaced with no aliases unless an existing client needs one. Split from M9f, whose install path the rename follows.
+
+   Governing text: REST-Service/API.md § Extensions; CLI/extensions.md; the open items of =2026-09-25-Extensions.milestones.org= M3 to M6.
+
+*** Deliverables
+    - [ ] 1. The routes and the CLI. =/api/v1/extras*= is =/api/v1/extensions*= and =/api/v1/marketplace/extras= is =/api/v1/marketplace/extensions=, with =js-libs/rest-client= and the WebUI following; =ah extras= is no longer an alias of =ah extensions=. An alias is kept only for a client that cannot change with this repository, and the manager is told which.
+    - [ ] 2. The code and the specs. The remaining items of the Extensions rebranding plan's M3 to M6 (the =Extra*= types, the =extras_*= files, =RoleExtras.extras=, the =.ah/extras/= and =.ah/org/extras/= paths, help and UI text), checked off there as they land; the specs say Extensions throughout except where they record history.
+
+*** Verification
+    - test_name: no extras surface is left
+      file: a repository check run by the test suite
+      description: No =ah-extra.json= reader, =/api/v1/extras= or =/api/v1/plugin/extras= route, =ah extras= alias or =Extra*= public type remains outside recorded history and the aliases the manager approved.
       status: pending
-      vacuity_guard: The granted click asserts the popup that opened.
-      negative_control: Revoking the grant makes the next click refused.
+      vacuity_guard: The check finds a planted =/api/v1/extras= route.
+      negative_control: History notes in milestones and dated spec notes are not reported.
 
 ** M9e: Intent delivery to session viewers (INT-AREQ4, INT-AREQ7)
    :PROPERTIES:
@@ -1191,6 +1211,12 @@
       status: pending
       vacuity_guard: The confirm path is also exercised and changes what the link names.
       negative_control: Cancel and timeout leave the session's account and the UI unchanged.
+    - test_name: end to end from an Extension
+      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
+      description: (Moved from M9c, 2026-11-26, and from M9d to M9e by the manager, 2026-11-27: opening the popup needs M9e's delivery to the session viewer.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
+      status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:

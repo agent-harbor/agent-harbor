@@ -322,6 +322,12 @@ impl VerifiedArtifact {
         }
     }
 
+    /// Each UI plugin's `ah-plugin.json` id, by its part id (its `path`),
+    /// captured from the verified bytes.
+    pub fn ui_plugin_ids(&self) -> &std::collections::BTreeMap<String, String> {
+        self.snapshot.extra().ui_plugin_ids()
+    }
+
     /// Exact Ed25519 public key (hex) used to verify, retained without rereading
     /// a mutable registry or trusting the artifact's advisory metadata.
     pub fn publisher_key(&self) -> &str {

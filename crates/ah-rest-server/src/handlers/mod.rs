@@ -62,6 +62,7 @@ pub mod execution_profiles;
 pub mod executor_enrollment;
 pub mod executor_features;
 pub mod executors;
+pub mod extension_install;
 pub mod extras;
 pub mod extras_defaults;
 pub mod feedback;

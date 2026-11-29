@@ -951,7 +951,6 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-notification-routing",
- "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-proc-inspect",
  "ah-process-output",
