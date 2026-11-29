@@ -31,9 +31,10 @@ use llm_api_proxy::{
     },
     admin::PrometheusText,
     cold_cache_loss::{
-        COLD_CACHE_LEDGER_FILE, CacheLifetimeTable, CacheTier, ColdCacheFeed,
-        ColdCacheLossSnapshot, ColdCacheLossTracker, ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES,
-        NotLossReason, OTHER, TURN_CLASSES, TurnClass, read_ledger_file, report_ledger,
+        COLD_CACHE_CHECKPOINT_FILE, COLD_CACHE_LEDGER_FILE, COLD_CACHE_OLDER_SEGMENT_FILE,
+        CacheLifetimeTable, CacheTier, ColdCacheFeed, ColdCacheLossSnapshot, ColdCacheLossTracker,
+        ColdCause, MAX_NAMED_ACCOUNTS, MAX_SERIES, NotLossReason, OTHER, Retention, TURN_CLASSES,
+        TurnClass, read_ledger_file, report_ledger, report_state_dir,
     },
     remote::observability::{render_cold_cache_classes, render_cold_cache_loss},
 };
@@ -1539,5 +1540,195 @@ fn test_the_report_looks_back_seven_turns_before_the_previous_one() {
         report.new_prefix_reclassified.values().sum::<u64>(),
         2,
         "{report:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// LSM8: the ledger's retention (LOSS-T-18)
+// ---------------------------------------------------------------------------
+
+/// The files the feed keeps in `dir`, sorted.
+fn state_files(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("read the state directory")
+        .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// LOSS-T-18 (`specs/Loss-Metrics.md` LOSS-AREQ4). With a segment bound of a
+/// few entries and the 7-day session retention:
+///
+/// - a ledger written before checkpoints existed is read whole once, as the
+///   first segment, and rotated at once: the counters are what replaying it
+///   gives, and it becomes the older segment;
+/// - driven past the bound many times, the directory holds at most one
+///   checkpoint and two segments, the older one within the bound;
+/// - a restart after the rotations exports the same counters and classes as
+///   before it, and the same as the report of the directory;
+/// - a session idle for more than 7 days when a checkpoint is written is
+///   forgotten: its next turn, which continues its conversation, is a
+///   `first_turn`; a session that was active is not forgotten.
+#[test]
+fn test_the_ledger_rotates_and_a_restart_keeps_the_counters() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(COLD_CACHE_LEDGER_FILE);
+    let day = 24 * 60 * MIN;
+
+    // A ledger from before checkpoints: two sessions, a gap loss in one.
+    let legacy = AccountCacheLedger::create(&path).expect("create the legacy ledger");
+    let legacy_turns = [
+        Turn::ok(
+            "s-old",
+            "acct-a",
+            0,
+            conversation(0, false),
+            response(0, 10_000, 0),
+        ),
+        Turn::ok(
+            "s-keep",
+            "acct-a",
+            10,
+            conversation(0, false),
+            response(0, 10_000, 0),
+        ),
+        Turn::ok(
+            "s-keep",
+            "acct-a",
+            6 * MIN,
+            conversation(1, false),
+            response(0, 10_000, 0),
+        ),
+        Turn::ok(
+            "s-old",
+            "acct-a",
+            7 * MIN,
+            conversation(1, false),
+            response(10_000, 500, 0),
+        ),
+    ];
+    for turn in &legacy_turns {
+        record(&legacy, turn);
+    }
+    drop(legacy);
+    // The bound: one byte less than the legacy ledger, so it is rotated at
+    // open, and a few entries' worth, so the turns below rotate many times.
+    let legacy_len = std::fs::metadata(&path).expect("legacy size").len();
+    let retention = Retention {
+        segment_bytes: legacy_len - 1,
+        idle_session: chrono::Duration::days(7),
+    };
+    let replayed = ColdCacheLossTracker::from_entries(
+        &read_ledger_file(&path).expect("the legacy ledger"),
+        CacheLifetimeTable::default(),
+    )
+    .expect("replay")
+    .snapshot();
+    // Vacuity guard: the legacy ledger holds a loss, so a checkpoint that
+    // dropped the counters would show.
+    assert_eq!(
+        replayed.series.iter().map(|series| series.turns).sum::<u64>(),
+        1
+    );
+    assert!(std::fs::metadata(&path).expect("legacy size").len() > retention.segment_bytes);
+
+    let feed = ColdCacheFeed::open_with(&path, CacheLifetimeTable::default(), retention)
+        .expect("open the legacy ledger");
+    assert_eq!(
+        feed.snapshot(),
+        replayed,
+        "the legacy ledger is what the counters hold"
+    );
+    assert_eq!(
+        state_files(dir.path()),
+        // Sorted: `cold-cache-ledger.1.jsonl` comes before `cold-cache-ledger.jsonl`.
+        [
+            COLD_CACHE_CHECKPOINT_FILE,
+            COLD_CACHE_OLDER_SEGMENT_FILE,
+            COLD_CACHE_LEDGER_FILE
+        ],
+        "the legacy ledger was rotated at open"
+    );
+    assert_eq!(std::fs::metadata(&path).expect("new segment").len(), 0);
+
+    // Eight days later, s-keep keeps working: one turn a minute, each reading
+    // its cache, enough to pass the bound many times. s-old stays idle.
+    let credential = ResolvedCredential::resolve(None, Some("acct-a"), &[]);
+    let at = |secs: i64| t0() + Duration::seconds(secs);
+    let record_on = |feed: &ColdCacheFeed, session: &str, index: usize, read: u64, secs: i64| {
+        let request = conversation(index, false);
+        let response = response(read, 10_000 - read.min(9_500), 0);
+        feed.record_at(
+            ObservedExchange {
+                session_id: session,
+                credential: &credential,
+                origin_host: "api.anthropic.com",
+                method: "POST",
+                path: MESSAGES,
+                status: 200,
+                request_body: &request,
+                response_body: &response,
+                retry_after: None,
+                latency_ms: 0,
+            },
+            at(secs),
+        )
+        .expect("record")
+    };
+    let mut recorded = 0;
+    for index in 2..60 {
+        record_on(&feed, "s-keep", index, 10_000, 8 * day + index as i64 * MIN);
+        recorded += 1;
+        let files = state_files(dir.path());
+        assert!(
+            files.len() <= 3,
+            "at most a checkpoint and two segments: {files:?}"
+        );
+        assert!(
+            std::fs::metadata(dir.path().join(COLD_CACHE_OLDER_SEGMENT_FILE))
+                .expect("older segment")
+                .len()
+                <= retention.segment_bytes + legacy_len,
+            "the older segment is within the bound plus one entry"
+        );
+    }
+    // Vacuity guard: the current segment holds far fewer entries than were
+    // recorded, so the segments rotated.
+    assert!(read_ledger_file(&path).expect("segment").len() < recorded / 2);
+
+    let before = feed.snapshot();
+    drop(feed);
+    let restarted = ColdCacheFeed::open_with(&path, CacheLifetimeTable::default(), retention)
+        .expect("restart after the rotations");
+    assert_eq!(
+        restarted.snapshot(),
+        before,
+        "a restart keeps every counter and class"
+    );
+    let report = report_state_dir(dir.path(), CacheLifetimeTable::default()).expect("report");
+    assert_eq!(
+        report.classified,
+        TURN_CLASSES
+            .iter()
+            .copied()
+            .zip(before.classified)
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "the report counts what the exporter counts"
+    );
+    assert!(report.checkpoint_last_seq.is_some(), "{report:?}");
+
+    // s-old was idle for 8 days when a checkpoint was written: forgotten, so
+    // its next turn (it continues the conversation) is its first. s-keep's
+    // next turn, 23 idle hours later, still continues its previous one: a gap.
+    assert_eq!(
+        record_on(&restarted, "s-old", 2, 0, 9 * day).class_label(),
+        "first_turn",
+        "an idle session is forgotten"
+    );
+    assert_eq!(
+        record_on(&restarted, "s-keep", 60, 0, 9 * day).class_label(),
+        "cold",
+        "an active session is remembered"
     );
 }

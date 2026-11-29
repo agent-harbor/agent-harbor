@@ -1,0 +1,36 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-vcs-activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Agent Harbor VCS activity metrics: every author's commits and lines added, removed and edited per repository and file type, counted from the repository state fetcher's mirrors and deduplicated with the badges' patch-id and message-digest rules"
+
+[dependencies]
+ah-badge-attribution = { workspace = true }
+ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-local-db = { workspace = true }
+ah-otel = { workspace = true }
+ah-repository-fetcher = { workspace = true }
+anyhow = { workspace = true }
+# Decoding the armor of a commit's signature and an SSH public key, and the
+# SHA-256 of an SSH key blob that is its fingerprint (VAM-M3).
+base64 = { workspace = true }
+glob = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ah-otel = { workspace = true, features = ["test-support"] }
+ah-process-output = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+toml = { workspace = true }

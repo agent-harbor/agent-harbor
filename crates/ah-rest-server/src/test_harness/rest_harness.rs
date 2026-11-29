@@ -300,6 +300,7 @@ impl RestHarness {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -473,6 +474,12 @@ impl RestHarness {
             session_presence: Default::default(),
         };
         crate::recording_summaries::start(&app_state);
+        // The lifecycle records name each session's executor at publish
+        // (L9), as the server's start wires it.
+        Box::pin(crate::session_lifecycle_persist::index_executors(
+            &app_state,
+        ))
+        .await;
         // The roster of active sessions (HHP-M3), seeded before the first
         // request as the server's start seeds it, here awaited so a test's
         // first list already reads it.

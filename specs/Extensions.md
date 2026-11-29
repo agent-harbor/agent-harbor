@@ -308,7 +308,9 @@ Publishing and installation sign and content-address the entire Extension, inclu
 every referenced part manifest and executable. Validation is atomic: no UI or
 agent part becomes visible when an Active Proxy part is invalid, incompatible,
 or escapes the package root. Install-time inspection never executes a plugin or
-an author-defined install hook. `ah extensions info`, Marketplace cards, and the
+an author-defined install hook. An Extension's `[setup]` prompt is not an install hook: it runs only
+when the user starts it after installation, as an ordinary session limited to a
+setup plan a person approved ([`[setup]`](#setup-adapting-an-extension-after-installation)). `ah extensions info`, Marketplace cards, and the
 install confirmation group grants by part type so response inspection/mutation
 cannot be mistaken for a UI contribution.
 
@@ -2138,6 +2140,88 @@ netns) closes that gap and is the ultimate hardening step.
 - [Organizational-Context.md](Organizational-Context.md) — `publication.approve` gate.
 - [Inbound-Agent-Policies.md](Inbound-Agent-Policies.md) — sandbox posture for third-party Extensions.
 
+## Planned Changes: Setup Prompts and Voice Apps
+
+☐ Planned. Approved 2026-11-27 by Zahary Karadjov (voice-apps question 2, D1 and D7 (a):
+`[setup]` is general to every Extension; relayed by voice-mgr). The conditions in
+[Conditions from the approval and site-pack lanes](#conditions-from-the-approval-and-site-pack-lanes)
+were set by the owner of those lanes, ah-acq-gaps-mgr, on 2026-11-27.
+
+### `[setup]`: adapting an Extension after installation
+
+Some Extensions install deterministically; others must be adapted to the fleet they are enabled
+on. An Extension may declare an optional `[setup]` table:
+
+```toml
+[setup]
+prompt = "setup/setup.md"               # a file reference, like `readme`
+execution_profile = "extension-setup"   # a built-in, narrow profile, narrowed further by the install grant
+```
+
+**A setup prompt is not an install hook.** Installation is unchanged: nothing runs at install
+time ([Type-aware plugin management](#type-aware-plugin-management)). Enabling an Extension that
+declares `[setup]` offers **Run setup**. Setup is an ordinary session, a **setup session**, which
+the user starts after installation:
+
+1. **Plan.** The agent reads the setup prompt and the relevant state (read-only) and writes a
+   **setup plan**: every change it will make, as a typed operation (configuration keys with their
+   scope and value, bindings, execution profiles to create, credential references to request,
+   files in the Extension's own state directory).
+2. **Approval.** The plan is an approval request on the
+   [request substrate (APR-AREQ2)](Interactive-Login-Requests.md#apr-areq2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved). Nothing has changed before it is decided.
+3. **Execute.** The agent applies exactly the approved operations. Each is recorded with the
+   Extension, with its before-value, under the owner key of
+   [Owned-resource reconciliation](#owned-resource-reconciliation) (part kind `setup`).
+4. **Check.** The agent runs the Extension's declared self-test, if any, and reports.
+
+An Extension without `[setup]`, or with a trivial one, is ready once its options are set.
+
+**What a setup session may change:** the configuration keys, bindings, execution profiles and
+state-directory files its approved plan lists. Profiles it creates are named
+`ext:<extension>/<id>` and are always narrower than the install grant. **It may not:** grant
+itself capabilities, credentials or network beyond the install grant; change inbound or voice
+authority policies; enroll voices or touch biometric profiles; install anything on a device; or
+touch another Extension's resources. The `extension-setup` profile has no repositories unless the
+plan names read-only ones, reaches only the model provider and the hosts the install grant lists,
+has no `sudo`, and is capped in budget and runtime.
+
+**Uninstall and rollback.** Removal, the disabled state and an update that drops `[setup]` retire
+the setup's resources through the owned-resource path: each operation is reverted in reverse
+order, restoring each before-value that has not changed since, and a changed one is listed for
+the user instead of being overwritten. Re-running setup replaces the previous plan's resources
+through a new approved plan. The setup session's record (the plan, its decision, each operation
+with its before- and after-values, the self-test result) is kept like any session's.
+
+#### Conditions from the approval and site-pack lanes
+
+A setup session holds to these, whatever its plan says:
+
+1. **The plan's approval is a person's decision on the request substrate**
+   ([APR-AREQ2](Interactive-Login-Requests.md#apr-areq2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved)), made with the per-request confirmation of
+   [APR-AREQ6](Interactive-Login-Requests.md#apr-areq6-only-the-person-can-decide-a-request-or-drive-its-surface-even-on-the-agents-own-host-statusapproved) (the OS prompt locally, a passkey on a hosted server). The setup agent never
+   decides it.
+2. **A setup session never changes the capability policy, grants, presets or the organization
+   cap.** These are reserved decisions under [APR-AREQ10](Interactive-Login-Requests.md#apr-areq10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved), needing `org.change` and a
+   person, so they are never among a setup plan's typed operations.
+3. **A setup step that is a capability** (a message, a connector write, a payment) **resolves under
+   the workspace policy like any other session's step** ([APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved) to
+   [APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)). There is no setup-specific bypass.
+4. **Setup never approves, promotes or publishes a site-pack version.** Those are a person's
+   decisions ([SITE-AREQ2](#site-areq2-global-sites-ship-bundled-regional-sites-come-from-the-marketplace-agent-written-packs-can-be-promoted-statusapproved), [SITE-AREQ3](#site-areq3-pack-code-is-trusted-code-so-only-signed-or-person-reviewed-packs-run-in-a-credentialed-browser-statusapproved)).
+5. **A setup that writes browser `siteModes`** for an Extension's site pack follows
+   [SITE-AREQ4](#site-areq4-a-pack-carries-its-sites-terms-posture-which-sets-the-default-mode-statusapproved) and [Bundled packs (SP4)](#bundled-packs-sp4): one rule per uncovered
+   domain, an existing operator rule never touched, and the pack recorded as the rule's source.
+
+### `[[voice_apps]]`
+
+A voice app ([Voice Apps](Voice-Apps.md)) is an Extension part, `[[voice_apps]]`, with the fields
+of [Voice Apps → Packaging as Extensions](Voice-Apps.md#packaging-as-extensions). It joins the
+closed part-type discriminator with its own validator, install handler and runtime handler. It is
+not code-bearing: its files are prompts, rules and schemas, and its tools come through the
+Extension's ordinary parts, whose grants are shown and approved as today. Its triggers are
+bindings of the voice trigger source ([Trigger Bindings](Trigger-Bindings.md#source-adapters)).
+An Extension with a voice app carries the `voice-app` category ([Categories](#categories)).
+
 ## Planned Changes: Trigger and Action Adapters
 
 ☐ Extensions may supply versioned event-source and integration-action adapters
@@ -2221,9 +2305,10 @@ cache_lifetime = "long"               # long | short; optional, default long
 
 ✓ `categories` is a list of presentation labels. The registered categories are
 `practice`, `workspace-template`
-([Workspace Templates](Workspace-Templates.md)), `saas-connector` and
+([Workspace Templates](Workspace-Templates.md)), `saas-connector`,
 `department-preset`
-([Department SaaS Connectors](Department-SaaS-Connectors.md)). The WebUI and TUI
+([Department SaaS Connectors](Department-SaaS-Connectors.md)) and, planned,
+`voice-app` ([`[[voice_apps]]`](#voice_apps)). The WebUI and TUI
 list `practice` Extensions in their Practices view and the CLI filters with
 `ah extensions list --category <c>`. A category grants no authority and changes
 no enablement rule, with one launch-time exception: naming a `saas-connector` or

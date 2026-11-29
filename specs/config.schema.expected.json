@@ -2955,6 +2955,217 @@
         "string",
         "null"
       ]
+    },
+    "vcs-activity-metrics": {
+      "additionalProperties": false,
+      "description": "Minimal VCS activity metrics section for schema generation (mirrors `ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig`, field for field and with the same descriptions). Every key is security-critical (`TrustedScopesOnly`).",
+      "properties": {
+        "authors": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.",
+            "properties": {
+              "display-name": {
+                "description": "The author's name for display (`ah vcs-activity authors list`); never exported.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "emails": {
+                "description": "The author's commit email addresses (matched trimmed and without regard to case, after the repository's .mailmap).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "forge-accounts": {
+                "description": "The author's forge accounts: \"github:<numeric id>\", \"gitlab:<numeric id>\" (gitlab.com) or \"gitlab:<host>:<numeric id>\".",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "openpgp-keys": {
+                "description": "The author's OpenPGP signing keys: a fingerprint (40 or 64 hex) or a 16-hex key id, with or without 0x and spaces.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "ssh-keys": {
+                "description": "The author's SSH signing keys, as SHA256: fingerprints (what `ssh-keygen -l` prints).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "The authors of the registry's configuration source, by author key (`[vcs-activity-metrics.authors.<key>]`): each with its display name, emails, OpenPGP and SSH signing keys and forge accounts. Configuration wins every conflict with the other sources.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Count every author's commits and lines from the repository state fetcher's mirrors at all, the local `ah vcs-activity` report included (default false).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "exclude-authors": {
+          "description": "Author labels never exported, as globs (default none); their changes are still deduplicated against.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "exclude-repos": {
+          "description": "Repositories never counted, as globs over their canonical form (default none).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "export": {
+          "description": "The surfaces the series are exported to: \"otlp\", the daemon's OTLP exporter of [telemetry.otel] (\"prometheus\" is accepted once the daemon's Prometheus surface exists); default none, so nothing leaves the machine.",
+          "items": {
+            "description": "Mirrors `ah_config_types::vcs_activity_metrics::ExportSurface`.",
+            "oneOf": [
+              {
+                "description": "The daemon's OTLP exporter (`[telemetry.otel]`).",
+                "enum": [
+                  "otlp"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "The daemon's Prometheus surface; refused until it exists (VAM-M5).",
+                "enum": [
+                  "prometheus"
+                ],
+                "type": "string"
+              }
+            ]
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "include-authors": {
+          "description": "Author labels exported, as globs (`*` matches any characters); default [\"*\"].",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "include-repos": {
+          "description": "Repositories counted, as globs over their canonical form (github.com/org/*; `*` stays within one path component, `**` crosses them); default [\"**\"].",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max-commits-per-pass": {
+          "description": "The most commits a pass reads (diffs), 1 to 100000 (default 2000); the rest wait for the next pass and are reported as backlog.",
+          "format": "uint32",
+          "maximum": 100000.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max-series": {
+          "description": "The most per-author series exported (default 20000); past it whole (repository, author) pairs are dropped, least active first, and counted in ah_vcs_activity_series_dropped.",
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min-pass-interval": {
+          "description": "The least time between two passes, at least 10s (default 5m).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refresh-interval": {
+          "description": "How often every exported series is recorded again, unchanged, so a Prometheus backend keeps it fresh: at least 5s and below 5m (default 60s).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unresolved-authors": {
+          "anyOf": [
+            {
+              "description": "Mirrors `ah_config_types::vcs_activity_metrics::UnresolvedAuthors`.",
+              "oneOf": [
+                {
+                  "description": "The normalized email (`_invalid` for one outside RFC 5322 `atext`).",
+                  "enum": [
+                    "email"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The one label `_unresolved`.",
+                  "enum": [
+                    "other"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Not exported (still deduplicated against).",
+                  "enum": [
+                    "drop"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The author label of an author no registry entry names: \"email\" (the normalized email, the default), \"other\" (the one label _unresolved) or \"drop\" (not exported)."
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
     }
   },
   "title": "SchemaRoot",

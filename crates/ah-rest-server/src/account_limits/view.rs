@@ -24,10 +24,12 @@
 //!   named ([`read_stored_accounts`]'s `reuse`). Reads that arrive during it
 //!   share it.
 //! - **The watcher's notice** (another process's commit, seen through the
-//!   database's fingerprint) is only a safety net: on SQLite the fingerprint
-//!   moves with any commit to the database, and on a busy hub that is every
-//!   second. It rebuilds an organization in the background, at most once
-//!   per [`EXTERNAL_REBUILD_INTERVAL`], and reads do not wait for it. A
+//!   database's fingerprint; PostgreSQL only, where other processes of a hub
+//!   write the tables) is only a safety net. It rebuilds an organization in
+//!   the background, at most once per [`EXTERNAL_REBUILD_INTERVAL`], and
+//!   reads do not wait for it. A SQLite database has no watcher (RA-M1b
+//!   S4b): while a daemon runs it is the file's only writer and announces
+//!   what it writes, so there is nothing for a safety net to catch. A
 //!   lagged notice channel is handled the same way, though reads do wait for
 //!   that one, since notices of this process's writes may be among those it
 //!   lost.
@@ -92,8 +94,8 @@ impl std::fmt::Debug for AccountLimitsView {
 
 #[derive(Default)]
 struct Inner {
-    /// The database's change notices, subscribed on first use (which also
-    /// keeps the database's fingerprint watcher running).
+    /// The database's change notices, subscribed on first use (which, on
+    /// PostgreSQL, also keeps the database's fingerprint watcher running).
     changes: Option<broadcast::Receiver<ah_local_db::AccountLimitChange>>,
     orgs: HashMap<String, Arc<Org>>,
     registry: Option<Registry>,

@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -361,6 +361,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-rest-server",
         cargo_target_args: &["--test", "manager_multi_tenant"],
         nextest_target: "ah-rest-server::manager_multi_tenant",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "manager_session_env"],
+        nextest_target: "ah-rest-server::manager_session_env",
     },
     PgcryptoMutationTarget {
         // Support module for the hosted `task_wait_events` request-login
@@ -651,6 +657,27 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // mouse move/click text primitives; PTY-heavy under nextest scheduling.
         path: "crates/tui-testing/tests/mouse_primitives_test.rs",
         filter_fragments: &["package(tui-testing)", "binary(mouse_primitives_test)"],
+    },
+    CoveredPtySource {
+        // Private real-tmux terminal oracle and raw byte-stream replay helper
+        // used by screen-parity tests across the workspace.
+        path: "crates/tui-testing/src/tmux_oracle.rs",
+        filter_fragments: &["package(tui-testing)", "binary(tmux_oracle_test)"],
+    },
+    CoveredPtySource {
+        // Integration tests for `tui_testing::tmux_oracle` driving private tmux
+        // servers with owner watchdogs.
+        path: "crates/tui-testing/tests/tmux_oracle_test.rs",
+        filter_fragments: &["package(tui-testing)", "binary(tmux_oracle_test)"],
+    },
+    CoveredPtySource {
+        // Multi-agent real-terminal screen-parity suite: runs each third-party
+        // coding agent directly in tmux and under `ah agent record` in tmux.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/screen_parity_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(screen_parity_matrix)",
+        ],
     },
     CoveredPtySource {
         path: "crates/ah-recorder/src/passthrough_recorder.rs",

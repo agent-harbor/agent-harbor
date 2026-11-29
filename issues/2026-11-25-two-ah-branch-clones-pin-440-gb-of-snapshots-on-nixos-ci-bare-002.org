@@ -31,6 +31,27 @@
   its own dataset clones the whole parent dataset"). This entry is the cost: 440 GB for
   two branches in two days.
 
+* Update (2026-11-26 10:30 EET): it happened again, with different branches
+
+  =/home= on nixos-ci-bare-002 fell to 81 GB free (97%) at 10:25 EET. Snapshots held
+  437 GB of the home dataset. Largest (created, unique snapshot space):
+
+  | branch | created | space | state |
+  | 531adffe-46a4-4488-9f38-f382f7800f35 | 2026-11-26 02:50 | 174 GB (4 GB at 03:53: it grew 170 GB in 7 hours) | no process has its working directory in it; owner unknown |
+  | d9eaf923-19d2-45a4-aafa-dfecc8755238 | 2026-11-24 03:29 | 153 GB | held by the live session =guiassert-wav2lip-comp@m-dev-manager= (tmux =ai:39=); =ah branch rm= refused it |
+  | 9f8ea208-eb01-4624-bd2d-bd6ce1faa85f | 2026-11-25 12:10 | 19 GB | owner unknown |
+  | f8d65816-9908-43c4-bae1-cd5c7121e80c | 2026-11-25 13:51 | 14 GB | owner unknown |
+
+  The earlier pair (69485332, 090e2d22) was removed by someone in between. A branch's
+  snapshot pins every block the live dataset rewrites or deletes afterwards, so a branch
+  held by a session that builds and tests all day grows by tens of GB an hour. The
+  operator's decision on 2026-11-26: ask the m-dev-manager (owner of
+  =guiassert-wav2lip-comp=) first; nothing was removed by the supervision campaign.
+
+  What the fix needs, in addition to the suggestions above: a per-branch size limit or
+  warning in =ah branch list=, and a rule that a branch held by a live session for more
+  than a day is re-cut (a fresh snapshot, the old one released) instead of growing.
+
 * Expected
 
   A branch's disk cost is bounded and visible: =ah branch list= shows the space each

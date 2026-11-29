@@ -755,7 +755,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The cloud-session launcher's records (Claude-Code-Web.md § Design:
 /// preflight, launcher and depletion policy, CLD-M3; migration
-/// `20261126002000_cloud_launcher`):
+/// `20261128000100_cloud_launcher`):
 ///
 /// * `cloud_account_records`: preflight results and usage readings, shared
 ///   through `/api/v1/cloud-sessions` by the open server only;
@@ -858,6 +858,19 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `workspace_breaker_states`: each workspace breaker window epoch's state.
 ///
+/// The VCS activity metrics consumer's commit cache and last report
+/// (VCS-Activity-Metrics.md "Computation and cost"; migration
+/// `20261126001300_vcs_activity_metrics`), which only a single-tenant daemon
+/// or server keeps: a multi-tenant server refuses to start with
+/// `vcs-activity-metrics.enabled = true`, so no hosted path reads or writes
+/// them:
+///
+/// * `vcs_activity_commits`: what the consumer read of each commit;
+/// * `vcs_activity_reports`: the last pass's counts;
+/// * `vcs_authors` and `vcs_author_features`: the author registry's stored
+///   sources (migration `20261127000100_vcs_activity_authors`), which only
+///   that consumer and the local `ah vcs-activity authors` read and write.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -865,7 +878,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 47] = [
+const UNSERVED_TENANT_TABLES: [&str; 51] = [
     "agents",
     "runtimes",
     "operations",
@@ -913,6 +926,10 @@ const UNSERVED_TENANT_TABLES: [&str; 47] = [
     "email_thread_replies",
     "session_wait_state",
     "workspace_breaker_states",
+    "vcs_activity_commits",
+    "vcs_activity_reports",
+    "vcs_authors",
+    "vcs_author_features",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

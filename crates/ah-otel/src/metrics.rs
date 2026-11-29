@@ -25,6 +25,16 @@
 //!   counted as `ah.otel.exporter.dropped_items{ah.otel.signal="metrics",
 //!   ah.otel.reason="queue_full"}`, so attribute cardinality cannot grow the
 //!   recorder's or the proxy's memory without bound.
+//! - **Series budgets.** A producer that records many series of its own
+//!   (the daemon's VCS activity metrics, `specs/VCS-Activity-Metrics.md`
+//!   § "Cardinality") records them under a named budget
+//!   ([`MetricStore::set_budget`], [`crate::TelemetryEmitter::with_series_budget`]):
+//!   its series count against that budget's limit only, never against
+//!   `max_series`, so neither can crowd out the other.
+//! - **Retirement.** A gauge series its producer no longer reports is
+//!   retired ([`MetricStore::retire`]): exported once more with its last
+//!   value, then removed, so it neither stays in the store nor holds a
+//!   place in its limit.
 //!
 //! - **Exemplars.** A measurement recorded with the trace it was taken in
 //!   ([`MetricStore::record_with_exemplar`]) leaves that trace's `trace_id`
@@ -124,6 +134,13 @@ struct Series {
     changed: bool,
     /// The latest measurement's trace, when one was given.
     exemplar: Option<proto::Exemplar>,
+    /// The budget the series counts against (`None`: the shared
+    /// `max_series`).
+    budget: Option<&'static str>,
+    /// Retired: exported once more, then removed
+    /// ([`MetricStore::forget_retired`]). A retiring series counts against no
+    /// limit.
+    retiring: bool,
 }
 
 /// One series' identity: the instrument name and its attributes rendered in
@@ -149,6 +166,8 @@ pub struct MetricStore {
     series: BTreeMap<SeriesKey, Series>,
     instruments: BTreeMap<&'static str, Instrument>,
     max_series: usize,
+    /// The named budgets' limits.
+    budgets: BTreeMap<&'static str, usize>,
 }
 
 impl MetricStore {
@@ -158,6 +177,45 @@ impl MetricStore {
             series: BTreeMap::new(),
             instruments: BTreeMap::new(),
             max_series: max_series.max(1),
+            budgets: BTreeMap::new(),
+        }
+    }
+
+    /// Give the producer `budget` a limit of its own: at most `max_series`
+    /// live (not retiring) series recorded under it, apart from the shared
+    /// `max_series`. Setting it again replaces the limit; series already held
+    /// stay.
+    pub fn set_budget(&mut self, budget: &'static str, max_series: usize) {
+        self.budgets.insert(budget, max_series.max(1));
+    }
+
+    /// The live (not retiring) series counting against `budget` (`None`:
+    /// the shared limit).
+    pub fn live_series(&self, budget: Option<&str>) -> usize {
+        self.series
+            .values()
+            .filter(|series| !series.retiring && series.budget == budget)
+            .count()
+    }
+
+    /// The live series of every named budget.
+    pub fn budget_usage(&self) -> BTreeMap<&'static str, usize> {
+        let mut usage: BTreeMap<&'static str, usize> =
+            self.budgets.keys().map(|name| (*name, 0)).collect();
+        for series in self.series.values() {
+            if let (Some(name), false) = (series.budget, series.retiring) {
+                *usage.entry(name).or_default() += 1;
+            }
+        }
+        usage
+    }
+
+    /// The limit of `budget` (`None`: the shared one). A budget never set
+    /// has no room.
+    fn limit_of(&self, budget: Option<&str>) -> usize {
+        match budget {
+            None => self.max_series,
+            Some(name) => self.budgets.get(name).copied().unwrap_or(0),
         }
     }
 
@@ -193,6 +251,31 @@ impl MetricStore {
         now_unix_nanos: u64,
         exemplar: Option<&TraceContext>,
     ) -> RecordOutcome {
+        self.record_in(
+            None,
+            instrument,
+            value,
+            attributes,
+            now_unix_nanos,
+            exemplar,
+        )
+    }
+
+    /// [`Self::record_with_exemplar`] under `budget` ([`Self::set_budget`];
+    /// `None`: the shared limit). A series opened under one budget stays in
+    /// it; a measurement naming a budget never set is dropped
+    /// ([`RecordOutcome::DroppedSeriesLimit`]) rather than taken from the
+    /// shared limit. Recording a retiring series revives it, if its budget
+    /// has room.
+    pub fn record_in(
+        &mut self,
+        budget: Option<&'static str>,
+        instrument: &Instrument,
+        value: f64,
+        attributes: Vec<Attribute>,
+        now_unix_nanos: u64,
+        exemplar: Option<&TraceContext>,
+    ) -> RecordOutcome {
         if !value.is_finite() || (instrument.kind == InstrumentKind::Counter && value < 0.0) {
             return RecordOutcome::Rejected;
         }
@@ -206,7 +289,11 @@ impl MetricStore {
             }
         }
         let key = series_key(instrument.name, &attributes);
-        if !self.series.contains_key(&key) && self.series.len() >= self.max_series {
+        let (owner, live) = match self.series.get(&key) {
+            Some(existing) => (existing.budget, !existing.retiring),
+            None => (budget, false),
+        };
+        if !live && self.live_series(owner) >= self.limit_of(owner) {
             return RecordOutcome::DroppedSeriesLimit;
         }
         let series = self.series.entry(key).or_insert_with(|| Series {
@@ -226,7 +313,10 @@ impl MetricStore {
             last_unix_nanos: now_unix_nanos,
             changed: false,
             exemplar: None,
+            budget: owner,
+            retiring: false,
         });
+        series.retiring = false;
         match &mut series.aggregation {
             Aggregation::Sum(total) => *total += value,
             Aggregation::Gauge(last) => *last = value,
@@ -369,6 +459,32 @@ impl MetricStore {
         for key in keys {
             if let Some(series) = self.series.get_mut(key) {
                 series.changed = true;
+            }
+        }
+    }
+
+    /// Retire the series of `instrument` with `attributes`: it is exported
+    /// once more with its current value and then removed
+    /// ([`Self::forget_retired`]); until then it counts against no limit.
+    /// Returns whether such a series was held.
+    pub fn retire(&mut self, instrument: &Instrument, attributes: &[Attribute]) -> bool {
+        match self.series.get_mut(&series_key(instrument.name, attributes)) {
+            Some(series) => {
+                series.retiring = true;
+                series.changed = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove the retiring series among `keys` (their last export was
+    /// accepted). A series recorded again since it was taken is live again
+    /// and stays.
+    pub fn forget_retired(&mut self, keys: &[SeriesKey]) {
+        for key in keys {
+            if self.series.get(key).is_some_and(|series| series.retiring && !series.changed) {
+                self.series.remove(key);
             }
         }
     }
@@ -519,6 +635,82 @@ mod tests {
             panic!("sum")
         };
         assert!(sum.data_points[0].exemplars.is_empty());
+    }
+
+    #[test]
+    fn a_budget_holds_its_own_series_apart_from_the_shared_limit() {
+        let mut store = MetricStore::new(2);
+        store.set_budget("producer", 3);
+        let s = |v: &str| vec![attribute("s", v)];
+        // The shared limit fills up; the budget still has its own room.
+        assert_eq!(
+            store.record(&GAUGE, 1.0, s("a"), 1),
+            RecordOutcome::Recorded
+        );
+        assert_eq!(
+            store.record(&GAUGE, 1.0, s("b"), 1),
+            RecordOutcome::Recorded
+        );
+        assert_eq!(
+            store.record(&GAUGE, 1.0, s("c"), 1),
+            RecordOutcome::DroppedSeriesLimit
+        );
+        for v in ["x", "y", "z"] {
+            assert_eq!(
+                store.record_in(Some("producer"), &GAUGE, 2.0, s(v), 1, None),
+                RecordOutcome::Recorded
+            );
+        }
+        assert_eq!(
+            store.record_in(Some("producer"), &GAUGE, 2.0, s("w"), 1, None),
+            RecordOutcome::DroppedSeriesLimit
+        );
+        // A full budget never takes the shared room, nor the reverse.
+        assert_eq!(
+            (store.live_series(None), store.live_series(Some("producer"))),
+            (2, 3)
+        );
+        // Re-recording a held series is not a new one.
+        assert_eq!(
+            store.record_in(Some("producer"), &GAUGE, 3.0, s("x"), 2, None),
+            RecordOutcome::Recorded
+        );
+        // A budget never set has no room.
+        assert_eq!(
+            store.record_in(Some("unset"), &GAUGE, 1.0, s("q"), 1, None),
+            RecordOutcome::DroppedSeriesLimit
+        );
+    }
+
+    #[test]
+    fn a_retired_series_is_exported_once_more_then_removed() {
+        let mut store = MetricStore::new(16);
+        store.set_budget("producer", 1);
+        let s = |v: &str| vec![attribute("s", v)];
+        store.record_in(Some("producer"), &GAUGE, 0.0, s("old"), 1, None);
+        let _ = store.take_changed(0, 100);
+        assert!(store.retire(&GAUGE, &s("old")));
+        // Retiring frees the budget's place at once.
+        assert_eq!(
+            store.record_in(Some("producer"), &GAUGE, 5.0, s("new"), 2, None),
+            RecordOutcome::Recorded
+        );
+        let (metrics, keys) = store.take_changed(0, 100);
+        let Some(proto::metric::Data::Gauge(gauge)) = &metrics[0].data else {
+            panic!("gauge")
+        };
+        assert_eq!(
+            gauge.data_points.len(),
+            2,
+            "the retired series is sent once more"
+        );
+        // A failed export keeps it for the next one.
+        store.mark_changed(&keys);
+        let (_, keys) = store.take_changed(0, 100);
+        store.forget_retired(&keys);
+        assert_eq!(store.len(), 1);
+        assert!(!store.has_changes());
+        assert!(!store.retire(&GAUGE, &s("old")));
     }
 
     #[test]

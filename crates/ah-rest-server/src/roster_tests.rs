@@ -73,6 +73,7 @@ fn session(id: &str, status: SessionStatus) -> Session {
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),
@@ -120,6 +121,7 @@ fn is_active(topics: &ActiveSessions, id: &str) -> bool {
 
 fn row_record(session: Session, team: TeamScope) -> RosterRowRecord {
     RosterRowRecord {
+        manager: None,
         session,
         agent_config: PersistedAgentConfigState::Valid,
         team,
@@ -160,11 +162,17 @@ fn every_status_is_in_the_status_table() {
 #[test]
 fn a_written_active_session_enters_and_an_ended_one_does_not() {
     let topics = ActiveSessions::default();
-    session_written(&topics, &session("a", SessionStatus::Running), &Some(None));
+    session_written(
+        &topics,
+        &session("a", SessionStatus::Running),
+        &Some(None),
+        ManagerWrite::Unknown,
+    );
     session_written(
         &topics,
         &session("b", SessionStatus::Completed),
         &Some(None),
+        ManagerWrite::Unknown,
     );
     assert!(is_active(&topics, "a"));
     assert!(topics.get("b").is_none(), "an ended session is not entered");
@@ -172,7 +180,7 @@ fn a_written_active_session_enters_and_an_ended_one_does_not() {
     // Its later writes reach the topic, a status-less one included.
     let mut renamed = session("a", SessionStatus::Running);
     renamed.task.prompt = "renamed".to_string();
-    session_written(&topics, &renamed, &None);
+    session_written(&topics, &renamed, &None, ManagerWrite::Unknown);
     let meta = topics.get("a").expect("topic").meta();
     assert_eq!(meta.session.task.prompt, "renamed");
     assert_eq!(
@@ -186,6 +194,7 @@ fn a_written_active_session_enters_and_an_ended_one_does_not() {
         &topics,
         &session("a", SessionStatus::Completed),
         &Some(None),
+        ManagerWrite::Unknown,
     );
     assert!(!is_active(&topics, "a"));
     assert!(topics.get("a").is_some());
@@ -279,6 +288,7 @@ fn a_seed_row_older_than_a_write_during_the_seed_is_not_applied() {
         &topics,
         &ended(session("s", SessionStatus::Completed)),
         &Some(None),
+        ManagerWrite::Unknown,
     );
     rows_resolved(
         &topics,
@@ -312,7 +322,12 @@ fn a_failed_seed_leaves_the_roster_unseeded() {
 #[test]
 fn a_priority_change_reaches_the_row() {
     let topics = ActiveSessions::default();
-    session_written(&topics, &session("p", SessionStatus::Running), &Some(None));
+    session_written(
+        &topics,
+        &session("p", SessionStatus::Running),
+        &Some(None),
+        ManagerWrite::Unknown,
+    );
     let raised = ah_domain_types::SessionPriority::High;
     priority_changed(&topics, "p", raised);
     assert_eq!(
@@ -368,4 +383,58 @@ fn recording_folded_for_test(
     recording: Option<Arc<RosterRecording>>,
 ) {
     set_recording(topics, id, recording);
+}
+
+/// Hub Hot-Path Performance L9: the roster carries each session's Manager
+/// settings, kept current by the writes that keep its row current (what an
+/// inbox item's `manager` is filled from, with no read per poll): a write of
+/// the whole session sets them, a write of the public session alone keeps
+/// them, and a row read (the seed after a restart) fills them when the
+/// roster holds none.
+#[test]
+fn the_roster_carries_the_manager_settings_through_its_writes() {
+    let manager = ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        ..ManagerRequest::default()
+    };
+    let topics = ActiveSessions::default();
+    let running = session("m", SessionStatus::Running);
+    session_written(
+        &topics,
+        &running,
+        &Some(None),
+        ManagerWrite::Known(Some(&manager)),
+    );
+    assert_eq!(manager_of(&topics, "m").as_deref(), Some(&manager));
+    // An update that holds only the public session (a status publication).
+    session_written(&topics, &running, &Some(None), ManagerWrite::Unknown);
+    assert_eq!(manager_of(&topics, "m").as_deref(), Some(&manager), "kept");
+    // A row read after the write does not undo it.
+    let mut stale = row_record(running.clone(), Some(None));
+    stale.manager = None;
+    rows_resolved(&topics, &["m".to_string()], vec![stale]);
+    assert_eq!(
+        manager_of(&topics, "m").as_deref(),
+        Some(&manager),
+        "the write's"
+    );
+    // The whole session written without settings clears them.
+    session_written(&topics, &running, &Some(None), ManagerWrite::Known(None));
+    assert_eq!(manager_of(&topics, "m"), None);
+
+    // After a restart the seed's row read enters them.
+    let restarted = ActiveSessions::default();
+    let mut row = row_record(session("r", SessionStatus::Running), Some(None));
+    row.manager = Some(manager.clone());
+    rows_resolved(&restarted, &["r".to_string()], vec![row]);
+    assert_eq!(manager_of(&restarted, "r").as_deref(), Some(&manager));
+    // A write of the public session alone then keeps them.
+    session_written(
+        &restarted,
+        &session("r", SessionStatus::Running),
+        &Some(None),
+        ManagerWrite::Unknown,
+    );
+    assert_eq!(manager_of(&restarted, "r").as_deref(), Some(&manager));
+    assert_eq!(manager_of(&restarted, "absent"), None);
 }

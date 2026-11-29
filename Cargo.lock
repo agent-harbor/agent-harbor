@@ -25,6 +25,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "agentharborfs",
+ "ah-account-limits",
  "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
@@ -66,6 +67,8 @@ dependencies = [
  "ah-server",
  "ah-session-subset",
  "ah-sudo-broker",
+ "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
@@ -110,6 +113,7 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
+ "tui-testing",
  "url",
  "uuid",
  "vt100",
@@ -1469,6 +1473,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
+ "ah-cache-algebra",
  "ah-claude-cloud",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
@@ -1564,6 +1569,7 @@ dependencies = [
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
+ "ah-session-subset",
  "ah-session-supervision",
  "ah-snapshot-service",
  "ah-spend-gate",
@@ -1580,6 +1586,7 @@ dependencies = [
  "ah-vault",
  "ah-vault-crypto",
  "ah-vault-sync-client",
+ "ah-vcs-activity",
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
@@ -2556,6 +2563,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-fleet-balance"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-fleet-orchestrator"
 version = "0.6.17"
 dependencies = [
@@ -2772,6 +2790,7 @@ dependencies = [
  "ah-project-materializer",
  "ah-repo",
  "ah-rest-api-contract",
+ "ah-rest-server",
  "ah-session-subset",
  "ah-starting-point",
  "ah-test-paths",
@@ -4357,6 +4376,7 @@ dependencies = [
  "ah-user-presence",
  "ah-vault",
  "ah-vault-sync-client",
+ "ah-vcs-activity",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -4585,6 +4605,7 @@ dependencies = [
 name = "ah-scenario-format"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "pretty_assertions",
  "serde",
  "serde_json",
@@ -4762,6 +4783,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-manager-agent",
  "ah-memory-guard",
  "ah-notification-routing",
  "ah-passthrough-protocol",
@@ -5321,6 +5343,29 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "ah-vcs-activity"
+version = "0.6.17"
+dependencies = [
+ "ah-badge-attribution",
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-local-db",
+ "ah-otel",
+ "ah-process-output",
+ "ah-repository-fetcher",
+ "anyhow",
+ "base64 0.22.1",
+ "glob",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@
 
 //! The cloud-session launcher's tables (`specs/3rd-Party-Agents/Claude-Code-Web.md`
 //! § "Design: preflight, launcher and depletion policy (CLD-M3)"). Migration
-//! `20261126002000_cloud_launcher`.
+//! `20261128000100_cloud_launcher`.
 //!
 //! * [`CloudAccountRecordStore`]: preflight results and usage readings
 //!   (`cloud_account_records`), the device's copy and the hub's, written only
