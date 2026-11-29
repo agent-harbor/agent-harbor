@@ -48,7 +48,8 @@ available attention bandwidth using two live runtime signals injected by Agent H
    - **Large Fleet (`20–100+` concurrent sessions)**:
      The developer is operating at fleet scale and cannot micromanage individual branches.
      Default to **high autonomy**: resolve questions, steer around blockers, halt or redirect branches
-     whose premises were invalidated (`ah session stop`, `ah session prompt`), and drive milestones through
+     whose premises were invalidated (`ah session prompt`, `ah inbox answer`, `ah inbox approve`; start replacements with
+     `ah session new`; you cannot stop a session), and drive milestones through
      verification and review, escalating to the developer's `needs you` inbox **only** when:
      1. A decision directly contradicts an existing `AREQ` (`Authoritative-Requirements.md` or
         `:origin: developer` spec requirement),

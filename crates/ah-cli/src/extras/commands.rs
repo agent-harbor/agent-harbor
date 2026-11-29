@@ -281,6 +281,11 @@ pub enum ExtrasCommands {
     /// Extension declaring site packs is refused by `publish`.
     #[command(name = "site-pack", subcommand)]
     SitePack(super::site_pack::SitePackCommands),
+    /// An installed Extension's capability grants on a server: list each
+    /// part's requests (intent forms included) and approvals, approve or
+    /// narrow a part, deny it, or revoke one grant. Organization owner or
+    /// operator only.
+    Grants(super::grants::GrantsArgs),
 }
 
 impl ExtrasArgs {
@@ -292,6 +297,7 @@ impl ExtrasArgs {
             ExtrasCommands::Enable(args) => args.run(config, true, json),
             ExtrasCommands::Disable(args) => args.run(config, false, json),
             ExtrasCommands::Info { name } => info_extra(config, &name, json),
+            ExtrasCommands::Grants(args) => args.run(config, json).await,
             ExtrasCommands::Options(args) => args.run(config, json).await,
             ExtrasCommands::ConnectorGateway(args) => {
                 let status = args.run(config).await?;

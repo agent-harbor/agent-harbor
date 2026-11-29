@@ -1,0 +1,146 @@
+{
+ "title": "Bulgarian real-voice STT comparison",
+ "status": "approved 2026-11-28 by Zahary Karadjov (relayed by voice-mgr; vuc-bg-stt-prereg-bars-2026-11-28.md, approved as written)",
+ "owner": "voice-campaign (VUC), which owns the Bulgarian cascades",
+ "question": "Which Bulgarian STT setting recognises the operator's mixed Bulgarian-and-English speech best, without worse Bulgarian or latency, against today's call setting?",
+ "data": {
+  "sentences": "PoC/voice-mode/bulgarian/realvoice/sentences.tsv (6 Bulgarian-only, 24 mixed)",
+  "terms": "PoC/voice-mode/bulgarian/realvoice/terms.json (49 terms: 36 glossary, 13 other)",
+  "takes": "the operator read each sentence once into his usual microphone (AirPods Pro, on m1-mini, 2026-11-28), 48 kHz mono WAV, one per sentence; kept local, never committed (operator's decision); sent as 16 kHz mono 16-bit PCM WAV, as the conductor sends a turn"
+ },
+ "takes_sha256": {
+  "s01": "80a9093c240d3c8e32fc76e9b7178ec0a613137a26064c0a03250fbd16ecbabf",
+  "s02": "49bef7191fbb1a7b69d1a9459becb88cdd9ec28853078080dce98d4455fe0cd7",
+  "s03": "a9787dfd1d1954d8d1c2f0323344eec16f3b8a2ff2b422034b1225557ec76240",
+  "s04": "958dc48e9973b4d530b675214dbd4b6ea95481e2a6c0c30a9273ca1960826020",
+  "s05": "36ec719e8e57a2833ead38dd1cc6e31602e3d86e74ed929a4bf8ade97d6974ca",
+  "s06": "84d8a523c4858d8b837d52caef423bb00fb7b47dd2828b6531dfbb93eef42f38",
+  "s07": "0e76a9ba90adf7bdf600628bc37f1ef12158aff3eeef686d1dce852e58343225",
+  "s08": "70a5d64b739ac33f6b10ee51b8d5218173d6114199d7f19561950bbbe5245049",
+  "s09": "5440499c5fd5cd0a3c0592d9c8223513d95c5ae5453d7dfdfde1553d846bcfed",
+  "s10": "333b1eed64c6aa71c074adc1549509b2f4384ac5a4dd4dea23cd8db4c5d22cde",
+  "s11": "5add69238fa74b465d8996621dc70842df725de682fa943aff4c7b8b59974c49",
+  "s12": "eb57bb585a6129f915f357e2f0f422222afa7af73c637da6e0aac4bca81ba80d",
+  "s13": "3c26f93cf9283a08a4bb06a2c8b8fec15afb8dc4282d69551598769e1c3335c4",
+  "s14": "0f1a3aa7806bb40d3e3e96752a192c9a6e9a8913f530b4b1c5b82736a5933d9f",
+  "s15": "71a05a9419f12ad26ecfee1b07ddcc5f50e47490ff428e3b970fe77f8431802e",
+  "s16": "48c4d0f1fd9539aea407644e7fdb897e2ba219439892d7ac1d3fefdd22ab51b8",
+  "s17": "90dc3f6c6b2a4ea24f944e24864f706331efe5108216b40ce2e22418053c4012",
+  "s18": "f9357f16ae640dcba07c37f898beaf91ed522681bb0a1e70f2fc099e83b6f565",
+  "s19": "74059a6948755290cf62512ba4e96847ced885c7565623c691430e5feed2d8c4",
+  "s20": "1fdea1d5d2a16ab8b3b26923cb00dd44ea63fef58db02d30921fa074fb713ab4",
+  "s21": "7bc9f8c025a09a53fc042e13142f2d923f0dbc889c703aecf8807cde78a79127",
+  "s22": "3c440fb048b88a84f2b31802be77f92b7b6aabf45a250d8f5b269da8a56c9601",
+  "s23": "e71b9c1b7ccef4275f8cc3c43ba7d7f96f08fab3857e490c073ad361e4a0654c",
+  "s24": "d50529e43f2db5418e404ae46a6f5e16a2682135539cb509464436e6b3c207ab",
+  "s25": "3b96d85d3e8dddea4c79045e11d099fafbdd9344f082cb4894c2f6902b5db6df",
+  "s26": "e4407fc51350226d149beada1193b389306471947791c07a8832d499e4ca6695",
+  "s27": "9f78fb706eb8640f3540b7f104c2c71e14ca31a638f2f2662329b72bdfd94e91",
+  "s28": "77f04c81b253b9e77c93f6caa68ac55467cfe12cc512cda8babd364a299d81de",
+  "s29": "45a6d7c86a5544540f01ef561f3c33986a89d562280fbbf254790ab7144a642c",
+  "s30": "3b7c8bd8b3dd130df979bcc90e1fd5576350fd5553a5ef9a7e4dd2cef10ad5ea"
+ },
+ "language": "bg",
+ "seed": 20261128,
+ "servers": {
+  "voice-stt": "http://gpu-server-002.home.arpa:8771",
+  "candidates": "http://gpu-server-002.home.arpa:8779"
+ },
+ "server_notes": "voice-stt is the deployed service, untouched (GPU 1). candidates is a second container of the same image (ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda-12.6.3) with voice-stt's settings, on GPU 1, serving only the two converted fine-tunes from its own cache; it is removed after the run. Both are asked the same way the conductor asks (conductor/stt.py): model, language, prompt, temperature 0 by speaches' default, beam 5 by faster-whisper's default, speaches' own VAD segmentation, no vad_filter.",
+ "models": {
+  "turbo": {
+   "id": "deepdml/faster-whisper-large-v3-turbo-ct2",
+   "server": "voice-stt"
+  },
+  "large-v3": {
+   "id": "Systran/faster-whisper-large-v3",
+   "server": "voice-stt"
+  },
+  "buzzasr": {
+   "id": "vuc-bgstt/buzzasr-bulgarian-ct2",
+   "server": "candidates",
+   "source": "BuzzASR/bulgarian",
+   "revision": "b50b112178b8af25d515fdc6df4ffd5b9195c7b8",
+   "licence": "MIT",
+   "base": "openai/whisper-large-v3",
+   "data": "google/fleurs"
+  },
+  "sam8000-turbo": {
+   "id": "vuc-bgstt/sam8000-turbo-bulgarian-ct2",
+   "server": "candidates",
+   "source": "sam8000/whisper-large-v3-turbo-bulgarian-bulgaria",
+   "revision": "5743241f1c0c6853e4561b5409eb39e5c71db70d",
+   "licence": "MIT",
+   "base": "openai/whisper-large-v3-turbo",
+   "data": "fleurs (reports WER 9.97 on FLEURS)"
+  }
+ },
+ "finetune_rule": "Hugging Face automatic-speech-recognition models for Bulgarian with a Whisper large-v3 or large-v3-turbo base and a permissive licence, the two with the most downloads on 2026-11-28 (BuzzASR/bulgarian 1198, sam8000/... 227).",
+ "conversion": "ct2-transformers-converter (ctranslate2 4.5.0, voice-stt's runtime) --quantization float16, on nixos-ci-bare-003; tokenizer.json from the source, or built from its vocab and merges (transformers WhisperTokenizerFast) where it has none. File hashes: conversion_manifest below.",
+ "conversion_manifest": {
+  "vuc-bgstt/buzzasr-bulgarian-ct2": {
+   "source": "BuzzASR/bulgarian",
+   "revision": "b50b112178b8af25d515fdc6df4ffd5b9195c7b8",
+   "files": {
+    "README.md": "2ce4b57e0f8d68d98c175778bcf58bdba7d79b4131f040716b6a1832b0464fe2",
+    "config.json": "a9306624f5ec14270a014b647e5c316b6e03a662c369758d1b90697a7b0655b9",
+    "model.bin": "909bfb8dab9f8eb94dc5039cd54061566274c02006137904dc15e0a8bee47e04",
+    "preprocessor_config.json": "654cf18d3e163b948ceaf9766da56ce0b52de265d58673cf61c9376f126bd499",
+    "tokenizer.json": "5c1bf30c9e716e1477bedef846b01be0013daecb89e9e3ef7ab89b23c178df1b",
+    "vocabulary.json": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+   }
+  },
+  "vuc-bgstt/sam8000-turbo-bulgarian-ct2": {
+   "source": "sam8000/whisper-large-v3-turbo-bulgarian-bulgaria",
+   "revision": "5743241f1c0c6853e4561b5409eb39e5c71db70d",
+   "files": {
+    "README.md": "ee48a4a7261626f730faeaa81c7c3182a1206758fa4f22067e82fb11593c60f6",
+    "config.json": "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e",
+    "model.bin": "7a9bdcee969d301f553629fe657e35242bbeb4ceb5d3119dad25dd9203140c84",
+    "preprocessor_config.json": "654cf18d3e163b948ceaf9766da56ce0b52de265d58673cf61c9376f126bd499",
+    "tokenizer.json": "5c1bf30c9e716e1477bedef846b01be0013daecb89e9e3ef7ab89b23c178df1b",
+    "vocabulary.json": "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1"
+   }
+  }
+ },
+ "prompts": {
+  "none": null,
+  "hint": "Говорим на български, а имената от кода пишем на латиница.",
+  "glossary": "Говорим на български, а имената от кода пишем на латиница. Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base, Memory Consolidation, Workspace Index, Manager Journal, Communication Channel, Voice Channel, Call Brief, Urgent Call"
+ },
+ "prompt_notes": "hint is today's call language hint (conductor/talker_prompts_bg.BG_STT_HINT), what a call with no brief identifiers sends. glossary is the hint, then specs/Glossary.md's term names (realvoice.glossary_terms, at the agents revision this branch was cut from) as many as fit in 223 Whisper tokens (realvoice.glossary_prompt; tokenizer of openai/whisper-large-v3).",
+ "baseline": "large-v3|hint",
+ "metrics": {
+  "term_recall": "terms recognised over the 49 terms of the mixed sentences (realvoice.term_outcomes); glossary and other reported separately",
+  "terms_cyrillic": "missed terms whose aligned transcript token is Cyrillic (reported)",
+  "cer_bg": "pooled CER over the 6 Bulgarian-only takes (../scoring.normalize)",
+  "cer_mix": "pooled CER over the 24 mixed takes",
+  "latency": "client wall-clock per request from m4, p50 and p95 over the 30 takes, after one unmeasured warm-up request per condition",
+  "runaway": "a normalised transcript longer than twice its normalised reference"
+ },
+ "bars": {
+  "term_recall_gain_min": 0.1,
+  "cer_slack": 0.02,
+  "p50_s_max": 0.8,
+  "p95_s_max": 1.5
+ },
+ "decision_rule": "A condition replaces the baseline only if: term recall minus the baseline's >= 0.10 with the paired bootstrap 95 % CI over the 24 mixed sentences above 0; CER bg and CER mix each <= the baseline's + 0.02; p50 <= 0.8 s and p95 <= 1.5 s; no runaway transcript. Among passing conditions the highest term recall wins, then the lower mixed CER, then the lower p50. If none passes, nothing changes. A prompt-only winner changes the call language's prompt, and a model winner changes voice-stt's deployment, each only by the operator's separate approval of the result.",
+ "validity": [
+  "prereg.json committed, approved by a named person, and unchanged at the run; registered files without uncommitted changes",
+  "every take's sha256 is the registered one",
+  "both servers list their models",
+  "no gpu lock held (no call window) at the start and the end",
+  "every planned request (30 takes x 12 conditions) answered once"
+ ],
+ "limits": "One speaker and one microphone, reading, not conversing; 30 sentences, so a term-recall difference of about 0.10 is the finest the bars resolve. It says what is better for him on this microphone, not in general.",
+ "registered_files": [
+  "PoC/voice-mode/bulgarian/realvoice/realvoice.py",
+  "PoC/voice-mode/bulgarian/realvoice/check_realvoice_results.py",
+  "PoC/voice-mode/bulgarian/realvoice/sentences.tsv",
+  "PoC/voice-mode/bulgarian/realvoice/terms.json",
+  "PoC/voice-mode/bulgarian/scoring.py",
+  "PoC/voice-mode/bulgarian/bg_stt.py"
+ ],
+ "glossary_prompt_tokens": 223,
+ "attempts": []
+}

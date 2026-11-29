@@ -433,6 +433,14 @@ struct InstalledDocument {
     )]
     version_identity: String,
     payload_digest: String,
+    /// Each UI plugin's `ah-plugin.json` id and its part (the plugin host's
+    /// link), absent from records written before the link existed.
+    #[serde(default)]
+    #[allow(
+        dead_code,
+        reason = "the link is read by `ui_plugin_link`; identity comes from the parts"
+    )]
+    ui_plugins: std::collections::BTreeMap<String, String>,
 }
 
 /// Strict on-disk shape of one row under `extensions.<name>.parts`.

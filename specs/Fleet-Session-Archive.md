@@ -1100,13 +1100,29 @@ stores, searches and excerpts entries).
   about 650 MiB were some 20 glibc arenas (7 of them full 64 MiB heaps), 45
   MiB the main heap, 70 threads; with `MALLOC_ARENA_MAX=2` the same build
   peaked at 465 MiB over the same kind of work. **The bound:** a server
-  process (`ah server start`, the standalone `ah-rest-server`) limits glibc
-  to two arenas when it starts (`ah_rest_server::allocator`,
-  `mallopt(M_ARENA_MAX, 2)`), and at most one rendered entry is in memory
-  at a time (above), so its resident memory while indexing stays under
-  about 500 MiB on this host's store (465 MiB measured; the importing
-  server's resident peak stays below 670 MiB, FSA13's earlier bound). A
-  libc other than glibc is unaffected.
+  process limits glibc to two arenas before it builds its async runtime
+  (`ah_rest_server::allocator`, `mallopt(M_ARENA_MAX, 2)`): the standalone
+  `ah-rest-server` first in its `main`, and `ah` in its `main` for every
+  command that runs the daemon (`ah server start` among them), once the
+  command line is parsed and before the runtime. The limit applies only to
+  arenas created after it, since a thread keeps the arena it took at its
+  first allocation: set once the runtime's workers have allocated, it
+  bounds nothing, and so it was in `ah server start` until 2026-11-28 (set
+  in `run_server_start`). Measured 2026-11-27 on high-mem-server (32 cores) with a release
+  `ah server start` built from agents at `800af2ad17`, while it took the
+  importer's upload of a synthetic store (24 sessions, 113 MB) and indexed
+  it: 393 MiB resident at the peak with no limit, 410 MiB with the limit
+  set late, 241 MiB with it from process start (`MALLOC_ARENA_MAX=2`); a
+  release build with the limit in `main` (2026-11-29, the same workload)
+  peaked at 233 MiB, and at 403 MiB with the limit made a no-op. With
+  at most one rendered entry in memory at a time (above), the hub's
+  resident memory while indexing stays under about 500 MiB on
+  gpu-server-002's store (465 MiB measured with the limit from process
+  start; the importing server's resident peak stays below 670 MiB, FSA13's
+  earlier bound). The test `session_index_memory` (ah-cli) holds the
+  server's anonymous resident memory over its synthetic import under 300
+  MiB in a debug build; it reached 363 MiB with the limit set late and 235
+  MiB with it in `main`. A libc other than glibc is unaffected.
 
   An indexing failure never fails the upload. The flag is on in the daemon
   (`ah server start`) and the standalone `ah-rest-server`, whose history key

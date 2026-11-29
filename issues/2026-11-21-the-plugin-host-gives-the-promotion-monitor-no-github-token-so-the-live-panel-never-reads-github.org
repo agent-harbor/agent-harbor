@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-21
+  :resolved: 2026-11-23 (decision (2), Approved, operator, 2026-11-22)
   :observed_in: agent-harbor @ a6988ad6d8 (origin/agents, pmon-m4 worktree), Linux x86_64 (NixOS), Node 22.22.2
   :area: js-libs/plugin-host/src/live-services.ts (startConsumer), js-libs/plugin-host/src/serve.ts (secret wiring), js-libs/plugin-host/plugins/promotion-monitor (PMON-M1 forge-access choice)
   :END:
@@ -106,3 +107,64 @@
   Either way, a live test should start the host without
   =AH_PLUGIN_HTTP_FIXTURES= and assert the monitor gets past the secret check
   (e.g. against a local HTTP stub of the GraphQL endpoint).
+
+* Resolution
+
+  Resolved by the operator's decision (2) of 2026-11-22 (Approved, operator,
+  2026-11-22; relayed by the promotions manager), verbatim: "(2) GitHub
+  access: EXTEND forge.provider@1 with branch, compare and PR-checks calls,
+  so the server makes the GitHub calls with its own token and plugins never
+  receive secrets; NOT passing secrets into the plugin host. Implement both
+  as additive protocol changes, review, and land through the queue; then
+  finish M3 and M4." It chose option (2) of the suggested direction above
+  over the recommended (1); option (1) was not built, and the placeholder
+  secrets of =serve.ts= are unchanged.
+
+  What was built (=milestones/2026-11-04-Promotion-Monitor.milestones.org=
+  PMON-M4, Spec Changes and Implementation Details):
+
+  - =forge.provider@1.1= (=specs/Forge-CI-Provider-Contracts.md= § "Refs,
+    comparisons and pull request checks (1.1)"): optional =getBranches=,
+    =listBranches= (a real prefix match), =compareRefs= and
+    =listPullRequestHeads=, each behind a capability flag (=refs=,
+    =compare=, =prChecks=), and =history= for a provider of only those. The
+    X9c =github= and =gitlab= providers stay 1.0 and conform.
+  - The server's own provider, =core:github=
+    (=crates/ah-rest-server/src/plugin_forge_github.rs=): GitHub GraphQL with
+    the server's token (=AH_PLUGIN_FORGE_GITHUB_TOKEN=, or a private token
+    file, =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE= or
+    =experimental.plugins.forgeProviders.github.tokenFile=), one query per 8
+    repositories, 502 halving, rate limits and credential failures told apart.
+  - Core providers as the additive protocol minor 1.5 (built as 1.4, renumbered when the per-viewer status row content landed first as 1.4)
+    (=specs/Plugin-Framework.md= PF-AREQ5, § Services and Composition "Core
+    providers"): the host sends a consumer's call to =core:github= to the
+    server as a =service/invoke= line tagged with the tenant, and the server
+    answers with =service/result=; the host learns which core providers exist
+    from =AH_PLUGIN_HOST_CORE_PROVIDERS= (ids, never a credential), and is
+    started without =GH_TOKEN= / =GITHUB_TOKEN=.
+  - The promotion monitor declares =consumes: forge.provider@1.1= and no
+    =network= or =secrets=; =forge-reader.mjs= replaces =github-graphql.mjs=.
+
+  Regression tests: =crates/ah-rest-server/tests/plugin_core_forge.rs=
+  =the_real_host_reads_github_through_the_core_and_never_sees_the_token=
+  (the real =serve.ts= with the monitor reads its rows through the server's
+  provider; the token is in neither the host's environment nor any line
+  between server and host) and
+  =js-libs/plugin-host/tests/promotion-monitor-live.test.ts= "asks the core
+  for every forge call" (the host started without =AH_PLUGIN_HTTP_FIXTURES='s
+  recorded provider gets past the old secret check and reads every repository
+  through the core). The field-check rerun on a server with
+  =experimental.plugins= on is PMON-M4's next step.
+
+
+  Note (2026-11-26): the server's GitHub token for =core:github= comes from
+  the server's environment only (=AH_PLUGIN_FORGE_GITHUB_TOKEN= or
+  =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE=, and =AH_PLUGIN_FORGE_GITHUB_GRAPHQL_URL=
+  for the endpoint). The configuration key
+  =experimental.plugins.forgeProviders.github.tokenFile= named above was never
+  usable (=experimental.plugins= is a boolean in a section that denies unknown
+  fields) and is no longer read.
+
+  Note (2026-11-26, at landing): the core providers land as protocol minor 1.6,
+  not 1.4 or 1.5 as written above: the per-viewer status row content and then
+  the intents layer took those minors first.

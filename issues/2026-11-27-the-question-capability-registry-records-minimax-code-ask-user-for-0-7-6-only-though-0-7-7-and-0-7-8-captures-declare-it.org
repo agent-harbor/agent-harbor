@@ -51,6 +51,17 @@
   - Comparing the =ask_user= definitions of the 0.7.6 and 0.7.7 captures: the
     =input_schema= is identical; the description gains one bullet ("Do not ask
     a choice that a dedicated user-action card already collects ...").
+  - 2026-11-28, reproduced at =88f0755d7a= (=fm2=, a merge of
+    =origin/agents= that changes neither file): =just test-rust-package
+    llm-api-proxy= inside the dev shell fails both tests with the same
+    =REGISTRY DRIFT= message for MiniMax Code 0.7.7. The =Exact(&["0.7.6"])=
+    scope dates from =57fbc6bebb= (2026-11-25, =feat(question): MiniMax
+    Code's ask_user in the question-automation model (MiniMax Code M12)=);
+    =60f3d45b45= followed on 2026-11-26. The rule the tests enforce is also
+    stated in =specs/Agent-Question-Automation.md= § "Fixture-Grounded
+    Capability Registry & Validity (no substitution)" (the test's =@spec=):
+    the registry names a question tool for a version if and only if that
+    version's canonical capture declares it.
 
 * Suggested direction
 
@@ -65,3 +76,5 @@
     rolling window that added the captures).
   - =milestones/Agent-Question-Automation.milestones.org= (the registry and its
     fixture tests).
+  - =specs/Agent-Question-Automation.md= § "Fixture-Grounded Capability
+    Registry & Validity (no substitution)".
