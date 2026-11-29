@@ -2648,6 +2648,15 @@ filter = 'package(=ah-cli) & binary(=session_import_load)'
 threads-required = "num-test-threads"
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
+# Fleet-Session-Archive FSA13: the indexing memory test runs a real `ah server
+# start` and a real `ah session import --upload --all` of a synthetic store
+# (minutes in a debug build) and reads the server's peak resident set. The
+# measurement is the server process's own, so it shares the host; the
+# timeout covers a loaded one.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_index_memory)'
+slow-timeout = { period = "180s", terminate-after = 10, grace-period = "10s" }
+
 # Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
 # hub — one a real `ah server start` process with a daemon-enrolled executor
 # (migrations, enrollment, QUIC lease, a placed session) — so it shares the

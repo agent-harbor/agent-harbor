@@ -372,9 +372,6 @@ async fn run_server_start(
     mut args: AccessPointArgs,
     config: &crate::config::ConfigResult,
 ) -> Result<()> {
-    // The server's heap bound (`ah_rest_server::allocator`): set before the
-    // server's own blocking threads start allocating.
-    ah_rest_server::allocator::bound_malloc_arenas();
     // A start an `ah` command asked launchd for (DMI-AREQ1 decision D6,
     // `crate::daemon::launchd_start`): it runs whatever the run-at-startup
     // setting says, and a hand-over takes over the daemon the request names
