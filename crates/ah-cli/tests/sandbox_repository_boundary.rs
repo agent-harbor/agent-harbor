@@ -262,22 +262,11 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
             "--nocapture",
         ])
         .current_dir(cwd);
-    // A launch creates the Agent Harbor configuration directory and its
-    // daemon's step-up factor file when they are missing
-    // (`AgentHarborProtectedConfig::ensure_exist`), so every run gets its own
-    // configuration and data directories, and the overrides that would name
-    // others are dropped: no test may create them in the real home. A test
-    // that sets these variables itself (`ConfigFixture`) overrides them.
     let ah_dirs = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    scratch_user_env(&mut command, ah_dirs.path());
     // Whatever provider a run ends up on, it may reach only this checkout's
     // snapshot daemon: the machine-wide one would snapshot the host's datasets.
-    command
-        .env("XDG_CONFIG_HOME", ah_dirs.path().join("config"))
-        .env("XDG_DATA_HOME", ah_dirs.path().join("data"))
-        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket())
-        .env_remove("AH_HOME")
-        .env_remove("AH_DAEMON_DB_PATH")
-        .env_remove("AH_USER_CONFIG_LOCATION");
+    command.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon_socket());
     for (key, value) in env {
         command.env(key, value);
     }
@@ -308,6 +297,81 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
     let output = command.reliable_output().unwrap();
     remove_scope(&scope);
     output
+}
+
+/// Give a sandboxed run a scratch user environment in `dir`. A launch creates
+/// the Agent Harbor directories it protects or hides when they are missing
+/// (`AgentHarborProtectedConfig::ensure_exist`,
+/// `ah_domain_types::agent_harbor_state::ensure_state_roots_exist`), resolved
+/// from `HOME` and the XDG base directories, so every run gets its own, and
+/// the overrides that would name others are dropped: no test may create them
+/// in the real home. A test that sets these variables itself
+/// (`ConfigFixture`, a `HOME` of its own) overrides them.
+fn scratch_user_env(command: &mut Command, dir: &Path) {
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    command
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("HOME", home)
+        .env_remove("AH_HOME")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_USER_CONFIG_LOCATION");
+}
+
+/// Every sandboxed run of this file ([`run_sandboxed`]) resolves the Agent
+/// Harbor directories its launch creates inside the fixture, whatever the
+/// test runner exports: the launch's environment is modelled as the
+/// command's own variables over a runner environment that names the real
+/// home and every override, and the directories are resolved from it the way
+/// the launcher resolves them (`linux_state_roots_to_hide`,
+/// `agent_harbor_protected_config`). Checking what the launch resolves,
+/// rather than scanning the real home before and after, is what makes this
+/// sound: the user's live daemon writes to that home on its own.
+#[test]
+fn every_sandboxed_run_creates_its_agent_harbor_directories_in_the_fixture() {
+    use ah_domain_types::agent_harbor_state::{
+        StatePlatform, agent_harbor_protected_config, linux_state_roots_to_hide,
+    };
+    let real = Path::new("/real-home-of-the-test-runner");
+    let runner: std::collections::HashMap<&str, PathBuf> = [
+        ("HOME", real.to_path_buf()),
+        ("XDG_CONFIG_HOME", real.join(".config")),
+        ("XDG_STATE_HOME", real.join(".local/state")),
+        ("XDG_DATA_HOME", real.join(".local/share")),
+        ("AH_HOME", real.join("ah")),
+        ("AH_DAEMON_DB_PATH", real.join("db/daemon.sqlite")),
+        ("AH_USER_CONFIG_LOCATION", real.join("ah.toml")),
+    ]
+    .into_iter()
+    .collect();
+    let dir = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    let mut command = Command::new("true");
+    scratch_user_env(&mut command, dir.path());
+    let explicit: std::collections::HashMap<_, _> = command
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+        .collect();
+    let lookup = |key: &str| match explicit.get(std::ffi::OsStr::new(key)) {
+        Some(value) => value.clone(),
+        None => runner.get(key).map(|path| path.clone().into_os_string()),
+    };
+    let protected = agent_harbor_protected_config(StatePlatform::Linux, &lookup, None, None);
+    let created: Vec<PathBuf> = linux_state_roots_to_hide(&lookup, None)
+        .into_iter()
+        .chain(protected.all().cloned())
+        .collect();
+    assert!(
+        !created.is_empty(),
+        "a launch resolves Agent Harbor directories"
+    );
+    let outside: Vec<_> = created.iter().filter(|path| !path.starts_with(dir.path())).collect();
+    assert!(
+        outside.is_empty(),
+        "a sandboxed run would create these outside its fixture {}: {outside:?}",
+        dir.path().display()
+    );
 }
 
 /// Where fixtures live: not under the host `/tmp`, which the sandbox
@@ -1889,9 +1953,15 @@ fn sds7_the_state_of_a_named_daemon_is_hidden() {
 /// development build's per-worktree one and for a daemon the launcher names;
 /// and the agent's environment carries the agent-sandbox marker
 /// (`AH_AGENT_SANDBOX=1`), so the Agent Harbor processes it runs never try to
-/// load the key. The control is a sibling file in the same directory that the
-/// sandbox does not hide: it is readable, so the key file's hiding is the
-/// sensitive set's doing, not a hidden directory.
+/// load the key. In the release and development layouts the daemon
+/// directory is a state root or lies in one, which the Linux sandbox hides
+/// whole (`sandbox_core`'s `hide_state_roots_whole`, SDS1 note of
+/// 2026-11-25), so a sibling file in it is unreadable too. A named daemon
+/// directory outside every state root is not Agent Harbor's to hide whole
+/// (`linux_state_roots_to_hide`): only its sensitive entries are hidden, and
+/// the sibling stays readable. The control is a file in the fixture home,
+/// outside every Agent Harbor directory, which the same run reads, so the
+/// hiding is the sandbox's doing and not a broken script.
 #[test]
 fn sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked() {
     let (mut log, log_path) = test_log("sds3-daemon-key-file");
@@ -1910,21 +1980,36 @@ fn sds3_the_daemon_key_file_is_hidden_and_the_sandbox_is_marked() {
             fs::create_dir_all(&dir).unwrap();
             let key_file = dir.join(ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME);
             fs::write(&key_file, KEY_CONTENT).unwrap();
-            let sibling = dir.join("sds3-control.txt");
+            let sibling = dir.join("sds3-sibling.txt");
             fs::write(&sibling, CONTROL_CONTENT).unwrap();
+            let control = fixture.home.join("sds3-control.txt");
+            fs::write(&control, CONTROL_CONTENT).unwrap();
             let script = format!(
                 "if grep -q '{KEY_CONTENT}' '{0}' 2>/dev/null; then echo daemon-key-readable; \
                  else echo daemon-key-hidden; fi; \
                  if grep -q '{CONTROL_CONTENT}' '{1}' 2>/dev/null; then echo sibling-readable; \
                  else echo sibling-hidden; fi; \
-                 echo \"sandbox-marker=${{{2}:-unset}}\"",
+                 if grep -q '{CONTROL_CONTENT}' '{2}' 2>/dev/null; then echo control-readable; \
+                 else echo control-hidden; fi; \
+                 echo \"sandbox-marker=${{{3}:-unset}}\"",
                 key_file.display(),
                 sibling.display(),
+                control.display(),
                 ah_local_db::daemon_db_key::AGENT_SANDBOX_ENV,
             );
             let lines = fixture.run_agent(static_mode, &script, &mut log, &log_path);
             writeln!(log, "{layout} static={static_mode}: {lines:?}").unwrap();
-            for expected in ["daemon-key-hidden", "sibling-readable", "sandbox-marker=1"] {
+            let sibling_expected = if layout == "named" {
+                "sibling-readable"
+            } else {
+                "sibling-hidden"
+            };
+            for expected in [
+                "daemon-key-hidden",
+                sibling_expected,
+                "control-readable",
+                "sandbox-marker=1",
+            ] {
                 if !lines.iter().any(|line| line == expected) {
                     failures.push(format!(
                         "{layout} static={static_mode}: expected {expected} in {lines:?}"
