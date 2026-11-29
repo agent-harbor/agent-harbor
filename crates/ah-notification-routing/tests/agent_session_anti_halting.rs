@@ -672,7 +672,7 @@ async fn test_a_thinking_stall_that_returns_is_withdrawn_once_per_warning() {
             "round {round}: the agent is reading and changing nothing"
         );
         // Then a file written: the stall no longer holds.
-        monitor.update_workspace_progress(written, 0, None);
+        monitor.update_workspace_progress(written, 0, 0);
         assert!(
             monitor.check_stall_detection().is_none(),
             "round {round}: a file written is progress"
