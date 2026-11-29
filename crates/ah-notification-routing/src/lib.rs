@@ -49,6 +49,7 @@ pub(crate) mod postgres_inbox;
 pub mod postgres_routes;
 pub mod publish_await;
 pub mod queue_forward;
+pub mod queue_signal;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
@@ -98,7 +99,7 @@ pub use agent_session_inbound::{
 };
 pub use agent_session_presence::{
     MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
-    MonitorPresence,
+    MonitorPresence, open_read_only_pool,
 };
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,

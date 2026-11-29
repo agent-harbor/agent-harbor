@@ -1,13 +1,15 @@
 ---
-status: Draft
-last_updated: 2026-11-25
+status: Approved
+last_updated: 2026-11-26
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
 
 # Remedies
 
-> **Status:** ☐ Proposed, 2026-11-09. Serves
+> **Status:** ✓ Approved by the operator, 2026-11-26 (FBAL-M0): "Approve,
+> with both fixes" (the fixes are in [Balance-Model.md](Balance-Model.md)).
+> Proposed 2026-11-09. Serves
 > [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
 > [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
 > [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help),
@@ -32,7 +34,7 @@ resource:
 - [Operator-Remedies.md](Operator-Remedies.md) (_amended 2026-11-24_):
   delegating answers, preferring work that needs the operator least,
   dreaming sessions, the operator interview, and codifying its answers
-- [Away-Hours.md](Away-Hours.md) (_proposed 2026-11-25_): `operator.away_work`,
+- [Away-Hours.md](Away-Hours.md) (_approved 2026-11-26_): `operator.away_work`,
   offered on evidence that compute or inference went unused while the
   operator was away; it asks the fleet manager to set up away-hours work
 
@@ -105,7 +107,7 @@ operator's own actions are in
 
 ## Ranking principles
 
-_Amended 2026-11-25 (☐ proposed,
+_Amended 2026-11-25 (✓ approved by the operator 2026-11-26, "Yes, approve both",
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted))._
 The operator: "Ultimately, our goal is to bring everything to the state
 where the operator is the bottleneck and we've exhausted the resounable
@@ -199,6 +201,17 @@ limit": it has its own line under a **Going to waste** label below them
 (under "Nothing to do: this is a healthy load." near the limit), and it
 does not count against condition 4.
 
+**Away hours' unused capacity is waste** (_amended 2026-11-26_, the
+operator: "what truly was wasted was the CPU capacity for example. The
+things that triggered the suggestion of the remedy in the first place.").
+While `operator.away_work` is offered, its remedy line stays the action
+("… plan for them") and the resources whose unused share raised it are listed
+as going to waste, in their own terms: "Machine capacity unused while
+you're away, about 45 session-hours a night", "Inference quota unused
+while you're away, …" ([Away-Hours.md → Going to waste](Away-Hours.md#going-to-waste)).
+They follow the perishable surplus in the list, so the summary never says
+"Nothing is going to waste" while the away remedy is open.
+
 At `remedies-left` (_amended 2026-11-25_), the operator already gives a
 full load and the manager already resolves most items, but the fleet has
 not reached the limit: the bottleneck sentence stands, `backlog.unblock` is
@@ -272,7 +285,7 @@ when all of these hold:
 - it is free, or it costs money under a **remedy policy** (below);
 - it is reversible or self-limiting, such as a rental that auto-stops when idle;
 - the principal that runs it holds the grants it needs, such as `task.create`
-  for a hunting campaign started by the fleet manager
+  for a planning session started by the fleet manager
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
 
 ## Spend authority

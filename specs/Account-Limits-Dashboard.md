@@ -1705,7 +1705,7 @@ as its weekly share allows. The account-limits dashboard only shows this (AL-ARE
 selection behavior. Two selection paths read the account-wide `rolling_5h` window and should
 treat an absent limit correctly:
 
-- the `ai --ah-lite` free-capacity pick (`ah <agent>`'s `auto` account resolution through the
+- the free-capacity pick of a host-home launch (`ah <agent>`'s `auto` account resolution through the
   Multi-Account Selection Policy);
 - the low-5h and round-robin pick of `ah accounts rotate` (`pick_claude_account`).
 
@@ -5383,15 +5383,17 @@ members, and its acknowledgement `accepted`. Every addition is optional on the w
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
-**Change detection for SSE.** The proxy writes observations straight into
-the daemon database from its own process (sink (a)), so the daemon cannot
-learn of them from an in-process channel alone. The SSE source therefore
-combines an in-process broadcast (for writes the daemon makes itself) with
-a watcher that, once a second while a subscriber is connected, compares
-SQLite's `PRAGMA data_version` on a connection of its own (it changes when
-another connection commits;
-<https://www.sqlite.org/pragma.html#pragma_data_version>). On Postgres the
-watcher compares a digest of the `xmin` of every row of the windows,
+**Change detection for SSE.** While a daemon runs it is the only writer of
+`daemon.sqlite` (RA-M1b of the single-instance-work plan). The proxy's passive
+recorder posts its observations to the daemon's ingest route, and
+`ah credentials usage refresh` and `verify` send theirs through the daemon, so
+every write of the account limits tables is made by the daemon through a
+notifying store and announced from an in-process broadcast; the SSE source needs
+no watcher on SQLite. Only when no daemon answers does a proxy or a command
+write the file itself (the daemon-down fallback), and nobody serves a stream
+then. On Postgres, where the hub's other processes write the tables, a watcher
+still runs while a subscriber is connected: once a second it compares a digest
+of the `xmin` of every row of the windows,
 facts and collector tables (and, AL39, the hub's device rosters and statuses) (the writing transaction's id: row counts with
 `MAX(updated_at_ms)` would miss an update stamped no later than the
 maximum, because `updated_at_ms` is the writer's clock). One watcher runs per
@@ -5402,6 +5404,35 @@ from what it last sent. It does not read "rows whose `updated_at_ms` is newer th
 last scan": a writer stamps `updated_at_ms` before it commits, so a write
 stamped before one scan and committed after it would never be newer than a
 later scan, and would be missed for good.
+
+**Serving the list from memory (Hub Hot-Path Performance R4).** Every
+foreground wrapper polls `GET /api/v1/account-limits` every 30 s, so the
+reads behind it (the registry, six tables, and each account's 30-minute burn
+samples from the observation history) are kept in memory per organization
+(`ah_rest_server::account_limits::view`), and a read issues no statement:
+it applies only the steps that depend on the clock (the devices' in-flight
+refreshes past `REFRESHING_RESTATE_MS`, the runway's lookback, the later
+evidence, the freshness). `GET /api/v1/account-limits/{account_id}` and the
+account picker read the same view. The change stream above still reads the
+store on each notification.
+
+- A write this process makes announces its organization and account, and
+  the next read waits for one rebuild, so it sees the write. The rebuild
+  re-reads the organization-wide tables, but the history only of the
+  accounts written.
+- A write seen only by the watcher (another process of a Postgres hub; on
+  SQLite there is no watcher) rebuilds the organization in the background, at most once
+  every 10 s (`EXTERNAL_REBUILD_INTERVAL`), which bounds the cost at a known
+  rate whatever the database's write traffic. Such a write shows in the list
+  within those 10 s; on the hub, which writes these tables itself (pushed
+  batches, sync, refreshes), every write announces itself.
+- The registry file is checked with one `stat` per read and read again when
+  it changed (an unreadable registry is still a `503`); the registry
+  accounts' other parts are re-read at least every 30 s.
+- The watcher's fingerprint does not cover the latest bindings (EWS10), and
+  on SQLite it is not specific to these tables
+  (`issues/2026-11-26-the-account-limits-change-fingerprints-miss-the-latest-bindings-and-on-sqlite-move-with-every-commit.org`).
+  The bindings this process writes announce themselves.
 
 `window_updated` carries `{account_id, availability, window, now_ms}` and
 `credentials_updated` `{account_id, signed_in, plan_tier, availability,
@@ -5552,7 +5583,9 @@ So, following
   opens no other route: the list, one account, the refresh `POST`s, the
   credentials tree and the ingest refuse it, and `account-limits:write` does
   not read. The history rows carry account ids, readings and the reporting
-  devices' ids, never an alias or a secret.
+  devices' ids, never an alias or a secret. A daemon that relays its account
+  limits to a hub (AL40) relays this read too, under its own hub credential,
+  as it relays every other read of the tree.
 
   The server takes `device_id` from the credential, never from the payload.
 

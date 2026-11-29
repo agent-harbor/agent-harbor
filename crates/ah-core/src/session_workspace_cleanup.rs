@@ -124,6 +124,7 @@ fn workspace_of_record(record: &SessionWorkspaceCleanup) -> WorkspacePrepareOutp
         cleanup_token: Some(record.cleanup_token.clone()),
         task_branch: None,
         branch_id: None,
+        interpose: None,
     }
 }
 

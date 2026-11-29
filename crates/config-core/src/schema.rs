@@ -140,6 +140,17 @@ pub struct SchemaRoot {
     /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
     pub tui: Option<ah_config_types::ui::TuiSection>,
 
+    /// The tools the session TUI opens in a task's workspace
+    /// (`[workspace-tools]`: `terminal`, `changes`, `editor`, `placement`).
+    /// See `specs/Configuration.md` § `[workspace-tools]` Section; resolved,
+    /// with the `tui-user-shell` alias, by
+    /// `ah_config_types::workspace_tools::WorkspaceToolsKeys::resolve`. The
+    /// schema is the section's own, as for `sandbox`, so a misspelled key
+    /// inside it is reported by name.
+    #[serde(default, rename = "workspace-tools")]
+    #[schemars(with = "ah_config_types::workspace_tools::WorkspaceToolsConfig")]
+    pub workspace_tools: Option<ah_config_types::workspace_tools::WorkspaceToolsConfig>,
+
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
     /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`
@@ -271,6 +282,18 @@ pub struct SchemaRoot {
     #[serde(default)]
     #[schemars(with = "ah_config_types::badges::BadgesConfig")]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
+
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer of the
+    /// daemon (`specs/Configuration.md` § "`[vcs-activity-metrics]`
+    /// Section", VAM-M1). Every key is security-critical
+    /// (`TrustedScopesOnly`), and the daemon reads the section only from the
+    /// system, managed and user files; see
+    /// `ah_config_types::vcs_activity_metrics`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    #[schemars(with = "ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
 
     /// `[intents]`: how `agent-harbor://` intents from links are decided
     /// (`specs/Intents.md` § Open a session popup). Its one key,

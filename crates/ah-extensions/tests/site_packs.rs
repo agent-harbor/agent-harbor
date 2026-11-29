@@ -15,6 +15,9 @@
 //! - `marketplace_pack_is_signed_until_its_bytes_change`: a pack installed from
 //!   a signed registry is signed; once a script in the store changes, it is
 //!   not, and its content hash differs.
+//! - `bundled_packs_are_offered_and_checked_only_once_enabled` (SP4): a
+//!   bundled pack is offered before it is enabled, checked only once its
+//!   Extension is, and shadowed by an installed Extension of the same name.
 //!
 //! Each test isolates the store under its own `AH_HOME` (each nextest test is
 //! a process of its own) and writes its log under `target/test-logs`.
@@ -319,4 +322,92 @@ fn marketplace_pack_is_signed_until_its_bytes_change() {
         changed.hash != signed.hash,
         "the changed pack has a new hash",
     );
+}
+
+/// A bundled pack (SP4, `specs/Extensions.md` § "Bundled packs (SP4)"): a
+/// built-in Extension of the ah-lib chain declaring a site pack is offered
+/// before anyone enables it, but the suite checks it only once its Extension
+/// is enabled; it is then a signed, bundled pack. An installed Extension of
+/// the same name shadows it and follows its own source's rules.
+#[test]
+fn bundled_packs_are_offered_and_checked_only_once_enabled() {
+    use ah_extensions::site_pack::{bundled_site_pack_extensions, checked_site_packs};
+    use std::collections::BTreeSet;
+
+    let log = Log::new("bundled_packs_are_offered_and_checked_only_once_enabled");
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: each nextest test is a process of its own.
+    unsafe { std::env::set_var("AH_HOME", tmp.path().join("ah-home")) };
+
+    // An ah-lib base whose only built-in Extension carries a site pack.
+    let ah_lib = tmp.path().join("ah-lib");
+    write_pack_extension(
+        &ah_lib.join("extensions/shop-tools"),
+        "shop-tools",
+        PACK_BODY,
+        "1;",
+    );
+    let lib = ah_lib_loader::AhLib::new_quiet(Some(ah_lib.clone()), None);
+    let store = InstalledWithBuiltins::new(extensions_store_roots(), &lib);
+
+    let offered = bundled_site_pack_extensions(&store);
+    log.record(format!("offered: {offered:?}"));
+    log.check(
+        offered == vec![("shop-tools".to_string(), vec!["shop".to_string()])],
+        "a fresh install offers the bundled pack",
+    );
+
+    let disabled = checked_site_packs(&store, &BTreeSet::new());
+    log.record(format!("checked while disabled: {:?}", names(&disabled)));
+    log.check(
+        disabled.is_empty(),
+        "a disabled bundled pack is not checked",
+    );
+    let other = checked_site_packs(&store, &BTreeSet::from(["unrelated".to_string()]));
+    log.check(
+        other.is_empty(),
+        "enabling another Extension enables no pack",
+    );
+
+    let enabled = checked_site_packs(&store, &BTreeSet::from(["shop-tools".to_string()]));
+    log.record(format!("checked once enabled: {:?}", names(&enabled)));
+    log.check(enabled.len() == 1, "the enabled bundled pack is checked");
+    let (qualified, loaded) = &enabled[0];
+    log.check(
+        qualified == "shop-tools/shop",
+        "it is listed as <extension>/<pack>",
+    );
+    let resolved = loaded.as_ref().expect("the bundled pack loads");
+    log.check(
+        resolved.source == SitePackSource::Bundled,
+        "it is a bundled, signed pack",
+    );
+
+    // An installed Extension of the same name shadows the built-in.
+    let installed = ah_extensions::store::extensions_store_roots()[0].join("shop-tools");
+    write_pack_extension(&installed, "shop-tools", PACK_BODY, "2;");
+    let store = InstalledWithBuiltins::new(extensions_store_roots(), &lib);
+    log.check(
+        bundled_site_pack_extensions(&store).is_empty(),
+        "a shadowed built-in is not offered",
+    );
+    let shadowed = checked_site_packs(&store, &BTreeSet::new());
+    log.record(format!(
+        "checked with the installed copy: {:?}",
+        names(&shadowed)
+    ));
+    log.check(
+        shadowed.len() == 1
+            && shadowed[0].1.as_ref().is_ok_and(|pack| pack.source == SitePackSource::Unsigned),
+        "the installed copy is checked as what it is, an unsigned install",
+    );
+}
+
+fn names(
+    packs: &[(
+        String,
+        Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtraError>,
+    )],
+) -> Vec<&str> {
+    packs.iter().map(|(name, _)| name.as_str()).collect()
 }

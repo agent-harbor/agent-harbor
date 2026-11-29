@@ -51,7 +51,9 @@
 //!   the sibling file `<pool>.repro-lock` ([`pool_lock_path`]): an exclusive
 //!   `flock(2)` on Unix, an open with no sharing (`dwShareMode = 0`) on
 //!   Windows, as Reprobuild takes it (`acquireVcsFileLock` in
-//!   `libs/repro_workspace_vcs/src/shared_clones.nim`). It is waited for at
+//!   `libs/repro_workspace_vcs/src/shared_clones.nim`); on Unix the file is
+//!   opened without following a symbolic link there (`O_NOFOLLOW`), which is
+//!   not a lock Reprobuild made. It is waited for at
 //!   most the round's lock wait and otherwise the round is **deferred**
 //!   ([`LockOutcome::Deferred`]). Probes and reads take no lock. A process
 //!   run under the lock is limited to [`POOL_HOLD_LIMIT`] and ended with
@@ -339,19 +341,19 @@ fn safe_remote(remote_id: &str) -> bool {
         && remote_id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Whether the daemon's user owns `path` (Unix: its owner is the effective
-/// user). Elsewhere Git's own ownership check (`safe.directory`) applies when
-/// the pool is read.
-fn owned_by_daemon_user(metadata: &std::fs::Metadata) -> bool {
+/// Whether the daemon's user owns the entry `metadata` describes (Unix: its
+/// owner is `daemon_uid`, else the effective user). Elsewhere Git's own
+/// ownership check (`safe.directory`) applies when the pool is read.
+fn owned_by_daemon_user(metadata: &std::fs::Metadata, daemon_uid: Option<u32>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
         // SAFETY: `geteuid` has no preconditions and cannot fail.
-        metadata.uid() == unsafe { libc::geteuid() }
+        metadata.uid() == daemon_uid.unwrap_or_else(|| unsafe { libc::geteuid() })
     }
     #[cfg(not(unix))]
     {
-        let _ = metadata;
+        let _ = (metadata, daemon_uid);
         true
     }
 }
@@ -365,6 +367,8 @@ pub struct ReprobuildClones {
     fetcher_id: String,
     /// The mirror each `(org, remote)` used at its latest selection.
     selected: Mutex<BTreeMap<(String, String), Mirror>>,
+    /// The user a pool must belong to (Unix); `None` is the effective user.
+    daemon_uid: Option<u32>,
 }
 
 impl ReprobuildClones {
@@ -379,7 +383,22 @@ impl ReprobuildClones {
             daemon,
             fetcher_id,
             selected: Mutex::new(BTreeMap::new()),
+            daemon_uid: None,
         })
+    }
+
+    /// Judge a pool's owner as if the daemon ran as the user `uid` (Unix).
+    ///
+    /// For tests only: a test cannot make a directory another user owns
+    /// without privileges (`chown(2)` needs `CAP_CHOWN`), so it names another
+    /// daemon user instead, and the fetcher still reads every candidate's
+    /// real owner from the file system. Production never calls it: the
+    /// daemon's user is its effective user.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn judging_ownership_as(mut self, uid: u32) -> Self {
+        self.daemon_uid = Some(uid);
+        self
     }
 
     /// The clones root.
@@ -464,7 +483,7 @@ impl ReprobuildClones {
         let Ok(metadata) = std::fs::symlink_metadata(candidate) else {
             return false;
         };
-        if !metadata.is_dir() || !owned_by_daemon_user(&metadata) {
+        if !metadata.is_dir() || !owned_by_daemon_user(&metadata, self.daemon_uid) {
             return false;
         }
         let config = candidate.join("config");
@@ -592,12 +611,17 @@ fn try_lock_pool(path: &Path) -> anyhow::Result<Option<File>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         // Created as Reprobuild creates it (`O_CREAT | O_RDWR`, mode 0600);
         // std opens it close-on-exec, so no Git child inherits the lock.
+        // `O_NOFOLLOW`: Reprobuild creates a regular file, so a symbolic link
+        // there is not its lock, and following it would create or lock a
+        // file elsewhere; the open fails instead (ELOOP) and the round with
+        // it, writing nothing.
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .map_err(|error| anyhow::anyhow!("cannot open {}: {error}", path.display()))?;
         // `flock(LOCK_EX | LOCK_NB)`, the call Reprobuild makes.

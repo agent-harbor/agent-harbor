@@ -380,7 +380,54 @@ class Store:
 
         tracking = f"refs/remotes/{self.remote}/{branch}"
         git(self.path, "fetch", "-q", self.remote, f"+refs/heads/{branch}:{tracking}")
+        self._clear_drafts_in_the_way(tracking)
         git(self.path, "rebase", "-q", "--autostash", tracking)
+
+    #: Where ``_clear_drafts_in_the_way`` keeps a draft that differs from the
+    #: record that replaces it, under the checkout's git directory.
+    DISPLACED_DRAFTS = "land-queue-displaced-drafts"
+
+    def _clear_drafts_in_the_way(self, tracking: str) -> list[str]:
+        """Removes untracked files that ``tracking`` is about to add, so the rebase can.
+
+        Reprobuild's post-commit hook writes a draft lock record,
+        ``locks/<project>/<repo>/<sha>.toml``, into the store untracked. When
+        the commit is pushed from another host (a sibling workspace there),
+        that host publishes the same record, and every later rebase here
+        stops with "untracked working tree files would be overwritten"
+        (ra-cli-start on nixos-ci-bare-003, 2026-11-26). A draft byte-identical
+        to the published record is already present, so it is deleted and the
+        rebase writes the same bytes back. One that differs is moved into the
+        git directory, never deleted, and named on stderr. Returns the paths
+        that differed.
+        """
+
+        added = git(self.path, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD", tracking).stdout
+        if not added.strip("\0"):
+            return []
+        displaced = []
+        for name in filter(None, added.split("\0")):
+            draft = self.path / name
+            if not draft.is_file() or draft.is_symlink():
+                continue  # absent, or not a file git would write over; the rebase says so
+            if git(self.path, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", name,
+                   check=False).returncode == 0:
+                continue  # staged, not a draft
+            ours = git_out(self.path, "hash-object", "--", name)
+            theirs = git_out(self.path, "rev-parse", f"{tracking}:{name}")
+            if ours == theirs:
+                draft.unlink()
+                continue
+            aside = Path(git_out(self.path, "rev-parse", "--path-format=absolute", "--git-path", self.DISPLACED_DRAFTS))
+            target = aside / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                target = target.with_name(f"{target.name}.{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}")
+            draft.rename(target)
+            displaced.append(name)
+            print(f"land-queue: moved the untracked {name}, which differs from the published record, to {target}",
+                  file=sys.stderr)
+        return displaced
 
     def refresh(self) -> None:
         with self.locked():
@@ -786,6 +833,49 @@ def missing_store(start: Path, env: dict[str, str] | None = None) -> str | None:
         "or clone the store here: git clone -b latest "
         "https://github.com/agent-harbor/agent-harbor-manifests.git .repro/records"
     )
+
+
+#: The first lines of reprobuild's managed hook dispatcher (``repro hooks ensure --vcs``).
+_MANAGED_HOOK_MARKER = "# reprobuild hook dispatcher"
+#: A sibling checkout ``repro.nim`` imports by relative path and ``repro.lock`` does not pin.
+SIBLING_REPOS = ("reprobuild-llm-agent-packages",)
+
+
+def push_setup_problems(checkout: Path) -> list[str]:
+    """What a checkout lacks for its pushes to run the gate, one warning each; empty if nothing.
+
+    A fresh ``git clone`` has only git's sample hooks, so a push from it runs
+    no pre-push check at all, and says nothing (roster's b44489f034, 2026-11-26;
+    only the queue's gate of the merged tree caught its clippy error). And
+    ``repro.nim`` imports ``../reprobuild-llm-agent-packages``, which
+    ``repro.lock`` does not pin, so without that sibling no dev shell starts.
+    Not a git checkout: nothing to say.
+    """
+
+    top = git(checkout, "rev-parse", "--show-toplevel", check=False, timeout=10)
+    if top.returncode != 0 or not top.stdout.strip():
+        return []
+    root = Path(top.stdout.strip())
+    problems = []
+    hook = git(root, "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", check=False, timeout=10)
+    path = Path(hook.stdout.strip()) if hook.returncode == 0 and hook.stdout.strip() else None
+    try:
+        managed = path is not None and os.access(path, os.X_OK) and _MANAGED_HOOK_MARKER in path.read_text(
+            encoding="utf-8", errors="replace")[:500]
+    except OSError:
+        managed = False
+    if not managed:
+        problems.append(
+            f"{root} has no managed pre-push hook ({path or 'hooks/pre-push'}), so a push from it runs no "
+            f"check at all. Run: repro hooks ensure --vcs {root}"
+        )
+    for name in SIBLING_REPOS:
+        if not (root.parent / name / ".git").exists():
+            problems.append(
+                f"{root.parent / name} is missing: repro.nim imports it and repro.lock does not pin it, so no "
+                f"dev shell starts. Create it beside {root.name} (a clone or a worktree of {name})."
+            )
+    return problems
 
 
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
@@ -2785,6 +2875,10 @@ def main(argv: list[str] | None = None) -> int:
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
             reg = register(store, args.branch, args.session, by, manager=args.manager)
             print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
+            # A warning, not a refusal: a manager may register from its own
+            # checkout, not the one the session pushes from.
+            for problem in push_setup_problems(Path.cwd()):
+                print(f"land-queue: warning: {problem}", file=sys.stderr)
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")

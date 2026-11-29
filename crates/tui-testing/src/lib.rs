@@ -101,6 +101,12 @@ pub mod runner;
 pub use runner::{DrainOutputResult, TestedTerminalProgram, TuiTestRunner};
 pub mod protocol;
 
+#[cfg(unix)]
+pub mod tmux_oracle;
+#[cfg(not(unix))]
+#[path = "tmux_oracle_stub.rs"]
+pub mod tmux_oracle;
+
 #[cfg(all(test, unix))]
 mod integration_tests;
 

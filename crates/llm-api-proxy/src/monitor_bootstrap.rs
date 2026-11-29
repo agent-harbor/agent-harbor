@@ -92,7 +92,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ah_domain_types::monitor_bootstrap::{
     BOOTSTRAP_ASSISTANT_TEXT, DeferredToolAnnouncement, MONITOR_DESCRIPTION, MonitorBootstrapSpec,
     SYNTHESIZED_MONITOR_BOOTSTRAP, SYNTHESIZED_RESPONSE_HEADER, SYNTHETIC_MESSAGE_ID_PREFIX,
-    SYNTHETIC_TOOL_USE_ID_PREFIX,
+    SYNTHETIC_TOOL_USE_ID_PREFIX, is_bootstrap_assistant_text,
 };
 use ah_notification_routing::MonitorPresence;
 use anyhow::{Context as _, Result, bail};
@@ -566,8 +566,8 @@ impl MonitorBootstrap {
         let presence = self
             .presence
             .get_or_init(|| async {
-                match MonitorPresence::open_read_only(database).await {
-                    Ok(presence) => Some(presence),
+                match crate::daemon_access::read_pool(database).await {
+                    Ok(pool) => Some(MonitorPresence::new(pool)),
                     Err(error) => {
                         tracing::warn!(
                             component = "llm-api-proxy",
@@ -1069,10 +1069,15 @@ fn is_synthetic_tool_use(block: &Value) -> bool {
             .is_some_and(|id| id.starts_with(SYNTHETIC_TOOL_USE_ID_PREFIX))
 }
 
-/// Whether `block` is the synthesized turn's [`BOOTSTRAP_ASSISTANT_TEXT`].
+/// Whether `block` is the synthesized turn's assistant text: the current
+/// [`BOOTSTRAP_ASSISTANT_TEXT`], or one an earlier release gave the turn, as a
+/// conversation resumed across an upgrade replays it.
 fn is_bootstrap_text(block: &Value) -> bool {
     block.get("type").and_then(Value::as_str) == Some("text")
-        && block.get("text").and_then(Value::as_str) == Some(BOOTSTRAP_ASSISTANT_TEXT)
+        && block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(is_bootstrap_assistant_text)
 }
 
 /// A message's content as a block array (a string content is one text
@@ -1149,7 +1154,8 @@ fn fold_note(call: &Value, result: Option<(&str, bool)>) -> String {
 /// the payload is untouched.
 ///
 /// For each assistant message holding a synthesized tool call:
-/// - the call, and the bootstrap text beside it, are removed;
+/// - the call, and the bootstrap text beside it (current or from an earlier
+///   release), are removed;
 /// - the matching `tool_result` in the next user message becomes a text block
 ///   carrying [`fold_note`] (keeping its `cache_control`, if any);
 /// - an assistant message left empty is removed, and the user messages on

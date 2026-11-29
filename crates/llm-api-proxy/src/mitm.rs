@@ -5542,6 +5542,15 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
     if grok_inference_host && grok_openai_compatible_inference_path(&path) {
         return true;
     }
+    // MiniMax's Anthropic-compatible API mounts the Messages route under
+    // `/anthropic` (base URL `https://api.minimax.io/anthropic`, China
+    // `https://api.minimaxi.com/anthropic`), so MiniMax Code's Token Plan turns
+    // POST `/anthropic/v1/messages`; its OpenAI-compatible `/v1` routes already
+    // match above. specs/3rd-Party-Agents/MiniMax-Code.md § Credential
+    // switching; https://platform.minimax.io/docs/token-plan/claude-code
+    if minimax_api_host(&host) && path == "/anthropic/v1/messages" {
+        return true;
+    }
     if host == "chatgpt.com" && path.contains("/backend-api/codex/responses") {
         return true;
     }
@@ -5571,6 +5580,12 @@ fn is_known_llm_inference_endpoint(origin_host: &str, method: &str, target: &str
         return path.starts_with("/aiserver.v1.") || path.starts_with("/agent.v1.");
     }
     false
+}
+
+/// MiniMax's model API hosts (global and China), the hosts MiniMax Code's
+/// provider table routes (`ah_domain_types` `AgentSoftware::provider_model`).
+fn minimax_api_host(host: &str) -> bool {
+    matches!(host, "api.minimax.io" | "api.minimaxi.com")
 }
 
 fn grok_openai_compatible_inference_path(path: &str) -> bool {
@@ -7212,6 +7227,17 @@ async fn apply_manager_feed_stage(
         stage.observe_forwarded(method, path, headers, &payload);
         return FeedStageOutcome::Forward(body);
     };
+    // The seeded start (FM-AREQ36): a baseline with a seed script is
+    // answered with the script's turns, then with the fixed reply below.
+    match stage.seed_answer(&conversation, &payload) {
+        None | Some(crate::manager_feed::SeedAnswer::FixedReply) => {}
+        Some(crate::manager_feed::SeedAnswer::Respond(response)) => {
+            return FeedStageOutcome::Respond(response);
+        }
+        Some(crate::manager_feed::SeedAnswer::Refuse(status, reason)) => {
+            return FeedStageOutcome::Refuse(status, reason);
+        }
+    }
     let turn = stage.turn_of(&conversation, &payload);
     let warm = if turn.warm {
         warm_feed_turn(
@@ -7480,7 +7506,7 @@ fn apply_note_stage(
         return (body, None);
     };
     // Parsing every inference body only to look for a note would tax every
-    // exchange of every session; the ASCII begin marker is a cheap test.
+    // exchange of every session; the ASCII element tag is a cheap test.
     if context.notification_injector.is_none()
         && (context.recorded_notes.is_none() || !notes::may_carry_note(&decoded))
     {
@@ -12194,6 +12220,40 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             "cli-chat-proxy.grok.com",
             "GET",
             "/v1/models"
+        ));
+    }
+
+    #[test]
+    fn inference_classifier_recognizes_minimax_anthropic_endpoints() {
+        for host in ["api.minimax.io", "api.minimaxi.com"] {
+            for path in ["/anthropic/v1/messages", "/v1/chat/completions"] {
+                assert!(
+                    is_known_llm_inference_endpoint(host, "POST", path),
+                    "{host} {path} should be classified as MiniMax inference"
+                );
+            }
+            assert!(!is_known_llm_inference_endpoint(
+                host,
+                "GET",
+                "/anthropic/v1/messages"
+            ));
+            assert!(!is_known_llm_inference_endpoint(
+                host,
+                "POST",
+                "/anthropic/v1/models"
+            ));
+        }
+        // The `/anthropic` prefix is MiniMax's mount, not a generic one.
+        assert!(!is_known_llm_inference_endpoint(
+            "api.example.com",
+            "POST",
+            "/anthropic/v1/messages"
+        ));
+        // Account and agent-service hosts are forwarded, never inference.
+        assert!(!is_known_llm_inference_endpoint(
+            "account.minimax.io",
+            "POST",
+            "/anthropic/v1/messages"
         ));
     }
 

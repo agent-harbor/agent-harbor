@@ -30,7 +30,7 @@ ah-named-starting-points = { workspace = true }
 # The Reprobuild workspace fixture the adapter's tests share with the server's
 # workspace feed test (`test_helpers::reprobuild`).
 ah-repo = { workspace = true }
-ah-session-view = { workspace = true }
+ah-session-subset = { workspace = true }
 # Locates `ah-materializer-conformance`, the suite's runner built by
 # `ah-project-materializer` (another package's binary).
 ah-test-paths = { workspace = true }

@@ -366,6 +366,19 @@ export default defineConfig({
       ],
     },
     {
+      // VUC-D1.6: the staged agent-call labs page against its own servers (the call
+      // server and the fake talker, started by the spec); needs the labs bundle
+      // (VITE_AH_LABS=1 just webui-build-csr), not the mock REST servers.
+      name: 'call-demo-labs',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        ...nixBrowserLaunchOptions,
+      },
+      testMatch: ['**/call-demo-labs.spec.ts'],
+    },
+    {
       name: 'admin-tests',
       fullyParallel: false,
       use: {

@@ -69,6 +69,8 @@ pub mod sudo;
 pub mod telemetry;
 pub mod ui;
 pub mod upgrades;
+pub mod vcs_activity_metrics;
+pub mod workspace_tools;
 
 #[cfg(test)]
 mod manager_config_tests {

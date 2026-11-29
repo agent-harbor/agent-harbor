@@ -1676,6 +1676,10 @@ Implement context overflow prevention.
 - [ ] Add `#![deny(clippy::unwrap_used, clippy::expect_used)]`
 - [ ] Implement warning patterns (e.g., `ls -R`, `find /`)
 - [ ] Implement immediate redirect patterns
+- [x] Bound the redirect logs before `output_dir` and the retention keys exist: cap each log,
+      remove it when its writer exits normally, sweep dead writers' logs (spec § "Output Guard" →
+      "Redirect log retention"; `retention.rs`, tests in `retention.rs`, `redirect.rs` and
+      `guard.rs` `retention_tests`)
 
 ### Implementation Notes
 
@@ -1698,6 +1702,7 @@ From spec:
 - `crates/ah-output-guard/src/guard.rs`
 - `crates/ah-output-guard/src/buffer.rs`
 - `crates/ah-output-guard/src/redirect.rs`
+- `crates/ah-output-guard/src/retention.rs`
 - `crates/ah-output-guard/src/summary.rs`
 - `crates/ah-output-guard/src/analysis.rs`
 

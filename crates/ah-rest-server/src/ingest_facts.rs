@@ -119,6 +119,31 @@ pub fn invalidate(state: &crate::state::AppState, session_id: &str) {
     }
 }
 
+/// [`invalidate`] for a route that changed `session_id`'s recording
+/// generation (a re-import, or a re-registration that advances it): the
+/// session's topic forgets its ingest facts and is told its producer's
+/// numbering restarted ([`generation_changed_on`]). Called, like
+/// [`invalidate`] on that path, after the transaction commits and before the
+/// session's events lock is released.
+pub fn generation_changed(state: &crate::state::AppState, session_id: &str) {
+    if let Some(topic) =
+        state.session_store.active_sessions().and_then(|topics| topics.get(session_id))
+    {
+        generation_changed_on(&topic);
+    }
+}
+
+/// A new recording generation, at the session's topic: the ingest slot is
+/// invalidated, and a producer-numbered topic turns history-only
+/// ([`ActiveSession::producer_restarted`]; a store-numbered one is left as it
+/// is), since the new generation's uploads number from 1 again.
+///
+/// [`ActiveSession::producer_restarted`]: crate::active_session::ActiveSession::producer_restarted
+pub fn generation_changed_on(topic: &crate::active_session::ActiveSession) {
+    topic.ingest().invalidate();
+    topic.producer_restarted();
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic under this short section leaves consistent state.
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())

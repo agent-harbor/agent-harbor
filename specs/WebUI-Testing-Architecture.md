@@ -415,7 +415,21 @@ ViewModel object, a layout or a variant of a component.
 - _Observed:_ for pages, `webui/app/src/architecture/page-architecture.test.ts`
   (WTA-AREQ6 rule 3: a page story renders the production page View and defines
   no component of its own) and the parity tests of WTA-AREQ7. Component
-  stories are not checked yet.
+  stories: the same test's rule 6 (`checkComponentStory` in
+  `page-architecture-rules.ts`) flags a story file that hand-writes a
+  ViewModel (an object literal typed, cast or `satisfies` as a `*VM` /
+  `*ViewModel`, or a `vm` argument or prop given an object literal) or that
+  takes its data from neither a stand-in module (`stand-ins/`, or the story
+  frame over them) nor a production ViewModel factory (`create…VM`,
+  `build…VM`). A presentational component (its props its whole interface,
+  no ViewModel or service behind it: an icon, a tooltip, a toast, a chip;
+  `PRESENTATIONAL_COMPONENTS`) passes its props. The files that break it
+  today are the allowlist's `componentStory` entry, which only shrinks; a
+  file leaves it by building over the stand-ins, or is dropped when a page
+  story already shows its states (`Sign In/Password` became `Pages/Sign In`
+  states, `Onboarding/OnboardingThemeStep` became `Pages/Welcome`, and the progress
+  viewer's story became the `Pages/TaskDetails` stories Pie Popup and Pie
+  Popup Sessions).
 
 #### WTA-AREQ11: Every interaction on a story works as it does in the product
 

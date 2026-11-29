@@ -53,13 +53,31 @@ const MEASURE_ORG: &str = "00000000-0000-0000-0000-00000000f513";
 /// Queries per class.
 const QUERIES_PER_CLASS: usize = 12;
 
+/// A synthetic corpus, measured instead of a server's entries: invented
+/// text only, deterministic for a seed, so a store of any size can be built
+/// and measured without reading anyone's sessions (FSA13's fleet-size
+/// extrapolation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntheticCorpus {
+    pub sessions: usize,
+    /// Event turns per session.
+    pub turns: usize,
+    /// About how many bytes of text one tool result holds; the other turns
+    /// hold a tenth of it.
+    pub result_bytes: usize,
+    pub seed: u64,
+}
+
 /// What to measure.
 #[derive(Debug, Clone)]
 pub struct MeasureConfig {
-    /// The server's `history.sqlite` (read only).
+    /// The server's `history.sqlite` (read only); unused with `synthetic`.
     pub source_history: PathBuf,
-    /// The history master key (the server's `chat-history.master.key`).
+    /// The history master key (the server's `chat-history.master.key`);
+    /// unused with `synthetic`.
     pub master_key: SymmetricKey,
+    /// Measure an invented corpus instead of the server's entries.
+    pub synthetic: Option<SyntheticCorpus>,
     /// Measure at most this many entries (the most recently updated).
     pub limit: Option<usize>,
     /// A PostgreSQL URL (an ephemeral server: its content store is written
@@ -71,7 +89,31 @@ pub struct MeasureConfig {
     pub fleet_sessions: Option<u64>,
     /// Where the SQLite stores are built (emptied first).
     pub work_dir: PathBuf,
+    /// Only these options (`a` to `d`); `None` for all four. Option (b) is
+    /// always built, as the others are compared with it.
+    pub only_options: Option<Vec<String>>,
+    /// The hits one timed search ranks: what `GET /api/v1/search/sessions`
+    /// asks the store for at its default limit of 20 is 80
+    /// ([`DEFAULT_PAGE`]). Which sessions an option finds is read with an
+    /// untimed ranking of every hit.
+    pub page: usize,
+    /// Of those, how many a timed search reads the details of, as the route
+    /// does for the hits it returns ([`DEFAULT_SHOWN`]).
+    pub shown: usize,
 }
+
+/// The hits a timed search reads the details of by default: the REST
+/// route's default limit.
+pub const DEFAULT_SHOWN: usize = 20;
+
+/// The hits a timed search asks for by default: the REST route asks the
+/// store for four times its default limit of 20, so that hits the caller may
+/// not address can be dropped after ranking.
+pub const DEFAULT_PAGE: usize = 80;
+
+/// The hits the untimed search that reads which sessions an option finds
+/// asks for: more than any measured store holds.
+const EVERY_HIT: usize = 1_000_000;
 
 /// The measured options, in report order.
 pub fn options() -> [(&'static str, HistoryIndexFeatures); 4] {
@@ -152,12 +194,31 @@ type QuerySet = Vec<(&'static str, Vec<String>)>;
 /// The source cannot be opened or read, a store cannot be built, or a
 /// query fails.
 pub async fn run(config: &MeasureConfig) -> ChatHistoryResult<Vec<OptionReport>> {
-    let entries = read_source(config).await?;
+    run_reporting(config, |_| {}).await
+}
+
+/// [`run`], handing each backend's reports to `reported` as soon as that
+/// backend is measured, so a failure on PostgreSQL loses no SQLite numbers.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_reporting(
+    config: &MeasureConfig,
+    mut reported: impl FnMut(&[OptionReport]),
+) -> ChatHistoryResult<Vec<OptionReport>> {
+    let entries = match config.synthetic {
+        Some(corpus) => synthetic_entries(corpus),
+        None => read_source(config).await?,
+    };
     let queries = query_set(&entries);
     let mut reports = Vec::new();
     let mut full_hits: BTreeMap<(&'static str, usize), BTreeSet<String>> = BTreeMap::new();
     // Option (b) first, so the others can be compared with it.
     let mut order = options().to_vec();
+    if let Some(only) = &config.only_options {
+        order.retain(|(name, _)| *name == "b" || only.iter().any(|o| o == name));
+    }
     order.sort_by_key(|(name, _)| *name != "b");
     let mut sqlite_reports = Vec::new();
     for (name, features) in &order {
@@ -166,6 +227,7 @@ pub async fn run(config: &MeasureConfig) -> ChatHistoryResult<Vec<OptionReport>>
         );
     }
     sqlite_reports.sort_by_key(|report| report.option);
+    reported(&sqlite_reports);
     reports.extend(sqlite_reports);
     if let Some(url) = &config.postgres_url {
         let mut full_hits: BTreeMap<(&'static str, usize), BTreeSet<String>> = BTreeMap::new();
@@ -195,9 +257,141 @@ pub async fn run(config: &MeasureConfig) -> ChatHistoryResult<Vec<OptionReport>>
             );
         }
         pg_reports.sort_by_key(|report| report.option);
+        reported(&pg_reports);
         reports.extend(pg_reports);
     }
     Ok(reports)
+}
+
+/// A small deterministic generator (SplitMix64,
+/// <https://prng.di.unimi.it/splitmix64.c>): the corpus must be the same for
+/// a seed on every host, and needs no cryptographic quality.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..n`, skewed towards 0 (a cube of a uniform draw), so a
+    /// few words are frequent and most are rare, as in prose and code.
+    fn skewed(&mut self, n: usize) -> usize {
+        let u = (self.next() >> 11) as f64 / (1u64 << 53) as f64;
+        ((u * u * u) * n as f64) as usize
+    }
+}
+
+/// The invented vocabulary: pronounceable words of two to five syllables.
+fn synthetic_vocabulary(rng: &mut SplitMix, size: usize) -> Vec<String> {
+    const ONSETS: [&str; 12] = ["b", "d", "f", "g", "k", "l", "m", "n", "p", "r", "s", "t"];
+    const VOWELS: [&str; 5] = ["a", "e", "i", "o", "u"];
+    let mut words = BTreeSet::new();
+    while words.len() < size {
+        let syllables = 2 + (rng.next() % 4) as usize;
+        let mut word = String::new();
+        for _ in 0..syllables {
+            word.push_str(ONSETS[(rng.next() % 12) as usize]);
+            word.push_str(VOWELS[(rng.next() % 5) as usize]);
+        }
+        words.insert(word);
+    }
+    // A fixed order, shuffled so frequency does not follow the alphabet.
+    let mut words: Vec<String> = words.into_iter().collect();
+    for i in (1..words.len()).rev() {
+        let j = (rng.next() % (i as u64 + 1)) as usize;
+        words.swap(i, j);
+    }
+    words
+}
+
+/// About `bytes` of invented text: words, with an identifier
+/// (`snake_case`, `camelCase`, a path) every few words.
+fn synthetic_text(rng: &mut SplitMix, vocabulary: &[String], bytes: usize) -> String {
+    let mut text = String::with_capacity(bytes + 64);
+    let word = |rng: &mut SplitMix| vocabulary[rng.skewed(vocabulary.len())].clone();
+    while text.len() < bytes {
+        if !text.is_empty() {
+            text.push(if rng.next().is_multiple_of(12) {
+                '\n'
+            } else {
+                ' '
+            });
+        }
+        match rng.next() % 10 {
+            0 => text.push_str(&format!("{}_{}", word(rng), word(rng))),
+            1 => {
+                let (a, b) = (word(rng), word(rng));
+                let mut chars = b.chars();
+                let first = chars.next().map(|c| c.to_ascii_uppercase()).unwrap_or('X');
+                text.push_str(&format!("{a}{first}{}", chars.as_str()));
+            }
+            2 => text.push_str(&format!("src/{}/{}.rs", word(rng), word(rng))),
+            _ => text.push_str(&word(rng)),
+        }
+    }
+    text
+}
+
+/// The entries of `corpus`, most recently updated first, as the index would
+/// render them from recordings.
+fn synthetic_entries(corpus: SyntheticCorpus) -> Vec<SourceEntry> {
+    use crate::IndexedTurnKind;
+    use crate::chat_history::session_index::{SessionIndexEntry, SessionIndexMetadata};
+    let mut rng = SplitMix(corpus.seed);
+    let vocabulary = synthetic_vocabulary(&mut rng, 40_000);
+    let small = (corpus.result_bytes / 10).max(16);
+    let mut entries = Vec::with_capacity(corpus.sessions);
+    for n in 0..corpus.sessions {
+        let session_id = format!("00000000-0000-4000-8000-{n:012}");
+        // Newest first: session 0 is the most recently updated.
+        let minutes = corpus.sessions - n;
+        let updated_at = format!(
+            "2026-{:02}-{:02}T{:02}:{:02}:00Z",
+            1 + (minutes / 40_320) % 12,
+            1 + (minutes / 1_440) % 28,
+            (minutes / 60) % 24,
+            minutes % 60
+        );
+        let mut doc = crate::chat_history::session_index::SessionIndexDocument {
+            org_id: MEASURE_ORG.to_string(),
+            session_id: session_id.clone(),
+            metadata: SessionIndexMetadata {
+                title: synthetic_text(&mut rng, &vocabulary, 40),
+                agent: ["claude-code", "codex", "gemini"][n % 3].to_string(),
+                created_at: updated_at.clone(),
+                updated_at,
+                ..SessionIndexMetadata::default()
+            },
+            ..Default::default()
+        };
+        for turn in 0..corpus.turns {
+            let (kind, bytes) = match turn % 8 {
+                0 => (IndexedTurnKind::UserMessage, small),
+                1 | 5 => (IndexedTurnKind::AssistantMessage, small),
+                2 => (IndexedTurnKind::Thinking, small),
+                3 | 6 if rng.next().is_multiple_of(200) => {
+                    (IndexedTurnKind::PullRequestCall, small)
+                }
+                3 | 6 => (IndexedTurnKind::ToolCall, small),
+                _ => (IndexedTurnKind::ToolResult, corpus.result_bytes),
+            };
+            doc.entries.push(SessionIndexEntry {
+                event_idx: Some(u32::try_from(turn).unwrap_or(u32::MAX)),
+                kind,
+                text: synthetic_text(&mut rng, &vocabulary, bytes),
+                created_at: None,
+            });
+        }
+        entries.push(SourceEntry {
+            session_id,
+            payload: crate::chat_history::session_index::entry_payload(&doc),
+        });
+    }
+    entries
 }
 
 /// The source's coding-session entries, most recently updated first, read
@@ -344,6 +538,7 @@ async fn measure_sqlite(
         &store,
         &mut conn,
         config.repeats,
+        (config.page, config.shown),
         queries,
         option,
         full_hits,
@@ -439,6 +634,10 @@ async fn measure_postgres(
         "REINDEX TABLE history_index_words",
         "VACUUM ANALYZE conversations",
         "VACUUM ANALYZE history_index_words",
+        // The segment rows' statistics, which the planner of the bounded
+        // candidate lookup reads (`pg_session_index::recent_candidates`), as
+        // autovacuum keeps them on a server.
+        "VACUUM ANALYZE history_index_segments",
     ] {
         sqlx::query(statement).execute(&mut *conn).await?;
     }
@@ -449,6 +648,7 @@ async fn measure_postgres(
         &index,
         &mut conn,
         config.repeats,
+        (config.page, config.shown),
         queries,
         option,
         full_hits,
@@ -469,13 +669,19 @@ async fn measure_postgres(
 /// option's index is what its features use: the stemmed word vector and its
 /// GIN index always, the trigram indexes with `full-trigrams`, the parts
 /// vector with `identifier-parts`, the vocabulary with
-/// `vocabulary-trigrams`.
+/// `vocabulary-trigrams`, and the segment rows (`history_index_segments`,
+/// with their vectors and indexes), which serve and rank every search since
+/// migration `20261126001000_history_index_segments`.
 async fn postgres_sizes(
     conn: &mut sqlx::AnyConnection,
     features: HistoryIndexFeatures,
 ) -> ChatHistoryResult<Vec<Size>> {
     let mut sizes = Vec::new();
-    for relation in ["conversations", "history_index_words"] {
+    for relation in [
+        "conversations",
+        "history_index_words",
+        "history_index_segments",
+    ] {
         let row = sqlx::query(&format!(
             "SELECT pg_total_relation_size('{relation}')::bigint AS bytes"
         ))
@@ -484,29 +690,27 @@ async fn postgres_sizes(
         sizes.push(Size {
             name: format!("{relation} (total)"),
             bytes: u64::try_from(row.try_get::<i64, _>("bytes")?).unwrap_or(0),
-            index: relation == "history_index_words" && features.vocabulary_trigrams,
+            index: relation == "history_index_segments"
+                || (relation == "history_index_words" && features.vocabulary_trigrams),
         });
     }
+    // The indexes of both relations; the session index is the segment rows'
+    // (the conversation's own vectors and trigram indexes serve the
+    // conversation model's search, and are reported apart).
     let rows = sqlx::query(
         "SELECT indexrelid::regclass::text AS name, pg_relation_size(indexrelid)::bigint AS bytes \
-         FROM pg_index WHERE indrelid = 'conversations'::regclass ORDER BY 1",
+         FROM pg_index WHERE indrelid IN ('conversations'::regclass, \
+                                         'history_index_segments'::regclass) ORDER BY 1",
     )
     .fetch_all(&mut *conn)
     .await?;
     for row in &rows {
         let name: String = row.try_get("name")?;
-        let index = match name.as_str() {
-            "idx_conversations_words_vector" => true,
-            "idx_conversations_title_trgm" | "idx_conversations_body_trgm" => {
-                features.full_trigrams
-            }
-            "idx_conversations_parts_vector" => features.identifier_parts,
-            _ => false,
-        };
         sizes.push(Size {
             name,
             bytes: u64::try_from(row.try_get::<i64, _>("bytes")?).unwrap_or(0),
-            index,
+            // Already counted in the relation's total.
+            index: false,
         });
     }
     for column in [
@@ -527,18 +731,22 @@ async fn postgres_sizes(
         sizes.push(Size {
             name: format!("conversations.{column}"),
             bytes: u64::try_from(row.try_get::<i64, _>("bytes")?).unwrap_or(0),
-            index: column == "words_vector"
-                || (column == "parts_vector" && features.identifier_parts),
+            // Counted in the relation's total.
+            index: false,
         });
     }
     Ok(sizes)
 }
 
-/// Run every query `repeats` times on `index`, timing each run.
+/// Run every query `repeats` times on `index`, ranking `page` hits and
+/// reading the details of the first `shown`, timing each run; then rank it
+/// once untimed for every hit.
+#[allow(clippy::too_many_arguments)]
 async fn run_queries(
     index: &dyn SessionIndexStore,
     conn: &mut sqlx::AnyConnection,
     repeats: usize,
+    (page, shown): (usize, usize),
     queries: &QuerySet,
     option: &'static str,
     full_hits: &mut BTreeMap<(&'static str, usize), BTreeSet<String>>,
@@ -551,19 +759,25 @@ async fn run_queries(
         let mut unserved = 0;
         let mut suggested = 0;
         for (n, text) in list.iter().enumerate() {
-            let query = SessionIndexQuery {
+            let timed = SessionIndexQuery {
                 query: text.clone(),
                 agent: None,
-                limit: 1_000,
+                limit: page.max(1),
             };
-            let mut last = None;
             for _ in 0..repeats.max(1) {
+                // As the REST route searches: rank, then read the details of
+                // the hits it returns.
                 let started = Instant::now();
-                let found = index.search_session_index(conn, MEASURE_ORG, &query).await?;
+                let mut ranked = index.rank_session_index(conn, MEASURE_ORG, &timed).await?;
+                ranked.hits.truncate(shown);
+                index.session_index_hit_details(conn, MEASURE_ORG, &timed, ranked.hits).await?;
                 times.push(started.elapsed());
-                last = Some(found);
             }
-            let found = last.unwrap_or_default();
+            let every = SessionIndexQuery {
+                limit: EVERY_HIT,
+                ..timed
+            };
+            let found = index.rank_session_index(conn, MEASURE_ORG, &every).await?;
             let ids: BTreeSet<String> =
                 found.hits.iter().map(|hit| hit.session_id.clone()).collect();
             if !ids.is_empty() {
@@ -664,10 +878,25 @@ fn query_set(entries: &[SourceEntry]) -> QuerySet {
         .iter()
         .filter_map(|id| super::identifiers::identifier_parts(id).last().cloned())
         .collect();
-    let identifier_substrings = identifiers
-        .iter()
-        .filter_map(|id| straddle(id, |c| !c.is_alphanumeric() || c.is_uppercase()))
-        .collect();
+    // Three substrings of each identifier (the straddle across its first
+    // part boundary, a fragment from inside its longest part, and that part
+    // whole), each put in the class [`classify_identifier_substring`] finds
+    // for it rather than the one it was cut for.
+    let mut whole_part_substrings = Vec::new();
+    let mut mid_word_substrings = Vec::new();
+    for id in &identifiers {
+        let cut = [
+            straddle(id, |c| !c.is_alphanumeric() || c.is_uppercase()),
+            inner_fragment(id),
+            longest_part(id),
+        ];
+        for query in cut.into_iter().flatten() {
+            match classify_identifier_substring(id, &query) {
+                IdentifierSubstringClass::WholePart => whole_part_substrings.push(query),
+                IdentifierSubstringClass::MidWord => mid_word_substrings.push(query),
+            }
+        }
+    }
     let path_substrings = spread(paths.into_iter().collect())
         .iter()
         .filter_map(|path| straddle(path, |c| c == '/'))
@@ -677,7 +906,14 @@ fn query_set(entries: &[SourceEntry]) -> QuerySet {
         ("phrases", spread(phrases.into_iter().collect())),
         ("prefixes", prefixes),
         ("identifier-parts", parts),
-        ("identifier-substrings", identifier_substrings),
+        (
+            IdentifierSubstringClass::WholePart.name(),
+            spread(whole_part_substrings),
+        ),
+        (
+            IdentifierSubstringClass::MidWord.name(),
+            spread(mid_word_substrings),
+        ),
         ("path-substrings", path_substrings),
         ("typos", typos),
     ]
@@ -692,6 +928,70 @@ fn straddle(text: &str, is_boundary: impl Fn(char) -> bool) -> Option<String> {
     let start = at.saturating_sub(3);
     let end = (at + 4).min(chars.len());
     (end - start >= 5).then(|| chars[start..end].iter().collect())
+}
+
+/// What an identifier-substring query is, relative to the identifier it was
+/// cut from (FSA13's re-run breakdown, operator direction 2026-11-26): which
+/// index features can answer it depends on this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifierSubstringClass {
+    /// One or more whole consecutive identifier parts (`archive` or
+    /// `session_archive` in `my_session_archive`): `identifier-parts` can
+    /// answer it as well as the trigram tables.
+    WholePart,
+    /// A fragment that starts or ends inside a part (`chiv`, `ion_arc`):
+    /// only a trigram table (or the vocabulary, inside one word) can answer
+    /// it.
+    MidWord,
+}
+
+impl IdentifierSubstringClass {
+    /// The query-class name the report prints.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WholePart => "id-substring:whole-part",
+            Self::MidWord => "id-substring:mid-word",
+        }
+    }
+}
+
+/// The class of `query`, a substring of `identifier`: whole parts when its
+/// own identifier parts ([`super::identifiers::identifier_parts`]) are a
+/// contiguous run of the identifier's, a mid-word fragment otherwise.
+pub fn classify_identifier_substring(identifier: &str, query: &str) -> IdentifierSubstringClass {
+    let parts = super::identifiers::identifier_parts(identifier);
+    let wanted = super::identifiers::identifier_parts(query);
+    if !wanted.is_empty() && parts.windows(wanted.len()).any(|window| window == wanted.as_slice()) {
+        IdentifierSubstringClass::WholePart
+    } else {
+        IdentifierSubstringClass::MidWord
+    }
+}
+
+/// The longest part of `identifier` with at least six characters, as it is
+/// spelled there (case kept).
+fn longest_part(identifier: &str) -> Option<String> {
+    let part = super::identifiers::identifier_parts(identifier)
+        .into_iter()
+        .filter(|part| part.chars().count() >= 6)
+        .max_by_key(|part| part.chars().count())?;
+    let lower = identifier.to_lowercase();
+    // Lowercasing can change byte lengths outside ASCII; fall back to the
+    // lowercased part then.
+    let spelled = lower
+        .find(&part)
+        .filter(|_| lower.len() == identifier.len())
+        .and_then(|at| identifier.get(at..at + part.len()));
+    Some(spelled.map_or(part.clone(), str::to_string))
+}
+
+/// Four characters from inside the longest part of `identifier` (neither
+/// its first nor its last character): `chiv` of `session_archive`.
+fn inner_fragment(identifier: &str) -> Option<String> {
+    let part = longest_part(identifier)?;
+    let chars: Vec<char> = part.chars().collect();
+    let end = (1 + 4).min(chars.len() - 1);
+    (end > 3).then(|| chars[1..end].iter().collect())
 }
 
 /// The report: numbers and class names only.
@@ -762,6 +1062,43 @@ mod tests {
             Some("src/his")
         );
         assert_eq!(straddle("ab", |c| c == '_'), None);
+    }
+
+    #[test]
+    fn identifier_substrings_are_classified_by_their_parts() {
+        use IdentifierSubstringClass::{MidWord, WholePart};
+        for (identifier, query, class) in [
+            ("session_archive", "archive", WholePart),
+            ("my_session_archive", "session_archive", WholePart),
+            ("SessionArchive", "Archive", WholePart),
+            ("HTTPServer", "HTTP", WholePart),
+            ("session_archive", "chiv", MidWord),
+            ("session_archive", "ion_arc", MidWord),
+            ("SessionArchive", "ionArch", MidWord),
+            ("sessionarchive", "archive", MidWord),
+            ("HTTPServer", "TTPS", MidWord),
+        ] {
+            assert_eq!(
+                classify_identifier_substring(identifier, query),
+                class,
+                "{query} in {identifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cut_substrings_come_from_the_longest_part() {
+        assert_eq!(
+            longest_part("load_SessionStore").as_deref(),
+            Some("Session")
+        );
+        assert_eq!(inner_fragment("my_archive").as_deref(), Some("rchi"));
+        assert_eq!(
+            inner_fragment("my_cache_db"),
+            None,
+            "no part of six characters"
+        );
+        assert_eq!(longest_part("ab_cd"), None);
     }
 
     #[test]

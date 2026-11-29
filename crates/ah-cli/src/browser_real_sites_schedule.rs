@@ -69,6 +69,9 @@ const CARRIED_ENV: &[&str] = &[
     "XDG_CONFIG_HOME",
     "AGENT_BROWSER_PROFILES_DIR",
     "AH_ELECTRON_PATH",
+    // Where a site pack's health check finds the daemon's database (its
+    // approval requests and repair-task drafts) when it is not under AH_HOME.
+    "AH_DAEMON_DB_PATH",
     "PATH",
 ];
 
@@ -385,6 +388,16 @@ pub struct ScheduleState {
     /// Whether the supervisor has it loaded (`None`: not asked, the tool was
     /// skipped).
     pub loaded: Option<bool>,
+    /// What the scheduled run covers now: the suite file's site ids...
+    pub sites: Vec<String>,
+    /// ...and every installed site pack's health check
+    /// (`<extension>/<pack>`, SITE-AREQ5), which a run picks up without the
+    /// schedule being touched: installing a pack schedules its check.
+    pub pack_checks: Vec<String>,
+    /// Whether [`Self::pack_checks`] are scheduled: true only while the
+    /// schedule is installed. Without it the checks are listed but run only
+    /// when someone runs `ah browser real-sites` by hand.
+    pub pack_checks_scheduled: bool,
 }
 
 fn write_unit(path: &Path, text: &str) -> Result<()> {
@@ -616,6 +629,9 @@ pub fn status(platform: Platform, paths: &SchedulePaths, tool: &Tool) -> Result<
         every_secs: text.as_deref().and_then(|t| installed_every(platform, t)),
         files: files.into_iter().filter(|f| f.exists()).collect(),
         loaded,
+        sites: Vec::new(),
+        pack_checks: Vec::new(),
+        pack_checks_scheduled: installed,
     })
 }
 
@@ -681,7 +697,10 @@ impl ScheduleArgs {
             }
             ScheduleAction::Status => "status",
         };
-        let state = status(platform, &paths, &tool)?;
+        let mut state = status(platform, &paths, &tool)?;
+        let (sites, pack_checks) = crate::browser_real_sites::scheduled_checks();
+        state.sites = sites;
+        state.pack_checks = pack_checks;
         if json {
             println!("{}", serde_json::to_string_pretty(&state)?);
         } else {
@@ -699,6 +718,24 @@ impl ScheduleArgs {
             }
             for file in &state.files {
                 println!("  {}", file.display());
+            }
+            let packs = if state.pack_checks.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", state.pack_checks.join(", "))
+            };
+            if state.installed {
+                println!(
+                    "  covers {} site(s) of the suite file and {} site pack health check(s){packs}",
+                    state.sites.len(),
+                    state.pack_checks.len(),
+                );
+            } else if !state.pack_checks.is_empty() {
+                println!(
+                    "  {} installed site pack health check(s) not scheduled (no schedule is \
+                     installed){packs}",
+                    state.pack_checks.len(),
+                );
             }
         }
         Ok(())

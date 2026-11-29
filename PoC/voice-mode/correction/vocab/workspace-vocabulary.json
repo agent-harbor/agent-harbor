@@ -201,7 +201,7 @@
   "ah-semantic-index",
   "ah-server",
   "ah-session-supervision",
-  "ah-session-view",
+  "ah-session-subset",
   "ah-snapshot-service",
   "ah-source-snapshot",
   "ah-spend-gate",

@@ -397,6 +397,11 @@ export interface CreateTaskRequest {
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
+  /**
+   * The front-end that creates the task, which its sessions record as their
+   * origin (specs/Session-Lifecycle.md FES-AREQ10). The WebUI sends `webui`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
 }
 
 /**
@@ -1134,6 +1139,20 @@ export interface VcsConfig {
  *
  * Represents a single agent execution session.
  */
+/**
+ * The front-end a session was started from (specs/Session-Lifecycle.md
+ * FES-AREQ10): a built-in value, or the id of a front-end an extension
+ * contributes. `unknown` when it was not recorded; show no label for it.
+ */
+export type OriginFrontEnd =
+  | 'cli'
+  | 'ah-lite'
+  | 'webui'
+  | 'tui'
+  | 'manager'
+  | 'unknown'
+  | (string & Record<never, never>);
+
 export interface Session {
   /** Unique session identifier */
   id: string;
@@ -1232,6 +1251,11 @@ export interface Session {
   contextReconstructionWarning?: string | undefined;
   /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
   priority?: SessionPriority | undefined;
+  /**
+   * The front-end the session was started from (specs/Session-Lifecycle.md
+   * FES-AREQ10). Absent from an older server: read it as `unknown`.
+   */
+  originFrontEnd?: OriginFrontEnd | undefined;
   /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
   cacheWarmth?: SessionCacheWarmth | undefined;
   /**
@@ -1392,6 +1416,15 @@ export interface InboxItem {
    * identifies the item.
    */
   server?: string;
+  /**
+   * The request the agent parked under, when it named one: the feedback
+   * request an answer to the item resolves (not an LLM request id).
+   */
+  requestId?: string;
+  /** The session's `manager` block (`autoAnswer`, `autoAnswerTiming`), when it has one. */
+  manager?: { autoAnswer: string[]; questionAutomation?: string; autoAnswerTiming?: string };
+  /** The `ah.manager.role` label of a Manager's own session. */
+  managerRole?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -1911,6 +1944,28 @@ export interface SessionAccountSwitchedEvent {
   timestamp: number;
 }
 
+/**
+ * The session host's **publication** of the session's prevented-halts count
+ * (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). Matches the Rust
+ * `SessionPreventedHaltsEvent`.
+ *
+ * Derived state, not a source event: the Agent Harbor daemon (or the process
+ * hosting the session) folds the session's qualifying objective events through
+ * `ah_analytics::SessionPreventedHalts` and publishes the resulting number on
+ * the session event stream. The WebUI holds the last `count` it was given and
+ * renders it; it never counts events itself, and there is no second copy of
+ * the selection or dedup rule in TypeScript.
+ *
+ * Being a level and not an increment, the last publication received wins.
+ */
+export interface SessionPreventedHaltsEvent {
+  type: 'prevented_halts';
+  /** Deduplicated prevented-halt episodes attributed to the session. */
+  count: number;
+  /** Unix timestamp of the event whose fold produced this count. */
+  timestamp: number;
+}
+
 export type SessionEvent =
   | StatusEvent
   | LogEvent
@@ -1940,7 +1995,8 @@ export type SessionEvent =
   | WireToolUseEvent
   | WireToolResultEvent
   | LlmUsageEvent
-  | SessionActivityObservationEvent;
+  | SessionActivityObservationEvent
+  | SessionPreventedHaltsEvent;
 
 /**
  * The agent's reasoning as the server publishes it on

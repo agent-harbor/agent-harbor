@@ -65,6 +65,7 @@ pub mod tui_config;
 pub mod view;
 pub mod view_model;
 pub mod viewer;
+pub mod workspace_tools;
 
 // The unit tests' own `AH_HOME`, as every ah-tui test binary has: the
 // Settings dialog's User scope must never resolve to the real user

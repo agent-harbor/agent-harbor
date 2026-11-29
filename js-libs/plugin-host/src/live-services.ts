@@ -29,11 +29,13 @@ import { CapabilityBroker, type CallContext, type TenancyScope } from './capabil
 import type {
   ContributionEvent,
   HostToWorker,
+  IntentsErrorCode,
   PluginSession,
   SessionsErrorCode,
   SessionsQuery,
   WorkerToHost,
 } from './plugin-api.js';
+import { isViewerId } from './viewer-opens.js';
 import { type PanelSpan, PanelSpans } from './panel-span.js';
 import {
   type PluginOptionDecl,
@@ -233,6 +235,45 @@ export interface LiveServiceHostOptions {
    * shared-tier worker. Without it every read is refused as `unavailable`.
    */
   sessionsSource?: (request: SessionsRequest) => Promise<SessionsAnswer>;
+  /**
+   * Where a plugin's `ctx.intents.run` is decided (protocol 1.5,
+   * specs/Intents.md § Capabilities, "Using"): the live host (`serve.ts`)
+   * asks the core over its `intent/run` → `intent/result` round-trip, and the
+   * core checks the Extension's grant. Never called for a shared-tier worker.
+   * Without it every intent is refused as `unavailable`.
+   */
+  intentsSource?: (request: IntentRequest) => Promise<IntentAnswer>;
+}
+
+/**
+ * One intent the host forwards to the core (protocol 1.5): the plugin, the
+ * tenant its worker runs for, the URL and, when the plugin acts for one, the
+ * viewer it was told of. The core, not the host, checks the grant.
+ */
+export interface IntentRequest {
+  pluginId: string;
+  tenant: string;
+  url: string;
+  viewer?: string;
+}
+
+/** The core's answer to an {@link IntentRequest}. */
+export type IntentAnswer = { ok: true } | { ok: false; code: IntentsErrorCode; error: string };
+
+/** The longest intent URL a plugin may send, in bytes (the protocol's limit). */
+export const INTENT_URL_MAX_BYTES = 2048;
+
+/**
+ * Whether `url` can be an intent URL: a string of at most
+ * {@link INTENT_URL_MAX_BYTES} bytes naming the `agent-harbor` scheme. The
+ * core parses it; this only keeps an oversized or foreign value off the wire.
+ */
+export function isIntentUrl(url: unknown): url is string {
+  return (
+    typeof url === 'string' &&
+    Buffer.byteLength(url, 'utf8') <= INTENT_URL_MAX_BYTES &&
+    /^agent-harbor:\/\//i.test(url)
+  );
 }
 
 /**
@@ -299,6 +340,7 @@ export class LiveServiceHost {
   private readonly sessionsSource:
     | ((request: SessionsRequest) => Promise<SessionsAnswer>)
     | undefined;
+  private readonly intentsSource: ((request: IntentRequest) => Promise<IntentAnswer>) | undefined;
   /**
    * The configured option values per `(tenant, plugin)`: the tenant's
    * `extensions.<name>.options` object, unresolved (protocol 1.2).
@@ -335,6 +377,7 @@ export class LiveServiceHost {
     this.onConsumerActivity = opts.onConsumerActivity;
     this.onOptionDiagnostic = opts.onOptionDiagnostic;
     this.sessionsSource = opts.sessionsSource;
+    this.intentsSource = opts.intentsSource;
   }
 
   /**
@@ -748,6 +791,10 @@ export class LiveServiceHost {
       case 'sessionsQuery':
         void this.answerSessions(rec, m.reqId, m.query);
         break;
+      // --- Protocol 1.5: the intents layer ---
+      case 'intentRun':
+        void this.answerIntent(rec, m.reqId, m.url, m.viewer);
+        break;
       // --- F3: live event subscriptions ---
       case 'subscribe':
         this.openSubscription(rec, m.reqId, m.interface, m.provider, m.repo);
@@ -876,6 +923,56 @@ export class LiveServiceHost {
     }
     if (!answer.ok) return refuse(answer.code, answer.error);
     this.post(rec, { type: 'sessionsResult', reqId, ok: true, sessions: answer.sessions });
+  }
+
+  /**
+   * Answer a worker's `ctx.intents.run` (protocol 1.5, specs/Intents.md §
+   * Capabilities, "Using"): a shared-tier worker is refused before anything
+   * is asked (an intent names tenant data), a URL or viewer of the wrong
+   * shape is `invalid`, and otherwise the {@link intentsSource} asks the core,
+   * which checks the Extension's grant. Every outcome answers the worker
+   * exactly once.
+   */
+  private async answerIntent(
+    rec: WorkerRec,
+    reqId: string,
+    url: unknown,
+    viewer: unknown,
+  ): Promise<void> {
+    const refuse = (code: IntentsErrorCode, error: string) =>
+      this.post(rec, { type: 'intentResult', reqId, ok: false, code, error });
+    const tenant = rec.ctx.tenant;
+    if (rec.scope === 'shared' || tenant === undefined) {
+      return refuse(
+        'not-granted',
+        `plugin ${rec.pluginId} sent an intent from its shared-tier execution, which holds no tenant's grants`,
+      );
+    }
+    if (!isIntentUrl(url)) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} sent an intent that is not an agent-harbor:// URL of at most ${INTENT_URL_MAX_BYTES} bytes`,
+      );
+    }
+    if (viewer !== undefined && !isViewerId(viewer)) {
+      return refuse('invalid', `plugin ${rec.pluginId} named a viewer that is not a viewer id`);
+    }
+    if (!this.intentsSource) {
+      return refuse('unavailable', 'this plugin host has no intents layer to ask');
+    }
+    let answer: IntentAnswer;
+    try {
+      answer = await this.intentsSource({
+        pluginId: rec.pluginId,
+        tenant,
+        url,
+        ...(viewer !== undefined ? { viewer } : {}),
+      });
+    } catch (err) {
+      return refuse('unavailable', `asking the intents layer failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, { type: 'intentResult', reqId, ok: true });
   }
 
   /** The providers of `iface` a consumer is bound to, negotiated + repo-filtered. */

@@ -54,9 +54,12 @@ pub enum Command {
     Versions,
 }
 
-/// Each leader command and the keys that name it: the in-process viewer's
-/// mnemonic followers `h`, `t` and `v` (`specs/ah-agent-record.md` §6.0.5
-/// LRK-AREQ2), which the palette rows name, and the commands' own keys. `F4`
+/// Each leader command and the keys that name it: the mnemonic followers `h`
+/// and `v` (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2), the attached
+/// viewer's own switch follower `t`
+/// (`ah_tui::live_keys::ATTACH_SWITCH_FOLLOWER`; the live recorder's is
+/// `Tab`, `specs/TUI-Keyboard-Shortcuts.md`), which the palette rows name, and
+/// the commands' own keys. `F4`
 /// is named both ways a terminal sends it: SS3 (`ESC O S`, what tmux sends)
 /// and the xterm form the recorder re-encodes it to (`ESC [ 1 4 ~`). A
 /// follower matches with or without Shift, so `v` and `V` both name the
@@ -65,7 +68,10 @@ const LEADER_COMMANDS: &[(&[u8], Command)] = &[
     (b"\x1b[21~", Command::Close),
     (b"?", Command::Palette),
     (b"h", Command::Palette),
-    (b"t", Command::SwitchTui),
+    (
+        ah_tui::live_keys::ATTACH_SWITCH_FOLLOWER.as_bytes(),
+        Command::SwitchTui,
+    ),
     (b"\x1bOS", Command::SwitchTui),
     (b"\x1b[14~", Command::SwitchTui),
     (b"v", Command::Versions),

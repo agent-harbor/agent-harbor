@@ -134,6 +134,10 @@ pub enum SessionCommands {
     /// that session is running. Resolves local → fleet → share link, so
     /// locality is not something the user has to know or state.
     Attach(SessionAttachArgs),
+    /// Run a command in a session's workspace and runtime context, with your
+    /// own rights rather than the agent's sandbox: directly for a session on
+    /// this machine. Exits with the command's status.
+    Run(crate::session_run::SessionRunArgs),
     /// Internal: what a viewer's tmux pane runs when its process dies — start
     /// a crashed viewer again in the pane, or let the pane end
     /// (`specs/Live-Upgrades.md` § Restart in place).
@@ -1757,6 +1761,15 @@ pub async fn handle_session_command(
         SessionCommands::ViewerExited(args) => {
             crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
         }
+        SessionCommands::Run(args) => {
+            let code = crate::session_run::handle_session_run(config, &args).await?;
+            if code != 0 {
+                // The command's own status is this command's (CLI/session.md
+                // § "ah session run").
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         SessionCommands::Attach(args) => {
             let session_id = args.session_id.clone();
             let result = handle_session_attach(config, args).await;
@@ -2210,6 +2223,8 @@ fn session_id_slots(
                 slots.push((a.rest.clone(), LocalFirst, session_id));
             }
         }
+        // Resolved as the attach resolves: a session on this machine first.
+        SessionCommands::Run(a) => slots.push((a.rest.clone(), LocalFirst, &mut a.session_id)),
         SessionCommands::Snapshots(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Snapshot(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Moment(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -6255,7 +6270,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm) -> String {
     format!(
-        "{}\t{}{}{}{}{}{}",
+        "{}\t{}{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         // Beside the status, never in place of it (`specs/Live-Upgrades.md`
@@ -6277,8 +6292,25 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
         format_upgrade_column(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
+        format_unregistered(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
         format_session_identity_columns(session, form),
     )
+}
+
+/// `unregistered (<servers>)` for a running session whose host's daemon has
+/// not had its registration accepted by those servers yet
+/// (`SessionActivity::unregistered_with`, `specs/Auto-Daemonization.md`
+/// AD-AREQ2): the session runs, but those servers answer `404` for it, so it
+/// has no WebUI page and no notice reaches it through them. `None` otherwise.
+fn format_unregistered(session: &Session) -> Option<String> {
+    let servers = &session.activity.unregistered_with;
+    (!servers.is_empty()).then(|| {
+        let names: Vec<String> =
+            servers.iter().map(|server| crate::session_report::inert_text(server)).collect();
+        format!("unregistered ({})", names.join(", "))
+    })
 }
 
 /// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
@@ -6523,6 +6555,12 @@ fn format_session_detail(session: &Session) -> String {
         ));
     }
     out.push_str(&format!("Status:    {}\n", session.status));
+    if let Some(phrase) = format_unregistered(session) {
+        out.push_str(&format!(
+            "Upstream:  {phrase}: the daemon keeps registering it; until then those servers \
+             do not know the session\n"
+        ));
+    }
     // The daemon restarted and the session's recorder has not reconnected yet
     // (`specs/Live-Upgrades.md` § Display, OD-5).
     if session.activity.reconnecting {
@@ -7435,12 +7473,14 @@ pub(crate) mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -7999,6 +8039,32 @@ pub(crate) mod tests {
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
         assert_eq!(ids, ["pending"]);
+    }
+
+    /// A running session that a server has not accepted yet reads
+    /// `unregistered (<servers>)` after the status columns, and `ah session
+    /// show` says so on its own line; a registered one says nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_a_server_does_not_know_yet_is_listed_and_shown_as_unregistered() {
+        let mut pending = sample_session();
+        pending.status = SessionStatus::Running;
+        pending.activity.unregistered_with =
+            vec!["macbook-2012".to_string(), "staging".to_string()];
+        let row = format_session_list_row(&pending, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[1], "running", "{row}");
+        assert_eq!(columns[2], "unregistered (macbook-2012, staging)", "{row}");
+        let shown = format_session_detail(&pending);
+        assert!(
+            shown.contains("Upstream:  unregistered (macbook-2012, staging)"),
+            "{shown}"
+        );
+
+        let mut known = pending.clone();
+        known.activity.unregistered_with.clear();
+        assert!(!format_session_list_row(&known, &[], HandleForm::Short).contains("unregistered"));
+        assert!(!format_session_detail(&known).contains("Upstream:"));
     }
 
     /// A running session whose runner is on an older build reads `runner
@@ -9255,6 +9321,7 @@ mod approve_budget_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9699,6 +9766,7 @@ mod attach_version_sources_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }

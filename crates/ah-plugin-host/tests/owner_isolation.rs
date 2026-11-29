@@ -101,6 +101,8 @@ fn independent_plugin_host_owners_share_library_not_runtime_state() {
             );
             {
                 let mut system = sysinfo::System::new();
+                // Test: scans the whole table for what the host left running (RA-M6).
+                #[allow(clippy::disallowed_methods)]
                 system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
                 let me = sysinfo::Pid::from_u32(std::process::id());
                 let my_exe =

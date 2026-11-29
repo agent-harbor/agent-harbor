@@ -462,6 +462,40 @@ pub struct HostFsStartingPointProvider {
 }
 
 impl HostFsStartingPointProvider {
+    /// Capture `workspace` as a snapshot that `--from-snapshot <id>` resolves
+    /// (the local form of `ah snapshot create`, `specs/CLI/snapshot.md`
+    /// § `ah snapshot`).
+    ///
+    /// It is a dirty starting point (the working copy as it is), captured
+    /// through the same provider path as [`StartingPointProvider::capture_dirty`]
+    /// (a durable retained snapshot on ZFS), whose snapshot metadata also
+    /// carries `meta` — the branch the snapshot was taken of and its name.
+    pub async fn capture_snapshot(
+        &self,
+        workspace: &PreparedWorkspace,
+        meta: std::collections::HashMap<String, String>,
+    ) -> Result<StartingPoint> {
+        let id = self.next_id();
+        let mut snap = self
+            .snapshot_provider_workspace(
+                workspace,
+                &format!("dirty-{}", id.as_str()),
+                SnapshotOptions::default(),
+            )
+            .await
+            .context("failed to snapshot workspace")?;
+        snap.meta.extend(meta);
+        let repo_url = workspace.exec_path.display().to_string();
+        let sp = snapshot_ref_to_starting_point(
+            id,
+            &snap,
+            &repo_url,
+            "dirty-capture",
+            StartingPointKind::Dirty,
+        );
+        self.insert(sp).await
+    }
+
     /// Create an in-memory provider wrapping the given Layer 1 provider.
     ///
     /// This constructor never survives a process restart. It is intended for

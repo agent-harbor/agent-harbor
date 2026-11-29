@@ -264,6 +264,9 @@ pub fn agy_processes_naming(conversation_id: &str) -> Vec<(u32, String)> {
         return Vec::new();
     }
     let mut system = System::new();
+    // A discovery scan: what it looks for can be any process of the host,
+    // so it reads the whole table by design (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,

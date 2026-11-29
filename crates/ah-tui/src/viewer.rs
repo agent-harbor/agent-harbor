@@ -447,6 +447,11 @@ impl ViewerContextBreakdown {
         };
         self.widgets.pump(now, open_panel);
         view_model.set_contributed_widgets(self.widgets.widgets().clone());
+        // A widget's refused intent is said in the relay notice's place
+        // (INT-AREQ7).
+        for notice in self.widgets.take_notices() {
+            view_model.status_template().announce_widget(notice, now);
+        }
         self.last_template = Some(
             view_model
                 .status_template()
@@ -618,6 +623,7 @@ pub(crate) async fn launch_task_from_instruction(
 
         let task_id = uuid::Uuid::new_v4().to_string();
         let params = match ah_core::TaskLaunchParams::builder()
+            .origin_front_end(ah_domain_types::OriginFrontEnd::Tui)
             .starting_point(ah_core::task_manager::StartingPoint::FilesystemSnapshot {
                 snapshot_id: snapshot.anchor_byte.to_string(),
             })
@@ -866,7 +872,11 @@ impl ReplayViewer {
             Some(KeyboardOperation::ShowContextBreakdown) => self.context.open_context_popup(),
             Some(KeyboardOperation::ShowCostBreakdown) => self.context.open_cost_popup(),
             Some(KeyboardOperation::ShowVersionPopup) => self.context.open_version_popup(),
-            // Meant for Agent Harbor, so never run as the viewer's own key.
+            // Meant for Agent Harbor, so never run as the viewer's own key:
+            // the leader again, the live recorder's other followers (`h`,
+            // `?`, `a`, `Tab` the switch, `t`, `g` and `e` the workspace
+            // tools, which a replay does not open from the keyboard) and
+            // its commands are discarded (LRK-AREQ9).
             _ => {}
         }
     }

@@ -2818,20 +2818,17 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         survivors.is_empty(),
         "session end terminates it: {survivors:?} {log}"
     );
+    // Read from the process table, not through a `ps` subprocess: a `ps` that
+    // cannot be run is no evidence of death, and this assertion would then
+    // hold without checking anything (`ah_test_process_tree::state`).
     let gone = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let alive = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .reliable_output()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let s = s.trim();
-                    !(s.is_empty() || s.starts_with('Z'))
-                })
-                .unwrap_or(false);
-            if !alive || Instant::now() >= deadline {
-                break !alive;
+            if ah_test_process_tree::pid_terminated(pid) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
             }
             std::thread::sleep(Duration::from_millis(25));
         }

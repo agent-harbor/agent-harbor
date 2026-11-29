@@ -176,7 +176,7 @@ describe('HamburgerMenu', () => {
     const row = await openPanel();
     expect(row.getAttribute('aria-haspopup')).toBe('menu');
     expect(row.getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System');
+    expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System → Graphite');
     expect(submenu()).toBeNull();
     fireEvent.click(row);
     expect(row.getAttribute('aria-expanded')).toBe('true');
@@ -334,7 +334,7 @@ describe('HamburgerMenu', () => {
     // ...Graphite is.
     applyTheme('graphite');
     await waitFor(() =>
-      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System'),
+      expect(screen.getByTestId('nav-menu-theme-current').textContent).toBe('System → Graphite'),
     );
   });
 });

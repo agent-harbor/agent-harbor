@@ -106,7 +106,7 @@ const DEV_LINE: &str =
 /// (§ Leader mode).
 const FOLLOWERS: [&str; 8] = [
     "h All commands",
-    "t Switch to AH TUI",
+    "Tab Switch to AH TUI",
     "c Context",
     "$ Cost",
     "F10 Close session",
@@ -331,7 +331,7 @@ fn the_version_item_ends_the_leader_mode_row_at_the_right_gutter() {
 }
 
 /// The spec's own example: a release build at 80 columns with a gutter of 2
-/// reads `h All commands   t Switch to AH TUI   c Context` and, at the right
+/// reads `h All commands   Tab Switch to AH TUI   c Context` and, at the right
 /// end, `Agent Harbor 0.6.17`.
 #[test]
 fn the_specs_80_column_example() {
@@ -339,7 +339,7 @@ fn the_specs_80_column_example() {
     let mut session = live_session(2, "0.6.17 (channel release)", &no_daemon);
     press(&mut session, leader());
     let row = status_row(&mut session, 80);
-    let left = "  h All commands   t Switch to AH TUI   c Context";
+    let left = "  h All commands   Tab Switch to AH TUI   c Context";
     let right = "Agent Harbor 0.6.17  ";
     assert_eq!(
         row,
@@ -385,7 +385,7 @@ fn a_narrow_row_drops_the_prefix_then_the_whole_item() {
     assert_eq!(first, None);
     assert_eq!(row, expected);
     assert!(
-        row.starts_with(" h All commands   t Switch to AH TUI"),
+        row.starts_with(" h All commands   Tab Switch to AH TUI"),
         "{row:?}"
     );
     assert!(!row.contains("0.6.17"), "the version is never cut: {row:?}");

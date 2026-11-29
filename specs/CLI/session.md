@@ -595,7 +595,9 @@ DESCRIPTION
 
   ☐ The `--` form runs a shell command line in the session's runtime context,
   with the session's workspace as its working directory: directly for a local
-  session, inside the container or VM for a devcontainer or VM session, and on
+  session (for a snapshot session, whose workspace is a clone bound over the
+  source path, in a path-preserving view of that workspace, where `sudo` is
+  unavailable), inside the container or VM for a devcontainer or VM session, and on
   the session's executor over its terminal channel for a remote one. `--tty`
   allocates a terminal for an interactive tool. It runs with the caller's
   rights, not under the agent's sandbox policy. This is how the session TUI's
@@ -1974,7 +1976,16 @@ waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
-Private Git refs retain the objects, but are not the source of truth. Before
+Private Git refs retain the objects, but are not the source of truth. Each
+repository's refs are named for the session and for the repository's path in
+the workspace. Linked worktrees of one repository share a ref store, and a
+workspace often holds several (sibling workspaces). A name shared by every
+repository made two worktrees pin the same ref: pinned at once, one failed on
+the other's ref lock; pinned in turn, the second replaced the first's
+targets (pin 25.1 trial). Refs recorded under the old shared name are still
+verified and removed. A repository that cannot be pinned is logged and
+skipped: the others are pinned, the end is still recorded, and that
+repository reads as unavailable. Before
 inspection, their targets must match the host-stored tree ids. Replacement refs
 are disabled. Missing or altered refs/objects produce an explicit inspection
 error, never a successful empty diff. Session deletion removes the host record
@@ -2371,9 +2382,13 @@ When branching or forking an `agent_native` session discovered via federated sea
 - **Non-Interactive Bypass**: For scripts and automation, `--no-snapshot-warning` or `--yes` (`-y`) acknowledges the warning without prompting.
 - **Child Session Behavior**: The child session imports the full conversation history from the native session up to the fork point. Subsequent operations in the child session are fully snapshotted with AgentHarborFS and recorded in AHR.
 
-`ah session attach <SESSION_ID>` and `ah session run <SESSION_ID> <PROCESS>` are
-local-only ideas tied to a terminal multiplexer or namespace launcher. They do
-not currently have REST endpoints or implemented top-level CLI commands.
+`ah session attach <SESSION_ID>` is an implemented top-level CLI command
+([ah session attach](#ah-session-attach)). It has no REST endpoint of its own: a
+session on another machine is attached over the session terminal stream,
+`WS /api/v1/sessions/{id}/terminal` (see "Remote sessions" above).
+`ah session run <SESSION_ID>` has no REST endpoint; its CLI command is
+implemented for a session on this machine only
+([ah session run](#ah-session-run)).
 
 ### ah session contract
 
