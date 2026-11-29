@@ -145,6 +145,25 @@ class Parse(unittest.TestCase):
         got = ef.parse_answer("## Prioritized findings\n\n1. **CRITICAL \u2014 A shared proxy turns enrollment into reuse.** `specs/R.md` / body\n")
         self.assertEqual([(f["n"], f["severity"]) for f in got], [(1, "CRITICAL")])
 
+    def test_finding_keyword_h2_severity_dotted_and_table_layouts(self):
+        text = ("## **Prioritized findings**\n\nFINDING 1 \u00b7 CRITICAL \u00b7 Concurrency and crash recovery\n\n"
+                "**Location:** `spec/R.md` \u2192 *The ring*\n\n"
+                "# **Prioritized findings**\n\n## **2. HIGH \u2014 Seat billing can silently diverge**\n\nBody.\n\n"
+                "## **3. MEDIUM \u2014 Proration is incomplete**\n\nBody.\n\n"
+                "## **Review conclusions**\n\nignored\n")
+        got = ef.parse_answer(text)
+        self.assertEqual([(f["n"], f["severity"]) for f in got], [(1, "CRITICAL"), (2, "HIGH"), (3, "MEDIUM")])
+        self.assertEqual(got[1]["title"], "Seat billing can silently diverge")
+        dotted = ef.parse_answer("## **1. Prioritized findings**\n\n### **1.1 Arbitrary actions have no boundary**\n\n**Problem**\nx\n\n### **1.2 Second**\n\ny\n\n## **2. Open questions**\n\nignored\n")
+        self.assertEqual([(f["n"], f["severity"], f["title"]) for f in dotted],
+                         [(1, "UNKNOWN", "Arbitrary actions have no boundary"), (2, "UNKNOWN", "Second")])
+        table = ef.parse_answer("## Prioritized findings\n\n### HIGH\n\n| # | Location | Problem | Fix |\n| --- | --- | --- | --- |\n"
+                                "| **1** | `xero.md` \u2014 Xero | **Access is workspace-wide** because it is | Fix it |\n"
+                                "| **2** | `bank.md` \u2014 Sessions | **The session is reused** | Rotate |\n\n## **External dependencies**\n\nignored\n")
+        self.assertEqual([(f["n"], f["severity"], f["docs"]) for f in table],
+                         [(1, "HIGH", ["xero.md"]), (2, "HIGH", ["bank.md"])])
+        self.assertIn("Access is workspace-wide", table[0]["title"])
+
     def test_empty_answer_has_no_findings(self):
         self.assertEqual(ef.parse_answer(""), [])
 

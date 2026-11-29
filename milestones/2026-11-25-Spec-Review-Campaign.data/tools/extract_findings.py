@@ -38,7 +38,15 @@ _ITEM = re.compile(r"^(\d+)\.\s+\*\*((?:CRITICAL|HIGH|MEDIUM|LOW)\b.*)$")
 # Layout 5: a lettered id (`### **F01 \u2014 ...`, `### F-02 \u2014 ...`); the severity may come from the
 # head or from the `## **CRITICAL**` section header above it.
 _ID_HEADING = re.compile(r"^###\s+\**[A-Za-z]+-?(\d+)\s*[\u2014\u2013-]\s*(.*)$")
-_SEV_SECTION = re.compile(r"^##\s+\**(CRITICAL|HIGH|MEDIUM|LOW)\**\s*$", re.I)
+_SEV_SECTION = re.compile(r"^#{2,3}\s+\**(CRITICAL|HIGH|MEDIUM|LOW)\**\s*$", re.I)
+# Layouts 6-9: `FINDING 1 \u00b7 CRITICAL \u00b7 title`; `## **2. HIGH \u2014 title**`; dotted numbers without a
+# severity (`### **1.1 Title**`, valid only inside a findings section); table rows `| **1** | docs | **title** ... |`.
+_FINDING_KW = re.compile(r"^FINDING\s+(\d+)\s*[\u00b7\u2014\u2013:-]\s*(CRITICAL|HIGH|MEDIUM|LOW)\s*[\u00b7\u2014\u2013:-]\s*(.*)$", re.I)
+_H2_SEV = re.compile(r"^#{2,3}\s+\**(\d+)\.\s+(CRITICAL|HIGH|MEDIUM|LOW)\b\s*[\u2014\u2013:-]\s*(.*?)\**\s*$", re.I)
+_H_DOTTED = re.compile(r"^#{2,4}\s+\**\d+\.(\d+)\s+(.*?)\**\s*$")
+_ROW = re.compile(r"^\|\s*\**(\d+)\**\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|")
+_FINDINGS_HEAD = re.compile(r"prioritized findings|^#{1,3}\s+\**\d*\.?\s*findings\b", re.I)
+_SECTION_END = re.compile(r"^#{1,2}\s+\**(?:\d+\.\s+)?(external dependencies|review conclusions|final disposition|open questions|scope)", re.I)
 _LABEL = re.compile(r"^\*\*([^*]+?):\*\*\s*(.*)$")
 
 
@@ -47,12 +55,27 @@ def parse_answer(text: str) -> list[dict]:
     cur: dict | None = None
     label: str | None = None
     section_sev: str | None = None
+    in_findings = False
     for line in text.splitlines():
+        if _FINDINGS_HEAD.search(line) and line.startswith("#"):
+            in_findings = True
+        elif _SECTION_END.match(line):
+            in_findings, section_sev, cur, label = False, None, None, None
+            continue
         sec = _SEV_SECTION.match(line)
         if sec:
             section_sev, cur, label = sec.group(1).upper(), None, None
             continue
         h = _HEADING.match(line) or _ITEM.match(line) or _BOLD_ITEM.match(line)
+        if h is None and (kw := _FINDING_KW.match(line)):
+            h = re.match(r"^(\d+)\s*(.*)$", f"{kw.group(1)} {kw.group(2).upper()} / {kw.group(3)}")
+        if h is None and (h2 := _H2_SEV.match(line)):
+            h = re.match(r"^(\d+)\s*(.*)$", f"{h2.group(1)} {h2.group(2).upper()} / {h2.group(3)}")
+        if h is None and in_findings and (dt := _H_DOTTED.match(line)):
+            h = re.match(r"^(\d+)\s*(.*)$", f"{dt.group(1)} UNKNOWN / {dt.group(2)}")
+        if h is None and in_findings and section_sev and (row := _ROW.match(line)):
+            title = re.sub(r"\*+", "", row.group(3)).strip()
+            h = re.match(r"^(\d+)\s*(.*)$", f"{row.group(1)} {section_sev} / {row.group(2)} / {title}")
         if h is None and (idm := _ID_HEADING.match(line)):
             rest = idm.group(2).replace("**", "").strip()
             has_sev = re.match(r"(CRITICAL|HIGH|MEDIUM|LOW)\b", rest.upper())
