@@ -1318,9 +1318,8 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   repeated excerpts with different `around` text would otherwise read a
   whole session outside the transcript budget. Masking covers a hit's
   title, snippet, working directory, native path and pull-request URLs,
-  and an excerpt's title and every turn's text. The session's other routes
-  (`/events`, `/conversation`, `/recording`, …) are not data endpoints and
-  keep the tenant-zero path.
+  and an excerpt's title and every turn's text. Which of a session's other
+  routes are data endpoints is the classifier's, in the same SDS5 section.
 - **Access on a multi-tenant server (FSA11).** The two routes are
   `session-history` data endpoints there too, since a program that mines
   recorded sessions through the API is the same risk on the hosted platform

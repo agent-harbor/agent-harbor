@@ -1009,6 +1009,226 @@ async fn e2e_credentials_status_shows_the_weekly_reset_the_unspent_share_and_the
     );
 }
 
+/// The gate's decision on the weekly worked case of
+/// `specs/Credentials-Management.md` § Weekly-window admission, The rule
+/// (`C-hat_w = 100`, `used` percent spent, 27 hours to the reset, live
+/// sessions `(1.0/h, 4 h)`, `(0.5/h, 10 h)`, `(0.25/h, 26 h)`, a candidate at
+/// 0.5/h for 48 hours), made by the production gate
+/// (`ah_credentials::admission::admit`) at `now_ms`.
+fn weekly_worked_case(used: f64, now_ms: i64) -> ah_credentials::admission::AdmissionDecision {
+    use ah_credentials::admission::{
+        AccountGateInput, AdmissionConfig, EstimatorLevel, GateWindow, LiveSession, ResetRule,
+        SessionForecast, WindowReading, admit,
+    };
+    let input = AccountGateInput {
+        windows: vec![GateWindow {
+            kind: WindowKind::Weekly,
+            length_ms: 7 * DAY_MS,
+            reset_rule: ResetRule::Fixed,
+            capacity: Some(100.0),
+            readings: vec![WindowReading {
+                observed_at_ms: now_ms,
+                used_percent: used,
+                limited: false,
+                reset_at_ms: Some(now_ms + 27 * HOUR_MS),
+            }],
+            first_request_after_reset_ms: None,
+            served_since_reset: 0.0,
+        }],
+        live: [(1.0, 4), (0.5, 10), (0.25, 26)]
+            .into_iter()
+            .map(|(burn, hours)| LiveSession {
+                burn_per_hour: burn,
+                spent: 0.0,
+                total: None,
+                remaining_ms: Some(hours * HOUR_MS),
+            })
+            .collect(),
+        background_drain_per_hour: None,
+        five_hour_limit: ah_account_limits::FiveHourLimitState::Absent,
+    };
+    let candidate = SessionForecast {
+        burn_p50: 0.5,
+        burn_p90: 0.5,
+        total_p50: None,
+        total_p90: None,
+        level: Some(EstimatorLevel::AgentPool),
+        duration_ms: Some(48 * HOUR_MS),
+    };
+    admit(
+        &input,
+        &candidate,
+        None,
+        now_ms,
+        &AdmissionConfig::default(),
+    )
+}
+
+/// `e2e_credentials_status_shows_the_gating_window_and_the_headroom`
+/// (SEL-T-139, EWS9 S7; `specs/Credentials-Management.md` `MAS-AREQ9`
+/// Observation and § Weekly-window admission, **Observation**): on a proxy
+/// host, the proxy's record of each account's latest admission decision
+/// (`account-admissions.json`, written here with the proxy's own writer from
+/// the production gate's decisions on the seeded worked case) is shown by the
+/// single-account view and `--json`: the gating window, the outcome with its
+/// reason, and the headroom the gate used (the remaining weekly quota less
+/// the reserve) against the projected consumption, to the digit. At 66 %
+/// spent the gate admits at equality (headroom 29 = 34 - 5, projected 29);
+/// at 67 % it refuses, `over_budget` (headroom 28 = 33 - 5, projected 29).
+/// The run is offline: the record is read from the store.
+///
+/// Vacuity guard: one admitted and one refused account, each record with its
+/// weekly terms, and a reserve that is not 0.
+///
+/// Falsified by MUT-123: the status computes the headroom itself instead of
+/// printing the gate's (e.g. the reserve dropped in the status only).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_shows_the_gating_window_and_the_headroom() {
+    use ah_credentials::account_admissions::{LatestAdmission, record_account_admissions};
+    let mut log = TestLog::new("admission");
+    let fixture = Fixture::new("ah-ews9-s7-").await;
+    let now = now_ms();
+    for (account_id, agent, provider, used) in [
+        ("claude:work-a", "claude", LimitProvider::Anthropic, 66.0),
+        ("codex:work-b", "codex", LimitProvider::OpenAiChatgpt, 67.0),
+    ] {
+        fixture
+            .record(Window {
+                account_id,
+                agent,
+                provider,
+                kind: WindowKind::Weekly,
+                status: WindowStatus::Ok,
+                used_percent: used,
+                reset_at_ms: now + 27 * HOUR_MS,
+                observed_at_ms: now - 3 * MINUTE_MS,
+            })
+            .await;
+    }
+    // The gate's own decisions, recorded as the proxy records them.
+    let decided_at = now - 5 * MINUTE_MS;
+    let admitted = weekly_worked_case(66.0, decided_at);
+    let refused = weekly_worked_case(67.0, decided_at);
+    assert!(admitted.outcome.is_admitted(), "{admitted:?}");
+    assert!(
+        matches!(
+            refused.outcome,
+            ah_credentials::admission::AdmissionOutcome::Denied { .. }
+        ),
+        "{refused:?}"
+    );
+    let reserve = admitted.weekly.expect("weekly terms").reserve;
+    assert!(reserve > 0.0, "vacuity: the reserve is not 0");
+    record_account_admissions(
+        &fixture_store(&fixture),
+        [
+            (
+                "claude:work-a".to_string(),
+                LatestAdmission::of(&admitted, 3, decided_at),
+            ),
+            (
+                "codex:work-b".to_string(),
+                LatestAdmission::of(&refused, 3, decided_at),
+            ),
+        ],
+    )
+    .await
+    .expect("record the admissions in the store");
+
+    let detail = |text: &str, key: &str| -> String {
+        text.lines()
+            .find_map(|line| line.trim_start().strip_prefix(key))
+            .unwrap_or_else(|| panic!("no {key:?} line in\n{text}"))
+            .trim()
+            .to_string()
+    };
+    let offline = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        command
+    };
+
+    let ok = fixture
+        .run_command(offline(&["claude:work-a"]), &["claude:work-a"], &mut log)
+        .await;
+    assert!(
+        ok.success,
+        "the single-account view failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(detail(&ok.stdout, "Gating window"), "weekly");
+    assert_eq!(
+        detail(&ok.stdout, "Admission"),
+        "admitted 5m ago by the weekly gate, 3 live sessions"
+    );
+    assert_eq!(
+        detail(&ok.stdout, "headroom"),
+        "29.0 (remaining 34.0 less reserve 5.0)"
+    );
+    assert_eq!(
+        detail(&ok.stdout, "projected"),
+        "29.0 up to the weekly reset in 1d (load 1.000)"
+    );
+
+    let short = fixture
+        .run_command(offline(&["codex:work-b"]), &["codex:work-b"], &mut log)
+        .await;
+    assert!(short.success);
+    assert_eq!(detail(&short.stdout, "Gating window"), "weekly");
+    assert_eq!(
+        detail(&short.stdout, "Admission"),
+        "refused (over_budget) 5m ago by the weekly gate, 3 live sessions"
+    );
+    assert_eq!(
+        detail(&short.stdout, "headroom"),
+        "28.0 (remaining 33.0 less reserve 5.0)"
+    );
+    assert_eq!(
+        detail(&short.stdout, "projected"),
+        "29.0 up to the weekly reset in 1d (load 1.036)"
+    );
+
+    // `--json`: each account's `admission` object, the gate's numbers.
+    let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
+    assert!(json.success);
+    let raw: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+    let admission = |account_id: &str| -> serde_json::Value {
+        raw["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .find(|account| account["account_id"] == account_id)
+            .unwrap_or_else(|| panic!("{account_id} listed: {raw}"))["admission"]
+            .clone()
+    };
+    let ok = admission("claude:work-a");
+    assert_eq!(ok["window"], "weekly", "{ok}");
+    assert_eq!(ok["outcome"], "admitted", "{ok}");
+    assert!(ok.get("reason").is_none(), "{ok}");
+    let close = |value: &serde_json::Value, expected: f64| {
+        value.as_f64().is_some_and(|value| (value - expected).abs() < 1e-9)
+    };
+    assert!(
+        close(&ok["budget"], 29.0) && close(&ok["projected"], 29.0),
+        "{ok}"
+    );
+    assert!(
+        close(&ok["weekly"]["remaining"], 34.0) && close(&ok["weekly"]["reserve"], 5.0),
+        "{ok}"
+    );
+    let short = admission("codex:work-b");
+    assert_eq!(short["outcome"], "denied", "{short}");
+    assert_eq!(short["reason"], "over_budget", "{short}");
+    assert!(
+        close(&short["budget"], 28.0)
+            && close(&short["weekly"]["remaining"], 33.0)
+            && close(&short["weekly"]["reserve"], 5.0),
+        "{short}"
+    );
+    // The list shape is otherwise unchanged.
+    let _: AccountLimitsList = serde_json::from_str(&json.stdout).expect("the list shape");
+}
+
 /// Decision Q95 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Account
 /// health; `specs/CLI/credentials.md` § `ah credentials status`): on a proxy
 /// host, the health file the remote LLM proxy keeps in the store

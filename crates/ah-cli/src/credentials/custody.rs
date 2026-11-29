@@ -283,7 +283,43 @@ pub async fn take_custody(
     let held = custody::commit_custody(config, account, payload, device)
         .await
         .context("store the held login")?;
+    let (tombstone, tombstone_note) =
+        record_held_in_vault(config, &held, vault_passphrase, minted_by).await?;
+    report.tombstone = tombstone;
+    report.tombstone_note = tombstone_note;
+
+    let endpoints = custody_refresh_endpoints()?;
+    if let Err(failure) = held::refresh_held_login(
+        config,
+        &held,
+        &endpoints,
+        &RefreshRequest {
+            expected_refresh_token_sha256: None,
+            force: true,
+        },
+    )
+    .await
+    {
+        report.refresh_failure = Some(failure);
+    }
+    Ok((held, report))
+}
+
+/// Record the held login `held` (just committed on this device) in the vault,
+/// when this device has one and it can be unlocked: the login becomes a
+/// credential of the account held here, whose account entry replaces the
+/// account's vault object, or the older release's holder tombstone when the
+/// vault cannot record it. Returns the object id written, or the note saying
+/// why nothing was written now (the next `ah credentials push` does it).
+pub async fn record_held_in_vault(
+    config: &CredentialsConfig,
+    held: &Account,
+    vault_passphrase: Option<String>,
+    minted_by: ah_credentials::vault_account::MintedBy,
+) -> Result<(Option<String>, Option<String>)> {
     let holder = held.holder.clone().expect("custody writes a holder record");
+    let mut tombstone = None;
+    let mut tombstone_note = None;
 
     let credentials_dir = config.storage_dir().context("resolve the credentials directory")?;
     let mut vault = Vault::open(&credentials_dir);
@@ -321,44 +357,29 @@ pub async fn take_custody(
                     .ok()
                     .flatten()
                     .is_some_and(|entry| entry.tombstone && entry.entry.is_some());
-                report.tombstone = Some(if recorded {
+                tombstone = Some(if recorded {
                     id
                 } else {
-                    write_tombstone(&mut vault, &held, holder)?
+                    write_tombstone(&mut vault, held, holder)?
                 });
                 vault.lock();
             }
             Ok(None) => {
-                report.tombstone_note = Some(
+                tombstone_note = Some(
                     "the vault is locked, so the account's vault object was not replaced with a \
                      tombstone yet; the next `ah credentials push` does it"
                         .to_string(),
                 );
             }
             Err(error) => {
-                report.tombstone_note = Some(format!(
+                tombstone_note = Some(format!(
                     "cannot unlock the vault ({error:#}); the next `ah credentials push` writes \
                      the tombstone"
                 ));
             }
         }
     }
-
-    let endpoints = custody_refresh_endpoints()?;
-    if let Err(failure) = held::refresh_held_login(
-        config,
-        &held,
-        &endpoints,
-        &RefreshRequest {
-            expected_refresh_token_sha256: None,
-            force: true,
-        },
-    )
-    .await
-    {
-        report.refresh_failure = Some(failure);
-    }
-    Ok((held, report))
+    Ok((tombstone, tombstone_note))
 }
 
 /// Print a custody report on stderr; fail when the verification refresh was

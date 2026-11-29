@@ -3715,7 +3715,8 @@ fn ah_lib_heading(relative: &str) -> String {
 ///   advertises it, and the command it receives carries a snapshot that
 ///   verifies, whose system text is the base prompt followed by the role's
 ///   prompt; the organization's `session_prompt_snapshots` row holds exactly
-///   what was sent. The task's own session names no role and gets none.
+///   what was sent. The task's own session names no role and is handed no
+///   snapshot (its launcher assembles the no-role base prompt itself).
 /// * A sub-session of that one, of role `reviewer`, inherits its parent's
 ///   configuration snapshot (read back in the organization's signed
 ///   transaction) and assembles its own role's prompt. The organization's
@@ -3762,7 +3763,7 @@ async fn hosted_sdk_spawn_carries_the_assembled_prompt_to_its_executor() {
     let root_run = cell.wait_run(a, &root).await;
     assert!(
         root_run.prompt_snapshot.is_none(),
-        "a session that names no role gets no assembled prompt"
+        "a session that names no role gets no server-assembled prompt snapshot"
     );
     let sdk = cell.sdk_token(a, &task);
     let spawn = |role: &'static str, prompt: &'static str, extra: Value| {
