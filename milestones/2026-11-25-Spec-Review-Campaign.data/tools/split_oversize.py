@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", type=Path, required=True, help="round root (bundles/, table.json)")
     ap.add_argument("--limit", type=int, default=700_000, help="characters per part")
+    ap.add_argument("--only", action="append", default=[], help="split just this cluster (repeatable)")
     a = ap.parse_args(argv)
     table = json.loads((a.root / "table.json").read_text(encoding="utf-8"))
     by_name = {c["name"]: c for c in table["clusters"]}
@@ -61,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     for packed_dir in sorted((a.root / "bundles").glob("*/packed")):
         name = packed_dir.parent.name
         text = "\n".join(f.read_text(encoding="utf-8") for f in sorted(packed_dir.glob("*.md")))
-        if len(text) <= a.limit or name not in by_name:
+        if len(text) <= a.limit or name not in by_name or (a.only and name not in a.only):
             continue
         cluster = by_name.pop(name)
         co = next(iter(cluster["files"]))
