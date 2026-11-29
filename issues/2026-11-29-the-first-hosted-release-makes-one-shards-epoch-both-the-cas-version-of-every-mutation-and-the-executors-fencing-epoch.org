@@ -94,6 +94,17 @@
   =2026-11-28-a-database-restore-rewinds-shard-epochs-and-retirement-tombstones-that-executors-fence-against=,
   is about a restore rewinding the epoch, not about what the epoch means.
 
+  2026-11-29: a further deep-think review of the durability-ha cluster
+  (round 4, batch r4ah1, read at =8b3c12e15=) found the same contradiction
+  again, rated CRITICAL. =git diff --quiet 1281895a2 8b3c12e15 --
+  specs/Durable-Execution-State-and-HA.md crates/ah-rest-server/src/executor_routing.rs=
+  exits 0. Its proposed fix matches the first answer under * Decision
+  needed (a =workflow_version= for optimistic concurrency apart from an
+  authority epoch that advances only when ownership moves), and adds one
+  point for that answer: commands of one session within one authority
+  epoch are ordered by a durable per-session sequence, and the test
+  delivers two such commands in reverse order over separate QUIC streams.
+
 * Related
 
   - [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]] § 4.
