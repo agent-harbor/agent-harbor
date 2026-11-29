@@ -26,16 +26,35 @@ use ah_rest_client::herd::{HubFailure, StreamPacer};
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 
+/// The wire type of the usage records (`?kinds=`, HHP-M4).
+const USAGE_KIND: &str = "llm_usage";
+
 /// [`ah_tui::live_usage_feed::RemoteUsageSource`] over the hub's session
 /// event stream.
 pub struct HubUsageSource {
     client: RestClient,
+    /// Whether the account popup reads the daemon's relay: `Some(hub)` with
+    /// the relay's hub when it relays this launch's, `Some(None)` when the
+    /// daemon is asked but serves another hub, `None` for the hub only
+    /// (daemon_account_source.rs).
+    daemon_relay: Option<Option<String>>,
 }
 
 impl HubUsageSource {
     /// A source reading the hub `client` reaches, with its credential.
     pub fn new(client: RestClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            daemon_relay: None,
+        }
+    }
+
+    /// The same source, its account popup reading the daemon's relay of
+    /// `relay_hub` (RA-M3; `None`: the daemon relays no hub of this launch's,
+    /// so the popup reads the hub, paced).
+    pub fn with_daemon_relay(mut self, relay_hub: Option<String>) -> Self {
+        self.daemon_relay = Some(relay_hub);
+        self
     }
 }
 
@@ -102,13 +121,24 @@ impl FailureLog {
 ///   its capture session, or for a session it never serves), a backoff up
 ///   to 5 minutes.
 ///
-/// The hub replays the session's records on every connection, so a record
-/// counts as progress, and resets the backoff, only when its request id is
-/// new to this feed: a hub that serves a replay and drops the stream is
-/// retried with a growing wait. Every record is still passed on; the
+/// Each connection asks for usage events only (`kinds=llm_usage`) after the
+/// last event id the feed received (`from=`, RA-M3), so a hub that keeps the
+/// cursor replays nothing on a reconnect. A hub that predates either ignores
+/// it and replays the session: a record already received under the same
+/// event id and request id is then dropped here. The pair, not the id alone:
+/// an SSE client gives an event sent without an id the previous event's
+/// (https://html.spec.whatwg.org/multipage/server-sent-events.html#processField,
+/// "last event ID buffer"), and the hub's remote-proxy usage frames carry
+/// none, so the id alone would drop new records sent after an identified one.
+///
+/// Records without an id (the hub's remote-proxy usage stream sends none,
+/// and replays them; HHP-M4's caveat) are passed on every time, and the
 /// recorder's ledger de-duplicates them (LRC-AREQ1, "One feed in the
-/// recorder"). The request ids received are kept for the feed's life, one
-/// per request the session made.
+/// recorder"). A record counts as progress, and resets the backoff, only
+/// when its request id is new to this feed: a hub that serves a replay and
+/// drops the stream is retried with a growing wait. The request ids and
+/// event keys received are kept for the feed's life, one per request the
+/// session made.
 async fn feed_records<S, F, R>(
     client: RestClient,
     session_id: String,
@@ -123,6 +153,8 @@ async fn feed_records<S, F, R>(
     let mut pacer = StreamPacer::new();
     let mut failures = FailureLog::default();
     let mut received = std::collections::HashSet::<Vec<u8>>::new();
+    let mut identified = std::collections::HashSet::<(String, Vec<u8>)>::new();
+    let mut cursor: Option<String> = None;
     let first = pacer.first_wait(&mut rng);
     tracing::debug!(connect_in = ?first, "connecting to the hub usage stream");
     tokio::select! {
@@ -131,11 +163,35 @@ async fn feed_records<S, F, R>(
     }
     while !tx.is_closed() {
         let mut progressed = false;
-        let (accepted, refusal, failure) = match client.stream_session_events(&session_id).await {
+        let (accepted, refusal, failure) = match client
+            .stream_session_events_resuming(&session_id, cursor.as_deref(), &[USAGE_KIND])
+            .await
+        {
             Ok(mut events) => {
                 let failure = loop {
-                    match events.next().await {
-                        Some(Ok(SessionEvent::LlmUsage(record))) if from_remote_proxy(&record) => {
+                    let next = events.next().await;
+                    if let Some(Ok(ah_rest_client::sse::IdentifiedSessionEvent {
+                        id: Some(id),
+                        ..
+                    })) = &next
+                    {
+                        cursor = Some(id.clone());
+                    }
+                    match next.map(|item| item.map(|event| (event.id, event.event))) {
+                        Some(Ok((id, SessionEvent::LlmUsage(record))))
+                            if from_remote_proxy(&record) =>
+                        {
+                            // Already received under this id: an older
+                            // hub's replay of it.
+                            let replayed = match id {
+                                Some(id) if !record.request_id.is_empty() => {
+                                    !identified.insert((id, record.request_id.clone()))
+                                }
+                                _ => false,
+                            };
+                            if replayed {
+                                continue;
+                            }
                             // A record without a request id cannot be told
                             // from a replay, so it is not counted as progress.
                             if !record.request_id.is_empty()
@@ -251,10 +307,19 @@ impl ah_tui::live_usage_feed::RemoteUsageSource for HubUsageSource {
         &self,
         session_id: String,
     ) -> Option<std::sync::Arc<dyn ah_tui::view_model::account_popup::AccountSource>> {
-        Some(ah_tui::view_model::account_popup::RestAccountSource::new(
+        let hub = ah_tui::view_model::account_popup::RestAccountSource::new(
             self.client.clone(),
             session_id,
-        ))
+        );
+        match &self.daemon_relay {
+            None => Some(hub),
+            Some(relay_hub) => Some(super::daemon_account_source::DaemonAccountSource::spawn(
+                relay_hub.clone(),
+                super::daemon_account_source::connect_running_daemon,
+                Box::new(super::daemon_account_source::DefaultFeedPacing::default()),
+                hub,
+            )),
+        }
     }
 
     fn records(&self, session_id: String) -> BoxStream<'static, SessionLlmUsageEvent> {
@@ -634,5 +699,132 @@ mod tests {
             "each says when the feed retries:\n{log}"
         );
         assert_eq!(debug.len(), 3, "the repeated refusals, at debug:\n{log}");
+    }
+
+    /// A local hub whose session-event stream answers its `n`th request
+    /// (from 1) with `script(n, query)`, `query` the request's
+    /// `from`/`kinds` (`from=<id>`, `kinds=<kinds>`, `&`-joined, in that
+    /// order; empty without them); each request's query, in order.
+    async fn hub_reading_queries(
+        script: fn(usize, &str) -> Response,
+    ) -> (RestClient, Arc<Mutex<Vec<String>>>) {
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = queries.clone();
+        let app = Router::new().route(
+            "/api/v1/sessions/:id/events",
+            get(
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| {
+                    let query = [("from", q.get("from")), ("kinds", q.get("kinds"))]
+                        .into_iter()
+                        .filter_map(|(k, v)| v.map(|v| format!("{k}={v}")))
+                        .collect::<Vec<_>>()
+                        .join("&");
+                    let n = {
+                        let mut seen = seen.lock().expect("queries");
+                        seen.push(query.clone());
+                        seen.len()
+                    };
+                    async move { script(n, &query) }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let client =
+            RestClient::from_url(&format!("http://{addr}"), AuthConfig::default()).expect("client");
+        (client, queries)
+    }
+
+    /// One `session` frame: a remote-proxy usage record with request id
+    /// `request_id` (`None`: another kind of event), sent under SSE id `id`
+    /// (`None`: without one).
+    fn frame(id: Option<&str>, request_id: Option<&str>) -> String {
+        let event = match request_id {
+            Some(request_id) => SessionEvent::LlmUsage(SessionLlmUsageEvent {
+                request_id: request_id.as_bytes().to_vec(),
+                source: b"remote-proxy".to_vec(),
+                ..Default::default()
+            }),
+            None => SessionEvent::status(ah_rest_api_contract::SessionStatus::Running, 0),
+        };
+        let id = id.map(|id| format!("id: {id}\n")).unwrap_or_default();
+        format!(
+            "event: session\n{id}data: {}\n\n",
+            serde_json::to_string(&event).expect("encode")
+        )
+    }
+
+    fn stream(frames: Vec<String>) -> Response {
+        ([(CONTENT_TYPE, "text/event-stream")], frames.concat()).into_response()
+    }
+
+    fn request_ids(records: &[SessionLlmUsageEvent]) -> Vec<String> {
+        records
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.request_id).into_owned())
+            .collect()
+    }
+
+    /// RA-M3 (D3): the fallback stream asks for usage events only, after
+    /// the last event id it received; a hub that keeps the cursor serves
+    /// only what came after it, so the reconnect replays nothing.
+    #[tokio::test]
+    async fn a_usage_stream_reconnect_replays_nothing() {
+        fn script(_: usize, query: &str) -> Response {
+            match query {
+                "kinds=llm_usage" => stream(vec![
+                    frame(Some("4"), Some("req-1")),
+                    frame(Some("7"), Some("req-2")),
+                ]),
+                "from=7&kinds=llm_usage" => stream(vec![frame(Some("9"), Some("req-3"))]),
+                // Nothing after 9 yet.
+                _ => stream(vec![]),
+            }
+        }
+        let (client, queries) = hub_reading_queries(script).await;
+        // The first connection's spread, then a wait after each of three.
+        let (_, records) = run_feed(client, |waits| waits.len() >= 4).await;
+        assert_eq!(
+            *queries.lock().expect("queries"),
+            vec![
+                "kinds=llm_usage",
+                "from=7&kinds=llm_usage",
+                "from=9&kinds=llm_usage"
+            ],
+            "each reconnect resumes after the last id received, usage only"
+        );
+        assert_eq!(request_ids(&records), vec!["req-1", "req-2", "req-3"]);
+    }
+
+    /// RA-M3 (D3): a hub that predates the cursor and the filter replays the
+    /// whole session, every kind, on each connection; what was received
+    /// under the same event id is dropped, and a record sent without an id
+    /// after an identified event (which the SSE client gives that event's
+    /// id) is still passed on.
+    #[tokio::test]
+    async fn an_older_hubs_replay_is_dropped_on_its_event_ids() {
+        fn script(n: usize, _: &str) -> Response {
+            let mut frames = vec![
+                frame(Some("1"), None),
+                frame(Some("2"), Some("req-1")),
+                frame(None, Some("req-2")),
+            ];
+            if n >= 2 {
+                frames.push(frame(Some("3"), Some("req-3")));
+            }
+            stream(frames)
+        }
+        let (client, queries) = hub_reading_queries(script).await;
+        // The first connection's spread, then a wait after each of three.
+        let (_, records) = run_feed(client, |waits| waits.len() >= 4).await;
+        assert_eq!(queries.lock().expect("queries").len(), 3);
+        assert_eq!(
+            request_ids(&records),
+            vec!["req-1", "req-2", "req-3"],
+            "each record once: the replays dropped on their event ids"
+        );
     }
 }
