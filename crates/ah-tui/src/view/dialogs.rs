@@ -2013,6 +2013,18 @@ pub fn build_session_viewer_shortcuts(
         "Leader in the live recorder (then ? lists all)",
         "View",
     );
+    // The live recorder's switch to the AH TUI is the leader's `Tab`
+    // follower (leader `F4` too; `specs/ah-agent-record.md` §6.0.5
+    // LRK-AREQ2).
+    let leader = key_of(Op::AhLeader);
+    let switch_follower = key_of(Op::SwitchToAhTui);
+    if !leader.is_empty() && !switch_follower.is_empty() {
+        push(
+            format!("{leader} {switch_follower}"),
+            "Switch to the AH TUI in the live recorder",
+            "View",
+        );
+    }
 
     entries
 }

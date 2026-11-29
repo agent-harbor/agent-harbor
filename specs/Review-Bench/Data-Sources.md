@@ -59,7 +59,7 @@ considered and rejected for now ([Rejected for now](Rejected-For-Now.md)).
 ## The fleet transition
 
 Production decision records start soon after the fleet moves to Agent Harbor,
-when the `ai --ah-lite` launcher becomes the default
+when launching agents through `ah <agent>` becomes the fleet's default
 ([Current state](Current-State.md)). Measurement on a host is in one of three
 modes, set by `[review.bench] production = "off" | "record" | "check"`:
 
@@ -72,7 +72,7 @@ modes, set by `[review.bench] production = "off" | "record" | "check"`:
 Blinding, randomized presentation order and rotation act while the run
 happens, so they apply in both `record` and `check` modes. `check` adds the
 mechanical re-run and the later-outcome checks, which can also run afterwards.
-`record` is cheap and is enabled with the move to `ai --ah-lite`, so no
+`record` is cheap and is enabled with the move to `ah <agent>` launches, so no
 decision from then on is lost. Scores can be computed from `record` data
 alone, labelled `checks: none`, because the decisions are the adjudication. The
 checks can run later over recorded runs (`ah review bench check --since

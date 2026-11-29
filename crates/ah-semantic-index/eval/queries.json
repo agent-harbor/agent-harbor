@@ -1,0 +1,454 @@
+{
+  "queries": [
+    {
+      "id": "nl01",
+      "class": "natural_language",
+      "query": "where can I see which accounts are rate limited and when they come back",
+      "target": {
+        "path": "specs/Account-Limits-Dashboard.md",
+        "section": "AL-AREQ1: Every account's limit state and reset time in one view"
+      }
+    },
+    {
+      "id": "nl02",
+      "class": "natural_language",
+      "query": "how do I find out when an account's login is about to run out",
+      "target": {
+        "path": "specs/Account-Limits-Dashboard.md",
+        "section": "AL-AREQ2: Every account's credential expiry in the same view"
+      }
+    },
+    {
+      "id": "nl03",
+      "class": "natural_language",
+      "query": "what happens when I click a file name in a session transcript",
+      "target": {
+        "path": "specs/Clickable-Identifiers.md",
+        "section": "CLK-AREQ1: Clicking a file path opens that file"
+      }
+    },
+    {
+      "id": "nl04",
+      "class": "natural_language",
+      "query": "how does an installation decide how much to trust a given hub",
+      "target": {
+        "path": "specs/Hub-Trust.md",
+        "section": "HTRUST-AREQ1: Each hub has a configured trust level"
+      }
+    },
+    {
+      "id": "nl05",
+      "class": "natural_language",
+      "query": "how are stored secrets protected from other programs running as the same user",
+      "target": {
+        "path": "specs/Sensitive-Store-Key-Custody.md",
+        "section": "KC-AREQ1: Same-user malware cannot obtain a read key silently"
+      }
+    },
+    {
+      "id": "nl06",
+      "class": "natural_language",
+      "query": "when does screen recording start and who has to agree to it",
+      "target": {
+        "path": "specs/Screen-Activity-Archive.md",
+        "section": "SAA-AREQ1: Capture is off until its owner opts in, per trust mode"
+      }
+    },
+    {
+      "id": "nl07",
+      "class": "natural_language",
+      "query": "will the automatic picker ever choose a cloud machine image for me",
+      "target": {
+        "path": "specs/Cloud-VM-Adapters.md",
+        "section": "CVA-AREQ1: Automatic starting-point selection never picks a cloud VM image"
+      }
+    },
+    {
+      "id": "nl08",
+      "class": "natural_language",
+      "query": "what happens to a session started while the server is offline",
+      "target": {
+        "path": "specs/Auto-Daemonization.md",
+        "section": "AD-AREQ2: A session created while an upstream is unreachable is registered once it is back"
+      }
+    },
+    {
+      "id": "nl09",
+      "class": "natural_language",
+      "query": "which hub receives a session for my workspace",
+      "target": {
+        "path": "specs/Session-Routing.md",
+        "section": "SR-AREQ1: A session goes to the hub of the workspace it belongs to"
+      }
+    },
+    {
+      "id": "nl10",
+      "class": "natural_language",
+      "query": "how do we stop build artifact directories from filling the disk",
+      "target": {
+        "path": "specs/Cargo-Target-Lifetime.md",
+        "section": "CTL-AREQ1: The shared root is bounded"
+      }
+    },
+    {
+      "id": "nl11",
+      "class": "natural_language",
+      "query": "how do the maintainers find out quickly that a model provider changed its API",
+      "target": {
+        "path": "specs/Breakage-Ingestion-API.md",
+        "section": "BI-AREQ1: Maintainers learn of provider-side breakage fleet-wide and fast"
+      }
+    },
+    {
+      "id": "nl12",
+      "class": "natural_language",
+      "query": "how does a plugin get the user's configuration values",
+      "target": {
+        "path": "specs/Plugin-Framework.md",
+        "section": "PF-AREQ2: The host passes a plugin its settings"
+      }
+    },
+    {
+      "id": "nl13",
+      "class": "natural_language",
+      "query": "can I ask a running process what state it is in",
+      "target": {
+        "path": "specs/Fleet-Observability.md",
+        "section": "FOBS-AREQ2: A running process's state can be asked"
+      }
+    },
+    {
+      "id": "nl14",
+      "class": "natural_language",
+      "query": "how does the proxy's certificate get trusted on a Mac",
+      "target": {
+        "path": "specs/Remote-LLM-Proxy.md",
+        "section": "RLP-AREQ2: On macOS, installing Agent Harbor makes the proxy CA trusted"
+      }
+    },
+    {
+      "id": "nl15",
+      "class": "natural_language",
+      "query": "why is a button greyed out when no model traffic was seen",
+      "target": {
+        "path": "specs/LLM-Traffic-Sources.md",
+        "section": "LTS-AREQ2: No traffic: the button is gray, and a click explains why"
+      }
+    },
+    {
+      "id": "nl16",
+      "class": "natural_language",
+      "query": "does monitoring cope with a large number of simultaneous sessions",
+      "target": {
+        "path": "specs/Fleet-Monitoring.md",
+        "section": "FMON-AREQ2: Many sessions at once `[status:proposed]`"
+      }
+    },
+    {
+      "id": "nl17",
+      "class": "natural_language",
+      "query": "where may test fixtures write inside the sandbox",
+      "target": {
+        "path": "specs/Agent-Notification-Channel.md",
+        "section": "ANC-AREQ2: Sandboxed test fixtures write only where the sandbox already grants `[status:approved]`"
+      }
+    },
+    {
+      "id": "nl18",
+      "class": "natural_language",
+      "query": "how do we keep logged-in browser sessions warm across devices",
+      "target": {
+        "path": "specs/Credential-Automation.md",
+        "section": "CRED-AREQ2: Warm sessions via synced soft credentials"
+      }
+    },
+    {
+      "id": "nl19",
+      "class": "natural_language",
+      "query": "how does a continued manager conversation know where its older history is",
+      "target": {
+        "path": "specs/Manager-Agent.md",
+        "section": "FM-AREQ47: A continued conversation starts from the fresh journal and is told where its history is"
+      }
+    },
+    {
+      "id": "nl20",
+      "class": "natural_language",
+      "query": "how does the manager remember past decisions",
+      "target": {
+        "path": "specs/Manager-Agent.md",
+        "section": "Memory Layers"
+      }
+    },
+    {
+      "id": "nl21",
+      "class": "natural_language",
+      "query": "what does an agent do to save what it learned for later sessions",
+      "target": {
+        "path": "specs/Agent-Memory.md",
+        "section": "Writing Memory"
+      }
+    },
+    {
+      "id": "id01",
+      "class": "identifier",
+      "query": "AL-AREQ12",
+      "target": {
+        "path": "specs/Account-Limits-Dashboard.md",
+        "section": "AL-AREQ12: What each plan is worth, from the operator's own traffic"
+      }
+    },
+    {
+      "id": "id02",
+      "class": "identifier",
+      "query": "CLK-AREQ5",
+      "target": {
+        "path": "specs/Clickable-Identifiers.md",
+        "section": "CLK-AREQ5: Matching is by an identifier registry with constant-time lookup"
+      }
+    },
+    {
+      "id": "id03",
+      "class": "identifier",
+      "query": "HTRUST-AREQ2",
+      "target": {
+        "path": "specs/Hub-Trust.md",
+        "section": "HTRUST-AREQ2: For an untrusted hub, the local daemon verifies TEE attestations and authorizes the hub"
+      }
+    },
+    {
+      "id": "id04",
+      "class": "identifier",
+      "query": "KC-AREQ2",
+      "target": {
+        "path": "specs/Sensitive-Store-Key-Custody.md",
+        "section": "KC-AREQ2: Writing never needs the read key"
+      }
+    },
+    {
+      "id": "id05",
+      "class": "identifier",
+      "query": "DBISO-AREQ9",
+      "target": {
+        "path": "specs/Local-State-Isolation.md",
+        "section": "DBISO-AREQ9: A migration that reached `dev` is never rewritten"
+      }
+    },
+    {
+      "id": "id06",
+      "class": "identifier",
+      "query": "WTA-AREQ10",
+      "target": {
+        "path": "specs/WebUI-Testing-Architecture.md",
+        "section": "WTA-AREQ10: A ViewModel gets its services by injection, and only Storybook's setup and stand-in services are Storybook-specific"
+      }
+    },
+    {
+      "id": "id07",
+      "class": "identifier",
+      "query": "LRC-AREQ6",
+      "target": {
+        "path": "specs/LLM-Request-Capture.md",
+        "section": "LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`"
+      }
+    },
+    {
+      "id": "id08",
+      "class": "identifier",
+      "query": "SR-AREQ2",
+      "target": {
+        "path": "specs/Session-Routing.md",
+        "section": "SR-AREQ2: With several hubs, a small routing agent can select the hub"
+      }
+    },
+    {
+      "id": "id09",
+      "class": "identifier",
+      "query": "CTL-AREQ2",
+      "target": {
+        "path": "specs/Cargo-Target-Lifetime.md",
+        "section": "CTL-AREQ2: One directory shared across revisions is bounded"
+      }
+    },
+    {
+      "id": "id10",
+      "class": "identifier",
+      "query": "LU-AREQ2",
+      "target": {
+        "path": "specs/Live-Upgrades.md",
+        "section": "LU-AREQ2: Viewer restarts never disrupt a session"
+      }
+    },
+    {
+      "id": "id11",
+      "class": "identifier",
+      "query": "INT-AREQ1",
+      "target": {
+        "path": "specs/Intents.md",
+        "section": "INT-AREQ1: Every intent carries its origin, and the layer decides by origin"
+      }
+    },
+    {
+      "id": "id12",
+      "class": "identifier",
+      "query": "ASTR-AREQ1",
+      "target": {
+        "path": "specs/Remote-LLM-Proxy-Account-Selection.md",
+        "section": "ASTR-AREQ1: An automatic choice names its strategy, and `balanced` is the default"
+      }
+    },
+    {
+      "id": "id13",
+      "class": "identifier",
+      "query": "SITE-AREQ1",
+      "target": {
+        "path": "specs/Extensions.md",
+        "section": "SITE-AREQ1: Site knowledge is packaged as a site pack, one format for every source `[status:approved]`"
+      }
+    },
+    {
+      "id": "id14",
+      "class": "identifier",
+      "query": "BI-AREQ2",
+      "target": {
+        "path": "specs/Breakage-Ingestion-API.md",
+        "section": "BI-AREQ2: No payload, secret or personal data ever leaves the installation (non-negotiable constraint)"
+      }
+    },
+    {
+      "id": "id15",
+      "class": "identifier",
+      "query": "FM-AREQ22",
+      "target": {
+        "path": "specs/Manager-Agent.md",
+        "section": "FM-AREQ22: Unified three-part Manager context (Workspace Index, Manager Behavior Files, Manager Journal)"
+      }
+    },
+    {
+      "id": "id16",
+      "class": "identifier",
+      "query": "FM-AREQ43",
+      "target": {
+        "path": "specs/Manager-Agent.md",
+        "section": "FM-AREQ43: Who works on each AREQ is computed, and the Manager fills the gaps in its journal"
+      }
+    },
+    {
+      "id": "ph01",
+      "class": "exact_phrase",
+      "query": "brand cyan on navy",
+      "target": {
+        "path": "specs/Brand-Style-Guide.md",
+        "section": "BSG-AREQ1: The app icon is brand cyan on navy"
+      }
+    },
+    {
+      "id": "ph02",
+      "class": "exact_phrase",
+      "query": "legible at Dock size",
+      "target": {
+        "path": "specs/Brand-Style-Guide.md",
+        "section": "BSG-AREQ2: The app icon is legible at Dock size"
+      }
+    },
+    {
+      "id": "ph03",
+      "class": "exact_phrase",
+      "query": "Monitoring is never covert",
+      "target": {
+        "path": "specs/Screen-Activity-Archive.md",
+        "section": "SAA-AREQ2: Monitoring is never covert"
+      }
+    },
+    {
+      "id": "ph04",
+      "class": "exact_phrase",
+      "query": "long-lived secret lives only in the vault",
+      "target": {
+        "path": "specs/Cloud-VM-AWS-Account-Contract.md",
+        "section": "AWC-AREQ2: Launching needs no human login, and the long-lived secret lives only in the vault"
+      }
+    },
+    {
+      "id": "ph05",
+      "class": "exact_phrase",
+      "query": "Power-user posture",
+      "target": {
+        "path": "specs/Activity-View-Fidelity.md",
+        "section": "AFID-AREQ2: Power-user posture: more detail, never less `[status:proposed]`"
+      }
+    },
+    {
+      "id": "ph06",
+      "class": "exact_phrase",
+      "query": "Trigger words force a mode",
+      "target": {
+        "path": "specs/External-Conversation-Routing.md",
+        "section": "CKR-AREQ2: Trigger words force a mode"
+      }
+    },
+    {
+      "id": "ph07",
+      "class": "exact_phrase",
+      "query": "Nothing is lost",
+      "target": {
+        "path": "specs/Activity-Feed-Presentation.md",
+        "section": "AFP-AREQ1: Nothing is lost: everything collapsed or hidden can be expanded"
+      }
+    },
+    {
+      "id": "ph08",
+      "class": "exact_phrase",
+      "query": "Minimal survivors",
+      "target": {
+        "path": "specs/Live-Upgrades.md",
+        "section": "LU-AREQ1: Minimal survivors"
+      }
+    },
+    {
+      "id": "ph09",
+      "class": "exact_phrase",
+      "query": "Every window of a packaged app works",
+      "target": {
+        "path": "specs/Agent-Harbor-GUI.md",
+        "section": "DAPP-AREQ1: Every window of a packaged app works"
+      }
+    },
+    {
+      "id": "ph10",
+      "class": "exact_phrase",
+      "query": "regional sites come from the marketplace",
+      "target": {
+        "path": "specs/Extensions.md",
+        "section": "SITE-AREQ2: Global sites ship bundled, regional sites come from the marketplace, agent-written packs can be promoted `[status:approved]`"
+      }
+    },
+    {
+      "id": "ph11",
+      "class": "exact_phrase",
+      "query": "Four GUI styles",
+      "target": {
+        "path": "specs/Executive-Turn-Summary.md",
+        "section": "ETS-AREQ1: Four GUI styles"
+      }
+    },
+    {
+      "id": "ph12",
+      "class": "exact_phrase",
+      "query": "branded loading state",
+      "target": {
+        "path": "specs/Agent-Harbor-GUI.md",
+        "section": "DAPP-AREQ2: The window shows a branded loading state at once"
+      }
+    },
+    {
+      "id": "ph13",
+      "class": "exact_phrase",
+      "query": "Unspent limits are counted",
+      "target": {
+        "path": "specs/Loss-Metrics.md",
+        "section": "LOSS-AREQ1: Unspent limits are counted `[status:proposed]`"
+      }
+    }
+  ]
+}
