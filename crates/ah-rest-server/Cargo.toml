@@ -191,6 +191,13 @@ ah-session-subset = { workspace = true }
 # VAM-M1: the VCS activity metrics consumer of the repository state fetcher
 # (`vcs_activity_consumer`).
 ah-vcs-activity = { workspace = true }
+# The stored session reports' outcomes are held in memory and kept current
+# by a watcher on their directory (`report_outcomes`, Hub Hot-Path
+# Performance L5): inotify on Linux, FSEvents on macOS (not kqueue: see
+# ah-identity-provider's note on `macos_fsevent`).
+notify = { version = "8", default-features = false, features = [
+  "macos_fsevent",
+] }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }

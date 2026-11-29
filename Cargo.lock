@@ -4450,6 +4450,7 @@ dependencies = [
  "mime_guess",
  "mock-agent",
  "mockall 0.13.1",
+ "notify",
  "p256",
  "pem",
  "piper",
