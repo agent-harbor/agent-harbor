@@ -61,7 +61,7 @@
 
 *** Deliverables
     - [x] Question 2 §§ 9.2-9.3 (the onset rule for leader triggers only; household enrollment, D5), applied 2026-11-27
-    - [ ] Question 2 § 9.1 (always-on input is ambient), after D4 is decided in question 3
+    - [ ] Question 2 § 9.1 (always-on input is ambient), now that D4 is decided (approved 2026-11-29 by Zahary Karadjov; Voice-Apps.md § The desktop's always-on Manager wake). The Voice-Activation.md and VUC-W1 text went to VUC, their owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § A-B); VUC applies it
 
 *** Verification
     - test_name: just lint-specs
@@ -173,7 +173,7 @@
 
 *** Deliverables
     - [x] The design of voice-apps question 3 § 4.2 (D18, with echo cancellation on the endpoint) and the D10 levels, applied 2026-11-28 after the operator's question 5 answers
-    - [ ] The child-session exception (D19) and the D4 text, once decided
+    - [ ] The child-session exception (D19) and the D4 text, both decided 2026-11-29 (Voice-Apps.md holds the approved text); the Voice-Channel.md wording went to VUC, its owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § C); VUC applies it
 
 *** Verification
     - test_name: just lint-specs
@@ -193,6 +193,7 @@
     - [ ] On the fleet's rpi2 (the OSMC Pi's hardware), each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time, for the living-room endpoint (voice-apps question 4, D24)
       2026-11-29, cost only, on the OSMC Pi itself with Kodi idle (operator's approval, question 7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; Silero VAD needs 33 %. So C1 does not fit a Pi 2. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (question 8). The video-decoding condition is not measured yet. The fleet's rpi2 turned out to be a production edge appliance (the fleet's Alertmanager and probes, infra docs/dossiers/rpi2.md), so cost runs go on the OSMC Pi with the operator's approval instead.
     - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on m1-mini (measurement only, no builds there) and on the fleet's rpi2
+      2026-11-29, C1–C3 measured (results/va-p1-2026-11-29.md, provisional until the forced alignment): none viable yet. C1 hears 1 of 76; C2 (Parakeet) 0.84 clean, 0.16 at 5 dB, no false accepts or alarms, 6.4 % of an m4 core; C3 (whisper small) 0.67 clean, 160 % of a core on the CPU. C1 failing triggers C5 (openWakeWord trained on Piper bg_BG-dimitar), as pre-registered. C4 and latency wait for the gpu2 lock.
     - [ ] An echo-cancellation check on the toy room's phone (the Pixel), required for a call endpoint (D18, operator 2026-11-29): a fixture played by the phone's own speaker while its echo-cancelled capture records, the residual level reported; a watched session with the phone, on his word
 
 *** Verification
