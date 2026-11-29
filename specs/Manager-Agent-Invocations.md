@@ -151,8 +151,8 @@ system fills with the situation's context. Conventions:
   with its spec quotes and the sources it read; reframe it as a feedback request carrying
   only the specs' gaps, each option's implications, links and citations; or pass it on to
   the operator as the sub-agent's own, with an optional note. It researches online when
-  the answer turns on facts outside the workspace, and logs the action in
-  `.ah/manager-journal/`.
+  the answer turns on facts outside the workspace. It may record the action in
+  `.ah/manager-journal/`, as the journal's guidelines say.
 - **Context sufficiency.** Answering needs the question + options + the in-prefix Workspace
   Index and Manager Journal + the goals/bias/operator-bandwidth signals + any prior
   recommendation — all present or injected. If it must research and none exists, the prompt

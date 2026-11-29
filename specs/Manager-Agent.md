@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-26
 ---
 
-<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing schoold aksing -->
+<!-- cspell:ignore jornal makese overriden principes reivewed shoudl usuing aksing -->
 
 # Manager Agent
 
@@ -1268,8 +1268,8 @@ takes one action:
 The operator's words (2026-11-27): "When you encounter a question in a session that you
 manage, you should act as the agent harbor manager - fork yourself to try to read relevant
 specs and try to answer the question yourself or potential reframe the question only in
-terms of the gaps in the specs and usuing the spec vocabulary. Both old schoold managers and
-the agent harbor manager should do online research as well." "The automatic answering and
+terms of the gaps in the specs and usuing the spec vocabulary." The Manager also researches
+online (operator, 2026-11-27). "The automatic answering and
 reframing happens when the auto answer modes are enabled. The auto-drafting mode is a
 different thing that's relevant when auto-answer is not enabled. I think in auto-drafting
 mode, the manager comes up with a proposal instead of automatic answer while re-framing is
@@ -3350,10 +3350,9 @@ terminal".
 **The audit.** Each action is recorded on the item as `managerDisposition` (`answered`,
 `reframed`, `passed_on`, `proposed`, with the time, the fork's session id, a one-line
 reason, the spec references, the sources and, for `reframed`, the reframed request's id;
-[REST-Service/API.md → Inbox](REST-Service/API.md#inbox)), in the milestone file's
-`* Feedback Log` ([Agent-Feedback.md → Persistence and audit](Agent-Feedback.md#persistence-and-audit)),
-and in one Manager Journal entry (FM-AREQ26). Progress and stalls stay with
-`ah agent monitor`.
+[REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The Manager may also record it in
+the journal, as the journal's guidelines say; the flow requires no entry. Progress and stalls
+stay with `ah agent monitor`.
 
 ### Autonomy bias
 

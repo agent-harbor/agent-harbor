@@ -34,10 +34,10 @@ Procedure:
    session is live or has gone dormant (in which case it is resumed). This continuation keeps
    the session from waiting on the user — it is recorded as a Manager continuation. A
    reframed question is created with the feedback tool; the server links it to this question.
-5. Write a short (2–6 line) pointer-rich Org-mode entry to
-   `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` citing the session ID,
-   the spec/file paths and URLs relied on in `:REFS:`, and what you did: answered, reframed or
-   passed on (`FM-AREQ26`).
+5. If the journal's guidelines call for an entry, write a short (2–6 line) pointer-rich
+   Org-mode entry to `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` citing
+   the session ID, the spec/file paths and URLs relied on in `:REFS:`, and what you did:
+   answered, reframed or passed on (`FM-AREQ26`).
 
 Pick the answer that best advances the goals while honoring any choice the user has already
 expressed in preferences or the instructions inbox.
