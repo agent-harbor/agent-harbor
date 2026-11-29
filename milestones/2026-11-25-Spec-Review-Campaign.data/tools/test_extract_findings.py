@@ -164,6 +164,20 @@ class Parse(unittest.TestCase):
                          [(1, "HIGH", ["xero.md"]), (2, "HIGH", ["bank.md"])])
         self.assertIn("Access is workspace-wide", table[0]["title"])
 
+    def test_lettered_bold_items_and_severity_on_the_line_after_the_heading(self):
+        text = ("## **Prioritized findings**\n\n### **HIGH**\n\n"
+                "**H1 /** `specs/Glossary.md` **\u00a7 Tenancy** \u2014 **Conflicting identifier**\n\n**Precise problem:** x\n\n"
+                "### **MEDIUM**\n\n**M2 /** `specs/B.md` **\u2014 Second**\n\n## **Review conclusions**\n\nignored\n")
+        got = ef.parse_answer(text)
+        self.assertEqual([(f["n"], f["severity"], f["docs"]) for f in got],
+                         [(1, "HIGH", ["specs/Glossary.md"]), (2, "MEDIUM", ["specs/B.md"])])
+        second = ef.parse_answer("# **Prioritized findings**\n\n## **1. Conflicting closure protocols**\n\n"
+                                 "HIGH `a/implementation.md` / `review.md`\n\n**Problem**\nTwo commands.\n\n"
+                                 "## **2. Fixed iteration is ambiguous**\n\nMEDIUM `b.md`\n\nBody.\n")
+        self.assertEqual([(f["n"], f["severity"], f["docs"]) for f in second],
+                         [(1, "HIGH", ["a/implementation.md", "review.md"]), (2, "MEDIUM", ["b.md"])])
+        self.assertEqual(second[0]["title"], "Conflicting closure protocols")
+
     def test_empty_answer_has_no_findings(self):
         self.assertEqual(ef.parse_answer(""), [])
 

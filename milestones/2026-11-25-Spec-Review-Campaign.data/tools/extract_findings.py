@@ -45,6 +45,9 @@ _FINDING_KW = re.compile(r"^FINDING\s+(\d+)\s*[\u00b7\u2014\u2013:-]\s*(CRITICAL
 _H2_SEV = re.compile(r"^#{2,3}\s+\**(\d+)\.\s+(CRITICAL|HIGH|MEDIUM|LOW)\b\s*[\u2014\u2013:-]\s*(.*?)\**\s*$", re.I)
 _H_DOTTED = re.compile(r"^#{2,4}\s+\**\d+\.(\d+)\s+(.*?)\**\s*$")
 _ROW = re.compile(r"^\|\s*\**(\d+)\**\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|")
+_LETTER_ITEM = re.compile(r"^\*\*[A-Z](\d+)\s*/\*\*\s*(.*)$")  # `**H1 /** `doc` ...` under a severity header
+_H_PLAIN = re.compile(r"^#{2,3}\s+\**(\d+)\.\s+(.*?)\**\s*$")  # severity may follow on the next line
+_SEV_LINE = re.compile(r"^(CRITICAL|HIGH|MEDIUM|LOW)\b", re.I)
 _FINDINGS_HEAD = re.compile(r"prioritized findings|^#{1,3}\s+\**\d*\.?\s*findings\b", re.I)
 _SECTION_END = re.compile(r"^#{1,2}\s+\**(?:\d+\.\s+)?(external dependencies|review conclusions|final disposition|open questions|scope)", re.I)
 _LABEL = re.compile(r"^\*\*([^*]+?):\*\*\s*(.*)$")
@@ -76,6 +79,14 @@ def parse_answer(text: str) -> list[dict]:
         if h is None and in_findings and section_sev and (row := _ROW.match(line)):
             title = re.sub(r"\*+", "", row.group(3)).strip()
             h = re.match(r"^(\d+)\s*(.*)$", f"{row.group(1)} {section_sev} / {row.group(2)} / {title}")
+        if h is None and section_sev and (li := _LETTER_ITEM.match(line)):
+            h = re.match(r"^(\d+)\s*(.*)$", f"{li.group(1)} {section_sev} / {li.group(2)}")
+        if h is None and in_findings and (hp := _H_PLAIN.match(line)) and not _FINDINGS_HEAD.search(line):
+            h = re.match(r"^(\d+)\s*(.*)$", f"{hp.group(1)} UNKNOWN / {hp.group(2)}")
+        if h is None and cur is not None and cur["severity"] == "UNKNOWN" and not cur["fields"] and (sl := _SEV_LINE.match(line.strip())):
+            cur["severity"] = sl.group(1).upper()
+            cur["docs"] = re.findall(r"`([^`]+\.[A-Za-z0-9]+)`", line)
+            continue
         if h is None and (idm := _ID_HEADING.match(line)):
             rest = idm.group(2).replace("**", "").strip()
             has_sev = re.match(r"(CRITICAL|HIGH|MEDIUM|LOW)\b", rest.upper())
