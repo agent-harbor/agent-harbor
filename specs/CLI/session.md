@@ -2444,7 +2444,7 @@ by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
 and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
-☐ `--seed-from` starts the new session with the named session's history up to its
+✓ `--seed-from` starts the new session with the named session's history up to its
 latest completed turn, with the new session's own role, working directory and
 task; the named session is not changed. The history is the parent's recording,
 imported into the agent `--agent` names, which may differ from the parent's,
@@ -2453,8 +2453,8 @@ or reconstruction fork. A recording with no completed turn, and a launch with no
 task (`PROMPT` or `--prompt-file`), are refused; a lossy import prints a
 `note: seeded from …` line to stderr and `--json` reports the import's coverage;
 the new session's record names the parent as `forkedFrom`. Approved 2026-11-29 by
-the operator (relayed by fm-mgr; FM2 Spec Changes record 10); not built yet (FM2
-slice S3). See
+the operator (relayed by fm-mgr; FM2 Spec Changes record 10); built in FM2 slice
+S3 (2026-11-29). See
 [Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:

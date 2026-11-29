@@ -1105,6 +1105,7 @@ impl CommonAgentFlags {
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
             resume_session_file: self.resume_session_file,
+            seed_dir: None,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,

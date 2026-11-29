@@ -166,7 +166,7 @@ evaluation in [Manager Agent → How a Manager Session Is Made](Manager-Agent.md
 
 ### Seeding a session
 
-☐ `ah session new --seed-from <SESSION_ID>`
+✓ `ah session new --seed-from <SESSION_ID>`
 ([CLI → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions))
 starts an ordinary, long-lived session whose history is the named session's
 recording (its AHR) up to its latest completed turn, imported into the seeded
@@ -187,8 +187,9 @@ manager started this way from a domain oracle begins informed.
 The mechanism above and the rules below were approved 2026-11-29 by the operator
 (relayed by fm-mgr; FM2 Spec Changes records 6 to 9), replacing a fork "made by
 the process or reconstruction mechanism above", which cannot give a long-lived
-session with a working directory of its own for every agent. They are not built
-yet (FM2 slice S3).
+session with a working directory of its own for every agent. They are built
+(FM2 slice S3, 2026-11-29; `crates/ah-cli/src/session_seed.rs`), except the
+parts marked ☐ below.
 
 **Another agent, and the context policy.** `--agent` may name an agent other than
 the parent's. Every seed, same agent or not, runs the import preflight under the
@@ -200,8 +201,8 @@ goose or opencode from a session of the same agent is exempt from the refusal of
 `structured_context` import while the target's context limit is undeclared; a
 seed into them from another agent is still refused, and so is a lossy
 `structured_context` result. That the exemption covers only the context-limit refusal, not the refusal of a
-lossy `structured_context` result, is this text's reading of the ruling, pending
-fm-mgr's confirmation. Today a session can therefore be seeded into Claude
+lossy `structured_context` result, is this text's reading of the ruling, confirmed
+2026-11-29 by the operator (relayed by fm-mgr). Today a session can therefore be seeded into Claude
 Code, Codex and Grok Build from any agent, and into Gemini CLI, Qwen Code, goose
 and opencode from a session of the same agent.
 
@@ -230,6 +231,33 @@ step of the durable `SessionContinuationOperation`
 ([Agent Session Supervision §7.6](Agent-Session-Supervision.md#76-fork-with-any-supported-agentmodel));
 Agent Session Supervision M8's `/branch` target-profile extension replaces this
 path.
+
+☐ Not built or not tested yet (FM2 slice S3, 2026-11-29): the
+`disjoint-repository-llm-policy` refusal of a seed is not tested (the seeded row
+starts with the parent's persisted account affinity, and the launch re-binds it
+within its own repository policy as a continuation's launch does, but no test
+seeds into a repository whose policy is disjoint from the parent's); a parent on
+another server does not hand over its history exposure (the first pending block
+below); and a seeded launch with a server target (`--server`, `--api-base-url`)
+or `--acp` is refused, because the seed is written and carried only by a launch
+on this machine.
+
+**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
+17 proposes this reading of "It inherits the parent's repository history"; it is
+built, and an operator ruling replaces it. A parent that is a session of this
+machine's daemon hands over its whole persisted account affinity, history
+exposure included. A parent on another server hands over only what its session
+view carries, `accountAffinity` (its account and its permitted accounts), so the
+seeded session inherits that account when permitted but not the parent's
+history-exposed repositories. Why: the session view has no field for them, and
+adding one changes the REST contract, which this slice does not.
+
+**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record
+18 proposes where `--json` reports the import's coverage; it is built, and an
+operator ruling replaces it. The launch prints one JSON object on its own stdout
+line, `{"seededFrom": <the import record>, "coverage": <the import's coverage>}`,
+after the preflight and before any other output of the launch, so a
+`--detach --json` caller reads that line before the detach object.
 
 ## What a Persistent Agent May Assert
 

@@ -177,6 +177,7 @@ pub mod session_report;
 pub mod session_resume_archived;
 pub mod session_run;
 pub mod session_search_cmd;
+pub mod session_seed;
 pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
