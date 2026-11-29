@@ -997,6 +997,66 @@ let
     overrides = cuda13StackOverrides;
   };
 
+  # The NVIDIA management library for vLLM and SGLang, sourced by their
+  # launchers. Both detect the GPU through pynvml (nvidia-ml-py), which loads
+  # `libnvidia-ml.so.1` by bare name with ctypes
+  # (https://github.com/NVIDIA/nvidia-ml-py, pynvml.py, _LoadNvmlLibrary), so
+  # a RUNPATH cannot reach it, and NixOS keeps it in /run/opengl-driver/lib,
+  # outside the default search path. Without it vLLM fails at start with
+  # "Failed to infer device type" (IN11's window on gpu-server-001,
+  # 2026-11-29). The first driver directory that holds the library gets it
+  # linked into a private directory, and only that directory goes first on
+  # LD_LIBRARY_PATH: putting a whole driver directory there would let a
+  # host's /usr/lib/x86_64-linux-gnu (its libc, libstdc++) override the
+  # store's libraries. AH_DRIVER_LIB_DIRS replaces the searched directories,
+  # for tests. No library found leaves the environment as it was.
+  driverNvml = pkgs.writeText "ah-driver-nvml.sh" ''
+    for ah_d in ''${AH_DRIVER_LIB_DIRS:-${lib.concatStringsSep " " driverLibDirs}}; do
+      if [ -e "$ah_d/libnvidia-ml.so.1" ]; then
+        ah_links=''${TMPDIR:-/tmp}/ah-driver-nvml
+        ${pkgs.coreutils}/bin/mkdir -p "$ah_links"
+        ${pkgs.coreutils}/bin/ln -sfn "$ah_d/libnvidia-ml.so.1" "$ah_links/libnvidia-ml.so.1"
+        export LD_LIBRARY_PATH="$ah_links''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        break
+      fi
+    done
+    unset ah_d ah_links
+  '';
+
+  # The check for driverNvml: with a fake driver directory holding a real
+  # shared object named libnvidia-ml.so.1, ctypes loads it by bare name after
+  # the snippet and not before; the library's other neighbours are not put on
+  # the path; and with no driver directory the environment is unchanged.
+  driver-nvml-check =
+    pkgs.runCommand "inference-node-driver-nvml-check"
+      {
+        nativeBuildInputs = [
+          pkgs.stdenv.cc
+          python
+        ];
+      }
+      ''
+        drv=$TMPDIR/fake-driver
+        mkdir -p $drv
+        echo 'int nvmlInit_v2(void) { return 0; }' > nvml.c
+        cc -shared -fPIC -o $drv/libnvidia-ml.so.1 nvml.c
+        cp $drv/libnvidia-ml.so.1 $drv/libneighbour.so.1
+        load='import ctypes, sys; ctypes.CDLL(sys.argv[1])'
+
+        if env -i TMPDIR=$TMPDIR python -c "$load" libnvidia-ml.so.1 2>/dev/null; then
+          echo "the fake libnvidia-ml.so.1 loads without the snippet: the check proves nothing" >&2; exit 1
+        fi
+        env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS="/nonexistent $drv" PATH=${python}/bin \
+          ${pkgs.runtimeShell} -c ". ${driverNvml}; python -c '$load' libnvidia-ml.so.1"
+        if env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS="$drv" PATH=${python}/bin \
+          ${pkgs.runtimeShell} -c ". ${driverNvml}; python -c '$load' libneighbour.so.1" 2>/dev/null; then
+          echo "the driver directory's other libraries are on the search path" >&2; exit 1
+        fi
+        out_env=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS=/nonexistent ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${LD_LIBRARY_PATH-unset}]\"")
+        [ "$out_env" = "[unset]" ] || { echo "no driver, yet LD_LIBRARY_PATH is $out_env" >&2; exit 1; }
+        echo ok > $out
+      '';
+
   # vLLM's own CLI (`vllm serve …`, the launch plan in
   # crates/ah-inference-node/src/engines.rs), as the node's `vllm` program.
   ah-vllm = pkgs.runCommand "ah-vllm-${vllm-env.pythonSet.vllm.version}" { } ''
@@ -1004,6 +1064,7 @@ let
     cat > $out/bin/ah-vllm <<EOF
     #!${pkgs.runtimeShell}
     set -eu
+    . ${driverNvml}
     exec ${vllm-env}/bin/vllm "\$@"
     EOF
     chmod +x $out/bin/ah-vllm
@@ -1016,6 +1077,7 @@ let
     cat > $out/bin/ah-sglang <<EOF
     #!${pkgs.runtimeShell}
     set -eu
+    . ${driverNvml}
     exec ${sglang-env}/bin/python -m sglang.launch_server "\$@"
     EOF
     chmod +x $out/bin/ah-sglang
@@ -1025,6 +1087,7 @@ in
   inherit
     ah-sglang
     ah-vllm
+    driver-nvml-check
     vllm-env
     sglang-env
     voice-engines-check

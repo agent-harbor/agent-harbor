@@ -495,5 +495,6 @@ in
     ah-vllm
     sglang-env
     ah-sglang
+    driver-nvml-check
     ;
 }
