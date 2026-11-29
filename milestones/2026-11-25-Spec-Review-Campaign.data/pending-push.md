@@ -20,6 +20,6 @@ row. The audit of these commits for gap records is `~/spec-review-run/reports/ga
 | y4ah8   | nixos-ci-bare-002 | `~/spec-review-filing/y4ah8/work/agent-harbor` (branch `agents`) | 4               | e19cdd613, 47e6a4a42, 2dc64359b, 4f60eb59e                                  |
 | y4ap9   | nixos-ci-bare-001 | `~/spec-review-filing/y4ap9/work/platform` (branch `agents`)     | 7               | c53f461, a2d155c, 522532c, 468ae52, d2b082b, c0c04c7, c60da20               |
 
-Open: the report of y4ah8 says "all five commits" are pending but lists four; check the clone. Still
-running under the hold: z4ah11 (agent-harbor batch); add its clone here when it reports. Earlier sessions (before the hold) landed their agent-harbor and platform commits
+Open: the report of y4ah8 says "all five commits" are pending but lists four; check the clone. No campaign session is running
+under the hold now. Earlier sessions (before the hold) landed their agent-harbor and platform commits
 directly.
