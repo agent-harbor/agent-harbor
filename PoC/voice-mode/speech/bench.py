@@ -50,6 +50,9 @@ from urllib.parse import urlparse
 import httpx
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "keys"))
+from inference_node_key import auth_headers  # noqa: E402
+
 CACHE = Path(os.environ.get("SPEECH_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/speech"))
 
 STT_CASES = [
@@ -217,6 +220,9 @@ def main():
                 print(f"\n## {b['name']}: SKIPPED ({key_env} is not set)")
                 continue
             headers["Authorization"] = f"Bearer {key}"
+        else:
+            # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+            headers = auth_headers(b.get("stt_url") or b["tts_url"])
         print(f"\n## {b['name']}  STT {b.get('stt_url')} ({b['stt_model']})  TTS {b.get('tts_url')} "
               f"({b['tts_model']}, {b['voice']})")
         rtt = tcp_rtt(b.get("stt_url") or b["tts_url"])
