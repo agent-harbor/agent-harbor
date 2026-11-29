@@ -211,15 +211,13 @@ impl<'a, I: SemanticIndex> IndexRetriever<'a, I> {
     ///
     /// # Errors
     ///
-    /// `mode` is not [`SearchMode::Keyword`]: the index has no embedding
-    /// provider attached outside tests until SIE3, so its other modes fall
-    /// back to keyword search, and a report that said "hybrid" would be a
-    /// keyword report (SI-AREQ1: never silently drop to keywords).
+    /// `mode` ranks by vectors and `index` has no embedding provider: its
+    /// queries would rank by keywords, and a report that said "hybrid" would
+    /// be a keyword report (SI-AREQ1: never silently drop to keywords).
     pub fn new(index: &'a I, mode: SearchMode) -> Result<Self> {
-        if mode != SearchMode::Keyword {
+        if mode != SearchMode::Keyword && !index.has_embedding_provider() {
             return Err(SemanticIndexError::Other(format!(
-                "{mode:?} evaluation needs an embedding provider attached to the index (SIE3); \
-                 only keyword mode can be evaluated"
+                "{mode:?} evaluation needs an embedding provider attached to the index"
             )));
         }
         Ok(Self { index, mode })
@@ -233,8 +231,17 @@ impl<I: SemanticIndex> Retriever for IndexRetriever<'_, I> {
             mode: self.mode,
             ..Default::default()
         };
+        let report = self.index.query_with_report(query, &options).await?;
+        // A query that fell back to keywords is not a measurement of the mode
+        // asked for: the whole evaluation fails rather than score it.
+        if let Some(reason) = report.keyword_only {
+            return Err(SemanticIndexError::Other(format!(
+                "{:?} evaluation of {query:?}: {reason}",
+                self.mode
+            )));
+        }
         let mut hits: Vec<Hit> = Vec::new();
-        for result in self.index.query(query, &options).await? {
+        for result in report.results {
             let hit = Hit {
                 path: result.document.source_path,
                 heading_path: Some(result.section.map(|s| s.heading_path).unwrap_or_default()),
@@ -353,9 +360,40 @@ pub fn load_corpus(root: &Path) -> Vec<ScannedDocument> {
 ///
 /// The database cannot be created or written.
 pub async fn index_corpus(root: &Path, db_path: &Path) -> Result<SqliteSemanticIndex> {
-    let index = SqliteSemanticIndex::open(db_path).await?;
+    index_corpus_with(root, db_path, None).await
+}
+
+/// [`index_corpus`] with `provider` attached, so every chunk gets a vector.
+///
+/// # Errors
+///
+/// The database cannot be created or written, or a chunk could not be
+/// embedded (an evaluation over a partly embedded corpus would not measure
+/// the model).
+pub async fn index_corpus_with(
+    root: &Path,
+    db_path: &Path,
+    provider: Option<Box<dyn crate::EmbeddingProvider>>,
+) -> Result<SqliteSemanticIndex> {
+    let mut index = SqliteSemanticIndex::open(db_path).await?;
+    if let Some(provider) = provider {
+        index = index.with_embeddings(provider);
+    }
+    // `update` re-indexes only what changed, so an index kept from an
+    // earlier run is reused and only its missing vectors are embedded.
     for doc in load_corpus(root) {
-        index.index_document(&doc.meta, &doc.content).await?;
+        index.update(&doc.meta, &doc.content).await?;
+    }
+    // Chunks whose batch failed while indexing get a second try here; a
+    // provider that still fails is an error.
+    index.refresh_embeddings()?;
+    if let Some(coverage) = index.vector_coverage()? {
+        if coverage.is_partial() {
+            return Err(SemanticIndexError::Other(format!(
+                "only {} of {} chunks have vectors of {}",
+                coverage.embedded, coverage.chunks, coverage.model
+            )));
+        }
     }
     Ok(index)
 }

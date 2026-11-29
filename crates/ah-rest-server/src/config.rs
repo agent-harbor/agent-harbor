@@ -1399,6 +1399,14 @@ pub struct ServerConfig {
     /// daemon resolves them from its configuration layers.
     pub inbox: crate::inbox::InboxSettings,
 
+    /// The embedding provider semantic searches rank with
+    /// (`specs/Semantic-Index.md` § Configuration), resolved by the embedding
+    /// daemon from the host's own configuration layers: the daemon serves
+    /// every repository, so no repository's configuration chooses where its
+    /// text is sent (SI-AREQ6). `None` ranks by keywords, and the response
+    /// says so.
+    pub semantic_index_embedding: Option<ah_semantic_index::EmbeddingSettings>,
+
     /// The environment the OpenTelemetry health endpoints read
     /// (`GET /api/v1/telemetry/otel/status`, `POST
     /// /api/v1/telemetry/otel/test-export`): the server's own
@@ -1759,6 +1767,7 @@ impl Default for ServerConfig {
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
             inbox: crate::inbox::InboxSettings::default(),
+            semantic_index_embedding: None,
             telemetry_environment: None,
         }
     }
