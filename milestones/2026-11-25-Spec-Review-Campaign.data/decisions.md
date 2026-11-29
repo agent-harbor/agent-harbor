@@ -100,3 +100,11 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   an accidental fix is noticed), or a `provisional/<property>` branch where the framework has no such marker.
   The rule is not universal: a fix that is only a document edit (a contradiction, a missing name, process text)
   gets no test, and the report says `no test: <reason>`. Mechanism: `ah-lib/guides/Provisional-Issues.md`.
+- **Pilot results for pinning gap records with failing tests** (2026-11-29, `experiment/pilot-report-pilot-io.md`,
+  `pilot-report-pilot-nsg.md`). Nim's `std/unittest` has no expected-failure marker. the shared-memory set library built a 75-line
+  strict in-suite marker (`tests/expected_failure.nim`: `expectedFailure` plus `checkFixed`; green while the defect is
+  present, red with `UNEXPECTED PASS` once fixed), checked non-vacuous by mutation, and landed three tests on `agents`.
+  io-mon has no marker and CI that runs only on `main`/`dev`/`stable`, so its four tests went to
+  `provisional/<property>` branches that nothing runs yet; two records got `no test: <reason>` (no seam inside a
+  sweep; the stated test cannot fail at head) and one waits on an owner decision. Next: port the strict marker to
+  io-mon (tests in suite, branches retired) and to reprobuild, then scale to the testable reprobuild records.
