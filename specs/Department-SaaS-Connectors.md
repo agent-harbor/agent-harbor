@@ -1493,8 +1493,12 @@ two CLI flows and the WebUI **Credentials → Service Connectors** panel:
    server launches (before its workspace is provisioned, and again at
    consumption for a relaunch and every role set). All three call the one
    function `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
-   with the launching process's grant marker. A connector without credentials,
-   and every connector in a trusted-local session, launches as before.
+   with the launching process's grant marker. ✓ "Any credential" counts
+   `[[executor_credentials]]` as well as `[[credentials]]` (M8 slice A,
+   2026-11-29), so a connector declaring only an executor credential (the
+   built-in `quickbooks-accounting`) is refused too. A connector without
+   credentials of either kind, and every connector in a trusted-local
+   session, launches as before.
    _(M8, agent-proposed, revised 2026-11-28, approved 2026-11-29 by operator
    (relayed by fm-mgr); not yet built: this refusal is lifted for a launch, on every launch path,
    only under the conditions of
@@ -1781,7 +1785,8 @@ These are recorded in the milestone file.
 > revision left open, and to the ruling on the one point the next revision
 > left open (operator, 2026-11-28 (relayed by fm-mgr)); no question is open,
 > and the one derived consequence (item 3) was confirmed with the approval
-> (M8 Spec Changes). Nothing here is built. The governing text is the platform's
+> (M8 Spec Changes). Nothing here is built except the launch predicate of
+> item 6 (✓, M8 slice A, 2026-11-29). The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
 > approved with this subsection, which lands through the platform
 > repository's own process. This subsection states what it means for this
@@ -1903,9 +1908,11 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    in a `third_party_native_minimal_v2` confinement, and refuses the call
    before sending it when the service, its witness or a binding is missing,
    when a spec is not in the session's frozen list, or when the host has no
-   passing `_v2` artifact. The launch predicate for "credentialed" counts
+   passing `_v2` artifact. ✓ The launch predicate for "credentialed" counts
    `[[executor_credentials]]`, so `quickbooks-accounting` falls under item 8's
-   conditions like any other credentialed connector.
+   conditions like any other credentialed connector (built 2026-11-29, M8
+   slice A: until those conditions hold it is refused under a third-party
+   grant).
 7. **Consent and cross-service tools.** The grant screen lists the
    workspace's department connectors that a session under the grant can use,
    with their tools marked cross-service. Under a third-party grant every call
@@ -4198,6 +4205,7 @@ and M6, and the department presets; the triggers are later):
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy`, `a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy`: two connectors' overlapping patterns become one deduplicated `--shield-department-pattern` list on the proxy's command line, an unknown name refuses the launch before anything is materialized, and a launch whose traffic bypasses the proxy is refused only when a connector declares patterns
 - [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_rest_task_with_a_shield_pattern_connector_is_refused_at_launch`, `a_rest_task_without_shield_patterns_is_not_refused_at_launch`, `an_unloadable_neighbour_does_not_hide_a_shield_pattern_connector`: the production task executor refuses a REST task whose connector declares patterns before its workspace is touched, failing the session with the refusal in its event record; the server's resolution and its consumption refuse such a connector as task set and as role set, and allow and materialize one declaring none; an Extension of the set that does not load does not hide the connector from the check
 - [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `a_third_party_no_store_session_follows_the_decided_broker_rule`, [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_third_party_task_with_a_credentialed_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_party_session` (decision F3): under a third-party grant a read-only connector declaring a credential is refused by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds before argument validation; a connector without a credential under the grant, and the credentialed one in a trusted-local session, launch
+- [`gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_session`, [`extras_launch.rs`](../crates/ah-cli/src/agent/extras_launch.rs) `an_executor_only_connector_is_refused_in_a_third_party_no_store_session`, [`task_create_extras_consume.rs`](../crates/ah-rest-server/tests/task_create_extras_consume.rs) `a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`, [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session` (M8 slice A): under a third-party grant a connector declaring only `[[executor_credentials]]`, and the built-in `quickbooks-accounting`, are refused like any credentialed connector: by the shared function, by the local launch with nothing materialized or injected, by the REST server before provisioning (task set and role set) and at consumption, and on both remote executor kinds; without the grant the executor-only connector launches with no executor credential bound into the session, and a connector with no credential of either kind launches under the grant
 - [`connector_shield_remote_executor.rs`](../crates/ah-cli/tests/connector_shield_remote_executor.rs) `a_remote_executor_launch_with_a_shield_pattern_connector_is_refused`: the `ah` binary refuses a pattern-declaring connector on `--sandbox-type vm` and `devcontainer` before argument validation, and lets one declaring none past the check
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`: in a `third_party_no_store` session a read-only or write-gated call carrying a token reaches neither the connector nor the proposal store; in a trusted-local session it is forwarded or held
 - [`gateway.rs`](../crates/ah-cli/src/extras/gateway.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: drives the production stdio proxy (`run_proxy`, which decides on `evaluate_connector_tool`) in front of a recording stdio connector. Read-only tools reach the connector and its answers (an error included) reach the agent unchanged; forbidden tools (Stripe payouts, transfers, account deletion, a treasury connector's catch-all) and unclassified names are refused and never reach it; a write-gated tool is held, not forwarded

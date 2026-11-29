@@ -3905,8 +3905,9 @@
 
 ** M8: Out-of-UID TPWI Broker for Connector Hosts with Tenant-Vault Handoff
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M7d
+   :external_prereqs: 2026-09-29-Sandbox-Profiles.milestones.org#SBP-M10
    :complexity: large
    :END:
 
@@ -3946,6 +3947,26 @@
       description: For each hand-off that starts a session elsewhere (the remote REST hand-off through dispatch_remote_rest_task, ah agent start --executor through build_direct_remote_task_request, and a hosted placement), a task with a non-empty extras.with naming a real Extension is started with that Extension materialized where the agent runs, and one naming an Extension the target cannot materialize is refused before its agent starts with a failure_reason naming it; no hand-off starts the task without it (REST-Service/API.md "A task's Extensions are delivered or the task is refused"; Department-SaaS-Connectors.md § --with Selection item 2)
       status: pending
       negative_control: Reverting a hand-off to today's extras: None (or a hosted placement to a bundle-less ExecuteAgentRequest) makes its case fail, because the target starts the agent with no Extension materialized; a task with an empty selection on the same hand-off still starts, so the test is not satisfied by refusing every task
+    - test_name: an_executor_only_connector_is_refused_in_a_third_party_session
+      file: crates/ah-extensions/src/gateway_launch.rs
+      description: Slice A. Under a third-party grant the shared launch refusal (refuse_credentialed_connectors_in_third_party_session) counts [[executor_credentials]]: a connector declaring only an executor credential, and the real built-in quickbooks-accounting manifest, are refused, both named, and the message names executor credentials and M8 (TPWI § Department SaaS connector hosts through the out-of-uid broker, rule 9, last bullet; decision 5)
+      status: passing
+      negative_control: The same set without the grant is not refused, and a connector with no credential of either kind is not refused under the grant
+    - test_name: an_executor_only_connector_is_refused_in_a_third_party_no_store_session
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: Slice A, local CLI launch (the regression test the 2026-11-27 issue asks for): under AH_THIRD_PARTY_GRANT an executor-only connector is refused before anything is materialized or injected, naming it, executor credentials and M8
+      status: passing
+      negative_control: Without the grant the same connector launches, and no placeholder of its executor credential reaches the launch configuration (is_credentialed_connector still ignores executor credentials, so nothing is bound into the session)
+    - test_name: a_third_party_task_with_an_executor_only_connector_is_refused_at_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: Slice A, REST task launch: under a third-party grant an executor-only connector is refused by refuse_unlaunchable_connector_set (task set and role set) and by consumption with nothing materialized, and the built-in quickbooks-accounting is refused by the pre-provisioning check as a credentialed connector
+      status: passing
+      negative_control: The executor-only connector passes the pre-provisioning check of a trusted-local session, and a connector with no credential of either kind is allowed and materialized under the grant
+    - test_name: a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session
+      file: crates/ah-cli/tests/connector_shield_remote_executor.rs
+      description: Slice A, remote-executor route of the real ah binary: under a third-party grant the built-in quickbooks-accounting is refused as a credentialed connector on both remote executor kinds (vm, devcontainer), before the shield-pattern refusal
+      status: passing
+      negative_control: Without the grant the same launch is refused only by the shield-pattern check, not as a third_party_no_store session
 
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
@@ -3968,3 +3989,29 @@
       summary: Agent-proposed (operator, 2026-11-27 and 2026-11-28 (relayed by fm-mgr)). `third_party_native_minimal_v1` is unchanged, one port, and is the profile of every third-party-grant session itself, whose agent, tools and credential-less connector servers never reach the connector listener. A new profile, `third_party_native_minimal_v2`, adds the connector broker service's listener as a second outbound TCP connect port and nothing else, with its own conformance artifact whose probe proves a third port is refused. The grant router selects `_v2` only for the confinement of an approved connector call of a third-party-grant session that binds a connector credential, matches the artifact's `profile_name` exactly (so neither version's artifact vouches for the other), and refuses such a call before anything is sent rather than run it under `_v1`; generic aliases name `_v1` only.
       commits: b0c0e103dc c2a72e1eaf e2c7d11ef1
       approval: approved 2026-11-29 by operator (relayed by fm-mgr)
+
+*** Implementation Details
+    - Slice A (2026-11-29): the launch-time predicate of the F3 refusal counts
+      `[[executor_credentials]]` (TPWI § Department SaaS connector hosts
+      through the out-of-uid broker, rule 9, last bullet; decision 5).
+      `gateway_launch::refuse_credentialed_connectors_in_third_party_session`
+      treats a connector as credentialed when it declares a credential of
+      either kind, and `CredentialedConnectorInThirdPartySession` now names
+      executor credentials and the broker of the approved-call executor. Every
+      launch path calls that one function, so all of them inherit the change:
+      the local launch (`extras_launch::refuse_connectors_before_launch`), the
+      remote-executor route (`start.rs`
+      `refuse_third_party_connector_credentials_remotely`) and the REST task
+      launch (`extras_consume.rs` `refuse_connector_set_on_server_launch`,
+      reached by both `refuse_unlaunchable_connector_set` and consumption).
+      Under a third-party grant a session that enables `quickbooks-accounting`
+      is now refused at launch, and stays refused until the later slices build
+      the out-of-uid route and lift the refusal.
+    - Deliberately unchanged: `extras_launch::is_credentialed_connector`
+      (broker binding, placeholders, `launch_needs_vault`; an executor
+      credential is never bound into the session), decision C
+      (`refuse_cleartext_write_gated_credentials`) and decision G. The
+      approved spec widens only the launch-time predicate.
+
+*** Outstanding Tasks
+    - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
