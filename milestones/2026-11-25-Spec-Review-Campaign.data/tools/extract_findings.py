@@ -24,10 +24,21 @@ from pathlib import Path
 
 MIN_ANSWER_CHARS = 400  # the same floor as run_round.py: shorter is not an answer
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
-_HEADING = re.compile(r"^###\s+(\d+)\.\s+(.*)$")
+# Layout 1 and its bold variant: the number may sit inside bold markers (`### **1. HIGH /** ...`).
+_HEADING = re.compile(r"^###\s+\**(\d+)\.\s+(.*)$")
+# Layout 3: a bold numbered paragraph whose first line carries the severity, the document and the
+# start of the body (`**1. HIGH / `doc` \u2014 Title.** Body ...`).
+_BOLD_ITEM = re.compile(r"^\*\*(\d+)\.\s+((?:CRITICAL|HIGH|MEDIUM|LOW)\b.*)$")
+# Layout 4: a numbered list item with the severity alone in bold (`1. **HIGH** / `doc` ...`).
+_SEV_ITEM = re.compile(r"^(\d+)\.\s+\*\*((?:CRITICAL|HIGH|MEDIUM|LOW))\*\*\s*(.*)$")
+_TITLE_FIRST = re.compile(r"^(?:CRITICAL|HIGH|MEDIUM|LOW)\s*[\u2014\u2013-]\s*(.*?)\s+/\s+`")
 # Layout 2: a numbered list item whose bold text starts with a severity word and a slash. The
 # severity word is required, so numbered steps inside a finding are not taken for findings.
-_ITEM = re.compile(r"^(\d+)\.\s+\*\*((?:CRITICAL|HIGH|MEDIUM|LOW)\s*/.*?)\**\s*$")
+_ITEM = re.compile(r"^(\d+)\.\s+\*\*((?:CRITICAL|HIGH|MEDIUM|LOW)\b.*)$")
+# Layout 5: a lettered id (`### **F01 \u2014 ...`, `### F-02 \u2014 ...`); the severity may come from the
+# head or from the `## **CRITICAL**` section header above it.
+_ID_HEADING = re.compile(r"^###\s+\**[A-Za-z]+-?(\d+)\s*[\u2014\u2013-]\s*(.*)$")
+_SEV_SECTION = re.compile(r"^##\s+\**(CRITICAL|HIGH|MEDIUM|LOW)\**\s*$", re.I)
 _LABEL = re.compile(r"^\*\*([^*]+?):\*\*\s*(.*)$")
 
 
@@ -35,8 +46,19 @@ def parse_answer(text: str) -> list[dict]:
     findings: list[dict] = []
     cur: dict | None = None
     label: str | None = None
+    section_sev: str | None = None
     for line in text.splitlines():
-        h = _HEADING.match(line) or _ITEM.match(line)
+        sec = _SEV_SECTION.match(line)
+        if sec:
+            section_sev, cur, label = sec.group(1).upper(), None, None
+            continue
+        h = _HEADING.match(line) or _ITEM.match(line) or _BOLD_ITEM.match(line)
+        if h is None and (idm := _ID_HEADING.match(line)):
+            rest = idm.group(2).replace("**", "").strip()
+            has_sev = re.match(r"(CRITICAL|HIGH|MEDIUM|LOW)\b", rest.upper())
+            h = re.match(r"^(\d+)\s*(.*)$", f"{idm.group(1)} " + (rest if has_sev or not section_sev else f"{section_sev} / {rest}"))
+        if h is None and (sv := _SEV_ITEM.match(line)):
+            h = re.match(r"^(\d+)\.\s+(.*)$", f"{sv.group(1)}. {sv.group(2)} {sv.group(3)}")
         if h:
             cur = _new_finding(int(h.group(1)), h.group(2))
             findings.append(cur)
@@ -53,16 +75,20 @@ def parse_answer(text: str) -> list[dict]:
             cur["fields"][label] = m.group(2).strip()
         elif label is not None and line.strip():
             cur["fields"][label] += "\n" + line.strip()
+        elif line.strip():  # body text with no bold label (layouts 2 and 3 have none)
+            cur["fields"]["Text"] = (cur["fields"].get("Text", "") + "\n" + line.strip()).strip()
     return findings
 
 
 def _new_finding(n: int, head: str) -> dict:
+    head = head.replace("**", "").strip()  # bold markers around the number, severity or title
     # The severity is the leading word; a qualifier may follow it ("HIGH \u2014 conditional ..."),
     # but "HIGHLY" is not "HIGH".
     m = re.match(r"(CRITICAL|HIGH|MEDIUM|LOW)\b", head.strip().upper())
     severity = m.group(1) if m else "UNKNOWN"
     docs = re.findall(r"`([^`]+\.[A-Za-z0-9]+)`", head)
-    title = head.rsplit("/", 1)[-1].strip()
+    tf = _TITLE_FIRST.match(head)
+    title = tf.group(1).strip() if tf else head.rsplit("/", 1)[-1].strip()
     return {"n": n, "severity": severity, "docs": docs, "title": title, "heading": head,
             "fields": {}}
 

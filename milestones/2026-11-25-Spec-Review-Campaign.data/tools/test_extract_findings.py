@@ -95,6 +95,56 @@ class Parse(unittest.TestCase):
             fs = ef.parse_answer(f"### 1. {head}\n\n**Problem:** x\n")
             self.assertEqual(fs[0]["severity"], want, head)
 
+    def test_bold_wrapped_heading_layout(self):
+        text = ("## **Prioritized findings**\n\n"
+                "### **1. HIGH /** `CTFS-Marker.md` **/ \u00a79, \u00a711b.2 \u2014 A partial index can falsely certify**\n\n"
+                "**Problem.** It certifies.\n\n"
+                "### **2. MEDIUM /** `Other.md` **\u2014 Second title**\n\nBody text of the second.\n\n"
+                "## **External dependencies I could not verify**\n\nignored\n")
+        got = ef.parse_answer(text)
+        self.assertEqual([(f["n"], f["severity"], f["docs"]) for f in got],
+                         [(1, "HIGH", ["CTFS-Marker.md"]), (2, "MEDIUM", ["Other.md"])])
+        self.assertIn("falsely certify", got[0]["title"])
+        self.assertNotIn("*", got[0]["heading"])
+        self.assertIn("Body text of the second.", " ".join(got[1]["fields"].values()))
+
+    def test_bold_numbered_paragraph_layout_keeps_the_whole_paragraph(self):
+        text = ("## Prioritized findings\n\n"
+                "**1. HIGH / `implementation/full-prompt.md` \u00a74 \u2014 There is a path that skips review.** "
+                "The text says X and Y.\n\n"
+                "**2. MEDIUM / `a.md` \u2014 Second.** More.\n")
+        got = ef.parse_answer(text)
+        self.assertEqual([f["n"] for f in got], [1, 2])
+        self.assertEqual(got[0]["docs"], ["implementation/full-prompt.md"])
+        self.assertIn("The text says X and Y.", got[0]["heading"] + " ".join(got[0]["fields"].values()))
+
+    def test_title_first_and_bold_severity_list_layouts(self):
+        text = ("## Prioritized findings\n\n### Critical\n\n"
+                "**1. CRITICAL \u2014 A proxy compromise becomes a vault compromise** / `specs/Vault.md` \u00a7Q70; `specs/Other.md` \u00a73. "
+                "The body follows.\n\n### High\n\n"
+                "**2. HIGH \u2014 Revocation has no deadline** / `specs/Cred.md` \u00a74.\n\n"
+                "3. **HIGH** / `specs/Session.md` \u2014 \u201cResume\u201d / **Problem:** A resume can lose events.\n")
+        got = ef.parse_answer(text)
+        self.assertEqual([(f["n"], f["severity"]) for f in got], [(1, "CRITICAL"), (2, "HIGH"), (3, "HIGH")])
+        self.assertEqual(got[0]["docs"], ["specs/Vault.md", "specs/Other.md"])
+        self.assertEqual(got[0]["title"], "A proxy compromise becomes a vault compromise")
+        self.assertEqual(got[1]["title"], "Revocation has no deadline")
+        self.assertIn("A resume can lose events.", got[2]["heading"])  # inline label: the whole line is the heading
+
+    def test_lettered_ids_and_severity_section_headers(self):
+        text = ("# Review\n\n## **Prioritized findings**\n\n"
+                "### **F01 \u2014 CRITICAL / Billing units contradict**\n\n**Location:** `a.md` \u00a71.\n\n"
+                "## **HIGH**\n\n### **F-02 \u2014 Production install is not operational**\n\n**Location:** `b.md` \u00a72.\n\n"
+                "## **External dependencies**\n\nignored\n")
+        got = ef.parse_answer(text)
+        self.assertEqual([(f["n"], f["severity"]) for f in got], [(1, "CRITICAL"), (2, "HIGH")])
+        self.assertEqual(got[1]["docs"], [])  # the document is in a labelled field, not the heading
+        self.assertIn("b.md", got[1]["fields"]["Location"])
+
+    def test_numbered_item_with_the_severity_inside_the_bold_text(self):
+        got = ef.parse_answer("## Prioritized findings\n\n1. **CRITICAL \u2014 A shared proxy turns enrollment into reuse.** `specs/R.md` / body\n")
+        self.assertEqual([(f["n"], f["severity"]) for f in got], [(1, "CRITICAL")])
+
     def test_empty_answer_has_no_findings(self):
         self.assertEqual(ef.parse_answer(""), [])
 
