@@ -1,0 +1,125 @@
+#+TITLE: Scheduled-task endpoints check only the tenant, so any member of an organization can change, trigger or delete another team's schedules
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 1281895a2
+  :area: specs/Scheduled-Tasks.md, crates/ah-rest-server/src/handlers/scheduled_tasks.rs, crates/ah-scheduled-tasks-tools
+  :kind: gap
+  :severity: high
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the workflow-graphs-and-triggers cluster, batch r2bah-b14), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Scheduled-Tasks.md= § "REST API surface":
+
+  #+begin_quote
+  All endpoints are tenant-scoped: the tenant comes from the request's
+  tenant context, and an `org_id` in a request body is ignored. A task
+  or run of another tenant answers `404`, the same as an unknown id.
+  Role-based authorization (`scheduled_task.admin` to CRUD,
+  `scheduled_task.read` for list / get / runs) is not enforced yet.
+  #+end_quote
+
+  The two permission names occur nowhere else in =specs/= or =crates/=
+  (search below), so they are defined by no role or grant model, and
+  nothing checks them. The code matches the sentence:
+  =crates/ah-rest-server/src/handlers/scheduled_tasks.rs= (module
+  documentation) "All endpoints are tenant-scoped via the standard
+  [`TenantContext`] extension", and its handlers check no role.
+  =crates/ah-scheduled-tasks-tools= (the Manager Agent's
+  =manager.scheduled_task.*= tools, which § "Manager-Agent tool surface"
+  says act "directly on the scheduled-task store ... not over REST") is
+  scoped by =org_id= only.
+
+  The organization model the rest of the product follows requires more.
+  =specs/Organizations-and-Teams.md= § "Membership and Access": "Access to a
+  team-owned resource requires team membership **in addition to** any
+  org-context grant", and team roles are =team_admin | member | viewer=;
+  the same document lists scheduled tasks among the team-owned resources
+  whose lists and creates are team-scoped.
+
+  The result: any authenticated member of an organization, a =viewer=
+  included, can =PATCH= a schedule's target, =POST .../trigger= an expensive
+  automation, pause it, or delete it, for any team of the organization.
+
+* Expected
+
+  =specs/Scheduled-Tasks.md= states which team role (or which org-context
+  grant) each scheduled-task operation requires, in terms of the model of
+  =Organizations-and-Teams.md=, and the REST handlers and the Manager-Agent
+  tools apply the same check. Which roles is the owner's choice (see
+  * Decision needed).
+
+* Evidence
+
+  Measured by a search over the documents and the code at agent-harbor
+  =1281895a2=:
+
+  #+begin_example
+  $ grep -n "is not enforced yet" specs/Scheduled-Tasks.md
+  522:`scheduled_task.read` for list / get / runs) is not enforced yet.
+  $ grep -rn "scheduled_task\.\(admin\|read\)" crates specs
+  specs/Scheduled-Tasks.md:521:Role-based authorization (`scheduled_task.admin` to CRUD,
+  specs/Scheduled-Tasks.md:522:`scheduled_task.read` for list / get / runs) is not enforced yet.
+  #+end_example
+
+  That nothing else checks a role on these routes is from reading the
+  handlers and their route registration in
+  =crates/ah-rest-server/src/server.rs=; nothing was built or run. An
+  independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim (gap, high). It narrowed the Manager-Agent
+  half: the tools are called by the Manager Agent, not by end users, so
+  the gap there is that no principal-based check is specified for a tool
+  call, not a direct bypass by a user.
+
+  Searched =issues/= and =milestones/= at =1281895a2= and the history of
+  =issues/= for =scheduled_task.admin=, =scheduled_task.read=, scheduled-task
+  authorization and roles: no record and no plan item. The scheduled-task
+  records that exist are about firing, dispatch and concurrency.
+
+* Related
+
+  - [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]] § "REST API surface", § "Manager-Agent tool surface".
+  - [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]] § "Membership and Access".
+  - [[file:../specs/Organizational-Context.md][Organizational-Context.md]] § "Request categories" (where a grant name would be registered).
+
+* Confirmation
+
+  The missing contract is confirmed by the search under * Evidence.
+
+  Once the decision is made, an integration test in
+  =crates/ah-rest-server/tests/= demonstrates the code half: in one
+  organization with teams A and B, a =viewer= of A and a =member= of B each
+  call =PATCH=, =POST .../trigger=, =POST .../pause= and =DELETE= on a
+  schedule of team A, and =GET= on it. Assert the decided refusals (=403=,
+  or =404= where the decision hides other teams' schedules), that the
+  schedule is unchanged and that no run row was inserted; the control is a
+  =team_admin= of A, whose calls succeed. The same assertions run through
+  =manager.scheduled_task.*= for a Manager acting for each principal. The
+  test shows an authorization weakness, so it stays out of any public
+  repository until fixed.
+
+* Decision needed
+
+  Which principal may read, change and run a team's scheduled tasks?
+
+  - *Team roles (proposed).* Reading a schedule and its runs requires
+    membership of its team at =viewer= or above (the gate of
+    =Organizations-and-Teams.md= § "Membership and Access"); creating,
+    changing, pausing, resuming, triggering, cancelling and deleting require
+    =member= or above, and changing the target also requires the caller's
+    access to the target. An org-level schedule (no team) is visible to org
+    operators. The Manager-Agent tools apply the same check for the
+    principal the Manager acts for. Document change: the authorization
+    sentence of § "REST API surface" becomes this rule; § "Manager-Agent
+    tool surface" points to it. Code change: the handlers and the tools.
+  - *Named grants.* Keep =scheduled_task.admin= and =scheduled_task.read=,
+    register them as request categories in =Organizational-Context.md=, and
+    say which roles hold them by default.
+
+  The order of authority does not settle it: no authoritative requirement
+  of =Scheduled-Tasks.md= names the roles, and the two names the spec uses
+  are defined nowhere.

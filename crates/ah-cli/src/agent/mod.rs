@@ -55,6 +55,8 @@ pub mod turn_boundary;
 // analog is a follow-up milestone, so gate the CLI-side bindings to unix too.
 #[cfg(unix)]
 pub mod network;
+/// The session prompt's notification section (ANC-AREQ4).
+pub mod notification_prompt;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;

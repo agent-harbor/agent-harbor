@@ -1,0 +1,158 @@
+#+TITLE: Hosted vault storage selects the vault by an organization claim that the normative identity contract says no human token carries
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e
+  :area: specs/Platform-Login-and-Credential-Sync.md, platform/specs/Enterprise-Control-Plane.md, platform/crates/ah-vault-sync
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the credential-sync-and-minting cluster, batch x2bah6), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Two documents select a request's organization in incompatible ways.
+
+  =specs/Platform-Login-and-Credential-Sync.md= § "Hosted vault storage"
+  picks the vault from a claim on the bearer token:
+
+  #+begin_quote
+  The bearer token selects the vault: a token with no organization claim
+  reaches the caller's personal vault, a token scoped to an organization
+  reaches that organization's vault.
+  #+end_quote
+
+  and § "Request transaction" in the same section runs the membership guard
+  only "For an organization token". § "Transport" says vault sync uses the
+  user's platform access token (=ah-rest-client= with =AuthMethod::Bearer=).
+
+  The platform's =specs/Enterprise-Control-Plane.md= § 1.2, "Epoch
+  enforcement contract (normative)", says that token never carries such a
+  claim:
+
+  #+begin_quote
+  =access_epoch= is enforced through **two distinct token shapes**, split
+  so that no human-held credential ever carries a tenant claim (the
+  tenant-isolation rule in =Platform-Threat-Model.md= AC-3, which resolves
+  the acting org from =org_members= per request rather than from any token
+  claim):
+
+  - **Human session / API tokens** embed =(principal_id, access_epoch)= and
+    **never a =tenant_id= claim**.
+  #+end_quote
+
+  =platform/specs/Platform-Architecture-Map.md= § "Enterprise Control Plane
+  shared primitives" repeats it: human tokens carry "**no tenant claim**
+  (acting org resolved from =org_members= per request)".
+
+  Read together, a conforming human token always "has no organization
+  claim", so by the storage rule every vault request of a human reaches the
+  personal vault, and no request can reach an organization's vault or run
+  the organization membership guard. A user in organizations A and B who
+  pushes a work credential for A has no way, under either text, to say which
+  vault it goes to.
+
+  The platform code follows neither text. Read, not run, at platform
+  =bd222dbc64=: =crates/ah-platform-api/src/device_auth_handlers.rs=
+  =issue_token_pair= puts the user's =primary_active_org_binding= into the
+  human access token, and =crates/ah-vault-sync/src/auth.rs=
+  =extract_auth_context= takes the vault's organization from it
+  (=org_id: claims.tenant_id.or(claims.org_id)=). So a member of two
+  organizations reaches only the one the login chose, and the token's single
+  =access_epoch= is not the per-(organization, principal) epoch of the
+  selected organization.
+
+* Expected
+
+  =Enterprise-Control-Plane.md= § 1.2 is marked normative and governs: no
+  human-held token selects the organization. Vault storage then needs a
+  selector the request carries (personal, or a named organization) that the
+  server resolves against the caller's live =org_members= row and that
+  organization's =access_epoch= before it signs the transaction for that
+  organization. A request naming an organization the caller is not an
+  active member of is refused, and never falls back to the personal vault.
+  Where the selector travels (a path segment, a header, or the platform
+  session's =acting_org_id=) is not specified. Proposed: a path segment
+  under =/api/v1/vault/=, so that one token serves the personal vault and
+  every organization.
+
+* Evidence
+
+  Demonstrated by a comparison over the two repositories, run from a
+  checkout of each (=agents= branch of both):
+
+  #+begin_src sh
+  git -C agent-harbor grep -n -e 'The bearer token selects the vault' \
+    -e 'a token with no organization claim reaches the' \
+    -e 'token scoped to an organization reaches that' \
+    -e 'For an organization token the' \
+    0949f7841e -- specs/Platform-Login-and-Credential-Sync.md
+  git -C platform grep -n -e 'Epoch enforcement contract (normative)' \
+    -e 'no human-held credential ever carries' \
+    -e 'acting org from `org_members` per request' \
+    -e 'a `tenant_id` claim\*\*' \
+    bd222dbc64 -- specs/Enterprise-Control-Plane.md
+  git -C platform grep -n -e 'embed `(principal_id, access_epoch)` with \*\*no tenant' \
+    bd222dbc64 -- specs/Platform-Architecture-Map.md
+  git -C platform show bd222dbc64:crates/ah-vault-sync/src/auth.rs \
+    | grep -n 'claims.tenant_id.or(claims.org_id)'
+  git -C platform show bd222dbc64:crates/ah-platform-api/src/device_auth_handlers.rs \
+    | grep -n -E 'primary_active_org_binding\(state|org_binding.as_ref\(\).map\(\|b\| b.org_id'
+  #+end_src
+
+  #+begin_example
+  0949f7841e:specs/Platform-Login-and-Credential-Sync.md:635:directory belongs to a team in that org). The bearer token selects the vault:
+  0949f7841e:specs/Platform-Login-and-Credential-Sync.md:636:a token with no organization claim reaches the caller's personal vault, a
+  0949f7841e:specs/Platform-Login-and-Credential-Sync.md:637:token scoped to an organization reaches that organization's vault.
+  0949f7841e:specs/Platform-Login-and-Credential-Sync.md:681:signed for its scope (`begin_vault_tx`). For an organization token the
+  bd222dbc64:specs/Enterprise-Control-Plane.md:296:**Epoch enforcement contract (normative).** `access_epoch` is enforced through
+  bd222dbc64:specs/Enterprise-Control-Plane.md:297:**two distinct token shapes**, split so that no human-held credential ever carries
+  bd222dbc64:specs/Enterprise-Control-Plane.md:300:acting org from `org_members` per request rather than from any token claim):
+  bd222dbc64:specs/Enterprise-Control-Plane.md:303:  a `tenant_id` claim**. The embedded `access_epoch` is the principal's
+  bd222dbc64:specs/Platform-Architecture-Map.md:62:  session/API tokens** embed `(principal_id, access_epoch)` with **no tenant
+  73:        org_id: claims.tenant_id.or(claims.org_id),
+  664:    let org_binding = primary_active_org_binding(state, &user_id).await?;
+  670:        org_binding.as_ref().map(|b| b.org_id.clone()),
+  #+end_example
+
+  The contradiction between the documents is measured by this comparison.
+  The code half (which organization a two-organization user reaches) was
+  read, not run.
+
+  An independent reader (a fresh sub-agent given only the claim and its
+  citations) upheld the claim without corrections, as a contradiction of
+  medium severity. It pointed the identity citation at its normative source,
+  ECP § 1.2, and found the code path above. Machine tokens (the vault
+  =credential_use_permit=) do carry a =tenant_id=, but vault sync uses the
+  human access token, so they do not reconcile the texts.
+
+  Searched every version of every file ever under =issues/= in agent-harbor
+  (=agents=, 3082 blobs), platform (=agents=, 72) and agent-harbor-pm
+  (=latest=, 278), read with =git cat-file --batch=, for =organization
+  claim=, =tenant claim=, =acting org=, =personal vault=, =ah-vault-sync=,
+  =primary_active_org= and =AC-3=: no record of this defect.
+
+* Related
+
+  - =platform/issues/2026-11-28-a-third-party-grant-records-no-acting-organization-or-access-epoch-so-nothing-rechecks-the-users-right-to-the-credential-it-spends.md=
+    (the same acting-organization rule, for third-party grants).
+  - =specs/Hosted-Tenant-Isolation.md= § "Enforcement gaps" (=auth_sessions.acting_org_id=,
+    the session's acting-organization selection).
+
+* Confirmation
+
+  The contradiction between the texts is confirmed by the comparison under
+  =* Evidence=: it prints the storage rule and the normative contract while
+  both stand, and stops matching under either resolution.
+
+  Not yet confirmed: the code half. A test in platform
+  =crates/ah-vault-sync/tests/= against a real Postgres: user U is an active
+  member of organizations A and B (A the older membership). U logs in by the
+  device flow and pushes an object meant for B's vault. Assert that the
+  object lands in B's =vault_objects= with =org_id = B= and that a push
+  after U is removed from B is refused with =403=, not written to A or to
+  =user_vault_objects=. Control: a user with one organization pushes and
+  reads back from that organization's vault. Today the first assertion
+  cannot be met: the token names A and nothing in the request names B.

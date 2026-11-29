@@ -137,6 +137,102 @@ CDP-ATTACHED CONSENT MINT (claude; M20 CM3)
   malformed, or the probe fails, nothing is stored; the error says why and ends with the manual
   fallback (`ah credentials mint --provider claude --token-stdin`). See
   [Credential-Minting-and-Sync.md § CDP-Attached Consent Mint](../Credential-Minting-and-Sync.md#cdp-attached-consent-mint-cm3).
+
+FULL-LOGIN CONSENT MINT (claude; Cloud Sessions CLD-M1)
+  ah credentials mint --provider claude --full-login --browser-profile <NAME> [--account <NAME>]
+                      [--expect-account-fingerprint <HEX>] [--browser-bin <PATH>] [--headless]
+
+  --full-login                  Mint Claude Code's full claude.ai login (`claudeAiOauth` with
+                                `user:profile` and `user:sessions:claude_code`, which cloud sessions,
+                                `--teleport` and the cloud-session API need) instead of a setup token.
+                                Agent Harbor runs Claude Code's own OAuth authorization-code grant
+                                with PKCE: a loopback listener on 127.0.0.1, the authorize page
+                                approved over CDP in the signed-in --browser-profile / --profile-dir
+                                (same launch, lock and trusted-click rules as above; --consent-url and
+                                --probe-url are not used), the code exchanged over the back channel,
+                                the profile read. The login is held on this vault device (a
+                                `rotating-token` entry with a holder record, never synced) and
+                                recorded in the vault; it is refused before a browser starts when
+                                this host is not an enrolled vault device (`ah credentials init`).
+                                Into an existing account held here it is a re-authentication: the
+                                login is replaced under the credential-file lock, the refresh journal
+                                removed and the recorded refresh failure cleared.
+  --expect-account-fingerprint <HEX>
+                                The Claude account the login must belong to: 12 to 64 hex characters
+                                of the SHA-256 of its account uuid (the 12-character form is what
+                                the mint reports). A profile signed in to another account stores
+                                nothing (`wrong-account`). Minting into an existing account always
+                                compares with the account it records; one that records none (a
+                                login imported before this design) needs this flag.
+  --authorize-url <URL>         The authorize page (env: AH_CLAUDE_OAUTH_AUTHORIZE_URL; default
+                                https://claude.com/cai/oauth/authorize).
+  --token-url <URL>             The token endpoint (env: AH_CLAUDE_OAUTH_TOKEN_URL; default
+                                https://platform.claude.com/v1/oauth/token). The held refresh uses
+                                the same host, so an override must end with /v1/oauth/token.
+  --profile-url <URL>           The profile endpoint (env: AH_CLAUDE_OAUTH_PROFILE_URL; default
+                                https://api.anthropic.com/api/oauth/profile).
+                                An override of any of the three must be on a loopback address
+                                (http or https): the token host receives the held refresh token.
+                                Redirects are never followed. They are test and diagnostic knobs.
+
+  Failures store nothing and name a code in brackets: `not-signed-in` (the profile is signed
+  out; the re-login answers it), `unexpected-page`, `consent-refused`, `unexpected-redirect`
+  (the loopback listener received anything but one `/callback` with this request's `state`),
+  `no-callback`, `exchange-failed`, `malformed-answer`, `insufficient-scope` (the grant lacks
+  `user:profile` or `user:sessions:claude_code`), `profile-failed`, `wrong-account`,
+  `no-vault-device`. stdout reports the account (its 12-character fingerprint, never the uuid),
+  the plan and the scopes; no token, code or uuid is ever printed. See
+  [Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1).
+
+FULL-LOGIN RE-LOGIN AND LAUNCH MATERIALIZATION (claude; Cloud Sessions CLD-M1)
+  ah credentials relogin <ACCOUNT> [--browser-profile <NAME>] [--account-email <ADDR>]
+                      [--channel auto|login-mailbox|imap-read] [--window-seconds <N>] [--attempts <N>]
+                      [--step-up-timeout-seconds <N>] [--expect-account-fingerprint <HEX>]
+                      [--browser-bin <PATH>] [--headless] [--page-timeout <SECS>]
+                      [--reset-backoff] [--json]
+  ah credentials materialize <ACCOUNT> --claude-config-dir <DIR> [--margin-minutes <N>]
+                      [--relogin [relogin options]] [--json]
+
+  relogin                       Replace the held Claude full login of <ACCOUNT> on its holder: run
+                                the full-login consent mint in the account's managed browser
+                                profile (--browser-profile, else the one the mint recorded); when
+                                the profile is signed out of claude.ai, sign it in through the email
+                                magic-link channel first (the email-login driver of `ah credentials
+                                email-forwarding login`, with the same --account-email, --channel,
+                                --window-seconds, --attempts and --step-up-timeout-seconds) and mint
+                                once more. The minted login must belong to the Claude account the
+                                stored login records (--expect-account-fingerprint only when it
+                                records none). The result is stored as a re-authentication. No
+                                TOTP seed or password is used; a human check pauses for the
+                                operator in the window. One re-login of an account runs at a time;
+                                after a failed one the next waits 15 minutes, doubling to 24 hours
+                                (`relogin-backoff`), and at most 3 login mails are requested per
+                                account in any 24 hours (`relogin-mail-cap`).
+  --reset-backoff               (relogin only) Clear the wait after failed re-logins first; the
+                                mail cap still applies.
+  materialize                   Write the held login for one launch into the account's own Claude
+                                Code configuration directory: `<DIR>/.credentials.json` (0600,
+                                directory 0700) with the current access token and the placeholder
+                                refresh token `ah-vault-managed`, refreshing first under the held
+                                lock when the access token expires within --margin-minutes
+                                (default 30, at least 10). The default `~/.claude` (and HOME
+                                itself) is refused, and so is a directory whose .credentials.json
+                                holds a real refresh token (`foreign-login`; nothing is
+                                overwritten).
+                                stdout names the variables the launcher removes from the child
+                                environment; no token is printed.
+  --relogin                     When the held login is dead (`needs_login` or reuse detected),
+                                run `relogin` first, then materialize. Without it the command fails
+                                with the refresh failure's code and opens no browser.
+
+  Failures name a code in brackets: the full-login mint's codes above, `refresh` (the held
+  refresh failed; `ah credentials relogin` repairs a dead login), `not-held`, `sign-in-<code>`
+  (the email driver's code: `sign-in-no-login-mail`, `sign-in-human-check-timeout`, ...) and
+  `still-signed-out` (the email driver found the profile signed in but the authorize page still
+  shows it signed out; nothing is retried or stored), `relogin-backoff`, `relogin-mail-cap`,
+  `foreign-login` and `trusted-device-required` (the host is refused as an untrusted device: not
+  an expired login, and no re-login is attempted).
+  See [Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1).
 ```
 
 ### ah credentials login
@@ -1083,6 +1179,37 @@ OUTPUT
   denied, unavailable), its method, its time and its detail, or "not
   checked yet".
 
+  On a host that runs the remote LLM proxy, an account the proxy's admission
+  gate decided on (MAS-AREQ9, Credentials-Management.md § Weekly-window
+  admission, Observation) has the gate's latest decision on it, from the
+  proxy's file in this store (account-admissions.json): the window that
+  gated it, the outcome (admitted, refused with its reason, or unavailable
+  with why), when, the live sessions the gate counted, and the headroom it
+  used against the projected consumption, in the gated window's units
+  (points of 100 for a percent-only window). The weekly gate's headroom is
+  the remaining weekly quota less the reserve; the 5-hour gate's is
+  (1 - margin) times the binding window's effective remainder. Every number
+  is the gate's own: the proxy copies the decision the gate returned, and
+  the command evaluates nothing again. Invented examples, weekly and 5-hour:
+
+      Gating window      weekly
+      Admission          refused (over_budget) 5m ago by the weekly gate, 3 live sessions
+        headroom         28.0 (remaining 33.0 less reserve 5.0)
+        projected        29.0 up to the weekly reset in 1d (load 1.036)
+
+      Gating window      5-hour
+      Admission          admitted 2m ago by the 5-hour gate, 2 live sessions
+        headroom         51000.0
+        projected        41000.0 (load 0.804)
+
+  A refusal's reason is over_budget (the projected consumption exceeds the
+  headroom), no_budget (the headroom is not positive: the weekly reserve
+  takes all that is left, or the 5-hour window has nothing left) or closed
+  (the 5-hour gate only: the consumption fits the headroom but not the
+  lowered threshold of an account it closed). An unavailable gate names
+  why (no_reading, stale_reading, no_capacity, no_estimate, invalid_config,
+  unusable_input) and has no headroom line: the shipped cap applies.
+
   The agent credential's expiries are the newest device's ("refresh token
   not stated" for OAuth with no stated refresh expiry); the soft session is
   the newest device's that holds one; the hard credentials are every factor
@@ -1109,9 +1236,16 @@ OUTPUT
   inconclusive), last_recheck_detail?}) with state as of now and why, the
   human view's explanation. An account the operator noted (ah credentials
   note; RLP-AREQ7) also carries note and note_at_ms, on the account itself, with
-  or without a health record. Both are added by the command from this host's
-  store (the proxy's health file and the registry), not served by the daemon;
-  --watch --json does not carry them yet.
+  or without a health record. An account the proxy's admission gate decided
+  on (MAS-AREQ9) also carries admission: the record as the proxy stored it
+  ({at_ms, window (five_hour | weekly), five_hour_limit (present | absent |
+  unknown), outcome (admitted | denied | unavailable), reason?,
+  live_sessions, load?, threshold, budget?, projected?, weekly? {capacity,
+  remaining, reserve, time_left_ms, projected}}); budget is the headroom the
+  gate used, and load is left out when it is not finite. All three are
+  added by the command from this host's store (the proxy's health and
+  admissions files and the registry), not served by the daemon; --watch
+  --json does not carry them yet.
 
   --history prints one line per stored reading of the window, oldest first.
   Invented example:
