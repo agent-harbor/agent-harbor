@@ -16,6 +16,15 @@
 //!   is set up for it, whatever sandbox the session's agent runs under
 //!   (`ah session run` is the user's tool, opened next to the agent's work).
 //!   Its exit status is this command's.
+//! - a local **snapshot** session — its workspace is a ZFS or Btrfs clone
+//!   bound over the source path inside the agent's mount namespace, which the
+//!   session record names as its bound clone — runs the command in a
+//!   path-preserving view of that workspace: the clone bound over the source
+//!   path, exactly as `ah branch exec` presents a branch
+//!   ([`crate::branch_context::run_in_bound_view`]). The command sees the
+//!   agent's files at the agent's paths. It still has the caller's rights and
+//!   environment and no sandbox policy; the view's user namespace is what
+//!   keeps `sudo` from working in it (operator decision, 2026-11-29).
 //! - a **devcontainer** or **VM** session: the command belongs inside the
 //!   container or VM. Nothing records how to enter a session's guest today
 //!   (no container id or VM id on the session, and `DispatchProcess` — the
@@ -73,6 +82,19 @@ pub struct SessionRunArgs {
 pub enum SessionRuntime {
     /// This machine, in `workspace`.
     Local { workspace: PathBuf },
+    /// This machine, in a path-preserving view of a snapshot workspace: the
+    /// clone at `clone` presented at `workspace`, the source path the agent
+    /// sees it at.
+    LocalSnapshot {
+        /// The source path: where the agent sees its workspace, and where the
+        /// command runs.
+        workspace: PathBuf,
+        /// The snapshot clone's own path on this machine, bound over
+        /// `workspace` in the view.
+        clone: PathBuf,
+        /// The provider that made the clone (`zfs`, `btrfs`), as recorded.
+        provider: String,
+    },
     /// Inside the session's devcontainer.
     Devcontainer,
     /// Inside the session's VM.
@@ -93,6 +115,11 @@ impl SessionRuntime {
     /// - a VM session has the `vm` workspace provider (same pipeline);
     /// - a session another machine registered with this daemon withholds its
     ///   working directory (`Session::withheld`): it runs there, not here;
+    /// - a session whose record names a clone bound over its workspace path
+    ///   (`workspace.boundClone`, written by the launch that prepared it,
+    ///   `specs/CLI/README.md` § "Session Workspace Recording") at a path
+    ///   other than `workspace.mountPath` is a snapshot session: it runs on
+    ///   this machine, in the clone presented at `mountPath`;
     /// - anything else runs on this machine, in `workspace.mountPath`.
     pub fn of(session: &Session) -> Self {
         let provider = session.workspace.snapshot_provider.trim();
@@ -108,8 +135,24 @@ impl SessionRuntime {
         if session.withholds(SESSION_WITHHELD_WORKSPACE) {
             return Self::Remote;
         }
-        Self::Local {
-            workspace: PathBuf::from(&session.workspace.mount_path),
+        let workspace = PathBuf::from(&session.workspace.mount_path);
+        // A clone recorded at the workspace path itself is not bound over
+        // anything this command could present: it is entered where it is.
+        let clone = session
+            .workspace
+            .bound_clone
+            .as_ref()
+            .map(|clone| clone.clone_path.trim())
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|clone| *clone != workspace);
+        match clone {
+            Some(clone) => Self::LocalSnapshot {
+                workspace,
+                clone,
+                provider: provider.to_string(),
+            },
+            None => Self::Local { workspace },
         }
     }
 }
@@ -177,6 +220,66 @@ pub fn run_local(workspace: &Path, command: &[String]) -> Result<std::process::E
     status.with_context(|| format!("could not start {:?}", invocation.get_program()))
 }
 
+/// Run `command` in a path-preserving view of a snapshot session's workspace
+/// and wait for it; returns its exit status.
+///
+/// The view is planned and entered by the machinery `ah branch exec` uses
+/// ([`crate::branch_context::plan_branch_view`],
+/// [`crate::branch_context::run_in_bound_view`]): in a private user and mount
+/// namespace the clone is bound over `workspace`, and the command runs there
+/// with this process's environment and rights — no sandbox policy. Where no
+/// bound view can be built (off Linux), the command runs at the clone's own
+/// path, which holds the same files.
+///
+/// A session's clone is removed when the session ends, so a missing clone is
+/// reported as such rather than the command being run in the source checkout,
+/// which does not hold the agent's work.
+pub async fn run_in_snapshot_view(
+    session_id: &str,
+    workspace: &Path,
+    clone: &Path,
+    provider: &str,
+    command: &[String],
+) -> Result<std::process::ExitStatus> {
+    use crate::branch_context::BranchView;
+
+    if !clone.is_dir() {
+        bail!(
+            "the workspace clone {} of session {session_id} is not available on this machine \
+             (a session's clone is removed when the session ends)",
+            clone.display()
+        );
+    }
+    match crate::branch_context::plan_branch_view(clone, workspace, provider) {
+        BranchView::BoundOverSourcePath {
+            exec_path,
+            source_path,
+        } => {
+            let (shell, args) = shell_invocation(command)?;
+            let argv: Vec<std::ffi::OsString> =
+                std::iter::once(shell).chain(args).map(std::ffi::OsString::from).collect();
+            crate::branch_context::run_in_bound_view(
+                session_id,
+                &exec_path,
+                &source_path,
+                &source_path,
+                &argv,
+                &mut |_| {},
+            )
+            .await
+        }
+        BranchView::AtProviderPath(path) => {
+            let command = command.to_vec();
+            tokio::task::spawn_blocking(move || run_local(&path, &command))
+                .await
+                .context("the command's waiter ended unexpectedly")?
+        }
+        BranchView::Interposed(_) => {
+            bail!("ah session run: a snapshot workspace is never an interpose branch")
+        }
+    }
+}
+
 /// The exit code this command reports for the command's `status`: its own
 /// code, or `128 + N` when signal `N` ended it, as a shell reports it.
 pub fn exit_code(status: std::process::ExitStatus) -> i32 {
@@ -194,7 +297,7 @@ pub fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// command cannot enter yet. `None` for a local session.
 pub fn refusal(session_id: &str, runtime: &SessionRuntime) -> Option<String> {
     match runtime {
-        SessionRuntime::Local { .. } => None,
+        SessionRuntime::Local { .. } | SessionRuntime::LocalSnapshot { .. } => None,
         SessionRuntime::Devcontainer => Some(format!(
             "session {session_id} runs inside a devcontainer; running a command inside a \
              session's devcontainer is not supported yet ({RUNTIME_SUPPORT_MILESTONE}), and it \
@@ -309,18 +412,40 @@ pub async fn handle_session_run(config: &Config, args: &SessionRunArgs) -> Resul
     if let Some(message) = refusal(&args.session_id, &runtime) {
         bail!("{message}");
     }
-    let SessionRuntime::Local { workspace } = runtime else {
-        bail!("ah session run: no runtime to run the command in");
+    let status = match runtime {
+        SessionRuntime::Local { workspace } => {
+            tracing::info!(
+                session_id = %args.session_id,
+                workspace = %workspace.display(),
+                "running a command in the session's workspace"
+            );
+            let command = args.command.clone();
+            tokio::task::spawn_blocking(move || run_local(&workspace, &command))
+                .await
+                .context("the command's waiter ended unexpectedly")??
+        }
+        SessionRuntime::LocalSnapshot {
+            workspace,
+            clone,
+            provider,
+        } => {
+            tracing::info!(
+                session_id = %args.session_id,
+                workspace = %workspace.display(),
+                clone = %clone.display(),
+                "running a command in a path-preserving view of the session's snapshot workspace"
+            );
+            run_in_snapshot_view(
+                &args.session_id,
+                &workspace,
+                &clone,
+                &provider,
+                &args.command,
+            )
+            .await?
+        }
+        _ => bail!("ah session run: no runtime to run the command in"),
     };
-    tracing::info!(
-        session_id = %args.session_id,
-        workspace = %workspace.display(),
-        "running a command in the session's workspace"
-    );
-    let command = args.command.clone();
-    let status = tokio::task::spawn_blocking(move || run_local(&workspace, &command))
-        .await
-        .context("the command's waiter ended unexpectedly")??;
     Ok(exit_code(status))
 }
 
@@ -371,6 +496,58 @@ mod tests {
             }
         );
         assert_eq!(refusal("ses-1", &SessionRuntime::of(&local)), None);
+    }
+
+    #[test]
+    fn a_session_with_a_clone_bound_over_its_workspace_runs_in_a_view_of_it() {
+        let mut snapshot = session("zfs", RuntimeType::Local, "/work/repo");
+        snapshot.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+            clone_path: "/tmp/ah-zfs-clones/pool-repo-ah_branch_x".to_string(),
+            dataset: "pool/repo-ah_branch_x".to_string(),
+        });
+        let runtime = SessionRuntime::of(&snapshot);
+        assert_eq!(
+            runtime,
+            SessionRuntime::LocalSnapshot {
+                workspace: PathBuf::from("/work/repo"),
+                clone: PathBuf::from("/tmp/ah-zfs-clones/pool-repo-ah_branch_x"),
+                provider: "zfs".to_string(),
+            }
+        );
+        assert_eq!(refusal("ses-1", &runtime), None);
+
+        // A clone recorded at the workspace path itself (a launch that runs
+        // in the clone where it is) is entered there, as before; so is an
+        // empty clone path.
+        for clone_path in ["/work/repo", " "] {
+            snapshot.workspace.bound_clone = Some(ah_rest_api_contract::BoundClone {
+                clone_path: clone_path.to_string(),
+                dataset: String::new(),
+            });
+            assert_eq!(
+                SessionRuntime::of(&snapshot),
+                SessionRuntime::Local {
+                    workspace: PathBuf::from("/work/repo")
+                },
+                "{clone_path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_sessions_missing_clone_is_reported_not_replaced_by_the_source() {
+        let source = tempfile::tempdir().expect("source");
+        let gone = source.path().join("removed-clone");
+        let error =
+            run_in_snapshot_view("ses-1", source.path(), &gone, "zfs", &["true".to_string()])
+                .await
+                .expect_err("a removed clone is refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("not available"), "{message}");
+        assert!(
+            message.contains("removed when the session ends"),
+            "{message}"
+        );
     }
 
     #[test]

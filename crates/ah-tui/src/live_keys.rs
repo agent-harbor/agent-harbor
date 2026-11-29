@@ -8,16 +8,20 @@
 //! In the live recorder's native view every key is the agent's; Agent
 //! Harbor's commands are reached as `keys:ah-leader` followed by the
 //! command's mnemonic follower (`h` the palette, `c` the context breakdown,
-//! `$` the session cost, `v` the Agent Harbor versions, `t` the switch to the
-//! AH TUI) or its own key (`F10`).
-//! [`LIVE_RECORDER_COMMANDS`] is the one table of those commands: the command
-//! palette lists it ([`palette_entries`]), the leader-mode status row names its
-//! prominent members ([`leader_followers`]) and the follower resolution walks it
-//! (`SwitchableSession::handle_live_key`). The key routing itself lives on
+//! `$` the session cost, `v` the Agent Harbor versions, `Tab` the switch to
+//! the AH TUI, `t`, `g` and `e` the workspace tools) or its own key (`F10`).
+//! [`LIVE_RECORDER_COMMANDS`] is the one table of those commands, and
+//! [`WORKSPACE_TOOL_COMMANDS`] adds the workspace tools of the session TUI
+//! (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2): the
+//! command palette lists them ([`session_palette_entries`]), the leader-mode
+//! status row names their prominent members ([`leader_followers`]) and the
+//! follower resolution walks them (`SwitchableSession::handle_live_key`).
+//! The key routing itself lives on
 //! `SwitchableSession`, which owns both views; this module holds the
 //! terminal-agnostic data and the palette model.
 
 use crate::settings::{KeyMatcher, KeyboardOperation, KeymapConfig};
+use crate::workspace_tools::WorkspaceTool;
 
 /// One step through the inbox (`keys:inbox-next` / `keys:inbox-prev`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,10 +106,10 @@ pub struct LiveCommand {
     pub operation: KeyboardOperation,
     /// The command's mnemonic follower (LRK-AREQ3): a binding resolved after
     /// the leader only (`c` for the context breakdown, `$` for the cost
-    /// popup, `t` for the switch to the AH TUI), which acts the same over
+    /// popup, `Tab` for the switch to the AH TUI), which acts the same over
     /// either view and is the key the palette and the leader-mode row name.
     /// It is the command's own operation when the command has no bare key
-    /// anywhere, and a separate operation when it does (`t` for `F4`).
+    /// anywhere, and a separate operation when it does (`Tab` for `F4`).
     pub mnemonic: Option<KeyboardOperation>,
 }
 
@@ -183,6 +187,38 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     ),
 ];
 
+/// The workspace tools' commands (`specs/TUI-PRD.md` § Task Window and
+/// Workspace Tools, TWT-AREQ2), in palette order: each tool's open-or-focus
+/// command, a mnemonic follower of the leader (`t`, `g`, `e`), then each
+/// tool's "Open another …", which has no default key. They are the session
+/// TUI's, which has a [`crate::workspace_tools::WorkspaceTools`] port to run
+/// them; a viewer without one (`ah session attach`, whose palette is
+/// [`attach_palette_entries`]) neither lists nor resolves them.
+pub const WORKSPACE_TOOL_COMMANDS: &[LiveCommand] = &[
+    mnemonic(
+        KeyboardOperation::OpenWorkspaceTerminal,
+        KeyboardOperation::OpenWorkspaceTerminal,
+    ),
+    mnemonic(
+        KeyboardOperation::OpenWorkspaceChanges,
+        KeyboardOperation::OpenWorkspaceChanges,
+    ),
+    mnemonic(
+        KeyboardOperation::OpenWorkspaceEditor,
+        KeyboardOperation::OpenWorkspaceEditor,
+    ),
+    command(KeyboardOperation::OpenNewWorkspaceTerminal),
+    command(KeyboardOperation::OpenNewWorkspaceChanges),
+    command(KeyboardOperation::OpenNewWorkspaceEditor),
+];
+
+/// Every command of the session TUI's live recorder: [`LIVE_RECORDER_COMMANDS`]
+/// then [`WORKSPACE_TOOL_COMMANDS`], the order the follower resolution and
+/// the session palette walk them in.
+pub fn session_commands() -> impl Iterator<Item = &'static LiveCommand> {
+    LIVE_RECORDER_COMMANDS.iter().chain(WORKSPACE_TOOL_COMMANDS.iter())
+}
+
 /// One item of the leader-mode status row (LRK-AREQ5): a command, named by
 /// its follower key ([`command_key_label`]) and a short label.
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +268,23 @@ const LEADER_ROW: &[LeaderRowItem] = &[
         label: "Views",
         paired_with: None,
     },
+    // The workspace tools, each listed only while it is configured
+    // ([`leader_followers_offering`]).
+    LeaderRowItem {
+        operation: KeyboardOperation::OpenWorkspaceTerminal,
+        label: "Shell",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::OpenWorkspaceChanges,
+        label: "Changes",
+        paired_with: None,
+    },
+    LeaderRowItem {
+        operation: KeyboardOperation::OpenWorkspaceEditor,
+        label: "Editor",
+        paired_with: None,
+    },
     LeaderRowItem {
         operation: KeyboardOperation::ScrollUpOneScreen,
         label: "Scroll",
@@ -261,10 +314,9 @@ pub fn primary_key_label(keymap: &KeymapConfig, operation: KeyboardOperation) ->
 
 /// The key that reaches `operation` after the leader, as the palette and the
 /// leader-mode row name it: its mnemonic follower when it has a bound one
-/// (`t` for the switch to the AH TUI), otherwise its own key (`F10`).
+/// (`Tab` for the switch to the AH TUI), otherwise its own key (`F10`).
 pub fn command_key_label(keymap: &KeymapConfig, operation: KeyboardOperation) -> Option<String> {
-    LIVE_RECORDER_COMMANDS
-        .iter()
+    session_commands()
         .find(|cmd| cmd.operation == operation)
         .and_then(|cmd| cmd.mnemonic)
         .and_then(|follower| primary_key_label(keymap, follower))
@@ -394,23 +446,34 @@ pub fn replay_status_shortcuts(
 /// The leader-mode status row, as separate items in display order:
 /// `h All commands`, then each [`LEADER_ROW`] command with its follower key,
 /// then `Esc Cancel` (LRK-AREQ5). A command without a binding is left out.
-/// The row of a session with no hub to read its account from, which lists no
-/// `a Account` ([`leader_followers_offering`]).
+/// The row of a session with no hub to read its account from and no
+/// workspace tool configured, which lists no `a Account` and no tool
+/// ([`leader_followers_offering`]).
 pub fn leader_followers(keymap: &KeymapConfig) -> Vec<String> {
-    leader_followers_offering(keymap, false)
+    leader_followers_offering(keymap, false, &[])
 }
 
 /// [`leader_followers`] for a session whose account popup is offered
-/// (`account_popup`): `a Account` follows `$ Cost`
-/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode, "while the account
-/// popup is offered").
-pub fn leader_followers_offering(keymap: &KeymapConfig, account_popup: bool) -> Vec<String> {
+/// (`account_popup`): `a Account` follows `$ Cost`; and whose `tools` are
+/// configured: `t Shell`, `g Changes` and `e Editor` follow `<view-switcher>
+/// Views`, each while its tool is among `tools`
+/// (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
+pub fn leader_followers_offering(
+    keymap: &KeymapConfig,
+    account_popup: bool,
+    tools: &[WorkspaceTool],
+) -> Vec<String> {
     let palette_key = primary_key_label(keymap, KeyboardOperation::OpenCommandPalette)
         .unwrap_or_else(|| "?".to_string());
     let mut items = vec![format!("{palette_key} All commands")];
     for item in LEADER_ROW {
         if item.operation == KeyboardOperation::ShowAccountPopup && !account_popup {
             continue;
+        }
+        if let Some((tool, _)) = WorkspaceTool::for_operation(item.operation) {
+            if !tools.contains(&tool) {
+                continue;
+            }
         }
         let Some(mut key) = command_key_label(keymap, item.operation) else {
             continue;
@@ -487,7 +550,7 @@ pub struct PaletteEntry {
     pub operation: KeyboardOperation,
     /// The operation's description, as the `?` help names it.
     pub name: String,
-    /// The full key sequence: `Ctrl+6 t`; the inbox commands without the
+    /// The full key sequence: `Ctrl+6 Tab`; the inbox commands without the
     /// leader (`Alt+]`). Empty when the command has no binding.
     pub keys: String,
 }
@@ -522,14 +585,73 @@ impl LiveCommandAvailability {
 }
 
 /// The palette's rows: every command of [`LIVE_RECORDER_COMMANDS`] the
-/// session offers, then the inbox commands while an inbox is available.
+/// session offers, then the inbox commands while an inbox is available,
+/// without the workspace tools; the session TUI's are
+/// [`session_palette_entries`], and `ah session attach`'s are
+/// [`attach_palette_entries`].
 pub fn palette_entries(
     keymap: &KeymapConfig,
     available: LiveCommandAvailability,
     form: LeaderForm,
 ) -> Vec<PaletteEntry> {
+    palette_entries_of(LIVE_RECORDER_COMMANDS.iter(), keymap, available, form)
+}
+
+/// The follower `ah session attach` reads for the switch to the AH TUI, after
+/// the leader (`specs/TUI-Keyboard-Shortcuts.md` § The Leader Key in the Live
+/// Recorder: attach reads the leader followed by `t` or `F4`). The attached
+/// viewer's key scanner (`ah-cli`'s `session_attach_terminal`) matches this
+/// constant's byte, independent of the keymap, and it is not the live
+/// recorder's `keys:switch-to-ah-tui` (`Tab`).
+pub const ATTACH_SWITCH_FOLLOWER: &str = "t";
+
+/// The palette rows of `ah session attach`: [`palette_entries`], whose
+/// switch row names the attached viewer's own follower
+/// ([`ATTACH_SWITCH_FOLLOWER`], `Ctrl+6 t`) rather than the live recorder's
+/// `Tab`, so the row says what the attached viewer does.
+pub fn attach_palette_entries(
+    keymap: &KeymapConfig,
+    available: LiveCommandAvailability,
+    form: LeaderForm,
+) -> Vec<PaletteEntry> {
     let leader = leader_label(keymap, form);
-    let offered = LIVE_RECORDER_COMMANDS.iter().filter(|cmd| available.offers(cmd.operation));
+    palette_entries(keymap, available, form)
+        .into_iter()
+        .map(|mut entry| {
+            if entry.operation == KeyboardOperation::ToggleAgentActivityUi {
+                entry.keys = match &leader {
+                    Some(leader) => format!("{leader} {ATTACH_SWITCH_FOLLOWER}"),
+                    None => ATTACH_SWITCH_FOLLOWER.to_string(),
+                };
+            }
+            entry
+        })
+        .collect()
+}
+
+/// The session TUI's palette rows (LRK-AREQ4): [`palette_entries`] with the
+/// workspace tools' commands ([`WORKSPACE_TOOL_COMMANDS`]) after the live
+/// recorder's. They are listed whether or not a tool is configured: the
+/// palette lists every command, and an unconfigured tool's command reports
+/// the key to set (TWT-AREQ2).
+pub fn session_palette_entries(
+    keymap: &KeymapConfig,
+    available: LiveCommandAvailability,
+    form: LeaderForm,
+) -> Vec<PaletteEntry> {
+    palette_entries_of(session_commands(), keymap, available, form)
+}
+
+/// The palette's rows for `commands`, then the inbox commands while an inbox
+/// is available.
+fn palette_entries_of<'a>(
+    commands: impl Iterator<Item = &'a LiveCommand>,
+    keymap: &KeymapConfig,
+    available: LiveCommandAvailability,
+    form: LeaderForm,
+) -> Vec<PaletteEntry> {
+    let leader = leader_label(keymap, form);
+    let offered = commands.filter(|cmd| available.offers(cmd.operation));
     let behind_leader = offered.map(|cmd| {
         let keys = match (&leader, command_key_label(keymap, cmd.operation)) {
             (Some(leader), Some(key)) => format!("{leader} {key}"),
@@ -724,7 +846,7 @@ mod tests {
             leader_followers(&keymap),
             vec![
                 "h All commands",
-                "t Switch to AH TUI",
+                "Tab Switch to AH TUI",
                 "c Context",
                 "$ Cost",
                 "F10 Close session",
@@ -749,7 +871,7 @@ mod tests {
         );
         let entries = palette_entries(&no_leader, ALL, LeaderForm::Plain);
         assert_eq!(
-            entries[0].keys, "t",
+            entries[0].keys, "Tab",
             "without a leader the bare follower is shown"
         );
     }
@@ -761,12 +883,12 @@ mod tests {
     #[test]
     fn the_account_follower_is_listed_while_the_popup_is_offered() {
         let keymap = KeymapConfig::default();
-        let offered = leader_followers_offering(&keymap, true);
+        let offered = leader_followers_offering(&keymap, true, &[]);
         assert_eq!(
             offered,
             vec![
                 "h All commands",
-                "t Switch to AH TUI",
+                "Tab Switch to AH TUI",
                 "c Context",
                 "$ Cost",
                 "a Account",
@@ -776,7 +898,11 @@ mod tests {
                 "Esc Cancel",
             ]
         );
-        assert!(!leader_followers_offering(&keymap, false).iter().any(|f| f.ends_with("Account")));
+        assert!(
+            !leader_followers_offering(&keymap, false, &[])
+                .iter()
+                .any(|f| f.ends_with("Account"))
+        );
         let rebound = KeymapConfig {
             show_account_popup: Some(vec![
                 crate::settings::KeyBinding::from_string("Ctrl+A")
@@ -787,7 +913,9 @@ mod tests {
             ..KeymapConfig::default()
         };
         assert!(
-            leader_followers_offering(&rebound, true).iter().any(|f| f == "Ctrl+A Account"),
+            leader_followers_offering(&rebound, true, &[])
+                .iter()
+                .any(|f| f == "Ctrl+A Account"),
             "an override is named as the keymap writes it"
         );
         let without = LiveCommandAvailability {
@@ -849,7 +977,7 @@ mod tests {
             let palette = palette_entries(&keymap, ALL, form);
             assert_eq!(
                 palette[0].keys,
-                format!("{leader} t"),
+                format!("{leader} Tab"),
                 "{term_program:?} on {os}"
             );
         }
@@ -911,7 +1039,7 @@ mod tests {
         assert_eq!(keys_of(KeyboardOperation::ShowAccountPopup), "Ctrl+6 a");
         assert_eq!(
             keys_of(KeyboardOperation::ToggleAgentActivityUi),
-            "Ctrl+6 t"
+            "Ctrl+6 Tab"
         );
         assert!(
             without.iter().all(|e| e.operation != KeyboardOperation::ToggleContextSidebar),
@@ -943,6 +1071,108 @@ mod tests {
         assert_eq!(
             palette_entries(&keymap, no_snapshots, LeaderForm::Plain).len(),
             LIVE_RECORDER_COMMANDS.len() - 1
+        );
+    }
+
+    /// The workspace tools' followers follow `F6 Views`, each only while its
+    /// tool is configured, in the spec's order whatever order they are given
+    /// in (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
+    #[test]
+    fn leader_followers_list_only_the_configured_tools() {
+        let keymap = KeymapConfig::default();
+        let all = leader_followers_offering(
+            &keymap,
+            false,
+            &[
+                WorkspaceTool::Editor,
+                WorkspaceTool::Terminal,
+                WorkspaceTool::Changes,
+            ],
+        );
+        assert_eq!(
+            all,
+            vec![
+                "h All commands",
+                "Tab Switch to AH TUI",
+                "c Context",
+                "$ Cost",
+                "F10 Close session",
+                "F6 Views",
+                "t Shell",
+                "g Changes",
+                "e Editor",
+                "PgUp/PgDn Scroll",
+                "Esc Cancel",
+            ]
+        );
+        let some = leader_followers_offering(&keymap, false, &[WorkspaceTool::Editor]);
+        assert!(some.iter().any(|f| f == "e Editor"), "{some:?}");
+        assert!(
+            !some.iter().any(|f| f == "t Shell" || f == "g Changes"),
+            "{some:?}"
+        );
+        assert!(
+            !leader_followers(&keymap).iter().any(|f| f.ends_with("Shell")),
+            "no tool configured, none listed"
+        );
+    }
+
+    /// `ah session attach` switches on leader `t` (or `F4`), not on the live
+    /// recorder's `Tab`, and its palette says so; every other row is the
+    /// shared palette's (`specs/TUI-Keyboard-Shortcuts.md`).
+    #[test]
+    fn attach_palette_names_attachs_own_switch_follower() {
+        let keymap = KeymapConfig::default();
+        let shared = palette_entries(&keymap, NO_INBOX, LeaderForm::Plain);
+        let attach = attach_palette_entries(&keymap, NO_INBOX, LeaderForm::Plain);
+        assert_eq!(attach.len(), shared.len());
+        for (a, s) in attach.iter().zip(&shared) {
+            if a.operation == KeyboardOperation::ToggleAgentActivityUi {
+                assert_eq!(a.keys, "Ctrl+6 t");
+                assert_eq!(s.keys, "Ctrl+6 Tab", "the live recorder's is Tab");
+            } else {
+                assert_eq!((&a.name, &a.keys), (&s.name, &s.keys));
+            }
+        }
+        assert!(attach.iter().any(|e| e.operation == KeyboardOperation::ToggleAgentActivityUi));
+    }
+
+    /// The session palette adds the workspace tools after the live
+    /// recorder's commands: each open-or-focus command by its follower, each
+    /// "Open another …" without a key; the attach viewer's rows have none.
+    #[test]
+    fn session_palette_adds_the_workspace_tools() {
+        let keymap = KeymapConfig::default();
+        let shared = palette_entries(&keymap, NO_INBOX, LeaderForm::Plain);
+        let session = session_palette_entries(&keymap, NO_INBOX, LeaderForm::Plain);
+        assert_eq!(session.len(), shared.len() + WORKSPACE_TOOL_COMMANDS.len());
+        assert!(
+            shared.iter().all(|e| WorkspaceTool::for_operation(e.operation).is_none()),
+            "{shared:#?}"
+        );
+        let tools: Vec<(&str, &str)> = session[shared.len()..]
+            .iter()
+            .map(|e| (e.name.as_str(), e.keys.as_str()))
+            .collect();
+        assert_eq!(
+            tools,
+            vec![
+                (
+                    "Open (or focus) a terminal in the task's workspace",
+                    "Ctrl+6 t"
+                ),
+                (
+                    "Open (or focus) the configured VCS changes viewer on the task's branch",
+                    "Ctrl+6 g"
+                ),
+                (
+                    "Open (or focus) the configured editor on the task's workspace",
+                    "Ctrl+6 e"
+                ),
+                ("Open another terminal", ""),
+                ("Open another changes viewer", ""),
+                ("Open another editor", ""),
+            ]
         );
     }
 }

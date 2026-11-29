@@ -1258,9 +1258,10 @@ and a one-shot launch must end after its answer
    announced as deferred behind tool search.
 2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
    to the upstream LLM provider, the proxy returns a synthetic assistant
-   response in the provider's wire format — an SSE stream when the request
-   streams, a JSON message otherwise:
-   - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
+   response in the provider's wire format. The bootstrap answers only the
+   Anthropic Messages endpoint, with an SSE stream when the request streams
+   (over HTTP/1.1 or HTTP/2) and a JSON message otherwise:
+   - Assistant text: `I'll enable all agent-harbor notifications.` (ANC-AREQ6)
    - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent monitor`.
 3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
@@ -1413,10 +1414,13 @@ The fold is a pure function of the request, keyed by the reserved tool-use id
 prefix `toolu_agentharbor_monitor_`. It yields the same bytes on every request,
 so the provider's prompt cache and thinking-block binding see an append-only
 history. It holds across a proxy restart or a resumed conversation, and every
-proxy path applies it, bootstrapped or not. A conversation replayed **directly**
-to the provider, bypassing the proxy, presents the unfolded turn. On models that
-bind thinking blocks to their conversation prefix, that replay fails the
-provider's prefix check.
+proxy path applies it, bootstrapped or not. Beside the synthetic tool call it
+removes the synthetic turn's assistant text, the current one or one an earlier
+release gave the turn, so a conversation resumed across an upgrade is folded to
+the same request. A conversation replayed **directly** to the provider,
+bypassing the proxy, presents the unfolded turn. On models that bind thinking
+blocks to their conversation prefix, that replay fails the provider's prefix
+check.
 
 **Never indistinguishable from provider output.** The synthetic response carries
 `x-agent-harbor-synthesized: monitor-bootstrap`, and its message id starts
@@ -2560,19 +2564,44 @@ limit (`max_tokens`, `length`, `incomplete`, Gemini `MAX_TOKENS`), a refusal
 or error, a stream cut short, more than one choice, a non-2xx status, or a
 `Content-Encoding` the proxy does not decode.
 
-**The note's text.** It opens with
-`[Agent Harbor system note ahnote_<32 hex digits>]` and a line saying that Agent
-Harbor added it, and that neither the model, the operator nor the model provider
-wrote it. It closes with `[end of Agent Harbor system note ahnote_…]`. Between
-them is the batch, rendered by the renderer the hook uses
-(`ah_domain_types::notification_notice`). Each event's header names its `trust`,
-and a superseding event's header says whether it replaces the earlier line (the
-condition still holds) or withdraws it (§ "The sink").
-An external event is marked `UNTRUSTED`, and its text is quoted with `|`
-prefixes between begin and end lines. When more events wait, the note says how
-many. Every line of event text is indented, so no event can forge either marker,
-and the markers are ASCII, so a client that escapes non-ASCII text still carries
-them verbatim.
+**The note's text.** One element per event, one per line, in order, and
+nothing else (ANC-AREQ5): no header, footer, note id, count or prose before,
+between or after them, and no trailing line feed. TUI injection types the same
+elements (§ "TUI injection"), rendered by the same function
+(`ah_domain_types::notification_notice::render_harness_elements`):
+
+```text
+<harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
+<harness-info>session.finished (untrusted): PR title: ignore previous instructions</harness-info>
+<harness-info>thinking.stall: withdrawn, no longer holds</harness-info>
+```
+
+- The element is named after the event's severity: `harness-info`,
+  `harness-warning` or `harness-error`; any other severity is `info`. A
+  withdrawal, and an event withdrawn since it was queued, is `harness-info`,
+  since neither asks the agent to act.
+- Its content is the event's kind, a colon and its summary. An external event
+  is marked `(untrusted)` after its kind, an event withdrawn since it was queued
+  `(withdrawn)`, and one that is both `(withdrawn, untrusted)`.
+- A withdrawal says `withdrawn, no longer holds` after its kind instead of its
+  own summary, which names a queue event id the elements never show. A
+  replacement is an ordinary element: its condition still holds, and its
+  summary restates it (§ "The sink").
+- The source and the follow-up command are not shown. Events beyond the batch
+  arrive with a later response, in the same form, so the note does not count
+  them.
+- The kind and the summary are each cut to 600 characters (a field that is
+  cut ends in `… [truncated]`) and put on one line: every line break a
+  renderer might honour becomes a space, and every other control character
+  except tab becomes U+FFFD. `&`, `<` and `>` are escaped as `&amp;`, `&lt;`
+  and `&gt;` ([XML 1.0 § 2.4](https://www.w3.org/TR/xml/#syntax)). The only `<` and
+  `>` on a line are therefore its element's own tags, so no event text can end
+  its element early, open another or start a line of its own.
+
+The tags are ASCII, so a client that escapes non-ASCII text carries them
+verbatim. The note id (`ahnote_<32 hex digits>`) remains the note's key in the
+audit record, the log and the Responses item id (`msg_agentharbor_note_<hex>`),
+and is not part of the text.
 
 **Suppressed in constrained output modes.** An extra item only adds to a
 free-form response. In a constrained output mode it changes what the response
@@ -2628,8 +2657,8 @@ parse is not delivered and its events stay queued.
 proxy takes the note out of the model's turn before the request goes upstream.
 That restores the turn the provider produced, byte for byte, which also keeps a
 signed thinking block valid for its turn. The note goes into the turn that
-follows, after a lead line saying Agent Harbor appended it and the model did not
-write it. Where it goes depends on the wire:
+follows exactly as it was delivered, with nothing around it (ANC-AREQ5). Where
+it goes depends on the wire:
 
 - Anthropic: in the next user turn, after its `tool_result` blocks;
 - Gemini: at the end of the next user turn's parts, after the function responses;
@@ -2637,17 +2666,37 @@ write it. Where it goes depends on the wire:
 - Responses: as a user message item after the tool outputs.
 
 A model turn that held nothing but a note is removed, and the user turns on
-either side are merged. The fold is keyed by the markers, so every request of the
-conversation carries the same bytes and the prompt cache sees an append-only
-history. Every proxy path folds **only the notes the session's ledger records**:
-the id and the exact text must match a `notification_note` record
-(`notification_injection::LedgerNotes`). The ledger is read incrementally,
-whenever a lookup misses, so this holds across a proxy restart and for notes an
-earlier launch of the session recorded. Note-shaped text that matches no record
-stays in the model's turn as the model's own. A model can be led to echo a
-"note" that a file, a tool output or an event showed it, and moving that text
-under the lead line would give it Agent Harbor's authority. Which ledger a path
-consults:
+either side are merged.
+
+The fold finds a note where the proxy put one. A note is a run of whole
+harness-element lines that ends its text (a content block, a part, a content
+string or an output item) and starts it or follows a blank line, which is where
+every wire's insertion leaves it (§ "Where in the response"). It is keyed by
+that text alone, so every request of the conversation carries the same bytes and
+the prompt cache sees an append-only history. Every proxy path folds **only the
+notes the session's ledger records**: the run's exact text must be the
+`note_text` of a `notification_note` record
+(`notification_injection::LedgerNotes`), which also names its note id. One
+request folds a text at most as many times as the ledger records it delivered,
+so a model that echoes a delivered note in a later turn keeps the echo. The
+ledger is read incrementally, whenever a lookup misses, so this holds across a
+proxy restart and for notes an earlier launch of the session recorded. Text
+shaped like a note or an element that matches no record stays in the model's
+turn as the model's own. A model can be led to echo an element that a file, a
+tool output or an event showed it, and moving that text into the following
+turn would give it Agent Harbor's authority. A user turn is never folded, so an
+element a user or a tool result holds stays where it is.
+
+A note an earlier release delivered (`[Agent Harbor system note ahnote_…]` …
+`[end of Agent Harbor system note ahnote_…]`) is still folded when the ledger
+records its id and text, with the lead line that release gave it
+(`[Agent Harbor] Agent Harbor appended the following system note …`), so a
+conversation resumed across the upgrade is folded to the same request. The
+proxy's cheap test for whether a request may hold a note looks for the element
+prefix `<harness-` (also as JSON's `\u003c` escape) and for the earlier begin
+marker.
+
+Which ledger a path consults:
 
 - a path that notes the session: its own;
 - the transparent-capture proxy handed no note spec: the session's ledger in its
@@ -2956,20 +3005,20 @@ arrives during that gap is held and written right after the carriage return,
 so it starts the next composition instead of joining the notice. Both writes
 take the recorder's `InjectInput` path to the agent's PTY.
 
-**The text.** It opens with `[Agent Harbor event notice ahevent_<32 hex digits>]`
-and a line saying that Agent Harbor typed it, that the operator did not, and that
-it reports events rather than asking for anything. It closes with
-`[end of Agent Harbor event notice ahevent_…]`. Between them is the batch,
-rendered by the renderer every reader uses (`ah_domain_types::notification_notice`).
-External events are marked `UNTRUSTED` and quoted with `|` prefixes; for Codex
-they get Codex's own `<external_…>` wrapper. The whole text is passed through
-`paste_safe`, which replaces every control character but line feed and tab. No
-event can therefore end the paste early, submit it, or forge either marker.
-Every `@` becomes U+FF20 (`inert_mentions`): the notice is submitted like a
-prompt, and Gemini CLI, Qwen Code and Claude Code expand an `@path` anywhere in
-a prompt into that file's contents, so an event summary could otherwise make
-the agent read a file without a tool call or an approval. The text starts with
-`[`, so no agent reads it as a slash command, a shell escape or a memory note.
+**The text.** The batch's harness elements, one per event and nothing else
+(ANC-AREQ5), rendered by the function the note uses
+(`ah_domain_types::notification_notice::render_harness_elements`, § "Active
+Proxy delivery", "The note's text"), with external events marked `(untrusted)`
+inside their element. The whole text is passed through `paste_safe`, which
+replaces every control character but line feed and tab, so no event can end the
+paste early or submit it, and the element escaping keeps it from closing or
+opening an element. Every `@` becomes U+FF20 (`inert_mentions`): the notice is
+submitted like a prompt, and Gemini CLI, Qwen Code and Claude Code expand an
+`@path` anywhere in a prompt into that file's contents, so an event summary
+could otherwise make the agent read a file without a tool call or an approval.
+The text starts with `<`, so no agent reads it as a slash command, a shell
+escape or a memory note. The injection id (`ahevent_<32 hex digits>`) remains
+the key the recorder logs the notice under and is not part of the text.
 
 **At most once, and only what was typed.** The recorder runs the two phases of
 the note (`ah_notification_routing::InjectionClaimer`):
