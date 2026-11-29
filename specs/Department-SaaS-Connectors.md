@@ -918,9 +918,10 @@ server writing no file, with these differences and additions:
 > **Status (M6, agent-proposed, `approval: pending`, M6 Spec Changes):**
 > ☐ not built. Decision O asked which single approval category each of
 > these tools routes to. The capability model answers it: each tool names a
-> capability, and the Google Docs tools escalate on their target folder
-> (§ Capabilities and Grant Bundles for Connector Tool Calls, "Write
-> capabilities" and "Argument-conditioned selection", approval pending).
+> capability, and the Google Docs tools escalate on the folders that
+> contain their target document (§ Capabilities and Grant Bundles for
+> Connector Tool Calls, "Write capabilities" and "Argument-conditioned
+> selection", approval pending).
 > This subsection gives each tool its rule, arguments, request, result and
 > credential under that model. Until it is approved and built, the eight
 > tools stay as built: in no manifest tier (the gateway refuses them as
@@ -948,11 +949,22 @@ and `google-workspace-docs` declares that option: `key = "legal_folder_ids"`,
 `type = "json"`,
 `schema = { type = "array", items = { type = "string", pattern = "^[A-Za-z0-9_-]{1,255}$" } }`,
 no `default` (a `json` option takes none yet, [Extensions](Extensions.md)),
-label "Drive folders whose documents are legal documents". An operator who
-has not set it gets every reply under `docs.suggest.legal`, as § The manifest
-rule states. The condition matches when any ancestor folder of the document is
-in the list (operator, 2026-11-27 (relayed by fm-mgr), open question 6), so
-listing a legal folder covers the folders inside it.
+label "Drive folders whose documents, at any depth, are legal documents". An
+operator who has not set it gets every reply under `docs.suggest.legal`, as
+§ The manifest rule states.
+
+`$.folder_ids` is the document's whole ancestor chain, which the connector
+checks against Drive before it writes (`gdocs.comments.reply` below). The
+entry matches when any id in the chain is a legal folder, the capability
+section's rule for an array field, so a document anywhere under a legal
+folder gets `docs.suggest.legal`. This is the operator's answer to the
+capability section's open question 6, nested legal folders: an ancestor
+walk (operator, 2026-11-27 (relayed by fm-mgr); the text below is
+agent-proposed, `approval: pending`). A call without `folder_ids` names no
+chain, so the entry matches and the call is under `docs.suggest.legal`. The
+capability section's own edit for that answer (approved 2026-11-28 by
+operator, relayed by fm-mgr) makes `folder_ids` optional and bounds it at
+100 folders, as this subsection does.
 
 **What every write function does.** The finance and marketing rules hold
 (§ Finance connector handlers, "Write functions"; § Marketing and CRM
@@ -982,34 +994,118 @@ thread of a Google Docs document.
 
 - Arguments:
   - `document_id` and `comment_id`, ids;
-  - `folder_ids`, optional, 1 to 100 ids: the document's ancestor folders,
-    its parent first and then each folder's parent, up to a folder that has
-    no parent. An agent that cannot list them all leaves the argument out,
-    which puts the call under `docs.suggest.legal`;
+  - `folder_ids`, the document's ancestor chain in Drive, nearest first:
+    the document's parent folder, that folder's parent, and so on up to and
+    including the root folder of its My Drive or shared drive. Optional; when
+    present, an array of 1 to 100 distinct ids. An agent that cannot list
+    the whole chain leaves it out, which puts the call under
+    `docs.suggest.legal`;
   - `content`, the reply as plain text, 1 to 4096 characters.
-- The folder check comes first, as the capability section requires
-  ("Argument-conditioned selection", item 2). The function reads the file:
-  `GET https://www.googleapis.com/drive/v3/files/{document_id}?fields=id,mimeType,parents,trashed&supportsAllDrives=true`
-  ([files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get)).
-  It refuses the call with `-32602`, writing nothing, unless the `mimeType`
-  is `application/vnd.google-apps.document` and `trashed` is not `true`.
-- When `folder_ids` is present, the function then walks the ancestors. A
-  Drive item has at most one parent
-  ([single-parent model](https://developers.google.com/workspace/drive/api/guides/ref-single-parent)).
-  Starting from the document's parent, it reads each folder with
-  `GET https://www.googleapis.com/drive/v3/files/{folder_id}?fields=id,parents&supportsAllDrives=true`
-  and stops at a folder with no `parents`. It refuses the call with
-  `-32602`, writing nothing, unless the folders it read equal `folder_ids`,
-  in order. A walk that cannot complete refuses the call too, writing
-  nothing: a non-`2xx` answer is the provider error, and a chain longer than
-  100 folders, or a document whose `parents` is absent, is `-32602`. The call
-  is already under a settled capability, so the only fail-closed outcome left
-  is refusal (§ The manifest rule, "When the walk cannot complete").
-- When `folder_ids` is absent, the call was selected under
-  `docs.suggest.legal`, the stricter capability, and the function does not
-  walk.
-- Every read runs in the executor with the executor credential, like the
-  write. A `404` is the provider error, and nothing is written.
+- **Why the agent states the whole chain.** The server selects the
+  capability from the arguments before anything is sent (the capability
+  section's "Argument-conditioned selection", items 1 and 3), so what it
+  reads must be what the connector then proves against Drive. The connector
+  writes only when Drive's chain equals `folder_ids` element for element,
+  down to the root. Every folder above the document is then in the array the
+  server tested, and a legal ancestor selects `docs.suggest.legal`. An agent
+  that leaves out a legal ancestor, stops below the root, or names a
+  non-legal folder alone has a chain unequal to Drive's, and the call is
+  refused with nothing written. A single `folder_id` that only had to be some
+  ancestor would not do: a document in a non-legal folder inside a legal one
+  could be sent under the non-legal folder and get `docs.suggest`. Nor does
+  the connector compare the chain with `legal_folder_ids` itself: that would
+  be a second evaluation that could disagree with the server's.
+- **Without `folder_ids`** the call was selected under
+  `docs.suggest.legal`, and the connector does not walk. It still reads the
+  document (step 1 below, without the `parents` check) and refuses a file
+  that is not a Google Doc or is trashed, so such a call sends one read and
+  then the write.
+- **The ancestor walk** comes first, as the capability section requires
+  ("Argument-conditioned selection", item 2). Every read is Drive v3
+  [files.get](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/get)
+  with `supportsAllDrives=true`, run in the executor with the executor
+  credential, like the write. A Drive file has one parent folder
+  (`parents` in the
+  [File resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/files):
+  "A file can only have one parent folder"; and
+  [Shared drives overview](https://developers.google.com/workspace/drive/api/guides/about-shareddrives):
+  "Shared drive files must have exactly one parent"). The walk still
+  compares `parents` as a whole list, so a `parents` with more than one
+  entry is refused rather than searched. A shortcut
+  (`application/vnd.google-apps.shortcut`) is neither a document nor a
+  folder, so a shortcut named anywhere in the call is refused.
+  The walk stops at the first check that fails, sends no further read, and
+  refuses the call with `-32602`. The error's message names the reason and
+  the index in `folder_ids` where Drive's chain differs. No write is sent.
+  1. The document:
+     `GET https://www.googleapis.com/drive/v3/files/{document_id}?fields=id,mimeType,parents,trashed,driveId&supportsAllDrives=true`.
+     The `mimeType` must be `application/vnd.google-apps.document`,
+     `trashed` must not be `true`, and `parents` must be exactly
+     `[folder_ids[0]]`.
+  2. Each folder, for `i` from 0 to the last index `n - 1`:
+     `GET https://www.googleapis.com/drive/v3/files/{folder_ids[i]}?fields=id,mimeType,parents,driveId&supportsAllDrives=true`.
+     The `mimeType` must be `application/vnd.google-apps.folder`, and
+     `driveId` must equal the document's (both absent for My Drive). Below
+     the last index, `parents` must be exactly `[folder_ids[i + 1]]`. At the
+     last index, `parents` must be absent or empty.
+  3. The chain must end at a root, not merely at a folder whose parent the
+     credential cannot see. For a document in a shared drive, the last id
+     must equal the document's `driveId`, which is also the id of the shared
+     drive's top-level folder (`id` in the
+     [Drive resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/drives)).
+     For a My Drive document, the connector reads
+     `GET https://www.googleapis.com/drive/v3/files/root?fields=id&supportsAllDrives=true`
+     (the alias `root` names the caller's My Drive root folder,
+     [Create and populate folders](https://developers.google.com/workspace/drive/api/guides/folder)),
+     and the last id must equal the `id` it returns. Each comparison fails
+     closed: if Drive identified a root differently, the call is refused,
+     never let through under the weaker capability. Two facts the walk
+     relies on are not documented and have not been checked against Drive:
+     that `files.get` of a shared drive's top-level folder returns the
+     folder `mimeType` and the drive's `driveId`, and that a root folder's
+     `parents` is absent. If the first is wrong, every call naming
+     `folder_ids` for a shared-drive document is refused; if the second is,
+     every call naming `folder_ids` is. Either way the call can be held
+     again without `folder_ids`, under `docs.suggest.legal` (M6 Outstanding
+     Tasks).
+
+  So a document whose chain cannot be followed to a root the executor
+  credential can name is never written to under a `folder_ids` the call
+  names. That includes a document in another user's My Drive shared with
+  that account: its chain ends at the owner's root, which is neither a
+  shared drive's id nor the credential's own `root`, or at a folder whose
+  parent the credential cannot read. The agent may hold such a call again
+  without `folder_ids`, under `docs.suggest.legal`.
+
+- **The depth cap.** `folder_ids` holds at most 100 ids, the bound of the
+  capability section's item 2 ("When the walk cannot complete") and Drive's
+  nesting limit: a My Drive "can't contain more than 100 levels of nested
+  folders"
+  ([Create and populate folders](https://developers.google.com/workspace/drive/api/guides/folder)).
+  When the 100th folder still has a parent, the walk refuses at step 2,
+  reason `ancestor_chain_too_deep`, and the agent may hold the call again
+  without `folder_ids`. The cap bounds the reads per call. A longer chain
+  array is `-32602` with nothing sent.
+- **The request count.** A call with a chain of `n` folders sends at most
+  `n + 2` reads (the document, the `n` folders, and the My Drive root
+  lookup, which a shared-drive document does not need), so at most 102, and
+  then the one write. A refused walk sends fewer reads and no write.
+- **Errors.** A malformed argument (a missing or unknown key, a bad id, an
+  empty chain, more than 100 ids, a repeated id, out-of-bound `content`) is
+  `-32602` with nothing sent. A chain that differs from Drive's, a file that
+  is not a Google Doc, a trashed document, a non-folder ancestor, a
+  `driveId` that differs, a chain that ends below its root, or one past the
+  depth cap is `-32602` after the reads that found it, with no write sent.
+  A non-`2xx` answer to any read, including a `404` for a document or folder
+  the credential cannot see, is the provider error, and nothing is written.
+- **Time of check.** The walk runs at execution, immediately before the
+  write, so a document moved after the proposal was filed or approved is
+  refused: its chain no longer equals the approved arguments, and the server
+  re-selects on those same arguments (APR-AREQ10). Drive offers no
+  precondition on a file's parents for `replies.create`, so a move between
+  the last read and the write is not detected. The window is the
+  milliseconds between two requests, and no tool of the connector moves a
+  file.
 - The request:
   `POST https://www.googleapis.com/drive/v3/files/{document_id}/comments/{comment_id}/replies?fields=id,content,createdTime,author(displayName,emailAddress)`
   with the body `{"content": <content>}`
@@ -1181,7 +1277,7 @@ The reasons for each scope:
 - **Google.** `replies.create` accepts only `drive` or `drive.file`.
   `drive.file` reaches only files the application created or the user
   opened with it, so it cannot reach an arbitrary contract. `drive` also
-  covers the folder check's `files.get`. Google lists `drive` as a
+  covers the ancestor walk's `files.get` reads. Google lists `drive` as a
   restricted scope: an OAuth client used beyond its owner's organization
   needs Google's verification. The `google-workspace` sign-in profile must
   allow requesting it for this credential.
@@ -1225,8 +1321,8 @@ Options:
 
 - (a) **A comment that carries the proposed text.** The tool takes
   `document_id`, `folder_ids`, the text to change (`quoted_text`) and the
-  replacement (`proposed_text`). The connector applies the same folder
-  check and creates one unanchored Drive comment
+  replacement (`proposed_text`). The connector applies the same ancestor
+  walk and creates one unanchored Drive comment
   (`POST /drive/v3/files/{document_id}/comments?fields=…` with `content`
   quoting both). A person in the document then applies the change or
   rejects it. The capability stays `docs.suggest`, escalated as for replies,
