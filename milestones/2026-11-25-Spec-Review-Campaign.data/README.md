@@ -127,3 +127,37 @@ State at 2026-11-28 12:30 EET (manager window `spec-review` on m4):
 - Closing out: run `fleet-campaign close` after `landcheck` for every finished session; remove `~/spec-review-filing/<slug>` on the host after its report is copied back.
 
 Confirmation batches (updated 2026-11-28 14:50 EET): `confirm-mc-b1` (metacraft-specs) and `confirm-ct-b1` (codetracer-specs) reported and were closed; their reports are `experiment/confirm-report-mc-b1.md` and `experiment/confirm-report-ct-b1.md`, their friction notes `experiment/filing-friction-*.md`. `confirm-ah-b1` (agent-harbor, 11 clusters) and `confirm-mdg-b1` (metacraft-dev-guidelines, 3 clusters) failed to start at 14:00 (the Agent Harbor hub at `macbook-2012` did not answer; a direct start hit the host login's usage limit) and were launched again at 14:45 when the hub answered.
+
+## State at 2026-11-29 19:45 EET
+
+Five review rounds are done or nearly done. All numbers come from the submission logs of the run directories
+(`~/spec-review-run`, `-r2`, `-r2b`, `-r3`, `-r4`, `-r5`) and the committed confirmation reports.
+
+| Round    | What                                                                            | Attempts | Answers  |
+| -------- | ------------------------------------------------------------------------------- | -------- | -------- |
+| 1        | 74 first-round clusters (agent-harbor and platform packed from the stale `dev`) | 85       | 74       |
+| 2 wave 1 | 30 spec-repo clusters re-packed from the latest text                            | 30       | 29       |
+| 2 wave 2 | agent-harbor and platform from `agents`, one cluster split in three             | 35       | 27       |
+| 3        | 95 coverage clusters (documents no cluster covered), no primers                 | 99       | 93       |
+| 4        | clean-state re-review of the 57 clusters whose specs changed                    | 60       | 57       |
+| 5        | clean-state re-review of the 14 clusters changed since round 4                  | 16       | 13 of 14 |
+
+- 325 attempts, 293 answers (9.0 M characters), 0 attempts without `--deep-think`. Median review 13 minutes,
+  90th percentile 23. About 10% of attempts hang for an hour with "nothing delivered" and succeed on a retry.
+- About 80 confirmation sessions, median 17 minutes, longest 41. Reports: `experiment/confirm-report-*.md`.
+- Spec commits audited for a recorded gap: four audits (`~/spec-review-run/reports/gap-audit*.md`), about 85
+  commits, 5 weak ones, all fixed by the two gap-fix sessions (`experiment/confirm-report-gap-record-fix*.md`).
+- Convergence: the share of clusters whose specs changed since their last review fell from 37% (after round 3)
+  to 25% (after round 4). Reprobuild-specs mostly returns "already specified"; agent-harbor and codetracer-specs
+  still hold real findings.
+
+Open:
+
+- Round 5: `cov-codetracer-specs-spec-planned-features-s2` is on its retry; batches `r5mc2` and `r5mc3` run.
+- 32 commits to the `agents` branch of agent-harbor and platform wait for the consolidated landing
+  (`pending-push.md`). Do not delete those clones.
+- Four single files over 0.9 M characters are held out of review (list in `~/spec-review-run-r3`, file `too-big.tsv`):
+  operator decision pending.
+- The <zaharyk@gmail.com> browser profile fails in automated runs (a page dialog) and is unused. Keychain access for
+  the other profiles works.
+- Host disk: the workstation volume is under the 42 GiB floor (about 17 GiB free), filled by the `repro` caches.
