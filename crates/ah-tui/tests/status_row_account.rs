@@ -1589,6 +1589,13 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
     )
     .expect("client");
     session.set_account_source(RestAccountSource::new(client, SESSION));
+    // The first poll is drawn within the poll interval (RA-M11): a test's
+    // short interval puts it within moments.
+    session
+        .activity_mut()
+        .session_usage_mut()
+        .account_mut()
+        .set_poll_interval(Duration::from_millis(50));
     let row = row_until(&mut session, 120, TALL, |row| {
         row.contains("\u{27f3} 1h40m")
     })

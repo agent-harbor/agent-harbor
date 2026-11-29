@@ -1112,6 +1112,26 @@ pub(crate) async fn proxy_note_for_launch(
     })
 }
 
+/// Whether the notification hook `hook` describes is one the adapter installs:
+/// the agent's reported version is inside the hook contract's verified range
+/// (`NotificationCapability::verified_hook`). A hook launch is configured for
+/// every Codex and Gemini CLI launch; the adapter installs it only then.
+pub(crate) fn notification_hook_is_verified(
+    agent: AgentSoftware,
+    hook: &ah_agents::notification_capability::NotificationHookLaunch,
+) -> bool {
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    ah_agents::notification_capability::notification_capability_for_key(
+        &key,
+        hook.agent_version.as_deref(),
+    )
+    .verified_hook()
+    .is_some()
+}
+
 /// The TUI-injection decision for this launch (Agent Notification Channel M6,
 /// `inject-next-turn` / `inject-mid-turn`; `specs/Agent-Notification-Channel.md`
 /// § "TUI injection"), which `ah agent start` hands the recorder that owns the
@@ -3841,6 +3861,12 @@ pub struct AgentStartArgs {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// Labels (`k=v`) for the task a Direct API launch creates. Set by the
+    /// launchers' `--label` ([`crate::common_agent_flags::CommonAgentFlags`]);
+    /// `ah agent start` itself takes none.
+    #[arg(skip)]
+    pub labels: Vec<String>,
+
     /// A prompt snapshot the launching server already assembled for this
     /// session (`specs/Enabled-Practices.md` § "Prompt assembly"). Its system
     /// text and task-turn text are delivered verbatim and nothing is
@@ -4429,6 +4455,14 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
+    /// The session prompt's notification section (ANC-AREQ4;
+    /// [`super::notification_prompt`]) when it could not be delivered at
+    /// launch because the launch had no initial turn: it rides the first
+    /// follow-up with the rest of the system text
+    /// ([`Self::role_preamble_for_first_follow_up`]). Set by `run`, not a flag.
+    #[arg(skip)]
+    pub notification_section_follow_up: Option<String>,
 
     /// The session row this launch registered for itself and must settle when
     /// its agent exits: under a bare recorder that reports to the local daemon,
@@ -8890,10 +8924,69 @@ impl AgentStartArgs {
         if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
         }
-        match self.resolve_prompt_snapshot()? {
-            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent),
-            None => Ok(None),
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let preamble = match &snapshot {
+            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent)?,
+            None => None,
+        };
+        // The notification section rides with the system text it belongs
+        // after (ANC-AREQ4), when the launch had no initial turn to carry it.
+        Ok(match (&self.notification_section_follow_up, preamble) {
+            (Some(section), Some(preamble)) => {
+                Some(super::notification_prompt::insert_after_system_text(
+                    &preamble,
+                    snapshot.as_ref().map_or("", |snapshot| snapshot.system_text.as_str()),
+                    section,
+                ))
+            }
+            (Some(section), None) => Some(section.clone()),
+            (None, preamble) => preamble,
+        })
+    }
+
+    /// Deliver the session prompt's notification section for `tier`
+    /// (ANC-AREQ4; [`super::notification_prompt`]) on the channel the
+    /// session's system text travels on. A `none` session gets none.
+    ///
+    /// # Errors
+    ///
+    /// A section that cannot be loaded, and a prompt snapshot whose recorded
+    /// delivery is unknown.
+    pub(crate) fn deliver_notification_section(
+        &mut self,
+        config: &mut AgentLaunchConfig,
+        tier: ah_agents::notification_capability::NotificationTier,
+    ) -> anyhow::Result<()> {
+        use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        let Some(section) = load_section(&self.ah_lib, tier)? else {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_prompt",
+                tier = tier.as_str(),
+                "no notification reader reaches the session, so its prompt has no notification \
+                 section"
+            );
+            return Ok(());
+        };
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let delivery = deliver_section(
+            config,
+            self.agent,
+            snapshot.as_ref(),
+            self.resume_session_file.is_some(),
+            &section,
+        )?;
+        if delivery == SectionDelivery::FirstFollowUp {
+            self.notification_section_follow_up = Some(section);
         }
+        tracing::info!(
+            component = "ah-cli",
+            operation = "notification_prompt",
+            tier = tier.as_str(),
+            delivery = ?delivery,
+            "the session prompt carries the notification section of its tier"
+        );
+        Ok(())
     }
 
     /// Resolve the model string for the remote `AgentChoice`.
@@ -8918,6 +9011,50 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
+    }
+
+    /// `--label k=v` values as the request's label map.
+    ///
+    /// Strict: a value without `=`, an empty key, a key with whitespace or
+    /// control characters, and one key given two different values are refused
+    /// with the syntax. Keys in a namespace the server writes or polices are
+    /// refused here too (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
+    /// `agentHarbor*`, any case): the server would refuse them, and a worker
+    /// launch is the wrong place to learn that late. The dedicated flags
+    /// (`--executor`, `--role`, ...) set the labels those namespaces mean.
+    pub(crate) fn parse_launch_labels(
+        labels: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let mut parsed = std::collections::HashMap::new();
+        for label in labels {
+            let Some((key, value)) = label.split_once('=') else {
+                anyhow::bail!("Invalid label '{label}'. Use k=v syntax.");
+            };
+            if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!(
+                    "Invalid label '{label}'. Use k=v syntax: the key is non-empty and has no \
+                     whitespace."
+                );
+            }
+            let lower = key.to_ascii_lowercase();
+            if lower.starts_with("ah.manager.")
+                || lower.starts_with("ah.workspace.")
+                || lower.starts_with("ah.launch.")
+                || lower.starts_with("agentharbor")
+            {
+                anyhow::bail!(
+                    "label '{key}' is in a namespace the server owns (ah.manager.*, \
+                     ah.workspace.*, ah.launch.*, agentHarbor*) and cannot be set with --label; \
+                     use the launch flag that means it (--executor, --role, ...)"
+                );
+            }
+            if let Some(previous) = parsed.insert(key.to_string(), value.to_string()) {
+                if previous != value {
+                    anyhow::bail!("label '{key}' is given two different values");
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     /// Build the [`CreateTaskRequest`] a Direct API `agent start` POSTs to the
@@ -9090,7 +9227,9 @@ impl AgentStartArgs {
             // already there. Inventing a second field would have given the
             // server two places to look and the two a chance to disagree.
             labels: {
-                let mut labels = std::collections::HashMap::new();
+                // The caller's `--label k=v` first, so the labels the other
+                // flags mean (placement, role) cannot be overridden by one.
+                let mut labels = Self::parse_launch_labels(&self.labels)?;
                 if let Some(executor_id) =
                     self.executor.as_deref().map(str::trim).filter(|id| !id.is_empty())
                 {
@@ -10443,15 +10582,36 @@ impl AgentStartArgs {
         // Hand the decision to the recorder that owns the agent's PTY now,
         // before the agent starts: the recorder accepts one decision per
         // recording, and its IPC socket is reachable from the agent.
-        if let Some(decision) = tui_inject.as_ref() {
-            send_tui_inject_decision(
-                decision,
-                std::env::var_os("AH_RECORDER_IPC_SOCKET")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from),
-            )
-            .await;
-        }
+        let tui_inject_accepted = match tui_inject.as_ref() {
+            Some(decision) => {
+                send_tui_inject_decision(
+                    decision,
+                    std::env::var_os("AH_RECORDER_IPC_SOCKET")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from),
+                )
+                .await
+            }
+            None => false,
+        };
+
+        // ANC-AREQ4: the session prompt's notification section, for the tier
+        // the readers armed above deliver at — now that every one of them is
+        // decided (the note and TUI injection can still be withheld just
+        // above) and before the agent starts.
+        let armed_readers = super::notification_prompt::ArmedReaders {
+            monitor_bootstrap: self.monitor_bootstrap.is_some(),
+            verified_hook: config
+                .notification_hook
+                .as_ref()
+                .is_some_and(|hook| notification_hook_is_verified(agent_software, hook)),
+            proxy_note: self.proxy_note.is_some(),
+            tui: tui_inject
+                .as_ref()
+                .filter(|_| tui_inject_accepted)
+                .and_then(|decision| decision.boundary),
+        };
+        self.deliver_notification_section(&mut config, armed_readers.tier())?;
 
         // Handle LLM API proxy configuration. In remote mode the flag names
         // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
@@ -12503,6 +12663,19 @@ impl AgentStartArgs {
                 let interpose_dll_refs: Vec<&std::path::Path> =
                     interpose_dlls.iter().map(|p| p.as_path()).collect();
 
+                // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+                // § "Who loads the daemon key"): a process in the sandbox
+                // never tries to load the daemon key itself. Set last, so
+                // nothing pushed above can unset it, mirroring the Linux
+                // setup helper's placement.
+                env_vars.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case(ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV)
+                });
+                env_vars.push((
+                    ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV.to_string(),
+                    ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
+                ));
+
                 launch_preparation.handoff();
                 let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                     &full_cmd,
@@ -13509,6 +13682,17 @@ impl AgentStartArgs {
 
     /// Validate command-line arguments
     fn validate_args(&self) -> anyhow::Result<()> {
+        // `--label k=v` rides the task request of a server launch. A launch on
+        // this machine creates no such request, so a label there would be
+        // dropped without a word; it is refused instead.
+        Self::parse_launch_labels(&self.labels)?;
+        if !self.labels.is_empty() && self.direct_remote_base_url().is_none() {
+            anyhow::bail!(
+                "--label labels the task a server launch creates; name the server with --server, \
+                 --api-base-url or AH_API_BASE_URL (a launch on this machine records no labels)"
+            );
+        }
+
         // `--non-interactive` with no prompt is an **empty start**: a live
         // session with an id that has run no turn, waiting for
         // `ah session prompt`. It used to be refused outright here, which is

@@ -527,6 +527,24 @@ impl Pkce {
     pub fn state(&self) -> &str {
         &self.state
     }
+
+    /// The S256 `code_challenge` sent with the authorization request.
+    pub fn challenge(&self) -> &str {
+        &self.challenge
+    }
+
+    /// The `code_verifier` the code exchange presents. Callers must not log
+    /// it.
+    pub(crate) fn verifier(&self) -> &str {
+        &self.verifier
+    }
+}
+
+impl Drop for Pkce {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.verifier.zeroize();
+    }
 }
 
 /// The OAuth client an adapter acts for.

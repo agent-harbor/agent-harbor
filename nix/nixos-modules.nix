@@ -55,6 +55,9 @@
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
       ah-fleet-hub = ./nixos-modules/ah-fleet-hub.nix;
       ah-breakage-ingest = import ./nixos-modules/ah-breakage-ingest.nix;
+      # The inference node (specs/Inference-Node.md): a control unit and one
+      # unit per engine.
+      ah-inference-node = ./nixos-modules/ah-inference-node.nix;
     };
 
     darwinModules = {
@@ -187,6 +190,13 @@
               {
                 inherit pkgs system;
               };
+
+          # The inference node module: one unit per engine, with its own
+          # CPUWeight= and Nice= (specs/Inference-Node.md IN-AREQ8).
+          ah-inference-node-test = import ./nixos-modules/tests/ah-inference-node-test.nix {
+            inherit pkgs;
+            ah-inference-node = self'.packages.ah-inference-node;
+          };
 
           # Test the PostgreSQL service module
           ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {

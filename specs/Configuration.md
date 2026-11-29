@@ -2776,10 +2776,9 @@ merge-detector-lookback = "30d"
 
 ### `[vcs-activity-metrics]` Section
 
-◐ VAM-M1, VAM-M2 and VAM-M3 (the keys below; `forge-import` arrives with
-VAM-M4 and is refused as an unknown key until then; the VAM-M2 keys were added
-in VAM-M2 and the `authors` tables in VAM-M3, approval pending operator
-review). The settings of the
+◐ VAM-M1, VAM-M2, VAM-M3 and VAM-M4 (the keys below; the VAM-M2 keys were
+added in VAM-M2, the `authors` tables in VAM-M3 and the `forge-import-*` keys
+in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). The settings of the
 [VCS activity metrics](VCS-Activity-Metrics.md#configuration) consumer:
 per-author commits and lines counted from the repository state fetcher's
 mirrors (`EngineSettings` in `ah-vcs-activity`;
@@ -2797,20 +2796,28 @@ value in any other layer is ignored and logged with its scope. Every key is
 also [security-critical](#security-critical-keys-and-the-monotonic-policy-floor)
 with the `TrustedScopesOnly` rule.
 
-| Key                                         | Type                         | Purpose                                                                                                                                         | Default  |
-| ------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `vcs-activity-metrics.enabled`              | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
-| `vcs-activity-metrics.include-repos`        | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
-| `vcs-activity-metrics.exclude-repos`        | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
-| `vcs-activity-metrics.max-commits-per-pass` | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
-| `vcs-activity-metrics.min-pass-interval`    | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
-| `vcs-activity-metrics.export`               | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
-| `vcs-activity-metrics.refresh-interval`     | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
-| `vcs-activity-metrics.max-series`           | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
-| `vcs-activity-metrics.unresolved-authors`   | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
-| `vcs-activity-metrics.include-authors`      | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
-| `vcs-activity-metrics.exclude-authors`      | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
-| `vcs-activity-metrics.authors.<key>`        | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
+| Key                                                   | Type                         | Purpose                                                                                                                                         | Default  |
+| ----------------------------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `vcs-activity-metrics.enabled`                        | bool                         | Count at all, the local `ah vcs-activity` report included                                                                                       | `false`  |
+| `vcs-activity-metrics.include-repos`                  | array of globs               | Repositories counted, by canonical form (`github.com/org/*`)                                                                                    | `["**"]` |
+| `vcs-activity-metrics.exclude-repos`                  | array of globs               | Repositories never counted                                                                                                                      | `[]`     |
+| `vcs-activity-metrics.max-commits-per-pass`           | integer                      | Commits a pass reads (1 to 100000); the rest are counted as backlog and read by the next passes                                                 | `2000`   |
+| `vcs-activity-metrics.min-pass-interval`              | duration                     | Least time between two passes (at least `10s`)                                                                                                  | `5m`     |
+| `vcs-activity-metrics.export`                         | array of `otlp`              | Surfaces the series go to: `otlp`, the daemon's `[telemetry.otel]` exporter (`prometheus` refused until the daemon's Prometheus surface exists) | `[]`     |
+| `vcs-activity-metrics.refresh-interval`               | duration                     | How often unchanged exported series are recorded again (at least `5s`, below `5m`)                                                              | `60s`    |
+| `vcs-activity-metrics.max-series`                     | integer                      | Per-author series exported (at least 1); past it whole `(repo, author)` pairs are dropped, least active first                                   | `20000`  |
+| `vcs-activity-metrics.unresolved-authors`             | `email` \| `other` \| `drop` | Label of an author no registry entry names                                                                                                      | `email`  |
+| `vcs-activity-metrics.include-authors`                | array of globs               | Author labels exported (`*` matches any character, `/` included)                                                                                | `["*"]`  |
+| `vcs-activity-metrics.exclude-authors`                | array of globs               | Author labels never exported; their changes are still deduplicated against                                                                      | `[]`     |
+| `vcs-activity-metrics.authors.<key>`                  | table                        | An author of the registry's configuration source (below); `<key>` is its `author` label                                                         | none     |
+| `vcs-activity-metrics.forge-import`                   | bool                         | The forge import (VAM-M4): accounts, public signing keys and the token's verified emails from GitHub and GitLab; only with `enabled = true`     | `false`  |
+| `vcs-activity-metrics.forge-import-max-requests`      | integer                      | Requests one import run sends each forge (1 to 5000); the forge's rate-limit headers stop it sooner                                             | `100`    |
+| `vcs-activity-metrics.forge-import-github-api-url`    | URL                          | GitHub REST API base URL (`https://`, or `http://` to a loopback host only; no user info, query or fragment)                                    | GitHub's |
+| `vcs-activity-metrics.forge-import-github-token-env`  | environment variable name    | The variable holding the GitHub import token (a reference, never the token); none: unauthenticated                                              | none     |
+| `vcs-activity-metrics.forge-import-github-token-file` | absolute or `~/` path        | The file holding the GitHub import token; at most one of `-token-env` and `-token-file`                                                         | none     |
+| `vcs-activity-metrics.forge-import-gitlab-api-url`    | URL                          | GitLab REST API base URL (as for GitHub)                                                                                                        | GitLab's |
+| `vcs-activity-metrics.forge-import-gitlab-token-env`  | environment variable name    | The variable holding the GitLab import token                                                                                                    | none     |
+| `vcs-activity-metrics.forge-import-gitlab-token-file` | absolute or `~/` path        | The file holding the GitLab import token                                                                                                        | none     |
 
 ```toml
 [vcs-activity-metrics]
@@ -2827,7 +2834,7 @@ openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
 forge-accounts = ["github:12345"]
 ```
 
-- **Authors** (VAM-M3, added in VAM-M3, approval pending operator review). Each
+- **Authors** (VAM-M3, added in VAM-M3, approved 2026-11-29 by operator, relayed by fm-mgr). Each
   `[vcs-activity-metrics.authors.<key>]` table declares one author of the
   [registry](VCS-Activity-Metrics.md#the-registry)'s configuration source,
   which wins every conflict with the registry's other sources (the user's own
@@ -2847,6 +2854,28 @@ forge-accounts = ["github:12345"]
   author by author: the user's `authors.<key>` table replaces the system
   file's table of the same key whole, and the system file's other authors
   stand.
+- **Forge import** (VAM-M4, amended in VAM-M4, approved 2026-11-29 by operator, relayed by fm-mgr). `forge-import = true` turns on the
+  [forge import](VCS-Activity-Metrics.md#forge-import-vam-m4), which takes
+  effect only with `enabled = true`. A forge's token is named by reference
+  only, as `[telemetry.otel]` names its credentials:
+  `forge-import-<forge>-token-env` (a variable of the daemon's environment)
+  or `forge-import-<forge>-token-file` (an absolute or `~/` path), not both; a
+  higher layer that sets either replaces the lower layer's reference whole.
+  An inline token key (`forge-import-github-token`) is refused as unknown,
+  and an error never repeats a refused value. The token is read at each run;
+  one that cannot be read stops that forge's run (logged) rather than running
+  it unauthenticated. The API URL keys exist for a proxy and for tests; the
+  forges are github.com and gitlab.com, by the host of the repository's
+  canonical form. Every `forge-import-*` key is `TrustedScopesOnly`. A
+  multi-tenant server refuses `forge-import = true`.
+
+  ```toml
+  [vcs-activity-metrics]
+  enabled = true
+  forge-import = true
+  forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
+  ```
+
 - Repository globs use the repository state fetcher's syntax: `*`, `?` and
   `[…]` never match a `/`; `**` matches any number of path components. Author
   globs match the label, and their `*` matches any character. A malformed or
@@ -2858,8 +2887,8 @@ forge-accounts = ["github:12345"]
 - **Readers.** The device daemon and `ah server start` read the section from
   their host configuration as above; the standalone `ah-rest-server` reads a
   `[vcs-activity-metrics]` table from its own TOML file (unknown keys
-  refused). A multi-tenant server refuses to start with `enabled = true`
-  (in its TOML file and at boot), as it refuses `mirror-location =
+  refused). A multi-tenant server refuses to start with `enabled = true` or
+  `forge-import = true` (in its TOML file and at boot), as it refuses `mirror-location =
 "reprobuild-clones"`.
 - **Refusal.** A malformed or out-of-range value in the files the daemon
   reads (or one of those files that does not load at all) turns the consumer

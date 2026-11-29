@@ -333,6 +333,9 @@ pub async fn import_opencode(
         account.last_used = Utc::now();
         registry.add_account(account.clone()).await?;
         registry.save().await?;
+        // The name is stored again: a removal of it recorded while the vault
+        // was locked must not be sealed over the imported account.
+        vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
         let kdf = if encrypted {
             Some(config.kdf_params()?)
         } else {

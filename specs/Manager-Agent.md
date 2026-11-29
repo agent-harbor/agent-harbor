@@ -1128,12 +1128,13 @@ _Serves: D1. Plan: FM22 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28
 The Manager's tool for acting on the fleet is the CLI (D2). To start a worker it runs a command
 that exists today:
 
-| To                                                                     | Command                                                                                                            | Notes                                                     |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent         |
-| Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                           |
-| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | the only one of the three that takes labels today (below) |
-| Steer or end a worker                                                  | `ah session prompt`, `ah session stop`                                                                             |                                                           |
+| To                                                                     | Command                                                                                                            | Notes                                                 |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| Start a worker session, agent chosen by configuration                  | `ah session new [PROMPT] [--agent TYPE] [--branch B] [--role R]` ([CLI/session.md](CLI/session.md#ah-session-new)) | `default-agents` decides when `--agent` is absent     |
+| Start a worker with a named agent                                      | `ah <agent> [PROMPT]` (`ah claude`, `ah codex`, …; [CLI/direct-launchers.md](CLI/direct-launchers.md))             |                                                       |
+| Submit a task to the server, for a repository, an executor, a delivery | `ah task create [--executor NAME] [--labels k=v] …` ([CLI/task.md](CLI/task.md#ah-task-create))                    | `--labels`; the other two take `--label k=v` (below)  |
+| Steer a consenting worker                                              | `ah session prompt`, `ah inbox answer`, `ah inbox approve`                                                         | consent-guarded; stopping a session is the operator's |
+| Brief any session of the tenant                                        | `ah agent command message id:<SESSION_ID> --message TEXT`                                                          | no consent check: the session may ignore it (below)   |
 
 (Each is checked against the clap tree by `crates/ah-cli/tests/manager_prompt_commands.rs`.)
 
@@ -1164,8 +1165,8 @@ call only an explicit allowlist of routes and every other route answers `403` (p
 driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
 Manager-only application of C, keyed on the signed claim): the reads `ah session list`,
 `ah agent status`, `ah task list` and `ah inbox` use, `POST /tasks` and `POST /sessions`, the
-Manager's own conversation routes and the consent-guarded acts above; no secret-bearing read, no
-terminal, no stop or delete, no message to a session outside the consent check. General scoped
+Manager's own conversation routes, the consent-guarded acts above, and `POST /sessions/{id}/messages`
+to any session of its tenant; no secret-bearing read, no terminal, no stop or delete. General scoped
 JWTs for any credential stay the later issue
 (`issues/2026-11-26-scoped-jwts-an-optional-scope-claim-enforced-deny-by-default.org`); the
 configured sandbox profile (B39) is what keeps other processes from reading the token.
@@ -1184,50 +1185,99 @@ session's capability token (`AH_SESSION_TOKEN`), and every launch of the session
 restart included, mints a fresh one: a running process's environment cannot change, so there is no live
 refresh, and the lifetime is the one the session token has. A launch that cannot be given a usable
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
-`AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. A
-Manager session placed on a remote executor is not given one yet (the executor builds its own
-environment and does not mint). The real-hosted platform routes refuse a token that carries the claim.
+`AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
+real-hosted platform routes refuse a token that carries the claim.
+
+**A Manager session placed on a remote executor** (FM23 step 4b; approved 2026-11-28 by operator, relayed
+by fm-mgr). A remote executor holds no signing key and builds its agent's environment itself, so the hub
+mints the credential and sends it with the placement dispatch: each dispatch of a session placed on an
+organization's executor (`hosted_placement`) whose execution contract was admitted for the launch caller
+`manager` carries `AH_JWT` (minted by that dispatch, as above: the installer's owner JWT with
+`ah_manager_session` naming the session, the session capability token's lifetime) and `AH_API_BASE_URL` in
+the `ExecuteAgent` request's `credential_env`, which the executor puts in the agent's environment. No wire
+format changes. The token travels only in the dispatch: the placement's stored request
+(`hosted_executor_assignments.request_payload`) never holds it, and the durable command carries only the
+single-use credential reference of the existing credential grant (`specs/Durable-Execution-State-and-HA.md`
+§4), in which the token is sealed with the executor credential key no database holds until the executor
+redeems it, the grant deleted when the command finishes. A dispatch recovered after a hub restart mints a
+fresh one. Any other placed session gets neither variable. A dispatch that cannot carry one (no executor
+credential key, no signing key, no installer) goes without and logs why. A hub restarted before an owner has
+talked to its Manager again has no installer in memory, so a dispatch it recovers carries none. A resumed
+continuation (`ResumeAgent`) has no `credential_env` on the wire and gets none.
+
+`AH_API_BASE_URL` for a remote executor is the deployment's canonical origin (`platform.canonical_origin`,
+default `https://agent-harbor.com`), the origin the manager harness's `AH_SDK_BASE_URL` already uses
+(`executor_api_base_url`); a self-hosted fleet hub whose executors reach it elsewhere must set it.
+approval: pending (the URL choice was made by the implementer as the minimal one; the operator has not
+chosen how an executor reaches a self-hosted hub).
+
+**Briefing a session** (approved 2026-11-28 by operator, relayed by fm-mgr). The Manager may send
+any session of its tenant a message with `ah agent command message` (`POST /sessions/{id}/messages`),
+with no consent check: a briefing is a message the receiving session may ignore (B33), where a prompt
+is one it acts on, so the prompt stays consent-guarded and the message does not. It is how the
+Manager hands an inbox item to another session, which fetches and answers it if it wishes. The CLI
+posts it to `AH_API_BASE_URL` (else `AH_REMOTE_SERVER`) with the credential of the environment
+(`AH_JWT`); the recipient (`id:<session>`, a responsibility label such as `@<campaign>`, a role or a
+capability) is resolved by the server within the tenant, and another tenant's session is not found.
 
 **Instructions.** The Manager's prompts name the commands above, as FM-AREQ49 requires of every
 power (a command without its instructions does not meet it), and the label convention below.
 
-**The label of a conversation's worker.** A worker started from a conversation carries the label
-`ah.conversation=<id>` (the conversation's id). Today only `ah task create --labels k=v` accepts
-labels; `ah session new` and `ah <agent>` take none, so for those the convention is a
-requirement on the FM23 worker-to-conversation spec (whether they gain `--label k=v`, or the
-daemon applies it from the Manager's session environment), to be fixed there before the prompts
-promise it.
+**The label of a conversation's worker** (approved 2026-11-28 by operator, relayed by fm-mgr). A
+worker the Manager starts from a conversation carries the label `ah.conversation=<id>` (the
+conversation's id): `ah session new --label ah.conversation=<id>` and `ah <agent> --label
+ah.conversation=<id>` (the repeatable `--label k=v` of the launch flags,
+[CLI/direct-launchers.md](CLI/direct-launchers.md), useful to any caller, not only the Manager),
+or `ah task create --labels ah.conversation=<id>`. The label travels as the task request's
+`labels` on a server launch; a launch with no server named refuses `--label`, and the namespaces
+the server owns (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`, `agentHarbor*`) are refused by
+the CLI. The link back from the worker (FM-AREQ53) is withdrawn.
 
 _Serves: D2. Plan: FM23 in [Fleet-and-Campaign-Manager](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)._
 
 ### FM-AREQ53: A worker started from a conversation is linked to it
 
-☐ Proposed (2026-11-25), not approved. A worker started from a Manager conversation carries the
-label `ah.conversation=<id>` (FM-AREQ52). When that worker's turn ends, the end becomes a
-turn in that conversation (§ Manager Conversations: the registry's turn, with the worker's
-summary and a link to the session), so the Manager learns the result without polling and the
-operator sees it in the conversation. A label that names no conversation, or one the worker's
-owner cannot see, produces no turn.
+☒ **Withdrawn** (decided 2026-11-26 by operator, relayed by fm-mgr: B31). The number stays so that
+references to it still resolve; nothing is specified here. The deliverable it proposed, "a worker's
+ended turn becomes a turn in its conversation", is not needed: `ah agent monitor` already covers a
+worker's progress, its final report and stall detection
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md), "spawned session finished or became
+blocked"; [Sub-Session-Reporting.md](Sub-Session-Reporting.md), how the result reaches the parent).
+The label `ah.conversation=<id>` stays as FM-AREQ52 specifies it.
 
 ### FM-AREQ54: The Manager answers and approves inbox items with `ah inbox`
 
-☐ Proposed (2026-11-25), not approved. `ah inbox` gains `answer`, `route` and `approve`
-([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds `watch|next|prev`). Each is a thin
-client of a route that exists, and adds no server behaviour:
+Approved for `answer` and `approve` (decided 2026-11-26 by operator, relayed by fm-mgr: B32).
+`ah inbox` gains `answer` and `approve` ([CLI/inbox.md](CLI/inbox.md) has `list` today; FM9 adds
+`watch|next|prev`). Each is a thin client of a route that exists, and adds no server route and
+no server behaviour of its own:
 
-- `ah inbox answer <ITEM> <TEXT>` answers a blocked question:
-  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` (or
-  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` for an async feedback request);
-- `ah inbox approve <ITEM>` decides a permission gate:
-  `POST /api/v1/sessions/{id}/permissions/{reqId}`;
-- `ah inbox route <ITEM> <SESSION>` hands an item's text to another session as
-  `POST /api/v1/sessions/{id}/prompt`. ☐ Open: no inbox route re-assigns an item today, so what
-  "route" means (a prompt to another session, or a re-assignment that needs a new route) is the
-  operator's to say; the other two are not blocked by it.
+- `ah inbox answer <ITEM> <TEXT>` answers the question behind a `blocked_question` (or
+  `async_feedback`) item:
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond`;
+- `ah inbox approve <ITEM>` allows the permission gate behind a `permission_gate` item:
+  `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
+  (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
+  [CLI/inbox.md](CLI/inbox.md)). An item that is an approval request (an AREQ,
+  `approval_request`, or `budget_approval_required`) is refused by the CLI, and the server refuses
+  the routes that decide those to a Manager's token: the operator decides them.
+
+**`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
+item to another session, the Manager briefs that session with the existing ad-hoc messaging
+(`ah agent command message`, allowed to a Manager's token for any session of its tenant with no
+consent check, approved 2026-11-28 by operator, relayed by fm-mgr) and the session fetches and
+answers the question if it wishes.
 
 These are the same actions the operator has in the inbox, and the consent boundary
 (`--auto-answer`, [the consent boundary](#the-consent-boundary-and-the---auto-answer-knob))
-still decides what a Manager may answer without the operator.
+still decides what a Manager may answer without the operator: both routes are on the Manager
+token's allowlist and enforce the target session's consent on a Manager's token (`questions` for
+`answer`, `permissions` for `approve`; a session without auto-answer takes no Manager act at all). The
+question-answer route asks for `permissions` whenever the request is a held permission gate, so
+answering a gate "Allow once" needs it too.
+
+Standing line: the Manager's token is owner-wide in the tenant, narrowed to the allowlist; the
+configured sandbox profile (B39) is what keeps other processes from reading it.
 
 ## Manager Roles
 
@@ -3750,7 +3800,10 @@ was given, and so it does not schedule evaluations.
     and [FM-AREQ52](#fm-areq52-the-manager-uses-the-ordinary-cli-with-credentials-the-ordinary-cli-accepts)).
     The Manager session runs in the **workspace root**, the directory that holds
     the workspace's `.ah/`, and it is **read-mostly with respect to the repository**:
-    - it runs sandboxed, like any session Agent Harbor launches;
+    - it follows the configured sandbox profile like any session Agent Harbor launches (decided
+      2026-11-26 by operator, relayed by fm-mgr: B39): a Manager session is no different from a regular
+      session, and whether it is sandboxed is the operator's policy through the existing named
+      profiles, with no Manager-specific sandbox in code;
     - the only repository files it writes are its own, under `.ah/`: the Manager
       Journal, the Workspace Index and the Manager Behavior Files (§ The
       Manager's Three-Part Context);
@@ -4168,6 +4221,35 @@ update existing context-file and Agent Memory records, and write Manager Journal
 entries for later Manager sessions. They may inspect and intervene in active projects,
 tasks, and sessions only through the existing orchestration APIs and only within
 the user's consent and safety boundaries.
+
+### Distilling voice notes
+
+☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
+2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+Manager turns rough notes into task proposals
+([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
+
+It is an ordinary Manager request, not a new entry point. When the user asks to distil their
+unreviewed rough notes ([Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)),
+or their distil schedule fires, the hub adds a turn to a Manager conversation
+([Manager Conversations](#manager-conversations)) whose origin is the user or the scheduled task.
+The turn carries each note's id, time, surface, the session or page in focus, and its redacted
+corrected transcript. It is served as any conversation turn is.
+
+The Manager answers with **task proposals**. Each proposal is one `VoiceIntent`
+([Voice-Dictation-Intents.md → Intent Parsing](Voice-Dictation-Intents.md#intent-parsing))
+with the ids of the notes it came from and a one-line rationale; a note that asks for nothing
+gets "no action". Across the notes it merges duplicates, joins notes that continue one another,
+and attaches a note that names a session to that session as `feedback`. It reads the notes, the
+sessions they name and the Workspace Index, as for any request. It hands the proposals over with
+`ah agent notes propose` (FM-AREQ49), a thin client of
+`POST /api/v1/voice/notes/proposals`, and journals one line saying what it proposed.
+
+Distilling commits nothing. The request is propose-only: the Manager launches no task, sends
+no feedback and writes no draft for it. Each proposal waits for the user, who accepts, edits or
+drops it; accepting commits it as
+[Voice-Dictation-Intents.md → What OK Commits](Voice-Dictation-Intents.md#what-ok-commits) says,
+so a task is saved as a draft.
 
 ## Configuration
 

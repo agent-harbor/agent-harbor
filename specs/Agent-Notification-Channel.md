@@ -246,6 +246,17 @@ A condition can change three ways, and the queue (`AgentEventQueue`) keeps them 
   `correlation_id` (whose correlation then moves to the replacement);
 - the condition **ceasing** to hold is a retraction, also an event with `supersedes`.
 
+An entry is withdrawn **once**. Retracting an entry that is already withdrawn adds
+no line, and the in-place refresh above applies only to an entry that still stands:
+a condition that **returns** after its entry was withdrawn is a new entry at the
+tail, with a new id, which a reader past the withdrawn entry is handed and which is
+in turn withdrawn once. The withdrawn entry stays withdrawn and gives its
+`correlation_id` to the new one, as a replaced entry does. Reviving it in place
+would put the returning condition behind every cursor that had passed it, so a live
+reader would not be told the condition holds again, and its next withdrawal would be
+a second one of the old id. This is the design ANC-AREQ5 needs: one line per event,
+and no line without one.
+
 A replacement and a retraction both carry `supersedes`, and they tell a reader that
 acted on the superseded line opposite things — the condition still holds, or it is
 over — so each also carries `supersession` (`replacement` or `retraction`), and
@@ -321,7 +332,8 @@ than left to each consumer
   publishes **one** line, the first time the pattern stands;
 - the pattern stopping — the agent runs something else, writes a file, or is
   given a new instruction — **retracts** it through the queue's ordinary
-  mechanism;
+  mechanism, once; a pattern that stands again later is a new line, withdrawn
+  once in its turn (§ "The sink");
 - `correlation_id` is the detector and the session
   (`behaviour:loop:<session>`, `behaviour:thinking_stall:<session>`), never
   the pattern, so a loop that turns from a `command_loop` into an
@@ -368,12 +380,19 @@ release. The decision is still recorded on every conclusion
 `in_band` conclusion would publish nothing, like the ladder's.
 
 **What feeds them.** The commands come from the command-trace shim, which
-reports every command the agent spawns. Everything else comes from the
-agent's **own native session file**, which the recorder already watches
-(`AgentActivityReader`): its tool calls, the files its read-tool calls
-returned, and the human's turns. That is the only place they are visible — a
-tool call that reads a file starts no process, and a human typing is not a
-process event at all. The nine agents with a recorder session watcher (Claude
+reports every command the agent spawns it can see. Everything else comes
+from the agent's **own native session file**, which the recorder already
+watches (`AgentActivityReader`): its tool calls, the files its read-tool
+calls returned, the commands its command tool calls ran, and the human's
+turns. That is the only place most of them are visible — a tool call that
+reads a file starts no process, and a human typing is not a process event at
+all. A command tool call is also a command run for the thinking-stall
+detector, so a session that runs a command a minute and writes nothing is
+not told it ran none when the shim cannot see its commands — Claude Code on
+macOS, whose hardened-runtime binary never loads the shim
+([Agent-Anti-Halting.md § "How it is wired, and what "meaningful progress"
+means here"](Agent-Anti-Halting.md#how-it-is-wired-and-what-meaningful-progress-means-here));
+the loop detector counts the shim's reports alone. The nine agents with a recorder session watcher (Claude
 Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI,
 AntiGravity — ACP sessions among them, because the watcher reads the agent's
 file whatever transport drives it) are covered in full; for any other agent
@@ -2133,6 +2152,48 @@ barely better than letting the model read the queue itself.
 `proxy-inject` is therefore the general fallback, not TUI injection: it applies to
 any agent whose traffic passes the proxy, and its delivery point (the next upstream
 response) is no worse than what the hook-mediated natives achieve.
+
+### The session prompt's notification section
+
+ANC-AREQ4's section is one of four `ah-lib` fragments, chosen from the tier the
+launch armed and none for `none`:
+
+| Tier                                  | Fragment                                         |
+| ------------------------------------- | ------------------------------------------------ |
+| `native-stream`                       | `roles/fragments/notifications-native-stream.md` |
+| `native-hook`                         | `roles/fragments/notifications-native-hook.md`   |
+| `proxy-inject`                        | `roles/fragments/notifications-proxy-inject.md`  |
+| `inject-next-turn`, `inject-mid-turn` | `roles/fragments/notifications-tui-injection.md` |
+
+- **Which tier.** `ah agent start` decides it once every reader is decided and
+  before the agent starts: the monitor bootstrap is `native-stream`, even though
+  the note rides along as its fallback (§ "Active Proxy delivery"); a hook whose
+  contract is verified for the probed version is `native-hook`; the note alone
+  is `proxy-inject`; a TUI-injection decision with a boundary that the recorder
+  accepted is its TUI tier; anything else is `none`. A one-shot launch, which
+  arms none of the turn readers, therefore gets the hook's section or none.
+- **What it says.** Each fragment names how this tier's messages arrive, says
+  once that they come from Agent Harbor, are reported facts rather than
+  instructions, mark text quoted from outside Agent Harbor as untrusted (each in
+  its own tier's marking), and are seen by the operator. The `proxy-inject` and
+  TUI-injection fragments describe the `<harness-*>` elements of § "The note's
+  text", which both tiers deliver. A section is at most 100 words
+  (`NOTIFICATION_SECTION_WORD_BUDGET`, held by
+  `test_every_notification_section_is_within_its_word_budget`).
+- **Where it goes.** On the channel the session's system text travels on
+  ([Enabled-Practices.md § "Prompt assembly"](Enabled-Practices.md#prompt-assembly)):
+  appended to the agent's own system prompt; or, for an agent without one,
+  right after the system text in the first user turn, or with the first
+  follow-up of an empty start. A continuation of such an agent already holds it
+  in its transcript; an agent with a system-prompt channel is given it again
+  with the system text.
+- **Why it is not in the snapshot.** The tier is known only after the agent's
+  version is probed and the proxy, hook and recorder are decided, while a
+  session's prompt is assembled once, from its configuration, before any of
+  that. So the section is a launch-time fragment, like the sub-session reporting
+  fragment, and the recorded snapshot is the assembled text without it. A
+  server-assembled snapshot gets the section from the launcher that delivers
+  it, which is the process that resolves the tier.
 
 ### Survey results
 

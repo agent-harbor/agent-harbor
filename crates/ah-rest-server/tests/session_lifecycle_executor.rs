@@ -146,10 +146,12 @@ fn statement_log() -> Statements {
     static LOG: std::sync::OnceLock<Statements> = std::sync::OnceLock::new();
     LOG.get_or_init(|| {
         let statements = Statements::default();
-        let subscriber = tracing_subscriber::registry().with(statements.clone().with_filter(
-            tracing_subscriber::filter::Targets::new()
-                .with_target("sqlx::query", tracing::Level::TRACE),
-        ));
+        let subscriber = tracing_subscriber::registry().with(
+            statements.clone().with_filter(
+                tracing_subscriber::filter::Targets::new()
+                    .with_target("sqlx::query", tracing::Level::TRACE),
+            ),
+        );
         tracing::subscriber::set_global_default(subscriber).expect("the only subscriber");
         statements
     })
@@ -289,7 +291,9 @@ async fn a_start_reads_the_active_sessions_teams_in_one_statement() {
         let reads = statements
             .since(mark)
             .into_iter()
-            .filter(|statement| statement.contains("from sessions") && statement.contains("team_id"))
+            .filter(|statement| {
+                statement.contains("from sessions") && statement.contains("team_id")
+            })
             .count();
         team_reads.push((active, reads));
         harness.shutdown();
