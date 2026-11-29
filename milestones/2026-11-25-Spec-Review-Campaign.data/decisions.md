@@ -87,3 +87,8 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   and `already specified: spec lags code`.
 - **Reviews time out after one hour by default and retry up to twice** (operator, 2026-11-29: ChatGPT
   times out in the browser; `run_round.py` defaults 3600 s and 3 attempts).
+- **Every spec fix records its implementation obligation** (operator, 2026-11-29). The spec shows only the
+  ideal design; an issue or milestones file records the gap to it. Confirmation brief Stage E amended: each
+  spec commit names its gap record, or the evidence that none is needed. An audit of the existing
+  spec commits against this rule is pending (reports of 2026-11-28/29 often wrote `Plans filed: 0`,
+  with the gap inside an issue record, and some name no gap record at all).
