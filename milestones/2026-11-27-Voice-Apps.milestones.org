@@ -85,10 +85,12 @@
 
 ** VA-S4: Amend Inbound-Agent-Policies.md (voice dimensions, voice-ambient and voice-explicit)
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S1
    :complexity: low
    :END:
+
+   Spec not yet approved: the Inbound-Agent-Policies.md amendment needs its owner's agreement and the operator's approval of the text.
 
 *** Deliverables
     - [ ] Question 1 § 9.5, with the Inbound-Agent-Policies owner's agreement
@@ -115,10 +117,12 @@
 
 ** VA-S6: Amend Trigger-Bindings.md (the voice source)
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S1
    :complexity: low
    :END:
+
+   Spec not yet approved: the Trigger-Bindings.md amendment needs its owner's agreement and the operator's approval of the text.
 
 *** Deliverables
     - [ ] Question 1 § 9.7
@@ -130,10 +134,12 @@
 
 ** VA-S7: Spec fixes found by the prototypes
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-P1 VA-P2 VA-P3
    :complexity: low
    :END:
+
+   Spec not yet approved: each fix is drafted old → new and approved before it is applied.
 
 *** Deliverables
     - [ ] Each gap the P milestones find, drafted old → new and approved before it is applied
@@ -176,7 +182,7 @@
 
 ** VA-P1: Bulgarian trigger detection bench
    :PROPERTIES:
-   :status: proposed
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :END:
@@ -198,7 +204,7 @@
 
 ** VA-P2: Verifier bench (rules, agent, rules-then-agent)
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-P1
    :complexity: medium
    :END:
@@ -215,7 +221,7 @@
 
 ** VA-P3: The trigger pipeline on fixtures
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-P1
    :complexity: medium
    :END:
@@ -233,7 +239,7 @@
 
 ** VA-P6: Household speaker gating
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S1
    :complexity: medium
    :END:
@@ -252,7 +258,7 @@
 
 ** VA-P8: Character voices bench
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on:
    :complexity: medium
    :END:
@@ -272,7 +278,7 @@
 
 ** VA-P9: Child content-safety bench
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on:
    :complexity: medium
    :END:
@@ -289,7 +295,7 @@
 
 ** VA-P10: Turn-taking and character bench
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on:
    :complexity: medium
    :END:
@@ -306,7 +312,7 @@
 
 ** VA-I1: Endpoint pairing and registry
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S1 VA-P7
    :complexity: high
    :END:
@@ -321,10 +327,12 @@
 
 ** VA-I2: Voice authority levels in the inbound-policy engine
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S4
    :complexity: high
    :END:
+
+   Spec not yet approved: it waits for VA-S4's Inbound-Agent-Policies.md text.
 
 *** Deliverables
     - [ ] =input_mode=, =speaker_state= and =endpoint= dimensions; the =voice-ambient= and =voice-explicit= policies; proposals for ambient requests
@@ -336,10 +344,12 @@
 
 ** VA-I3: The [[voice_apps]] part and the voice trigger source
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S5 VA-S6
    :complexity: high
    :END:
+
+   Spec not yet approved: it waits for VA-S6's Trigger-Bindings.md text.
 
 *** Deliverables
     - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles
@@ -351,7 +361,7 @@
 
 ** VA-I4: [setup]: plan, approval, owned resources, rollback
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S5
    :complexity: high
    :END:
@@ -366,7 +376,7 @@
 
 ** VA-I5: Escalation by a trusted device
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-I2
    :complexity: medium
    :END:
@@ -381,7 +391,7 @@
 
 ** VA-I6: The audit trail (=ah voice log=)
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-I2 VA-I3
    :complexity: medium
    :END:
@@ -396,7 +406,7 @@
 
 ** VA-I7: Child-audience enforcement
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S1 VA-I2 VA-P9
    :complexity: high
    :END:
@@ -413,7 +423,7 @@
 
 ** VA-I8: Characters in the call engine
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-S8
    :complexity: high
    :END:
@@ -428,7 +438,7 @@
 
 ** VA-I9: The Android endpoint: the voice side of the terminal app
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-I1 VA-P1
    :complexity: high
    :END:
@@ -446,7 +456,7 @@
 
 ** VA-I10: The living-room Pi endpoint (VAD-forward)
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-I1 VA-P1
    :complexity: medium
    :END:
@@ -468,7 +478,7 @@
 
 ** VA-X1: The Пансион Extension
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-I1 VA-I2 VA-I3 VA-I4 VA-I7 VA-I8 VA-P1 VA-P2 VA-P8 VA-P10
    :complexity: high
    :END:
@@ -489,7 +499,7 @@
 
 ** VA-X2: Adult-only sessions on m1-mini
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-X1
    :complexity: low
    :END:
@@ -498,13 +508,13 @@
     - [ ] The operator alone, at the desk: m1-mini as the endpoint (a session on its local hardware only; nothing built there); trigger, lesson, discipline, end
 
 *** Verification
-    - test_name: manual, operator-run
+    - test_name: va_x2_operator_session
       description: The operator starts each session; the audit rows show each trigger decision; no audio is kept
       status: pending
 
 ** VA-X3: The first session with the child
    :PROPERTIES:
-   :status: proposed
+   :status: planned
    :depends_on: VA-X2 VA-P9 VA-I9
    :complexity: low
    :END:
@@ -514,6 +524,6 @@
     - [ ] Later stages: the play room's own binding, and noisier rooms, once VA-P1's noise conditions and a run with his voice in the room support them
 
 *** Verification
-    - test_name: manual, operator-run
+    - test_name: va_x3_operator_session
       description: Only after VA-P9 passes and the operator approves this session on a trusted device
       status: pending
