@@ -3997,11 +3997,13 @@
      the driver's slice I3) waits on the platform's TPWI M31 (ledger part 9).
    - The launcher's application of the third-party confinement profile, and
      the credential-broker hand-off to the session's LLM proxy, wait on
-     Sandbox-Profiles SBP-M10 (lift condition 2). *Open item, not assigned:*
-     SBP-M10 lists the profile application but not the credential-broker
+     Sandbox-Profiles SBP-M10 (lift condition 2). The credential-broker
      hand-off to the session's LLM proxy (TPWI rule 11, last paragraph: no
-     launcher passes a credential broker to that proxy today), so which
-     milestone owns that hand-off is an open question with fm-mgr.
+     launcher passes a credential broker to that proxy today) belongs to
+     SBP-M10 by operator ruling 2026-11-29 (relayed by fm-mgr), and the sbp
+     driver builds it; the SBP-M10 deliverable and verification row for it
+     are being added in the Sandbox-Profiles plan on branch `sbp` (commit sha
+     to follow). M8 does not build it.
 
 *** Deliverables
     - [X] Propose the platform spec change (Third-Party-Web-Integration.md: the out-of-uid broker serves the hosts of a session's connector bindings, and how the tenant vault hands their credentials to it) and the matching amendments of `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering and § `--with` Selection; get a human's approval before any implementation (Spec Changes entries below). Drafted 2026-11-27 (agent-proposed, with nine open questions in the platform text); revised 2026-11-28 to the operator's answers to all nine (operator, 2026-11-27 (relayed by fm-mgr)), with the matching amendments of `specs/Sandbox-Profiles.md` (the profile's second port) and of the platform text's consent and egress-class sections (the four Spec Changes entries below); revised again 2026-11-28 to the operator's rulings on the four drafter's proposals (operator, 2026-11-28 (relayed by fm-mgr): the reverse direction not adopted, sole holding withdraws the members' decrypt access, the widened profile is `third_party_native_minimal_v2`, the dropped Extension selection is M8's); revised a third time 2026-11-28 to the operator's ruling on the one point that revision left open (operator, 2026-11-28 (relayed by fm-mgr): under a third-party grant the session's own `[[credentials]]` are bound nowhere, so connector access goes only through approved calls, which alone use `_v2`'s second port; the forward check protects against the agent and prompt injection and is advisory against a determined first-party user); no question is open, and one consequence the drafter derived from decisions 2 and 14 was flagged for the operator's confirmation (under a third-party grant the frozen binding list is kept with the session's record on the REST server that runs its approved calls, not in a platform-signed record). Done 2026-11-29: the proposal as a whole, that consequence included, approved 2026-11-29 by operator (relayed by fm-mgr) (platform 62b9fb3, 59ee20c and ccef306; agent-harbor b0c0e103dc, c2a72e1eaf and e2c7d11ef1); every Spec Changes entry below is approved.
@@ -4043,6 +4045,37 @@
       description: Slice A, remote-executor route of the real ah binary: under a third-party grant the built-in quickbooks-accounting is refused as a credentialed connector on both remote executor kinds (vm, devcontainer), before the shield-pattern refusal
       status: passing
       negative_control: Without the grant the same launch is refused only by the shield-pattern check, not as a third_party_no_store session
+    - test_name: a_third_party_grant_refuses_an_unattended_connector_read
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant (trust class third-party-no-store) a read-tier connector call that the policy makes unattended (standard preset) is refused with a tool error naming the grant, rule 10 and the capability, through the production proxy in front of a real stub connector process; nothing reaches the connector or the proposal store, with a session id and without one (TPWI connector hosts rule 10; DSC M8 item 7)
+      status: passing
+      negative_control: a_trusted_local_session_keeps_unattended_connector_calls_as_before, the same read in a trusted-local session, is forwarded and answered by the connector
+    - test_name: a_third_party_grant_refuses_a_connector_read_that_needs_approval
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant a read whose policy effect is approval is refused by the same rule, not forwarded and not held, because a held read cannot be executed yet
+      status: passing
+    - test_name: a_third_party_grant_holds_an_unattended_connector_write_for_approval
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant a write-gated call whose policy effect is unattended (tier:write_gated = unattended) is held as a proposal (proposal_queued) and never reaches the connector. It passed before slice C too, because the gateway holds every write-gated call and the server's policy settlement of an unattended write is not built; it guards the rule when that settlement lands
+      status: passing
+    - test_name: a_third_party_grant_keeps_a_denied_connector_call_denied
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C. Under a third-party grant a denied read and a denied write keep the capability policy's refusal (naming the capability); nothing is held or forwarded
+      status: passing
+    - test_name: a_trusted_local_session_keeps_unattended_connector_calls_as_before
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Slice C negative control. In a trusted-local session an unattended read is forwarded to the connector and its answer reaches the agent, and a write-gated call under tier:write_gated = unattended is held as a proposal and never forwarded, as before slice C
+      status: passing
+    - test_name: a_third_party_grant_makes_an_unattended_connector_effect_approval
+      file: crates/ah-extensions/src/connector_capability.rs
+      description: Slice C. connector_call_effect turns unattended into approval under a third-party grant and keeps approval and denied
+      status: passing
+      negative_control: For a trusted-local session every effect is returned unchanged
+    - test_name: e2e_a_third_party_grant_refuses_connector_reads_and_holds_writes
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: Slice C end to end, through the ah binary and the real REST server under the standard preset. With AH_THIRD_PARTY_GRANT in the gateway's environment a read is refused naming rule 10 and a write is held by the server as a proposal; with the launcher's --session-trust-class third-party-no-store and no marker the read is refused the same way; no call under the grant reaches the stub connector's server
+      status: passing
+      negative_control: The same read through a gateway with neither the marker nor the flag (trusted-local) runs on the stub connector's server, and it is the only tools/call that server receives
 
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
@@ -4159,6 +4192,46 @@
           accepted: the key is at rest on the host under the broker account,
           so its rotation procedure is part of the custody work (slice H2).
           Governs deliverable 2's tenant-vault handoff.
+    - Slice C (2026-11-29): the connector tool gateway's hold under a
+      third-party grant (TPWI § Department SaaS connector hosts through the
+      out-of-uid broker, rule 10, first bullet, and "What the hold protects";
+      DSC M8 item 7). `connector_capability::connector_call_effect` gives a
+      connector call's effective effect from the policy's effect and the
+      session's trust class: under `third-party-no-store` `unattended`
+      becomes `approval`, and `approval` and `denied` are kept. The gateway's
+      `Interceptor::on_read` decides through it, so under the grant a
+      read-tier call is never forwarded: a `denied` one keeps its refusal,
+      and any other (and a gateway with no session id, hence no copy) gets a
+      tool error naming the grant and rule 10, because a held read cannot be
+      executed yet. M7f's `a_tokenized_argument_is_refused_in_a_third_party_no_store_session`
+      is amended to match: its untokenized read controls now reach the
+      connector only in a trusted-local session, and under the grant they
+      are refused by rule 10, not by the token check. Write-gated calls are unchanged: the gateway sends every
+      one to `POST /api/v1/proposals`, which holds it, since the server's
+      policy settlement of an `unattended` write is not built. Trusted-local
+      sessions are unchanged.
+    - Where the grant signal comes from, and what it does not protect
+      against. The gateway's class is `--session-trust-class`, which the
+      launch writes into the agent's MCP configuration
+      (`gateway_launch::wrap_connector_servers`, from the launcher's own
+      `AH_THIRD_PARTY_GRANT`), over the marker in the gateway's own
+      environment as a floor. Both reach the gateway through the agent,
+      which starts it as an MCP server, so a compromised agent process can
+      start the gateway without them, or the connector's server without the
+      gateway. The hold is therefore the agent's MCP route, not a boundary
+      against such a process; against it the binding enforcement is the
+      credential's absence (F3 refuses every credentialed connector under a
+      grant, so a connector that launches there holds none) and the server's
+      own hold of write-gated calls. The platform text says the hold is
+      enforced "outside the agent: the connector tool gateway and the
+      approval proposals"; the gateway half runs as the agent's child, under
+      its uid. Recorded as the platform issue
+      `platform/issues/2026-11-29-the-connector-hold-is-said-to-run-outside-the-agent-but-the-gateway-is-the-agents-own-child.md`;
+      the existing
+      `issues/2026-11-21-the-connector-broker-proxy-secret-does-not-separate-the-agent-from-its-own-connector-servers.org`
+      is the same separation gap for the M7d broker's proxy secret.
 
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
+    - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
+    - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
