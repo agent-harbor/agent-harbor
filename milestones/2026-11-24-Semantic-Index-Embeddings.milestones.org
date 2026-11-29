@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SIE1 is implemented (evaluation set, harness and keyword baseline recorded); SIE2 (chunking, section anchors, mirror deduplication) is next. SIE4 waits for the operator to name the GPU host and its free GPU memory.
-  :last_updated: 2026-11-26
+  :next_steps: SIE1 and SIE2 are implemented (chunked keyword search is the recorded baseline); SIE3 (embedding providers wired into `ah search`) is next. SIE4 waits for the operator to name the GPU host and its free GPU memory.
+  :last_updated: 2026-11-29
   :current_milestone: SIE1
   :executive_summary: `ah search` is keyword-only today: no embedding provider is attached outside tests, no document has a vector, and documents are not chunked. This campaign builds semantic search that can use a self-hosted embeddings endpoint on a fleet GPU host.
   :status: planned
@@ -63,27 +63,29 @@
 
 ** SIE2: Chunking, section anchors and mirror deduplication
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: SIE1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-AREQ3); a result names the document, section and anchor.
-    - [ ] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-AREQ4).
-    - [ ] The evaluation of SIE1 re-run on keyword search with chunks.
+    - [x] Heading-aware chunking with =chunk_size= and =chunk_overlap= (SI-AREQ3); a result names the document, section and anchor.
+    - [x] The scanner indexes a document once when a mirror such as =specs/Public/= exposes it twice (SI-AREQ4).
+    - [x] The evaluation of SIE1 re-run on keyword search with chunks.
 
 *** Verification
     - test_name: sie2_term_defined_deep_in_a_long_spec_finds_its_section
       description: A fixture spec of several thousand lines; a query for a term defined in its middle returns that section's anchor in the top five.
-      status: pending
+      status: passing
     - test_name: sie2_mirrored_document_appears_once
       description: A fixture with a symlinked mirror directory returns each document once.
-      status: pending
+      status: passing
 
 *** Key Source Files
+    - crates/ah-semantic-index/src/chunking.rs
     - crates/ah-semantic-index/src/scanner.rs
     - crates/ah-semantic-index/src/sqlite_backend.rs
+    - crates/ah-semantic-index/tests/sie2_chunking.rs
 
 ** SIE3: Embedding providers wired into =ah search=
    :PROPERTIES:
