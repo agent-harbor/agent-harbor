@@ -71,4 +71,5 @@ fi
 # pending and launch it again later.
 fleet-campaign launch "$host" "$window" "/home/zahary/$dest" claude \
   --prompt-file "$tmp/brief.md" --manager spec-review
+printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$slug" "$host" "$proj/$batch" "$n_clusters" >>"$root/confirm-launches.tsv"
 echo "launched $window@spec-review on $host (batch $src, $n_clusters clusters)"
