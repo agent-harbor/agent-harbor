@@ -140,6 +140,7 @@ specs/Breakage-Ingestion-API.md:659             (false positive: the ai top-leve
 specs/Configuration.md:1796                     (coordinator-command default: the residual above)
 specs/configuration-keys-inventory.md:488       (coordinator-command default: the residual above)
 #+end_example
+- Landed on =agents= 2026-11-29 by direct push (the landing queue was down), with the full pre-push gate: =ed0eb5f624= reached =agents= as the merge =fb47bad2b3=, which merged =origin/agents= (=9ebe29f219=) without conflict. The merge brought in no new match: the verification grep on =fb47bad2b3= gives the same five lines as above. Status stays =partially_completed= until the =coordinator-command= default is decided.
 
 ** HMSG8: Plan for the release upkeep process (review point)
 :PROPERTIES:
