@@ -258,7 +258,14 @@ Approved by Zahary Karadjov, 2026-11-29 (inference-node question 10, Q25).
 - an evict-and-reload cycle through RAM and disk;
 - an isolation test: a second tenant sees zero cached tokens and no time-to-first-token gap on the first tenant's prefix.
 
-**Engine (operator, 2026-11-29, Q26 (b)).** Block sharing and tiered offload need a paged-KV engine, so vLLM or SGLang joins llama.cpp as an `llm` engine, and llama.cpp stays as the fallback. The engine is chosen by measurement against this requirement on gpu-server-001, running a 4-bit safetensors build of the fleet's model tensor-parallel on both cards. The fleet's model is a hybrid: 10 of its 40 layers use full attention, and 30 use linear attention with a fixed recurrent state that can't be cut back. So a cached prefix also needs a snapshot of that state at its end, and both engines still mark hybrid prefix caching experimental. The engine's CUDA kernels need a licence check, as the voice engines' wheels did.
+**Engines (operator, 2026-11-29, Q29; text approved by Zahary Karadjov, 2026-11-29, inference-node question 14).** The node serves `llm` with llama.cpp, vLLM and SGLang behind one engine interface. **Each GPU class's default engine is chosen by measurement**, and recorded with its numbers.
+
+- On 24 GB Ampere cards (RTX 3090), llama.cpp is the default. It serves 8 concurrent 256K-context sessions where vLLM serves 3–4 (metacraft-labs/infra `docs/llm-self-hosting.md`, 2026-07).
+- Every engine meets this requirement:
+  - vLLM and SGLang natively, with hybrid-model caching still marked experimental upstream;
+  - llama.cpp through the Agent Harbor patch series ([§ The llama.cpp patch series](#the-llamacpp-patch-series)).
+- vLLM's and SGLang's CUDA kernels pass a licence check before any image with them is pushed publicly, as the voice engines' wheels did.
+- The fleet's model is a hybrid: 10 of its 40 layers use full attention, and 30 use linear attention with a fixed recurrent state that can't be cut back. So a cached prefix also needs a snapshot of that state at its end.
 
 ## External inference stacks
 
@@ -326,6 +333,23 @@ nice = -20
 
 Until both exist, the engines are Nix derivations in the product repository, and the image is built from those same derivations with `dockerTools.streamLayeredImage`. That way one engine store path is one image layer, shared by every image that contains it. The recipes move to reprobuild when both prerequisites land; the move changes no requirement here.
 
+### The llama.cpp patch series
+
+Approved by Zahary Karadjov, 2026-11-29 (inference-node questions 12 and 14, Q29–Q31).
+
+Shared prefix caching for llama.cpp (IN-AREQ12) is developed as a patch series on upstream llama.cpp, in agent-harbor `upstream-patches/llama.cpp-*/`, with one prepared bundle per future upstream PR:
+
+1. cache namespaces;
+2. a disk tier for the prompt cache;
+3. cross-slot prefix sharing with `seq_cp`;
+4. hybrid sharing from context checkpoints.
+
+- **The node's llama.cpp** is the pinned upstream release plus that series, built by the node's Nix recipes. It is a known, temporary exception to "fix the defect where it lives", with upstreaming as the plan.
+- **Open upstream PRs** (ours or others') may be carried as pinned patches. Each is dropped when it merges.
+- **Rebase cadence:** onto each upstream release the fleet adopts, at least monthly. A rebase that breaks the series' tests blocks the pin move, not the series.
+- **Owner:** the inference-node campaign. Each bundle follows metacraft-dev-guidelines `policies/preparing-prs-for-internal-review.md`: the agent prepares the bundle (`bundle.toml`, `PR.md`, the format-patch series with its tests, cut on a recorded upstream base), a reviewer approves it, and the operator submits it with `scripts/submit-prepared-pr`. Agents never open anything upstream.
+- **Upstream bug reports** go under `upstream-bugs/` with a minimal reproduction and a draft `ISSUE.md`, submitted the same way.
+
 **Python engines.** Speaches, Kokoro-FastAPI and the talker are built with uv2nix, each from its own `uv.lock`, so each runs exactly the versions its upstream locked, pinned by hash (operator, 2026-11-29, inference-node question 7 (a)). The flake gains three inputs for this: `pyproject-nix`, `uv2nix` and `pyproject-build-systems`. Binary wheels are preferred, as upstream's images install them. A wheel that expects a non-CUDA library from the host gets it from nixpkgs. Every CUDA library comes from PyTorch's `nvidia-*` wheels, Speaches' included, so the image carries one copy of each. libcuda stays the driver's: the driver directories of NixOS, the NVIDIA container toolkit and common distributions are appended to each CUDA wheel's RUNPATH, because these libraries are loaded through it. The talker's own `uv.lock` is its local MLX environment, so its CUDA environment is locked beside the node's recipes: its GPU requirements plus the PyTorch release its GPU image's base provides. That lock moves with the talker when the talker moves.
 
 **Image.** The node is the `ghcr.io/agent-harbor/inference-node` image of the server role images in [Packaging.md](Packaging.md), next to `hub` and `llm-proxy`. It follows that section's rules, with these declared variations (agreed with BPP, 2026-11-27):
@@ -341,7 +365,7 @@ Until both exist, the engines are Nix derivations in the product repository, and
 - **Architectures.** The GPU variants are `linux/amd64` only. `cpu` may add `linux/arm64` later.
 - **Runtime.**
   - uid 65532, no capability.
-  - `--tmpfs /tmp:exec,size=2g` for Python and PyTorch caches. Docker's default tmpfs is 64 MiB and `noexec`, and the voice engines' phonemizer loads a private copy of libespeak-ng from a temp directory, which `noexec` refuses (found by the voice image's CPU rehearsal, 2026-11-29).
+  - `--tmpfs /tmp:exec,size=2g` (approved by Zahary Karadjov, 2026-11-29, question 14) for Python and PyTorch caches. Docker's default tmpfs is 64 MiB and `noexec`, and the voice engines' phonemizer loads a private copy of libespeak-ng from a temp directory, which `noexec` refuses (found by the voice image's CPU rehearsal, 2026-11-29).
   - The talker's priority comes from `--cpu-shares`; `--cap-add SYS_NICE` is documented as optional tuning only.
   - The key is mounted at `/run/secrets/inference-node-key`.
   - `HEALTHCHECK` runs `ah-inference-node healthcheck`.

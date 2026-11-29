@@ -309,13 +309,17 @@
 *** Deliverables
     - [ ] vLLM and SGLang packaged with uv2nix as =llm= engines behind the
           node, with a 4-bit safetensors build of the fleet's Qwen3.6 pinned
-          in the catalog, tensor-parallel on both cards; llama.cpp stays the
-          fallback (IN-AREQ12, operator 2026-11-29, Q26 (b)).
-    - [ ] The licence check for the engine's CUDA kernels, brought to the
-          operator as for Q24, before any image with it is pushed publicly.
-    - [ ] A measurement window on gpu-server-001 under the gpu1 lock: both
-          engines against IN-AREQ12's benchmark; the choice and its reasons
-          recorded in Inference-Node.md.
+          in the catalog, tensor-parallel on both cards (IN-AREQ12; operator
+          2026-11-29, Q29, text approved in question 14).
+    - [ ] The licence check for vLLM's and SGLang's CUDA kernels, brought to
+          the operator as for Q24, before any image with them is pushed
+          publicly.
+    - [ ] The llama.cpp patch series (namespaces, disk tier, cross-slot
+          sharing, hybrid checkpoint sharing) as prepared bundles under
+          =upstream-patches/llama.cpp-*/=, carried in the node's build.
+    - [ ] A measurement window on gpu-server-001 under the gpu1 lock: all
+          three engines against IN-AREQ12's benchmark; each GPU class's
+          default recorded in Inference-Node.md with its numbers.
     - [ ] Tiered offload (GPU, host RAM, NVMe) within configurable budgets
           (32 GiB RAM and 200 GiB disk proposed per node).
     - [ ] Tenant namespaces derived by the node or proxy from the
