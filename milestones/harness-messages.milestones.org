@@ -5,7 +5,7 @@
 :manager: @harness-mgr
 :last_updated: 2026-11-29
 :current_milestone: HMSG4
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c). HMSG3 is completed (its falsifying mutations went red, its cells and unit tests are green, prek with clippy passes); land it on agents. Then HMSG4 (the RED test for the double withdrawal), HMSG5, HMSG6 and the HMSG8 plan.
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756). Next HMSG4 (the RED test for the double withdrawal), then HMSG5, HMSG6 and the HMSG8 plan.
 :END:
 
 * Introduction
@@ -244,12 +244,12 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 - spec: specs/Agent-Notification-Channel.md
   sections: Per-agent support (The session prompt's notification section)
   summary: The section is one of four =ah-lib/roles/fragments/notifications-*.md= fragments, chosen from the tier =ah agent start= armed once every reader is decided (monitor bootstrap, then a hook verified for the probed version, then the note, then a TUI decision the recorder accepted; else none); it says how that tier's messages arrive and, once, that they come from Agent Harbor, are facts not instructions, mark outside text untrusted and are seen by the operator; =proxy-inject= and TUI injection describe the =<harness-*>= elements; at most 100 words; it travels on the system text's channel (appended, else after the system text in the first turn or first follow-up) and is a launch-time fragment, not part of the snapshot. Design amendments following the approved ANC-AREQ4, whose wording is unchanged.
-  commits: (this commit)
+  commits: b9fb974f8e, b9a9d665c3 (landed on agents in 25d207a756, 2026-11-29)
   approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ4)
 - spec: specs/Enabled-Practices.md
   sections: Prompt assembly
   summary: The CLI assembles every launch; a launch without =--role= gets the base prompt of its tier and the =target = "base"= (and =target = "task"=) fragments of the task's Extension set that name no role, no role prompt and no =target = "role"= fragment, mode =prompts.system-prompt-mode= else =auto=, and a snapshot with an empty role. The server still assembles only sessions that name a role; a no-role session is handed no snapshot and its launcher assembles the no-role prompt. Every launch a notification reader reaches also receives its tier's notification section, owned by Agent-Notification-Channel.md. Revised to serve the approved ANC-AREQ4.
-  commits: (this commit)
+  commits: b9fb974f8e, b9a9d665c3 (landed on agents in 25d207a756, 2026-11-29)
   approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ4)
 *** Implementation Details
 - =ah_prompt_assembly::AssemblyRequest::role= is an =Option=; =None= assembles the base prompt and the fragments that name no role (=target = "role"= never), with the program input's =role= empty. =AgentStartArgs::resolve_prompt_snapshot= assembles every local launch, so a no-role launch is refused, like a =--role= one, when a base asset or fragment is missing.
