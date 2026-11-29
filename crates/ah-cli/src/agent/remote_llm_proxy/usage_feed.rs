@@ -9,32 +9,22 @@
 //! reads them through [`ah_tui::live_usage_feed::RemoteUsageSource`].
 //!
 //! The stream is read with the launch's own credential for that server, and
-//! reconnected while the recorder wants it, with a backoff that reaches
-//! minutes ([`Backoff`]; LRC-AREQ1, "Reconnecting to the hub's stream"): the
-//! hub serves the session only once the proxy announced its capture session,
-//! and a hub restart ends the stream. Only records the remote proxy produced
-//! are passed on; the hub's copy of what the device itself uploaded is not.
+//! reconnected while the recorder wants it, paced so the wrappers of a host
+//! do not reach the hub together ([`ah_rest_client::herd::StreamPacer`];
+//! LRC-AREQ1, "Reconnecting to the hub's stream"; RA-M11). The hub serves the
+//! session only once the proxy announced its capture session, and a hub
+//! restart ends every wrapper's stream at once. Only records the remote proxy
+//! produced are passed on; the hub's copy of what the device itself uploaded
+//! is not.
 
 use std::time::Duration;
 
 use ah_llm_usage::UsageSource;
 use ah_rest_api_contract::{SessionEvent, SessionLlmUsageEvent};
 use ah_rest_client::RestClient;
+use ah_rest_client::herd::{HubFailure, StreamPacer};
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
-
-/// The first step of the reconnect backoff, doubled per attempt up to
-/// [`MAX_BACKOFF`] ([`Backoff`]). Short, so a launch that opens its capture
-/// session after the recorder started (the REST executor's `ah agent start`)
-/// is connected within moments of its first requests.
-const FIRST_BACKOFF: Duration = Duration::from_millis(250);
-/// The longest step of the reconnect backoff. The hub refuses the stream of
-/// a session it does not serve, possibly for hours (a session it never
-/// serves, or one it forgot in a restart until its next request), and every
-/// attempt costs the hub a request and the recorder a connection; minutes
-/// between attempts keep that negligible. A record that waits is not lost:
-/// the hub replays the session's records on every connection.
-const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 /// [`ah_tui::live_usage_feed::RemoteUsageSource`] over the hub's session
 /// event stream.
@@ -58,38 +48,6 @@ fn from_remote_proxy(record: &SessionLlmUsageEvent) -> bool {
     )
 }
 
-/// The backoff between connections to the hub's stream: exponential, from
-/// [`FIRST_BACKOFF`] up to [`MAX_BACKOFF`], with jitter (LRC-AREQ1,
-/// "Reconnecting to the hub's stream").
-struct Backoff {
-    /// The current step: the next wait is drawn from its upper half.
-    step: Duration,
-}
-
-impl Backoff {
-    fn new() -> Self {
-        Self {
-            step: FIRST_BACKOFF,
-        }
-    }
-
-    /// The wait before the next attempt, which doubles the step for the one
-    /// after. Each wait is drawn uniformly from the upper half of the step
-    /// ("equal jitter"), so recorders the hub refused together do not retry
-    /// together, and the wait is never less than half the step, which bounds
-    /// the attempt rate.
-    fn next_wait(&mut self) -> Duration {
-        let step = self.step;
-        self.step = (step * 2).min(MAX_BACKOFF);
-        rand::Rng::gen_range(&mut rand::thread_rng(), step / 2..=step)
-    }
-
-    /// Real progress was made: wait [`FIRST_BACKOFF`] again.
-    fn reset(&mut self) {
-        self.step = FIRST_BACKOFF;
-    }
-}
-
 /// What the feed logs of a failed connection: the first failure, and each
 /// one that differs from the one before, at info; the same failure again at
 /// debug (LRC-AREQ1). A refused session can stay refused for hours, so
@@ -102,13 +60,19 @@ struct FailureLog {
 }
 
 impl FailureLog {
-    fn failed(&mut self, error: &ah_rest_client::RestClientError, retry_in: Duration) {
+    fn failed(
+        &mut self,
+        error: &ah_rest_client::RestClientError,
+        class: HubFailure,
+        retry_in: Duration,
+    ) {
         let message = error.to_string();
         if self.last.as_deref() == Some(message.as_str()) {
-            tracing::debug!(error = %message, ?retry_in, "the hub usage stream failed again");
+            tracing::debug!(error = %message, ?class, ?retry_in, "the hub usage stream failed again");
         } else {
             tracing::info!(
                 error = %message,
+                ?class,
                 ?retry_in,
                 "the hub refused the usage stream or could not be reached; retrying"
             );
@@ -124,59 +88,102 @@ impl FailureLog {
 
 /// Read `session_id`'s remote-proxy records from the hub `client` reaches
 /// into `tx` until its receiver goes away, reconnecting after each refusal,
-/// failure or end of the stream once `sleep` has waited the [`Backoff`]'s
-/// wait.
+/// failure or end of the stream once `sleep` has waited the
+/// [`StreamPacer`]'s wait, drawn from `rng`:
+///
+/// - the first connection, up to 3 s, so a fleet that relaunches every
+///   wrapper together connects over seconds rather than in one instant;
+/// - after a stream the hub had accepted ends (a hub restart, a dropped
+///   connection), 0-30 s, so a restart's reconnects arrive spread over half
+///   a minute; longer while the stream keeps ending without a new record;
+/// - after the hub failed a connection (`5xx`, `429`, a connection error),
+///   a backoff from 1 s up to a minute, never sooner than its `Retry-After`;
+/// - after the hub refused the session (`404` before the proxy announced
+///   its capture session, or for a session it never serves), a backoff up
+///   to 5 minutes.
 ///
 /// The hub replays the session's records on every connection, so a record
 /// counts as progress, and resets the backoff, only when its request id is
 /// new to this feed: a hub that serves a replay and drops the stream is
-/// retried with a growing wait, not at the first one. Every record is still
-/// passed on; the recorder's ledger de-duplicates them (LRC-AREQ1, "One feed
-/// in the recorder"). The request ids received are kept for the feed's life,
-/// one per request the session made.
-async fn feed_records<S, F>(
+/// retried with a growing wait. Every record is still passed on; the
+/// recorder's ledger de-duplicates them (LRC-AREQ1, "One feed in the
+/// recorder"). The request ids received are kept for the feed's life, one
+/// per request the session made.
+async fn feed_records<S, F, R>(
     client: RestClient,
     session_id: String,
     tx: tokio::sync::mpsc::Sender<SessionLlmUsageEvent>,
     sleep: S,
+    mut rng: R,
 ) where
     S: Fn(Duration) -> F,
     F: std::future::Future<Output = ()>,
+    R: rand::Rng,
 {
-    let mut backoff = Backoff::new();
+    let mut pacer = StreamPacer::new();
     let mut failures = FailureLog::default();
     let mut received = std::collections::HashSet::<Vec<u8>>::new();
+    let first = pacer.first_wait(&mut rng);
+    tracing::debug!(connect_in = ?first, "connecting to the hub usage stream");
+    tokio::select! {
+        () = sleep(first) => {}
+        () = tx.closed() => return,
+    }
     while !tx.is_closed() {
-        let failure = match client.stream_session_events(&session_id).await {
-            Ok(mut events) => loop {
-                match events.next().await {
-                    Some(Ok(SessionEvent::LlmUsage(record))) if from_remote_proxy(&record) => {
-                        // A record without a request id cannot be told
-                        // from a replay, so it is not counted as progress.
-                        if !record.request_id.is_empty()
-                            && received.insert(record.request_id.clone())
-                        {
-                            backoff.reset();
-                            failures.progressed();
+        let mut progressed = false;
+        let (accepted, refusal, failure) = match client.stream_session_events(&session_id).await {
+            Ok(mut events) => {
+                let failure = loop {
+                    match events.next().await {
+                        Some(Ok(SessionEvent::LlmUsage(record))) if from_remote_proxy(&record) => {
+                            // A record without a request id cannot be told
+                            // from a replay, so it is not counted as progress.
+                            if !record.request_id.is_empty()
+                                && received.insert(record.request_id.clone())
+                            {
+                                pacer.progressed();
+                                failures.progressed();
+                                progressed = true;
+                            }
+                            if tx.send(record).await.is_err() {
+                                return;
+                            }
                         }
-                        if tx.send(record).await.is_err() {
-                            return;
-                        }
+                        Some(Ok(_)) => {}
+                        // The stream refused, failed or ended (the eventsource
+                        // client reports a closed stream as an error).
+                        Some(Err(error)) => break Some(error),
+                        None => break None,
                     }
-                    Some(Ok(_)) => {}
-                    // The stream refused, failed or ended (the eventsource
-                    // client reports a closed stream as an error).
-                    Some(Err(error)) => break Some(error),
-                    None => break None,
-                }
-            },
-            Err(error) => Some(error),
+                };
+                (events.connected(), events.refusal(), failure)
+            }
+            Err(error) => (false, None, Some(error)),
         };
-        let wait = backoff.next_wait();
-        match failure {
-            Some(error) => failures.failed(&error, wait),
-            None => tracing::debug!(retry_in = ?wait, "the hub usage stream ended"),
-        }
+        let wait = if accepted {
+            let wait = pacer.ended(&mut rng);
+            // A stream that delivered new records and ended is a restart or
+            // a disconnect, logged once at info; one that keeps ending
+            // without news is logged at debug.
+            if progressed {
+                tracing::info!(retry_in = ?wait, "the hub usage stream ended; reconnecting");
+            } else {
+                tracing::debug!(retry_in = ?wait, "the hub usage stream ended again");
+            }
+            wait
+        } else {
+            let class = match (refusal, &failure) {
+                (Some(refusal), _) => HubFailure::of_status(refusal.status),
+                (None, Some(error)) => HubFailure::of_error(error),
+                (None, None) => HubFailure::Failing,
+            };
+            let wait = pacer.failed(class, refusal.and_then(|r| r.retry_after), &mut rng);
+            match &failure {
+                Some(error) => failures.failed(error, class, wait),
+                None => tracing::debug!(retry_in = ?wait, "the hub usage stream ended"),
+            }
+            wait
+        };
         tokio::select! {
             () = sleep(wait) => {}
             () = tx.closed() => return,
@@ -253,7 +260,13 @@ impl ah_tui::live_usage_feed::RemoteUsageSource for HubUsageSource {
     fn records(&self, session_id: String) -> BoxStream<'static, SessionLlmUsageEvent> {
         let client = self.client.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<SessionLlmUsageEvent>(1024);
-        tokio::spawn(feed_records(client, session_id, tx, tokio::time::sleep));
+        tokio::spawn(feed_records(
+            client,
+            session_id,
+            tx,
+            tokio::time::sleep,
+            <rand::rngs::StdRng as rand::SeedableRng>::from_entropy(),
+        ));
         futures_util::stream::unfold(
             rx,
             |mut rx: tokio::sync::mpsc::Receiver<SessionLlmUsageEvent>| async move {
@@ -268,11 +281,12 @@ impl ah_tui::live_usage_feed::RemoteUsageSource for HubUsageSource {
 mod tests {
     //! The feed's reconnect loop against a real local HTTP server (axum)
     //! that refuses, or serves, the session's event stream, read through the
-    //! real `RestClient` and eventsource client. The one stand-in is the
-    //! sleep: the loop takes it as a parameter, and these tests record each
-    //! wait it asks for and return at once, so a 30-minute window of retries
-    //! runs in moments and the waits are measured exactly, without pausing
-    //! tokio's clock under real network I/O.
+    //! real `RestClient` and eventsource client. The stand-ins are the sleep
+    //! and the random source: the loop takes both as parameters. These tests
+    //! record each wait it asks for and return at once, so a 30-minute window
+    //! of retries runs in moments and the waits are measured exactly, without
+    //! pausing tokio's clock under real network I/O. The source is seeded, so
+    //! every run draws the same waits.
 
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -323,7 +337,8 @@ mod tests {
 
     /// Runs [`feed_records`] against `client` until `stop` says, of the
     /// waits it asked for so far, that the test has seen enough. Returns
-    /// those waits and the records the feed passed on.
+    /// those waits and the records the feed passed on. The first wait is the
+    /// one before the first connection; each later one follows an attempt.
     async fn run_feed(
         client: RestClient,
         stop: fn(&[Duration]) -> bool,
@@ -344,7 +359,8 @@ mod tests {
             }
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
-        let feed = tokio::spawn(feed_records(client, "s-1".to_string(), tx, sleep));
+        let rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0x0feed);
+        let feed = tokio::spawn(feed_records(client, "s-1".to_string(), tx, sleep, rng));
         tokio::time::timeout(Duration::from_secs(120), done.notified())
             .await
             .expect("the feed reached the test's stop within the timeout");
@@ -364,14 +380,13 @@ mod tests {
         waits.iter().sum::<Duration>() >= WINDOW
     }
 
-    /// Asserts `wait` is a jittered wait for a backoff of `ceiling`: within
-    /// its upper half.
-    fn assert_jittered(wait: Duration, ceiling: Duration, what: &str) {
-        assert!(
-            ceiling / 2 <= wait && wait <= ceiling,
-            "{what}: waited {wait:?}, expected between {:?} and {ceiling:?}",
-            ceiling / 2
-        );
+    use ah_rest_client::herd::{
+        BACKOFF_CAP, FIRST_CONNECT_SPREAD, RECONNECT_SPREAD, REFUSED_BACKOFF_CAP,
+    };
+
+    /// Asserts `wait` is at most `ceiling`, a full-jitter draw's bound.
+    fn assert_within(wait: Duration, ceiling: Duration, what: &str) {
+        assert!(wait <= ceiling, "{what}: waited {wait:?}, over {ceiling:?}");
     }
 
     /// LRC-AREQ1 (the usage feed's reconnects): against a hub that refuses
@@ -391,10 +406,11 @@ mod tests {
             let (client, hits) = hub(script).await;
             let (waits, records) = run_feed(client, window_elapsed).await;
             let attempts = hits.load(Ordering::SeqCst);
-            // Each wait follows one attempt, so the hub answered each one.
+            assert_within(waits[0], FIRST_CONNECT_SPREAD, "the first connection");
+            // Each later wait follows one attempt, so the hub answered each.
             assert_eq!(
                 attempts,
-                waits.len(),
+                waits.len() - 1,
                 "{status}: every attempt reached the hub"
             );
             assert!(
@@ -402,59 +418,149 @@ mod tests {
                 "{status}: a refusing hub yields no record"
             );
             // Vacuity guard: the feed did not give up; it kept retrying
-            // through the window.
+            // through the window. At the cap a wait averages 2.5 minutes, so
+            // the 30 minutes hold about 9 steps up to it and then about 10.
             assert!(
                 attempts >= 12,
                 "{status}: only {attempts} attempts in 30 minutes"
             );
             assert!(
-                attempts <= 25,
+                attempts <= 30,
                 "{status}: {attempts} attempts in 30 minutes; the backoff must reach minutes"
             );
             let longest = waits.iter().max().copied().unwrap_or_default();
             assert!(
-                longest <= MAX_BACKOFF,
+                longest <= REFUSED_BACKOFF_CAP,
                 "{status}: waited {longest:?}, over the cap"
             );
             assert!(
-                longest >= MAX_BACKOFF / 2,
+                longest >= REFUSED_BACKOFF_CAP / 2,
                 "{status}: the longest wait {longest:?} never reached the cap's range"
             );
         }
     }
 
     /// LRC-AREQ1: the backoff resets only on real progress, a record the
-    /// feed had not seen. A connection that opens and ends without one (here
-    /// the hub's replay of a record already passed on) keeps backing off.
+    /// feed had not seen. Refusals after a new record start from the first
+    /// step again; a stream that keeps ending with only the replay of a
+    /// record already passed on backs off past the reconnect spread.
     #[tokio::test]
     async fn the_backoff_resets_only_when_a_new_record_arrives() {
         fn script(n: usize) -> Response {
             match n {
                 1..=4 => StatusCode::NOT_FOUND.into_response(),
-                // The record, then the same record replayed on every later
-                // connection.
+                // The record, then refusals again.
+                5 => served_record("req-1"),
+                6..=8 => StatusCode::NOT_FOUND.into_response(),
+                // The same record replayed on every later connection.
                 _ => served_record("req-1"),
             }
         }
         let (client, hits) = hub(script).await;
-        let (waits, records) = run_feed(client, |waits| waits.len() >= 8).await;
+        let (waits, records) = run_feed(client, |waits| waits.len() >= 30).await;
         assert_eq!(
             hits.load(Ordering::SeqCst),
-            8,
-            "eight attempts reached the hub"
+            29,
+            "29 attempts reached the hub"
         );
         // Vacuity guard: the served connections were read, and the record
         // passed on (the replays too: the recorder's ledger de-duplicates).
         assert!(!records.is_empty(), "the served record was passed on");
         assert!(records.iter().all(|record| record.request_id == b"req-1"));
-        let ms = Duration::from_millis;
-        for (i, ceiling) in [ms(250), ms(500), ms(1000), ms(2000)].into_iter().enumerate() {
-            assert_jittered(waits[i], ceiling, &format!("refusal {}", i + 1));
+        let secs = Duration::from_secs;
+        // waits[n] follows attempt n.
+        for (n, ceiling) in [(1, 1), (2, 2), (3, 4), (4, 8)] {
+            assert_within(waits[n], secs(ceiling), &format!("refusal {n}"));
         }
-        assert_jittered(waits[4], FIRST_BACKOFF, "after the new record");
-        assert_jittered(waits[5], ms(500), "after the first replay");
-        assert_jittered(waits[6], ms(1000), "after the second replay");
-        assert_jittered(waits[7], ms(2000), "after the third replay");
+        assert_within(waits[5], RECONNECT_SPREAD, "after the new record ended");
+        // The record reset the backoff: the refusals after it start over
+        // (the end of its stream took the first step).
+        for (n, ceiling) in [(6, 2), (7, 4), (8, 8)] {
+            assert_within(
+                waits[n],
+                secs(ceiling),
+                &format!("refusal {n} after the record"),
+            );
+        }
+        // Replays only: the waits keep growing, past the spread, up to the
+        // minute.
+        let replays = &waits[9..];
+        assert!(
+            replays.iter().all(|wait| *wait <= BACKOFF_CAP),
+            "{replays:?}"
+        );
+        assert!(
+            replays.iter().any(|wait| *wait > RECONNECT_SPREAD),
+            "a stream of replays never backed off past the spread: {replays:?}"
+        );
+    }
+
+    /// RA-M11: a hub restart ends every wrapper's stream. A stream that
+    /// delivered new records and ended reconnects after a wait drawn over
+    /// 0-30 s, not at once, so a host's wrappers come back spread out.
+    #[tokio::test]
+    async fn a_restarted_hub_is_reconnected_with_a_spread_wait() {
+        fn script(n: usize) -> Response {
+            // Every connection serves a new record and ends, as a hub that
+            // restarts after each one.
+            served_record(&format!("req-{n}"))
+        }
+        let (client, hits) = hub(script).await;
+        let (waits, records) = run_feed(client, |waits| waits.len() >= 41).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 40);
+        assert_eq!(records.len(), 40, "each connection's record was passed on");
+        let after: &[Duration] = &waits[1..];
+        assert!(
+            after.iter().all(|wait| *wait <= RECONNECT_SPREAD),
+            "{after:?}"
+        );
+        // Spread over the 30 s, where the old rule waited 125-250 ms.
+        assert!(
+            after.iter().any(|wait| *wait < Duration::from_secs(10)),
+            "{after:?}"
+        );
+        assert!(
+            after.iter().any(|wait| *wait > Duration::from_secs(20)),
+            "{after:?}"
+        );
+        let slow = after.iter().filter(|wait| **wait > Duration::from_secs(1)).count();
+        assert!(
+            slow >= 30,
+            "only {slow} of 40 waited over a second: {after:?}"
+        );
+    }
+
+    /// RA-M11: a hub failing the stream (`503`) is backed off from a second
+    /// to at most a minute, and a `Retry-After` is honoured.
+    #[tokio::test]
+    async fn a_failing_hub_is_backed_off_and_its_retry_after_honoured() {
+        fn unavailable(_: usize) -> Response {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        fn retry_later(_: usize) -> Response {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(axum::http::header::RETRY_AFTER, "20")],
+            )
+                .into_response()
+        }
+        let (client, _) = hub(unavailable).await;
+        let (waits, _) = run_feed(client, |waits| waits.len() >= 12).await;
+        let secs = Duration::from_secs;
+        for (n, ceiling) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 16), (6, 32)] {
+            assert_within(waits[n], secs(ceiling), &format!("failure {n}"));
+        }
+        assert!(
+            waits[7..].iter().all(|wait| *wait <= BACKOFF_CAP),
+            "{waits:?}"
+        );
+
+        let (client, _) = hub(retry_later).await;
+        let (waits, _) = run_feed(client, |waits| waits.len() >= 6).await;
+        assert!(
+            waits[1..].iter().all(|wait| *wait >= secs(20)),
+            "a wait came sooner than Retry-After: {waits:?}"
+        );
     }
 
     /// A tracing writer that keeps what the feed logs, for
@@ -500,7 +606,7 @@ mod tests {
         // through this thread's default subscriber.
         let _guard = tracing::subscriber::set_default(subscriber);
         let (client, hits) = hub(script).await;
-        let _ = run_feed(client, |waits| waits.len() >= 5).await;
+        let _ = run_feed(client, |waits| waits.len() >= 6).await;
         assert_eq!(hits.load(Ordering::SeqCst), 5);
 
         let log = String::from_utf8(captured.0.lock().expect("log").clone()).expect("utf-8");
@@ -509,7 +615,9 @@ mod tests {
         let at = |level: &str| -> Vec<&str> {
             feed_lines.iter().copied().filter(|line| line.contains(level)).collect()
         };
-        let (info, debug) = (at(" INFO "), at(" DEBUG "));
+        let info = at(" INFO ");
+        let debug: Vec<&str> =
+            at(" DEBUG ").into_iter().filter(|line| line.contains("failed again")).collect();
         assert_eq!(info.len(), 2, "one info line per distinct refusal:\n{log}");
         assert!(
             info[0].contains("404"),

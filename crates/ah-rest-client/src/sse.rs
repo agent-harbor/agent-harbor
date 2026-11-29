@@ -10,8 +10,8 @@ use futures::stream::Stream;
 use hyper::client::HttpConnector;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use std::pin::Pin;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 
@@ -23,6 +23,27 @@ use crate::error::{RestClientError, RestClientResult};
 pub struct SessionEventStream {
     receiver: mpsc::Receiver<Result<SessionEvent, RestClientError>>,
     _handle: tokio::task::JoinHandle<()>,
+    state: Arc<Mutex<StreamState>>,
+}
+
+/// The server's refusal of a stream: the status it answered the request
+/// with, not `2xx`, and its `Retry-After`
+/// ([`SessionEventStream::refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRefusal {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Retry-After`, read with [`crate::herd::parse_retry_after`].
+    pub retry_after: Option<std::time::Duration>,
+}
+
+/// What the stream's task learned of its connections, for the owner's
+/// pacing ([`crate::herd::StreamPacer`]): whether the server accepted one,
+/// and how it refused the last one it refused.
+#[derive(Debug, Default)]
+struct StreamState {
+    connected: bool,
+    refusal: Option<StreamRefusal>,
 }
 
 /// How one SSE connection ended, as far as the stream's owner cares.
@@ -79,12 +100,14 @@ impl SessionEventStream {
 
         let client = client.clone();
         let (tx, rx) = mpsc::channel(32);
+        let state = Arc::new(Mutex::new(StreamState::default()));
+        let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
             let mut source = first;
             let mut presented = auth.method;
             let mut renewed = false;
             loop {
-                let message = match forward_events(source, &tx).await {
+                let message = match forward_events(source, &tx, &task_state).await {
                     ConnectionEnd::Finished => return,
                     ConnectionEnd::Unauthorized(message) => message,
                 };
@@ -122,7 +145,20 @@ impl SessionEventStream {
         Ok(SessionEventStream {
             receiver: rx,
             _handle: handle,
+            state,
         })
+    }
+
+    /// Whether the server accepted a connection of this stream (answered
+    /// it `2xx`), so its end is a disconnect rather than a refusal.
+    pub fn connected(&self) -> bool {
+        lock_state(&self.state).connected
+    }
+
+    /// How the server refused this stream's last refused connection, when
+    /// it refused one.
+    pub fn refusal(&self) -> Option<StreamRefusal> {
+        lock_state(&self.state).refusal
     }
 
     /// Create a new SSE stream for a **shared permalink** — the stable
@@ -154,8 +190,12 @@ impl SessionEventStream {
         // No `auth.headers()`: the `st` token in the query is the authorization.
         let source = builder.build_with_conn(session_event_connector(base_url.as_str()));
         let (tx, rx) = mpsc::channel(32);
+        let state = Arc::new(Mutex::new(StreamState::default()));
+        let task_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
-            if let ConnectionEnd::Unauthorized(message) = forward_events(source, &tx).await {
+            if let ConnectionEnd::Unauthorized(message) =
+                forward_events(source, &tx, &task_state).await
+            {
                 let _ = tx.send(Err(RestClientError::Sse(message))).await;
             }
         });
@@ -163,6 +203,7 @@ impl SessionEventStream {
         Ok(SessionEventStream {
             receiver: rx,
             _handle: handle,
+            state,
         })
     }
 }
@@ -280,12 +321,24 @@ pub fn session_event_connector(url: &str) -> HttpsConnector<HttpConnector> {
 async fn forward_events(
     source: impl Client,
     tx: &mpsc::Sender<Result<SessionEvent, RestClientError>>,
+    state: &Mutex<StreamState>,
 ) -> ConnectionEnd {
     let mut stream = source.stream();
     while let Some(event) = stream.next().await {
+        if let Err(eventsource_client::Error::UnexpectedResponse(response, _)) = &event {
+            let retry_after =
+                response.get_header_value("retry-after").ok().flatten().and_then(|value| {
+                    crate::herd::parse_retry_after(value, std::time::SystemTime::now())
+                });
+            lock_state(state).refusal = Some(StreamRefusal {
+                status: response.status(),
+                retry_after,
+            });
+        }
         match event {
             Ok(SSE::Connected(_)) => {
-                // Keep the stream alive; no payload to decode.
+                // No payload to decode; the server accepted the connection.
+                lock_state(state).connected = true;
             }
             Ok(SSE::Event(ev)) => {
                 // Default event type is "message"; server uses "session"
@@ -322,6 +375,11 @@ async fn forward_events(
         }
     }
     ConnectionEnd::Finished
+}
+
+/// The stream's state, also when a holder panicked: it is two plain facts.
+fn lock_state(state: &Mutex<StreamState>) -> std::sync::MutexGuard<'_, StreamState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Stream for SessionEventStream {
