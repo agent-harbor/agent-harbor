@@ -2904,18 +2904,20 @@
       give; the exact steps are with the operator
       (=bpp-question-2026-11-28-m2u-uac-check.md=, UAC1).
       /Proposed by bg-packaging, 2026-11-29, pending operator approval (the
-      design and its limits were approved by Zahary Karadjov on 2026-11-29,
-      =bpp-answers-2026-11-29-uac-3.md=; this text was not):/
+      design, its limits and the interim key input were approved by Zahary
+      Karadjov on 2026-11-29, =bpp-answers-2026-11-29-uac-3.md= and
+      =bpp-answers-2026-11-29-uac-4.md=; this text was not):/
       automated per release candidate by =windows_uac_update=
       (=tests/windows-uac-update/=, workflow =windows-uac-update.yml=, one run
-      per account, =uac-admin= and =uac-user=), with the limits in
+      per account: =uac-admin= answers Yes or No, =uac-user= gives an
+      administrator's credentials), with the requirements and limits in
       Packaging.md § "Windows Updates" (the prompt is on the real secure
       desktop, read by OCR and answered by virtual hardware input; other UAC
-      policies and the production publisher name are not covered). Its
-      evidence artifact is the row's evidence; the manual steps stay as the
-      fallback. Branch =bpp-m2u-uac-automation=; passing for uac-admin on a
-      throwaway VM on high-mem-server on 2026-11-29 (results in the
-      Verification entry). Waits for a Linux KVM/libvirt runner that keeps
+      policies and the production publisher name are not covered). Declining
+      gives msiexec 1602 for both accounts. Its evidence artifact is the row's
+      evidence; the manual steps stay as the fallback. Passing for both
+      accounts on a throwaway VM on high-mem-server on 2026-11-29 (results in
+      the Verification entry). Waits for a Linux KVM/libvirt runner that keeps
       the Windows baselines (workflow input =uac-host=) from infra.
     - [ ] (l) UPD7: a 14-day expiry rule on =_staging/= in the channel-3 R2
       bucket, through =infra= (pending: the infra pull request is opened by
@@ -2949,7 +2951,7 @@
     - test_name: windows_uac_update
       file: tests/windows-uac-update/host/uac_host.nim (with guest/driver.ps1, guest/user-step.ps1; self-tests host/t_uac_prompt.nim and guest/self-test.ps1)
       description: Proposed (bg-packaging, 2026-11-29, pending operator approval) as row (k)'s automation. A disposable Windows 11 VM restored from a warm snapshot through gosti's libvirt backend, UAC at Windows' defaults (the prompt on the secure desktop); as uac-admin (Yes/No) and as uac-user (credentials) the logged-on account installs N per machine, starts the app and updates through the helper as the app does; the host reads the prompt by OCR and answers it with the VM's keyboard. The prompt shows "Verified publisher:" equal to the MSI signer's name and a Windows Installer package; No leaves N installed and running from the same directory with msiexec 1602 or 1625 in last-result.json, consumed by the relaunched app; Yes installs N+1 in place, which runs. Not proven: a person's view (OCR, virtual keyboard), other UAC policies, the production publisher name without a signed release candidate.
-      status: passing for uac-admin, 6 of 6 cases, on a throwaway VM on high-mem-server (2026-11-29, a CoW overlay of golden-win11-cloudbase-ci-wulock-20261027, qemu:///session, deleted afterwards; MSIs 0.6.900 and 0.6.901 built on win-ci-bare-001). The prompt OCR read: "Do you want to allow this app to make / changes to your device?", "1b0413.msi" (the installer-cache name), "Verified publisher: Agent Harbor E2E Test", "File origin: Hard drive on this computer"; declining made msiexec exit 1602 and the relaunched 0.6.900 consumed last-result.json; accepting installed 0.6.901 in C:\Program Files\Agent Harbor, which ran. Keys: Alt+Y, Alt+N and Esc answer the prompt; Win+T, End, Enter activates a held-back one. Warm-snapshot restore took 43 to 130 s on the overloaded host (load average 110 to 250). Not yet run: uac-user (the credentials prompt) and the CI workflow (no runner yet). Design and limits approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-3.md); the Packaging.md text is still pending his approval.
+      status: passing for both accounts, 6 of 6 cases each, on throwaway VMs on high-mem-server (2026-11-29; CoW overlays of golden-win11-cloudbase-ci-wulock-20261027, qemu:///session, deleted afterwards; MSIs 0.6.900 and 0.6.901 built on win-ci-bare-001). uac-admin (evidence-admin-8): the prompt read "Do you want to allow this app to make / changes to your device?", "1b0413.msi" (the installer-cache name), "Verified publisher: Agent Harbor E2E Test", "File origin: Hard drive on this computer"; Alt+Y and Alt+N answered it (Esc also declines). uac-user (evidence-user-6): the same prompt plus "To continue, enter an admin usemame and password." (OCR's spelling), "admin", "REPRO-N226DFJUD\admin", "More choices": Windows preselected the golden's own administrator, admin, so the host typed admin's password and Enter (it holds both admin's and uac-admin's and types only for a preselected account it knows). For both accounts declining made msiexec exit 1602 and the relaunched 0.6.900 consumed last-result.json; accepting installed 0.6.901 in C:\Program Files\Agent Harbor, which ran. The uac-admin result is from runner revision 8bfae1c84d2; the uac-user runs needed four runner fixes (the credential account, an OCR-tolerant package-name check, a 15 s wait before taskbar activation, a settled frame before reading); the last two also change when uac-admin's prompts are answered, and uac-admin was not rerun on the final revision, to keep the VM session within its two hours. Warm-snapshot restore: 10.8 to 130 s on the overloaded host (load average 110 to 250). Design, limits and interim key input approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-3.md, -uac-4.md); the Packaging.md text is still pending his approval.
     - test_name: windows_update_verdict_parity
       file: tests/install-script-windows/UpdateVerdictParity.Tests.ps1
       description: install.ps1's ConvertFrom-AhSha256Sums, Select-AhRelease, Compare-AhVersion and Get-AhSignatureVerdict and the helper give the same verdicts on one fixture set (texts and signed files) (row (f)).
