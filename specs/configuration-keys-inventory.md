@@ -727,7 +727,7 @@ start` it turns only the detector off (logged with the key).
 `resolve_vcs_activity_metrics`, over the shared machine-wide reader `host_section`); applied to
 `ah_vcs_activity::EngineSettings` by `with_config`, which the REST server's TOML file
 (`[vcs-activity-metrics]`, unknown keys refused) and the daemon's own configuration (`ah-cli`
-`vcs_activity_config`) both use (VAM-M1, VAM-M2 and VAM-M3; approval pending)
+`vcs_activity_config`) both use (VAM-M1, VAM-M2, VAM-M3 and VAM-M4; approval pending)
 
 Configuration keys (all security-critical, `TrustedScopesOnly`; `host` scope in the Key scopes
 proposal; the daemon and `ah server start` read the section only from the system, managed and user
@@ -756,12 +756,23 @@ files):
   `ssh-keys`, `forge-accounts`; default none) - Authors of the registry's configuration source,
   normalized and checked by `VcsActivityAuthorConfig` (`ConfiguredAuthor`); one templated key
   `vcs-activity-metrics.authors.*`; layers merge author by author (VAM-M3)
+- `vcs-activity-metrics.forge-import` (bool, default `false`) - The forge import of accounts, public
+  signing keys and the token's verified emails (VAM-M4)
+- `vcs-activity-metrics.forge-import-max-requests` (integer 1 to 5000, default `100`) - Requests one
+  import run sends each forge (VAM-M4)
+- `vcs-activity-metrics.forge-import-github-api-url`, `vcs-activity-metrics.forge-import-gitlab-api-url`
+  (URL, `https://` or loopback `http://`, default the forge's API) - Where each forge's requests and
+  token go (VAM-M4)
+- `vcs-activity-metrics.forge-import-github-token-env`, `-github-token-file`,
+  `vcs-activity-metrics.forge-import-gitlab-token-env`, `-gitlab-token-file` (variable name, or
+  absolute or `~/` path; default none) - Each forge's token reference (`TokenReference`), at most one
+  of the pair, the pair replaced whole by a higher layer (VAM-M4)
   - **Sources** (all keys): Configuration.md §"`[vcs-activity-metrics]` Section",
     VCS-Activity-Metrics.md § "Configuration"
 
 A malformed or out-of-range value stops the standalone REST server; in the daemon and `ah server
 start` it turns only the consumer off (logged with the key). A multi-tenant server refuses
-`enabled = true`.
+`enabled = true` and `forge-import = true`.
 
 **Subsystem Config Type**: `VcsActivityMetricsConfig` → `VcsActivityMetricsSettings` →
 `EngineSettings` (`ServerConfig::vcs_activity_metrics`)

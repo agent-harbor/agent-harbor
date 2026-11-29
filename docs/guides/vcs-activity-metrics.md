@@ -89,6 +89,42 @@ ah vcs-activity authors list
 ah vcs-activity authors conflicts
 ```
 
+### Importing authors from GitHub and GitLab
+
+Off by default. With the import on, the daemon asks github.com and
+gitlab.com who the authors it cannot resolve are. It also asks which public
+keys the known accounts sign with:
+
+```toml
+[vcs-activity-metrics]
+enabled = true
+forge-import = true
+# Optional. Without a token the import is unauthenticated: public repositories
+# and public keys only, and your own emails are not read.
+forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
+# or forge-import-github-token-env = "MY_GITHUB_IMPORT_TOKEN"
+```
+
+- An email no author has gains the GitHub account of a commit that carries
+  it, or the GitLab user whose public email it is. A new author is created
+  under the account's login, unless one of your authors already lists that
+  account in `forge-accounts`.
+- Every known account's public SSH and GPG signing keys are added to its
+  author, so signed commits from other addresses count for the same person.
+- With a token, your own verified emails are added to the author who owns
+  your account. On GitHub that needs the `user:email` scope; on GitLab,
+  `read_user`.
+- The token is a dedicated one that you put in a file or a variable. The
+  daemon never reads the `gh` or `glab` token, and it sends no token for
+  public keys.
+- What the import adds ranks below everything else: it never changes an
+  author you configured or linked with `ah vcs-activity authors`.
+- Each run sends at most `forge-import-max-requests` (100) requests to each
+  forge, and it stops when the forge reports that its rate limit is used up.
+  Your own account and the keys are asked about once a day. A new email is
+  asked about when it first appears, and an email with no account is asked
+  about again after 30 days.
+
 ## The series
 
 | Prometheus name                               | Labels                                            | Value                                                                          |
@@ -194,4 +230,6 @@ What leaves the machine is aggregate counts under the labels above: never a
 commit id, message, path, branch name or signing key. The `author` label is
 an author key you registered, or an email unless you set
 `unresolved-authors = "other"` or `"drop"`. The
-counts are never part of Agent Harbor's public telemetry badges.
+counts are never part of Agent Harbor's public telemetry badges. The forge import sends GitHub or
+GitLab the repository, commit id or email it asks about, and only when you
+turned it on.

@@ -541,7 +541,7 @@ pub use task_wait_events::{
 };
 pub use vcs_activity::{
     VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
-    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore, VcsForgeLookup,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
