@@ -494,19 +494,45 @@ pub(crate) async fn session_launchers_in_org(
     if session_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    // HHP-M6: a launcher read before is kept on the session's topic (it is
+    // written once and never changes), so the restart's reconnect batch of
+    // event streams reads none for the seeded sessions
+    // ([`remember_launchers`]).
+    let topics = state.session_store.active_sessions();
+    let topic_of = |id: &str| topics.as_ref().and_then(|topics| topics.get(id));
+    let mut launchers = HashMap::new();
+    let mut unknown = Vec::with_capacity(session_ids.len());
+    for id in session_ids.iter().copied() {
+        match topic_of(id).and_then(|topic| topic.launcher_in(org_id)) {
+            Some(launcher) => {
+                launchers.insert(id.to_string(), launcher);
+            }
+            None => unknown.push(id),
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(launchers);
+    }
     let direct_sessions = !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant);
     let mut tx = state
         .db
         .begin_tenant_read_tx(org_id)
         .await
         .map_err(|error| unavailable(&error))?;
-    let mut launchers =
-        ah_local_db::session_launchers_on(tx.as_mut(), org_id, session_ids, direct_sessions)
-            .await
-            .map_err(|error| unavailable(&error))?;
+    let read = ah_local_db::session_launchers_on(tx.as_mut(), org_id, &unknown, direct_sessions)
+        .await
+        .map_err(|error| unavailable(&error))?;
     tx.commit().await.map_err(|error| unavailable(&error))?;
+    // Only what a row records is kept: a session without one (the store's
+    // cache-before-DB window) may still get its row, and its launcher.
+    for (id, launcher) in &read {
+        if let Some(topic) = topic_of(id) {
+            topic.remember_launcher(org_id, launcher.clone());
+        }
+    }
+    launchers.extend(read);
     let without_row: Vec<&str> =
-        session_ids.iter().copied().filter(|id| !launchers.contains_key(*id)).collect();
+        unknown.iter().copied().filter(|id| !launchers.contains_key(*id)).collect();
     if !without_row.is_empty() {
         let held = state
             .session_store
@@ -521,6 +547,32 @@ pub(crate) async fn session_launchers_in_org(
         }
     }
     Ok(launchers)
+}
+
+/// HHP-M6: read the launchers of the seeded sessions `session_ids` once, in
+/// one read per organization, and keep each on its topic, so the restart's
+/// reconnect batch of event streams asks the pools for none
+/// ([`session_launchers_in_org`]). A failed read only leaves them to be read
+/// when a stream asks.
+pub(crate) async fn remember_launchers(state: &AppState, session_ids: &[String]) {
+    let Some(topics) = state.session_store.active_sessions() else {
+        return;
+    };
+    let mut by_org: HashMap<String, Vec<&str>> = HashMap::new();
+    for id in session_ids {
+        if let Some(org_id) = topics.get(id).and_then(|topic| topic.meta().session.org_id.clone()) {
+            by_org.entry(org_id).or_default().push(id.as_str());
+        }
+    }
+    for (org_id, ids) in by_org {
+        if let Err(error) = Box::pin(session_launchers_in_org(state, &org_id, &ids)).await {
+            tracing::warn!(
+                org_id,
+                ?error,
+                "reading the seeded sessions' launchers failed"
+            );
+        }
+    }
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
