@@ -4,8 +4,8 @@
 :status: active
 :manager: @harness-mgr
 :last_updated: 2026-11-29
-:current_milestone: HMSG4
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756). Next HMSG4 (the RED test for the double withdrawal), then HMSG5, HMSG6 and the HMSG8 plan.
+:current_milestone: HMSG5
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756). HMSG4 (one withdrawal per entry) is implemented and awaits landing. Next HMSG5 (commands count as progress), then HMSG6 and the HMSG8 plan.
 :END:
 
 * Introduction
@@ -270,12 +270,12 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 
 ** HMSG4: One withdrawal per entry
 :PROPERTIES:
-:status: planned
+:status: completed
 :executor: harness-messages
 :depends_on: HMSG2
 :END:
 *** Deliverables
-- [ ] Fix =issues/2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org=: RED test reproducing two retractions of one =thinking.stall= entry, fix, issue closed.
+- [x] Fix =issues/2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org=: RED test reproducing two retractions of one =thinking.stall= entry, fix, issue closed (its file deleted, per =ah-lib/guides/Recording-Issues.md=: fixed by HMSG4, regression test =test_a_thinking_stall_that_returns_is_withdrawn_once_per_warning=).
 *** Verification
 :PROPERTIES:
 :verification:
@@ -283,6 +283,36 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
   description: the RED test fails on the unfixed code with two retractions of one =thinking.stall= entry and passes after the fix with one
   evidence: test name, its RED and GREEN output, landing sha
 :END:
+- test_name: test_a_thinking_stall_that_returns_is_withdrawn_once_per_warning
+  file: crates/ah-notification-routing/tests/agent_session_anti_halting.rs
+  description: the real =AntiHaltingMonitor= (short =stall_timeout=) runs research loop, file written, research loop, file written; the production =BehaviourEventForwarder= and =AntiHaltingChannel= write the real SQLite queue, and a reader reading past its cursor after every write, as =ah agent monitor= does, is handed two =thinking.stall= warnings and one withdrawal of each
+  status: passing 2026-11-29
+  falsifying_mutation: on the unfixed code (=origin/agents= =942d34ae96=) it fails with the session's observed sequence, "the reader was handed [(1, \"warning\", None), (2, \"info\", Some(1)), (3, \"info\", Some(1))]", left [1, 1] (the ids the withdrawals name), right [1] (the warnings): the returning stall re-armed event 1 behind the reader's cursor and was then withdrawn a second time (exit 100)
+- test_name: test_a_condition_that_returns_after_its_withdrawal_is_a_new_entry
+  file: crates/ah-notification-routing/tests/agent_session_queue.rs
+  description: two standing =session.slow= entries of one kind are each withdrawn once; one returns as a new entry past the reader's cursor, is refreshed in place, and is withdrawn once; retracting the first entry again returns its one retraction
+  status: passing 2026-11-29
+  falsifying_mutation: on the unfixed code it fails at the first check, "the returning condition reaches a reader past the withdrawn entry: NotificationEvent { id: 1, …, summary: \"a is slow again\", …, retracted: false, … }": the returning condition was revived at its old id (exit 100)
+- test_name: proptest_queue_read_from_any_id_is_a_suffix
+  file: crates/ah-notification-routing/tests/agent_session_queue_properties.rs
+  description: the model no longer revives a withdrawn entry on a correlated append (the withdrawn entry releases its correlation and the append joins the tail), and a new invariant holds after every step: no id is named by more than one retraction
+  status: passing 2026-11-29
+  falsifying_mutation: on the unfixed code, with =PROPTEST_CASES=512=, it fails "queue diverged from the model at step 2" and shrinks to =[Append { kind: 1, correlation: Some(2) }, Retract { nth: 0 }, Append { kind: 1, correlation: Some(2) }]= (exit 100); that seed is committed in =agent_session_queue_properties.proptest-regressions=, so every run replays it. The default 24 cases passed on the unfixed code: the seed is what makes the property catch this defect
+*** Spec Changes
+- spec: specs/Agent-Notification-Channel.md
+  sections: The sink; The two behavioural detectors (M12)
+  summary: An entry is withdrawn once. The in-place refresh applies only to a standing entry; a condition that returns after its entry was withdrawn is a new entry at the tail with a new id, handed to a reader past the withdrawn one and withdrawn once in its turn, and the withdrawn entry stays withdrawn and gives its =correlation_id= to the new one, as a replaced entry does. The behavioural detectors' bullet says a pattern that stands again is a new line. The spec was silent on a condition returning after its withdrawal; design text serving the approved ANC-AREQ5 (one line per event), whose wording is unchanged.
+  commits: (this commit)
+*** Implementation Details
+- Root cause: =AgentEventQueue::append_directly= (=crates/ah-notification-routing/src/agent_event_queue.rs=) coalesced a correlated append into the row holding the correlation whatever its state, and its =UPDATE= set =retracted = 0=: a withdrawn =thinking.stall= was revived at its old id. A reader whose cursor had passed that id was never handed the returning stall, and the next =StallResolved= found the revived row live (=find_live_correlated=), so =retract_directly= saw it not yet retracted and appended a second retraction naming event 1. =retract='s idempotence did not catch it because the flag had been cleared. The monitor's sequence in the observed session (research loop, progress, the pattern back, progress) is ordinary, so the detector was not at fault; =loop.detected= had the same exposure.
+- Fix: the in-place refresh =UPDATE= matches only =retracted = RETRACTED_NO=. When nothing standing was refreshed (and no deletion notice holds the correlation, which stays final), the withdrawn row that still holds it releases its =correlation_id= in the same transaction, as =supersede_directly= does for a replaced row, and the append inserts a fresh row at the tail. The withdrawn row keeps its id, its flag and its one retraction event. No schema change: the unique =(org_id, session_id, kind, correlation_id)= index already admits a NULL correlation. The module docs gain "A condition that returns is a new entry".
+- RED run (=just test-rust-package-focused ah-notification-routing -E 'binary(=agent_session_anti_halting) & test(test_a_thinking_stall_that_returns_is_withdrawn_once_per_warning)'=, unfixed code): 1 failed, exit 100, with the sequence above. GREEN: the same command after the fix, 1 passed, exit 0.
+- Regressions: =just test-rust-package-focused ah-notification-routing= (every binary): 330 passed, 2 failed of 332, exit 100. Both failures reproduce on =origin/agents= =942d34ae96= with the test changes only and are not HMSG4: =queue_rows_are_never_deleted= (its source scan flags the =#[cfg(test)]= unit test in =crates/llm-api-proxy/src/daemon_access.rs= that asserts a delete is refused; new =issues/2026-11-29-the-queue-row-deletion-scan-flags-a-unit-test-that-asserts-a-delete-is-refused.org=) and =test_a_parked_safety_prompt_lands_as_one_substrate_line= (=issues/2026-11-24-the-parked-safety-prompt-test-expects-the-old-refusal-wording.org=). Dependents of the queue: =llm-api-proxy= =notification_injection= and =notification_injection_properties= (18 passed, exit 0); =ah-cli= =agent_monitor=, =notification_drain_endpoint= and =daemon_single_writer= (30 of 31 passed, exit 100): =test_monitor_writes_no_diagnostics_to_stdout= ("debug logging with --log-dir must write a non-empty log file") fails on =origin/agents= too and is listed in =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=. =prek run --files= over HMSG4's files (clippy for =ah-notification-routing= included) passes, exit 0.
+*** Key Source Files
+- =crates/ah-notification-routing/src/agent_event_queue.rs=: =append_directly= refreshes only a standing entry and releases a withdrawn entry's correlation.
+- =crates/ah-notification-routing/tests/agent_session_anti_halting.rs=: the RED test through the real monitor and channel.
+- =crates/ah-notification-routing/tests/agent_session_queue.rs=, =agent_session_queue_properties.rs=: the queue-level example and the property model.
+- =specs/Agent-Notification-Channel.md=: § "The sink".
 
 ** HMSG5: Commands count as progress
 :PROPERTIES:
