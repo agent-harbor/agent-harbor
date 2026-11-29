@@ -412,6 +412,16 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   on the request login like the operation progress driver's writes. A
 ///   snapshot is never rewritten and goes only with its organization, so the
 ///   request role gets SELECT and INSERT only. Its text key has no sequence.
+/// * `manager_session_installers`: the installer of each Manager session
+///   (Manager-Agent.md FM-AREQ52, FM23 step 5; migration
+///   `20261129000100_manager_session_installers`).
+///   `ManagerSessionInstallers` records a session's installer once when the
+///   Manager session is launched (`INSERT … ON CONFLICT DO NOTHING`) and
+///   reads it back whenever the server mints the session's credential (a
+///   placement dispatch, one recovered after a restart, a resume), each in
+///   the owning org's signed tenant transaction on the request login. A row
+///   is never rewritten and goes only with its organization, so the request
+///   role gets SELECT and INSERT only. Its text key has no sequence.
 /// * `chat_sessions`, `chat_blind_index`: the sealed FSA5 session index of
 ///   migration `20261028000100_chat_history_session_index`
 ///   (Fleet-Session-Archive.md §4). This build no longer reads or writes
@@ -504,7 +514,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 33] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
@@ -539,6 +549,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
         "SELECT, INSERT, UPDATE, DELETE",
     ),
     ("login_requests", "SELECT, INSERT, UPDATE"),
+    ("manager_session_installers", "SELECT, INSERT"),
     ("org_executor_policies", "SELECT"),
     ("person_passkeys", "SELECT, INSERT, UPDATE"),
     ("policy_decision_log", "SELECT, INSERT"),

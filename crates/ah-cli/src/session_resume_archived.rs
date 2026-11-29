@@ -795,6 +795,20 @@ pub async fn run_under_record(
     recording: &Path,
     output: RecordOutput,
 ) -> Result<RecordedRun> {
+    run_under_record_with_env(resumed, recording, output, &[]).await
+}
+
+/// [`run_under_record`] with `env` added to the environment `ah agent record`
+/// and the resumed agent run with: an executor's resume of a Manager session
+/// gives it the credentials the hub sent (`ResumeAgent.credential_env`, FM23
+/// step 5). The values go into the process environment, never onto a command
+/// line, where any process could read them.
+pub async fn run_under_record_with_env(
+    resumed: &AhrResumeResult,
+    recording: &Path,
+    output: RecordOutput,
+    env: &[(String, String)],
+) -> Result<RecordedRun> {
     let argv = resumed.agent_argv.as_ref().context("only a native session is launched")?;
     let cwd = required_cwd(&resumed.identity)?;
     let launch = RecordLaunch {
@@ -806,6 +820,7 @@ pub async fn run_under_record(
         // of it: the recorder lists it (Fleet-Session-Archive.md §3
         // "Exclusions").
         follow_in_place: false,
+        env,
     };
     run_launch_under_record(&launch, recording, output).await
 }
@@ -825,6 +840,10 @@ pub struct RecordLaunch<'a> {
     /// uploads its history (`specs/Fleet-Session-Archive.md` §3
     /// "Exclusions", `--follow-native-session-in-place`).
     pub follow_in_place: bool,
+    /// Variables added to the environment `ah agent record` and the agent run
+    /// with (a resumed Manager session's credentials; empty otherwise). Passed
+    /// through the process environment only, never as arguments.
+    pub env: &'a [(String, String)],
 }
 
 /// [`run_under_record`] for a launch named directly: the archived resume's
@@ -841,6 +860,7 @@ pub async fn run_launch_under_record(
         cwd,
         follow_native_session,
         follow_in_place,
+        env,
     } = *launch;
     if let Some(parent) = recording.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -875,6 +895,11 @@ pub async fn run_launch_under_record(
         }
     }
     command.arg("--").args(argv).current_dir(cwd);
+    command.envs(
+        env.iter()
+            .filter(|(name, _)| !name.trim().is_empty())
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
     match &output {
         RecordOutput::Terminal => {
             command.stdin(Stdio::inherit());
