@@ -5818,7 +5818,7 @@ the archived resume).
 - [ ] The fleet hub (macbook-2012) upgraded to the same revision. This is a =NEEDS-OPERATOR=
   step, coordinated with =pf-coord=. Afterwards, check that =ah credentials
   pull= still works from one host.
-- [ ] The session index on FTS5 (operator decision 2026-11-25): coding
+- [x] The session index on FTS5 (operator decision 2026-11-25): coding
   sessions and chat history in one FTS index on both backends, index
   features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
   "The coding-session index moves onto FTS5"); FSA13's local import re-run
@@ -5857,6 +5857,16 @@ the archived resume).
   by record in the background (=history::fts_segment_upgrade=); tests
   =sds3_segment_format_upgrade= and ah-rest-server's
   =a_segment_format_upgrade_never_makes_the_index_still_opening=.
+  — 2026-11-29: the default is chosen. Operator requirement (Zahary
+  Karadjov, relayed by fsa-mgr): option (b), stemmed words plus a trigram
+  table over all the text, about 3.5 MB per session and 119 GB for the
+  fleet, answering every query class, p95 at most about 372 ms on SQLite at
+  34,000 sessions; features stay configurable per store. It is the shipped
+  default (=HistoryIndexFeatures::default=, unchanged in code). Known gap:
+  (b)'s =prefixes= class at 372 ms against the 300 ms target, not cheap to
+  close (the lookup itself would have to change). The PostgreSQL latency
+  issue for (b) stays open. Recorded in Encrypted-Chat-History-Database.md
+  "The default is option (b)". FSA8 now waits only on the hub pin.
 - [ ] Backfill: =ah session import --upload --all= on every host except
   home-pc (home-pc too, if the operator approves). For each host, the
   server's session counts reconcile with the host's store census, with
