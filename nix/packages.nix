@@ -3568,7 +3568,7 @@
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
         # The inference node's cpu image (IN3; specs/Inference-Node.md).
-        inherit (inferenceNode) inference-node-image-cpu;
+        inherit (inferenceNode) inference-node-image-cpu inference-node-image-llm;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
