@@ -4393,6 +4393,31 @@ webui-mock-server:
 webui-storybook: webui-build-libs
     ./scripts/webui-storybook-dev.sh
 
+# Check that Storybook's preview builds: a static build into a temporary
+# directory that fails on any build error and on Vite's "@import must precede
+# all other statements" (which otherwise only warns while it drops the later
+# imports from app.css). Heavy (several GB of memory): run it on a host with
+# room, not alongside other builds. The fast guard for the import order is
+# webui/app/src/architecture/app-css-imports.test.ts.
+webui-storybook-build-check: webui-build-libs
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d)
+    log="$out/build.log"
+    trap 'rm -rf "$out"' EXIT
+    if ! (cd webui/app && yarn exec storybook build --test --quiet -o "$out/static") > "$log" 2>&1; then
+        tail -n 60 "$log"
+        echo "webui-storybook-build-check: storybook build failed" >&2
+        exit 1
+    fi
+    if grep -q '@import must precede' "$log"; then
+        grep -n '@import must precede' "$log" | head -n 20
+        echo "webui-storybook-build-check: an @import follows another statement; Vite drops it" >&2
+        exit 1
+    fi
+    test -f "$out/static/iframe.html"
+    echo "webui-storybook-build-check: the preview builds"
+
 # Capture Storybook screenshots for visual design review. Review groups
 # (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
 # into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
