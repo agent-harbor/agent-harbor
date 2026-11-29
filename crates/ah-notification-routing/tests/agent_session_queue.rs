@@ -1372,3 +1372,83 @@ fn queue_rows_are_never_deleted() {
          attribution: {deleting:?}"
     );
 }
+
+/// A correlated condition that returns after its entry was withdrawn is a
+/// **new** entry at the tail, and each entry is withdrawn once — also with
+/// two conditions of one kind standing side by side (HMSG4,
+/// specs/Agent-Notification-Channel.md § "The sink").
+///
+/// Before the fix the returning append cleared the withdrawn entry's flag
+/// where it sat: a reader past it was never told the condition was back, and
+/// the next withdrawal was a second retraction of the same id.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_a_condition_that_returns_after_its_withdrawal_is_a_new_entry() {
+    let mut log = TestLog::new("agent-queue-returning-condition-is-new");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let queue = &harness.queue;
+    let slow = |subject: &str, text: &str| {
+        event(SLOW, text).with_correlation_id(format!("slow:{subject}"))
+    };
+
+    // Two conditions of one kind, standing at once.
+    let a = queue.append(ORG, SESSION, slow("a", "a is slow")).await.expect("append a");
+    let b = queue.append(ORG, SESSION, slow("b", "b is slow")).await.expect("append b");
+    assert_ne!(a.id, b.id);
+    let mut cursor = b.id;
+
+    let withdraw_a = queue.retract(ORG, SESSION, a.id).await.expect("withdraw a");
+    let withdraw_b = queue.retract(ORG, SESSION, b.id).await.expect("withdraw b");
+    assert_eq!(withdraw_a.retraction.supersedes, Some(a.id));
+    assert_eq!(withdraw_b.retraction.supersedes, Some(b.id));
+    cursor = cursor.max(withdraw_b.retraction.id);
+
+    // `a` comes back: a fresh entry past the reader's cursor, standing.
+    let returned = queue.append(ORG, SESSION, slow("a", "a is slow again")).await.expect("return");
+    log.record(format!("returned: {returned:?}"));
+    assert!(
+        returned.id > cursor,
+        "the returning condition reaches a reader past the withdrawn entry: {returned:?}"
+    );
+    assert!(!returned.retracted);
+    assert_eq!(
+        returned.supersedes, None,
+        "a new instance, not a replacement"
+    );
+    let past = queue.read_from(ORG, SESSION, cursor).await.expect("read past");
+    assert_eq!(
+        past,
+        vec![returned.clone()],
+        "the reader is handed exactly the new entry"
+    );
+    cursor = returned.id;
+
+    // A cosmetic refresh of the returned condition still updates it in place.
+    let refreshed =
+        queue.append(ORG, SESSION, slow("a", "a is still slow")).await.expect("refresh");
+    assert_eq!(refreshed.id, returned.id);
+    assert!(queue.read_from(ORG, SESSION, cursor).await.expect("read").is_empty());
+
+    // Its withdrawal names the new entry, once; the first entry of `a` stays
+    // withdrawn with its one retraction, even when it is retracted again.
+    let withdraw_returned = queue.retract(ORG, SESSION, returned.id).await.expect("withdraw");
+    assert_eq!(withdraw_returned.retraction.supersedes, Some(returned.id));
+    let again = queue.retract(ORG, SESSION, a.id).await.expect("withdraw the first again");
+    assert_eq!(again.retraction, withdraw_a.retraction);
+
+    let all = queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read all");
+    log.record(format!("queue: {all:?}"));
+    let mut named: Vec<u64> = all.iter().filter_map(|line| line.supersedes).collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        vec![a.id, b.id, returned.id],
+        "each entry withdrawn once: {all:?}"
+    );
+    assert!(
+        all.iter().filter(|line| line.supersedes.is_none()).all(|line| line.retracted),
+        "nothing is left standing: {all:?}"
+    );
+}

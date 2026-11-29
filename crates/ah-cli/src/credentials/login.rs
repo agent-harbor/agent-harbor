@@ -720,6 +720,10 @@ async fn execute_login(
 
     let mut launch = BrowserLaunch::new(executable, user_data_dir);
     launch.headless = args.headless;
+    // The interactive login keeps the loopback DevTools port: its end-to-end
+    // test plays the operator by attaching to it (credentials_login_m2.rs).
+    // The non-interactive mints use the pipe.
+    launch.devtools_pipe = false;
     launch.extra_args = match std::env::var(BROWSER_ARGS_ENV) {
         Ok(value) => shell_words::split(&value).with_context(|| {
             format!("{BROWSER_ARGS_ENV} is not a valid shell-quoted argument list")

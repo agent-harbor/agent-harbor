@@ -1,0 +1,125 @@
+#+TITLE: A history partition is named without the forge server, so accounts on two GitHub Enterprise or self-managed GitLab servers with the same user id share one partition
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ bf9436fee2
+  :area: specs/Sensitive-Data-Sources.md (SDS9), docs/guides/connecting-communication-history.md, crates/ah-local-db/src/history.rs (SyncAccount::partition), crates/ah-history-adapters/src/github.rs, crates/ah-history-adapters/src/gitlab.rs
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the docs-guides cluster, batch r3ap-batch-001), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Sensitive-Data-Sources.md= § "History adapters as implemented
+  (SDS9)", "One partition per account, keyed by the provider's id.": "An
+  account's partition is `<platform>:<provider account id>`, the id the
+  platform's own identity call names (... GitHub's and GitLab's numeric
+  user ids, the IMAP login or `<login>@<host>`)". The same section's
+  "Accounts." paragraph lets each =[history-accounts.<name>]= table set
+  its own =api-base=, and =docs/guides/connecting-communication-history.md=
+  § "GitHub" and § "GitLab" show it for a server of one's own:
+  =# api-base = "https://github.example.com/api/v3"= and
+  =# api-base = "https://gitlab.example.com/api/v4"=. The guide's § "How
+  it works": "Each account is **one partition** of its source, named
+  `<platform>:<account id>`".
+
+  A forge's numeric user id is unique only on its own server, so two
+  accounts on two GitHub Enterprise servers (or github.com and one
+  server, or two GitLab instances) with the same id get the same
+  partition name, e.g. =github:42=. A partition is the unit of a grant
+  and of masking, so a grant meant for one account then covers the other.
+  The IMAP case already carries its host (=<login>@<host>=), and another
+  part of the same repository names a self-managed GitLab account with
+  its host: =crates/ah-vcs-activity/src/identity.rs=
+  =forge_account_of_email= returns "=gitlab:<id>= on gitlab.com and
+  =gitlab:<host>:<id>= elsewhere".
+
+  The code follows the spec. =SyncAccount::partition= in
+  =crates/ah-local-db/src/history.rs= is
+  =format!("{}:{}", self.platform, self.account_id)=; the GitHub adapter
+  takes =account_id = me.id.to_string()= and =PLATFORM = "github"=
+  whatever its =api_base=, and the GitLab adapter does the same.
+
+* Expected
+
+  Not specified. Proposed: a partition names the account uniquely across
+  every server the configuration may name, as § SDS9 intends ("never a
+  label the user chose, so two labels of one account cannot split it"):
+  the provider id stays the key, qualified by the server's authority
+  when it is not the platform's public one, as
+  =ah-vcs-activity= already does (=github:<id>= on github.com,
+  =github:<host>:<id>= elsewhere). Existing partitions and grants on the
+  public servers keep their names.
+
+* Evidence
+
+  Demonstrated by comparing the spec, the guide and the code at
+  agent-harbor =bf9436fee2= (=agents=); the review snapshot
+  =f75b7d7ab640= has the same text.
+
+  #+begin_src sh
+  grep -n -E 'partition is `<platform>:<provider account id>`' specs/Sensitive-Data-Sources.md
+  grep -n -E '`<platform>:<account id>`|# api-base = ' docs/guides/connecting-communication-history.md
+  grep -n -E 'format!\("\{\}:\{\}", self.platform, self.account_id\)' crates/ah-local-db/src/history.rs
+  grep -n -E 'const PLATFORM|let account_id = me.id.to_string' crates/ah-history-adapters/src/github.rs crates/ah-history-adapters/src/gitlab.rs
+  grep -n -E 'format!\("gitlab:\{host\}:\{id\}"\)' crates/ah-vcs-activity/src/identity.rs
+  #+end_src
+
+  #+begin_example
+  2128:partition is `<platform>:<provider account id>`, the id the platform's own
+  46:  `<platform>:<account id>`, where the id is the platform's own (Slack's
+  188:# api-base = "https://github.example.com/api/v3"
+  207:# api-base = "https://gitlab.example.com/api/v4"
+  316:        format!("{}:{}", self.platform, self.account_id)
+  crates/ah-history-adapters/src/github.rs:50:pub const PLATFORM: &str = "github";
+  crates/ah-history-adapters/src/github.rs:644:        let account_id = me.id.to_string();
+  crates/ah-history-adapters/src/gitlab.rs:43:pub const PLATFORM: &str = "gitlab";
+  crates/ah-history-adapters/src/gitlab.rs:371:        let account_id = me.id.to_string();
+  119:        format!("gitlab:{host}:{id}")
+  #+end_example
+
+  That two such accounts' pages land in one partition follows from the
+  format and was not run. The further consequence the checker read in
+  =crates/ah-local-db/src/history/adapter_store.rs= (a conversation id
+  derived from source, partition, platform and =<repo>#<number>=, so two
+  servers' issues with the same repository name and number would merge)
+  is inferred from reading only.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim as written, kind =design=, severity
+  =medium= (the reviewer said high): it needs two forge servers with
+  colliding ids.
+
+  Searched every version of every record under =issues/= on =agents= and
+  agent-harbor-pm =issues/= with =git log -i -S= for =api-base=,
+  =SyncAccount= and =github:42=, and the live records for "partition".
+  The hits are about other defects; the nearest,
+  =2026-10-25-history-filters-match-participants-and-partitions-before-masking.org=,
+  is about filter order.
+
+* Suggested direction
+
+  Qualify the partition by the server's authority when =api-base= names
+  a server other than the platform's public one, in =SyncAccount= and in
+  the two adapters, and state it in § SDS9 and the guide. The trade-off:
+  an account whose =api-base= changes (a server moved to a new host name)
+  starts a new partition and needs its grants re-issued; an immutable
+  connection id would avoid that but would be a label the user can
+  split, which § SDS9 rules out.
+
+* Related
+
+  =issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org=;
+  =specs/Chat-History-Sync-State.md= § 4.4 invariant 1.
+
+* Confirmation
+
+  The naming collision is demonstrated by the comparison under *
+  Evidence. The fix owes a test in =crates/ah-local-db= (or the adapter
+  crate's tests) that syncs two GitHub accounts with the same user id
+  from two mock servers with different =api-base= values and asserts
+  two partitions and no shared conversation; the control is the same id
+  on one server under two labels, which must stay one partition.
