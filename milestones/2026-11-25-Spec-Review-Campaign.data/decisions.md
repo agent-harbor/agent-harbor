@@ -108,3 +108,9 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   `provisional/<property>` branches that nothing runs yet; two records got `no test: <reason>` (no seam inside a
   sweep; the stated test cannot fail at head) and one waits on an owner decision. Next: port the strict marker to
   io-mon (tests in suite, branches retired) and to reprobuild, then scale to the testable reprobuild records.
+- **Failing-test pass, stage 2** (2026-11-29, `experiment/test-report-tests-io.md`, `test-report-tests-rb.md`).
+  io-mon: the strict marker was ported (80 lines, self-tested, section in `tests/README.md`), four tests are in the
+  suite on `agents`, the four `provisional/<property>` branches are deleted. reprobuild: its existing `xfail` option
+  only relabels history and turns nothing red, so it was not used; the marker was ported with one compile
+  difference for the Nim fork, and one test landed. Of the 15 testable reprobuild-pm records most belong to other
+  repositories (io-mon, the shared-memory set library, nim-shm-lease, reproos); one reprobuild record waits on an owner decision.
