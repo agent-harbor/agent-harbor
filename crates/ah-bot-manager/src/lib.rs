@@ -46,6 +46,7 @@ pub mod platform_token;
 pub mod project_bindings;
 pub mod rbac;
 pub mod room_bindings;
+mod sqlite_writer;
 pub mod start_token;
 pub mod store;
 pub mod supervisor;

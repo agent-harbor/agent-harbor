@@ -261,7 +261,11 @@ export interface PluginContext {
   listProviders(iface: string, repo?: RepoRef): Promise<ProviderRef[]>;
   /**
    * (Consumer) Invoke a provider method through the host broker over a real
-   * `service/invoke` → `service/result` round-trip. Never peer-to-peer.
+   * `service/invoke` → `service/result` round-trip. Never peer-to-peer. The
+   * provider may be the core (protocol 1.6, `core:github`). A failed call
+   * rejects with an `Error` whose `code`, when the broker or provider gave one,
+   * says why (`not-found`, `rate-limited`, `unauthorized`, `unavailable`,
+   * `not-granted`, `unsupported`, `invalid`, `failed`, ...).
    */
   invokeService(iface: string, provider: string, method: string, args: unknown): Promise<unknown>;
   /**
@@ -411,7 +415,15 @@ export type HostToWorker =
   | { type: 'optionsChanged'; options: PluginOptionValues }
   // X5:
   | { type: 'providersList'; queryId: string; providers: ProviderRef[] }
-  | { type: 'serviceResponse'; callId: string; ok: boolean; value?: unknown; error?: string }
+  | {
+      type: 'serviceResponse';
+      callId: string;
+      ok: boolean;
+      value?: unknown;
+      error?: string;
+      /** Why the call failed (protocol 1.6 codes: `not-found`, `rate-limited`, …). */
+      code?: string;
+    }
   // (provider) a brokered service/invoke to answer:
   | { type: 'serviceInvoke'; requestId: string; interface: string; method: string; args: unknown }
   // F3 — live forge/CI event subscriptions:

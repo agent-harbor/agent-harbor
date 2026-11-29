@@ -1,4 +1,4 @@
-Below is a call brief. On the call, a voice will talk the user through it. The user hears it, cannot see it, and does not know the project's internal names. Write the brief's plain-language layer: what the voice says first, in everyday words.
+Below is a call brief. On the call, a voice will talk the user through it. The user hears it and cannot see it. The user knows the project's own vocabulary, but not its identifiers. Write the brief's plain-language layer: what the voice says first, in everyday words.
 
 Rules:
 - situation: what this is about, in two or three short sentences a busy person understands on first hearing.
@@ -6,6 +6,7 @@ Rules:
 - options: for each option of the brief's first question ({labels}), its label and what choosing it means for the user, in one or two sentences: what happens next, how long, what it risks.
 - recommendation: the recommended option and why, in one or two sentences.
 - No identifiers anywhere: no PR, issue or ticket numbers, no commit hashes or revisions, no file names or paths, no task, milestone or question ids, no configuration keys, no host or machine names. Say what each one stands for instead ("the change to the voice server", "the study's last test", "the backup machine"). Times, durations and amounts are fine.
+- Use the project's own terms as they are: the terms of its glossary, and the names its specs give to components, requirements and milestones. Do not swap them for everyday words or explain them. The glossary terms this brief uses: {terms}.
 - Use only what the brief says. Never invent a fact.
 
 === CALL BRIEF ===
