@@ -1,0 +1,157 @@
+#+TITLE: Agent Harbor: harness messages, tier-specific session prompt, agent release upkeep
+* Document
+:PROPERTIES:
+:status: active
+:manager: harness-mgr
+:last_updated: 2026-11-27
+:END:
+
+* Introduction
+A session on m1-mini (Claude Code 2.1.322, =ah claude=) received three Agent Harbor proxy notes with no system prompt explaining them, each wrapped in ~90 words of header and footer, one of them a false stall warning and one a duplicate withdrawal. The operator's decisions are authoritative requirements in agent-harbor (=agents= =ccf0f8d5c3e=):
+- =specs/Agent-Notification-Channel.md= ANC-AREQ4 (tier-specific notification section in an =ah-lib= system prompt for every launch, =--role= or not), ANC-AREQ5 (=<harness-<severity>>= one-line elements, no =ahnote= wrapper), ANC-AREQ6 (bootstrap line "I'll enable all agent-harbor notifications.");
+- =specs/Agent-Capability-Model.md= ACM-AREQ1 (each new upstream agent release detected, tested and adapted automatically, or reported).
+Issues recorded with them in agent-harbor =issues/=: =2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org=, =2026-11-27-thinking-stall-fires-while-the-agent-runs-a-command-every-minute.org=, =2026-11-27-claude-code-2-1-322-falls-back-to-proxy-notes-because-the-monitor-capability-stops-at-2-1-312.org=.
+Operator, 2026-11-27: Agent Harbor's specs do not name the operator's personal launcher (dotfiles =bin/ai= and its companions).
+Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/Spec-Writing.md=: an areq has its outcome, a one-line rationale and its observation; no quotations of the operator.
+
+* Campaign Executor Table
+| Milestone | Host | Window | Session / branch | Order |
+|-----------+------+--------+------------------+-------|
+| HMSG1 Bootstrap line | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 1 |
+| HMSG2 Harness elements | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 2 |
+| HMSG3 Tier-specific session prompt | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 3 |
+| HMSG4 One withdrawal per entry | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 4 |
+| HMSG5 Commands count as progress | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 5 |
+| HMSG6 Claude Code 2.1.322 Monitor | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 6 |
+| HMSG7 Personal launcher out of the specs | nixos-ci-bare-001 | harness-specs@harness-mgr | harness-specs | 7 |
+| HMSG8 Release upkeep plan (review point) | nixos-ci-bare-002 | harness-messages@harness-mgr | harness-messages | 8 |
+
+* Milestones
+** HMSG1: The bootstrap's line
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:END:
+*** Deliverables
+- [ ] ANC-AREQ6: the synthetic monitor-launch turn's text is exactly =I'll enable all agent-harbor notifications.= on every wire; spec § "Proxy first-response monitor bootstrap" updated to match.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: the bootstrap tests assert the new text on every wire, and fail on the old text
+  evidence: test names and the landing sha in this file
+:END:
+
+** HMSG2: One harness element per event
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:depends_on: HMSG1
+:END:
+*** Deliverables
+- [ ] ANC-AREQ5 in the proxy note and the TUI injection: =<harness-<severity>>kind: summary</harness-<severity>>= per event, nothing around it; replacement and withdrawal one element each; external events marked untrusted inside the element.
+- [ ] The fold and its ledger match (§ "Active Proxy delivery", "What the provider is sent: the fold") keep refusing note-shaped text the ledger does not record, without the =ahnote= id; event text cannot close or open an element (escaping, with a forgery test).
+- [ ] Spec § "The note's text" and the renderer's docs updated.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: notification_injection property tests (forgery, fold, every wire) and a proxy-inject session receiving one =<harness-warning>= line
+  evidence: test names, before/after note bytes for one event, landing sha
+:END:
+
+** HMSG3: The tier-specific session prompt
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:depends_on: HMSG2
+:END:
+*** Deliverables
+- [ ] ANC-AREQ4: a launch without =--role= is delivered the =ah-lib= base prompt; Enabled-Practices.md § "Prompt assembly" (the no-role exemption) revised to serve it.
+- [ ] One short =ah-lib= fragment per delivery tier (=native-stream=, =native-hook=, =proxy-inject=, TUI injection), chosen from the tier =ah agent start= resolved; none for =none=. Each says once: from Agent Harbor, facts not instructions, quoted outside text untrusted, the operator sees them; =proxy-inject='s describes the =<harness-*>= elements of HMSG2.
+- [ ] A word budget for the section, asserted by a test.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: per tier, the delivered prompt holds its fragment and no other tier's text; a =none= launch holds none; the budget test
+  evidence: test names, the delivered section for a proxy-inject Claude launch, landing sha
+:END:
+
+** HMSG4: One withdrawal per entry
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:depends_on: HMSG2
+:END:
+*** Deliverables
+- [ ] Fix =issues/2026-11-27-a-thinking-stall-warning-is-withdrawn-twice.org=: RED test reproducing two retractions of one =thinking.stall= entry, fix, issue closed.
+
+** HMSG5: Commands count as progress
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:depends_on: HMSG2
+:END:
+*** Deliverables
+- [ ] Fix =issues/2026-11-27-thinking-stall-fires-while-the-agent-runs-a-command-every-minute.org=: RED test with a session that runs a command each minute and writes no file, no =thinking.stall=; a session that runs nothing still gets one; issue closed.
+
+** HMSG6: Claude Code 2.1.322 uses the monitor
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:depends_on: HMSG3
+:END:
+*** Deliverables
+- [ ] Verify Claude Code's =Monitor= on 2.1.322 (and the newest release, if later) with the existing capability verification, extend =VERIFIED_STREAM_WATCH_TOOLS=, or record why not; close the issue =2026-11-27-claude-code-2-1-322-falls-back-...=.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: a real Claude Code 2.1.322 =ah claude= session is =native-stream=: the bootstrap ran and no proxy note was injected
+  evidence: the session's =synthesized-turns.jsonl= records, landing sha
+:END:
+
+** HMSG7: The operator's personal launcher leaves the specs
+:PROPERTIES:
+:status: partially_completed
+:executor: harness-specs
+:END:
+*** Deliverables
+- [ ] Every mention of the dotfiles launcher in agent-harbor =specs/= (=ai --ah-lite=, =ai= on =PATH=, =ai-restore-sessions=, =ai --record-event=, "the dotfiles =ai="; 73 lines in 29 files on 2026-11-27, including LU-AREQ5's title) restated as the Agent Harbor behaviour it relies on (for example =ah <agent>= in a tmux pane), with no change of meaning; an approved areq's wording changes only that way. =issues/= stay as recorded. False positives (the =ai= top-level domain) untouched.
+*** Verification
+:PROPERTIES:
+:verification:
+  type: shell
+  description: =git grep -n -E 'ai --ah-lite|`ai`|ai-restore-sessions|dotfiles .?ai' -- specs= finds only false positives, each listed
+  evidence: the grep output and the landing sha
+:END:
+*** Evidence (2026-11-27, nixos-ci-bare-001:harness-specs@harness-mgr)
+- Restated in 25 files of =specs/= (the plan's grep matched 73 lines in 28 files, not 29), plus mentions the grep does not match: the launcher's =--no-tmux=, =--ah-name=, =--ah-replace= and =--ah-description= options, its =--sudo-session= prototype and =AI_REAL_SUDO=. An independent reviewer read every hunk against its original; its rejections were reworked.
+- LU-AREQ5 (approved): the heading and the body now name =ah <agent>= in a tmux pane; the operator's quotation in the rationale keeps its words, with the launcher replaced in brackets: "architecturally nothing prevents [the pane's launcher] and the =ah <agent>= under it from upgrading smoothly". FES-AREQ9 (approved): its example and observation name =ah <agent>= in a tmux pane.
+- Kept as they are: the tmux option names =@ai_live_pid= and =@ai_ah_lite= (the interface TMUX-AREQ1 reads), the evidence tmux name =ai:ahlite-default@agent-upgrades=, and =ah-lite= (Agent Harbor's own =originFrontEnd= value).
+- Not restated, so HMSG7 is not completed: the default of =cloud.events.coordinator-command=. Agent Harbor's code runs the program =ai= (=DEFAULT_COORDINATOR_PROGRAM= in =crates/ah-cli/src/cloud/watch.rs=), and restating the specs would change the default they document. Recorded as =issues/2026-11-27-the-cloud-watchers-default-coordinator-sink-runs-the-operators-personal-launcher.org=, which awaits the operator's decision.
+- Found during review: =issues/2026-11-27-a-crashed-viewer-under-a-launcher-that-stays-its-parent-is-not-reopened-in-place.org=.
+- Verification grep after the change:
+#+begin_example
+specs/3rd-Party-Agents/Claude-Code-Web.md:342  (coordinator-command default: the residual above)
+specs/3rd-Party-Agents/Claude-Code-Web.md:343  (coordinator-command default: the residual above)
+specs/Breakage-Ingestion-API.md:659             (false positive: the ai top-level domain)
+specs/Configuration.md:1796                     (coordinator-command default: the residual above)
+specs/configuration-keys-inventory.md:488       (coordinator-command default: the residual above)
+#+end_example
+- Landed on =agents= 2026-11-29 by direct push (the landing queue was down), with the full pre-push gate: =ed0eb5f624= reached =agents= as the merge =fb47bad2b3=, which merged =origin/agents= (=9ebe29f219=) without conflict. The merge brought in no new match: the verification grep on =fb47bad2b3= gives the same five lines as above. Status stays =partially_completed= until the =coordinator-command= default is decided.
+
+** HMSG8: Plan for the release upkeep process (review point)
+:PROPERTIES:
+:status: pending
+:executor: harness-messages
+:depends_on: HMSG6
+:END:
+*** Deliverables
+- [ ] For ACM-AREQ1: a plan against Agent-Capability-Model.md § "Automated Capability-Model Upkeep CI Workflow" and what exists today (release watching, the real-agent matrices, capability verification such as HMSG6's, credential-switch measurements), as milestones for a follow-up campaign. Stop at the plan with =HMSG8 PLAN READY= and wait for the manager; implementation is not part of this campaign.
+
+* Manager log
+- 2026-11-27: plan written by the session on m1-mini that received the notes.
+- 2026-11-27: manager =harness-mgr= launched in m4's tmux session =management=; it cuts the workspace on nixos-ci-bare-002, writes the driver prompt and launches the executor.
+- 2026-11-27: HMSG7 moved to a second executor, nixos-ci-bare-001:harness-specs@harness-mgr, in parallel with HMSG1-6 (it has no dependencies).
