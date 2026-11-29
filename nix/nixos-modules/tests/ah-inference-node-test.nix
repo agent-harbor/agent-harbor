@@ -62,6 +62,28 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "ah-inference-node";
+  # `autoStart = false` installs the units without starting them, so a
+  # migration can deploy the node beside the services it replaces and start
+  # it in a window (Inference-Node.milestones.org IN4).
+  nodes.idle =
+    { ... }:
+    {
+      imports = [ ../ah-inference-node.nix ];
+      services.agent-harbor.inference-node = {
+        enable = true;
+        autoStart = false;
+        package = ah-inference-node;
+        catalog = "${catalog}";
+        pullOnStart = false;
+        programs.llama-cpp = fakeEngine;
+        engines.fast = {
+          capability = "llm";
+          engine = "llama-cpp";
+          model = "tiny";
+          port = 18080;
+        };
+      };
+    };
   nodes.machine =
     { ... }:
     {
@@ -100,6 +122,11 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    idle.wait_for_unit("multi-user.target")
+    idle.succeed("systemctl cat ah-inference-node.service ah-inference-engine-fast.service")
+    idle.fail("systemctl is-active ah-inference-node.service")
+    idle.fail("systemctl is-active ah-inference-engine-fast.service")
+
     machine.wait_for_unit("ah-inference-node.service")
     for name, port in (("fast", 18080), ("slow", 18081)):
         machine.wait_for_unit(f"ah-inference-engine-{name}.service")

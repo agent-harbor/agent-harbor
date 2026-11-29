@@ -66,6 +66,11 @@ let
           type = lib.types.str;
           description = "The catalog id of the model the engine loads.";
         };
+        extraModels = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "More catalog models served on the same port, for an engine that loads a model per request (Speaches).";
+        };
         alias = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
           default = null;
@@ -129,6 +134,7 @@ let
           cpu-weight = e.cpuWeight;
         }
         // lib.optionalAttrs (e.alias != null) { inherit (e) alias; }
+        // lib.optionalAttrs (e.extraModels != [ ]) { extra-models = e.extraModels; }
         // lib.optionalAttrs (e.gpuMemoryBudgetMiB != null) {
           gpu-memory-budget-mib = e.gpuMemoryBudgetMiB;
         }
@@ -198,6 +204,17 @@ in
       default = null;
       description = "The bearer key file; required when `listen` is not loopback (IN-AREQ9).";
     };
+    autoStart = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Start the control unit and the engine units at boot and on activation.
+        When false they are installed but wanted by no target: a migration can
+        deploy them beside the services they replace, and start them in an
+        announced window with `systemctl start ah-inference-node
+        ah-inference-engine-<name>` (as `mcl.llm-serve.autoStart` does).
+      '';
+    };
     modelsDir = lib.mkOption {
       type = lib.types.path;
       default = "${stateDir}/models";
@@ -257,7 +274,7 @@ in
     systemd.services = {
       ah-inference-node = {
         description = "Agent Harbor inference node: control API";
-        wantedBy = [ "multi-user.target" ];
+        wantedBy = lib.optionals cfg.autoStart [ "multi-user.target" ];
         after = [ "network.target" ];
         serviceConfig = common // {
           ExecStart = "${lib.getExe' cfg.package "ah-inference-node"} serve --external-engines";
@@ -270,7 +287,7 @@ in
       name: e:
       lib.nameValuePair "ah-inference-engine-${name}" {
         description = "Agent Harbor inference node: engine ${name} (${e.engine}, ${e.model})";
-        wantedBy = [ "multi-user.target" ];
+        wantedBy = lib.optionals cfg.autoStart [ "multi-user.target" ];
         after = [
           "network-online.target"
           "ah-inference-node.service"
