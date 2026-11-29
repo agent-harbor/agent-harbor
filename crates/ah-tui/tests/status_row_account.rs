@@ -1398,26 +1398,26 @@ async fn the_leader_mode_row_lists_the_follower_after_cost() {
     // gutter (2) to three columns before it, separated by three columns, in
     // the spec's order, cut from the right at whole items. In 120 columns
     // that is 116 less the item's 20 and 3 = 93 for the followers, which hold
-    // everything through `F10 Close session` (88 columns); `F6 Views` would
-    // make 99.
+    // everything through `F10 Close session` (90 columns); `F6 Views` would
+    // make 101.
     let followers = [
         "h All commands",
-        "t Switch to AH TUI",
+        "Tab Switch to AH TUI",
         "c Context",
         "$ Cost",
         "a Account",
         "F10 Close session",
     ]
     .join("   ");
-    assert_eq!(followers.chars().count(), 88);
+    assert_eq!(followers.chars().count(), 90);
     let expected = row_of(120, 2, &followers, "Agent Harbor unknown");
     assert_eq!(row, expected);
-    // At 160 columns every follower fits (131 columns of them, 156 less the
+    // At 160 columns every follower fits (133 columns of them, 156 less the
     // item and its gap leaves 133), `Esc Cancel` last.
     let wide = status_row(&mut session, 160, HEIGHT);
     let all = [
         "h All commands",
-        "t Switch to AH TUI",
+        "Tab Switch to AH TUI",
         "c Context",
         "$ Cost",
         "a Account",
@@ -1589,6 +1589,13 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
     )
     .expect("client");
     session.set_account_source(RestAccountSource::new(client, SESSION));
+    // The first poll is drawn within the poll interval (RA-M11): a test's
+    // short interval puts it within moments.
+    session
+        .activity_mut()
+        .session_usage_mut()
+        .account_mut()
+        .set_poll_interval(Duration::from_millis(50));
     let row = row_until(&mut session, 120, TALL, |row| {
         row.contains("\u{27f3} 1h40m")
     })

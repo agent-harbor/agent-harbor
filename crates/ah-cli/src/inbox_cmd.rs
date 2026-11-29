@@ -5,7 +5,9 @@
 //! terminals and managers. Every command reads the order the server's
 //! next-item selector computes (`GET /api/v1/inbox`); none computes its own.
 //!
-//! Implemented: `ah inbox list`. `watch`, `next` and `prev` need the inbox
+//! Implemented: `ah inbox list`, `answer` and `approve` (FM-AREQ54; the latter
+//! two are thin clients of the session question-answer and permission routes,
+//! see [`plan_answer`] and [`plan_approve`]). `watch`, `next` and `prev` need the inbox
 //! stream and the server cursors (Fleet-and-Campaign-Manager FM9,
 //! Front-End-Surfaces FES-M13).
 //!
@@ -29,6 +31,13 @@ pub enum InboxCommands {
     /// The inbox in selector order: one row per item with its position,
     /// kind, session, priority, boost and its one-line explanation
     List(InboxListArgs),
+    /// Answer the question behind an inbox item (a blocked question or an
+    /// async feedback request): `POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    Answer(InboxAnswerArgs),
+    /// Allow the permission gate behind an inbox item
+    /// (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, `confirm`). An approval
+    /// request (AREQ) is the operator's and is refused
+    Approve(InboxApproveArgs),
     /// The email threads agents conduct (EML-AREQ3): whose turn, new replies,
     /// follow-ups; record a reply, set a follow-up or close a thread
     Threads {
@@ -37,6 +46,141 @@ pub enum InboxCommands {
         #[command(subcommand)]
         command: crate::email_threads_cmd::ThreadsCommand,
     },
+}
+
+#[derive(Args, Clone)]
+pub struct InboxAnswerArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The inbox item's id (the `id` of `ah inbox list --json`)
+    #[arg(value_name = "ITEM_ID")]
+    pub item_id: String,
+    /// The answer
+    #[arg(value_name = "TEXT")]
+    pub text: String,
+}
+
+#[derive(Args, Clone)]
+pub struct InboxApproveArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The inbox item's id (the `id` of `ah inbox list --json`)
+    #[arg(value_name = "ITEM_ID")]
+    pub item_id: String,
+}
+
+/// What `answer` or `approve` sends: the route and its JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxAct {
+    pub path: String,
+    pub body: serde_json::Value,
+    /// The item's session, for the confirmation line.
+    pub session_id: String,
+}
+
+fn find_item<'a>(items: &'a [InboxItem], item_id: &str) -> Result<&'a InboxItem> {
+    items
+        .iter()
+        .find(|item| item.id == item_id)
+        .ok_or_else(|| anyhow::anyhow!("no inbox item {item_id} is waiting (see `ah inbox list`)"))
+}
+
+fn kind_name(kind: InboxItemKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{kind:?}"))
+}
+
+fn act_path(item: &InboxItem, request: &str, tail: &str) -> String {
+    format!(
+        "/api/v1/sessions/{}/{tail}/{}",
+        urlencoding::encode(&item.session.id),
+        urlencoding::encode(request)
+    )
+}
+
+/// The request an item parked under, or the reason the command cannot act.
+fn item_request<'a>(item: &'a InboxItem, what: &str) -> Result<&'a str> {
+    item.request_id.as_deref().filter(|request| !request.is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "inbox item {} names no request, so there is nothing for `ah inbox {what}` to resolve; answer it from the session or the WebUI",
+            item.id
+        )
+    })
+}
+
+/// `ah inbox answer`: the route and body that answer `item_id`'s question.
+/// Only a blocked question or an async feedback request has one.
+pub fn plan_answer(items: &[InboxItem], item_id: &str, text: &str) -> Result<InboxAct> {
+    let item = find_item(items, item_id)?;
+    if !matches!(
+        item.kind,
+        InboxItemKind::BlockedQuestion | InboxItemKind::AsyncFeedback
+    ) {
+        anyhow::bail!(
+            "inbox item {item_id} is a {}, not a question: `ah inbox answer` answers a blocked_question or async_feedback item",
+            kind_name(item.kind)
+        );
+    }
+    let request = item_request(item, "answer")?;
+    Ok(InboxAct {
+        path: act_path(item, request, "feedback") + "/respond",
+        body: serde_json::json!({ "response": { "text": text } }),
+        session_id: item.session.id.clone(),
+    })
+}
+
+/// `ah inbox approve`: the route and body that allow `item_id`'s permission
+/// gate (a held agent question whose options are permission kinds; the inbox
+/// lists no sudo or domain approval, which have their own routes). An approval request (AREQ) and a budget approval are the operator's
+/// decisions and are refused here, before anything is sent.
+pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
+    let item = find_item(items, item_id)?;
+    match item.kind {
+        InboxItemKind::PermissionGate => {}
+        InboxItemKind::ApprovalRequest | InboxItemKind::BudgetApprovalRequired => anyhow::bail!(
+            "inbox item {item_id} is a {} (an approval request): the operator decides those, `ah inbox approve` only allows a session's permission gate",
+            kind_name(item.kind)
+        ),
+        other => anyhow::bail!(
+            "inbox item {item_id} is a {}, not a permission_gate: `ah inbox approve` only allows a session's permission gate",
+            kind_name(other)
+        ),
+    }
+    let request = item_request(item, "approve")?;
+    Ok(InboxAct {
+        // The question-answer route, not `/permissions/{req}`: that route only
+        // logs the decision and releases nothing. A gate is released by the
+        // answer, and `confirm` selects its `allow_once` option.
+        path: act_path(item, request, "feedback") + "/respond",
+        body: serde_json::json!({ "response": { "confirm": true } }),
+        session_id: item.session.id.clone(),
+    })
+}
+
+/// Post `act` and report it. A `200 { accepted: false, message }` (the
+/// question-answer route's refusal that is not the caller's fault) fails the
+/// command with the server's message.
+async fn perform(
+    target: &crate::rest_cli::RestTarget,
+    act: InboxAct,
+    done: &str,
+    json: bool,
+) -> Result<()> {
+    let answer: serde_json::Value = target.post_json(&act.path, &act.body).await?;
+    if answer.get("accepted").and_then(serde_json::Value::as_bool) == Some(false) {
+        let message = answer
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the server did not accept it");
+        anyhow::bail!("{message}");
+    }
+    if json {
+        print_json(&answer)
+    } else {
+        write_stdout_line(format!("{done} (session {})", act.session_id))
+    }
 }
 
 #[derive(Args, Clone)]
@@ -105,6 +249,18 @@ pub async fn handle_inbox_command(
                 json,
             )
             .await
+        }
+        InboxCommands::Answer(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let inbox = target.rest_client().get_inbox().await?;
+            let act = plan_answer(&inbox.items, &args.item_id, &args.text)?;
+            perform(&target, act, &format!("Answered {}", args.item_id), json).await
+        }
+        InboxCommands::Approve(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let inbox = target.rest_client().get_inbox().await?;
+            let act = plan_approve(&inbox.items, &args.item_id)?;
+            perform(&target, act, &format!("Approved {}", args.item_id), json).await
         }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;

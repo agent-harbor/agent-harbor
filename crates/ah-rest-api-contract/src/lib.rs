@@ -16,6 +16,7 @@ pub mod bindings;
 pub mod budget_approval;
 pub mod capability_policy;
 pub mod channels;
+pub mod client_attention;
 pub mod composer_autocomplete;
 pub mod compute_orders;
 pub mod connector_catalog;
@@ -41,6 +42,7 @@ pub mod manager_decision;
 pub mod named_starting_points;
 pub mod org;
 pub mod person_passkeys;
+pub mod plan_worth;
 pub mod proposals;
 pub mod recording;
 pub mod redaction;
@@ -108,6 +110,7 @@ pub use login_mailboxes::{
 pub use manager_decision::*;
 pub use named_starting_points::*;
 pub use person_passkeys::*;
+pub use plan_worth::*;
 pub use proposals::{
     CreateProposalRequest, CreateProposalResponse, DENIED_CAPABILITY_MEMBER, DENIED_KEY_MEMBER,
     DecideProposalRequest, POLICY_REVISION_MEMBER, Proposal, ProposalDecisionInfo,

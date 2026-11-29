@@ -1,10 +1,17 @@
 # Promotion monitor fixtures
 
 Recorded GitHub GraphQL responses for the promotion monitor's phase model
-(`plugins/promotion-monitor/phases.mjs`) and its reader
-(`plugins/promotion-monitor/github-graphql.mjs`), used by
+(`plugins/promotion-monitor/phases.mjs`), used by
 `tests/promotion-monitor-phases.test.ts`. See PMON-M1 in
 `milestones/2026-11-04-Promotion-Monitor.milestones.org`.
+
+Since PMON-M4 (2026-11-22, the operator's decision (2)) the monitor reads the
+forge through `forge.provider@1.1` and holds no token, so these responses sit
+behind the provider boundary: the server's provider `core:github`
+(`crates/ah-rest-server/src/plugin_forge_github.rs`) replays them in its tests,
+and the plugin host offers a recorded `core:github`
+(`src/core-services.ts`) over them in the host's tests. Both answer the
+monitor's calls exactly as `core-github-2026-11-04.json` records.
 
 ## `captured-2026-11-04/`: real responses
 
@@ -54,8 +61,8 @@ host's `gh` login were allowed only for the one-time PMON-M1 capture above.
 Each named delta lists a captured repository and the fields it sets or
 removes in that repository's node (paths relative to the node), with the
 reason; the test applies deltas in order to a copy of the captured node and
-replays the result through the real reader at the capture's last clock
-(`2026-11-04T13:07:16Z`).
+reads the result through the host's recorded `core:github` and the monitor's
+real forge reader at the capture's last clock (`2026-11-04T13:07:16Z`).
 
 | Delta                      | Repository            | Edit                                                                                    | Phase after            |
 | -------------------------- | --------------------- | --------------------------------------------------------------------------------------- | ---------------------- |
@@ -101,15 +108,43 @@ stories (`webui/app/src/stories/promotion-monitor/`) use it.
 
 ## `live/`: the recording the live tests replay
 
-`live/promotion-monitor.json` is what the plugin reads instead of GitHub when
-the plugin host's environment sets `AH_PLUGIN_HTTP_FIXTURES` to `live/`
-(`plugins/promotion-monitor/fixture-reader.mjs`). It holds no response of its
-own: it names the capture above (`captured-2026-11-04/index.json`), whose
-batches the replay answers each query from, repository by repository, and the
-clock the phases are computed at, the last batch's capture time
-(`2026-11-04T13:07:16Z`). Used by `tests/promotion-monitor-live.test.ts`,
+When the plugin host's environment sets `AH_PLUGIN_HTTP_FIXTURES` to `live/`
+(a test, never a tenant), two files there take effect. Neither holds a
+response of its own.
+
+- `live/core-github.json` (`{ "index": "../captured-2026-11-04/index.json" }`)
+  makes the host offer `core:github` itself, answered from the capture above
+  repository by repository (`src/core-services.ts`
+  `recordedCoreServicesFromEnv`), instead of asking the server. Until PMON-M4
+  the monitor read this capture itself; now it reads it through the broker as
+  it reads the server's provider.
+- `live/promotion-monitor.json` (`{ "clock": "2026-11-04T13:07:16Z" }`, the
+  last batch's capture time) is the clock the monitor classifies at
+  (`plugins/promotion-monitor/fixture-reader.mjs`), so the phases are the ones
+  the capture had.
+
+Used by `tests/promotion-monitor-live.test.ts`,
 `crates/ah-tui/tests/tui_dashboard_pty_promotion_monitor.rs` and
-`webui/e2e-tests/tests/plugin-promotion-monitor.spec.ts` (PMON-M2).
+`webui/e2e-tests/tests/plugin-promotion-monitor.spec.ts` (PMON-M2), all
+unchanged by the move. `tests/promotion-monitor-live.test.ts` "asks the core
+for every forge call" uses only the clock file, and answers the host's
+`service/invoke` lines itself, in the server's place.
+
+## `core-github-2026-11-04.json`: the provider's answers
+
+What `forge.provider@1.1`'s `core:github` answers for the monitor's four calls
+(`getBranches(["agents"])`, `compareRefs(dev, agents)`,
+`listBranches("agents-to-dev-", first 30, compareTo dev)`,
+`listPullRequestHeads(dev, last 5)`) on each of the 99 captured repositories, a
+failed call as `{ "error": <code> }`. Derived from the capture, not read from
+GitHub (no recapture was made; PMON-M1's capture was the one GitHub read
+allowed). Written by `tests/forge-provider-refs.test.ts` with
+`BLESS_GOLDENS=1` from the host's recorded provider, then formatted with
+Prettier; that test and `crates/ah-rest-server/tests/plugin_core_forge.rs`
+(the server's provider over a replay of the same batches) both compare their
+answers to it, so the two normalizations of the same GraphQL fields cannot
+drift apart. A call the capture cannot answer (another branch, ref or base)
+is answered "not recorded" by both, never invented.
 
 ## `field-check-2026-11-21/`: the PMON-M4 field check
 

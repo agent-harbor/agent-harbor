@@ -106,7 +106,9 @@ CALL_BRIEF = (
     "Your notes are heard, not read: phrase each NOTE in plain words, saying what a finding means for the "
     "decision and why it matters, not the identifiers behind it. Leave out pull request and issue numbers, "
     "commit hashes and revisions, file names and paths, task, milestone and question ids, configuration keys "
-    "and host names, unless the user asked for that identifier; then give it exactly.\n\n"
+    "and host names, unless the user asked for that identifier; then give it exactly. Use the project's own "
+    "terms freely: the terms of its glossary and the names its specs give to components, requirements and "
+    "milestones are words the user knows.\n\n"
     # Question 5, S3 (ii) (the operator, 2026-11-26): one mind; "let me check" is kept.
     "When the talker has told the user \"Let me check\" or \"Let me think about this\", that is a promise you "
     "must answer: reply with a NOTE that answers the question, or, when you cannot find it, a NOTE that says "
@@ -978,6 +980,13 @@ class Brain:
             with self.lock:
                 current = self.agent.session_id
                 session = self.item_sessions.get(n, current)
+                if session == current and self.thinker_primed and self.pending_item is not None \
+                        and self.pending_item[0] == n:
+                    # The long arm's next item, not yet told to the session (no update
+                    # on it came, window 4b): this verdict tells it, once, as _prompt would.
+                    pn, pbrief = self.pending_item
+                    self.pending_item = None
+                    prompt = ITEM_SWITCH.format(n=pn, brief=pbrief or "(none)") + "\n\n" + prompt
                 if session == current and not self.thinker_primed:
                     if self.brief:
                         prompt = CALL_BRIEF.format(brief=self.brief.strip()) + "\n\n" + prompt

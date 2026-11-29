@@ -111,7 +111,7 @@ fn assemble_with(
 ) -> anyhow::Result<PromptSnapshot> {
     let runtime = PromptProgramRuntime::of_current_process();
     assemble(&AssemblyRequest {
-        role: "reviewer",
+        role: Some("reviewer"),
         agent: AgentSoftware::Claude,
         config: &json!({}),
         extensions: std::slice::from_ref(extension),

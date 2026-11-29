@@ -36,7 +36,7 @@ use config_core::paths::Paths;
 use config_core::provenance::Provenance;
 
 /// Resolve the host's config file paths (the layers `ah` itself merges).
-fn host_paths() -> Paths {
+pub(crate) fn host_paths() -> Paths {
     config_core::paths::discover_paths(None)
 }
 
@@ -51,7 +51,7 @@ fn host_provenance(paths: &Paths) -> ServerResult<Provenance> {
 /// Resolve the host's install-time trust policy from the merged
 /// `[extensions.trust]` config (EX7). A load hiccup falls back to the engine
 /// default (`warn` on unsigned, no signature requirement).
-fn host_trust_policy(paths: &Paths) -> TrustPolicy {
+pub(crate) fn host_trust_policy(paths: &Paths) -> TrustPolicy {
     let json = config_core::load_all(paths, None)
         .map(|r| r.json)
         .unwrap_or(serde_json::Value::Null);
@@ -63,7 +63,7 @@ fn host_trust_policy(paths: &Paths) -> TrustPolicy {
 }
 
 /// Map a scope token from the request into the typed [`ExtrasScope`].
-fn parse_scope(scope: Option<&str>) -> ServerResult<ExtrasScope> {
+pub(crate) fn parse_scope(scope: Option<&str>) -> ServerResult<ExtrasScope> {
     match scope {
         None => Ok(ExtrasScope::User),
         Some(token) => {
@@ -339,50 +339,6 @@ pub async fn remove_extra(
         reference: name,
         default,
         floor_warning: None,
-    }))
-}
-
-/// Install an Extra (`name[@version]`). With `from`, install reduces to the
-/// add-from-file primitive; with `marketplace`, the signed, versioned artifact
-/// is fetched and its Ed25519 signature verified against the registry trust
-/// anchor before it reduces to the same add-from-file path.
-#[utoipa::path(
-    post,
-    path = "/api/v1/extras/install",
-    request_body = AddExtraRequest,
-    responses(
-        (status = 200, description = "The Extra was installed and added to the default set", body = ExtrasMutationResponse),
-        (status = 400, description = "Invalid request, verification failure, or no install source")
-    ),
-    tag = "extras"
-)]
-pub async fn install_extra(
-    State(state): State<AppState>,
-    Json(req): Json<AddExtraRequest>,
-) -> ServerResult<Json<ExtrasMutationResponse>> {
-    let paths = host_paths();
-    let scope = parse_scope(req.scope.as_deref())?;
-    let from = req.from.as_ref().map(std::path::PathBuf::from);
-    let marketplace = req.marketplace.as_ref().map(std::path::PathBuf::from);
-    let policy = host_trust_policy(&paths);
-    let outcome = manage::install_extra(
-        &paths,
-        &req.name,
-        from.as_deref(),
-        scope,
-        marketplace.as_deref(),
-        &policy,
-    )
-    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-    // An Extension install, update or removal in the server's store, which
-    // every organization resolves: their practice-owned resources follow it
-    // (Enabled-Practices EP5).
-    state.practice_resources.request_all();
-    Ok(Json(ExtrasMutationResponse {
-        scope: scope.as_str().to_string(),
-        reference: req.name,
-        default: outcome.default,
-        floor_warning: outcome.floor_warning,
     }))
 }
 

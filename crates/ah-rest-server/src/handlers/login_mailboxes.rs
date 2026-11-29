@@ -900,6 +900,12 @@ pub async fn open_pending_login(
     let nonce = Uuid::now_v7();
     let nonce_text = nonce.to_string();
     let mut tx = begin(&state, &caller.org_id).await?;
+    // Write first: the state check below reads the owner row before the open
+    // writes, and on SQLite a deferred transaction that read first fails at
+    // once with SQLITE_BUSY when another connection holds the write lock
+    // (`InboundLoginMailboxOwners::take_writer`); opens failed with `503`
+    // while the server's start-up tasks were writing.
+    InboundLoginMailboxOwners::take_writer(tx.as_mut()).await?;
     // A mailbox Tier 2 registered consumes no login mail until the gate
     // activated it: only probes and forwarding confirmations are opened.
     let current =
@@ -1461,6 +1467,9 @@ pub async fn activate_login_mailbox(
     let audit = LoginMailboxAudit::new(state.db.clone());
 
     let mut tx = begin(&state, &caller.org_id).await?;
+    // Write first: the checks below read before the activation writes
+    // (`InboundLoginMailboxOwners::take_writer`).
+    InboundLoginMailboxOwners::take_writer(tx.as_mut()).await?;
     let row =
         InboundLoginMailboxOwners::get(tx.as_mut(), &caller.org_id, &caller.user_id, &account)
             .await?

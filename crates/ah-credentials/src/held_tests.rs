@@ -1393,3 +1393,68 @@ async fn claude_login_is_refreshed_with_its_json_grant_and_rotates() {
     assert_eq!(failure.code(), NEEDS_LOGIN);
     assert_eq!(failure.reason(), "invalid_grant");
 }
+
+/// CLD-M1, operator decision 2026-11-26: a refresh refused because this host
+/// is not a trusted device of the account is `trusted_device_required`, even
+/// when it comes as a 401, and never a needs-login that a re-login would try
+/// to repair. The stored login is kept.
+#[tokio::test]
+async fn trusted_device_refusal_is_not_an_expired_login() {
+    for (status, body) in [
+        (
+            401,
+            json!({ "error": { "type": "permission_error", "code": "untrusted_device" } }),
+        ),
+        (403, json!({ "error": "no_device_proof" })),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/oauth/token"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let login = claude_login(due(), OLD_REFRESH);
+        let store = Store::new(AgentSoftware::Claude, &login).await;
+        let endpoints = RefreshEndpoints::new(None)
+            .expect("endpoints")
+            .with_override("platform.claude.com", &server.uri())
+            .expect("claude override")
+            .with_exchange_timeout(Duration::from_secs(2));
+        let failure = refresh_held_login(
+            &store.config,
+            &store.account,
+            &endpoints,
+            &RefreshRequest::default(),
+        )
+        .await
+        .expect_err("refused");
+        let refusal = crate::claude::trusted_device_refusal(body.to_string().as_bytes())
+            .expect("a trusted-device body");
+        assert_eq!(
+            failure,
+            HeldFailure::TrustedDeviceRequired {
+                refusal: refusal.to_string()
+            },
+            "HTTP {status}"
+        );
+        assert_eq!(failure.code(), TRUSTED_DEVICE_REQUIRED);
+        assert!(failure.is_permanent());
+        let entry = store.entry().await;
+        let holder = entry.holder.clone().expect("holder");
+        assert_eq!(holder.last_refresh_error, TRUSTED_DEVICE_REQUIRED);
+        assert_eq!(HeldFailure::recorded(&entry), Some(failure.clone()));
+        assert_eq!(
+            custody_label(&entry).as_deref(),
+            Some(
+                format!(
+                    "held: trusted device required ({})",
+                    refusal.replace('_', " ")
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(store.stored().await, login, "the stored login is kept");
+        assert_eq!(store.journal().await, None);
+    }
+}

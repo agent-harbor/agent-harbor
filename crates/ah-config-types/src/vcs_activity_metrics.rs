@@ -5,7 +5,7 @@
 //! machine-wide settings of the VCS activity metrics consumer
 //! (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section";
 //! `specs/VCS-Activity-Metrics.md` § "Configuration"; milestones VAM-M1,
-//! VAM-M2 and VAM-M3).
+//! VAM-M2, VAM-M3 and VAM-M4).
 //!
 //! ```toml
 //! [vcs-activity-metrics]
@@ -22,6 +22,10 @@
 //! ssh-keys = ["SHA256:6ETA5mcqxLoF4kKOUNva6H7SW823AcZ12RHaN/D3kKM"]
 //! openpgp-keys = ["98495F57B1A58A5CEECCCA7379382D0B41C919BA"]
 //! forge-accounts = ["github:12345"]
+//!
+//! [vcs-activity-metrics]
+//! forge-import = true
+//! forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
 //! ```
 //!
 //! The section is machine-wide ([`crate::host_section`]): the daemon (and
@@ -45,12 +49,17 @@
 //! ([`VcsActivityAuthorConfig`]), whose features are normalized here
 //! ([`normalize_email`], [`normalize_openpgp_key`],
 //! [`normalize_ssh_fingerprint`], [`normalize_forge_account`]) so the
-//! registry compares them with what a commit carries. The key of a later
-//! milestone (`forge-import`, VAM-M4) is still refused as an unknown key
-//! rather than silently ignored, and so is `export = ["prometheus"]` until
-//! the daemon's Prometheus surface exists (VAM-M5).
+//! registry compares them with what a commit carries. VAM-M4 adds the
+//! forge import's keys: `forge-import`, `forge-import-max-requests`, and per
+//! forge an API base URL and a **token reference**
+//! (`forge-import-<forge>-token-env` or `-token-file`, [`TokenReference`]),
+//! never the token itself, as `[telemetry.otel]` references its
+//! credentials (`specs/VCS-Activity-Metrics.md` Q5). `export =
+//! ["prometheus"]` is still refused until the daemon's Prometheus surface
+//! exists (VAM-M5).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +92,142 @@ pub const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// minutes by default
 /// (<https://prometheus.io/docs/prometheus/latest/querying/basics/#staleness>).
 pub const LOOKBACK: Duration = Duration::from_secs(5 * 60);
+
+/// The default `forge-import-max-requests` (`specs/VCS-Activity-Metrics.md`
+/// § "Forge import": 100 requests per forge per run).
+pub const DEFAULT_FORGE_IMPORT_MAX_REQUESTS: u32 = 100;
+
+/// The most `forge-import-max-requests`: GitHub's hourly limit for an
+/// authenticated user
+/// (<https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api>),
+/// so one run can never be told to spend more than a forge allows in an
+/// hour.
+pub const MAX_FORGE_IMPORT_MAX_REQUESTS: u32 = 5000;
+
+/// The default `forge-import-github-api-url`
+/// (<https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api>).
+pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
+
+/// The default `forge-import-gitlab-api-url`
+/// (<https://docs.gitlab.com/api/rest/>).
+pub const DEFAULT_GITLAB_API_URL: &str = "https://gitlab.com/api/v4";
+
+/// Where a forge import token is read from: a reference, never the token
+/// (`specs/VCS-Activity-Metrics.md` Q5, decided 2026-11-26: "a dedicated
+/// token reference in host configuration (an environment variable or file,
+/// as `[telemetry.otel]` credentials are)"). The token is read when a run
+/// needs it, so a rotated token takes effect at the next run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenReference {
+    /// `forge-import-<forge>-token-env`: the daemon's environment variable
+    /// of this name.
+    Env(String),
+    /// `forge-import-<forge>-token-file`: the file at this absolute path
+    /// (`~/` expanded), its content trimmed.
+    File(PathBuf),
+}
+
+/// One forge's import settings after validation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForgeImportEndpoint {
+    /// `forge-import-<forge>-api-url`, without a trailing `/`.
+    pub api_url: Option<String>,
+    /// `forge-import-<forge>-token-env` or `-token-file`; none sends every
+    /// request unauthenticated.
+    pub token: Option<TokenReference>,
+}
+
+/// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`).
+fn is_loopback_url(url: &str) -> bool {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.rsplit_once(':').map(|(host, _)| host).unwrap_or(authority)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Check a forge API base URL: `https://`, or `http://` to a loopback host
+/// only (the token travels with the requests), printable ASCII, a host, and
+/// no user info, query or fragment. Answers it without a trailing `/`.
+fn api_url(field: &str, raw: &str) -> Result<String, SectionKeyError> {
+    let url = raw.trim().trim_end_matches('/');
+    let refuse = |why: &str| Err(key_error(field, format!("{raw:?}: {why}")));
+    if url.is_empty() || !url.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+        return refuse("must be a URL of printable characters without spaces");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return refuse("must start with https://");
+    };
+    match scheme {
+        "https" => {}
+        "http" if is_loopback_url(url) => {}
+        "http" => return refuse("http:// is accepted only for a loopback host; use https://"),
+        _ => return refuse("must start with https://"),
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return refuse("names no host");
+    }
+    if authority.contains('@') {
+        return refuse(
+            "must not carry user info; reference the token with a -token-env or -token-file key",
+        );
+    }
+    if url.contains(['?', '#']) {
+        return refuse("must not carry a query or fragment");
+    }
+    Ok(url.to_string())
+}
+
+/// Check one forge's token reference: at most one of the two keys, the
+/// variable a portable name, the file an absolute path (`~/` expanded).
+fn token_reference(
+    forge: &str,
+    env: Option<&String>,
+    file: Option<&String>,
+) -> Result<Option<TokenReference>, SectionKeyError> {
+    let env_field = format!("forge-import-{forge}-token-env");
+    let file_field = format!("forge-import-{forge}-token-file");
+    match (env, file) {
+        (Some(_), Some(_)) => Err(key_error(
+            &file_field,
+            format!("set either {env_field} or {file_field}, not both"),
+        )),
+        (Some(name), None) => {
+            if crate::telemetry::is_env_var_name(name) {
+                Ok(Some(TokenReference::Env(name.clone())))
+            } else {
+                // The value is not repeated: a token pasted where a variable
+                // name belongs must not reach a log.
+                Err(key_error(
+                    &env_field,
+                    "must be the name of an environment variable ([A-Za-z_][A-Za-z0-9_]*), \
+                     never the token itself",
+                ))
+            }
+        }
+        (None, Some(path)) => {
+            let expanded = PathBuf::from(shellexpand::tilde(path.trim()).as_ref());
+            if path.trim().is_empty() || !expanded.is_absolute() {
+                return Err(key_error(
+                    &file_field,
+                    "must be the absolute path (or ~/ path) of the file holding the token",
+                ));
+            }
+            Ok(Some(TokenReference::File(expanded)))
+        }
+        (None, None) => Ok(None),
+    }
+}
 
 /// A surface the series are exported to (`export`).
 #[derive(
@@ -317,6 +462,43 @@ pub struct VcsActivityMetricsConfig {
     /// wins every conflict with the other sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authors: Option<BTreeMap<String, VcsActivityAuthorConfig>>,
+    /// Ask GitHub and GitLab for the accounts and public signing keys of the
+    /// authors counted and for the user's own verified emails, once a day
+    /// and when a pass finds an unknown email (default false). The one part
+    /// of VCS activity metrics that calls a network API; it takes effect
+    /// only with enabled = true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import: Option<bool>,
+    /// The most requests one import run sends each forge, 1 to 5000 (default
+    /// 100); a forge's rate-limit headers stop a run sooner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 5000))]
+    pub forge_import_max_requests: Option<u32>,
+    /// The GitHub REST API base URL (default https://api.github.com); https,
+    /// or http to a loopback host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import_github_api_url: Option<String>,
+    /// The environment variable holding the GitHub import's token (a
+    /// reference, never the token); without one the import is
+    /// unauthenticated and skips the user's own emails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import_github_token_env: Option<String>,
+    /// The absolute path (or ~/ path) of the file holding the GitHub
+    /// import's token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import_github_token_file: Option<String>,
+    /// The GitLab REST API base URL (default https://gitlab.com/api/v4);
+    /// https, or http to a loopback host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import_gitlab_api_url: Option<String>,
+    /// The environment variable holding the GitLab import's token (a
+    /// reference, never the token).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import_gitlab_token_env: Option<String>,
+    /// The absolute path (or ~/ path) of the file holding the GitLab
+    /// import's token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_import_gitlab_token_file: Option<String>,
 }
 
 /// The section after validation: `None` where nothing was set.
@@ -346,6 +528,14 @@ pub struct VcsActivityMetricsSettings {
     pub exclude_authors: Option<Vec<String>>,
     /// The `authors` tables, validated and normalized, by author key.
     pub authors: Option<Vec<ConfiguredAuthor>>,
+    /// `forge-import`.
+    pub forge_import: Option<bool>,
+    /// `forge-import-max-requests`.
+    pub forge_import_max_requests: Option<u32>,
+    /// `forge-import-github-api-url` and the GitHub token reference.
+    pub forge_import_github: ForgeImportEndpoint,
+    /// `forge-import-gitlab-api-url` and the GitLab token reference.
+    pub forge_import_gitlab: ForgeImportEndpoint,
 }
 
 fn key_error(field: &str, message: impl Into<String>) -> SectionKeyError {
@@ -416,6 +606,44 @@ impl HostSection for VcsActivityMetricsConfig {
         if self.authors.is_some() {
             keys.push(AUTHORS_KEY);
         }
+        for (set, key) in [
+            (
+                self.forge_import.is_some(),
+                "vcs-activity-metrics.forge-import",
+            ),
+            (
+                self.forge_import_max_requests.is_some(),
+                "vcs-activity-metrics.forge-import-max-requests",
+            ),
+            (
+                self.forge_import_github_api_url.is_some(),
+                "vcs-activity-metrics.forge-import-github-api-url",
+            ),
+            (
+                self.forge_import_github_token_env.is_some(),
+                "vcs-activity-metrics.forge-import-github-token-env",
+            ),
+            (
+                self.forge_import_github_token_file.is_some(),
+                "vcs-activity-metrics.forge-import-github-token-file",
+            ),
+            (
+                self.forge_import_gitlab_api_url.is_some(),
+                "vcs-activity-metrics.forge-import-gitlab-api-url",
+            ),
+            (
+                self.forge_import_gitlab_token_env.is_some(),
+                "vcs-activity-metrics.forge-import-gitlab-token-env",
+            ),
+            (
+                self.forge_import_gitlab_token_file.is_some(),
+                "vcs-activity-metrics.forge-import-gitlab-token-file",
+            ),
+        ] {
+            if set {
+                keys.push(key);
+            }
+        }
         keys
     }
 
@@ -462,13 +690,42 @@ impl HostSection for VcsActivityMetricsConfig {
                 authors.insert(key.clone(), author.clone());
             }
         }
+        if higher.forge_import.is_some() {
+            self.forge_import = higher.forge_import;
+        }
+        if higher.forge_import_max_requests.is_some() {
+            self.forge_import_max_requests = higher.forge_import_max_requests;
+        }
+        if higher.forge_import_github_api_url.is_some() {
+            self.forge_import_github_api_url = higher.forge_import_github_api_url.clone();
+        }
+        if higher.forge_import_gitlab_api_url.is_some() {
+            self.forge_import_gitlab_api_url = higher.forge_import_gitlab_api_url.clone();
+        }
+        // A forge's token reference is one setting written as either of two
+        // keys: a higher layer that sets either replaces the lower layer's
+        // reference whole, so a user's `-token-env` overrides a system
+        // file's `-token-file` instead of conflicting with it.
+        if higher.forge_import_github_token_env.is_some()
+            || higher.forge_import_github_token_file.is_some()
+        {
+            self.forge_import_github_token_env = higher.forge_import_github_token_env.clone();
+            self.forge_import_github_token_file = higher.forge_import_github_token_file.clone();
+        }
+        if higher.forge_import_gitlab_token_env.is_some()
+            || higher.forge_import_gitlab_token_file.is_some()
+        {
+            self.forge_import_gitlab_token_env = higher.forge_import_gitlab_token_env.clone();
+            self.forge_import_gitlab_token_file = higher.forge_import_gitlab_token_file.clone();
+        }
     }
 
     /// Check the globs, the commit bound (1 to [`MAX_COMMITS_PER_PASS`]), the
     /// pass interval (at least [`MIN_PASS_INTERVAL`]), the refresh interval
     /// ([`MIN_REFRESH_INTERVAL`] to below [`LOOKBACK`]), the series bound
-    /// (at least 1) and the export surfaces (`otlp` only, until the daemon's
-    /// Prometheus surface exists).
+    /// (at least 1), the export surfaces (`otlp` only, until the daemon's
+    /// Prometheus surface exists), the forge import's request bound (1 to
+    /// [`MAX_FORGE_IMPORT_MAX_REQUESTS`]), API URLs and token references.
     fn validate(&self) -> Result<VcsActivityMetricsSettings, SectionKeyError> {
         let include_repos = globs("include-repos", self.include_repos.as_ref())?;
         let exclude_repos = globs("exclude-repos", self.exclude_repos.as_ref())?;
@@ -552,6 +809,40 @@ impl HostSection for VcsActivityMetricsConfig {
             authors: match &self.authors {
                 None => None,
                 Some(authors) => Some(configured_authors(authors)?),
+            },
+            forge_import: self.forge_import,
+            forge_import_max_requests: match self.forge_import_max_requests {
+                Some(bound) if bound == 0 || bound > MAX_FORGE_IMPORT_MAX_REQUESTS => {
+                    return Err(key_error(
+                        "forge-import-max-requests",
+                        format!("must be between 1 and {MAX_FORGE_IMPORT_MAX_REQUESTS}"),
+                    ));
+                }
+                bound => bound,
+            },
+            forge_import_github: ForgeImportEndpoint {
+                api_url: self
+                    .forge_import_github_api_url
+                    .as_deref()
+                    .map(|raw| api_url("forge-import-github-api-url", raw))
+                    .transpose()?,
+                token: token_reference(
+                    "github",
+                    self.forge_import_github_token_env.as_ref(),
+                    self.forge_import_github_token_file.as_ref(),
+                )?,
+            },
+            forge_import_gitlab: ForgeImportEndpoint {
+                api_url: self
+                    .forge_import_gitlab_api_url
+                    .as_deref()
+                    .map(|raw| api_url("forge-import-gitlab-api-url", raw))
+                    .transpose()?,
+                token: token_reference(
+                    "gitlab",
+                    self.forge_import_gitlab_token_env.as_ref(),
+                    self.forge_import_gitlab_token_file.as_ref(),
+                )?,
             },
         })
     }
@@ -799,7 +1090,8 @@ mod tests {
     #[test]
     fn keys_of_later_milestones_and_misspellings_are_refused_when_parsed() {
         for text in [
-            "forge-import = true",
+            "forge-import = \"yes\"",
+            "forge-import-github-token = \"ghp_secret\"",
             "[authors.zahary]\nemail = [\"z@x.io\"]",
             "[authors.zahary]\npgp-keys = [\"ABCDEF0123456789\"]",
             "export = [\"textfile\"]",
@@ -919,6 +1211,87 @@ mod tests {
             let error = section(text).validate().expect_err(text);
             assert_eq!(error.key, key, "{text}");
         }
+    }
+
+    #[test]
+    fn the_forge_import_keys_parse_and_are_checked() {
+        let settings = section(
+            "forge-import = true\nforge-import-max-requests = 7\n\
+             forge-import-github-api-url = \"http://127.0.0.1:8080/\"\n\
+             forge-import-github-token-file = \"/run/secrets/github\"\n\
+             forge-import-gitlab-api-url = \"https://git.example.org/api/v4\"\n\
+             forge-import-gitlab-token-env = \"AH_GITLAB_IMPORT_TOKEN\"",
+        )
+        .validate()
+        .expect("valid");
+        assert_eq!(settings.forge_import, Some(true));
+        assert_eq!(settings.forge_import_max_requests, Some(7));
+        assert_eq!(
+            settings.forge_import_github,
+            ForgeImportEndpoint {
+                api_url: Some("http://127.0.0.1:8080".into()),
+                token: Some(TokenReference::File("/run/secrets/github".into())),
+            }
+        );
+        assert_eq!(
+            settings.forge_import_gitlab,
+            ForgeImportEndpoint {
+                api_url: Some("https://git.example.org/api/v4".into()),
+                token: Some(TokenReference::Env("AH_GITLAB_IMPORT_TOKEN".into())),
+            }
+        );
+        for (text, key) in [
+            (
+                "forge-import-max-requests = 0",
+                "vcs-activity-metrics.forge-import-max-requests",
+            ),
+            (
+                "forge-import-max-requests = 5001",
+                "vcs-activity-metrics.forge-import-max-requests",
+            ),
+            (
+                "forge-import-github-api-url = \"http://api.github.com\"",
+                "vcs-activity-metrics.forge-import-github-api-url",
+            ),
+            (
+                "forge-import-github-api-url = \"https://user:pw@api.github.com\"",
+                "vcs-activity-metrics.forge-import-github-api-url",
+            ),
+            (
+                "forge-import-gitlab-api-url = \"https://gitlab.com/api/v4?private_token=x\"",
+                "vcs-activity-metrics.forge-import-gitlab-api-url",
+            ),
+            (
+                "forge-import-gitlab-api-url = \"ftp://gitlab.com\"",
+                "vcs-activity-metrics.forge-import-gitlab-api-url",
+            ),
+            (
+                "forge-import-github-token-env = \"ghp_not a name\"",
+                "vcs-activity-metrics.forge-import-github-token-env",
+            ),
+            (
+                "forge-import-github-token-file = \"relative/token\"",
+                "vcs-activity-metrics.forge-import-github-token-file",
+            ),
+            (
+                "forge-import-gitlab-token-env = \"A\"\nforge-import-gitlab-token-file = \"/t\"",
+                "vcs-activity-metrics.forge-import-gitlab-token-file",
+            ),
+        ] {
+            let error = section(text).validate().expect_err(text);
+            assert_eq!(error.key, key, "{text}");
+            assert!(!error.message.contains("ghp_"), "{text}: {}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_higher_layer_replaces_a_token_reference_whole() {
+        let mut lower = section("forge-import-github-token-file = \"/etc/ah/github\"");
+        lower.overlay(&section("forge-import-github-token-env = \"MY_TOKEN\""));
+        assert_eq!(
+            lower.validate().expect("valid").forge_import_github.token,
+            Some(TokenReference::Env("MY_TOKEN".into()))
+        );
     }
 
     #[test]

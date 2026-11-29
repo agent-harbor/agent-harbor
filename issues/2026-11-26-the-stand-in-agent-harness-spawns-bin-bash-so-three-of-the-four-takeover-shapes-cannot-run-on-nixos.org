@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: filed, unowned
+  :status: fixed on branch halt-discovery (see Fix)
   :recorded: 2026-11-26
   :observed_in: agent-harbor =af2fbf81b2b5= (origin/agents); hosts gpu-server-001 and nixos-ci-bare-004 (both NixOS, Linux 6.18.55)
   :area: tests/anti-halting-recorded-harness/src/lib.rs
@@ -100,7 +100,139 @@
   completion condition), not the absolute path it spawns from, so resolving
   the shell per host changes nothing the tests mean to assert.
 
-* Fix sketch
+* Fix
+
+  Each generated harness resolves its shell with the helper it already uses
+  for its own interpreter, =tool_from_path("bash")=, and interpolates the
+  result:
+
+  - =write_harness= — all four shapes. The =opencode= shape keeps its
+    =process.env.SHELL= preference, which is what the real harness does; only
+    its fallback changes.
+  - the probe harness in =crates/ah-cli/tests/live_anti_halting_record.rs= —
+    all three shapes.
+  - the MCP =exec= trampoline in =node_agent_body= (=spawn('/bin/bash', ['-c',
+    'exec "$0" "$1"', …])=, line 388), where the shell is incidental. The
+    =shell= *parameter* of that generator is untouched: there it is the
+    program under test.
+
+  Seven spawn sites in all.
+
+** The guard
+
+  =assert_harness_names_runnable_programs= in the harness crate, with
+  =SYSTEM_PROGRAM_DIRS=: a generated harness must name no program under
+  =/bin=, =/usr/bin=, =/sbin= or =/usr/sbin= — the directories
+  =tool_from_path= already refuses — and every absolute path it spawns must
+  exist on this host. It reads the shebang and the first argument of each
+  =spawn(=, in both quote styles, so an interpolated JSON path and a literal
+  single-quoted one are both checked.
+
+  Two tests use it: =the_stand_in_harness_names_programs_that_exist= (harness
+  crate) and =the_probe_harness_names_programs_that_exist= (=ah-cli=), one per
+  generator, because the two generators live in different crates and the
+  duplicated mistake needed a guard in each.
+
+  Proven by reverting: with the =codex= shape's spawn put back to
+  =/bin/bash=, the first test fails with
+
+  #+begin_example
+  the stand-in agent harness spawns /bin/bash, a hardcoded path in a system
+  directory: NixOS has no such program there, so the harness dies with ENOENT
+  far from any message that says so. Resolve it with tool_from_path and
+  interpolate the result.
+  #+end_example
+
+  which is the message the original failure lacked.
+
+  All three guards pass on =gpu-server-001= (NixOS), against the fixed tree:
+
+  | test                                                     | crate                        | result |
+  |----------------------------------------------------------+------------------------------+--------|
+  | =the_stand_in_harness_names_programs_that_exist=           | anti-halting-recorded-harness | PASS   |
+  | =every_shape_of_the_stand_in_harness_spawns_a_resolved_shell= | anti-halting-recorded-harness | PASS   |
+  | =the_probe_harness_names_programs_that_exist=              | ah-cli                        | PASS   |
+
+  The =ah-cli= one needs the helper binaries pre-built unbounded first
+  (=just build-rust-test-binaries=): inside nextest that same build is a setup
+  script capped at 1200 s, and on a cold target it exceeds the cap and exits
+  105 (=SETUP TMT build-workspace-bin-llm-api-proxy=) with no test having run.
+
+* Verification
+
+  The six tests from =Observed=, re-run on gpu-server-001 (NixOS) against the
+  fixed tree. From the =halt-discovery= branch tip =1c40b9ffd5=, not a landed
+  commit: the landing queue has landed nothing since 2026-11-27T13:07Z
+  (=issues/2026-11-27-the-landing-queues-memory-cap-oom-kills-every-gate-so-nothing-lands.org=).
+
+  | test                                                                      | before      | after           |
+  |---------------------------------------------------------------------------+-------------+-----------------|
+  | =test_a_claude_code_bash_tool_call_is_released_by_the_takeover=             | FAIL ENOENT | PASS            |
+  | =test_a_codex_unified_exec_call_is_released_by_the_takeover=                | FAIL ENOENT | PASS            |
+  | =test_a_gemini_cli_child_process_call_is_released_by_the_takeover=          | FAIL ENOENT | PASS            |
+  | =test_an_opencode_shell_call_is_released_by_the_takeover=                   | PASS        | PASS            |
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=                   | FAIL ENOENT | FAIL, new cause |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process=  | FAIL ENOENT | PASS, after a stale exit code was corrected |
+
+  All four takeover shapes pass. The three that were dark on every NixOS host
+  now run.
+
+  The two remaining failures are *not* this fix: both reach their probes and
+  then fail because Agent Harbor's =auto_background= takes the harness's
+  timeout-kill command over and returns exit =119=, filed as
+  =issues/2026-11-28-auto-background-takes-the-stand-in-harnesss-timeout-kill-so-two-takeover-tests-fail.org=.
+  Re-running them with =LD_PRELOAD= unset fails identically, so it is not the
+  developer session's command-trace shim either.
+
+  The three guards pass on both hosts they have been run on; see =The guard=.
+
+** The four re-armed assertions, all four confirmed
+
+  =4132383dea= made four vacuous assertions real, and this issue said they
+  would be first exercised once the harness could run. They are, and they hold:
+
+  - =live_anti_halting_record.rs= -- both sites live in
+    =records_a_takeover(fixture, shape)=, the helper all four shape tests call,
+    so each passing shape ran them.
+  - =background_proc_cli.rs:377= and =:390= -- reached once a *stale* expectation
+    at =:265= was corrected. That test expected the taken-over tool call to
+    report =130=; =200c8c33db= made it =119= on 2026-11-25 and the assertion was
+    never updated, because this harness defect had been killing the test before
+    it got there. With =119= the test passes end to end, so =ah agent kill=
+    terminating the command and the recording ending with the harness both
+    hold. See
+    =issues/2026-11-28-auto-background-takes-the-stand-in-harnesss-timeout-kill-so-two-takeover-tests-fail.org=.
+
+  =test_a_relayed_sessions_ordinary_commands_are_unchanged= remains red on a
+  separate, open question recorded in that issue: =auto_background= takes the
+  harness's timeout-kill command, so =timed_out.killed= is false at =:2796=.
+
+** Running one of these tests
+
+  Bind each invocation to one test binary:
+  =just test-rust-package ah-cli -E 'binary_id(=ah-cli::<target>) and test(=<name>)'=.
+  =ah-cli= has 478 test targets and nextest builds a package's targets before
+  it filters, which the repo now refuses outright
+  (=scripts/focused_test_targets.py=). Passing =--test <target>= instead does
+  *not* work through =just=, which takes it as its own option and forwards only
+  the name filter, so the refusal stands. The helper binaries must also be
+  pre-built unbounded first (=just build-rust-test-binaries=): inside nextest
+  that same build is a setup script capped at 1200 s and exits 105 on a cold
+  target.
+
+* Not fixed here
+
+  =live_anti_halting_record.rs= also runs =/bin/bash=, =/bin/zsh= and
+  =/bin/dash= as the *subject* of three tests
+  (=test_system_bash_command_is_monitored_with_its_exit_code= and the two
+  unshimmed-shell tests, via =node_agent=/=bash_agent=). There the absolute
+  path is the point — the doc comment reads "commands run by Apple's own
+  shells" — so repointing them would change what they assert, and they are
+  presumably red or irrelevant on Linux for that reason. Whether those tests
+  should resolve a shell per platform, or be gated to macOS, is a separate
+  question and not answered here.
+
+* Fix sketch (as filed)
 
   The same helper the harness already uses for its own interpreter —
   =tool_from_path("node")= for the shebang — resolves =bash= the same way:

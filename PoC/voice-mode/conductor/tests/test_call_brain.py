@@ -214,3 +214,51 @@ def test_inbox_call_long_arm_one_session_told_of_each_next_item(tmp_path):
         assert ITEM2.strip() not in prompts[2]["text"]  # told once
     finally:
         brain.stop()
+
+
+def test_window_4b_a_calls_first_item_is_a_fresh_session_and_its_verdict_judges_that_item(tmp_path):
+    """Window 4b (2026-11-28), calls 2 and 5: one brain served call after call, a
+    call's first item went to it as "not fresh", and the previous call had primed
+    it, so the new brief waited for an update that never came (no user turn) and
+    the verdict judged the previous call's question. A call's first item is fresh."""
+    brain = start(tmp_path, [], brief=False)
+    try:
+        brain.post("/v1/brain/item", {"n": 1, "brief": BRIEF, "fresh": True})
+        ask(brain, [{"type": "conversation_start"}, {"type": "user", "text": "Hello?"}], "r1")
+        brain.post("/v1/brain/verdict", {"item": 1, "transcript": [], "decisions": []})
+        # The next call: its first item, and no user turn before its verdict.
+        brain.post("/v1/brain/item", {"n": 1, "brief": ITEM2, "fresh": True})
+        brain.post("/v1/brain/verdict", {"item": 1, "transcript": [], "decisions": []})
+        verdicts = [e for e in brain.agent_events("prompt") if "final verdict" in e["text"]]
+        assert len(verdicts) == 2 and verdicts[0]["session"] != verdicts[1]["session"]
+        assert ITEM2.strip() in verdicts[1]["text"] and BRIEF.strip() not in verdicts[1]["text"]
+    finally:
+        brain.stop()
+
+
+def test_window_4b_a_long_arm_verdict_before_any_update_on_its_item_is_told_of_the_item(tmp_path):
+    """The long arm's next item reaches the session with its next update; a verdict
+    asked before one (no user turn on that item) carries the switch itself, and only
+    for that item."""
+    brain = start(tmp_path, [], brief=False)
+    try:
+        brain.post("/v1/brain/item", {"n": 1, "brief": BRIEF, "fresh": True})
+        ask(brain, [{"type": "conversation_start"}, {"type": "user", "text": "Hello?"}], "r1")
+        brain.post("/v1/brain/item", {"n": 2, "brief": ITEM2, "fresh": False})
+        brain.post("/v1/brain/verdict", {"item": 1, "transcript": [], "decisions": []})
+        brain.post("/v1/brain/verdict", {"item": 2, "transcript": [], "decisions": []})
+        one, two = [e for e in brain.agent_events("prompt") if "final verdict" in e["text"]]
+        assert ITEM2.strip() not in one["text"]  # item 1's verdict is not told of item 2
+        assert "moves on to item 2" in two["text"] and ITEM2.strip() in two["text"]
+        ask(brain, [{"type": "user", "text": "And now?"}], "r2")
+        last = [e for e in brain.agent_events("prompt") if "[voice conversation update]" in e["text"]][-1]
+        assert ITEM2.strip() not in last["text"]  # told once
+    finally:
+        brain.stop()
+
+
+def test_window_4b_the_thinkers_notes_use_the_projects_own_terms():
+    """The operator after window 4b (2026-11-28): glossary terms freely, identifiers not."""
+    text = brain_py.CALL_BRIEF  # the prepared call's thinker rules, with the notes' wording
+    assert "the project's own terms" in text and "glossary" in text
+    assert "Leave out pull request and issue numbers" in text  # unchanged

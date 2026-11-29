@@ -408,8 +408,10 @@ impl AgentType {
         })
     }
 
-    /// Detect the agent version in the `v<ver>-acp` form the proxy's scenario
-    /// engine expects, parsed from the binary's nix-store path (mirrors
+    /// Detect the agent version in the form the proxy's scenario engine
+    /// expects (`v<ver>-acp`, or the bare release for qwen; see
+    /// [`Self::agent_version_label`]), parsed from the binary's nix-store
+    /// path (mirrors
     /// `acp_client_runs_scenario::agent_types::AgentType::detect_agent_version`).
     /// The proxy needs this to select the right response-schema for the agent's
     /// API (e.g. codex's Responses API); without it the proxy answers
@@ -435,11 +437,31 @@ impl AgentType {
             for after in path.split(&needle).skip(1) {
                 let cand = after.split(|c: char| c == '/' || c.is_whitespace()).next()?;
                 if cand.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                    return Some(format!("v{cand}-acp"));
+                    return Some(self.agent_version_label(cand));
                 }
             }
         }
         None
+    }
+
+    /// The `--agent-version` label for a release `cand` parsed off the binary.
+    ///
+    /// The question registry keys an `-acp` version to a separate artifact
+    /// line, an ACP adapter build such as claude-agent-acp or codex-acp, and a
+    /// `VersionScope::From` anchor on the agent's CLI line never reaches it
+    /// (`artifact_channel` in `ah_scenario_format::agent_question::capabilities`).
+    /// qwen serves ACP from the qwen-code CLI itself (`qwen --acp`), so its
+    /// label is the bare CLI release, which is how the registry's qwen entries
+    /// are keyed; with `-acp` qwen 0.23.4 missed its `From("0.23.4")` entry and
+    /// the registry denied the `ask_user_question` it declares (issue
+    /// 2026-11-25). Every other agent keeps `-acp`: the adapters are on that
+    /// line, and relabelling the other agents that serve ACP natively would
+    /// move their cells to different registry entries.
+    fn agent_version_label(self, cand: &str) -> String {
+        match self {
+            AgentType::Qwen => cand.to_string(),
+            _ => format!("v{cand}-acp"),
+        }
     }
 
     /// The ACP launch sub-args this agent needs (subcommand or none), mirroring
@@ -2298,10 +2320,11 @@ enum RealAgentLaunch {
 /// inside that namespace, with both DashScope addresses in its hosts file
 /// and the order swapped on one run, and three times out of three without
 /// it; each run's native log records both addresses and redirects every
-/// DashScope connect, none refused. `e2e_qwen_question_round_trip` ran
-/// inside the namespace with every connect redirected; it takes its tracked
-/// skip on a question-registry refusal (issue 2026-11-25, the matrix's
-/// `-acp` version label).
+/// DashScope connect, none refused. `e2e_qwen_question_round_trip`
+/// (2026-11-27, once qwen's version label moved to its CLI line, see
+/// `AgentType::agent_version_label`) passed three times out of three inside
+/// the namespace, each run scripting the genuine `ask_user_question` round
+/// trip with no tracked skip and redirecting every DashScope connect.
 /// Every cell checks the shims' logs itself (`ConnectLogPaths`).
 ///
 /// Extend this list only with the same kind of evidence, recorded in the issue.
@@ -2563,6 +2586,52 @@ fn only_launches_shown_hermetic_run_real_agents() {
             );
         }
     }
+}
+
+/// The version label the matrix hands the proxy must resolve, through the real
+/// question registry, to the capability of the artifact the cell launches:
+/// qwen's `--acp` is the qwen-code CLI itself, so 0.23.4 reaches the CLI-line
+/// `From("0.23.4")` entry that records its returned `ask_user_question`, while
+/// claude's launch is the claude-agent-acp adapter and stays on the ACP line.
+/// Issue 2026-11-25 (the matrix's `-acp` version label).
+#[test]
+fn version_label_resolves_to_the_launched_artifacts_question_capability() {
+    use ah_scenario_format::agent_question::capabilities::{
+        QuestionAgent, VersionScope, capability_for, version_at_or_above,
+    };
+
+    let qwen = AgentType::Qwen.agent_version_label("0.23.4");
+    let capability = capability_for(QuestionAgent::Qwen, Some(&qwen))
+        .unwrap_or_else(|| panic!("no registry entry for qwen {qwen}"));
+    assert_eq!(
+        capability.question_tool,
+        Some("ask_user_question"),
+        "qwen {qwen} resolved to {:?}",
+        capability.versions
+    );
+    assert!(
+        matches!(capability.versions, VersionScope::From("0.23.4")),
+        "qwen {qwen} resolved to {:?}",
+        capability.versions
+    );
+
+    let claude = AgentType::ClaudeCode.agent_version_label("0.32.0");
+    assert_eq!(claude, "v0.32.0-acp");
+    assert!(
+        version_at_or_above(&claude, "v0.0.0-acp"),
+        "{claude} must be on the ACP line"
+    );
+    assert!(
+        !version_at_or_above(&claude, "0.0.0"),
+        "{claude} must not be on the CLI line"
+    );
+    let capability = capability_for(QuestionAgent::Claude, Some(&claude))
+        .unwrap_or_else(|| panic!("no registry entry for claude {claude}"));
+    assert!(
+        matches!(capability.versions, VersionScope::Exact(versions) if versions.contains(&"v0.32.0-acp")),
+        "claude {claude} resolved to {:?}",
+        capability.versions
+    );
 }
 
 /// Drive a REAL agent through the **full production `ah ssh` launch path**:

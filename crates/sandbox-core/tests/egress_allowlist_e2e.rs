@@ -31,6 +31,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 use ah_process_output::ReliableOutput;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
@@ -146,6 +149,8 @@ fn curl_path() -> Option<String> {
 /// session.
 #[test]
 fn verify_third_party_extra_egress_allowlist_enforced() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // ---- Self-gate on the capabilities the genuine enforcement needs. ----
     if !binary_on_path("slirp4netns") {
         skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
@@ -484,6 +489,8 @@ fn spawn_stub_dns(
 ///    while the OLD IP falls out of the timeout set and becomes unreachable.
 #[test]
 fn verify_third_party_extra_dns_egress_allowlist_enforced() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // ---- Self-gate on the capabilities the genuine enforcement needs. ----
     if !binary_on_path("slirp4netns") {
         skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
@@ -747,6 +754,8 @@ fn spawn_grant_stub_dns(ip: Ipv4Addr, signal: Arc<AtomicU8>, ip_target: Ipv4Addr
 /// the mutable allowlist are all exercised together against the real sandbox.
 #[test]
 fn verify_agent_domain_request_grants_egress() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use ah_egress_broker::{ControlSocketGrantSink, request_domain};
     use ah_sudo_broker::{
         ApprovalDecider, ApprovalOutcome, Broker, BrokerConfig, Decision, DomainApprovalRequest,
@@ -1054,6 +1063,8 @@ fn production_nonroot_uid_gid_map() -> Option<(String, String)> {
 /// EG4 cap-drop-on-execve bug can never hide behind `uid_map: None` again.
 #[test]
 fn verify_egress_firewall_installs_under_nonroot_uid_map() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     // ---- Self-gate on the capabilities the genuine enforcement needs. ----
     if !binary_on_path("slirp4netns") {
         skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
@@ -1228,6 +1239,8 @@ exit 0
 /// `verify_third_party_extra_dns_egress_allowlist_enforced` covers rotation.
 #[test]
 fn verify_dynamic_egress_firewall_installs_under_nonroot_uid_map() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     if !binary_on_path("slirp4netns") {
         skip_void!("slirp4netns not available — cannot exercise the sandbox egress uplink");
     }

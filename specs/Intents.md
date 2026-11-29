@@ -371,7 +371,30 @@ must ask first.
   ([Session-Viewer-Status-Bar.md § Popups](Session-Viewer-Status-Bar.md#popups))
   in the session viewer that shows the session; with none, opens the session's
   task page in the app with the matching panel of the WebUI parity design
-  (WPAR-AREQ1 to WPAR-AREQ4).
+  (WPAR-AREQ1 to WPAR-AREQ4). The task page's `?panel=` parameter names
+  `cost`, `context` or `account`. The WebUI has no `version` popup, so a
+  `version` link with no live viewer opens the task page with no popup: that
+  is this link's defined fallback, and no popup is added for it.
+- **Delivery.** A decided popup reaches the session's live viewers through the
+  daemon's viewer registry (`ah session popup <id> <popup>`, or `ah session
+switch-account <id> [--to <account>]` for Switch Account): the viewer most
+  recently focused takes it, and the answer is `delivered` or `no-viewer`.
+  `no-viewer` opens the task page with the matching `?panel=`. The live
+  viewers are `ah session view` (which registers, and shows the popup or the
+  Switch Account confirmation with the account preselected). The replay
+  viewer is to register under the recording's session id; until it does, a
+  popup for a replayed session falls back to the task page. `ah session attach`
+  does not register: it is a terminal passthrough with no popup, so an intent
+  for it always falls back to the task page. A `version` intent goes to a
+  viewer like the other popups: the TUI viewers have the version popup
+  (SVSB-AREQ12). Only the WebUI has none, so a `version` link with no live
+  viewer opens the task page with no popup, as above.
+- **Native confirmation.** In the desktop app, the confirmation from `os` is a
+  native dialog whose Cancel is the default. The dialog cannot disable its
+  confirm button, so a Confirm answer within the first 500 ms is refused and
+  runs nothing; an answer after 60 s, or a dialog the platform closes at 60 s,
+  is a timeout and runs nothing. A second intent from `os` while one is open is
+  refused.
 - **Capability.** `intent.session.open-popup`, scope `sessions`: `viewed`
   (only the session the widget's viewer shows, the session the plugin was
   told in `contribution/open`) or `any` (any session of the tenant the

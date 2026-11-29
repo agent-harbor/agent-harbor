@@ -74,7 +74,7 @@ const MAINTENANCE_STAMP: &str = "rsf-maintained-at";
 pub const LAST_USED_STAMP: &str = "rsf-last-used-at";
 
 /// The placeholder `origin` URL of a mirror no round has fetched yet.
-const UNSET_ORIGIN_URL: &str = "agent-harbor-rsf:unset";
+pub(crate) const UNSET_ORIGIN_URL: &str = "agent-harbor-rsf:unset";
 
 /// One mirror.
 #[derive(Debug, Clone, PartialEq, Eq)]

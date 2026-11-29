@@ -347,16 +347,28 @@ check that finds the access restored.
 
 ### AL-AREQ12: What each plan is worth, from the operator's own traffic
 
-(Operator, 2026-11-04.) For every subscription plan among the operator's
-accounts, the dashboard states what a month of the plan is worth in
-API-equivalent dollars, per model class, beside its price: the estimate, its
-basis (`prior`, `blended` or `measured`), its interval and the number of
-window observations behind it
-([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+(Operator, 2026-11-04; scope and surfaces decided by the operator on
+2026-11-23.) For every subscription plan among the operator's accounts, Agent
+Harbor states what a month of the plan is worth in API-equivalent dollars,
+beside its price, with one row per plan, model class and speed mode that has
+window observations or a prior: `opus` and `sonnet` on Claude plans, the fast
+mode where it meters differently from the standard one, and the Codex and
+Gemini plans where priors exist and the account's plan tier maps to them. A
+class or mode with neither is left out. Each row gives the estimate, its basis
+(`prior`, `blended` or `measured`), its interval, the number of window
+observations behind it, whether its plan-tier mapping is assumed, and, on a
+`prior` row whose prior could not be rescaled to the account's cache mix (no
+meter weights recorded for its provider's window under a hypothesis the
+fleet's data support, no cache share on its prior row, or no served request
+of the series), that it is `unrescaled`
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Mix rescale").
 Rationale: with all the operator's usage through Agent Harbor, the proxy
-measures what each plan delivers. Observed: `ah account-limits plan-worth`
-and the WebUI list each plan with its estimate, and the estimate of a plan
-with fresh traffic moves from its prior toward the measurement.
+measures what each plan delivers. Observed: `GET
+/api/v1/account-limits/plan-worth` and `ah account-limits plan-worth` list
+each priced series with its estimate, and the estimate of a series with fresh
+traffic moves from its prior toward the measurement. Plan worth is published
+outside the self-hosted WebUI, which has no plans view.
 
 <a id="al-areq13"></a>
 
@@ -1359,14 +1371,24 @@ viewer shows.
 **Plan worth (AL-AREQ12)**. Each account carries `plan_price_usd_month`, set
 in its account configuration; when unset it defaults to the price of the matching row of
 `crates/ah-llm-cost/data/plan-capacity-priors.toml`, and an account with neither has no plan cost.
-A plan's worth per month for a model class is its weekly $K$ × 4.35 (or, for a plan with no
-weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
+A plan's worth per month for a model class and mode is its weekly $K$ × 4.35 (or, for a plan
+with no weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
 interval as [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)
-defines. The listing groups accounts by plan and shows, per plan and model class: price, monthly
-worth, worth per dollar, basis, interval and observation count. It is served as `GET
-/api/v1/account-limits/plan-worth`, printed by `ah account-limits plan-worth [--json]` and shown
-in the WebUI dashboard's plans view. Publishing it outside the operator's own Agent Harbor is a
-separate decision.
+defines. The listing has one row per account, model class and speed mode the oracle prices: each
+series with a prior (the plan's rows, the classes and modes `[weights]` derives from them) and
+each series of the account's served traffic with usable window observations, whether or not it has
+a prior. It shows, per row: plan, model class, mode, price, monthly worth, worth per dollar,
+basis, interval, observation count, `assumed_tier` and `unrescaled`. A prior is rescaled to the
+account's cache mix with the window meter's weights per token kind, fitted offline from the fleet's
+Prometheus series under every hypothesis of how the provider meters its accounts, and recorded in the
+priors file, by a reviewed change, only under the hypothesis the evidence supports; a `prior` row
+whose prior is not rescaled is
+`unrescaled`. It is served as `GET
+/api/v1/account-limits/plan-worth` and printed by `ah account-limits plan-worth [--json]`
+([CLI/account-limits.md](CLI/account-limits.md#ah-account-limits-plan-worth)). The server
+computes it from its own store and keeps each organization's listing for five minutes; the session
+viewer and the usage summary price subscription requests with it. Plan worth is published outside
+the self-hosted WebUI; the self-hosted WebUI shows no plans view.
 
 #### Accounts with no 5-hour limit (AL48, operator 2026-11-03)
 
@@ -1705,7 +1727,7 @@ as its weekly share allows. The account-limits dashboard only shows this (AL-ARE
 selection behavior. Two selection paths read the account-wide `rolling_5h` window and should
 treat an absent limit correctly:
 
-- the `ai --ah-lite` free-capacity pick (`ah <agent>`'s `auto` account resolution through the
+- the free-capacity pick of a host-home launch (`ah <agent>`'s `auto` account resolution through the
   Multi-Account Selection Policy);
 - the low-5h and round-robin pick of `ah accounts rotate` (`pick_claude_account`).
 

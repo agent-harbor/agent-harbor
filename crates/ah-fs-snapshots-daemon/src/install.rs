@@ -33,10 +33,35 @@
 //! A copied Mach-O keeps its embedded code signature, so the staged daemon
 //! is still the signed build.
 //!
+//! **It installs only what it verified, from where the user cannot change
+//! it** (BPP-M4 (k), specs/Packaging.md § "LaunchDaemon Installation",
+//! "Security Considerations"). `/Applications` is writable by the user, so a
+//! check of the bundle followed by a copy out of it leaves a window in which
+//! code running as that user can swap the file. The installer therefore
+//! copies the daemon, its `cli/lib` closure and the LaunchDaemon plist into a
+//! staging directory that only root can write (mode 0700 while it is being
+//! verified), then verifies *the copy*:
+//!
+//! - the daemon and every dylib pass `codesign --verify --strict`;
+//! - each is signed by the team of the running installer (an installer with
+//!   no team, an ad-hoc build, installs nothing);
+//! - the daemon's CDHash equals the running installer's, which the kernel
+//!   reports for the image it mapped (`csops(2)`): the installer *is* the
+//!   bundle's signed daemon (step 1), so this is "the bundle's signed one"
+//!   without reading anything the user can change after the deploy checked it;
+//! - the plist is byte-for-byte the plist this installer was built with;
+//! - every directory above the staging directory, and `/Library/LaunchDaemons`,
+//!   is owned by root and writable by no one else.
+//!
+//! Only then is the copy renamed into `privileged/versions/<version>` and
+//! installed; on any refusal the staging directory is removed and nothing
+//! else has changed.
+//!
 //! The steps are [`install_with`] over an [`InstallLayout`] (where things
-//! live) and a [`ServiceManager`] (`launchctl` and ownership changes), so
-//! they are tested against a temporary root on any Unix; only
-//! [`LaunchctlServiceManager`] and the entry points touch the real system.
+//! live), a [`ServiceManager`] (`launchctl` and ownership changes) and a
+//! [`CodeVerifier`] (`codesign` and `csops`), so they are tested against a
+//! temporary root on any Unix; only [`LaunchctlServiceManager`],
+//! [`CodesignVerifier`] and the entry points touch the real system.
 //!
 //! Per specs/Logging-Guidelines.md, CLI user interface output (status
 //! commands, installation progress) may use eprintln!.
@@ -86,6 +111,37 @@ const START_WAIT: Duration = Duration::from_secs(30);
 /// How often it asks while it waits.
 const POLL: Duration = Duration::from_millis(500);
 
+/// The LaunchDaemon plist this installer was built with: the file the bundle
+/// ships in `Contents/Resources/daemons/`. The bundle's copy is installed only
+/// when it is byte-for-byte this text, so a plist changed in the
+/// user-writable bundle (an added `EnvironmentVariables`, another program)
+/// never reaches `/Library/LaunchDaemons`. The file is in the Nix source set
+/// for that reason (nix/packages.nix, `rootFiles`).
+pub const DAEMON_PLIST: &str =
+    include_str!("../../../electron-app/build-resources/daemons/com.agentharbor.daemon.plist");
+
+/// Who signed a piece of code, as `codesign -dvvv` (a file) or the kernel (a
+/// running process) reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeIdentity {
+    /// The CDHash, lowercase hex (`codesign`'s `CDHash=`, 20 bytes).
+    pub cdhash: Option<String>,
+    /// The signing team (`TeamIdentifier=`); `None` for ad-hoc code.
+    pub team: Option<String>,
+}
+
+/// The code-signing questions `install` asks. Narrow on purpose: everything
+/// the installer decides from the answers is plain logic in this module.
+pub trait CodeVerifier {
+    /// The running installer's own identity, as the kernel holds it for the
+    /// image it mapped (not the file on disk, which may have changed since).
+    fn running_identity(&mut self) -> Result<CodeIdentity>;
+    /// `codesign --verify --strict <path>`: `Err` names why it was refused.
+    fn verify_strict(&mut self, path: &Path) -> Result<()>;
+    /// `codesign -dvvv <path>`.
+    fn identity(&mut self, path: &Path) -> Result<CodeIdentity>;
+}
+
 /// Where the installer reads and writes. [`InstallLayout::system`] is the
 /// real one; tests root it in a temporary directory.
 #[derive(Debug, Clone)]
@@ -98,6 +154,10 @@ pub struct InstallLayout {
     pub privileged_root: PathBuf,
     /// `/Library/Logs/AgentHarbor`
     pub log_dir: PathBuf,
+    /// The highest directory whose ownership is checked above the privileged
+    /// store and the LaunchDaemons directory: `/` on a Mac, the temporary
+    /// root in tests.
+    pub trust_root: PathBuf,
 }
 
 impl InstallLayout {
@@ -108,7 +168,18 @@ impl InstallLayout {
             launch_daemons_dir: PathBuf::from(LAUNCH_DAEMONS_DIR),
             privileged_root: PathBuf::from(PRIVILEGED_ROOT),
             log_dir: PathBuf::from(LOG_DIR),
+            trust_root: PathBuf::from("/"),
         }
+    }
+
+    /// The plist `install` accepts for this layout: [`DAEMON_PLIST`], with
+    /// its program path moved under the layout's privileged store (the
+    /// identity for [`InstallLayout::system`]).
+    pub fn expected_plist(&self) -> String {
+        DAEMON_PLIST.replace(
+            &*Self::system().current_daemon().to_string_lossy(),
+            &self.current_daemon().to_string_lossy(),
+        )
     }
 
     /// The bundle's `Contents/Resources/cli`, where `install` must run from.
@@ -161,6 +232,10 @@ pub trait ServiceManager {
     fn set_root_owner(&mut self, path: &Path) -> io::Result<()>;
     /// Wait between polls.
     fn sleep(&mut self, duration: Duration);
+    /// The owner every directory the installer trusts must have: root (0).
+    fn root_uid(&self) -> u32 {
+        0
+    }
 }
 
 /// What [`install_with`] did.
@@ -181,6 +256,7 @@ pub fn install_with(
     exe: &Path,
     version: &str,
     svc: &mut dyn ServiceManager,
+    verifier: &mut dyn CodeVerifier,
     progress: &mut dyn FnMut(&str),
 ) -> Result<InstallOutcome> {
     // Step 1: run from the installed bundle, so a copy elsewhere (Downloads,
@@ -201,6 +277,27 @@ pub fn install_with(
     if version.is_empty() || version.contains('/') || version.starts_with('.') {
         bail!("invalid daemon version directory name {version:?}");
     }
+
+    // Who the running installer is, as the kernel mapped it. The deploy (or
+    // the administrator prompt) started this file after checking the bundle;
+    // the copy installed below must be this same code, signed by this team.
+    let own = verifier
+        .running_identity()
+        .context("could not read the running installer's code signature")?;
+    let (Some(own_team), Some(own_cdhash)) = (own.team.clone(), own.cdhash.clone()) else {
+        bail!(
+            "the running installer is not signed by a team (an ad-hoc or unsigned build: \
+             team {:?}, CDHash {:?}); the privileged daemon is installed only from a \
+             Developer ID signed bundle",
+            own.team,
+            own.cdhash
+        );
+    };
+    let expected = Expected {
+        team: own_team,
+        cdhash: own_cdhash,
+        plist: layout.expected_plist(),
+    };
 
     // Step 2: the binary the bundle ships, as a regular file.
     let bundled = layout.bundled_daemon();
@@ -229,9 +326,19 @@ pub fn install_with(
         );
     }
 
-    // Step 3: stage the version, then switch `current` to it.
-    let version_dir = stage_version(layout, &bundled, version, svc)?;
-    progress(&format!("✓ Staged the daemon in {}", version_dir.display()));
+    // Nothing the user can write may sit above what root is about to trust.
+    check_trusted_ancestry(layout, &layout.privileged_root, svc)?;
+    check_trusted_ancestry(layout, &layout.launch_daemons_dir, svc)?;
+
+    // Step 3: stage the version (copy, then verify the copy), then switch
+    // `current` to it.
+    let version_dir = stage_version(layout, &bundled, version, svc, verifier, &expected)?;
+    progress(&format!(
+        "✓ Staged and verified the daemon in {} (team {}, CDHash {})",
+        version_dir.display(),
+        expected.team,
+        expected.cdhash
+    ));
     switch_current(layout, version)?;
     progress(&format!(
         "✓ {} -> versions/{version}",
@@ -245,7 +352,10 @@ pub fn install_with(
     let plist_tmp = layout
         .launch_daemons_dir
         .join(format!(".{DAEMON_PLIST_FILE}.tmp-{}", std::process::id()));
-    fs::write(&plist_tmp, &plist_text)
+    // The verified copy, not the bundle's file, which the user can change.
+    let staged_plist = version_dir.join(DAEMON_PLIST_FILE);
+    let _ = remove_path(&plist_tmp);
+    fs::copy(&staged_plist, &plist_tmp)
         .with_context(|| format!("Failed to write {}", plist_tmp.display()))?;
     fs::set_permissions(&plist_tmp, fs::Permissions::from_mode(0o644))
         .context("Failed to set plist permissions")?;
@@ -321,14 +431,78 @@ fn wait_for(
     }
 }
 
+/// What the staged copy must be: signed by `team`, the daemon with `cdhash`
+/// (both the running installer's), and the plist byte-for-byte `plist`.
+struct Expected {
+    team: String,
+    cdhash: String,
+    plist: String,
+}
+
+/// Every existing directory from `path` up to the layout's trust root must be
+/// a real directory owned by root and writable by no one else: whoever can
+/// write one of them can rename what root trusts below it and put their own
+/// in its place.
+fn check_trusted_ancestry(
+    layout: &InstallLayout,
+    path: &Path,
+    svc: &dyn ServiceManager,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in path.ancestors() {
+        match fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to inspect {}", dir.display()));
+            }
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    bail!(
+                        "{} is not a directory (a symbolic link or a file); the privileged \
+                         daemon is installed only below root-owned directories",
+                        dir.display()
+                    );
+                }
+                if meta.uid() != svc.root_uid() {
+                    bail!(
+                        "{} is not owned by root (uid {}); the privileged daemon is installed \
+                         only below root-owned directories (fix: sudo chown root:wheel \"{}\")",
+                        dir.display(),
+                        meta.uid(),
+                        dir.display()
+                    );
+                }
+                if meta.mode() & 0o022 != 0 {
+                    bail!(
+                        "{} is writable by users other than root (mode {:o}); the privileged \
+                         daemon is installed only below directories only root can write \
+                         (fix: sudo chmod go-w \"{}\")",
+                        dir.display(),
+                        meta.mode() & 0o7777,
+                        dir.display()
+                    );
+                }
+            }
+        }
+        if dir == layout.trust_root {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Copy the bundled daemon (and the bundle's `cli/lib` closure, which its
-/// `@loader_path/lib` references resolve to) into a fresh
-/// `versions/<version>`, replacing an earlier copy of the same version.
+/// `@loader_path/lib` references resolve to) and the bundle's plist into a
+/// staging directory only root can enter, verify the copy there, and only
+/// then rename it to `versions/<version>`, replacing an earlier copy of the
+/// same version. A refused copy is removed and nothing else changes.
 fn stage_version(
     layout: &InstallLayout,
     bundled: &Path,
     version: &str,
     svc: &mut dyn ServiceManager,
+    verifier: &mut dyn CodeVerifier,
+    expected: &Expected,
 ) -> Result<PathBuf> {
     let versions = layout.versions_dir();
     for dir in [&layout.privileged_root, &versions] {
@@ -342,23 +516,38 @@ fn stage_version(
     let pid = std::process::id();
     let staging = versions.join(format!(".{version}.staging-{pid}"));
     remove_path(&staging)?;
-    let bin = staging.join("bin");
-    fs::create_dir_all(&bin).with_context(|| format!("Failed to create {}", bin.display()))?;
-    let staged = bin.join(DAEMON_BINARY);
-    fs::copy(bundled, &staged).with_context(|| {
-        format!(
-            "Failed to copy {} to {}",
-            bundled.display(),
-            staged.display()
-        )
-    })?;
-    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-        .context("Failed to set the staged daemon's permissions")?;
-    let bundle_lib = layout.cli_dir().join("lib");
-    if bundle_lib.is_dir() {
-        copy_tree(&bundle_lib, &bin.join("lib"))?;
+    // 0700 until verified: no one but root can enter it, so the copy cannot
+    // change between its verification and its install.
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(&staging)
+        .with_context(|| format!("Failed to create {}", staging.display()))?;
+    let staged_and_verified = (|| -> Result<()> {
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to set permissions on {}", staging.display()))?;
+        svc.set_root_owner(&staging)
+            .with_context(|| format!("Failed to make {} root-owned", staging.display()))?;
+        let bin = staging.join("bin");
+        fs::create_dir(&bin).with_context(|| format!("Failed to create {}", bin.display()))?;
+        copy_regular_nofollow(bundled, &bin.join(DAEMON_BINARY), 0o755)?;
+        let bundle_lib = layout.cli_dir().join("lib");
+        if fs::symlink_metadata(&bundle_lib).is_ok_and(|m| m.is_dir()) {
+            copy_closure(&bundle_lib, &bin.join("lib"))?;
+        }
+        copy_regular_nofollow(
+            &layout.bundled_plist(),
+            &staging.join(DAEMON_PLIST_FILE),
+            0o644,
+        )?;
+        set_owner_recursive(&staging, svc)?;
+        verify_staged(layout, &staging, verifier, expected)
+    })();
+    if let Err(err) = staged_and_verified {
+        // Best effort: the refusal is the error the caller needs to see.
+        let _ = remove_path(&staging);
+        return Err(err);
     }
-    set_owner_recursive(&staging, svc)?;
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("Failed to set permissions on {}", staging.display()))?;
 
     let target = versions.join(version);
     let previous = versions.join(format!(".{version}.old-{pid}"));
@@ -376,6 +565,155 @@ fn stage_version(
         remove_path(&previous)?;
     }
     Ok(target)
+}
+
+/// Verify the staged copy (see the module documentation): the daemon and
+/// every dylib verify strictly and are signed by the expected team, the
+/// daemon is the running installer's code, the closure's links stay inside
+/// it, and the plist is the one this installer was built with.
+fn verify_staged(
+    layout: &InstallLayout,
+    staging: &Path,
+    verifier: &mut dyn CodeVerifier,
+    expected: &Expected,
+) -> Result<()> {
+    let daemon = staging.join("bin").join(DAEMON_BINARY);
+    let identity = verify_code(verifier, &daemon, &expected.team)?;
+    if identity.cdhash.as_deref() != Some(expected.cdhash.as_str()) {
+        bail!(
+            "{}: CDHash {} is not the running installer's {}: the bundle's daemon changed after \
+             this installer was started from it, so it is not the code that was checked; \
+             nothing was installed",
+            layout.bundled_daemon().display(),
+            identity.cdhash.as_deref().unwrap_or("(none)"),
+            expected.cdhash
+        );
+    }
+    let lib = staging.join("bin/lib");
+    if lib.is_dir() {
+        verify_closure(verifier, &lib, &expected.team)?;
+    }
+    let plist =
+        fs::read(staging.join(DAEMON_PLIST_FILE)).context("Failed to read the staged plist")?;
+    if plist != expected.plist.as_bytes() {
+        bail!(
+            "{} differs from the plist this installer was built with; the bundle was changed \
+             after it was signed (reinstall Agent Harbor); nothing was installed",
+            layout.bundled_plist().display()
+        );
+    }
+    Ok(())
+}
+
+/// `codesign --verify --strict`, then the team.
+fn verify_code(verifier: &mut dyn CodeVerifier, path: &Path, team: &str) -> Result<CodeIdentity> {
+    verifier.verify_strict(path)?;
+    let identity = verifier.identity(path)?;
+    if identity.team.as_deref() != Some(team) {
+        bail!(
+            "{} is signed by team {}, not by the running installer's team {team}; nothing was \
+             installed",
+            path.display(),
+            identity.team.as_deref().unwrap_or("(none: ad hoc or unsigned)")
+        );
+    }
+    Ok(identity)
+}
+
+fn verify_closure(verifier: &mut dyn CodeVerifier, dir: &Path, team: &str) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            verify_closure(verifier, &path, team)?;
+        } else if meta.file_type().is_symlink() {
+            // copy_closure admitted only sibling names; the sibling must be a
+            // staged file, which this loop verifies in its turn.
+            let target = dir.join(fs::read_link(&path)?);
+            if !fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
+                bail!(
+                    "{} does not point at a file of the closure; nothing was installed",
+                    path.display()
+                );
+            }
+        } else {
+            verify_code(verifier, &path, team)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy `from` to a new file `to` with `mode`, refusing anything but a
+/// regular file at `from` at the moment it is opened (`O_NOFOLLOW`, then
+/// `fstat` of the open descriptor), so a file swapped for a link after an
+/// earlier check is not followed as root.
+fn copy_regular_nofollow(from: &Path, to: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut source = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(from)
+        .with_context(|| {
+            format!(
+                "Failed to open {} (it must be a regular file)",
+                from.display()
+            )
+        })?;
+    if !source.metadata()?.is_file() {
+        bail!(
+            "{} is not a regular file; nothing was installed",
+            from.display()
+        );
+    }
+    let mut dest = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(to)
+        .with_context(|| format!("Failed to create {}", to.display()))?;
+    io::copy(&mut source, &mut dest)
+        .with_context(|| format!("Failed to copy {} to {}", from.display(), to.display()))?;
+    fs::set_permissions(to, fs::Permissions::from_mode(mode))
+        .with_context(|| format!("Failed to set permissions on {}", to.display()))?;
+    Ok(())
+}
+
+/// Copy the dylib closure: regular files (keeping their execute bits),
+/// directories, and links whose target is a sibling file name (a dylib's
+/// version links). A link that names a path, absolute or with `..`, would
+/// let the root daemon load a file from outside the verified copy, and is
+/// refused.
+fn copy_closure(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to).with_context(|| format!("Failed to create {}", to.display()))?;
+    fs::set_permissions(to, fs::Permissions::from_mode(0o755))?;
+    for entry in fs::read_dir(from).with_context(|| format!("Failed to read {}", from.display()))? {
+        let entry = entry?;
+        let source = entry.path();
+        let dest = to.join(entry.file_name());
+        let meta = fs::symlink_metadata(&source)?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&source)?;
+            let mut components = target.components();
+            let sibling = matches!(
+                (components.next(), components.next()),
+                (Some(std::path::Component::Normal(_)), None)
+            );
+            if !sibling {
+                bail!(
+                    "{} points at {}, outside the bundle's lib directory; nothing was installed",
+                    source.display(),
+                    target.display()
+                );
+            }
+            std::os::unix::fs::symlink(&target, &dest)
+                .with_context(|| format!("Failed to copy the link {}", source.display()))?;
+        } else if meta.is_dir() {
+            copy_closure(&source, &dest)?;
+        } else {
+            copy_regular_nofollow(&source, &dest, meta.permissions().mode() & 0o755)?;
+        }
+    }
+    Ok(())
 }
 
 /// Point `privileged/current` at `versions/<version>` with one rename.
@@ -422,28 +760,6 @@ fn remove_path(path: &Path) -> Result<()> {
             fs::remove_file(path).with_context(|| format!("Failed to remove {}", path.display()))
         }
     }
-}
-
-/// Copy a directory tree of regular files and symlinks (a dylib closure may
-/// hold version symlinks), keeping modes.
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to).with_context(|| format!("Failed to create {}", to.display()))?;
-    for entry in fs::read_dir(from).with_context(|| format!("Failed to read {}", from.display()))? {
-        let entry = entry?;
-        let source = entry.path();
-        let dest = to.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(&source)?, &dest)
-                .with_context(|| format!("Failed to copy the link {}", source.display()))?;
-        } else if kind.is_dir() {
-            copy_tree(&source, &dest)?;
-        } else {
-            fs::copy(&source, &dest)
-                .with_context(|| format!("Failed to copy {}", source.display()))?;
-        }
-    }
-    Ok(())
 }
 
 fn set_owner_recursive(path: &Path, svc: &mut dyn ServiceManager) -> Result<()> {
@@ -535,6 +851,106 @@ impl ServiceManager for LaunchctlServiceManager {
     }
 }
 
+/// The real [`CodeVerifier`]: `/usr/bin/codesign` for files, and `csops(2)`
+/// for the running installer, which answers from the kernel's record of the
+/// image it mapped (the same source `codesign -dvvv <pid>` reads; a file
+/// changed on disk after `exec` does not change it). See codesign(1) and
+/// <https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/codesign.h>.
+pub struct CodesignVerifier;
+
+/// `CS_OPS_CDHASH` and `CS_OPS_TEAMID` of xnu's `bsd/sys/codesign.h`.
+#[cfg(target_os = "macos")]
+const CS_OPS_CDHASH: u32 = 5;
+#[cfg(target_os = "macos")]
+const CS_OPS_TEAMID: u32 = 14;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// libSystem's code-signing syscall wrapper (xnu `csops`).
+    fn csops(
+        pid: libc::pid_t,
+        ops: u32,
+        useraddr: *mut libc::c_void,
+        usersize: usize,
+    ) -> libc::c_int;
+}
+
+impl CodeVerifier for CodesignVerifier {
+    #[cfg(target_os = "macos")]
+    fn running_identity(&mut self) -> Result<CodeIdentity> {
+        // SAFETY: getpid(2) cannot fail.
+        let pid = unsafe { libc::getpid() };
+        let mut cdhash = [0u8; 20];
+        // SAFETY: the buffer is valid for its length, which is passed.
+        let rc = unsafe { csops(pid, CS_OPS_CDHASH, cdhash.as_mut_ptr().cast(), cdhash.len()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error())
+                .context("csops(CS_OPS_CDHASH) for the running installer failed");
+        }
+        // The team comes as a blob: a big-endian magic and length (8 bytes),
+        // then the NUL-terminated team identifier. ENOENT: no team (ad hoc).
+        let mut blob = [0u8; 8 + 64];
+        // SAFETY: as above.
+        let rc = unsafe { csops(pid, CS_OPS_TEAMID, blob.as_mut_ptr().cast(), blob.len()) };
+        let team = if rc == 0 {
+            let text = &blob[8..];
+            let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
+            Some(String::from_utf8_lossy(&text[..end]).into_owned()).filter(|t| !t.is_empty())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(err).context("csops(CS_OPS_TEAMID) for the running installer failed");
+            }
+            None
+        };
+        Ok(CodeIdentity {
+            cdhash: Some(hex::encode(cdhash)),
+            team,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn running_identity(&mut self) -> Result<CodeIdentity> {
+        bail!("code signatures exist only on macOS")
+    }
+
+    fn verify_strict(&mut self, path: &Path) -> Result<()> {
+        let out = codesign(&["--verify", "--strict"], path)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            bail!(
+                "codesign --verify --strict refused {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+        }
+    }
+
+    fn identity(&mut self, path: &Path) -> Result<CodeIdentity> {
+        let out = codesign(&["-dvvv"], path)?;
+        // codesign -d prints its fields on stderr.
+        let text = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            bail!("codesign -dvvv {} failed: {}", path.display(), text.trim());
+        }
+        Ok(CodeIdentity {
+            cdhash: ah_macos_install_check::parse::codesign_field(&text, "CDHash")
+                .map(|h| h.to_ascii_lowercase()),
+            team: ah_macos_install_check::parse::codesign_team(&text),
+        })
+    }
+}
+
+fn codesign(args: &[&str], path: &Path) -> Result<std::process::Output> {
+    use ah_process_output::ReliableOutput;
+    std::process::Command::new("/usr/bin/codesign")
+        .args(args)
+        .arg(path)
+        .reliable_output()
+        .with_context(|| format!("failed to run codesign on {}", path.display()))
+}
+
 fn launchctl(args: &[&str]) -> io::Result<std::process::Output> {
     use ah_process_output::ReliableOutput;
     std::process::Command::new("/bin/launchctl").args(args).reliable_output()
@@ -554,6 +970,7 @@ pub fn install() -> Result<()> {
         &exe,
         env!("CARGO_PKG_VERSION"),
         &mut LaunchctlServiceManager,
+        &mut CodesignVerifier,
         &mut |line| eprintln!("{line}"),
     )?;
     eprintln!("\nInstallation complete.");
@@ -705,11 +1122,18 @@ mod tests {
     //! Mock justification: [`ServiceManager`] is replaced by a recorder with
     //! a scripted launchd, because the real one is `launchctl` in the system
     //! domain and `chown` to root, which a test must not (and on Linux
-    //! cannot) do. Everything else is real: the bundle, the privileged store
-    //! and the LaunchDaemons directory are real files under a temporary
-    //! root, so the tests check the bytes the installer leaves on disk,
-    //! including that the bundle is untouched. The real launchd run is the
-    //! post-deploy check on a fleet Mac (BPP-M4 (c)).
+    //! cannot) do; its `root_uid` is the test's own uid, because the files
+    //! under the temporary root belong to the test user. [`CodeVerifier`] is
+    //! replaced by a table from file contents to signing identities
+    //! ([`FakeCodesign`]), because `codesign` and `csops(2)` exist only on
+    //! macOS and a test cannot sign code as another team; the table reads the
+    //! real bytes on disk at the moment it is asked, so a test that changes a
+    //! file after the copy sees what the installer would see. Everything else
+    //! is real: the bundle, the privileged store and the LaunchDaemons
+    //! directory are real files under a temporary root, so the tests check the
+    //! bytes the installer leaves on disk, including that the bundle is
+    //! untouched. The real launchd and codesign runs are the macOS-only test
+    //! below and the post-deploy check on a fleet Mac (BPP-M4 (c)).
 
     use super::*;
     use std::collections::BTreeMap;
@@ -755,6 +1179,86 @@ mod tests {
             Ok(())
         }
         fn sleep(&mut self, _: Duration) {}
+        fn root_uid(&self) -> u32 {
+            // SAFETY: getuid(2) has no failure mode and touches no memory.
+            unsafe { libc::getuid() }
+        }
+    }
+
+    const TEAM: &str = "TEAM1ABCDE";
+
+    fn signed(cdhash: &str, team: Option<&str>) -> CodeIdentity {
+        CodeIdentity {
+            cdhash: Some(cdhash.to_string()),
+            team: team.map(str::to_string),
+        }
+    }
+
+    type VerifyHook = Box<dyn FnMut(&Path)>;
+
+    /// `codesign` and the kernel, as a table from a file's bytes to who
+    /// signed them (see the module's mock justification).
+    struct FakeCodesign {
+        running: CodeIdentity,
+        signed: Vec<(Vec<u8>, CodeIdentity)>,
+        /// Paths handed to `verify_strict` or `identity`, in order.
+        asked: Vec<PathBuf>,
+        /// Runs before each `verify_strict`, to change files mid-install.
+        on_verify: Option<VerifyHook>,
+    }
+
+    impl FakeCodesign {
+        /// The shipped bundle: daemon v2 and its dylib, both of [`TEAM`];
+        /// the running installer is that daemon.
+        fn shipped() -> Self {
+            Self {
+                running: signed("c2c2", Some(TEAM)),
+                signed: vec![
+                    (b"signed daemon v2".to_vec(), signed("c2c2", Some(TEAM))),
+                    (b"signed daemon v3".to_vec(), signed("c3c3", Some(TEAM))),
+                    (b"zlib".to_vec(), signed("d1d1", Some(TEAM))),
+                    (
+                        b"old daemon of our team".to_vec(),
+                        signed("c1c1", Some(TEAM)),
+                    ),
+                    (
+                        b"daemon of another team".to_vec(),
+                        signed("c2c2", Some("OTHER9999")),
+                    ),
+                    (
+                        b"dylib of another team".to_vec(),
+                        signed("d9d9", Some("OTHER9999")),
+                    ),
+                ],
+                asked: Vec::new(),
+                on_verify: None,
+            }
+        }
+
+        fn lookup(&self, path: &Path) -> Option<CodeIdentity> {
+            let bytes = fs::read(path).ok()?;
+            self.signed.iter().find(|(b, _)| *b == bytes).map(|(_, id)| id.clone())
+        }
+    }
+
+    impl CodeVerifier for FakeCodesign {
+        fn running_identity(&mut self) -> Result<CodeIdentity> {
+            Ok(self.running.clone())
+        }
+        fn verify_strict(&mut self, path: &Path) -> Result<()> {
+            self.asked.push(path.to_path_buf());
+            if let Some(hook) = self.on_verify.as_mut() {
+                hook(path);
+            }
+            match self.lookup(path) {
+                Some(_) => Ok(()),
+                None => bail!("{}: code object is not signed at all", path.display()),
+            }
+        }
+        fn identity(&mut self, path: &Path) -> Result<CodeIdentity> {
+            self.asked.push(path.to_path_buf());
+            Ok(self.lookup(path).unwrap_or_default())
+        }
     }
 
     struct Fixture {
@@ -774,6 +1278,7 @@ mod tests {
                 .path()
                 .join("Library/Application Support/Agent Harbor/privileged"),
             log_dir: root.path().join("Library/Logs/AgentHarbor"),
+            trust_root: root.path().to_path_buf(),
         };
         fs::create_dir_all(layout.cli_dir()).unwrap();
         fs::write(layout.bundled_daemon(), b"signed daemon v2").unwrap();
@@ -785,22 +1290,11 @@ mod tests {
                 .unwrap();
         }
         fs::create_dir_all(layout.bundled_plist().parent().unwrap()).unwrap();
-        fs::write(layout.bundled_plist(), real_plist_for(&layout)).unwrap();
+        fs::write(layout.bundled_plist(), layout.expected_plist()).unwrap();
         Fixture {
             _root: root,
             layout,
         }
-    }
-
-    /// The real bundled plist with its program path moved under the test root.
-    fn real_plist_for(layout: &InstallLayout) -> String {
-        let real = fs::read_to_string(real_plist_path()).unwrap();
-        let system = InstallLayout::system().current_daemon();
-        assert!(real.contains(&*system.to_string_lossy()));
-        real.replace(
-            &*system.to_string_lossy(),
-            &layout.current_daemon().to_string_lossy(),
-        )
     }
 
     fn real_plist_path() -> PathBuf {
@@ -838,8 +1332,31 @@ mod tests {
     }
 
     fn run(f: &Fixture, svc: &mut FakeLaunchd) -> Result<InstallOutcome> {
+        run_verified(f, svc, &mut FakeCodesign::shipped())
+    }
+
+    fn run_verified(
+        f: &Fixture,
+        svc: &mut FakeLaunchd,
+        codesign: &mut FakeCodesign,
+    ) -> Result<InstallOutcome> {
         let exe = f.layout.bundled_daemon();
-        install_with(&f.layout, &exe, "0.7.0", svc, &mut |_| {})
+        install_with(&f.layout, &exe, "0.7.0", svc, codesign, &mut |_| {})
+    }
+
+    /// Nothing outside the bundle changed: no staged version (and no staging
+    /// directory left behind), no `current`, no installed plist, no launchctl.
+    fn assert_nothing_installed(f: &Fixture, svc: &FakeLaunchd) {
+        assert!(!f.layout.current_link().exists(), "current was switched");
+        assert!(
+            !f.layout.installed_plist().exists(),
+            "the plist was installed"
+        );
+        assert!(svc.calls.is_empty(), "launchctl ran: {:?}", svc.calls);
+        let left: Vec<_> = fs::read_dir(f.layout.versions_dir())
+            .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "left in versions/: {left:?}");
     }
 
     #[test]
@@ -850,6 +1367,8 @@ mod tests {
             Some(InstallLayout::system().current_daemon()),
             "the LaunchDaemon must run privileged/current, which install stages"
         );
+        // The installer accepts exactly the file the bundles ship.
+        assert_eq!(InstallLayout::system().expected_plist(), text);
     }
 
     #[test]
@@ -938,8 +1457,10 @@ mod tests {
         fs::write(f.layout.bundled_daemon(), b"signed daemon v3").unwrap();
         svc.calls.clear();
         svc.unload_delay = 2;
+        let mut v3 = FakeCodesign::shipped();
+        v3.running = signed("c3c3", Some(TEAM));
 
-        let outcome = run(&f, &mut svc).expect("reinstall succeeds");
+        let outcome = run_verified(&f, &mut svc, &mut v3).expect("reinstall succeeds");
 
         assert!(outcome.restarted);
         let order: Vec<&str> = svc
@@ -971,6 +1492,7 @@ mod tests {
             &f.layout.bundled_daemon(),
             "0.6.17",
             &mut svc,
+            &mut FakeCodesign::shipped(),
             &mut |_| {},
         )
         .unwrap();
@@ -990,6 +1512,7 @@ mod tests {
             Path::new("/Users/someone/Downloads/ah-fs-snapshots-daemon"),
             "0.7.0",
             &mut FakeLaunchd::default(),
+            &mut FakeCodesign::shipped(),
             &mut |_| {},
         )
         .unwrap_err();
@@ -1045,5 +1568,253 @@ mod tests {
         let text = "<dict><key>ProgramArguments</key>\n\t<array>\n\t\t<string>/a/b &amp; c</string>\n\t\t<string>start</string></array></dict>";
         assert_eq!(plist_program(text).as_deref(), Some("/a/b & c"));
         assert_eq!(plist_program("<dict></dict>"), None);
+    }
+
+    // BPP-M4 (k): the installer runs only code it verified, from a source
+    // the user cannot change. Each of these failed before the installer
+    // verified its staged copy: it copied whatever the bundle held at copy
+    // time and installed it.
+
+    #[test]
+    fn a_daemon_swapped_in_the_bundle_after_the_deploys_check_is_refused() {
+        // The deploy verified the bundle and started this installer from it
+        // (its running identity is daemon v2); before the copy, code running
+        // as the user replaces the bundle's daemon with an older build of the
+        // same team. The copy's CDHash is not the running installer's.
+        let f = fixture(true);
+        fs::write(f.layout.bundled_daemon(), b"old daemon of our team").unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CDHash"), "{msg}");
+        assert!(msg.contains("c1c1") && msg.contains("c2c2"), "{msg}");
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn an_unsigned_daemon_swapped_into_the_bundle_is_refused() {
+        let f = fixture(false);
+        fs::write(f.layout.bundled_daemon(), b"#!/bin/sh\nid > /tmp/pwned\n").unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        assert!(format!("{err:#}").contains("not signed"), "{err:#}");
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn a_daemon_signed_by_another_team_is_refused() {
+        let f = fixture(false);
+        fs::write(f.layout.bundled_daemon(), b"daemon of another team").unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("OTHER9999") && msg.contains(TEAM), "{msg}");
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn a_dylib_signed_by_another_team_is_refused() {
+        // The root daemon loads cli/lib through @loader_path: a dylib the user
+        // swapped in would run as root.
+        let f = fixture(true);
+        fs::write(
+            f.layout.cli_dir().join("lib/libz.1.dylib"),
+            b"dylib of another team",
+        )
+        .unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("libz.1.dylib") && msg.contains("OTHER9999"),
+            "{msg}"
+        );
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn a_dylib_link_that_leaves_the_closure_is_refused() {
+        let f = fixture(true);
+        std::os::unix::fs::symlink(
+            "/Users/someone/evil.dylib",
+            f.layout.cli_dir().join("lib/libevil.dylib"),
+        )
+        .unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        assert!(format!("{err:#}").contains("libevil.dylib"), "{err:#}");
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn an_ad_hoc_installer_installs_nothing() {
+        // With no team there is nothing to hold the copy to but its CDHash,
+        // and the dylibs would have no anchor at all.
+        let f = fixture(false);
+        let mut codesign = FakeCodesign::shipped();
+        codesign.running = signed("c2c2", None);
+        let mut svc = FakeLaunchd::default();
+        let err = run_verified(&f, &mut svc, &mut codesign).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not signed by a team"),
+            "{err:#}"
+        );
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn a_user_writable_source_is_installed_only_through_the_verified_copy() {
+        // /Applications is writable by the user. Whatever happens to the
+        // bundle once the copy exists does not reach what is installed, and
+        // every file verified is the root-owned copy, verified while only
+        // root can enter its directory.
+        let f = fixture(true);
+        fs::set_permissions(&f.layout.app_bundle, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(f.layout.cli_dir(), fs::Permissions::from_mode(0o777)).unwrap();
+        let bundled = f.layout.bundled_daemon();
+        let versions = f.layout.versions_dir();
+        let mut codesign = FakeCodesign::shipped();
+        codesign.on_verify = Some(Box::new(move |path: &Path| {
+            let staging = path
+                .ancestors()
+                .find(|a| a.parent() == Some(versions.as_path()))
+                .expect("verified a file outside versions/");
+            assert_eq!(
+                fs::metadata(staging).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "the copy is verified while only root can enter its directory"
+            );
+            fs::write(&bundled, b"old daemon of our team").unwrap();
+        }));
+        let mut svc = FakeLaunchd::default();
+
+        run_verified(&f, &mut svc, &mut codesign).expect("the verified copy installs");
+
+        assert!(!codesign.asked.is_empty(), "the copy was verified");
+        for path in &codesign.asked {
+            assert!(
+                path.starts_with(&f.layout.privileged_root),
+                "verified {} instead of the staged copy",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::read(f.layout.current_daemon()).unwrap(),
+            b"signed daemon v2"
+        );
+        assert_eq!(
+            fs::metadata(f.layout.versions_dir().join("0.7.0"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(f.layout.installed_plist()).unwrap(),
+            f.layout.expected_plist()
+        );
+    }
+
+    #[test]
+    fn a_plist_changed_in_the_bundle_is_refused() {
+        // The program path is still the staged daemon, so only a comparison
+        // with the plist the installer was built with catches it.
+        let f = fixture(false);
+        let tampered = fs::read_to_string(f.layout.bundled_plist()).unwrap().replace(
+            "\t<key>RunAtLoad</key>",
+            "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>DYLD_INSERT_LIBRARIES</key>\n\t\t<string>/Users/someone/evil.dylib</string>\n\t</dict>\n\t<key>RunAtLoad</key>",
+        );
+        fs::write(f.layout.bundled_plist(), tampered).unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("differs from the plist"),
+            "{err:#}"
+        );
+        assert_nothing_installed(&f, &svc);
+    }
+
+    #[test]
+    fn a_privileged_store_under_a_directory_others_can_write_is_refused() {
+        // Whoever can write a directory above the store can rename the store
+        // away and put their own in its place.
+        let f = fixture(false);
+        let parent = f.layout.privileged_root.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut svc = FakeLaunchd::default();
+        let err = run(&f, &mut svc).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&*parent.to_string_lossy()) && msg.contains("writable"),
+            "{msg}"
+        );
+        assert!(!f.layout.privileged_root.exists());
+        assert!(svc.calls.is_empty());
+    }
+
+    #[test]
+    fn a_privileged_store_whose_parent_root_does_not_own_is_refused() {
+        let f = fixture(false);
+        let parent = f.layout.privileged_root.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        struct NotRootOwned(FakeLaunchd);
+        impl ServiceManager for NotRootOwned {
+            fn is_loaded(&mut self, l: &str) -> io::Result<bool> {
+                self.0.is_loaded(l)
+            }
+            fn is_running(&mut self, l: &str) -> io::Result<bool> {
+                self.0.is_running(l)
+            }
+            fn bootout(&mut self, l: &str) -> io::Result<()> {
+                self.0.bootout(l)
+            }
+            fn bootstrap(&mut self, p: &Path) -> io::Result<()> {
+                self.0.bootstrap(p)
+            }
+            fn set_root_owner(&mut self, p: &Path) -> io::Result<()> {
+                self.0.set_root_owner(p)
+            }
+            fn sleep(&mut self, d: Duration) {
+                self.0.sleep(d)
+            }
+            // Every file under the temporary root belongs to the test user,
+            // which is now not the trusted owner.
+            fn root_uid(&self) -> u32 {
+                self.0.root_uid().wrapping_add(1)
+            }
+        }
+        let mut svc = NotRootOwned(FakeLaunchd::default());
+        let err = install_with(
+            &f.layout,
+            &f.layout.bundled_daemon(),
+            "0.7.0",
+            &mut svc,
+            &mut FakeCodesign::shipped(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("not owned by root"), "{err:#}");
+        assert!(!f.layout.privileged_root.exists());
+    }
+
+    /// The real `codesign` and kernel agree on this test binary (a cargo
+    /// build is linker-signed ad hoc on Apple silicon): its running CDHash is
+    /// its file's, and it has no team. Runs only on macOS.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codesign_verifier_reads_the_running_and_the_file_identity_alike() {
+        let exe = std::env::current_exe().unwrap();
+        let mut verifier = CodesignVerifier;
+        let running = verifier.running_identity().expect("csops answers for this process");
+        let file = verifier.identity(&exe).expect("codesign -dvvv reads the test binary");
+        assert!(running.cdhash.is_some(), "{running:?}");
+        assert_eq!(running.cdhash, file.cdhash);
+        assert_eq!(running.team, file.team);
+        verifier.verify_strict(&exe).expect("the linker signature verifies");
+        let not_code = tempfile::NamedTempFile::new().unwrap();
+        fs::write(not_code.path(), b"not code").unwrap();
+        assert!(verifier.verify_strict(not_code.path()).is_err());
     }
 }

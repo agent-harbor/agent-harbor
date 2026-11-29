@@ -1,0 +1,101 @@
+#+TITLE: Agent sessions' Git setup does nothing to keep patch ids stable, so the VCS activity metrics count a rewritten change twice
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: specs/VCS-Activity-Metrics.md Q9 (decided 2026-11-26 by the operator: a follow-up for the owner of the agents' Git configuration)
+  :area: the Git setup Agent Harbor gives an agent session (specs/Credentials-Management.md § "Git Identity In An AH-Managed Home")
+  :END:
+
+* Observed
+
+  The VCS activity metrics count each change once. Commits with equal Git
+  patch ids are one change, and commits without a patch id are then folded
+  by the badges' message digest (=specs/VCS-Activity-Metrics.md= §
+  "Deduplication (reusing the badges machinery)", which reuses
+  =specs/Public-Telemetry-Badges.md= §2).
+
+  A patch id survives only a rebase or cherry-pick that replays the same
+  diff. Agent sessions are free to rewrite commits so that their diff
+  changes. The main case is squashing a reviewed branch: the squashed commit
+  has a new patch id and usually a new message. The metrics then count it
+  as a new change next to the commits it replaced, wherever both stay
+  reachable (a fork, an unpruned branch, or a mirror that fetched the
+  branch before the squash).
+
+  Nothing in the Git setup Agent Harbor gives an agent session addresses
+  this. The setup that exists covers only identity:
+  =specs/Credentials-Management.md= § "Git Identity In An AH-Managed Home"
+  records that the local isolated-home path supplies no identity at all,
+  and that the in-VM path seeds =Agent Harbor Agent <agent@agent-harbor.local>=.
+  No spec states:
+  - whether an agent may squash or otherwise rewrite commits it has already
+    pushed;
+  - a fixed =diff.algorithm=;
+  - a commit-message trailer that survives rebases, such as =Change-Id:=,
+    which the message digest keeps.
+
+  =specs/VCS-Activity-Metrics.md= Q9 asked exactly this. The operator
+  decided on 2026-11-26 that the question is a follow-up for the owner of
+  the agents' Git configuration, and that the metrics spec changes no agent
+  setup. This issue is that follow-up.
+
+* Expected
+
+  =specs/VCS-Activity-Metrics.md= § "Deduplication": /"Agent sessions should
+  therefore not rewrite commits in ways that change their patch (squashing
+  after review is the main case) unless the workflow wants the squash
+  counted as the change. Commit-message conventions also matter, because the
+  message digest is the fallback. What Agent Harbor configures in an agent's
+  Git setup for this is a follow-up for the owner of the agents' Git
+  configuration (Q9, decided 2026-11-26)."/
+
+  The spec that owns an agent session's Git setup should therefore say what
+  Agent Harbor configures or advises for rewriting and commit messages, so
+  that the same change reaches the metrics with one patch id or one message
+  digest. Today that spec is =specs/Credentials-Management.md= § "Git
+  Identity In An AH-Managed Home", or whichever launch spec takes over the
+  agents' Git configuration.
+
+* Evidence
+
+  - =specs/VCS-Activity-Metrics.md= Q9, with its 2026-11-26 decision, and §
+    "Deduplication".
+  - =crates/ah-vcs-activity= (VAM-M1): the patch-id groups and the
+    message-digest fold over =MIRROR_PATCH_LOG_OPTIONS=, shared with the
+    badge detector. A rewritten diff falls into neither group by design.
+  - =specs/Credentials-Management.md= § "Git Identity In An AH-Managed
+    Home": its status note says the local path's agent Git identity is
+    unspecified and unimplemented, and the section names no rewriting or
+    message convention.
+
+* Suggested direction
+
+  The answer is the owner's to choose and needs operator approval. The
+  options Q9 lists are:
+  1. Guidance, or a hook, against squash-rewriting commits that are already
+     pushed. A workflow that wants the squash counted as the change opts in.
+  2. A fixed =diff.algorithm=, so that the same edit yields the same patch on
+     every machine.
+  3. A commit-message trailer that survives rebases (=Change-Id:=), which
+     the message digest already keeps.
+
+  The identity decision pending in the same section also affects these
+  metrics. Commits authored as =agent@agent-harbor.local= resolve to no
+  person unless the author registry names that address
+  (=specs/VCS-Activity-Metrics.md= § "The registry"). The owner may want to
+  settle both together.
+
+* Related
+
+  - =specs/VCS-Activity-Metrics.md= Q9 and § "Deduplication".
+  - =specs/Public-Telemetry-Badges.md= §2 (the shared patch-id and
+    message-digest rules).
+  - =specs/Credentials-Management.md= § "Git Identity In An AH-Managed Home".
+
+* Confirmation
+
+  The owning spec states what an agent session's Git setup does about
+  rewriting and commit messages. Once it does, a VAM test can show that a
+  change made under that setup is counted once.

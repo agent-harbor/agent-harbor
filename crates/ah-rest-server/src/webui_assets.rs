@@ -70,6 +70,14 @@ const WEBUI_CONTENT_SECURITY_POLICY: &str = concat!(
     "frame-ancestors 'none'"
 );
 
+/// The installable app's web manifest (specs/Phone-PWA.md § The Manifest;
+/// <https://www.w3.org/TR/appmanifest/>).
+pub const PWA_MANIFEST_PATH: &str = "manifest.webmanifest";
+
+/// The app's service worker (specs/Phone-PWA.md § The Service Worker). It
+/// lives at the origin's root so its default scope is the whole app.
+pub const SERVICE_WORKER_PATH: &str = "sw.js";
+
 /// Embedded webui static assets.
 ///
 /// The `folder` path is relative to the `ah-rest-server` crate root
@@ -187,7 +195,12 @@ fn is_static_asset_request(path: &str) -> bool {
         || path.starts_with("_build/")
         || matches!(
             path,
-            "manifest.js" | "manifest.json" | "site.webmanifest" | "favicon.ico"
+            "manifest.js"
+                | "manifest.json"
+                | "site.webmanifest"
+                | "favicon.ico"
+                | PWA_MANIFEST_PATH
+                | SERVICE_WORKER_PATH
         )
 }
 
@@ -225,16 +238,28 @@ fn embedded_file_response(path: &str, file: &rust_embed::EmbeddedFile) -> Respon
 }
 
 fn file_response(path: &str, data: impl Into<Body>) -> Response<Body> {
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    webui_security_headers(Response::builder())
+    let content_type = if path == PWA_MANIFEST_PATH {
+        // The media type the manifest spec registers, stated explicitly
+        // rather than left to `mime_guess`'s table.
+        HeaderValue::from_static("application/manifest+json")
+    } else {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        HeaderValue::from_str(mime.as_ref())
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+    };
+    let mut builder = webui_security_headers(Response::builder())
         .status(StatusCode::OK)
-        .header(
-            header::CONTENT_TYPE,
-            HeaderValue::from_str(mime.as_ref())
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-        )
-        .body(data.into())
-        .expect("valid response")
+        .header(header::CONTENT_TYPE, content_type);
+    if path == SERVICE_WORKER_PATH {
+        // The browser checks the worker for updates on navigation; no-cache
+        // makes every check revalidate, so a new bundle's worker is found at
+        // once (<https://www.w3.org/TR/service-workers/#update-algorithm>).
+        // Service-Worker-Allowed states the scope the worker may claim.
+        builder = builder
+            .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+            .header("service-worker-allowed", HeaderValue::from_static("/"));
+    }
+    builder.body(data.into()).expect("valid response")
 }
 
 /// Handler returned when no webui assets are available at all.
@@ -301,7 +326,10 @@ fn webui_security_headers(builder: axum::http::response::Builder) -> axum::http:
         .header("referrer-policy", HeaderValue::from_static("same-origin"))
         .header(
             "permissions-policy",
-            HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+            // specs/Phone-PWA.md § Security: the hub's own pages may use the
+            // microphone (voice input, calls, rough notes); frames from other
+            // origins may not, and the camera and geolocation stay off.
+            HeaderValue::from_static("camera=(), microphone=(self), geolocation=()"),
         )
 }
 
@@ -404,6 +432,15 @@ mod tests {
         assert_eq!(
             response.headers().get("referrer-policy"),
             Some(&HeaderValue::from_static("same-origin"))
+        );
+        // specs/Phone-PWA.md § Security: the hub's own pages may ask for the
+        // microphone (voice input, calls, rough notes); embedded frames,
+        // the camera and geolocation stay off.
+        assert_eq!(
+            response.headers().get("permissions-policy"),
+            Some(&HeaderValue::from_static(
+                "camera=(), microphone=(self), geolocation=()"
+            ))
         );
     }
 
@@ -661,6 +698,114 @@ mod tests {
         log.record(&format!("status: {}", response.status()));
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_webui_security_headers(&response);
+
+        std::env::remove_var(AH_WEBUI_DIR_ENV);
+    }
+
+    /// specs/Phone-PWA.md § The Manifest and § The Service Worker: the web
+    /// app manifest is served as `application/manifest+json`, and the
+    /// service worker is revalidated on every update check
+    /// (`Cache-Control: no-cache`) and may control the whole origin
+    /// (`Service-Worker-Allowed: /`).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_pwa_manifest_and_service_worker_headers() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("pwa_manifest_and_service_worker_headers");
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(tmp.path().join("index.html"), "<html>spa</html>")
+            .expect("write index.html");
+        std::fs::write(
+            tmp.path().join("manifest.webmanifest"),
+            r#"{"name":"Agent Harbor","start_url":"/"}"#,
+        )
+        .expect("write manifest");
+        std::fs::write(
+            tmp.path().join("sw.js"),
+            "self.addEventListener('push', () => {});\n",
+        )
+        .expect("write sw.js");
+        std::env::set_var(AH_WEBUI_DIR_ENV, tmp.path().to_str().unwrap());
+
+        let router = webui_router();
+
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri("/manifest.webmanifest").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        log.record(&format!("manifest headers: {:?}", response.headers()));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_webui_security_headers(&response);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/manifest+json"))
+        );
+
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri("/sw.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        log.record(&format!("sw headers: {:?}", response.headers()));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_webui_security_headers(&response);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.contains("javascript"),
+            "a service worker must be served as JavaScript, got {content_type}"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-cache"))
+        );
+        assert_eq!(
+            response.headers().get("service-worker-allowed"),
+            Some(&HeaderValue::from_static("/"))
+        );
+
+        std::env::remove_var(AH_WEBUI_DIR_ENV);
+    }
+
+    /// A missing `/sw.js` or `/manifest.webmanifest` is a 404, never the
+    /// SPA's `index.html`: a browser registering the worker or parsing the
+    /// manifest would otherwise receive an HTML document.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_missing_pwa_files_are_404_not_index() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = ENV_LOCK.lock().await;
+        let mut log = TestLog::new("missing_pwa_files_are_404");
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        std::fs::write(tmp.path().join("index.html"), "<html>spa</html>")
+            .expect("write index.html");
+        std::env::set_var(AH_WEBUI_DIR_ENV, tmp.path().to_str().unwrap());
+
+        let router = webui_router();
+        for path in ["/sw.js", "/manifest.webmanifest"] {
+            let response = router
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            log.record(&format!("{path}: {}", response.status()));
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_webui_security_headers(&response);
+        }
+        // The positive control: an unknown client route still gets the SPA.
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri("/notes/new").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
 
         std::env::remove_var(AH_WEBUI_DIR_ENV);
     }
