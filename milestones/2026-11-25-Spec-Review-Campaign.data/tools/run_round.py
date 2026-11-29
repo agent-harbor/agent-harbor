@@ -109,9 +109,9 @@ class Round:
     profiles: list[str]
     clusters: list[str]
     approved: Path
-    timeout: int = 5400
+    timeout: int = 3600
     incognito: bool = True
-    max_attempts: int = 2
+    max_attempts: int = 3          # the first try and up to two retries
     grace: int = 300                # wall-clock seconds beyond --timeout before ah is killed
     workers_per_profile: int = 1    # concurrent reviews per browser profile (operator: fine)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", action="append", required=True, help="repeat: one worker each")
     ap.add_argument("--approved", type=Path, required=True)
     ap.add_argument("--cluster", action="append", help="default: every cluster in bundles/")
-    ap.add_argument("--timeout", type=int, default=5400)
+    ap.add_argument("--timeout", type=int, default=3600)
     ap.add_argument("--workers-per-profile", type=int, default=1,
                     help="concurrent reviews per browser profile (default 1)")
     ap.add_argument("--no-incognito", action="store_true")
