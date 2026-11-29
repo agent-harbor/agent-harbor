@@ -1196,34 +1196,64 @@
     - test_name: delivery to a viewer
       file: daemon and =ah-tui= tests with two real viewers of different sessions
       description: A popup intent for one session opens that popup in the viewer of that session only; an account switch opens Switch Account's confirmation with =to= preselected; a viewer that exited is not delivered to.
-      status: pending
+      status: partial (2026-11-29): the daemon, lease and registry tests are on agents; the two-viewer test with the other viewer's screen asserted unchanged is not written.
       vacuity_guard: The other viewer's screen is asserted unchanged.
       negative_control: A registration naming another uid is refused.
     - test_name: the fallback and the confirmations
       file: Electron and WebUI tests
       description: With no viewer, the app opens the task page at the panel; a link with =session-popup = "ask"= asks first and delivers nothing on cancel or timeout.
-      status: pending
+      status: partial (2026-11-29): the Electron route, policy and timing tests are on agents; the task page's ?panel= parameter is not on agents (m9e-webui 27f64f06fa, unverified), so the no-viewer fallback has no page to open; the WebUI test is not written.
       vacuity_guard: The confirmed link opens the panel.
       negative_control: A cancelled confirmation leaves the screen unchanged.
     - test_name: end to end from =os=
       file: tests for =ah-url-handler= and =ah open= against a running dashboard
       description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
-      status: pending
+      status: pending (2026-11-29): the real URL handler test is not written.
       vacuity_guard: The confirm path is also exercised and changes what the link names.
       negative_control: Cancel and timeout leave the session's account and the UI unchanged.
     - test_name: end to end from an Extension
       file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
       description: (Moved from M9c, 2026-11-26, and from M9d to M9e by the manager, 2026-11-27: opening the popup needs M9e's delivery to the session viewer.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
-      status: pending
+      status: moved to M9h (2026-11-29, operator decision): the fixture Extension's popup is M9h's end-to-end test.
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
 
     - test_name: end to end from an Extension (M9d's verification, moved here)
       file: an =ah-tui= test with the real plugin host and server, and a fixture Extension
       description: A granted Extension's widget click opens the cost popup of the session's viewer, and a refused intent changes nothing. Written once M9d and M9f have landed, with no stub and no skip.
-      status: waiting on M9d (its deliverables 1 and 5, and M9f part A, the install record it links through)
+      status: moved to M9h (2026-11-29): this is M9h's end-to-end test of M9d.
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
+
+** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M9d, M9e, M9f
+   :executor: status-bar-q2 (ah-status-row)
+   :END:
+
+   Split out of M9e by the operator's decision of 2026-11-29: a granted intent from an Extension reaches the viewer on the real path, and M9d's end-to-end popup test runs against it.
+
+   Governing text: Intents.md § Where the layer runs ("Dispatch", authoritative 2026-11-29); Plugin-Framework.md § Per-viewer slot content (protocol 1.4); Handling-AH-URL-Scheme.md § Intent delivery to session viewers.
+
+*** Deliverables
+    - [ ] 1. The viewed path. The core sends a decided intent for scope =viewed= back to the requesting viewer over its per-viewer plugin-frame stream, which the viewer already reads. The TUI takes it and applies it the way M9e's viewer intent does: the cost, context or account popup, or Switch Account's confirmation with =to= preselected. No new connection.
+    - [ ] 2. The any path. A decided intent for scope =any= (another session of the tenant) goes from the server to the user's daemon, which delivers it to that session's live viewer (=delivered=) or answers =no-viewer= so the app opens the task page at its panel. The spec does not yet say how the server reaches the daemon: that channel is specified first, in Intents.md, before it is built.
+    - [ ] 3. The core's answer. Until deliverables 1 and 2 land, a granted popup stays =unavailable= with the reason stated in Intents.md; after them, a granted popup in a live viewer is =run= and delivered, and a refused one changes nothing.
+
+*** Verification
+    - test_name: end to end from an Extension (M9d's verification, moved from M9e)
+      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension installed through the one install path (M9f)
+      description: A fixture Extension granted =intent.session.open-popup= for =viewed= has its widget click run the cost popup in the viewer that shows the session, through the real grant, delivery and viewer, with no stub and no skip. A refused intent changes nothing, and revoking the grant makes the next click refused.
+      status: pending
+      vacuity_guard: The granted click asserts the popup that opened.
+      negative_control: Revoking the grant makes the next click refused.
+    - test_name: the any path to a viewer
+      file: =crates/ah-rest-server= and =crates/ah-cli= tests with the real daemon and a real session viewer
+      description: A granted intent for another session is delivered to that session's viewer only; with no live viewer the answer is =no-viewer= and the task page opens at its panel.
+      status: pending
+      vacuity_guard: The other session's viewer is asserted unchanged.
+      negative_control: A grant for a session the plugin's viewer does not show is refused.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:
