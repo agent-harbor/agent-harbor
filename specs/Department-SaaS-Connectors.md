@@ -3487,15 +3487,22 @@ The agent can neither choose nor dodge the selection:
    connector acts on that object and nothing else, and checks the argument
    against it before it sends anything. The Google Docs suggestion and reply
    tools take `folder_ids` beside `document_id`: the document's ancestor
-   folders, its parent first and then each folder's parent, up to a folder
-   that has no parent. Drive gives an item at most one parent
+   folders, its parent first and then each folder's parent, up to and
+   including the root folder of its My Drive or shared drive. Drive gives an
+   item at most one parent
    ([Drive single-parent model](https://developers.google.com/drive/api/guides/ref-single-parent)),
    so the ancestors form one list. The condition on `$.folder_ids` matches
    when any ancestor is in `legal_folder_ids`, so a document in a subfolder
    of a legal folder is a legal document (operator, 2026-11-27 (relayed by
    fm-mgr), open question 6: an ancestor walk). When the call runs, the
    connector lists the ancestors itself and refuses the call unless they
-   equal `folder_ids`, in order.
+   equal `folder_ids`, in order, and the last is a root: a chain that stops
+   at a folder whose parent the credential cannot see is refused, never
+   taken as complete (§ Legal and knowledge connector handlers,
+   `gdocs.comments.reply`, step 3). _(Amended 2026-11-29, agent-proposed,
+   `approval: pending`: the chain ends at a root, as the handler text
+   requires; the approved wording ended it at "a folder that has no
+   parent", which a hidden parent also produces.)_
 
    **When the walk cannot complete.** The list has at most 100 folders, the
    nesting limit of a shared drive
@@ -4290,9 +4297,9 @@ only a drafting bundle cannot approve `wordpress.posts.publish`.
   `gdocs.suggestions.create` only once its request is settled (next item).
   `gdocs.suggestions.create` and `gdocs.comments.reply` (`docs.suggest`,
   escalated to `docs.suggest.legal` on `$.folder_ids` in `legal_folder_ids`)
-  take `folder_ids`, the document's ancestor folders, and the connector walks
-  the ancestors and refuses a call whose list differs (open question 6, § The
-  manifest rule).
+  take `folder_ids`, the document's ancestor folders up to its drive's root,
+  and the connector walks the ancestors and refuses a call whose list
+  differs or does not end at a root (open question 6, § The manifest rule).
 - The three legal connectors gain a write-gated mode. A credentialed
   write-gated connector launches only where its credential is brokered
   (decision C as M7d left it). `gdocs.suggestions.create` still has no request
