@@ -1,0 +1,580 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! How each engine is started (Inference-Node.md IN-AREQ1, § Components).
+//!
+//! An engine's launch is a pure function of its configuration, its model's
+//! catalog entry and the model's directory, so it is tested without starting
+//! anything, and the NixOS module and the supervisor start exactly the same
+//! command (`ah-inference-node engine-command <name>` prints it).
+//!
+//! - `llama-cpp` runs `llama-server` with the flags the fleet's
+//!   `mcl.llm-serve` used on gpu-server-001 (metacraft-labs/infra
+//!   `scripts/llm-serve.sh` at `live` 6e60537c0, lines 400-416), so the
+//!   IN7 cut-over changes the serving process, not its behaviour
+//!   (<https://github.com/ggml-org/llama.cpp/tree/master/tools/server>).
+//! - `voice-talker` runs Agent Harbor's talker server with the MiniCPM-o
+//!   backend on the model's local directory (`server.py --backend minicpm
+//!   --model <dir>`), which skips its Hugging Face download; the talker still
+//!   checks the model's source digest itself.
+//! - `speaches` (faster-whisper) finds models only through a Hugging Face
+//!   cache tree (`models--<org>--<name>/{refs/main,snapshots/<rev>/…}`; its
+//!   `hf_utils.py` at v0.9.0-rc.3), so the launch plan links such a tree,
+//!   inside the model's directory, to the verified files, and runs it with
+//!   `HF_HUB_OFFLINE=1`. A model is loaded by `POST /api/ps/<repo>` once the
+//!   server answers, the warm-up step
+//!   (<https://github.com/speaches-ai/speaches/tree/v0.9.0-rc.3>).
+//! - `kokoro` runs Kokoro-FastAPI's app with uvicorn directly (skipping its
+//!   image's download script), with `MODEL_DIR` holding a `v1_0` link to the
+//!   model's directory and `VOICES_DIR` its `voices/`
+//!   (<https://github.com/remsky/Kokoro-FastAPI/tree/v0.9.0>,
+//!   `api/src/core/config.py`).
+//!
+//! Every engine's plan is pure: the links it needs and its warm-up request
+//! are data, and the supervisor carries them out.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::catalog::{Capability, ModelEntry};
+use crate::config::EngineConfig;
+
+/// The command that starts one engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Launch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// The engine's own health endpoint, polled by the node.
+    pub health_path: String,
+    /// Symlinks to create before the start: (link, target).
+    pub links: Vec<(PathBuf, PathBuf)>,
+    /// Small files to write before the start: (path, contents).
+    pub writes: Vec<(PathBuf, String)>,
+    /// A `POST` path the node calls once, after the engine first answers its
+    /// health endpoint (loads the model ahead of the first request).
+    pub warmup_post: Option<String>,
+}
+
+/// Why an engine cannot be launched as configured.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LaunchError {
+    #[error(
+        "engine {0:?} is not one this node can start (known: llama-cpp, voice-talker, speaches, kokoro)"
+    )]
+    UnknownEngine(String),
+    #[error("engine {engine}: argument {key:?} is not known (known: {known})")]
+    UnknownArg {
+        engine: String,
+        key: String,
+        known: String,
+    },
+    #[error("engine {engine}: argument {key:?} must be {expected}")]
+    BadArg {
+        engine: String,
+        key: String,
+        expected: &'static str,
+    },
+    #[error("model {0:?} has no .gguf file for llama.cpp")]
+    NoGguf(String),
+    #[error(
+        "model {0:?} is not a Hugging Face repository file set; speaches needs its repository id"
+    )]
+    NotHuggingFace(String),
+}
+
+const LLAMA_ARGS: &[&str] = &[
+    "context-per-slot",
+    "slots",
+    "ubatch",
+    "batch",
+    "kv-type",
+    "threads",
+    "threads-batch",
+    "gpu-layers",
+];
+const TALKER_ARGS: &[&str] = &["prefill", "keep-warm", "voice-ref"];
+const SPEACHES_ARGS: &[&str] = &["compute-type"];
+const KOKORO_ARGS: &[&str] = &["voice"];
+
+/// The program each engine kind runs when the configuration does not name
+/// one: found on `PATH` (the NixOS module and the image put them there).
+pub fn default_program(engine: &str) -> Option<&'static str> {
+    match engine {
+        "llama-cpp" => Some("llama-server"),
+        "voice-talker" => Some("ah-voice-talker"),
+        "speaches" => Some("ah-speaches"),
+        "kokoro" => Some("ah-kokoro-fastapi"),
+        _ => None,
+    }
+}
+
+fn check_args(cfg: &EngineConfig, known: &[&str]) -> Result<(), LaunchError> {
+    for key in cfg.args.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(LaunchError::UnknownArg {
+                engine: cfg.engine.clone(),
+                key: key.clone(),
+                known: known.join(", "),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn int_arg(cfg: &EngineConfig, key: &str, default: i64) -> Result<i64, LaunchError> {
+    match cfg.args.get(key) {
+        None => Ok(default),
+        Some(toml::Value::Integer(v)) if *v > 0 => Ok(*v),
+        Some(_) => Err(LaunchError::BadArg {
+            engine: cfg.engine.clone(),
+            key: key.into(),
+            expected: "a positive integer",
+        }),
+    }
+}
+
+fn str_arg(cfg: &EngineConfig, key: &str, default: &str) -> Result<String, LaunchError> {
+    match cfg.args.get(key) {
+        None => Ok(default.into()),
+        Some(toml::Value::String(v)) if !v.is_empty() => Ok(v.clone()),
+        Some(_) => Err(LaunchError::BadArg {
+            engine: cfg.engine.clone(),
+            key: key.into(),
+            expected: "a non-empty string",
+        }),
+    }
+}
+
+/// Validates an engine's arguments without building its command.
+pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
+    match cfg.engine.as_str() {
+        "llama-cpp" => {
+            check_args(cfg, LLAMA_ARGS)?;
+            for k in [
+                "context-per-slot",
+                "slots",
+                "ubatch",
+                "batch",
+                "threads",
+                "threads-batch",
+                "gpu-layers",
+            ] {
+                int_arg(cfg, k, 1)?;
+            }
+            str_arg(cfg, "kv-type", "q8_0")?;
+            Ok(())
+        }
+        "voice-talker" => {
+            check_args(cfg, TALKER_ARGS)?;
+            str_arg(cfg, "prefill", "incremental")?;
+            str_arg(cfg, "voice-ref", "x")?;
+            Ok(())
+        }
+        "speaches" => {
+            check_args(cfg, SPEACHES_ARGS)?;
+            str_arg(cfg, "compute-type", "float16")?;
+            Ok(())
+        }
+        "kokoro" => {
+            check_args(cfg, KOKORO_ARGS)?;
+            str_arg(cfg, "voice", "af_heart")?;
+            Ok(())
+        }
+        other => Err(LaunchError::UnknownEngine(other.into())),
+    }
+}
+
+/// The Hugging Face repository (`org/name`) a model's files come from, read
+/// from its first file's `…/<org>/<name>/resolve/<rev>/…` URL.
+fn hf_repo(model: &ModelEntry) -> Option<String> {
+    let url = &model.files.first()?.url;
+    if url.host_str() != Some("huggingface.co") {
+        return None;
+    }
+    let seg: Vec<&str> = url.path_segments()?.collect();
+    let at = seg.iter().position(|s| *s == "resolve")?;
+    (at == 2).then(|| format!("{}/{}", seg[0], seg[1]))
+}
+
+/// The command that starts `cfg`'s engine on `model`, whose files are in
+/// `model_dir`, listening on `listen`.
+pub fn launch(
+    cfg: &EngineConfig,
+    model: &ModelEntry,
+    model_dir: &Path,
+    listen: &str,
+    program: Option<&Path>,
+) -> Result<Launch, LaunchError> {
+    validate(cfg)?;
+    let program = program
+        .map(Path::to_path_buf)
+        .or_else(|| default_program(&cfg.engine).map(PathBuf::from))
+        .ok_or_else(|| LaunchError::UnknownEngine(cfg.engine.clone()))?;
+    let mut env = BTreeMap::new();
+    // Each engine sees only its own GPUs (IN-AREQ7); a CPU engine sees none.
+    let visible: Vec<String> = cfg.gpus.iter().map(u32::to_string).collect();
+    env.insert("CUDA_VISIBLE_DEVICES".to_string(), visible.join(","));
+    match cfg.engine.as_str() {
+        "llama-cpp" => {
+            let gguf = model
+                .files
+                .iter()
+                .find(|f| f.path.ends_with(".gguf"))
+                .ok_or_else(|| LaunchError::NoGguf(model.id.clone()))?;
+            let slots = int_arg(cfg, "slots", 4)?;
+            let per_slot = int_arg(cfg, "context-per-slot", 8192)?;
+            let kv = str_arg(cfg, "kv-type", "q8_0")?;
+            let default_layers = if cfg.gpus.is_empty() { 0 } else { 99 };
+            let mut args = vec![
+                "--model".into(),
+                model_dir.join(&gguf.path).display().to_string(),
+                "--host".into(),
+                listen.into(),
+                "--port".into(),
+                cfg.port.to_string(),
+                // llama-server's -c is the total context, shared by the slots.
+                "--ctx-size".into(),
+                (per_slot * slots).to_string(),
+                "--parallel".into(),
+                slots.to_string(),
+                "--jinja".into(),
+                "--flash-attn".into(),
+                "on".into(),
+                "--n-gpu-layers".into(),
+                int_arg(cfg, "gpu-layers", default_layers)?.to_string(),
+                "--threads".into(),
+                int_arg(cfg, "threads", 8)?.to_string(),
+                "--threads-batch".into(),
+                int_arg(cfg, "threads-batch", 16)?.to_string(),
+                "--cache-type-k".into(),
+                kv.clone(),
+                "--cache-type-v".into(),
+                kv,
+                "--ubatch-size".into(),
+                int_arg(cfg, "ubatch", 512)?.to_string(),
+                "--batch-size".into(),
+                int_arg(cfg, "batch", 512)?.to_string(),
+            ];
+            if cfg.gpus.len() > 1 {
+                args.extend([
+                    "--split-mode".into(),
+                    "layer".into(),
+                    "--tensor-split".into(),
+                    vec!["1"; cfg.gpus.len()].join(","),
+                ]);
+            }
+            if let Some(alias) = &cfg.alias {
+                args.extend(["--alias".into(), alias.clone()]);
+            }
+            if cfg.capability == Capability::Embeddings {
+                args.push("--embeddings".into());
+            }
+            Ok(Launch {
+                program,
+                args,
+                env,
+                health_path: "/health".into(),
+                links: Vec::new(),
+                writes: Vec::new(),
+                warmup_post: None,
+            })
+        }
+        "voice-talker" => {
+            let mut args = vec![
+                "--backend".into(),
+                "minicpm".into(),
+                "--model".into(),
+                model_dir.display().to_string(),
+                "--host".into(),
+                listen.into(),
+                "--port".into(),
+                cfg.port.to_string(),
+                "--prefill".into(),
+                str_arg(cfg, "prefill", "incremental")?,
+            ];
+            if let Some(toml::Value::String(r)) = cfg.args.get("voice-ref") {
+                args.extend(["--voice-ref".into(), r.clone()]);
+            }
+            // The model is local; the talker must never reach the Hub.
+            env.insert("HF_HUB_OFFLINE".into(), "1".into());
+            Ok(Launch {
+                program,
+                args,
+                env,
+                health_path: "/health".into(),
+                links: Vec::new(),
+                writes: Vec::new(),
+                warmup_post: None,
+            })
+        }
+        "speaches" => {
+            let repo =
+                hf_repo(model).ok_or_else(|| LaunchError::NotHuggingFace(model.id.clone()))?;
+            // An HF cache tree inside the model's directory, linked to the
+            // verified files: models--<org>--<name>/refs/main holds the
+            // revision, and snapshots/<rev>/<file> links to the file.
+            let cache = model_dir.join(".hf-cache");
+            let repo_dir = cache.join(format!("models--{}", repo.replace('/', "--")));
+            let snapshot = repo_dir.join("snapshots").join(&model.revision);
+            let links = model
+                .files
+                .iter()
+                .map(|f| (snapshot.join(&f.path), model_dir.join(&f.path)))
+                .collect();
+            let writes = vec![(repo_dir.join("refs/main"), model.revision.clone())];
+            env.insert("HF_HUB_CACHE".into(), cache.display().to_string());
+            for (k, v) in [
+                ("HF_HUB_OFFLINE", "1"),
+                ("HF_HUB_ENABLE_HF_TRANSFER", "0"),
+                ("HF_HUB_DISABLE_TELEMETRY", "1"),
+                ("GRADIO_ANALYTICS_ENABLED", "False"),
+                ("DO_NOT_TRACK", "1"),
+                ("ENABLE_UI", "false"),
+                ("STT_MODEL_TTL", "-1"),
+            ] {
+                env.insert(k.into(), v.into());
+            }
+            let gpu = !cfg.gpus.is_empty();
+            env.insert(
+                "WHISPER__INFERENCE_DEVICE".into(),
+                if gpu { "cuda" } else { "cpu" }.into(),
+            );
+            env.insert(
+                "WHISPER__COMPUTE_TYPE".into(),
+                str_arg(cfg, "compute-type", if gpu { "float16" } else { "int8" })?,
+            );
+            env.insert("UVICORN_HOST".into(), listen.into());
+            env.insert("UVICORN_PORT".into(), cfg.port.to_string());
+            Ok(Launch {
+                program,
+                args: vec![
+                    "--host".into(),
+                    listen.into(),
+                    "--port".into(),
+                    cfg.port.to_string(),
+                ],
+                env,
+                health_path: "/health".into(),
+                links,
+                writes,
+                warmup_post: Some(format!("/api/ps/{repo}")),
+            })
+        }
+        "kokoro" => {
+            // MODEL_DIR/v1_0/kokoro-v1_0.pth, with config.json beside it.
+            let wrap = model_dir.join(".kokoro");
+            let links = vec![(wrap.join("v1_0"), model_dir.to_path_buf())];
+            env.insert("MODEL_DIR".into(), wrap.display().to_string());
+            env.insert(
+                "VOICES_DIR".into(),
+                model_dir.join("voices").display().to_string(),
+            );
+            env.insert("DEFAULT_VOICE".into(), str_arg(cfg, "voice", "af_heart")?);
+            env.insert("USE_GPU".into(), (!cfg.gpus.is_empty()).to_string());
+            env.insert("HF_HUB_OFFLINE".into(), "1".into());
+            env.insert("TRANSFORMERS_OFFLINE".into(), "1".into());
+            env.insert("HOST".into(), listen.into());
+            env.insert("PORT".into(), cfg.port.to_string());
+            Ok(Launch {
+                program,
+                args: vec![
+                    "--host".into(),
+                    listen.into(),
+                    "--port".into(),
+                    cfg.port.to_string(),
+                ],
+                env,
+                health_path: "/health".into(),
+                links,
+                writes: Vec::new(),
+                warmup_post: None,
+            })
+        }
+        other => Err(LaunchError::UnknownEngine(other.into())),
+    }
+}
+
+/// Creates the plan's links and files, replacing stale ones. Idempotent: an
+/// existing link to the same target is kept.
+pub fn apply_plan(launch: &Launch) -> std::io::Result<()> {
+    for (link, target) in &launch.links {
+        if let Some(parent) = link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::read_link(link) {
+            Ok(existing) if existing == *target => continue,
+            Ok(_) => std::fs::remove_file(link)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Something that is not a link is in the way: replace it.
+            Err(_) => std::fs::remove_file(link)?,
+        }
+        std::os::unix::fs::symlink(target, link)?;
+    }
+    for (path, contents) in &launch.writes {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, contents)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Catalog;
+
+    fn engine(text: &str) -> EngineConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn llama_gets_the_fleet_flags_for_two_gpus() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("qwen3.6-35b-a3b-q4").unwrap();
+        let cfg = engine(
+            r#"capability = "llm"
+engine = "llama-cpp"
+model = "qwen3.6-35b-a3b-q4"
+alias = "local-default"
+port = 8080
+gpus = [0, 1]
+args = { context-per-slot = 262144, slots = 8 }"#,
+        );
+        let l = launch(
+            &cfg,
+            model,
+            Path::new("/m/qwen3.6-35b-a3b-q4"),
+            "0.0.0.0",
+            None,
+        )
+        .unwrap();
+        assert_eq!(l.program, PathBuf::from("llama-server"));
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "0,1");
+        let a = l.args.join(" ");
+        for want in [
+            "--model /m/qwen3.6-35b-a3b-q4/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+            "--ctx-size 2097152",
+            "--parallel 8",
+            "--n-gpu-layers 99",
+            "--cache-type-k q8_0 --cache-type-v q8_0",
+            "--ubatch-size 512 --batch-size 512",
+            "--split-mode layer --tensor-split 1,1",
+            "--alias local-default",
+            "--host 0.0.0.0 --port 8080",
+        ] {
+            assert!(a.contains(want), "missing {want:?} in {a}");
+        }
+    }
+
+    #[test]
+    fn a_cpu_llama_offloads_nothing_and_sees_no_gpu() {
+        let catalog = Catalog::builtin().unwrap();
+        let cfg = engine(
+            "capability = \"llm\"\nengine = \"llama-cpp\"\nmodel = \"smollm2-135m-q8\"\nport = 18080\n",
+        );
+        let l = launch(
+            &cfg,
+            catalog.get("smollm2-135m-q8").unwrap(),
+            Path::new("/m"),
+            "127.0.0.1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "");
+        assert!(l.args.join(" ").contains("--n-gpu-layers 0"));
+        assert!(!l.args.contains(&"--split-mode".to_string()));
+    }
+
+    #[test]
+    fn the_talker_runs_offline_on_the_local_model() {
+        let catalog = Catalog::builtin().unwrap();
+        let cfg = engine(
+            "capability = \"dialogue\"\nengine = \"voice-talker\"\nmodel = \"minicpm-o-4.5\"\nport = 8770\ngpus = [0]\n",
+        );
+        let l = launch(
+            &cfg,
+            catalog.get("minicpm-o-4.5").unwrap(),
+            Path::new("/m/minicpm-o-4.5"),
+            "0.0.0.0",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            l.args[..4],
+            ["--backend", "minicpm", "--model", "/m/minicpm-o-4.5"].map(String::from)
+        );
+        assert_eq!(l.env["HF_HUB_OFFLINE"], "1");
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "0");
+    }
+
+    #[test]
+    fn unknown_and_malformed_arguments_are_refused() {
+        let bad = engine(
+            "capability = \"llm\"\nengine = \"llama-cpp\"\nmodel = \"x\"\nport = 1\nargs = { contxt = 4 }\n",
+        );
+        assert!(matches!(
+            validate(&bad),
+            Err(LaunchError::UnknownArg { .. })
+        ));
+        let bad = engine(
+            "capability = \"llm\"\nengine = \"llama-cpp\"\nmodel = \"x\"\nport = 1\nargs = { slots = \"8\" }\n",
+        );
+        assert!(matches!(validate(&bad), Err(LaunchError::BadArg { .. })));
+    }
+
+    #[test]
+    fn speaches_gets_an_offline_hf_cache_tree_linked_to_the_verified_files() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("faster-whisper-large-v3").unwrap();
+        let cfg = engine(
+            "capability = \"stt\"\nengine = \"speaches\"\nmodel = \"faster-whisper-large-v3\"\nport = 8771\ngpus = [1]\n",
+        );
+        let dir = Path::new("/m/faster-whisper-large-v3");
+        let l = launch(&cfg, model, dir, "0.0.0.0", None).unwrap();
+        let snap = format!(
+            "/m/faster-whisper-large-v3/.hf-cache/models--Systran--faster-whisper-large-v3/snapshots/{}",
+            model.revision
+        );
+        assert!(l.links.contains(&(
+            PathBuf::from(format!("{snap}/model.bin")),
+            dir.join("model.bin")
+        )));
+        assert_eq!(l.links.len(), model.files.len());
+        assert_eq!(
+            l.writes,
+            vec![(
+                PathBuf::from(
+                    "/m/faster-whisper-large-v3/.hf-cache/models--Systran--faster-whisper-large-v3/refs/main"
+                ),
+                model.revision.clone()
+            )]
+        );
+        assert_eq!(l.env["HF_HUB_OFFLINE"], "1");
+        assert_eq!(l.env["WHISPER__INFERENCE_DEVICE"], "cuda");
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "1");
+        assert_eq!(
+            l.warmup_post.as_deref(),
+            Some("/api/ps/Systran/faster-whisper-large-v3")
+        );
+    }
+
+    #[test]
+    fn kokoro_reads_its_model_through_a_v1_0_link() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("kokoro-82m-v1.0").unwrap();
+        let cfg = engine(
+            "capability = \"tts\"\nengine = \"kokoro\"\nmodel = \"kokoro-82m-v1.0\"\nport = 8772\n",
+        );
+        let dir = Path::new("/m/kokoro-82m-v1.0");
+        let l = launch(&cfg, model, dir, "127.0.0.1", None).unwrap();
+        assert_eq!(l.links, vec![(dir.join(".kokoro/v1_0"), dir.to_path_buf())]);
+        assert_eq!(l.env["MODEL_DIR"], "/m/kokoro-82m-v1.0/.kokoro");
+        assert_eq!(l.env["VOICES_DIR"], "/m/kokoro-82m-v1.0/voices");
+        assert_eq!(l.env["USE_GPU"], "false");
+        assert_eq!(l.env["DEFAULT_VOICE"], "af_heart");
+    }
+}

@@ -79,6 +79,17 @@ pub struct NodeConfig {
     /// only for hosts that accept the cheaper size-and-marker check.
     #[serde(default = "default_true")]
     pub verify_on_start: bool,
+    /// Pull an absent model before its engine starts (IN-AREQ3).
+    #[serde(default = "default_true")]
+    pub pull_on_start: bool,
+    /// The foreign GPU memory (MiB) an engine tolerates on its cards when
+    /// it names no budget of its own: the fleet's llm-serve preflight value.
+    #[serde(default = "default_foreign_gpu_mib")]
+    pub default_foreign_gpu_mib: u64,
+    /// The program each engine kind runs (`llama-cpp`, `voice-talker`),
+    /// when it is not the default found on `PATH`.
+    #[serde(default)]
+    pub programs: BTreeMap<String, PathBuf>,
     /// The engines this node runs.
     #[serde(default, rename = "engine")]
     pub engines: Vec<EngineConfig>,
@@ -88,6 +99,10 @@ pub struct NodeConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct EngineConfig {
+    /// The engine's name in status and on the command line; defaults to its
+    /// capability. Names must be unique.
+    #[serde(default)]
+    pub name: Option<String>,
     /// What this engine serves.
     pub capability: Capability,
     /// Which engine serves it; must match the model's catalog `engine`.
@@ -151,6 +166,9 @@ fn default_true() -> bool {
 fn default_cpu_weight() -> u32 {
     1024
 }
+fn default_foreign_gpu_mib() -> u64 {
+    2048
+}
 
 impl ConfigFile {
     /// Reads, parses and validates a configuration file against its catalog.
@@ -200,7 +218,15 @@ impl NodeConfig {
         }
         let mut ports = BTreeMap::new();
         ports.insert(self.port, "the control API".to_string());
+        let mut names = std::collections::BTreeSet::new();
         for engine in &self.engines {
+            let name =
+                engine.name.clone().unwrap_or_else(|| engine.capability.as_str().to_string());
+            if !names.insert(name.clone()) {
+                return invalid(format!(
+                    "two engines are named {name:?}; give one of them a distinct `name`"
+                ));
+            }
             let Some(model) = catalog.get(&engine.model) else {
                 return invalid(format!(
                     "engine {}: model {:?} is not in the catalog",
@@ -220,6 +246,7 @@ impl NodeConfig {
                     engine.capability.as_str()
                 ));
             }
+            crate::engines::validate(engine).map_err(|e| ConfigError::Invalid(e.to_string()))?;
             if let Some(other) = ports.insert(
                 engine.port,
                 format!("engine {} ({})", engine.engine, engine.model),

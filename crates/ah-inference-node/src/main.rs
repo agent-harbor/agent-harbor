@@ -9,17 +9,29 @@
 //! ah-inference-node [--config <file>] models verify [<id>...]   # default: every enabled model
 //! ah-inference-node [--config <file>] models prune [--dry-run]
 //! ah-inference-node catalog check [<catalog.toml>]              # default: the builtin catalog
+//! ah-inference-node [--config <file>] serve [--external-engines] # the control API (and the engines)
+//! ah-inference-node [--config <file>] run-engine <name>          # prepare, then exec one engine
+//! ah-inference-node [--config <file>] engine-command <name>      # print an engine's command as JSON
+//! ah-inference-node [--config <file>] healthcheck                # exit 0 when /health answers 200
 //! ```
+//!
+//! `serve` runs the engines itself (the Docker image). With
+//! `--external-engines`, systemd runs each engine as its own unit through
+//! `run-engine` (the NixOS module), and `serve` only watches them.
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use ah_inference_node::catalog::{Catalog, ModelEntry};
-use ah_inference_node::config::ConfigFile;
+use ah_inference_node::config::{ConfigFile, NodeConfig};
+use ah_inference_node::gpu::GpuTool;
 use ah_inference_node::models::{ModelManager, ModelState};
+use ah_inference_node::server::{AppState, router};
+use ah_inference_node::supervisor::{self, Supervisor, engine_name};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
@@ -52,6 +64,19 @@ enum Command {
         #[command(subcommand)]
         command: CatalogCommand,
     },
+    /// Serve the control API, and run the engines unless systemd runs them.
+    Serve {
+        /// systemd runs each engine (`run-engine`); only watch their health.
+        #[arg(long)]
+        external_engines: bool,
+    },
+    /// Prepare one engine (model, lease, GPU check), then exec it in place.
+    RunEngine { name: String },
+    /// Print one engine's launch command as JSON, without starting it.
+    #[command(name = "engine-command")]
+    EngineLaunch { name: String },
+    /// Exit 0 when the node's /health answers 200 (a container health check).
+    Healthcheck,
 }
 
 #[derive(Subcommand)]
@@ -107,6 +132,10 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Serve { external_engines } => serve(&cli.config, external_engines).await,
+        Command::RunEngine { name } => run_engine(&cli.config, &name).await,
+        Command::EngineLaunch { name } => engine_command(&cli.config, &name),
+        Command::Healthcheck => healthcheck(&cli.config).await,
         Command::Catalog {
             command: CatalogCommand::Check { path },
         } => {
@@ -188,6 +217,159 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+fn load(config: &std::path::Path) -> Result<(NodeConfig, Catalog)> {
+    let (file, catalog) =
+        ConfigFile::load(config).with_context(|| format!("reading {}", config.display()))?;
+    Ok((file.node, catalog))
+}
+
+/// Reads the bearer key, if the configuration names a key file. A key file
+/// that is named but unreadable or empty is an error, never "no key".
+fn read_key(node: &NodeConfig) -> Result<Option<String>> {
+    let Some(path) = &node.api_key_file else {
+        return Ok(None);
+    };
+    let key = std::fs::read_to_string(path)
+        .with_context(|| format!("reading the key file {}", path.display()))?;
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        bail!("the key file {} is empty", path.display());
+    }
+    Ok(Some(key))
+}
+
+fn find_engine<'a>(
+    node: &'a NodeConfig,
+    name: &str,
+) -> Result<&'a ah_inference_node::config::EngineConfig> {
+    node.engines.iter().find(|e| engine_name(e) == name).with_context(|| {
+        let names: Vec<String> = node.engines.iter().map(engine_name).collect();
+        format!(
+            "no engine is named {name:?} (configured: {})",
+            names.join(", ")
+        )
+    })
+}
+
+async fn serve(config: &std::path::Path, external_engines: bool) -> Result<()> {
+    let (node, catalog) = load(config)?;
+    let key = read_key(&node)?.map(Arc::new);
+    let node = Arc::new(node);
+    let catalog = Arc::new(catalog);
+    let manager = ModelManager::new(&node.models_dir, node.mirror.clone())?;
+    let gpu_tool = GpuTool::default();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let statuses;
+    let engines_task;
+    if external_engines {
+        statuses = Arc::new(tokio::sync::RwLock::new(supervisor::initial_statuses(
+            &node, &catalog,
+        )));
+        engines_task = tokio::spawn(supervisor::watch_external(
+            node.clone(),
+            statuses.clone(),
+            shutdown_rx.clone(),
+        ));
+    } else {
+        let sup = Arc::new(Supervisor::new(
+            node.clone(),
+            catalog.clone(),
+            manager.clone(),
+            gpu_tool.clone(),
+        ));
+        statuses = sup.statuses();
+        engines_task = tokio::spawn(sup.run(shutdown_rx.clone()));
+    }
+    let state = AppState {
+        node: node.clone(),
+        catalog,
+        manager,
+        gpu_tool,
+        statuses,
+        key,
+        http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()?,
+    };
+    let addr = format!("{}:{}", node.listen, node.port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("listening on {addr}"))?;
+    tracing::info!(%addr, external_engines, "inference node control API listening");
+    let mut rx = shutdown_rx.clone();
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    });
+    let signals = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        tracing::info!("stopping: shutting the engines down");
+        let _ = shutdown_tx.send(true);
+    };
+    tokio::spawn(signals);
+    server.await.context("the control API failed")?;
+    // The engines stop on the same signal; wait for them to be stopped.
+    let _ = engines_task.await;
+    Ok(())
+}
+
+async fn run_engine(config: &std::path::Path, name: &str) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let (node, catalog) = load(config)?;
+    let cfg = find_engine(&node, name)?.clone();
+    let manager = ModelManager::new(&node.models_dir, node.mirror.clone())?;
+    let prepared = supervisor::prepare(&node, &catalog, &manager, &GpuTool::default(), &cfg, &[])
+        .await
+        .with_context(|| format!("engine {name} cannot start"))?;
+    prepared
+        .lease
+        .keep_across_exec()
+        .context("keeping the model lease across exec")?;
+    tracing::info!(engine = %name, settings = %prepared.settings_digest, "exec-ing the engine");
+    // exec only returns on failure.
+    let err = std::process::Command::new(&prepared.launch.program)
+        .args(&prepared.launch.args)
+        .envs(&prepared.launch.env)
+        .exec();
+    Err(anyhow::Error::new(err).context(format!("exec {}", prepared.launch.program.display())))
+}
+
+fn engine_command(config: &std::path::Path, name: &str) -> Result<()> {
+    let (node, catalog) = load(config)?;
+    let cfg = find_engine(&node, name)?;
+    let model = catalog.get(&cfg.model).context("the engine's model is not in the catalog")?;
+    let program = node.programs.get(&cfg.engine).map(PathBuf::as_path);
+    let launch = ah_inference_node::engines::launch(
+        cfg,
+        model,
+        &node.models_dir.join(&model.id),
+        &node.listen,
+        program,
+    )?;
+    say(serde_json::to_string_pretty(&launch)?);
+    Ok(())
+}
+
+async fn healthcheck(config: &std::path::Path) -> Result<()> {
+    let (node, _) = load(config)?;
+    let key = read_key(&node)?;
+    let mut req = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?
+        .get(format!("http://127.0.0.1:{}/health", node.port));
+    if let Some(key) = key {
+        req = req.bearer_auth(key);
+    }
+    let status = req.send().await.context("the control API does not answer")?.status();
+    if !status.is_success() {
+        bail!("/health answered {status}");
+    }
+    Ok(())
 }
 
 /// The models named on the command line, or every enabled one.

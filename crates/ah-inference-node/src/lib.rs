@@ -15,9 +15,19 @@
 //!   (IN-AREQ3).
 //! - [`config`]: the node's configuration file, including the per-engine GPU
 //!   plan (IN-AREQ7) and CPU weights (IN-AREQ8).
+//! - [`gpu`]: the GPU inventory and the start-time GPU check (IN-AREQ7).
+//! - [`engines`]: how each engine is started (IN-AREQ1).
+//! - [`supervisor`]: preparing, starting, watching and restarting engines
+//!   (IN-AREQ2, IN-AREQ6 to IN-AREQ8).
+//! - [`server`]: the control API: health, manifest, load and models
+//!   (IN-AREQ3, IN-AREQ4, IN-AREQ6, IN-AREQ9).
 //!
 //! [`specs/Inference-Node.md`]: https://github.com/agent-harbor/agent-harbor/blob/agents/specs/Inference-Node.md
 
 pub mod catalog;
 pub mod config;
+pub mod engines;
+pub mod gpu;
 pub mod models;
+pub mod server;
+pub mod supervisor;

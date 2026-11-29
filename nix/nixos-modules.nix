@@ -55,6 +55,9 @@
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
       ah-fleet-hub = ./nixos-modules/ah-fleet-hub.nix;
       ah-breakage-ingest = import ./nixos-modules/ah-breakage-ingest.nix;
+      # The inference node (specs/Inference-Node.md): a control unit and one
+      # unit per engine.
+      ah-inference-node = ./nixos-modules/ah-inference-node.nix;
     };
 
     darwinModules = {

@@ -63,7 +63,7 @@
 
 ** IN0: The operator approves Inference-Node.md and the amendments
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :depends_on:
    :complexity: small
    :END:
@@ -74,6 +74,12 @@
           and landed on =agents=.
     - [ ] The Packaging.md input handed to BPP; the AgentHarborOS text handed
           to the operator for the platform repository.
+
+*** Verification
+    - The specs and this plan are on =agents= with the approval recorded
+      (=specs/Inference-Node.md= Status line, Voice-Backend-System.md
+      § Self-Hosted Server Backends provenance); the platform text is on
+      platform =agents= (=9f7309f=).
 
 ** IN1: The node runs the LLM, STT, TTS and talker from pinned engines, tested on CPU
    :PROPERTIES:
@@ -86,7 +92,22 @@
     - [ ] =crates/ah-inference-node=: supervisor, =/v1/node=, =/health=,
           =/v1/node/load=, key check, GPU plan (IN-AREQ1, 4, 6, 7, 9).
     - [ ] Model manager and catalog (IN-AREQ2, IN-AREQ3).
-    - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history.
+    - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history,
+          in one commit, in the window VUC names (agreed 2026-11-27, question 4
+          (a)): after =vuc-chunk= and then =vuc-integ= land, and infra#2492 is
+          merged and deployed. (VUC-D3 closed on 2026-11-27 with no integration
+          into =minicpm.py=; its study's results land in =vuc-integ=.) Only the service moves
+          (=server.py=, =minicpm.py=, =onset.py=, =gpu/=, its tests and README);
+          =talker/spike/= and =talker/integ/= stay. =latency/= reaches the
+          talker through one =TALKER_DIR= constant; =brief/= citations follow.
+          The commit's verification runs, each exiting 0:
+          =python3 PoC/voice-mode/talker/spike/check_spike_results.py PoC/voice-mode/talker/spike/results/2026-11-27-tts-decode-spike-rerun.json=,
+          =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-cpushares-ab.json=,
+          =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-first-delta-ab.json=,
+          =python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json=,
+          and =PoC/voice-mode/talker/integ/tests=.
+          Until then the node runs the talker from =PoC/= (the =voice-talker=
+          program), and nothing edits its sources.
     - [ ] NixOS module with per-engine CPU weight and nice (IN-AREQ8).
 
 *** Verification
@@ -132,6 +153,13 @@
     - [ ] A smoke run on gpu-server-002 GPU 1 on spare ports under =gpu2-lock=,
           recording model-load time for IN4's and IN5's windows.
 
+*** Verification
+    - The closure test refuses a build-time reference; the layer test shows
+      cuBLAS, cuDNN and PyTorch in their own layers; each documented one-liner
+      starts the =cpu= variant in CI and =/health= answers 200.
+    - The spare-GPU smoke run records model-load time and =/v1/node= for the
+      =voice= variant, with the live containers' =/health= unchanged.
+
 ** IN4: gpu-server-002's STT and TTS run on the node
    :PROPERTIES:
    :status: planned
@@ -147,6 +175,11 @@
           Revert: stop the node's units, =docker start voice-stt voice-tts=,
           revert the PR.
 
+*** Verification
+    - =/health= of the node reports STT and TTS ready with their model
+      digests; one STT and one TTS request with fixture audio match the
+      pre-cut-over answers; the recorded downtime is within IN3's load time.
+
 ** IN5: gpu-server-002's talker runs on the node
    :PROPERTIES:
    :status: planned
@@ -160,12 +193,23 @@
     - [ ] Down: the talker for its load time. Revert: =docker start voice-talker=,
           revert the PR.
 
+*** Verification
+    - The talker's =/health= (=sources=, =settings=) matches the pre-cut-over
+      values; one VUC latency bench run (first audio, stalls) is within its
+      recorded baseline.
+
 ** IN6: gpu-server-002 soaked for 48 hours, old containers retired
    :PROPERTIES:
    :status: planned
    :depends_on: IN5
    :complexity: small
    :END:
+
+*** Deliverables
+    - [ ] 48 hours of node service on gpu-server-002 with no regression
+          against the recorded baselines.
+    - [ ] =voice-containers.service= and the hand-made containers removed
+          (infra PR).
 
 *** Verification
     - One VUC latency bench (first audio, stalls) and one STT/TTS check,
@@ -186,12 +230,22 @@
           the same llama.cpp build; =mcl.llm-serve= disabled on 001.
     - [ ] Down: =:8080= for about one minute (62 s load). Revert: revert the PR.
 
+*** Verification
+    - =/props= shows the same model path, alias, context and slots as before;
+      the GGUF's sha256 equals the catalog's; =llm-api-proxy= lists the backend
+      healthy; the recorded downtime is about one minute.
+
 ** IN8: gpu-server-001 soaked for 48 hours, mcl.llm-serve retired on 001
    :PROPERTIES:
    :status: planned
    :depends_on: IN7
    :complexity: small
    :END:
+
+*** Deliverables
+    - [ ] 48 hours of node service on gpu-server-001 with no regression.
+    - [ ] =mcl.llm-serve= disabled on gpu-server-001 (infra PR); the module
+          stays for gpu-server-002's deep-research until its owner moves it.
 
 *** Verification
     - Decode tok/s and R4's bench match their baselines.
@@ -208,6 +262,10 @@
           the hub lists the node's capabilities; clients may resolve the node
           through the hub.
 
+*** Verification
+    - A hub integration test: a node enrolls and its capabilities appear in
+      the hub's device listing (IN-AREQ11's "Observed by").
+
 ** IN10: The node's engines and catalog are the AgentHarborOS inference workload
    :PROPERTIES:
    :status: blocked
@@ -220,3 +278,8 @@
     - [ ] The engines and catalog built from reprobuild recipes, and a ReproOS
           service profile that AgentHarborOS M8 composes. The attested tiers
           are AgentHarborOS M8's, not this plan's.
+
+*** Verification
+    - The node's engines build from reprobuild recipes with the same store
+      paths the image uses; the ReproOS profile boots in the mock tier and
+      serves the =cpu= variant.

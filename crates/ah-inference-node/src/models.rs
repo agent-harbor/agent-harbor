@@ -171,6 +171,25 @@ impl ModelLease {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// Keeps the lease's lock open across `exec(2)`: Rust opens files with
+    /// `O_CLOEXEC`, so without this an engine exec-ed in place would drop
+    /// the shared lock, and `prune` could remove the model under it.
+    /// flock(2) locks belong to the open file description, so the exec-ed
+    /// engine holds the lock until it exits.
+    pub fn keep_across_exec(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let fd = self._lock.as_raw_fd();
+        // SAFETY: fcntl(2) on a descriptor this lease owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// Downloads, verifies, lists and prunes catalog models in one directory.
