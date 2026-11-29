@@ -98,6 +98,7 @@ pub mod show_launcher;
 pub mod backup_database;
 pub mod backup_history_database;
 pub mod bootstrap_token;
+pub mod first_start;
 pub mod healthcheck;
 pub mod tls_internal;
 

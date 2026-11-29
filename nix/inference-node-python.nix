@@ -124,6 +124,23 @@ let
     "/usr/lib64"
   ];
 
+  # soundfile finds libsndfile with ctypes.util.find_library, which finds
+  # nothing in a Nix closure, so it is pointed at nixpkgs' build
+  # (pyproject.nix picks soundfile's pure wheel, which bundles no
+  # libsndfile). Every engine environment that has soundfile needs this:
+  # the voice engines read audio with it, and SGLang imports it at start
+  # (IN11's window on gpu-server-001, 2026-11-29: "cannot load library
+  # 'libsndfile.so'").
+  soundfileWithLibsndfile =
+    prev:
+    prev.soundfile.overrideAttrs (old: {
+      postInstall = (old.postInstall or "") + ''
+        substituteInPlace $out/${python.sitePackages}/soundfile.py \
+          --replace-fail "_libname = _find_library('sndfile')" \
+                         "_libname = '${lib.getLib pkgs.libsndfile}/lib/libsndfile.so'"
+      '';
+    });
+
   # Links a binary wheel against the libraries of other wheels, appends the
   # driver directories to its RUNPATH and lets the driver library stay
   # unresolved at build time.
@@ -301,13 +318,7 @@ let
         # ctypes.util.find_library, which finds nothing in a Nix closure; they
         # are pointed at nixpkgs' builds instead (pyproject.nix picks
         # soundfile's pure wheel, which bundles no libsndfile).
-        soundfile = prev.soundfile.overrideAttrs (old: {
-          postInstall = (old.postInstall or "") + ''
-            substituteInPlace $out/${python.sitePackages}/soundfile.py \
-              --replace-fail "_libname = _find_library('sndfile')" \
-                             "_libname = '${lib.getLib pkgs.libsndfile}/lib/libsndfile.so'"
-          '';
-        });
+        soundfile = soundfileWithLibsndfile prev;
         sounddevice = prev.sounddevice.overrideAttrs (old: {
           postInstall = (old.postInstall or "") + ''
             substituteInPlace $out/${python.sitePackages}/sounddevice.py \
@@ -374,13 +385,7 @@ let
           installPhase = "mkdir -p $out";
           nativeBuildInputs = [ ];
         };
-        soundfile = prev.soundfile.overrideAttrs (old: {
-          postInstall = (old.postInstall or "") + ''
-            substituteInPlace $out/${python.sitePackages}/soundfile.py \
-              --replace-fail "_libname = _find_library('sndfile')" \
-                             "_libname = '${lib.getLib pkgs.libsndfile}/lib/libsndfile.so'"
-          '';
-        });
+        soundfile = soundfileWithLibsndfile prev;
       };
   };
 
@@ -467,13 +472,7 @@ let
         nvidia-cufile-cu12 = cuda'.nvidia-cufile-cu12.overrideAttrs (old: {
           buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.rdma-core ];
         });
-        soundfile = prev.soundfile.overrideAttrs (old: {
-          postInstall = (old.postInstall or "") + ''
-            substituteInPlace $out/${python.sitePackages}/soundfile.py \
-              --replace-fail "_libname = _find_library('sndfile')" \
-                             "_libname = '${lib.getLib pkgs.libsndfile}/lib/libsndfile.so'"
-          '';
-        });
+        soundfile = soundfileWithLibsndfile prev;
       };
   };
 
@@ -971,6 +970,9 @@ let
         autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcudart.so.12" ];
       });
     }
+    // lib.optionalAttrs (prev ? soundfile) {
+      soundfile = soundfileWithLibsndfile prev;
+    }
     // lib.optionalAttrs (prev ? numba) {
       numba = prev.numba.overrideAttrs (old: {
         buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.tbb ];
@@ -997,6 +999,89 @@ let
     overrides = cuda13StackOverrides;
   };
 
+  # The NVIDIA management library for vLLM and SGLang, sourced by their
+  # launchers. Both detect the GPU through pynvml (nvidia-ml-py), which loads
+  # `libnvidia-ml.so.1` by bare name with ctypes
+  # (https://github.com/NVIDIA/nvidia-ml-py, pynvml.py, _LoadNvmlLibrary), so
+  # a RUNPATH cannot reach it, and NixOS keeps it in /run/opengl-driver/lib,
+  # outside the default search path. Without it vLLM fails at start with
+  # "Failed to infer device type" (IN11's window on gpu-server-001,
+  # 2026-11-29). The first driver directory that holds the library gets it
+  # linked into a private directory, and only that directory goes first on
+  # LD_LIBRARY_PATH: putting a whole driver directory there would let a
+  # host's /usr/lib/x86_64-linux-gnu (its libc, libstdc++) override the
+  # store's libraries. AH_DRIVER_LIB_DIRS replaces the searched directories,
+  # for tests. No library found leaves the environment as it was.
+  driverNvml = pkgs.writeText "ah-driver-nvml.sh" ''
+    for ah_d in ''${AH_DRIVER_LIB_DIRS:-${lib.concatStringsSep " " driverLibDirs}}; do
+      if [ -e "$ah_d/libnvidia-ml.so.1" ]; then
+        ah_links=''${TMPDIR:-/tmp}/ah-driver-nvml
+        ${pkgs.coreutils}/bin/mkdir -p "$ah_links"
+        ${pkgs.coreutils}/bin/ln -sfn "$ah_d/libnvidia-ml.so.1" "$ah_links/libnvidia-ml.so.1"
+        export LD_LIBRARY_PATH="$ah_links''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        break
+      fi
+    done
+    unset ah_d ah_links
+  '';
+
+  # The check for driverNvml: with a fake driver directory holding a real
+  # shared object named libnvidia-ml.so.1, ctypes loads it by bare name after
+  # the snippet and not before; the library's other neighbours are not put on
+  # the path; and with no driver directory the environment is unchanged.
+  driver-nvml-check =
+    pkgs.runCommand "inference-node-driver-nvml-check"
+      {
+        nativeBuildInputs = [
+          pkgs.stdenv.cc
+          python
+        ];
+      }
+      ''
+        drv=$TMPDIR/fake-driver
+        mkdir -p $drv
+        echo 'int nvmlInit_v2(void) { return 0; }' > nvml.c
+        cc -shared -fPIC -o $drv/libnvidia-ml.so.1 nvml.c
+        cp $drv/libnvidia-ml.so.1 $drv/libneighbour.so.1
+        load='import ctypes, sys; ctypes.CDLL(sys.argv[1])'
+
+        if env -i TMPDIR=$TMPDIR python -c "$load" libnvidia-ml.so.1 2>/dev/null; then
+          echo "the fake libnvidia-ml.so.1 loads without the snippet: the check proves nothing" >&2; exit 1
+        fi
+        env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS="/nonexistent $drv" PATH=${python}/bin \
+          ${pkgs.runtimeShell} -c ". ${driverNvml}; python -c '$load' libnvidia-ml.so.1"
+        if env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS="$drv" PATH=${python}/bin \
+          ${pkgs.runtimeShell} -c ". ${driverNvml}; python -c '$load' libneighbour.so.1" 2>/dev/null; then
+          echo "the driver directory's other libraries are on the search path" >&2; exit 1
+        fi
+        out_env=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS=/nonexistent ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${LD_LIBRARY_PATH-unset}]\"")
+        [ "$out_env" = "[unset]" ] || { echo "no driver, yet LD_LIBRARY_PATH is $out_env" >&2; exit 1; }
+        echo ok > $out
+      '';
+
+  # The LLM engines' start-up imports, without a GPU: each environment that
+  # has soundfile loads libsndfile through it; SGLang's launcher answers
+  # --help in an empty environment, which imports its server's modules
+  # (they failed to import soundfile's library at start in IN11's window on
+  # gpu-server-001, 2026-11-29); and vLLM's OpenAI server module imports.
+  # vLLM's own CLI resolves its platform before it parses arguments, so its
+  # --help needs a GPU and cannot be the check.
+  llm-engines-check = pkgs.runCommand "inference-node-llm-engines-check" { } ''
+    export HOME=$TMPDIR
+    for env in ${vllm-env} ${sglang-env}; do
+      if [ -e $env/${python.sitePackages}/soundfile.py ]; then
+        env -i HOME=$TMPDIR $env/bin/python -I -c 'import soundfile; print(soundfile.__libsndfile_version__)'
+      fi
+    done
+    if ! err=$(env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${ah-sglang}/bin/ah-sglang --help 2>&1 > /dev/null); then
+      echo "ah-sglang --help fails with an empty environment:" >&2
+      echo "$err" | tail -20 >&2
+      exit 1
+    fi
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${vllm-env}/bin/python -I -c 'import vllm.entrypoints.openai.api_server'
+    echo ok > $out
+  '';
+
   # vLLM's own CLI (`vllm serve …`, the launch plan in
   # crates/ah-inference-node/src/engines.rs), as the node's `vllm` program.
   ah-vllm = pkgs.runCommand "ah-vllm-${vllm-env.pythonSet.vllm.version}" { } ''
@@ -1004,6 +1089,7 @@ let
     cat > $out/bin/ah-vllm <<EOF
     #!${pkgs.runtimeShell}
     set -eu
+    . ${driverNvml}
     exec ${vllm-env}/bin/vllm "\$@"
     EOF
     chmod +x $out/bin/ah-vllm
@@ -1016,6 +1102,7 @@ let
     cat > $out/bin/ah-sglang <<EOF
     #!${pkgs.runtimeShell}
     set -eu
+    . ${driverNvml}
     exec ${sglang-env}/bin/python -m sglang.launch_server "\$@"
     EOF
     chmod +x $out/bin/ah-sglang
@@ -1025,6 +1112,8 @@ in
   inherit
     ah-sglang
     ah-vllm
+    driver-nvml-check
+    llm-engines-check
     vllm-env
     sglang-env
     voice-engines-check
