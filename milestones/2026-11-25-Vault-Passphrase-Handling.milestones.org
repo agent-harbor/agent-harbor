@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The operator approves VP2's CLI/credentials.md amendment (VP2 Spec Changes: the vault_passphrase_source_refused code, passphrase_change_failed for a read failure, the .enc rules) and VP3's (VP3 Spec Changes: withheld_locked and the locked-vault report); VP3 defect 3 (push --account limits its conflicts), then VP4; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
-  :last_updated: 2026-11-27
-  :current_milestone: VP3
+  :next_steps: The operator approves VP2's CLI/credentials.md amendment (VP2 Spec Changes: the vault_passphrase_source_refused code, passphrase_change_failed for a read failure, the .enc rules) and VP3's defect-3 amendment (VP3 Spec Changes: unchanged objects under --account); VP4 next; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
+  :last_updated: 2026-11-29
+  :current_milestone: VP4
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
 
@@ -490,7 +490,7 @@
 
 ** VP3: Adding back a removed account seals it
    :PROPERTIES:
-   :status: in_progress
+   :status: done
    :depends_on: VP0
    :complexity: medium
    :END:
@@ -515,17 +515,24 @@
           the locked dry-run; and, with a passphrase, a rotating
           pre-removal object left by a locked mint. Spec conflict found on
           the way: =issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org=.)
-    - [ ] =push --account <NAME>= limits the push (and its =--dry-run=
+    - [x] =push --account <NAME>= limits the push (and its =--dry-run=
           report) to that account. Seen: the same dry-run reported 126
           conflicts across every account, to be resolved last-writer-wins.
           If the spec says otherwise, follow the spec and say so in the
-          issue.
+          issue. (The spec said the same; the preview alone ignored the
+          limit for conflicts and unchanged objects. Gap found on the way:
+          =issues/2026-11-28-push-dry-run-does-not-preview-the-tombstone-of-a-removal-recorded-while-the-vault-was-locked.org=.)
 
 *** Spec Changes
     - spec: specs/CLI/credentials.md
       sections: ah credentials sync / push / pull (the locked-vault parenthesis of the Q59 paragraph)
       summary: With a locked vault the report says the withheld objects' kinds are unknown -- withheld_locked true in the JSON report (false when the vault was open), and a text report that names the locked vault and does not call them rotating logins -- in --dry-run and --status as in a real push (defect 2). The spec named only the withheld list, so the wording and the new JSON field were undecided.
       commits: this commit (VP3 defect 2, branch vault-pass-vp3)
+      approval: approved 2026-11-29 by operator (relayed by fleet-proxy)
+    - spec: specs/CLI/credentials.md
+      sections: ah credentials sync / push / pull (the =--account= paragraph)
+      summary: =--dry-run= and =--status= apply the =--account= limit to what they show in the push direction "as pushed, withheld, in conflict or unchanged" (VP0's text named pushed, withheld and in conflict), and "what the pull direction would pull is shown as without =--account=" (was "the pull direction is unchanged", which next to the =unchanged= list read ambiguously). The preview's =unchanged= list is filled by the push direction only, so the spec was silent on whether it is limited (defect 3).
+      commits: this commit (VP3 defect 3, branch vault-pass-vp3)
       approval: pending
 
 *** Verification
@@ -576,6 +583,30 @@
       status: passing 2026-11-27 (failed before the fix, 2026-11-27, on the locked-mint store: the dry-run with the passphrase reported =withheld: [acct_acct-minted_claude]=, =withheld_locked: false=, so the text called it a rotating login, while the real push sealed the setup token over it and uploaded it)
       falsifying_mutation: With =previewed_withheld= returning =withheld_from_upload='s ids unfiltered (no =push_seals_as_shareable= check), the test fails at "the dry-run with the passphrase lists acct_acct-minted_claude as pushed" on the locked-mint store (the pre-fix run is that mutation).
       vacuity_guard: The rotating object is asserted present after the removal (opened, carrying the refresh token, kind rotating-token), and the real push's reseal is asserted afterwards, so the dry-run is checked against what the push does.
+    - test_name: test_push_dry_run_with_account_shows_only_that_accounts_objects
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: The issue's reproduction on temporary AH_HOME stores against a real in-process =ah-rest-server= relay. Device A (=ah credentials init=) mints a Claude setup token and a Gemini login as acct-a and as acct-b and pushes them; device B, a copy of A's store, re-mints both Claude tokens twice and pushes after each; A re-mints both Claude tokens (each now in conflict: changed here, relay ahead) and both Gemini logins (pushed). =push --dry-run --json= without =--account= shows acct-b's conflict, pushed and unchanged objects; with =--account acct-a= every id under pushed, conflicts, unchanged and withheld is acct-a's, and acct-a's conflict, pushed and unchanged objects are still there. The text dry-run's "conflicts resolved (last-writer-wins)" line names acct_acct-a_claude and nothing of acct-b, and its counts match the limited JSON. No token or passphrase reaches any output.
+      status: passing 2026-11-29 (failed before the fix, 2026-11-28, and again 2026-11-29: the limited dry-run's conflicts listed acct_acct-b_claude and its unchanged list acct-b's credential entries)
+      falsifying_mutation: With =preview_withheld= filtering =report.conflicts= by the withheld list only (the pre-fix code), the test fails at "`conflicts` names acct_acct-b_claude"; without the =unchanged= filter it fails at "`unchanged` names cred_acct-b_...".
+      vacuity_guard: The same dry-run without =--account= is asserted to show both accounts' conflicts, both Gemini logins as pushed and an unchanged object of each account, and the limited one to keep acct-a's.
+    - test_name: test_push_dry_run_account_selector_forms
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: On the same store, =push --dry-run --account claude:acct-a= shows only acct_acct-a_claude and its credential entries (its conflict included, acct-a's Gemini login not as pushed), and a bare =--account acct-a= shows acct-a's Claude conflict and its Gemini login as pushed.
+      status: passing 2026-11-29 (failed before the fix, 2026-11-28, and again 2026-11-29: claude:acct-a listed acct_acct-b_claude under conflicts)
+      falsifying_mutation: The pre-fix =preview_withheld= (conflicts unfiltered by the selection) fails it at "`conflicts` names acct_acct-b_claude".
+      vacuity_guard: Each form is asserted to keep a non-empty part of the report (the selected conflict; the Gemini login as pushed for the bare name).
+    - test_name: test_sync_status_with_account_limits_the_push_direction
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: On the same store, =sync --status --json --account acct-a= names only acct-a's objects under pushed, conflicts, unchanged and withheld, still shows acct-a's conflict, and still lists acct_acct-b_claude under pulled (the pull direction is not limited).
+      status: passing 2026-11-29 (failed before the fix, 2026-11-28, and again 2026-11-29: conflicts listed acct_acct-b_claude)
+      falsifying_mutation: As above; a fix that also filtered =pulled= fails at "the pull direction is not limited".
+      vacuity_guard: The status without =--account= is asserted to show acct-b's conflict and an unchanged object of acct-b.
+    - test_name: test_push_with_account_leaves_other_accounts_alone
+      file: crates/ah-cli/tests/credentials_push_account_limit.rs
+      description: On the same store, a real =push --json --account claude:acct-a= lists nothing of acct-b or acct-a's Gemini login under pushed, conflicts or pulled, resolves acct-a's Claude conflict, and leaves the relay's and A's local versions of every acct-b object and of acct-a's Gemini login unchanged; then =push --account acct-a= uploads acct-a's Gemini login (its relay version advances) and still leaves every acct-b object as it was on the relay and on A.
+      status: passing 2026-11-29 (passed before the fix too, 2026-11-28, and again 2026-11-29 with the fix reverted: =sync_pass= already limited the real upload; kept as a guard)
+      falsifying_mutation: =sync_pass= without its =only= filter on =to_push= uploads and resolves acct-b's Claude conflict and fails at "the relay's acct_acct-b_claude is not replaced".
+      vacuity_guard: The relay and A are asserted to hold acct-b's objects before the push, with acct_acct-b_claude in conflict (the relay's version above A's, so a push ignoring the limit would resolve it), and acct-a's conflict is asserted resolved, so the limit (not a push that did nothing) leaves acct-b alone.
 
 *** Implementation Details
     - Defect 1 (=mint= into a pending removal), recorded as
@@ -679,6 +710,36 @@
       not call the withheld objects rotating logins -- in =--dry-run= and
       =--status= as in a real push. Why: the spec named only the =withheld=
       list, so the report's wording and the new JSON field were undecided.
+    - Defect 3 (=push --dry-run --account= reported every account's
+      conflicts), recorded as
+      =issues/2026-11-25-push-dry-run-with-account-reports-the-conflicts-of-every-account.org=,
+      closed by deleting that file. The spec said what the plan expected
+      (VP0 had named conflicts), so nothing in the plan changed. Cause,
+      confirmed by the tests above failing before the fix: the preview
+      (=VaultSyncClient::dry_run=) fills =pushed=, =conflicts= and
+      =unchanged= from the push direction over every local object, and
+      =preview_withheld= limited only =pushed= and the withheld list by the
+      =--account= selection; =conflicts= and =unchanged= were filtered by
+      the withheld list alone. The real push was already limited: =sync_pass=
+      uploads (and so resolves conflicts for) only the selected objects, and
+      the test of the real push passed before the fix.
+    - Fix: =preview_withheld= applies the selection to =conflicts= and
+      =unchanged= as to =pushed=; =pulled= is left unlimited, as the spec
+      says. =unchanged= is filled from the push direction only, so it is
+      limited too in =--status=.
+    - Spec amendment (defect 3): =specs/CLI/credentials.md= § "ah
+      credentials sync / push / pull", the =--account= paragraph, now says
+      =--dry-run= and =--status= limit what they show in the push direction
+      "as pushed, withheld, in conflict or unchanged", and that what the
+      pull direction would pull "is shown as without =--account=". Why: the
+      spec did not say whether the =unchanged= list is limited, and "the
+      pull direction is unchanged" read ambiguously next to that list.
+    - Not fixed, recorded: an unlocked =push --dry-run= does not preview
+      the tombstone a real push seals and uploads for a removal recorded
+      while the vault was locked
+      (=issues/2026-11-28-push-dry-run-does-not-preview-the-tombstone-of-a-removal-recorded-while-the-vault-was-locked.org=;
+      it also notes that a =push --account= seals every pending removal,
+      selected or not, which no spec decides).
 
 ** VP4: The proxy's store seals without a prompt (infra)
    :PROPERTIES:

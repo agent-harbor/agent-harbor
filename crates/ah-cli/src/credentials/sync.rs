@@ -791,8 +791,9 @@ pub(crate) async fn without_stored_handovers(
 /// ([`vault_bridge::push_seals_as_shareable`]): it is shown as pushed when
 /// the preview covers the push direction (`pushes`).
 /// `only` (`--account`) limits the upload as [`sync_pass`] does: objects of
-/// other accounts are not shown as pushed or withheld; what would be pulled
-/// is shown unchanged.
+/// other accounts are not shown as pushed, withheld, in conflict or
+/// unchanged ([`VaultSyncClient::dry_run`] fills those lists from the push
+/// direction only); what would be pulled is shown as without `--account`.
 async fn preview_withheld(
     vault: &mut Vault,
     credentials_config: &CredentialsConfig,
@@ -829,8 +830,13 @@ async fn preview_withheld(
             }
         }
     }
+    // Every list the push direction fills is limited by `--account`: a
+    // conflict is an object the push would upload and resolve, and an
+    // unchanged one an object it compared. `pulled` is left as it is (the
+    // pull direction is not limited).
     report.pushed.retain(|id| !ids.contains(id) && selected(id));
-    report.conflicts.retain(|id| !ids.contains(id));
+    report.conflicts.retain(|id| !ids.contains(id) && selected(id));
+    report.unchanged.retain(selected);
     Ok(Withheld {
         ids: ids.into_iter().filter(selected).collect(),
         locked,

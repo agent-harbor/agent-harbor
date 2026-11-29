@@ -1814,8 +1814,8 @@ DESCRIPTION
   handed over or adopted, only their objects (and their handover objects) are uploaded, and
   browser profiles and factors are left alone. A value that names no account fails the command
   before anything changes. `--dry-run` and `--status` apply the same limit to what they show
-  in the push direction, as pushed, withheld or in conflict (they do not preview adoption); the
-  pull direction is unchanged.
+  in the push direction, as pushed, withheld, in conflict or unchanged (they do not preview
+  adoption); what the pull direction would pull is shown as without `--account`.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
