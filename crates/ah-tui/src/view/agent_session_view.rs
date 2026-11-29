@@ -1819,6 +1819,25 @@ pub fn render_agent_session(
             }
         }
     }
+    // Room left once the cards up to the window's end are all drawn (the
+    // window is shorter than the screen: it was sized by an earlier render
+    // at another size, or by taller cards) is filled with the cards after
+    // it, so the screen never shows empty space while cards are left out.
+    if let Some(last) = card_data.last().map(|card| card.0) {
+        let after: Vec<usize> = window
+            .display
+            .iter()
+            .copied()
+            .filter(|idx| *idx != hero_idx)
+            .skip_while(|idx| *idx != last)
+            .skip(1)
+            .collect();
+        for idx in after {
+            if !fit_card(idx, &mut card_data, &mut total_height) {
+                break;
+            }
+        }
+    }
     // The scroll counts its window in the cards that fit (see
     // `AgentSessionViewModel::window_len`).
     vm.record_fitted_cards(card_data.len());

@@ -873,9 +873,14 @@ fn test_every_card_is_reachable_by_page_up_in_a_short_terminal() {
     const HEIGHT: u16 = 30;
     let events = create_scrollable_timeline(12);
     let mut vm = vm_with_events("short-terminal", events, usize::from(HEIGHT) - 4);
+    // As the session viewer shows a recording (no task entry), so the keys
+    // go to the timeline rather than to the task entry's text area.
+    vm.set_show_task_entry(false);
 
     let first_card = "Fix the authentication bug";
-    let newest_card = "cargo test";
+    // The last card of the timeline area: the newest row, `cargo test`, is
+    // the hero card, which is drawn in its own area below the timeline.
+    let newest_card = "Analyzing step 10 of the fix";
     let mut screen = rendered_text(&vm, WIDTH, HEIGHT);
     assert!(
         screen.contains(newest_card),

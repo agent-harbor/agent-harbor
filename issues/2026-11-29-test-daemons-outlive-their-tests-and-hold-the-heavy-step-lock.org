@@ -1,0 +1,50 @@
+#+TITLE: Test daemons outlive their tests and hold the host's heavy-step lock
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ a2340949b3
+  :area: crates/ah-rest-server/tests (email_*, chat_matrix_addressed_only), crates/ah-tui/tests (tui_dashboard_*plugin*, status_row_contributed_widgets)
+  :END:
+
+* Observed
+
+  A nextest run of =ah-rest-server= and =ah-tui= in a dev shell, started as
+  =flock ~/.promote-heavy.lock scripts/run-test-suite.sh ... cargo nextest
+  run -p ah-rest-server -p ah-tui ...= (the agents' heavy-step rule), ended
+  (=NEXTEST=100=, 189 failed of 10218) and left three processes running,
+  reparented to the session supervisor, with the working directory of the
+  test crate:
+
+  - two =mailpit --smtp 127.0.0.1:<port> --listen 127.0.0.1:<port> ...=
+    (cwd =crates/ah-rest-server=), 51 minutes old;
+  - =node .../node_modules/.bin/tsx .../js-libs/plugin-host/src/serve.ts=
+    (cwd =crates/ah-tui=), 27 minutes old.
+
+  Each held the lock file's descriptor, which =flock= passes to the command
+  it runs and every child inherits, so =/proc/locks= kept naming the
+  finished run's =flock= as the holder and every other agent on the host
+  waited behind it until the three were killed by PID. The same happened
+  after an earlier run of the same suite that was stopped with SIGTERM to
+  nextest (two =mailpit= processes).
+
+* Expected
+
+  A test that starts a helper process stops it when the test ends, passed
+  or failed (=AGENTS.md= "Test writing guidelines"; the test-daemon notes
+  in =AGENTS.md= about =scripts/run-test-suite.sh= selecting the daemon).
+  A helper that must outlive one test is owned by the suite's setup and
+  torn down with it. No helper should keep a descriptor it was not meant
+  to inherit: a long-lived child of a test should close inherited
+  descriptors (or the harness should start it with only the ones it
+  needs), so a lock held by the runner is released when the runner ends.
+
+* Confirmation
+
+  Run =scripts/run-test-suite.sh cargo nextest run -p ah-rest-server -E
+  'binary(email_first_message) | binary(email_correspondence)'= under
+  =flock= and, after it returns, list processes that have
+  =~/.promote-heavy.lock= open (=ls -l /proc/*/fd=): today a =mailpit= is
+  among them. The same for =-p ah-tui -E 'binary(tui_dashboard_pty_plugin_panel)'=
+  and the plugin host.

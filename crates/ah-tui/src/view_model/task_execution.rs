@@ -1956,6 +1956,18 @@ impl TaskExecutionViewModel {
 /// Callers that need deterministic time (notably the scenario snapshot
 /// runner) should use [`process_activity_event_with_clock`] and pass a
 /// [`crate::clock::ManualClock`].
+/// The line a finished tool's card shows: the last non-blank line of its
+/// output (what the call printed last; a wrapper an agent puts first, such as
+/// Codex's chunk header, is not it), or `Completed` for an output with none.
+fn tool_output_last_line(output: &str) -> String {
+    output
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("Completed")
+        .to_string()
+}
+
 pub fn process_activity_event(
     activity_entries: &mut Vec<AgentActivityRow>,
     event: &SessionEvent,
@@ -2030,6 +2042,23 @@ pub fn process_activity_event_with_clock(
             status,
             ..
         } => {
+            // A recording can hold a call's result before the call itself (the
+            // recorder writes a `tool_use` once its snapshot is taken), so the
+            // result may already have made this call's row: complete it with
+            // what only the call carries.
+            if let Some(AgentActivityRow::ToolUse {
+                tool_name: row_tool_name,
+                command,
+                start_time,
+                ..
+            }) = activity_entries.iter_mut().rev().find(|entry| {
+                matches!(entry, AgentActivityRow::ToolUse { tool_execution_id: exec_id, .. } if exec_id == tool_execution_id)
+            }) {
+                *row_tool_name = tool_name.clone();
+                *command = command_from_tool_args(tool_name, tool_args);
+                *start_time = clock.now();
+                return true;
+            }
             // Add new tool use entry, carrying the actual command line for
             // shell/bash-like tools so the RAN card renders the real command
             // (`$ echo …`) instead of just the tool name (`$ Bash`).
@@ -2092,12 +2121,13 @@ pub fn process_activity_event_with_clock(
             modified = true;
         }
         SessionEvent::ToolResult {
-            tool_name: _,
+            tool_name,
             tool_output,
             tool_execution_id,
             status: result_status,
             ..
         } => {
+            let output_line = tool_output_last_line(tool_output);
             // Update existing tool use entry to mark as completed
             if let Some(AgentActivityRow::ToolUse {
                 ref mut completed,
@@ -2112,22 +2142,27 @@ pub fn process_activity_event_with_clock(
                 *status = *result_status;
                 // Record completion time for static timestamp display
                 *end_time = Some(clock.now());
-                // Set last_line to first line of final output if not already set
+                // The output's last line, unless the call already streamed one.
                 if last_line.is_none() {
-                    *last_line = Some(
-                        tool_output
-                            .lines()
-                            .next()
-                            .unwrap_or("Completed")
-                            .to_string(),
-                    );
+                    *last_line = Some(output_line);
                 }
                 modified = true;
             } else {
-                debug!(
-                    "Tool result for unknown tool execution ID: {}",
-                    tool_execution_id
-                );
+                // The result came before its call (a recording writes a
+                // `tool_use` once its snapshot is taken): the result makes the
+                // call's row, and the call fills in its command when it comes.
+                activity_entries.push(AgentActivityRow::ToolUse {
+                    tool_name: tool_name.clone(),
+                    command: None,
+                    tool_execution_id: tool_execution_id.clone(),
+                    last_line: Some(output_line),
+                    completed: true,
+                    status: *result_status,
+                    pipeline: None,
+                    start_time: clock.now(),
+                    end_time: Some(clock.now()),
+                });
+                modified = true;
             }
         }
         SessionEvent::Status { .. } => {
@@ -2952,6 +2987,47 @@ mod tests {
             tool_execution_id: "exec-1".to_string(),
             status: ToolStatus::Completed,
             ts: Utc::now(),
+        }
+    }
+
+    /// A tool's card shows the last line its output printed, and a result
+    /// that comes before its call (as a recording can hold them: the recorder
+    /// writes a `tool_use` once its snapshot is taken) still completes the
+    /// call's one row instead of being dropped
+    /// (`specs/Clickable-Identifiers.md` CLK-AREQ1: a path a tool printed is
+    /// on the Agent Activity card, where its mark can be clicked).
+    #[test]
+    fn a_tool_result_before_its_call_completes_one_row_with_the_last_output_line() {
+        let output =
+            "Chunk ID: 6ad9ea\nProcess exited with code 0\nOutput:\nhelpers live in src/bar.rs\n\n";
+        let tool_use = SessionEvent::ToolUse {
+            tool_name: "exec_command".to_string(),
+            tool_args: serde_json::json!({ "cmd": "printf x" }),
+            tool_execution_id: "exec-1".to_string(),
+            status: ToolStatus::Started,
+            ts: Utc::now(),
+        };
+        for order in [
+            [tool_use.clone(), tool_result_event(output)],
+            [tool_result_event(output), tool_use.clone()],
+        ] {
+            let mut rows = Vec::new();
+            for event in &order {
+                assert!(process_activity_event(&mut rows, event, 100));
+            }
+            assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
+            let AgentActivityRow::ToolUse {
+                tool_name,
+                last_line,
+                completed,
+                ..
+            } = &rows[0]
+            else {
+                panic!("a tool row: {rows:?}");
+            };
+            assert_eq!(tool_name, "exec_command");
+            assert!(*completed);
+            assert_eq!(last_line.as_deref(), Some("helpers live in src/bar.rs"));
         }
     }
 

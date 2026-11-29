@@ -334,7 +334,7 @@ import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
  * look the way the page they leave does): the Activity or Terminal view they picked and
  * whether the sessions sidebar is open. Pages kept side by side share one of these.
  */
-/** What makes two text-placed terminal marks the same mark. */
+/** What makes two terminal marks placed by their line text the same mark. */
 function textSpanKey(span: TerminalTextSpan): string {
   return `${span.lineText}\u0000${span.start}\u0000${span.end}\u0000${span.targets[0]?.path ?? ''}`;
 }
