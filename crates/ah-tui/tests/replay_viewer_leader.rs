@@ -357,9 +357,10 @@ async fn the_followers_open_their_popups() {
 }
 
 /// `Esc` leaves leader mode without arming the exit confirmation; the leader
-/// again, the live recorder's other followers and commands, and the viewer's
-/// own keys leave it and are discarded: leader `q` does not quit, leader `/`
-/// starts no search, leader `i` opens no overlay.
+/// again, the live recorder's other followers (`h`, `?`, `a`, `Tab`, `t`,
+/// `g`, `e`) and commands, and the viewer's own keys leave it and are
+/// discarded: leader `q` does not quit, leader `/` starts no search, leader
+/// `i` opens no overlay.
 #[tokio::test]
 async fn esc_and_other_keys_leave_leader_mode() {
     let mut fx = Fixture::new(2).await;
@@ -378,7 +379,12 @@ async fn esc_and_other_keys_leave_leader_mode() {
         key(KeyCode::Char('h')),
         key(KeyCode::Char('?')),
         key(KeyCode::Char('a')),
+        // The switch to the AH TUI and the workspace tools' followers
+        // (LRK-AREQ9): a replay opens no tool from the keyboard.
+        key(KeyCode::Tab),
         key(KeyCode::Char('t')),
+        key(KeyCode::Char('g')),
+        key(KeyCode::Char('e')),
         key(KeyCode::F(4)),
         key(KeyCode::F(10)),
         key(KeyCode::F(6)),
