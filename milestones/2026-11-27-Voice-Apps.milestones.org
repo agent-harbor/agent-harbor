@@ -187,11 +187,12 @@
     - [ ] On the fleet's rpi2 (the OSMC Pi's hardware), each endpoint candidate's cost also measured with a 1080p H.264 video decoding at the same time, for the living-room endpoint (voice-apps question 4, D24)
       2026-11-29, cost only, on the OSMC Pi itself with Kodi idle (operator's approval, question 7): C1 needs 125 % (int8) or 128 % (fp32) of one core in real time with 1 thread, and 3.1 cores with 2; Silero VAD needs 33 %. So C1 does not fit a Pi 2. Results in PoC/voice-mode/voice-apps/results/pi2-cost-2026-11-29.json (question 8). The video-decoding condition is not measured yet. The fleet's rpi2 turned out to be a production edge appliance (the fleet's Alertmanager and probes, infra docs/dossiers/rpi2.md), so cost runs go on the OSMC Pi with the operator's approval instead.
     - [ ] Recall, false alarms per hour of neutral audio, the latency from the word to the hit, CPU and resident memory on m1-mini (measurement only, no builds there) and on the fleet's rpi2
+    - [ ] An echo-cancellation check on the toy room's phone (the Pixel), required for a call endpoint (D18, operator 2026-11-29): a fixture played by the phone's own speaker while its echo-cancelled capture records, the residual level reported; a watched session with the phone, on his word
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p1_results.py
       description: Recomputes every figure from the stored results; refuses a corpus whose hash differs from the pre-registration
-      threshold: to be pre-registered here and approved by the operator before the run
+      threshold: preregistration.md § Proposed thresholds, approved as a ranking 2026-11-29 by Zahary Karadjov (question 3)
       status: pending
 
 ** VA-P2: Verifier bench (rules, agent, rules-then-agent)
