@@ -1,0 +1,150 @@
+#+TITLE: A Google login's 401 that the proxy refreshes is passed on to agy and Gemini CLI, which never retry it, so the request fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0204ff72ac
+  :area: specs/Remote-LLM-Proxy-Google-Logins.md, specs/Remote-LLM-Proxy-Held-Logins.md, specs/Remote-LLM-Proxy-Account-Selection.md, crates/llm-api-proxy/src/remote/injection.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the remote-llm-proxy cluster, batch ah-b2), checked 2026-11-29
+  :END:
+
+* Observed
+
+  The remote proxy's rule for a Google login (agy, Gemini CLI) rests on the
+  agent retrying after a =401=, and the same document says neither agent
+  does.
+
+  The rule. =specs/Remote-LLM-Proxy-Google-Logins.md= § "Serving without
+  custody", the *When.* item: the proxy refreshes "after an upstream `401`
+  answered to a request that carried the current access token (the `401`
+  is then passed on, as for a held login, Q21)".
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § "Runtime switching and
+  wait-out" repeats it: "A `401` to a login the proxy refreshes (held,
+  Google) keeps Q21: the login is refreshed and the `401` passed on".
+
+  The reason the rule gives. =specs/Remote-LLM-Proxy-Held-Logins.md=
+  § "Decisions", *Upstream `401` for a held login*: "_Resolved (Q21):_ the
+  proxy refreshes (or joins the refresh in flight) and passes the `401` to
+  the agent, whose own recovery retries the request; the retry carries the
+  new token."
+
+  What the agents do. =specs/Remote-LLM-Proxy-Google-Logins.md=
+  § "What the device's agy sees":
+
+  #+begin_quote
+  - **agy never refreshes during a session.** agy refreshes only when its
+    token's `expiry` has passed (observed with agy 1.4.5: a Cloud Code `401`
+    answered to an unexpired token is reported as an error, not refreshed),
+    and the placeholder's is a year ahead.
+  #+end_quote
+
+  § "Gemini CLI": "Gemini CLI refreshes five minutes before `expiry_date`
+  (`eagerRefreshThresholdMillis`) and, with an `expiry_date` set, never after
+  a `401`; the proxy's own margin and `401` rule are agy's." Its placeholder
+  carries ="expiry_date": "<one year ahead, milliseconds>"= (same section).
+
+  The reasoning. Q21 is correct for an agent whose recovery retries after a
+  =401=. For agy and Gemini CLI the document records, from observation, that
+  a =401= on an unexpired token is reported as an error, and both run on a
+  placeholder that does not expire for a year. So when Google invalidates an
+  access token before its expiry, the proxy's refresh succeeds and the
+  user's request still fails: the new token is used only by whatever request
+  the user or the agent's caller sends next. The two statements cannot both
+  hold for these two agents.
+
+  The implementation follows the rule.
+  =crates/llm-api-proxy/src/remote/injection.rs=, the replay decision after
+  an upstream fault: "Q21: a login the proxy refreshes was refreshed by the
+  status observer; its 401 is passed on for the agent to retry", followed by
+  =return ReplayDecision::PassOn;=. The integration test
+  =crates/llm-api-proxy/tests/remote_google_login.rs=
+  (=agy_google_login_is_served_and_refreshed_on_the_proxy_host=) checks "the
+  forced 401 is passed to the device", then sends the retry itself
+  ("the retry is served with the new token"): the retry agy would not make
+  is made by the test.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Google-Logins.md= § "What the device's agy sees" and
+  § "Gemini CLI" record the agents' behaviour as observed, so they govern
+  over a rule whose stated reason is an agent behaviour these agents lack.
+  The documents agree that, for a Google login, a request that met a =401=
+  on the current access token is served with the refreshed token without
+  the agent having to retry it. The proxy already has the mechanism: a
+  switch replays a fully read =401=, =403= or =429= before any byte is passed
+  on, with "the body is the one the agent sent"
+  (=Remote-LLM-Proxy-Account-Selection.md= § "Runtime switching and
+  wait-out").
+
+* Evidence
+
+  A comparison over the documents at agent-harbor =agents= @ 0204ff72ac,
+  run 2026-11-29 (Linux):
+
+  #+begin_src sh
+  grep -n -e 'whose own recovery retries the request' specs/Remote-LLM-Proxy-Held-Logins.md
+  grep -n -e 'is then passed on, as for a held login, Q21' \
+          -e 'answered to an unexpired token is reported as an error' \
+          -e 'never after$' -e 'the proxy.s own margin and .401. rule are agy.s' \
+          specs/Remote-LLM-Proxy-Google-Logins.md
+  grep -n -e 'login the proxy refreshes (held, Google' specs/Remote-LLM-Proxy-Account-Selection.md
+  grep -n -e '"the forced 401 is passed to the device"' crates/llm-api-proxy/tests/remote_google_login.rs
+  #+end_src
+
+  #+begin_example
+  330:  passes the `401` to the agent, whose own recovery retries the request; the
+  115:  is then passed on, as for a held login, Q21). One refresh in flight per
+  250:  answered to an unexpired token is reported as an error, not refreshed),
+  321:(`eagerRefreshThresholdMillis`) and, with an `expiry_date` set, never after
+  322:a `401`; the proxy's own margin and `401` rule are agy's.
+  609:A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
+  349:        "the forced 401 is passed to the device",
+  #+end_example
+
+  All four statements stand together at that commit: the pass-on rule, its
+  reason (the agent retries), and the two observations that the agents do
+  not. The agents' behaviour itself was not re-run here; it is the
+  project's own recorded observation (agy 1.4.5; Gemini CLI 0.64.0 and
+  0.40.1 per the document's implementation status). The snapshot the
+  review read (=d99fdcbdc6=) has the same statements.
+
+  An independent reader (a fresh sub-agent given only the claim and its
+  citations) upheld it, with two notes applied here: the harm is one failed
+  operation per invalidation, not a stuck session (the next request carries
+  the new token), and the path is reached only when Google invalidates a
+  token that has not expired, because the proxy refreshes five minutes
+  ahead. The finder rated it high; the reader set =medium= for that reach.
+
+  Searched =issues/= at 0204ff72ac (=grep -il= for =Q21=, =passed on=, =agy
+  never refreshes=) and the archive (=git log origin/agents -i -S= over
+  =issues/=, full history, for the same terms): no record of this. Related,
+  not a duplicate:
+  =2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org=
+  (the organization refusal, the exception to the Q21 pass-on).
+
+* Related
+
+  - [[file:../specs/Remote-LLM-Proxy-Google-Logins.md][Remote-LLM-Proxy-Google-Logins.md]] § "Serving without custody", § "What the device's agy sees", § "Gemini CLI".
+  - [[file:../specs/Remote-LLM-Proxy-Held-Logins.md][Remote-LLM-Proxy-Held-Logins.md]] § "Decisions" (Q21).
+  - [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § "Runtime switching and wait-out", § "What counts as a `401`".
+
+* Confirmation
+
+  The contradiction is demonstrated by the comparison under =* Evidence=. A
+  lint is not proposed: the statements are prose.
+
+  The behaviour it predicts can be shown by an attack-shaped integration
+  test in =crates/llm-api-proxy/tests/remote_google_login.rs=, beside
+  =agy_google_login_is_served_and_refreshed_on_the_proxy_host=: with the
+  provider simulator, force one Google-style =401= to the current access
+  token, send one Cloud Code request from the device, and assert that this
+  same request is answered =200= with the refreshed token and that exactly
+  one refresh grant was made. Today it is answered =401= (the existing
+  check "the forced 401 is passed to the device" shows it). Control: the
+  same request without the forced =401= is answered =200=. A real-agent run
+  (agy 1.4.5, Gemini CLI 0.64.0) with a forced =401= would show the user-
+  visible failure; it needs the agents and is not required for the test.
+  Linux and macOS, as the existing test runs.
