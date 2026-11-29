@@ -82,7 +82,7 @@
 ##   destroy   delete the warm snapshot, the domain and its overlays.
 ##
 ## Needs on the host: KVM, libvirt (qemu:///session works), virt-install,
-## sshpass, tesseract; the Windows golden (a cloudbase-init image whose
+## sshpass, tesseract, ffmpeg; the Windows golden (a cloudbase-init image whose
 ## `admin` account takes the password in $UAC_GUEST_ADMIN_PASSWORD over
 ## OpenSSH, and has PowerShell 7). Built with gosti and GuiAssert on the Nim
 ## path (host/build.sh).
@@ -93,7 +93,7 @@
 ## (issues/2026-11-29-gosti-has-no-guest-keyboard-input-and-restore-drops-the-ssh-forward.md);
 ## once gosti has the method, `sendChord` calls it instead.
 
-import std/[json, os, options, parseopt, sequtils, strutils, tables, times]
+import std/[json, os, options, osproc, parseopt, sequtils, strutils, tables, times]
 import vm_harness/types
 import vm_harness/backends/libvirt
 import gui_assert/ocr
@@ -229,6 +229,21 @@ proc consentRunning(r: var Runner): bool =
   except CatchableError:
     result = false
 
+proc promptOnScreen(r: var Runner, frame: string): bool =
+  ## Takes a frame (PNG) and tells whether it shows the prompt on the secure
+  ## desktop. `virsh screenshot` writes PNG whatever the file name says
+  ## (libvirt 12.2), so the frame is converted to a binary PPM with ffmpeg
+  ## for `looksLikeSecureDesktopPrompt`, and the PPM is removed.
+  r.backend.captureScreenshot(r.vm, frame)
+  let ppm = frame & ".ppm"
+  let ffmpeg = findExe("ffmpeg")
+  if ffmpeg.len == 0: raise newException(IOError, "ffmpeg is not on PATH")
+  let rc = execCmd(quoteShellCommand([ffmpeg, "-loglevel", "error", "-y", "-i", frame,
+                                      "-f", "image2", "-c:v", "ppm", ppm]))
+  if rc != 0: raise newException(IOError, "ffmpeg could not convert " & frame)
+  try: result = looksLikeSecureDesktopPrompt(readFile(ppm))
+  finally: removeFile(ppm)
+
 type PromptRecord = object
   facts: PromptFacts
   frame: string
@@ -285,9 +300,8 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
       continue
     if consentSince == 0.0: consentSince = epochTime()
     inc n
-    frame = dir / ("frame-" & align($n, 3, '0') & ".ppm")
-    r.backend.captureScreenshot(r.vm, frame)
-    if looksLikeSecureDesktopPrompt(readFile(frame)): break
+    frame = dir / ("frame-" & align($n, 3, '0') & ".png")
+    if r.promptOnScreen(frame): break
     # A prompt Windows holds back flashes a UAC button on the taskbar (see
     # the header). Activate the newest taskbar button (the UAC one) from the
     # keyboard, at most every 20 s; look again before Enter, which on the
@@ -298,9 +312,8 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
       r.sendChord(@["KEY_END"]); sleep(1000)
       activatedAt = epochTime()
       inc n
-      frame = dir / ("frame-" & align($n, 3, '0') & ".ppm")
-      r.backend.captureScreenshot(r.vm, frame)
-      if looksLikeSecureDesktopPrompt(readFile(frame)):
+      frame = dir / ("frame-" & align($n, 3, '0') & ".png")
+      if r.promptOnScreen(frame):
         r.say(step & ": the prompt came up; not pressing Enter")
         break
       r.sendChord(@["KEY_ENTER"])
@@ -323,8 +336,8 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
       result.closed = true
       break
   # Then read what the prompt said, from the frame it was answered on.
-  copyFile(frame, dir / "prompt.ppm")
-  result.facts = r.ocrFacts(dir / "prompt.ppm")
+  copyFile(frame, dir / "prompt.png")
+  result.facts = r.ocrFacts(dir / "prompt.png")
   r.say(step & ": prompt: program '" & result.facts.programName & "', publisher '" &
         result.facts.publisher & "', origin '" & result.facts.fileOrigin & "'" &
         (if result.facts.credentials: ", asks for credentials" else: ""))

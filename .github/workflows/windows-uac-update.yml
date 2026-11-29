@@ -252,7 +252,7 @@ jobs:
         shell: bash
         run: |
           missing=()
-          for t in virsh virt-install qemu-img sshpass tesseract nim nix curl unzip; do
+          for t in virsh virt-install qemu-img sshpass tesseract ffmpeg nim nix curl unzip; do
             command -v "$t" >/dev/null || missing+=("$t")
           done
           [ -e /dev/kvm ] || missing+=(/dev/kvm)
