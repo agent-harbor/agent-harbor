@@ -210,7 +210,10 @@ class WhisperServer:
             self.port = s.getsockname()[1]
         self.proc = subprocess.Popen(
             ["whisper-server", "-m", str(MODELS / "ggml-small.bin"), "-l", "bg", "-t", str(threads),
-             "--host", "127.0.0.1", "--port", str(self.port)],
+             "--host", "127.0.0.1", "--port", str(self.port)]
+            # On macOS whisper.cpp uses the GPU (Metal) by default; VA_P1_WHISPER_CPU_ONLY=1
+            # passes --no-gpu so its CPU share is comparable with the other candidates.
+            + (["--no-gpu"] if os.environ.get("VA_P1_WHISPER_CPU_ONLY") == "1" else []),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(120):
             try:
@@ -377,6 +380,7 @@ def cost(a) -> int:
             "pct_of_one_core": round(100 * cpu / audio, 1),
             "peak_rss_mb_bench_process": round(rss_mb, 1),
             "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+            "whisper_cpu_only": os.environ.get("VA_P1_WHISPER_CPU_ONLY") == "1",
             "load_start": load0, "load_end": host_load(), "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     print(json.dumps(rec_, ensure_ascii=False))
     return 0
