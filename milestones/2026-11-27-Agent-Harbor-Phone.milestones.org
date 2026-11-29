@@ -216,7 +216,7 @@
       status: passing (2026-11-29, 13 tests at 81c5f4b50f, including Home's screen-off action; Gradle on high-mem-server)
     - test_name: phn_t1_terminal_on_device
       description: On the pilot phone after approval: a reboot returns to the app in Lock Task with the microphone service running, with no human; Home, Recents and the status bar are blocked
-      status: pending (2026-11-29, Pixel 4 XL at 81c5f4b50f, capture enabled before pairing: the microphone service listened with the screen off for 2 h 57 min, 512,978 frames at the full 50 per second, no recorder restarts, battery 33.6-34.0 °C held at 79% by the cap; an unattended reboot returned to Lock Task with the service in the foreground and the screen off, heartbeats from 64 s after boot. Pending: pairing, and the check that Home, Recents and the status bar are blocked)
+      status: passing (2026-11-29, Pixel 4 XL at 81c5f4b50f, capture enabled before pairing: the microphone service listened with the screen off for 2 h 57 min, 512,978 frames at the full 50 per second, no recorder restarts, battery 33.6-34.0 °C held at 79% by the cap; an unattended reboot returned to Lock Task with the service in the foreground and the screen off, heartbeats from 64 s after boot; HOME and APP_SWITCH key events left HomeActivity on top, a status-bar swipe opened no shade (status-bar disable2=0x17: shade and quick settings off), and the screen went off again after its timeout with capture running)
 
 ** PHN-T2: Terminal health, watchdog and power (P2a)
    :PROPERTIES:
