@@ -1018,12 +1018,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the first "Pending operator approval (FM2 slice S3, 2026-11-29)" block, after "Where it runs and what is recorded")
       summary: Proposed by the slice S3 review as a reading of "It inherits the parent's repository history", describing what S3 built: a parent that is a session of this machine's daemon hands over its whole persisted account affinity, history exposure included; a parent on another server hands over only its session view's =accountAffinity= (its account and permitted accounts), so the seeded session inherits that account when permitted but not the parent's history-exposed repositories, because the REST session view carries no such field and adding one changes the REST contract. Built; an operator ruling replaces it.
-      commits: (this slice's commit)
+      commits: 0ebd4df756
       approval: pending
     - spec: specs/Persistent-Agents.md
       sections: Seeding a session (the second "Pending operator approval (FM2 slice S3, 2026-11-29)" block)
       summary: Proposed by the slice S3 review: where =--json= reports the import's coverage, which the approved text leaves open. The launch prints one JSON object on its own stdout line, ={"seededFrom": <the import record>, "coverage": <the import's coverage>}=, after the preflight and before any other output, so a =--detach --json= caller reads that line before the detach object. Built; an operator ruling replaces it.
-      commits: (this slice's commit)
+      commits: 0ebd4df756
       approval: pending
 
 *** Deliverables
