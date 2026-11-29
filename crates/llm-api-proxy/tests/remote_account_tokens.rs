@@ -1,9 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah_llm_proxy_account_tokens_total{agent,account,direction}`: the tokens
-//! of each request `serve-remote` served, counted once per request from its
-//! usage record, by the window meter's kind (milestone M6c of
+//! `ah_llm_proxy_account_tokens_total{agent,account,plan,direction}`: the
+//! tokens of each request `serve-remote` served, counted once per request from
+//! its usage record, by the window meter's kind, under the priced plan the
+//! account's recorded plan tier maps to (milestone M6c of
 //! `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`;
 //! `specs/Remote-LLM-Proxy.md` § Metrics; the fit it feeds is
 //! `specs/Credentials-Management.md` § Plan cost, "Mix rescale").
@@ -33,7 +34,9 @@ use std::sync::Mutex;
 
 use ah_rest_api_contract::LlmProxyIntrospectionResponse;
 use llm_api_proxy::admin::PrometheusText;
-use llm_api_proxy::remote::usage_metrics::{UsageCounters, render_usage};
+use llm_api_proxy::remote::usage_metrics::{
+    AccountPlanTier, UNMAPPED_PLAN, UsageCounters, plan_label, render_usage,
+};
 
 #[path = "support/remote_proxy.rs"]
 mod support;
@@ -52,8 +55,19 @@ const USAGE_A: &str = r#"{"id":"msg_tokens_a","usage":{"input_tokens":100,"cache
 /// Account B's usage: no cache at all.
 const USAGE_B: &str = r#"{"id":"msg_tokens_b","usage":{"input_tokens":7,"output_tokens":11}}"#;
 
-/// The `direction` -> count map of `account`'s account_tokens_total series.
+/// The `direction` -> count map of `account`'s account_tokens_total series
+/// (every plan's).
 fn directions_of(text: &str, account: &str) -> BTreeMap<String, f64> {
+    let mut sums = BTreeMap::new();
+    for ((_, direction), count) in series_of(text, account) {
+        *sums.entry(direction).or_insert(0.0) += count;
+    }
+    sums
+}
+
+/// The `(plan, direction)` -> count map of `account`'s account_tokens_total
+/// series.
+fn series_of(text: &str, account: &str) -> BTreeMap<(String, String), f64> {
     text.lines()
         .filter_map(|line| line.strip_prefix(ACCOUNT_TOKENS)?.strip_prefix('{'))
         .filter_map(|rest| rest.split_once("} "))
@@ -65,7 +79,7 @@ fn directions_of(text: &str, account: &str) -> BTreeMap<String, f64> {
                 .collect();
             (labels.get("account") == Some(&account)).then(|| {
                 (
-                    labels["direction"].to_string(),
+                    (labels["plan"].to_string(), labels["direction"].to_string()),
                     value.parse::<f64>().expect("sample value"),
                 )
             })
@@ -112,9 +126,14 @@ fn scripted(script: Script) -> Responder {
     })
 }
 
-/// A proxy over `responder` with Claude accounts `account-A` (the default)
-/// and `account-B`, its admin surface behind [`ADMIN_TOKEN`], and the
-/// verifier options `verifier` (the device token file when `None`).
+/// The plan account-A's registry records (`max_5x`, Claude Max); account-B
+/// has none.
+const PLAN_TIER_A: &str = "max_5x";
+
+/// A proxy over `responder` with Claude accounts `account-A` (the default,
+/// on [`PLAN_TIER_A`]) and `account-B` (no plan recorded), its admin surface
+/// behind [`ADMIN_TOKEN`], and the verifier options `verifier` (the device
+/// token file when `None`).
 async fn proxy(
     log: &mut TestLog,
     work: &Path,
@@ -133,6 +152,13 @@ async fn proxy(
             )
             .await;
     }
+    setup
+        .set_plan_tier(
+            ah_credentials::AgentSoftware::Claude,
+            "account-A",
+            PLAN_TIER_A,
+        )
+        .await;
     setup.set_default_account("claude", "account-A");
     let hashes = work.join("admin-token-hashes");
     std::fs::write(
@@ -238,6 +264,99 @@ fn account_tokens_count_each_kind_once_per_served_request() {
         directions_of(&render(&counters), "work") == expected([200.0, 100.0, 4000.0, 600.0]),
         "a second request adds its own",
     );
+    log.check(
+        series_of(&render(&counters), "work")
+            .keys()
+            .all(|(plan, _)| plan == UNMAPPED_PLAN),
+        "an account whose plan was never resolved is counted as unmapped",
+    );
+}
+
+/// The `plan` label: a recorded tier maps to its priced plan as the
+/// plan-worth listing maps it; a tier the mapping does not price, an API-key
+/// account's limit provider and an account with no tier are `unmapped`. A
+/// request is counted under the plan its account has when it is served; a
+/// plan change starts that plan's four series at 0 and keeps the old ones.
+#[test]
+fn the_plan_label_is_the_priced_plan_of_the_accounts_tier() {
+    let mut log = TestLog::new("the_plan_label_is_the_priced_plan_of_the_accounts_tier");
+    log.check(
+        plan_label("anthropic", Some("max_5x")) == "claude-max",
+        "max_5x",
+    );
+    log.check(
+        plan_label("anthropic", Some("max_20x")) == "claude-ultra",
+        "max_20x",
+    );
+    log.check(
+        plan_label("openai-chatgpt", Some("plus")) == "chatgpt-plus",
+        "plus",
+    );
+    log.check(
+        plan_label("anthropic", Some("enterprise")) == UNMAPPED_PLAN,
+        "unpriced tier",
+    );
+    log.check(
+        plan_label("anthropic-api", Some("max_5x")) == UNMAPPED_PLAN,
+        "API key",
+    );
+    log.check(plan_label("anthropic", None) == UNMAPPED_PLAN, "no tier");
+
+    let render = |counters: &UsageCounters| {
+        let mut text = PrometheusText::new();
+        render_usage(&mut text, &counters.snapshot());
+        text.finish()
+    };
+    let plan = |tier: Option<&str>| AccountPlanTier {
+        agent: ah_domain_types::AgentSoftware::Claude,
+        account: "work".to_string(),
+        limit_provider: "anthropic".to_string(),
+        plan_tier: tier.map(str::to_string),
+    };
+    let usage = ah_llm_cost::normalize_usage(
+        ah_llm_cost::UsageDialect::AnthropicMessages,
+        &serde_json::from_str::<serde_json::Value>(USAGE_A).unwrap()["usage"],
+        ah_domain_types::TokenUsageSource::ProxyResponse,
+    );
+    let counters = UsageCounters::default();
+    counters.set_plans([plan(Some("max_5x"))]);
+    let seeded = series_of(&render(&counters), "work");
+    log.check(
+        seeded.len() == 4 && seeded.iter().all(|((plan, _), n)| plan == "claude-max" && *n == 0.0),
+        format!("four series at 0 under the account's plan: {seeded:?}"),
+    );
+    counters.record_served("claude", "work", Some(&usage));
+    counters.set_plans([plan(Some("max_20x"))]);
+    counters.record_served("claude", "work", Some(&usage));
+    let series = series_of(&render(&counters), "work");
+    let under = |plan: &str| -> BTreeMap<String, f64> {
+        series
+            .iter()
+            .filter(|((series_plan, _), _)| series_plan == plan)
+            .map(|((_, direction), n)| (direction.clone(), *n))
+            .collect()
+    };
+    log.check(
+        series.len() == 8
+            && under("claude-max") == expected([100.0, 50.0, 2000.0, 300.0])
+            && under("claude-ultra") == expected([100.0, 50.0, 2000.0, 300.0]),
+        format!("each request under the plan it was served on: {series:?}"),
+    );
+    // An account left out of a resolution (its credential could not be read)
+    // keeps its plan: no new series, the request under claude-ultra.
+    counters.set_plans(std::iter::empty());
+    counters.record_served("claude", "work", Some(&usage));
+    let kept = series_of(&render(&counters), "work");
+    log.check(
+        kept.len() == 8
+            && kept
+                .iter()
+                .filter(|((plan, _), _)| plan == "claude-ultra")
+                .map(|((_, direction), n)| (direction.clone(), *n))
+                .collect::<BTreeMap<_, _>>()
+                == expected([200.0, 100.0, 4000.0, 600.0]),
+        format!("an account not listed keeps the plan it had: {kept:?}"),
+    );
 }
 
 /// Through the real binary: each account's four series are at 0 before any
@@ -271,6 +390,13 @@ async fn served_requests_are_counted_once_per_kind_under_the_account_that_served
             && directions_of(&first, "account-B") == expected([0.0; 4]),
         format!("zero-born: {first}"),
     );
+    // The plan label: account-A's recorded tier is priced as Claude Max;
+    // account-B has no tier.
+    log.check(
+        series_of(&first, "account-A").keys().all(|(plan, _)| plan == "claude-max")
+            && series_of(&first, "account-B").keys().all(|(plan, _)| plan == UNMAPPED_PLAN),
+        format!("plans: {first}"),
+    );
 
     let answer = send_one(&proxy, &ca_pem, "tokens-a").await;
     assert_eq!(answer.status, 200, "{}", answer.body_text());
@@ -285,6 +411,14 @@ async fn served_requests_are_counted_once_per_kind_under_the_account_that_served
         format!(
             "account-A, each kind once: {:?}",
             directions_of(&text, "account-A")
+        ),
+    );
+    // Counted under the account's plan, not as unmapped.
+    log.check(
+        series_of(&text, "account-A").keys().all(|(plan, _)| plan == "claude-max"),
+        format!(
+            "account-A's request under its plan: {:?}",
+            series_of(&text, "account-A")
         ),
     );
 
@@ -405,7 +539,9 @@ impl Drop for UsageHub {
 
 /// Through the real binary with a hub: the hub refuses the first post of the
 /// request's usage record, so the proxy posts it again; the request is still
-/// counted once.
+/// counted once. The request is served before the first scrape, so it also
+/// shows that the plans are resolved when the proxy starts: it counts under
+/// account-A's plan, and no `unmapped` series exists beside it.
 #[tokio::test]
 async fn a_usage_record_posted_again_is_counted_once() {
     let mut log = TestLog::new("a_usage_record_posted_again_is_counted_once");
@@ -460,5 +596,10 @@ async fn a_usage_record_posted_again_is_counted_once() {
             "counted once though posted twice: {:?}",
             directions_of(&text, "account-A")
         ),
+    );
+    let series = series_of(&text, "account-A");
+    log.check(
+        series.len() == 4 && series.keys().all(|(plan, _)| plan == "claude-max"),
+        format!("served before the first scrape, under the plan resolved at start: {series:?}"),
     );
 }

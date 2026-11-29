@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-15
-  :updated: 2026-11-27
+  :updated: 2026-11-29
   :observed_in: M6 (Plan-cost oracle, Credentials-Management.md § Plan cost), implementing crates/ah-llm-cost/data/plan-capacity-priors.toml
   :area: specs/Credentials-Management.md § Plan cost ("The row's cache mix is rescaled to the account's own", "Mix rescale"); crates/ah-llm-cost/data/plan-capacity-priors.toml (cache_mix)
   :END:
@@ -29,44 +29,53 @@
   A weight per token kind on the window meter and a numeric cache-read share
   for each row, so the ratio is computable and reproducible.
 
-* Decision (operator, 2026-11-23)
+* Decisions (operator, 2026-11-23 and 2026-11-29)
 
   The meter weights are fitted from the fleet's own data, not given: each
   token kind's weight on the window meter is estimated by a regression of the
   movement of =utilization_ratio= on the tokens served by kind, across accounts
   with different mixes, and the prior is then rescaled with them, in milestone
   M6c of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, whose
-  prerequisite is the metric
-  =ah_llm_proxy_account_tokens_total{agent,account,direction}=.
+  prerequisite is the metric =ah_llm_proxy_account_tokens_total=.
 
-* State (2026-11-27, M6c)
+  On 2026-11-29, asked whether each account has a capacity scale of its own,
+  the operator answered: "I can't rule out that the providers are treating
+  individual accounts differently. We should have all hypotheses in place
+  until we have evidence to rule them out."
+
+* State (2026-11-29, M6c)
 
   The machinery the issue asks for is built; the weights themselves are not
   yet known, because they can only be fitted from data the fleet has not
-  collected.
+  collected, and only recorded once that data supports one hypothesis of how
+  the provider meters its accounts.
 
   - Each prior row has a numeric =cache_share= (the share of its sources'
     input read from the cache), from the row's own =cache_mix= text: 0.92 for
-    the Claude rows (wokey's figure; "as claude-pro" rows take it), 0.96 for
-    the ChatGPT rows, 0.75 for the Google rows (an assumption, as their
-    =cache_mix= says). The SuperGrok row's mix is "unknown", so it has no share
-    and its prior is never rescaled.
+    the Claude rows, 0.96 for the ChatGPT rows, 0.75 for the Google rows (an
+    assumption, as their =cache_mix= says). The SuperGrok row's mix is
+    "unknown", so it has no share and its prior is never rescaled.
+  - The proxy exports =ah_llm_proxy_account_tokens_total{agent,account,plan,direction}=:
+    the per-account series and the account's priced plan, so every hypothesis
+    can be fitted.
+  - =ah_account_limits::meter_weights::report= fits all of them (H1 a scale
+    per account, H2 a scale per plan, H3 weights per account, H3c weights per
+    plan cohort, H4 a scale per account and day), compares them by BIC with a
+    held-out guard, and says which the data reject, or that it cannot
+    distinguish them. The =meter_weights= example of ah-credentials runs it
+    offline over a recorded-series fixture of the fleet's Prometheus and
+    records nothing (Credentials-Management.md § Plan cost, "Mix rescale").
   - The weights have a place and a version: dated =[[meter_weights]]= entries
-    of the priors file, per provider and window, each kind's weight relative
-    to uncached input with its spread, recorded by a reviewed change and never
-    edited (Credentials-Management.md § Plan cost, "Mix rescale").
-  - The proxy exports =ah_llm_proxy_account_tokens_total=, the fit
-    (=ah_account_limits::meter_weights=, run offline by the =meter_weights=
-    example of ah-credentials over a recorded-series fixture of the fleet's
-    Prometheus) gives the weights with their spread or refuses the pool, and
-    the listing rescales a prior when weights are in force
-    (=ah_llm_cost::mix_rescale=), dropping =unrescaled= from that row.
-  - No weights are recorded: none can be fitted until the proxy host's
-    =llm-api-proxy= with the counter is deployed and Prometheus holds several
-    days of its increments. Until the first fit is recorded every prior is used
-    unrescaled and every =prior=-state row says =unrescaled=, as M6b labelled it.
+    of the priors file, per provider and window, each naming the hypothesis
+    the evidence supports (H1, H2 or H4) and the evidence, recorded by a
+    reviewed change and never edited. The loader refuses an entry without
+    them, so no weights reach the rescale unless a hypothesis is recorded.
+  - No weights are recorded: none can be until the proxy host's
+    =llm-api-proxy= with the counter is deployed, Prometheus holds several
+    days of its increments, and the comparison supports one hypothesis. Until
+    then every prior is used unrescaled and every =prior=-state row says
+    =unrescaled=.
 
-  The issue stays open, not resolved: the ratio it asks for is computable and
-  reproducible now, but only once real weights exist, and none do. It is
-  resolved by the commit that records the first fitted =[[meter_weights]]=
-  entry.
+  The issue stays open. It is resolved by the reviewed commit that records
+  the first =[[meter_weights]]= entry under a hypothesis the evidence
+  supports, with the numbers.

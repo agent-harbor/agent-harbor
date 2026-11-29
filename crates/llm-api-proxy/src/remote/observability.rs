@@ -668,6 +668,9 @@ impl RemoteStatus {
                     statuses.iter().map(|status| (status.agent.clone(), status.account.clone())),
                 ),
         );
+        // M6c: each served account's plan, for the `plan` label of its token
+        // counter, resolved before the counter's series are seeded.
+        accounts.usage_metrics.set_plans(accounts.source.served_plan_tiers().await);
         // RUM-AREQ5: the rare usage series of every account served exist at 0
         // before their first event.
         accounts.usage_metrics.seed_accounts(served.iter().cloned());

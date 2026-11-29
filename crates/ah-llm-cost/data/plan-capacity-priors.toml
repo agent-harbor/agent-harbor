@@ -44,10 +44,14 @@
 # the fit of the fleet's own series gave it (`ah_account_limits::meter_weights`
 # over a recorded-series fixture, `cargo run -p ah-credentials --example
 # meter_weights`), each weight with the half-width of its 90% bootstrap
-# interval. A new fit is a new entry with a later `effective_from`, never an
-# edit. No entry is recorded until the fleet's proxies export
-# `ah_llm_proxy_account_tokens_total` and the fit has data (milestone M6c),
-# so every prior is used unrescaled until then.
+# interval. Each entry names the `hypothesis` the evidence supports (H1, H2 or
+# H4: the hypotheses under which the provider's accounts share the weights)
+# and the `evidence`, the fit's comparison of every hypothesis; the loader
+# refuses an entry without them. An entry is recorded only by a reviewed
+# change. A new fit is a new entry with a later `effective_from`, never an
+# edit. No entry is recorded: none can be until the fleet's proxies export
+# `ah_llm_proxy_account_tokens_total` and the fit has data that support one
+# hypothesis (milestone M6c), so every prior is used unrescaled until then.
 
 version = "2026-11-27.1"
 researched = "2026-11-04"

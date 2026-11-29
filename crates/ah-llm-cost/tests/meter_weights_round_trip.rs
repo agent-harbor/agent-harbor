@@ -3,15 +3,17 @@
 
 //! From a fit to a rescaled prior (milestone M6c,
 //! `specs/Credentials-Management.md` § Plan cost, "Mix rescale"): the entry
-//! `ah_account_limits::meter_weights::MeterFit::to_toml_entry` prints is a
-//! valid `[[meter_weights]]` entry of the priors file, the loader reads the
-//! same weights back, and the rescale uses them.
+//! `ah_account_limits::meter_weights::HypothesisFit::to_toml_entry` prints for
+//! a hypothesis whose weights the provider's accounts share is a valid
+//! `[[meter_weights]]` entry of the priors file naming that hypothesis, the
+//! loader reads the same weights back, and the rescale uses them; a
+//! hypothesis whose weights differ per account prints none.
 //!
 //! Mocks: none. The fleet is synthetic (three accounts with known weights and
 //! hourly mixes from a fixed linear congruential sequence), because the real
 //! weights are what the fit is for.
 
-use ah_account_limits::meter_weights::{self, MeterIncrement, TokenKind};
+use ah_account_limits::meter_weights::{self, FitOptions, Hypothesis, MeterIncrement, TokenKind};
 use ah_llm_cost::live_usage::{RequestRole, UsageRecord, UsageSource};
 use ah_llm_cost::mix_rescale::{mix_rescale, request_mix};
 use ah_llm_cost::plan_priors::{BUILTIN_PLAN_PRIORS, PlanPriors};
@@ -51,6 +53,7 @@ fn fleet() -> Vec<MeterIncrement> {
             let meter: f64 = tokens.iter().zip(WEIGHTS).map(|(t, w)| t * w).sum();
             out.push(MeterIncrement {
                 account: name.to_string(),
+                plan: Some("claude-max".to_string()),
                 start_ms: hour * 3_600_000,
                 end_ms: (hour + 1) * 3_600_000,
                 movement_pct: scale * meter + 0.005 * unit(),
@@ -86,13 +89,25 @@ fn opus_request() -> UsageRecord {
 
 #[test]
 fn a_fit_recorded_as_an_entry_loads_and_rescales() {
-    let fit = meter_weights::fit(&fleet()).expect("fitted");
-    let entry = fit.to_toml_entry("anthropic", "weekly", "2026-12-01", "synthetic 0..1080000");
+    let fleet = fleet();
+    let fit = meter_weights::fit(&fleet, Hypothesis::AccountScale, FitOptions::default())
+        .expect("fitted");
+    let entry = fit
+        .to_toml_entry(
+            "anthropic",
+            "weekly",
+            "2026-12-01",
+            "synthetic 0..1080000",
+            "synthetic: H1 by construction",
+        )
+        .expect("H1's weights are the provider's");
     let priors = PlanPriors::from_toml_str(&format!("{BUILTIN_PLAN_PRIORS}\n{entry}"))
         .expect("the printed entry is a valid priors entry");
     let day = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
     let loaded = priors.meter_weights_in_force("anthropic", "weekly", day).expect("in force");
     assert_eq!(loaded.accounts, 3);
+    assert_eq!(loaded.hypothesis, "H1");
+    assert_eq!(loaded.evidence, "synthetic: H1 by construction");
     assert_eq!(loaded.increments as usize, fit.increments);
     for (kind, read) in [
         (TokenKind::Output, loaded.output),
@@ -112,6 +127,14 @@ fn a_fit_recorded_as_an_entry_loads_and_rescales() {
             )
             .is_none(),
         "not before its day"
+    );
+    // Weights per account have no entry: one per provider cannot state them.
+    let per_account = meter_weights::fit(&fleet, Hypothesis::AccountWeights, FitOptions::default())
+        .expect("each account's mix varies, so its own weights are fitted");
+    assert!(
+        per_account
+            .to_toml_entry("anthropic", "weekly", "2026-12-01", "s", "e")
+            .is_none()
     );
     let table = PriceTable::builtin().unwrap();
     let mix = request_mix(&opus_request(), &table).unwrap();

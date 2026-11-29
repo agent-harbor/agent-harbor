@@ -1547,6 +1547,13 @@ pub trait UpstreamCredentialSource: Send + Sync {
         Box::pin(async { Vec::new() })
     }
 
+    /// The plan of every account this source serves, as this host records
+    /// it: the `plan` label of `account_tokens_total` (milestone M6c). The
+    /// default knows none, so every account is `unmapped`.
+    fn served_plan_tiers(&self) -> BoxFuture<'_, Vec<super::usage_metrics::AccountPlanTier>> {
+        Box::pin(async { Vec::new() })
+    }
+
     /// The proxy host's selection and switching settings, read now.
     fn settings(&self) -> SelectionSettings {
         SelectionSettings::default()
@@ -2937,6 +2944,58 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
                 .into_iter()
                 .map(|account| (account.agent, account.name))
                 .collect()
+        })
+    }
+
+    /// Each registry account's limit provider (from its registry metadata,
+    /// as the account-limits import names it) and its recorded plan tier
+    /// (`ah_credentials::account_limits::account_plan_tier`: the telemetry's,
+    /// else the stored credential's), read now. An account whose credential
+    /// file could not be read is left out, and so keeps the plan it was last
+    /// resolved to ([`super::usage_metrics::UsageCounters::set_plans`]): a
+    /// passing I/O error must not relabel its counter as `unmapped`, which
+    /// would start four series and drop the fit's increment over the change.
+    /// A registry or configuration that cannot be read leaves every account
+    /// out, for the same reason.
+    fn served_plan_tiers(&self) -> BoxFuture<'_, Vec<super::usage_metrics::AccountPlanTier>> {
+        Box::pin(async move {
+            let Ok(config) = self.load_config() else {
+                return Vec::new();
+            };
+            let registry = AccountRegistry::new(config.clone());
+            if registry.load().await.is_err() {
+                return Vec::new();
+            }
+            let mut plans = Vec::new();
+            for account in registry.all_accounts().await {
+                let plan_tier = match ah_credentials::account_limits::account_plan_tier(
+                    &config, &account,
+                )
+                .await
+                {
+                    Ok(plan_tier) => plan_tier,
+                    Err(error) => {
+                        tracing::debug!(
+                            account = %account.name,
+                            %error,
+                            "the account's credential could not be read; its token \
+                             counter keeps the plan it had"
+                        );
+                        continue;
+                    }
+                };
+                let limit_provider = ah_account_limits::limit_provider_for(
+                    account.agent,
+                    ah_credentials::account_limits::registry_shape(&account),
+                );
+                plans.push(super::usage_metrics::AccountPlanTier {
+                    agent: account.agent,
+                    limit_provider: limit_provider.as_str().to_string(),
+                    plan_tier,
+                    account: account.name,
+                });
+            }
+            plans
         })
     }
 

@@ -20,6 +20,17 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 use serde::Deserialize;
 
+/// The hypotheses of how a provider meters its accounts
+/// (`ah_account_limits::meter_weights::Hypothesis::id`;
+/// `specs/Credentials-Management.md` § Plan cost, "Mix rescale, the
+/// hypotheses"). This crate does not depend on that one, so the ids are
+/// listed here, and a test holds them to `Hypothesis::ALL`.
+pub const METER_HYPOTHESES: &[&str] = &["H1", "H2", "H3", "H3c", "H4"];
+/// The hypotheses under which every account of the provider shares the
+/// weights (`Hypothesis::weights_shared_by_provider`): the only ones one
+/// `[[meter_weights]]` entry per provider and window can state.
+pub const RECORDABLE_METER_HYPOTHESES: &[&str] = &["H1", "H2", "H4"];
+
 /// The priors compiled into the binary.
 pub const BUILTIN_PLAN_PRIORS: &str = include_str!("../data/plan-capacity-priors.toml");
 
@@ -127,6 +138,7 @@ pub struct MeterKindWeight {
 /// One dated set of the window meter's weights per token kind for one
 /// provider's window kind (`[[meter_weights]]`), as the fit of
 /// `ah_account_limits::meter_weights` gave them from the fleet's own series
+/// under the hypothesis the evidence supports
 /// (`specs/Credentials-Management.md` § Plan cost, "Mix rescale"). Like a
 /// prior row, a new fit is a new entry with a later `effective_from`, never
 /// an edit. A kind the fit's data never served has no weight.
@@ -138,6 +150,18 @@ pub struct MeterWeights {
     pub window: String,
     /// The day the weights took effect, `YYYY-MM-DD`.
     pub effective_from: String,
+    /// The hypothesis the evidence supports ([`METER_HYPOTHESES`]): `H1`,
+    /// `H2` or `H4` ([`RECORDABLE_METER_HYPOTHESES`]), the hypotheses under which every account of the provider shares
+    /// the weights, which is what one entry per provider and window states.
+    /// The loader refuses an entry without one or naming another, so no
+    /// weights reach the rescale without a recorded hypothesis.
+    #[serde(default)]
+    pub hypothesis: String,
+    /// The comparison that supports the hypothesis, as the fit reported it
+    /// (`PoolReport::evidence`: each hypothesis' ΔBIC and held-out error,
+    /// and the verdict). Refused when empty.
+    #[serde(default)]
+    pub evidence: String,
     /// What the fit read: the recorded-series fixture and its time range.
     pub fitted_from: String,
     /// Accounts and usable increments behind the fit.
@@ -244,6 +268,23 @@ impl PlanPriors {
             }
             if entry.effective_day().is_none() {
                 return Err(invalid("effective_from is not a date (YYYY-MM-DD)"));
+            }
+            let hypothesis = entry.hypothesis.trim();
+            if !METER_HYPOTHESES.contains(&hypothesis) {
+                return Err(invalid(
+                    "hypothesis must name the hypothesis the evidence supports (H1, H2 or H4)",
+                ));
+            }
+            if !RECORDABLE_METER_HYPOTHESES.contains(&hypothesis) {
+                return Err(invalid(&format!(
+                    "under {hypothesis} the weights differ between the provider's accounts; the \
+                     rescale is specified only for weights the provider's accounts share (H1, H2, H4)"
+                )));
+            }
+            if entry.evidence.trim().is_empty() {
+                return Err(invalid(
+                    "evidence must state the comparison that supports the hypothesis",
+                ));
             }
             if entry.input.weight != 1.0 || entry.input.spread != 0.0 {
                 return Err(invalid("input is the reference kind: weight 1, spread 0"));

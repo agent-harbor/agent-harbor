@@ -408,6 +408,8 @@ fn meter_entry(effective_from: &str, input: &str, output: &str) -> String {
 provider = "anthropic"
 window = "weekly"
 effective_from = "{effective_from}"
+hypothesis = "H1"
+evidence = "H1 supported; H2 dBIC 41.0 rejected"
 fitted_from = "fixture"
 accounts = 3
 increments = 90
@@ -478,6 +480,81 @@ fn invalid_meter_weights_and_cache_shares_are_refused() {
         matches!(bad_share, Err(PlanPriorsError::InvalidRow { .. })),
         "{bad_share:?}"
     );
+}
+
+/// No weights reach the rescale without the hypothesis the evidence
+/// supports: an entry with no hypothesis, an unknown one, one under which the
+/// weights differ between accounts (H3, H3c: one entry per provider cannot
+/// state them) or no evidence is refused; H1, H2 and H4 load.
+#[test]
+fn meter_weights_without_a_recordable_hypothesis_are_refused() {
+    let unit = "{ weight = 1.0, spread = 0.0 }";
+    let five = "{ weight = 5.0, spread = 0.2 }";
+    let entry = meter_entry("2026-12-01", unit, five);
+    let hypothesis_line = "hypothesis = \"H1\"\n";
+    let evidence_line = "evidence = \"H1 supported; H2 dBIC 41.0 rejected\"\n";
+    // Vacuity guard: the entry as written loads.
+    assert!(with_meter_weights(&entry).is_ok());
+    // Each refusal says why: an entry must name a hypothesis, one under which
+    // the provider's accounts share the weights, and its evidence.
+    let unnamed = "hypothesis must name";
+    let unshared = "weights differ between the provider's accounts";
+    let no_evidence = "evidence must state";
+    for (refused, reason) in [
+        (entry.replace(hypothesis_line, ""), unnamed),
+        (
+            entry.replace(hypothesis_line, "hypothesis = \"H5\"\n"),
+            unnamed,
+        ),
+        (
+            entry.replace(hypothesis_line, "hypothesis = \"H3\"\n"),
+            unshared,
+        ),
+        (
+            entry.replace(hypothesis_line, "hypothesis = \"H3c\"\n"),
+            unshared,
+        ),
+        (entry.replace(evidence_line, ""), no_evidence),
+        (
+            entry.replace(evidence_line, "evidence = \" \"\n"),
+            no_evidence,
+        ),
+    ] {
+        assert_ne!(refused, entry);
+        match with_meter_weights(&refused) {
+            Err(error @ PlanPriorsError::InvalidMeterWeights { .. }) => {
+                assert!(
+                    error.to_string().contains(reason),
+                    "{error} (expected {reason:?})"
+                );
+            }
+            other => panic!("{refused}: {other:?}"),
+        }
+    }
+    for shared in ["H2", "H4"] {
+        let loaded = with_meter_weights(
+            &entry.replace(hypothesis_line, &format!("hypothesis = \"{shared}\"\n")),
+        )
+        .expect("loads");
+        let weights =
+            loaded.meter_weights_in_force("anthropic", "weekly", day("2026-12-02")).unwrap();
+        assert_eq!(weights.hypothesis, shared);
+    }
+}
+
+/// The hypothesis ids the loader knows are the fit's, and the recordable
+/// ones those under which the provider's accounts share the weights.
+#[test]
+fn the_loaders_hypotheses_are_the_fits() {
+    use ah_account_limits::meter_weights::Hypothesis;
+    let ids: Vec<&str> = Hypothesis::ALL.iter().map(|hypothesis| hypothesis.id()).collect();
+    assert_eq!(ids, METER_HYPOTHESES);
+    let shared: Vec<&str> = Hypothesis::ALL
+        .iter()
+        .filter(|hypothesis| hypothesis.weights_shared_by_provider())
+        .map(|hypothesis| hypothesis.id())
+        .collect();
+    assert_eq!(shared, RECORDABLE_METER_HYPOTHESES);
 }
 
 /// A derived series carries the cache share of the row it comes from.

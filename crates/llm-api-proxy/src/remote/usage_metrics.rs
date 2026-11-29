@@ -42,21 +42,34 @@
 //!
 //! # Tokens per account (`account_tokens_total`, M6c)
 //!
-//! `ah_llm_proxy_account_tokens_total{agent,account,direction}` counts the
-//! tokens of each request the proxy served, once per request, from its usage
-//! record (the remote proxy's `LlmRequest` event, LRC-AREQ1): the figures the
-//! plan-cost oracle prices, under the account the record names (the one its
-//! last attempt was sent on). `direction` is the window meter's token kind
-//! (`ah_account_limits::meter_weights::TokenKind`: `input`, `output`,
-//! `cache_read`, `cache_creation`, every cache lifetime together). It is
-//! counted where the record is made ([`UsageCounters::record_served`]), not
-//! where it is posted, so a record the hub is sent again is not counted
-//! again, and a fault the proxy replayed is not a request of its own. Its
-//! consumer is the fit of the meter's weight per token kind
-//! (`specs/Credentials-Management.md` § Plan cost, "Mix rescale"), which
-//! reads the movement of `account_window_utilization_ratio` against it; every
-//! account the proxy serves has its four series at 0 from the first scrape,
-//! so `increase()` sees an account's first request.
+//! `ah_llm_proxy_account_tokens_total{agent,account,plan,direction}` counts
+//! the tokens of each request the proxy served, once per request, from its
+//! usage record (the remote proxy's `LlmRequest` event, LRC-AREQ1): the
+//! figures the plan-cost oracle prices, under the account the record names
+//! (the one its last attempt was sent on). `direction` is the window meter's
+//! token kind (`ah_account_limits::meter_weights::TokenKind`: `input`,
+//! `output`, `cache_read`, `cache_creation`, every cache lifetime together).
+//! `plan` is the priced plan the account's recorded plan tier maps to
+//! (`ah_llm_cost::plan_priors::plan_for`, the mapping the plan-worth listing
+//! uses: `claude-max`, `chatgpt-plus`, …), or [`UNMAPPED_PLAN`] for a tier
+//! that maps to none or an account with no tier, so the label's values are a
+//! closed set and no raw tier string reaches a label. The plans are resolved
+//! from this host's registry when the proxy starts and again at each scrape
+//! ([`UsageCounters::set_plans`]); a request is counted under the plan its
+//! account had then, and an account whose credential could not be read keeps
+//! the plan it had. The plan is a
+//! function of the account, so an account has four series, and four more
+//! only for a plan it changed to while the proxy ran (the new plan's start
+//! at 0; the old ones keep their last value). It is counted where the record
+//! is made ([`UsageCounters::record_served`]), not where it is posted, so a
+//! record the hub is sent again is not counted again, and a fault the proxy
+//! replayed is not a request of its own. Its consumer is the fit of the
+//! meter's weight per token kind under each hypothesis
+//! (`specs/Credentials-Management.md` § Plan cost, "Mix rescale"): the
+//! per-account series serve the hypotheses with a scale or weights per
+//! account, the `plan` label those that share them by plan. Every account
+//! the proxy serves has its four series at 0 from the first scrape, so
+//! `increase()` sees an account's first request.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -68,6 +81,32 @@ use ah_llm_cost::{PriceTable, UsageBreakdown, UsageDialect};
 use chrono::NaiveDate;
 
 use crate::admin::{MetricKind, PrometheusText, Sample};
+
+/// The `plan` of `account_tokens_total` for an account whose recorded plan
+/// tier maps to no priced plan, or that has none.
+pub const UNMAPPED_PLAN: &str = "unmapped";
+
+/// The `plan` label of an account of `limit_provider` (`anthropic`,
+/// `openai-chatgpt`, …) whose recorded plan tier is `plan_tier`: the priced
+/// plan [`ah_llm_cost::plan_priors::plan_for`] maps it to, else
+/// [`UNMAPPED_PLAN`].
+pub fn plan_label(limit_provider: &str, plan_tier: Option<&str>) -> &'static str {
+    plan_tier
+        .and_then(|tier| ah_llm_cost::plan_priors::plan_for(limit_provider, tier))
+        .map_or(UNMAPPED_PLAN, |choice| choice.plan)
+}
+
+/// One served account's plan as this host records it, the input of
+/// [`UsageCounters::set_plans`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountPlanTier {
+    pub agent: AgentSoftware,
+    pub account: String,
+    /// Who enforces its limits (`ah_account_limits::LimitProvider::as_str`).
+    pub limit_provider: String,
+    /// Its recorded plan tier (`ah_credentials::account_limits::account_plan_tier`).
+    pub plan_tier: Option<String>,
+}
 
 /// The upstream an exchange went to, the `provider` label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -511,21 +550,32 @@ struct UsageCounts {
     /// The (agent, provider, account) whose rare series exist at 0 for every
     /// allow-listed model; a seeded key is never taken back.
     seeded: std::collections::BTreeSet<(String, UsageProvider, String)>,
-    /// The tokens of the served requests by (agent, account, kind):
+    /// The tokens of the served requests by (agent, account, plan, kind):
     /// `account_tokens_total`.
-    account_tokens: BTreeMap<(String, String, TokenKind), u64>,
+    account_tokens: BTreeMap<(String, String, &'static str, TokenKind), u64>,
+    /// The `plan` label of each (agent, account), as last resolved.
+    plans: BTreeMap<(String, String), &'static str>,
 }
 
 impl UsageCounts {
+    /// The `plan` label `agent`'s `account` is counted under now.
+    fn plan_of(&self, agent: &str, account: &str) -> &'static str {
+        self.plans
+            .get(&(agent.to_string(), account.to_string()))
+            .copied()
+            .unwrap_or(UNMAPPED_PLAN)
+    }
+
     /// Create the four `account_tokens_total` series of `agent`'s
-    /// `account` at 0, where they do not exist yet.
+    /// `account` under its plan at 0, where they do not exist yet.
     fn seed_account_tokens(&mut self, agent: &str, account: &str) {
         if agent.is_empty() || account.is_empty() {
             return;
         }
+        let plan = self.plan_of(agent, account);
         for kind in TokenKind::ALL {
             self.account_tokens
-                .entry((agent.to_string(), account.to_string(), kind))
+                .entry((agent.to_string(), account.to_string(), plan, kind))
                 .or_insert(0);
         }
     }
@@ -589,6 +639,24 @@ impl UsageCounters {
         }
     }
 
+    /// Take each served account's plan, as this host records it now, for the
+    /// `plan` label of `account_tokens_total`, and create its four series
+    /// under that plan at 0. An account not listed keeps the plan it had (its
+    /// tier could not be read this time), and one never listed is counted as
+    /// [`UNMAPPED_PLAN`].
+    pub fn set_plans(&self, plans: impl IntoIterator<Item = AccountPlanTier>) {
+        let mut counts = self.counts();
+        for plan in plans {
+            let agent = plan.agent.cli_arg();
+            if plan.account.is_empty() {
+                continue;
+            }
+            let label = plan_label(&plan.limit_provider, plan.plan_tier.as_deref());
+            counts.plans.insert((agent.to_string(), plan.account.clone()), label);
+            counts.seed_account_tokens(agent, &plan.account);
+        }
+    }
+
     /// Keep the rate-limit readings of one response of `agent`'s `account`
     /// (RUM-AREQ4); a response without the API-key headers changes nothing.
     pub fn observe_rate_limits(
@@ -625,6 +693,7 @@ impl UsageCounters {
         let tokens = UsageBreakdown::from_usage(usage);
         let mut counts = self.counts();
         counts.seed_account_tokens(agent, account);
+        let plan = counts.plan_of(agent, account);
         for (kind, count) in [
             (TokenKind::Input, tokens.uncached_input),
             (TokenKind::Output, tokens.output),
@@ -633,7 +702,7 @@ impl UsageCounters {
         ] {
             let total = counts
                 .account_tokens
-                .entry((agent.to_string(), account.to_string(), kind))
+                .entry((agent.to_string(), account.to_string(), plan, kind))
                 .or_insert(0);
             *total = total.saturating_add(count);
         }
@@ -703,7 +772,9 @@ impl UsageCounters {
             account_tokens: counts
                 .account_tokens
                 .iter()
-                .map(|((agent, account, kind), n)| (agent.clone(), account.clone(), *kind, *n))
+                .map(|((agent, account, plan, kind), n)| {
+                    (agent.clone(), account.clone(), *plan, *kind, *n)
+                })
                 .collect(),
             ratelimits: counts
                 .ratelimits
@@ -724,8 +795,8 @@ pub struct UsageSnapshot {
     pub exchanges: Vec<(UsageSeries, UsageCoverage, u64)>,
     pub dollars: Vec<(UsageSeries, CostSource, f64)>,
     pub unpriced: Vec<(UsageSeries, u64)>,
-    /// (agent, account, kind) and the tokens of the served requests.
-    pub account_tokens: Vec<(String, String, TokenKind, u64)>,
+    /// (agent, account, plan, kind) and the tokens of the served requests.
+    pub account_tokens: Vec<(String, String, &'static str, TokenKind, u64)>,
     /// (agent, account, resource) and its latest reading (RUM-AREQ4).
     pub ratelimits: Vec<(String, String, RateLimitResource, RateLimitReading)>,
 }
@@ -787,15 +858,17 @@ pub fn render_usage(text: &mut PrometheusText, snapshot: &UsageSnapshot) {
         MetricKind::Counter,
         "Tokens of the requests served on the account, counted once per request from its usage \
          record, by the window meter's kind: input (neither read from nor written to a cache), \
-         output, cache_read and cache_creation (every cache lifetime).",
+         output, cache_read and cache_creation (every cache lifetime); plan is the priced plan \
+         the account's plan tier maps to, or unmapped.",
         snapshot
             .account_tokens
             .iter()
-            .map(|(agent, account, kind, count)| -> Sample<'_> {
+            .map(|(agent, account, plan, kind, count)| -> Sample<'_> {
                 (
                     vec![
                         ("agent", agent.clone()),
                         ("account", account.clone()),
+                        ("plan", plan.to_string()),
                         ("direction", kind.as_str().to_string()),
                     ],
                     *count as f64,

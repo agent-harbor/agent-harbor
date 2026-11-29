@@ -570,6 +570,8 @@ mod tests {
 provider = "anthropic"
 window = "weekly"
 effective_from = "2026-11-20"
+hypothesis = "H1"
+evidence = "synthetic"
 fitted_from = "synthetic"
 accounts = 6
 increments = 2268
@@ -680,6 +682,8 @@ cache_creation = { weight = 1.25, spread = 0.05 }
 provider = "anthropic"
 window = "weekly"
 effective_from = "2026-11-20"
+hypothesis = "H1"
+evidence = "synthetic"
 fitted_from = "synthetic"
 accounts = 6
 increments = 2268

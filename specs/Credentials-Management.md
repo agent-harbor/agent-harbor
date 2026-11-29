@@ -1,4 +1,4 @@
-<!-- cspell:ignore promax claudeai gpgsign signingkey Theil winsorize winsorized lognormal backtest backtested newsvendor deadband deadbanded achievability Achievability backtests Winsorize Winsorized mathrm mathbf textstyle infty unigrams bigrams multiset statelessly quantiles unregisters -->
+<!-- cspell:ignore promax claudeai gpgsign signingkey Theil winsorize winsorized lognormal backtest backtested newsvendor deadband deadbanded achievability Achievability backtests Winsorize Winsorized mathrm mathbf textstyle infty unigrams bigrams multiset statelessly quantiles unregisters Levenberg Marquardt Kass Raftery JASA -->
 
 # Credentials Management
 
@@ -3257,69 +3257,163 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     the 5th and 95th percentiles. It is symmetric in log space about the median, so it
     equals (low, high) only when the percentiles are log-symmetric.
   - _Month._ A month is 30.45 days: weekly is 4.35 windows, a 5-hour window 146.16.
-  - _Mix rescale: the meter's weight per token kind, fitted from fleet data (operator decision,
-    2026-11-23; milestone M6c)._ The price table prices each token kind but says nothing of its
-    weight on the window meter, so each kind's weight relative to uncached input is estimated from
-    the fleet's own data, and the prior is rescaled with it.
-  - _Mix rescale, served tokens._ The remote proxy counts each served request's tokens per account and kind in
-    `ah_llm_proxy_account_tokens_total{agent,account,direction}` (`input`, `output`, `cache_read`,
-    `cache_creation`), once per request from its usage record
-    ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)).
-  - _Mix rescale, the regression._ A pool is one provider's window kind. Each increment $i$ of an account $a$
-    (two readings of one window instance at least an hour apart) satisfies
-    $\Delta u_i = s_a \sum_k w_k T_{ik}$: $\Delta u_i$ is the movement of
-    `account_window_utilization_ratio` in percentage points after drain, $T_{ik}$ the increase of
-    the account's counter of kind $k$, $w_{input} = 1$, and $s_a$ the account's own scale (its
-    capacity, which differs between accounts even on one plan). The weights, which the pool's
-    accounts share, and the scales minimize the squared residuals (Gauss-Newton from equal weights).
-    Because each account has its own scale, the kinds are told apart by how the mix varies
-    between an account's increments; accounts whose mixes differ from each other but never vary
-    between their own increments cannot separate a kind's weight from their capacity. Drain is
-    estimated and removed per account as in _Background drain_ above.
-  - _Mix rescale, minimum data and refusal._ A pool is fitted only with at least 2 accounts that each have at
-    least 5 usable increments, at least 30 usable increments in all, uncached input served, and a
-    separation of at least 0.01: the smallest singular value of the fit's Jacobian (one column per
-    account scale and per free weight, each scaled to unit length) at the fitted values. On the
-    synthetic fleets of the fit's tests (six accounts, three weeks of hours), one mix only gives
-    0, and a mix whose kinds vary between increments only by counting noise of 1% under 0.001;
-    hourly mixes that vary by tens of percent per kind give about 0.05. No fleet data has been
-    measured yet. A pool short of
-    any of these, one whose fit puts a weight below 0, and one whose bootstrap refits fail more
-    than one time in ten, is refused and reported as refused, never with weights. A kind the pool
-    was never served has no weight.
-  - _Mix rescale, spread._ A weight's spread is the half-width of its 90% bootstrap interval: 1.645 times the
-    standard deviation of the weight over 200 refits, each on every account's increments resampled
-    with replacement within the account, from a fixed seed.
-  - _Mix rescale, where the fit runs._ Offline, on the fleet's Prometheus as the probes read it (§ Probes for
-    the manager): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the series into
-    an anonymized recorded-series fixture, and `cargo run -p ah-credentials --features
-test-support --example meter_weights -- <fixture>` fits each pool and prints either a
-    `[[meter_weights]]` entry or why the pool was refused. Its increments are taken an hour
-    apart (`ah_credentials::meter_fit`); one across a reset, one over which a counter fell (a
-    proxy restart) and one longer than four hours are dropped and counted. The fit is
+  - _Mix rescale: the meter's weight per token kind, fitted from fleet data (operator decisions,
+    2026-11-23 and 2026-11-29; milestone M6c)._ The price table prices each token kind but says
+    nothing of its weight on the window meter, so each kind's weight relative to uncached input is
+    estimated from the fleet's own data, and the prior is rescaled with it. Asked whether each
+    account has a capacity scale of its own, the operator answered on 2026-11-29: "I can't rule out
+    that the providers are treating individual accounts differently. We should have all hypotheses
+    in place until we have evidence to rule them out." That answer governs the fit: every hypothesis
+    below is fitted and kept open, none is assumed, and no weights are recorded until a reviewed
+    change names the hypothesis the evidence supports, with the numbers.
+  - _Mix rescale, served tokens._ The remote proxy counts each served request's tokens per account,
+    plan and kind in `ah_llm_proxy_account_tokens_total{agent,account,plan,direction}`
+    (`direction`: `input`, `output`, `cache_read`, `cache_creation`; `plan`: the priced plan the
+    account's recorded plan tier maps to by the table below, or `unmapped`), once per request from
+    its usage record ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)). The
+    per-account series let the hypotheses with a scale or weights per account be fitted, the `plan`
+    label those that share them by plan.
+  - _Mix rescale, the model._ A pool is one provider's window kind. Each increment $i$ (two readings
+    of one window instance an hour apart) of account $a$ satisfies
+    $\Delta u_i = s_{g(i)} \sum_k w_{h(i),k} T_{ik} + d_a \Delta t_i + \varepsilon_i$: $\Delta u_i$ is
+    the movement of `account_window_utilization_ratio` in percentage points as read, $T_{ik}$ the
+    increase of the account's counter of kind $k$, $\Delta t_i$ the increment's hours,
+    $w_{\cdot,input} = 1$, $s$ a capacity scale, $w$ the weights and $d_a$ the account's background
+    drain (movement the proxy did not serve). An account here is one account on one plan; a plan
+    change starts a new one. An account whose plan is `unmapped` is a group of its own wherever a
+    hypothesis groups by plan.
+  - _Mix rescale, the hypotheses._ Each hypothesis is one grouping of the scales $s_g$ and the
+    weights $w_h$. All are fitted to every pool, and each is ruled out only by the comparison below
+    (its BIC more than 10 above the lowest):
+    - _H1:_ a scale per account; the provider's accounts share the weights. The data rule it out
+      when the accounts weigh the kinds differently (as under H3 or H3c) or their capacity changes
+      from day to day (H4), since one set of weights and one scale per account then leave
+      residuals the other hypotheses remove.
+    - _H2:_ a scale per plan, which the plan's accounts share; the provider's accounts share the
+      weights. It is H1 with fewer scales, and the data rule it out when accounts on one plan have
+      different capacities. With each plan held by one account it is the same model as H1, and the
+      two cannot be told apart.
+    - _H3:_ a scale and weights per account. The data rule it out when its extra weights do not
+      lower the residuals by enough to pay for them, as when the accounts share the weights.
+    - _H3c:_ a scale per account; the accounts of one plan (a provider cohort: the plan is the only
+      cohort the counter labels) share weights. It sits between H1 and H3, and is ruled out as H3
+      is, or when the accounts of one plan weigh the kinds differently.
+    - _H4:_ a scale per account and UTC day (a day with fewer than 5 served increments joins the
+      account's day group before it); the provider's accounts share the weights. It is the
+      time-varying capacity that the _Steps_ of the estimate above allow for a plan's limits:
+      without it a capacity that drifts while an account's mix drifts would be read as weights. The
+      data rule it out when the capacity is constant, since its day scales then do not pay for
+      themselves.
+  - _Mix rescale, the fit._ Least squares by Levenberg-Marquardt with Marquardt's diagonal scaling,
+    from equal weights, the scales and drains solved exactly for each step's weights (variable
+    projection: they enter the model linearly). A fit has converged when the residuals are within
+    $10^{-6}$ of orthogonal to every column of the Jacobian, when a step taken with damping of at
+    most 1 lowers the squared residuals by less than $10^{-12}$ of them, or when no parameter moves
+    by more than $10^{-10}$ of itself. A fit that has not converged in 200 iterations is refused as
+    _did not converge_. Only a converged fit has its separation measured: the smallest singular
+    value of the Jacobian's columns of the free weights and the drains, each scaled to unit length,
+    with the scale columns projected out. A converged fit whose separation is under 0.005 is refused
+    as _not separable_, and one that puts a weight below 0 is refused. On the synthetic fleets of
+    the fit's tests (six accounts, three weeks of hours), one mix for every account gives 0, and
+    0.0015 with counting noise of 1%; accounts whose mixes differ but never vary give 0 under H1 and
+    0.014 under a scale their plan shares (H2); hourly mixes that vary by tens of percent per kind
+    give 0.03 under H3 and 0.07 to 0.12 under the others. No fleet data has been measured yet.
+  - _Mix rescale, whole-percent readings._ No increment is dropped on its movement, and the drain is
+    a parameter of the fit, not a median subtracted first. Providers report utilization in whole
+    percent, so most hours of a lightly used account read no movement ("still"); dropping those, or
+    the increments a drain dominates, selects on the outcome and biases the fit. A reading quantized
+    to $q$ percentage points is the true utilization plus a rounding error within $\pm q/2$, so an
+    increment's movement carries the difference of two such errors: its mean is 0 once a window has
+    moved more than a few quanta (the utilization's fractional part is then spread over the
+    quantum), and it telescopes over consecutive increments, so least squares over every increment
+    is unbiased there and the quantization adds only noise (variance $q^2/6$, consecutive
+    increments' errors correlated by $-\tfrac12$ through their shared reading, which the BIC and
+    the bootstrap treat as independent). A window starts at 0, so its first quanta lack that
+    spread: the error of its first increments depends on their movement. A weekly window moves
+    through many quanta and is barely affected; a 5-hour window of a lightly used account, which
+    moves only a few quanta in all, is. In the M6c review's simulation (per-account least squares,
+    floored readings, windows restarting at 0 every 5 hours) the weights were off by up to about a
+    third at 0.5 percentage points per served hour and within a tenth from 2; weekly windows and
+    windows that never restart stayed within about a tenth at 0.5 and a few percent from 2. The
+    fit's own tests cover only windows that never restart. A
+    reviewed change that records a 5-hour pool's weights states the pool's movement per window.
+    The report states whether a pool's readings were whole percent. _Background drain_ above,
+    which drops increments with no movement or dominated by drain, is the rule of the measurement
+    of $K$, not of this fit.
+  - _Mix rescale, minimum data._ A pool is fitted only with at least 2 accounts that each have at
+    least 5 served increments (an account with fewer is left out and counted), at least 30 served
+    increments in all, and uncached input served; otherwise it is refused as a whole, and none of
+    the hypotheses is fitted. A hypothesis one of whose weight groups was never served uncached input
+    is not fitted. A kind a weight group was never served has no weight in it.
+  - _Mix rescale, spread._ A weight's spread is the half-width of its 90% bootstrap interval: 1.645
+    times the standard deviation of the weight over 200 refits from a fixed seed, each on the
+    increments resampled with replacement within each scale group of each account (the account,
+    and under H4 its day group), each starting from the fit. A refit that does not converge, or
+    whose separation is under 0.005, is a failed refit: it is counted and left out of the spread,
+    and a hypothesis with more than one failed refit in ten has its weights refused as _unstable_.
+    An unstable hypothesis is still compared, since its fit on the whole pool converged and was
+    separable.
+  - _Mix rescale, comparison and verdict._ The primary criterion is the Bayesian information
+    criterion, $\text{BIC} = n \ln(\text{RSS}/n) + k \ln n$ over the pool's $n$ increments, $k$ the
+    hypothesis' free parameters (scales, weights other than input's, drains). A hypothesis whose BIC
+    exceeds the lowest by more than 10 is rejected: a Bayes factor above about 150, "very strong"
+    evidence on Kass and Raftery's scale (_JASA_ 90, 1995). It is chosen over the held-out error
+    because the hypotheses are nested least-squares models that differ in how many parameters they
+    spend: the BIC is consistent among them (with enough data it selects the true one), so it
+    rejects a hypothesis that fits only by spending parameters the data do not need, H3 on a fleet
+    that shares its weights, which the held-out error cannot, since a hypothesis that contains the
+    true one predicts held-out increments about as well. The held-out error guards the BIC's
+    Gaussian assumption: every fifth increment of each account, in time order, is held out, each
+    hypothesis is fitted again on the rest, and the paired difference of the squared held-out errors
+    against the hypothesis with the lowest BIC is taken in standard errors. The verdict is
+    _supported_ for that hypothesis only when every hypothesis was compared, every other one is
+    rejected, it has a held-out error, and no other's held-out error is lower by more than 2.326
+    standard errors (one-sided 99%). Otherwise the verdict is _cannot distinguish_, naming the
+    hypotheses not rejected and those not compared, and why. A hypothesis with no converged,
+    separable fit is not compared and is not ruled out, so it prevents a verdict of supported.
+  - _Mix rescale, where the fit runs._ Offline, on the fleet's Prometheus as the probes read it (§
+    Probes for the manager): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
+    series into an anonymized recorded-series fixture (keeping `plan`, a closed set of plan ids), and
+    `cargo run -p ah-credentials --features test-support --example meter_weights -- <fixture>`
+    fits every hypothesis to each pool and prints each fit (its weights with their spread, its
+    separation, residual, BIC, held-out error and bootstrap refits) or why it has none, each
+    hypothesis' standing under the rule above, and the verdict. Only when the verdict supports a
+    hypothesis under which the provider's accounts share the weights (H1, H2, H4) does it print a
+    draft `[[meter_weights]]` entry. It records nothing. Its increments are taken an hour apart
+    (`ah_credentials::meter_fit`), each carrying the plan whose counters moved in it; one across a
+    reset, one over which a counter fell (a proxy restart), one longer than four hours and one in
+    which two plans' counters moved (a plan change) are dropped and counted. The fit is
     `ah_account_limits::meter_weights`.
-  - _Mix rescale, versioning._ The weights are dated `[[meter_weights]]` entries of
-    `plan-capacity-priors.toml`, one per provider and window: `effective_from`, `fitted_from` (the
-    fixture and its time range), the accounts and increments behind the fit, and each kind's
-    weight and spread. An entry is recorded by a reviewed change to the file and, like a prior
-    row, never edited: a new fit is a new entry with a later `effective_from`, and the rescale
-    uses the entry in force on its day.
-  - _Mix rescale, the rescale._ The factor of an account's series is $(D/W)_{account} / (D/W)_{row}$ over the
-    account's served requests of that series: $D$ is their API-equivalent dollars at their own
-    rates, $W$ their meter units under the weights in force, and the row's mix is the same
+  - _Mix rescale, versioning._ Weights are recorded only by a reviewed change to
+    `plan-capacity-priors.toml` that names the hypothesis the evidence supports, with the numbers.
+    Each `[[meter_weights]]` entry, one per provider and window, states `effective_from`,
+    `hypothesis` (H1, H2 or H4), `evidence` (the comparison the report printed: each hypothesis' BIC
+    above the lowest and held-out error or why it was not fitted, and the verdict), `fitted_from` (the fixture and its
+    time range), the accounts and increments behind the fit, and each kind's weight and spread. The
+    loader refuses an entry with no hypothesis, with one under which the weights differ between the
+    provider's accounts (H3, H3c: one entry per provider cannot state them, and no rescale by
+    account or plan is specified), or with no evidence, so no weights reach the rescale without a
+    recorded hypothesis. An entry is never edited, like a prior row: a new fit is a new entry with a
+    later `effective_from`, and the rescale uses the entry in force on its day.
+  - _Mix rescale, the rescale._ The factor of an account's series is $(D/W)_{account} / (D/W)_{row}$
+    over the account's served requests of that series: $D$ is their API-equivalent dollars at their
+    own rates, $W$ their meter units under the weights in force, and the row's mix is the same
     requests with `cache_share` of their input read from the cache, the rest of the input split
-    between uncached input and cache writes as each request split it, and the output unchanged.
-    No factor is computed, and the prior is used as written, when no weights are in force for the
-    plan's provider and window, the row has no `cache_share`, the account was served no request
-    of the series, or a request holds a kind the weights give no value for. A row in the `prior`
-    state whose prior was not rescaled is labelled `unrescaled` in the listing, the CLI and the
-    cost popup; a rescaled one is not (`ah_llm_cost::mix_rescale`,
+    between uncached input and cache writes as each request split it, and the output unchanged. No
+    factor is computed, and the prior is used as written, when no weights are in force for the
+    plan's provider and window, the row has no `cache_share`, the account was served no request of
+    the series, or a request holds a kind the weights give no value for. A row in the `prior` state
+    whose prior was not rescaled is labelled `unrescaled` in the listing, the CLI and the cost
+    popup; a rescaled one is not (`ah_llm_cost::mix_rescale`,
     `ah_rest_server::account_limits::plan_worth`).
-  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need the counter
-    exported by the fleet's proxies (a deploy of the proxy host's `llm-api-proxy`) and several
-    days of its increments in Prometheus, within its 15-day retention, on accounts whose mixes
-    vary. The first fit the tool reports rather than refuses is recorded as the first entry.
-    Until then every prior is used unrescaled, and every `prior`-state row is `unrescaled`.
+  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need the
+    counter with its `plan` label exported by the fleet's proxies (a deploy of the proxy host's
+    `llm-api-proxy`), several days of its increments in Prometheus, within its 15-day retention, on
+    accounts whose mixes vary, and a report whose verdict supports one hypothesis under which the
+    provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
+    the first. Until then every prior is used unrescaled, and every `prior`-state row is
+    `unrescaled`. Should the evidence support H3 or H3c, recording weights first needs a spec change
+    that specifies a rescale by account or by plan.
 
 **Claude plan rows (approved by the operator, relayed by the manager, 2026-11-15), and plan tiers
 mapped by evidence (operator decision, 2026-11-23).** An account's recorded plan tier, read under
@@ -5862,7 +5956,7 @@ scripts replace them by `acct-1`, `acct-2` before the output is shared.
 | P7  | 5, 41                 | _Exporter prerequisite, then Prometheus, two weeks._ `ah_llm_proxy_requests_total` has only an `outcome` label. A counter `ah_llm_proxy_upstream_errors_total{agent,account,status,error_type,error_code,model,plan}` of every 4xx and 429 through the proxy is the prerequisite. No message text.                                                                                                                                                                                                                                                           |
 | P8  | 29                    | **NOT APPROVED; on hold, pending operator. Not read-only: it spends a few small model requests; run it only with the operator's approval.** `just probe-account-cache-affinity` with two real accounts per provider (the existing RAR1 probe). Output: cache read and creation tokens of the first request after a switch.                                                                                                                                                                                                                                   |
 | P9  | 23, 24, 31            | _Prometheus now._ For each window the distinct reset instants reduced to UTC weekday and hour, and the count of observations where a fresh window appears (utilization falls to near 0) while the old reset is more than 2 hours away. No account names in the output.                                                                                                                                                                                                                                                                                       |
-| P10 | 12                    | _Prometheus, once the proxy host exports the token counter._ For one account for one day: the movement of `utilization_ratio` against the live sessions and the served tokens of `ah_llm_proxy_account_tokens_total{agent,account,direction}` (input, output, cache read, cache creation, counted once per request from its usage record); the residual is background drain.                                                                                                                                                                                 |
+| P10 | 12                    | _Prometheus, once the proxy host exports the token counter._ For one account for one day: the movement of `utilization_ratio` against the live sessions and the served tokens of `ah_llm_proxy_account_tokens_total{agent,account,plan,direction}` (input, output, cache read, cache creation, counted once per request from its usage record, under the account's priced plan); the residual is background drain.                                                                                                                                           |
 
 **Claim-effect analysis (Prometheus, after the Codex fix).** For each Codex account over the
 operator's recollected dates: every utilization fall that is not at the previous `reset_at`, with

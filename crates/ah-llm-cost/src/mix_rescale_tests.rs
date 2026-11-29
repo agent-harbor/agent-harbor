@@ -62,6 +62,8 @@ fn weights(output: f64, cache_read: f64, cache_creation: Option<f64>) -> MeterWe
         provider: "anthropic".to_string(),
         window: "weekly".to_string(),
         effective_from: "2026-11-27".to_string(),
+        hypothesis: "H1".to_string(),
+        evidence: "synthetic".to_string(),
         fitted_from: "synthetic".to_string(),
         accounts: 0,
         increments: 0,
