@@ -644,7 +644,7 @@ class CallServer:
         conductor = CallConductor(parts.args, parts.talker, parts.stt, parts.brain, parts.timeline, parts.detector,
                                   kind=ring.kind, summary=summary_for(brief, self._language(ring.talker).code),
                                   language=self._language(ring.talker), emit=ring.emit, max_duration=max_duration,
-                                  stt_ids=brief.identifiers, record=ring.record, primed=primed,
+                                  stt_ids=brief.identifiers, stt_terms=brief.terms, record=ring.record, primed=primed,
                                   multi=bool(ring.items),
                                   opening=opening if opening is not None or not ring.items
                                   else self._first_item_opening(ring),
@@ -1028,7 +1028,8 @@ def cascade_settings(opts, choice) -> dict:
 def cascade_talker(opts, choice, brief):
     """The cascaded talker for a cascade choice: cascade_settings, plus what its call
     language sets (talker_choices `language`): STT pinned to it, the brief's identifier
-    prompt with its hint, its instructions and warm-up word. A Bulgarian cascade with
+    prompt with its hint (a Bulgarian one led by the brief's terms, CallLanguage.stt_prompt),
+    its instructions and warm-up word. A Bulgarian cascade with
     no stt_model gets BG_STT_MODEL."""
     from call_mode import BULGARIAN, call_talker_instructions
     from cascade import CascadedTalker
@@ -1041,7 +1042,8 @@ def cascade_talker(opts, choice, brief):
         settings["stt_model"] = BG_STT_MODEL
     return CascadedTalker(**settings, instructions=language.instructions(opts.name),
                           name=f"{choice.id}:{settings['llm_model']}", stt_language=language.stt_language,
-                          stt_prompt=language.stt_prompt(getattr(brief, "identifiers", None) or []),
+                          stt_prompt=language.stt_prompt(getattr(brief, "identifiers", None) or [],
+                                                         getattr(brief, "terms", None) or []),
                           warm_text="Здравей." if language is BULGARIAN else "Hello.")
 
 
