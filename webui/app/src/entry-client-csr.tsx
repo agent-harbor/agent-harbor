@@ -19,6 +19,7 @@ import 'solid-devtools';
 import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
+import { createIndexedDbNoteStore, uploadPendingNotes } from './lib/notes/note-queue';
 import { appInstallOffer } from './lib/pwa/install-offer';
 import { registerServiceWorker } from './lib/pwa/register-service-worker';
 import { applyWindowControls } from './lib/window-controls';
@@ -50,3 +51,16 @@ render(() => <StartClient />, document.getElementById('app')!);
 // the first render so it never delays the page. Skipped in Electron and outside
 // a secure context.
 void registerServiceWorker();
+
+// Rough notes left on the phone (recorded offline, or the app closed before
+// the hub acknowledged them) go up at launch and whenever the network returns
+// (specs/Phone-PWA.md § Voice Notes on the Phone). Not in the desktop app,
+// which records no notes of its own; and a browser without IndexedDB has none.
+const hostConfig = (globalThis as { agentHarborConfig?: { isElectron?: boolean } })
+  .agentHarborConfig;
+if (!hostConfig?.isElectron && globalThis.indexedDB) {
+  const notes = createIndexedDbNoteStore();
+  const uploadNotes = () => void uploadPendingNotes(notes).catch(() => undefined);
+  uploadNotes();
+  window.addEventListener('online', uploadNotes);
+}
