@@ -1,0 +1,105 @@
+#+TITLE: A direct =--fs-snapshots agentharborfs-interpose= launch runs its agent unbound, with the daemon's branch view as its working directory, instead of bound at the source path
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ =450d718cbb= (agents), from the code. An unsandboxed reproduction on Linux (nixos-ci-bare-003) with a debug =ah 0.6.17-dev= built from this checkout, a private =ah-fs-snapshots-daemon= and a stand-in agent showed the agent's working directory under =<runtime>/backstore-*/branch-view/branches/<id>=. That run's work directory has since been removed, so its output is not quoted here; the mechanism below is from the code.
+  :area: =crates/ah-cli/src/agent/start.rs= (=prepare_isolated_workspace=, =settle_launch_workspace=, the =working_dir(workspace.exec_path…)= overrides in =run=); =crates/ah-fs-snapshots/src/agentharborfs.rs= (=prepare_agentharborfs_workspace=, =AgentHarborFsHarness::exec_root_for_branch=)
+  :END:
+
+* Observed
+
+  An unsandboxed direct launch that provisions its own interpose workspace,
+  for example:
+
+  #+begin_example
+  ah claude --no-sandbox --working-copy cow-overlay --fs-snapshots agentharborfs-interpose -- …
+  #+end_example
+
+  does the following.
+
+  1. *The working directory is the branch view.*
+     =prepare_isolated_workspace= runs =ah branch create --json= in a
+     subprocess. For an interpose branch on Linux, the provider returns
+     =exec_path= = =harness.exec_root_for_branch(branch)=, which is
+     =<branch_view_root>/branches/<id>=. That is the daemon's FUSE branch
+     view of its store (=interpose_manager.rs=, =branch_view_root_of=:
+     =<backstore_root>/branch-view=). =settle_launch_workspace= returns the
+     workspace unchanged for every provider but ZFS and Btrfs ("AgentHarborFS
+     presents its own branch view … Both keep running where they were
+     prepared"). =run= then sets =config.working_dir(workspace.exec_path)= on
+     both the standard path and the ACP path. Without a sandbox, nothing binds
+     the view over the source path, so the agent starts in the branch view.
+     It does not start at the repository's path.
+  2. *The agent is not bound.* =ah branch create= reports how to enter the
+     branch in =WorkspacePrepareOutput::interpose= (the daemon endpoint and the
+     daemon branch id). =prepare_isolated_workspace= reads only =exec_path=,
+     =working_copy=, =provider=, =cleanup_token= and =branch_id=, and drops
+     =interpose=. The provider sets =AGENTHARBORFS_INTERPOSE_SOCKET= and
+     =AGENTHARBORFS_BRANCH_ID= (=AgentHarborFsHarness::set_branch_id_env=)
+     only in the =ah branch create= subprocess, which has exited by then.
+     Nothing in =crates/ah-cli/src= sets either variable for the agent. The
+     launcher still preloads the shim (the =AgentHarborFsInterpose= arm of the
+     injection block in =run=). So the agent runs with a shim that has no
+     endpoint and no branch. It reaches the branch's content only through the
+     FUSE view it happens to be standing in. Its paths are the view's, not the
+     repository's, and any path outside the view is the host's.
+
+  The binding machinery already exists. =ah branch exec= on an interpose
+  branch made by =ah branch create= resolves the recorded binding
+  (=BranchView::Interposed=, =crate::branch_context::InterposeView=) and
+  starts the command bound at the source path
+  (=crate::branch_interpose::exec_bound=). A launch that provisions its own
+  interpose workspace never builds that view.
+
+* Expected
+
+  - =specs/CLI/snapshot.md= § =ah branch exec=, "Branches isolated by process
+    interposition": "=CMD= runs at the source path, where bound processes see
+    the branch. The branch is path-preserving by construction:
+    =AH_BRANCH_PATH= is the source path. =AH_BRANCH_EXEC_PATH= names the
+    directory where the daemon keeps the branch's upper layer. No process
+    uses it as a working directory." The same section says =CMD= "starts with
+    the shim loaded … Its environment names the daemon endpoint and the
+    AgentHarborFS branch id". "Stacking with =ah sandbox= and =ah <agent>="
+    makes =ah <agent> --branch B= "the same composition as
+    =ah branch exec B -- ah <agent>=". A launch that provisions its own
+    workspace has no separate rule for interpose. The rule for the
+    =cow-overlay= case in the same bullet is that the agent "works at the
+    repository's own path".
+  - =specs/FS-Snapshots/FS-Snapshots-Overview.md= § Workflow Overview: for
+    AgentHarborFS, "create branch from base snapshot and bind process", and
+    for "Cow‑overlay: mount/bind so the agent sees the workspace at the
+    original repo path with CoW isolation".
+  - =specs/AgentHarborFS/AgentHarborFS-Persistence.md= § The interpose
+    transport, item 2: the branch view is what *the sandbox* mounts over the
+    workspace. It is a safety net under the binding, not a directory a
+    process works in.
+
+* Suggested direction
+
+  1. Have the launcher enter its own interpose workspace the way
+     =--branch= enters a recorded one. Keep =ah branch create='s =interpose=
+     binding on the prepared workspace, and run the agent at the source path
+     with the endpoint and the daemon branch id in its environment (and
+     =AH_BRANCH_BINDING=interpose=). One way is to build a
+     =BranchView::Interposed= for the launch-made branch and start the agent
+     through the same binding route =ah branch exec= uses.
+  2. Test it end to end. Run an unsandboxed
+     =--fs-snapshots agentharborfs-interpose= launch with a stand-in agent
+     that records =pwd -P= and its =AGENTHARBORFS_*= variables, writes a file
+     and lists the directory. Require the source path, both variables set, the
+     write absent from the source checkout and the listing successful. Prove
+     the test by reverting the fix and seeing it fail.
+
+* Cross-references
+  - =issues/2026-11-29-a-direct-agentharborfs-kernel-transport-launch-preloads-the-interpose-shim-unbound-so-the-agent-cannot-list-a-directory.org=
+    (the kernel-transport side of the same injection block)
+  - =issues/2026-11-29-an-unsandboxed-direct-agentharborfs-launch-never-removes-its-branch-and-ah-branch-delete-cannot-reach-an-interpose-one.org=
+    (the branch this launch makes is left behind and cannot be deleted)
+  - =issues/2026-11-20-a-second-process-cannot-be-bound-to-an-existing-agentharborfs-interpose-branch.org=
+    item 8 (=ah branch create --exec= ran its command without the shim or
+    the branch id; a different entry point with the same missing binding)
+  - =issues/2026-11-21-linux-interpose-runs-only-over-a-fuse-branch-view.org=
+    (why the branch view exists on Linux)

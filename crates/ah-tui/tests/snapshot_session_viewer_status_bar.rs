@@ -148,7 +148,13 @@ fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     vm.show_switch_affordance = true;
     // The switch is named by its post-leader key but left out of the row
     // (SVSB-AREQ4).
-    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("t"));
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(
+        ah_tui::live_keys::command_key_label(
+            &keymap,
+            ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi,
+        )
+        .as_deref(),
+    );
     vm.switch_hidden_in_row = true;
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
     vm.live_status = Some(LiveStatusRow::default());
