@@ -47,7 +47,9 @@ def chunk(paths: list[str], max_files: int) -> list[list[str]]:
 
 def new_cluster(template: dict, checkout: str, name: str, paths: list[str], directory: str) -> dict:
     c = copy.deepcopy(template)
-    c.update({"name": name, "files": {checkout: [[p, 0] for p in paths]},
+    # No primer: a primer copied from the template cluster describes documents unrelated to this
+    # cluster, and the reviewer then refuses ("the material is not the design specification").
+    c.update({"name": name, "files": {checkout: [[p, 0] for p in paths]}, "primer": {}, "primer_tokens": 0,
               "persona": f"specification reviewer for {directory} in {Path(checkout).name}",
               "seams": [], "seams_external": [], "status": "ready", "needs_attention": False,
               "attention_reasons": [], "blocked_reason": None, "skip_reason": None,

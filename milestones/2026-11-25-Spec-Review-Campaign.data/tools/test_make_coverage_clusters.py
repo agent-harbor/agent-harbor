@@ -40,6 +40,7 @@ class Append(unittest.TestCase):
         new = table["clusters"][1]
         self.assertEqual(new["resolved_at"], [{"repo": "~/r"}])
         self.assertEqual(new["seams"], [])
+        self.assertEqual(new["primer"], {})  # the template's primer must not leak into a new cluster
         self.assertEqual(table["clusters"][0]["files"], {"~/r": [["a.md", 1]]})  # template untouched
 
 
