@@ -1,0 +1,145 @@
+#+TITLE: A materialized workspace tree has no place for its enrolled identity, so discovery inside it finds per-repository workspaces with path-derived IDs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Workspace-Repositories.md, specs/Workspaces.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Workspace-Repositories.md= § "Identity" (Planned Changes) at
+  =79a928ab07=:
+
+  #+begin_quote
+  A copy of the same workspace (another clone, an
+  executor's prepared baseline) carries the same `id` and is the same workspace.
+  #+end_quote
+
+  and, in the same section:
+
+  #+begin_quote
+  A workspace found by auto-detection, without an
+  enrolled `.ah-workspace`, has no `ws_` ID and no server identity. Local tools
+  identify it by the path-derived ID of today (`Workspace::id`), which changes
+  when the checkout moves.
+  #+end_quote
+
+  The identity is carried by an =.ah-workspace= file at the root. A
+  materialized tree cannot hold one. § "Project materializer protocol",
+  "Checks shared by every adapter", requires of the result:
+
+  #+begin_quote
+  every planned repository is a real directory (no symlink on the
+  way) that is the top level of its own Git repository at the pinned commit with
+  the reported tree, and nothing else exists outside the repositories.
+  #+end_quote
+
+  The plan check of the same list refuses "absolute or overlapping roots
+  (and empty, `.` or `.git` components)", so the destination root cannot
+  be a repository either.
+
+  Detection in such a tree follows =specs/Workspaces.md= § "Auto-Detection
+  Algorithm". Rule 2 makes an ancestor the root only when it "directly
+  contains at least one VCS-root child ... and either" is itself a VCS
+  root or "directly contains at least two VCS roots side by side". Rule 3:
+  "If no ancestor groups repositories, the nearest VCS root is the
+  workspace."
+
+  Take the layout the Plain Git adapter's own example materializes:
+  =app= at the root and =lib= at =libs/lib=. The destination root has one
+  direct repository child (=app=) and is not a repository, so it does not
+  group. A command run in =app= finds the workspace =app=. A command run
+  in =libs/lib= finds the workspace =libs/lib=. Each is unenrolled, each
+  has a path-derived ID, and neither is the enrolled workspace whose
+  "prepared baseline carries the same `id`". The same holds for any
+  layout whose root holds fewer than two direct repository children.
+  § "Full workspace starting points and session subsets" says "Local
+  discovery and indexing use only the visible view", but it does not say
+  how discovery learns that view's identity.
+
+  Searched =specs/= at =79a928ab07= for anything that writes an
+  =.ah-workspace= (or another identity carrier, such as an environment
+  variable) into a materialized destination: none.
+  =git grep -n AH_WORKSPACE 79a928ab07 -- specs= prints nothing.
+
+* Expected
+
+  § "Identity": a prepared baseline "carries the same `id` and is the same
+  workspace". Tools run inside the baseline (discovery, configuration
+  resolution, indexing) then see the enrolled workspace and its
+  membership, not a workspace per repository. The same document's
+  § "Acceptance Criteria" asks that "Root/dedicated/DB workspace sources
+  resolve consistently from any working directory" and that "Project
+  selection retains identity/history".
+
+  How it carries the identity is not specified. Proposed: the
+  preparer installs, after verification and before publication, a
+  workspace marker that the materializer checks permit by name (an
+  =.ah-workspace= holding the enrolled =id= and the recorded
+  repository/commit map of the contract). Discovery stops at it by rule 1
+  of =specs/Workspaces.md=. The alternative is to carry the identity
+  outside the tree (an environment variable or a session record that
+  discovery consults), stated in § "Full workspace starting points and
+  session subsets".
+
+* Evidence
+
+  Demonstrated by a comparison over the documents at agent-harbor
+  =79a928ab07= (branch =agents=):
+
+  #+begin_src sh
+  grep -n "executor's prepared baseline\|nothing else exists outside the repositories\|or overlapping roots (and empty\|Local discovery and indexing use" specs/Workspace-Repositories.md
+  grep -n "directly contains at least one VCS-root child\|directly contains at least two VCS roots\|If no ancestor groups repositories" specs/Workspaces.md
+  #+end_src
+
+  #+begin_example
+  62:  executor's prepared baseline) carries the same `id` and is the same workspace. An
+  459:  or overlapping roots (and empty, `.` or `.git` components), symlinked
+  470:  the reported tree, and nothing else exists outside the repositories.
+  1068:search, notification, and Coordinator routing. Local discovery and indexing use
+  57:Otherwise, the workspace root is the **highest** ancestor of CWD (CWD included) that groups repositories: it directly contains at least one VCS-root child (identified by markers such as `.git`, `.hg`, `.bzr`, `.fossil`) and either
+  60:- directly contains at least two VCS roots side by side.
+  66:If no ancestor groups repositories, the nearest VCS root is the workspace. A lone repository inside an ordinary directory is its own workspace; that directory is not promoted.
+  #+end_example
+
+  The review snapshot =d99fdcbdc6= (=origin/dev=) has the same
+  statements. The section there was named "Full workspace starting points
+  and session views".
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it in part. It moved the source of the discovery
+  behaviour to =specs/Workspaces.md=, and it limited the claim to
+  discovery, configuration resolution and indexing run inside the tree.
+  Task, session, search, notification and Coordinator routing use the
+  logical identity that the contract records, as the spec says, and they
+  are not affected. It did not read the code (=crates/ah-project-materializer=,
+  =ah_rest_server::contract_preparation=, workspace detection in =ah-core=),
+  so whether the implementation already passes the identity some other
+  way was not checked.
+
+  Searched every version of every file that has existed under =issues/= on =agents= (2677 blobs, read with =git cat-file --batch=) and under agent-harbor-pm =issues/= on =latest= (278 blobs) for =prepared baseline=, =materializ= and
+  =ah-workspace=. No record of this defect. The nearest is the resolved
+  =issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org=
+  (deleted in =0c3848215=), about detection in a developer's checkout.
+
+* Related
+
+  - [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Identity", § "Project materializer protocol", § "Full workspace starting points and session subsets".
+  - [[file:../specs/Workspaces.md][Workspaces.md]] § "Auto-Detection Algorithm".
+  - [[file:2026-11-29-membership-is-said-to-live-in-the-root-checkout-and-in-the-workspace-source-repository-and-a-dedicated-source-has-no-membership-revision.org]] (the membership half of the same preparation contract).
+
+* Confirmation
+
+  Confirmed by the document comparison under =* Evidence=: the identity
+  rule and the materializer's result check cannot both hold for a
+  baseline whose root groups fewer than two repositories. A test of the
+  code would add to this: materialize the Plain Git example
+  (=app=, =libs/lib=) through =ah workspace materialize=, run =ah
+  workspace show --json= (or the detection entry point) in =app= and in
+  =libs/lib=, and assert that both report the enrolled =ws_= ID.

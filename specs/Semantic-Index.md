@@ -1,7 +1,7 @@
 ---
 title: Semantic Index
 status: Draft
-last_updated: 2026-03-17
+last_updated: 2026-11-26
 ---
 
 # Semantic Index
@@ -34,7 +34,7 @@ The index is used by agents and the Manager to find specs by concept. These requ
 
 **Why.** A query phrased as a question ("how does the manager remember past decisions") should reach the spec that answers it. Today every query is keyword-only and nothing says so.
 
-**Observed by.** Retrieval evaluation ([SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs-statusproposed)) and a test that a provider outage prints the keyword-only notice.
+**Observed by.** Retrieval evaluation ([SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs)) and a test that a provider outage prints the keyword-only notice.
 
 ### SI-AREQ2: Embeddings can come from a self-hosted endpoint on a fleet GPU host
 
@@ -68,6 +68,20 @@ The index is used by agents and the Manager to find specs by concept. These requ
 
 **Observed by.** The evaluation's report, produced by a test target and compared across models.
 
+#### Keyword-only baseline
+
+The baseline is the keyword-only configuration (`ah search --mode keyword`) over the documents `ah search reindex` indexes for this repository, each document once, run against the committed evaluation set ([Retrieval Evaluation](#retrieval-evaluation)). Recall is scored by document until the index returns chunks.
+
+| Query class      | Queries | Recall@5     | Recall@10    |
+| ---------------- | ------- | ------------ | ------------ |
+| natural_language | 21      | 4/21 (0.19)  | 5/21 (0.24)  |
+| identifier       | 16      | 16/16 (1.00) | 16/16 (1.00) |
+| exact_phrase     | 13      | 11/13 (0.85) | 11/13 (0.85) |
+
+Margin (natural_language, recall@10): 0.25
+
+A vector or hybrid configuration must exceed the baseline's natural-language recall@10 by at least the margin (an absolute fraction of the queries of that class), and must not fall below the baseline in any other cell. The margin is about five of the natural-language queries, which is more than the difference one rephrased query makes. `sie1_keyword_baseline_is_recorded` fails when a fresh run differs from this table, which happens when a spec change moves a ranking: record the new run with `just eval-semantic-index`.
+
 ### SI-AREQ6: Document text goes only to endpoints a trusted configuration names
 
 **Outcome.** The embedding endpoint is set only by a trusted configuration layer, and a repository's own configuration cannot redirect its documents to another endpoint. The call is authenticated like other model access of the workspace.
@@ -75,6 +89,33 @@ The index is used by agents and the Manager to find specs by concept. These requ
 **Why.** Embedding sends repository text out of the process, which is the exposure that the repository LLM policy governs.
 
 **Observed by.** A configuration-layer test that a repository-level endpoint is refused.
+
+## Retrieval Evaluation
+
+Serves: [SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs).
+
+The evaluation set is `crates/ah-semantic-index/eval/queries.json`. Each query has an id, a class, the query text exactly as it is given to the search, and a target: the path of a document and the heading text of the section that answers it.
+
+| Class              | What the query is                                                              | The target section     |
+| ------------------ | ------------------------------------------------------------------------------ | ---------------------- |
+| `natural_language` | A question or description in the asker's own words, not copied from the target | answers it             |
+| `identifier`       | An identifier such as `FM-AREQ22`                                              | defines the identifier |
+| `exact_phrase`     | A phrase quoted from the target                                                | contains the phrase    |
+
+The set is drawn from this repository's specs, including sections deep inside the longest ones. A target that no longer exists would count every configuration as missing it, so the set is checked against the documents (every path and heading exists, an identifier or phrase occurs in its section, ids are unique), and a stale set fails its test.
+
+A search configuration is evaluated by asking it for the top ten places for each query. A query is answered at rank _k_ when the target is among the first _k_ distinct results. Recall@5 and recall@10 are the fractions of a class's queries answered, reported per class. A result that names no section matches a target on the document alone; a result that names a section must name the target's. The corpus is the documents `ah search reindex` indexes, each once: a mirror such as `specs/Public/` is not counted a second time ([SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once)).
+
+Only configurations that can actually run are evaluated. Asking for hybrid or semantic mode on an index without an embedding provider is an error, never a silent keyword run ([SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords)).
+
+### Implementation
+
+- [evaluation.rs](../crates/ah-semantic-index/src/evaluation.rs): the set, the scoring, the report and the reader of the baseline above.
+- [evaluate.rs](../crates/ah-semantic-index/examples/evaluate.rs), run as `just eval-semantic-index [--misses]`: prints the report of the current checkout.
+
+### Key Integration Tests
+
+- [sie1_evaluation.rs](../crates/ah-semantic-index/tests/sie1_evaluation.rs): recall per class over a fixture repository with known answers (mirror link included), the soundness of the committed set, and the equality of the recorded baseline with a fresh keyword-only run.
 
 ## Architecture
 

@@ -58,6 +58,27 @@ fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// The largest character boundary of `s` that is at most `index` (clamped to
+/// the length of `s`). `str::floor_char_boundary` is not stable on the
+/// toolchain this crate supports.
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The smallest character boundary of `s` that is at least `index` (clamped
+/// to the length of `s`).
+fn ceil_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// SQLite-backed semantic index using FTS5 for keyword search.
 pub struct SqliteSemanticIndex {
     conn: Mutex<Connection>,
@@ -155,15 +176,22 @@ impl SqliteSemanticIndex {
         format!("{:x}", hasher.finalize())
     }
 
+    /// The excerpt of `content` around the first query word it contains.
+    ///
+    /// Matching is case-insensitive for ASCII only: `to_ascii_lowercase`
+    /// keeps every byte offset of `content`, which Unicode lowercasing does
+    /// not (it can change a character's length). Every cut is moved to a
+    /// character boundary, because the window is counted in bytes and specs
+    /// hold multi-byte characters such as `✓` and `—`.
     fn extract_snippet(content: &str, query: &str, window: usize) -> String {
         // Find the first occurrence of any query word in the content
         let query_words: Vec<&str> = query.split_whitespace().collect();
-        let content_lower = content.to_lowercase();
+        let content_lower = content.to_ascii_lowercase();
 
         for word in &query_words {
-            if let Some(pos) = content_lower.find(&word.to_lowercase()) {
-                let start = pos.saturating_sub(window);
-                let end = (pos + word.len() + window).min(content.len());
+            if let Some(pos) = content_lower.find(&word.to_ascii_lowercase()) {
+                let start = floor_char_boundary(content, pos.saturating_sub(window));
+                let end = ceil_char_boundary(content, pos + word.len() + window);
                 // Find clean boundaries (newlines or start/end)
                 let snippet_start =
                     content[start..pos].rfind('\n').map(|p| start + p + 1).unwrap_or(start);
@@ -180,7 +208,7 @@ impl SqliteSemanticIndex {
         }
 
         // Fallback: first N characters
-        let end = content.len().min(window * 2);
+        let end = floor_char_boundary(content, window * 2);
         let snippet = content[..end].trim().to_string();
         if end < content.len() {
             format!("{snippet}...")
@@ -384,8 +412,17 @@ impl SemanticIndex for SqliteSemanticIndex {
         let doc_type = Self::doc_type_to_str(meta.doc_type);
         let tags_json = serde_json::to_string(&meta.tags)?;
 
+        // One transaction per document. Without it every statement commits on
+        // its own, and each of the document's vocabulary upserts (thousands
+        // for a long spec) costs a WAL sync: indexing this repository's specs
+        // wrote 41 GB for a 48 MB index and ran for over half an hour. It
+        // also makes the document land completely or not at all: a failure
+        // part-way leaves no stored document without its FTS or vocabulary
+        // rows.
+        let tx = conn.unchecked_transaction()?;
+
         // Remove existing FTS entry if updating
-        conn.execute("DELETE FROM docs_fts WHERE id = ?1", params![meta.id])?;
+        tx.execute("DELETE FROM docs_fts WHERE id = ?1", params![meta.id])?;
 
         // Compute embedding if provider is available
         let embedding_blob: Option<Vec<u8>> = self.embedding_provider.as_ref().and_then(|p| {
@@ -398,7 +435,7 @@ impl SemanticIndex for SqliteSemanticIndex {
             }
         });
 
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags, embedding)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -415,12 +452,13 @@ impl SemanticIndex for SqliteSemanticIndex {
         )?;
 
         // Sync to FTS5
-        conn.execute(
+        tx.execute(
             "INSERT INTO docs_fts (id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
             params![meta.id, meta.title, content, tags_json],
         )?;
 
-        Self::update_vocabulary(&conn, &content)?;
+        Self::update_vocabulary(&tx, &content)?;
+        tx.commit()?;
 
         debug!(id = %meta.id, "Indexed document");
         Ok(())
@@ -955,5 +993,67 @@ mod tests {
             "Vector search should rank AgentHarborFS highest for filesystem query"
         );
         assert_eq!(results[0].match_type, MatchType::Semantic);
+    }
+
+    /// Regression test for the per-statement commits of `index_document`: a
+    /// document must land completely or not at all. The vocabulary step is
+    /// made to fail by a trigger created through a second connection to the
+    /// same database file (real SQLite, nothing mocked).
+    #[tokio::test]
+    async fn a_failure_while_indexing_leaves_no_partial_document() {
+        let (idx, tmp) = create_test_index().await;
+        let other = Connection::open(tmp.path()).unwrap();
+        other
+            .execute_batch(
+                "CREATE TRIGGER refuse_terms BEFORE INSERT ON vocabulary
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+
+        let meta = sample_meta("partial.md", "Partial", DocType::Spec);
+        let err = idx.index_document(&meta, "alpha beta gamma delta").await;
+        assert!(
+            err.is_err(),
+            "the trigger must make the vocabulary step fail"
+        );
+        assert_eq!(
+            idx.document_count().await.unwrap(),
+            0,
+            "no stored document without its terms"
+        );
+        let fts: i64 = other.query_row("SELECT COUNT(*) FROM docs_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts, 0, "no FTS row without its document");
+
+        // Negative control: with the trigger gone the same call succeeds, so
+        // the failure above was the trigger and not the document.
+        other.execute_batch("DROP TRIGGER refuse_terms;").unwrap();
+        idx.index_document(&meta, "alpha beta gamma delta").await.unwrap();
+        assert_eq!(idx.document_count().await.unwrap(), 1);
+    }
+
+    /// Regression test: the snippet window is counted in bytes and used to
+    /// slice the document, which panicked inside a multi-byte character
+    /// (`ah search` over a spec that has `✓` near a hit).
+    #[test]
+    fn snippets_cut_on_character_boundaries() {
+        // Put a 3-byte character on both sides of the hit so that, whatever
+        // the window, some window size cuts through one of them.
+        let content = format!("{}{} needle {}{}", "✓".repeat(40), "a", "b", "✓".repeat(40));
+        for window in 0..60 {
+            let snippet = SqliteSemanticIndex::extract_snippet(&content, "needle", window);
+            assert!(snippet.contains("needle"), "window {window}: {snippet}");
+            // The fallback (no query word present) cuts at `window * 2` bytes.
+            let fallback = SqliteSemanticIndex::extract_snippet(&content, "absent", window);
+            assert!(!fallback.is_empty() || window == 0, "window {window}");
+        }
+    }
+
+    #[test]
+    fn snippet_offsets_survive_a_character_whose_lowercase_is_longer() {
+        // 'İ' (2 bytes) lowercases to 'i̇' (3 bytes): offsets found in a
+        // Unicode-lowercased copy would point past the hit in the original.
+        let content = format!("{} needle here", "İ".repeat(30));
+        let snippet = SqliteSemanticIndex::extract_snippet(&content, "NEEDLE", 8);
+        assert!(snippet.contains("needle"), "{snippet}");
     }
 }
