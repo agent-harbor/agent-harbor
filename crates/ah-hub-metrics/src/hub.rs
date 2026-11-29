@@ -95,6 +95,8 @@ pub struct HubMetrics {
     pub topic_history_only_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
+    // The roster of active sessions (HHP-M3).
+    pub roster_seed_fallbacks_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -286,6 +288,13 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            roster_seed_fallbacks_total: Family::new(
+                "ah_hub_roster_seed_fallbacks_total",
+                "Reads that waited for the roster's startup seed and fell back to the store, by \
+                 reason (timeout: the seed outlasted the wait; failed: the seed ended unseeded).",
+                &["reason"],
+                Counter::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -385,6 +394,7 @@ impl HubMetrics {
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.roster_seed_fallbacks_total,
             &BuildInfo,
         ]
     }
@@ -435,6 +445,10 @@ impl HubMetrics {
             &self.wait_state_catch_up_ms_total,
         ] {
             family.with(&[]);
+        }
+        // HHP-M3: the roster's seed fallbacks, one series per reason.
+        for reason in ["timeout", "failed"] {
+            self.roster_seed_fallbacks_total.with(&[reason]);
         }
     }
 }
@@ -526,6 +540,13 @@ mod tests {
             assert!(
                 text.lines().any(|line| line == format!("{name} 0")),
                 "{name} at 0 in:\n{text}"
+            );
+        }
+        for reason in ["timeout", "failed"] {
+            let series = format!("ah_hub_roster_seed_fallbacks_total{{reason=\"{reason}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "{series} in:\n{text}"
             );
         }
     }

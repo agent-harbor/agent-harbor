@@ -753,6 +753,10 @@ pub async fn resolve_session_path_reference(
     // HHP-M6: a session the roster holds under exactly this id resolves to
     // it (an id that exists as given is never rewritten, `resolve_on`), with
     // no read: a restart's batch of stream opens takes no connection here.
+    // It waits for the startup seed, bounded (`roster::await_seed`).
+    if let Some(topics) = state.session_store.active_sessions() {
+        crate::roster::await_seed(&topics).await;
+    }
     if crate::handlers::sessions::roster_holds_tenant_row(
         &state,
         &TenantContext::default(),

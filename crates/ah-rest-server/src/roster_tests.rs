@@ -483,3 +483,241 @@ fn the_roster_carries_the_manager_settings_through_its_writes() {
     assert_eq!(manager_of(&restarted, "r").as_deref(), Some(&manager));
     assert_eq!(manager_of(&restarted, "absent"), None);
 }
+
+// ---------------------------------------------------------------------------
+// The bounded wait for the startup seed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_seed_wait_returns_at_once_without_a_seed() {
+    let topics = ActiveSessions::default();
+    let fallbacks = seed_fallbacks_total();
+    let started = std::time::Instant::now();
+    assert!(!topics.roster.await_seeded(Duration::from_secs(5)).await);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(
+        seed_fallbacks_total(),
+        fallbacks,
+        "no seed, no fallback counted"
+    );
+
+    topics.roster.begin_seeding();
+    topics.roster.end_seeding(true);
+    assert!(topics.roster.await_seeded(Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn the_seed_wait_ends_with_the_seed() {
+    let topics = Arc::new(ActiveSessions::default());
+    topics.roster.begin_seeding();
+    let ending = Arc::clone(&topics);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ending.roster.end_seeding(true);
+    });
+    let fallbacks = seed_fallbacks_total();
+    let started = std::time::Instant::now();
+    assert!(topics.roster.await_seeded(Duration::from_secs(5)).await);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(90),
+        "it waited for the seed: {waited:?}"
+    );
+    assert!(waited < Duration::from_secs(2), "and no longer: {waited:?}");
+    assert_eq!(seed_fallbacks_total(), fallbacks);
+}
+
+#[tokio::test]
+async fn a_seed_that_outlasts_the_wait_or_fails_falls_back_counted() {
+    let topics = Arc::new(ActiveSessions::default());
+    topics.roster.begin_seeding();
+    let fallbacks = seed_fallbacks_total();
+    let started = std::time::Instant::now();
+    assert!(!topics.roster.await_seeded(Duration::from_millis(100)).await);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(90) && waited < Duration::from_secs(2),
+        "bounded: {waited:?}"
+    );
+    assert_eq!(
+        seed_fallbacks_total(),
+        fallbacks + 1,
+        "a timeout is counted"
+    );
+
+    let ending = Arc::clone(&topics);
+    let started = std::time::Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ending.roster.end_seeding(false);
+    });
+    assert!(!topics.roster.await_seeded(Duration::from_secs(5)).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a failed seed ends the wait at once"
+    );
+    assert_eq!(
+        seed_fallbacks_total(),
+        fallbacks + 2,
+        "a failed seed is counted"
+    );
+    let rendered = ah_hub_metrics::hub().render();
+    for reason in ["timeout", "failed"] {
+        assert!(
+            rendered.contains(&format!(
+                "ah_hub_roster_seed_fallbacks_total{{reason=\"{reason}\"}}"
+            )),
+            "{reason} is exported"
+        );
+    }
+}
+
+#[test]
+fn a_write_after_the_seed_is_scheduled_is_kept_from_the_seed() {
+    let topics = ActiveSessions::default();
+    // Scheduled; the session ends before the seed task starts and reads it.
+    topics.roster.begin_seeding();
+    session_written(
+        &topics,
+        &ended(session("s", SessionStatus::Completed)),
+        &Some(None),
+        ManagerWrite::Unknown,
+    );
+    topics.roster.begin_seeding();
+    rows_resolved(
+        &topics,
+        &["s".to_string()],
+        vec![row_record(session("s", SessionStatus::Running), Some(None))],
+    );
+    topics.roster.end_seeding(true);
+    assert!(topics.get("s").is_none(), "the stale row is not applied");
+}
+
+/// A request that arrives while the startup seed is still running (a
+/// reconnect batch on a hub whose seed is slower than the bench's) waits for
+/// the seed and is answered from memory, with every connection of both pools
+/// held. The revert check is a seed that outlasts [`SEED_WAIT`]: the request
+/// then falls back to the store, which the held pools keep from answering,
+/// and the fallback is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_during_the_seed_waits_for_it_and_reads_no_store() {
+    const TEAM_A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const RUNNING: &str = "running-in-a";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = crate::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind address"),
+        database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+        ..crate::ServerConfig::default()
+    };
+    {
+        let (state, aborts) =
+            crate::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await
+                .expect("server state")
+                .into_state_with_abort_handles();
+        sqlx::query(
+            "INSERT INTO sessions (id, org_id, team_id, status, started_at) \
+             VALUES (?, ?, ?, 'running', '2026-11-28T00:00:00.000Z')",
+        )
+        .bind(RUNNING)
+        .bind(ah_local_db::DEFAULT_TENANT_ID)
+        .bind(TEAM_A)
+        .execute(state.db.pool())
+        .await
+        .expect("insert a session");
+        for abort in aborts {
+            abort.abort();
+        }
+    }
+    let (state, aborts) = crate::dependencies::DefaultServerDependencies::new_read_only(config)
+        .await
+        .expect("server state")
+        .into_state_with_abort_handles();
+    let topics = state.session_store.active_sessions().expect("the store keeps topics");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !topics.roster.is_seeded() {
+        assert!(std::time::Instant::now() < deadline, "the roster is seeded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        topics.get(RUNNING).is_some(),
+        "the seed entered the running session"
+    );
+    let team = ah_local_db::TeamContext::new(
+        ah_local_db::TenantContext::default(),
+        Some(ah_local_db::TeamId::new(TEAM_A).expect("team id")),
+    );
+    let may_address = || {
+        let state = state.clone();
+        let team = team.clone();
+        async move {
+            crate::handlers::sessions::caller_may_address_session(
+                &state,
+                &team,
+                &Default::default(),
+                &Default::default(),
+                RUNNING,
+            )
+            .await
+        }
+    };
+
+    // Every connection of both pools held.
+    let mut held = Vec::new();
+    for pool in [state.db.pool(), state.db.read_pool()] {
+        for _ in 0..pool.options().get_max_connections() {
+            match tokio::time::timeout(Duration::from_secs(1), pool.acquire()).await {
+                Ok(Ok(connection)) => held.push(connection),
+                _ => break,
+            }
+        }
+    }
+    assert!(!held.is_empty(), "the pools' connections are held");
+
+    // The seed is running again (as right after a start): the request waits
+    // for its end, 300 ms later, and is answered from what it entered.
+    topics.roster.seeded.store(false, Ordering::Release);
+    topics.roster.begin_seeding();
+    let ending = Arc::clone(&topics);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ending.roster.end_seeding(true);
+    });
+    let fallbacks = seed_fallbacks_total();
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(5), may_address())
+        .await
+        .expect("answered with every connection held")
+        .expect("answered without an error");
+    let waited = started.elapsed();
+    assert!(answer, "team A may address its running session");
+    assert!(
+        waited >= Duration::from_millis(250) && waited < SEED_WAIT,
+        "it waited for the seed, and no longer: {waited:?}"
+    );
+    assert_eq!(seed_fallbacks_total(), fallbacks, "no fallback");
+
+    // The revert check: a seed that outlasts the wait sends the request to
+    // the store, which answers nothing while the pools are held.
+    topics.roster.seeded.store(false, Ordering::Release);
+    topics.roster.begin_seeding();
+    let started = std::time::Instant::now();
+    let store_path =
+        tokio::time::timeout(SEED_WAIT + Duration::from_millis(500), may_address()).await;
+    assert!(
+        !matches!(store_path, Ok(Ok(true))),
+        "without the seed the store is asked, and the held pools keep it from answering: {store_path:?}"
+    );
+    assert!(started.elapsed() >= SEED_WAIT, "the wait is the bound");
+    assert_eq!(
+        seed_fallbacks_total(),
+        fallbacks + 1,
+        "the timeout is counted"
+    );
+
+    topics.roster.end_seeding(true);
+    drop(held);
+    for abort in aborts {
+        abort.abort();
+    }
+}
