@@ -1,0 +1,429 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah session run <SESSION_ID> [--tty] -- <COMMAND>`: run a command in a
+//! session's workspace and runtime context, with the caller's own rights
+//! (`specs/CLI/session.md` § "ah session run"; `specs/TUI-PRD.md` § Task
+//! Window and Workspace Tools, "Where the tool runs").
+//!
+//! This is the one entry the session TUI's workspace tools (a terminal, a
+//! changes viewer, an editor) run through, so it is the one place that knows
+//! where a session's workspace is:
+//!
+//! - a **local** session: the command runs on this machine, directly, with the
+//!   session's workspace as its working directory. It is a child of this
+//!   process, which is the caller's, so it has the caller's rights: no sandbox
+//!   is set up for it, whatever sandbox the session's agent runs under
+//!   (`ah session run` is the user's tool, opened next to the agent's work).
+//!   Its exit status is this command's.
+//! - a **devcontainer** or **VM** session: the command belongs inside the
+//!   container or VM. Nothing records how to enter a session's guest today
+//!   (no container id or VM id on the session, and `DispatchProcess` — the
+//!   specified channel, `specs/Executor-Enrollment.md` § DispatchProcess — is
+//!   not implemented), so until milestone M5 of the TUI Workspace Tools plan
+//!   the command is refused with a non-zero exit, never run on the host in its
+//!   place (operator decision, 2026-11-28).
+//! - a **remote** session (one this machine does not run, found on a server):
+//!   running on its executor over the attach channel is milestone M5 of the
+//!   TUI Workspace Tools plan; until then it is refused with a non-zero exit.
+//!
+//! Where a session is resolved follows `ah session attach`: this machine
+//! first, then the server the caller names or configured
+//! ([`crate::session_attach_resolve::resolve_attach`]).
+
+use std::path::{Path, PathBuf};
+
+use ah_rest_api_contract::{RuntimeType, SESSION_WITHHELD_WORKSPACE, Session};
+use anyhow::{Context, Result, bail};
+use clap::Args;
+
+use crate::config::Config;
+use crate::rest_cli::{RestTarget, RestTargetArgs, TargetEndpoint, resolve_target_endpoint};
+
+/// The milestone that brings `ah session run` to remote, devcontainer and VM
+/// sessions, as each refusal names it.
+pub const RUNTIME_SUPPORT_MILESTONE: &str = "M5 of the TUI Workspace Tools plan";
+
+/// `ah session run` arguments.
+#[derive(Args, Debug, Clone)]
+pub struct SessionRunArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session whose workspace and runtime the command runs in.
+    pub session_id: String,
+    /// Allocate a terminal for an interactive tool. A local session's command
+    /// runs in this command's own terminal, so it has one whenever this
+    /// command does.
+    #[arg(long = "tty", default_value_t = false)]
+    pub tty: bool,
+    /// The command: one argument is a command line for the user's shell;
+    /// several are a program and its arguments, quoted for the shell as given
+    /// (`ah session run <ID> <PROCESS> [ARGS...]`).
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "COMMAND"
+    )]
+    pub command: Vec<String>,
+}
+
+/// Where a session's command runs, as its record says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRuntime {
+    /// This machine, in `workspace`.
+    Local { workspace: PathBuf },
+    /// Inside the session's devcontainer.
+    Devcontainer,
+    /// Inside the session's VM.
+    Vm,
+    /// On another machine: the session's executor.
+    Remote,
+}
+
+impl SessionRuntime {
+    /// Classify a session this machine's daemon holds.
+    ///
+    /// The daemon's record says where the agent runs:
+    ///
+    /// - a devcontainer session has `runtime.type = devcontainer`, a
+    ///   `devcontainer` workspace provider or devcontainer details (the
+    ///   `vm-sessions/launch` pipeline records the first two,
+    ///   `crates/ah-rest-server/src/handlers/vm_sessions.rs`);
+    /// - a VM session has the `vm` workspace provider (same pipeline);
+    /// - a session another machine registered with this daemon withholds its
+    ///   working directory (`Session::withheld`): it runs there, not here;
+    /// - anything else runs on this machine, in `workspace.mountPath`.
+    pub fn of(session: &Session) -> Self {
+        let provider = session.workspace.snapshot_provider.trim();
+        if session.runtime.runtime_type == RuntimeType::Devcontainer
+            || provider.eq_ignore_ascii_case("devcontainer")
+            || session.workspace.devcontainer_details.is_some()
+        {
+            return Self::Devcontainer;
+        }
+        if provider.eq_ignore_ascii_case("vm") {
+            return Self::Vm;
+        }
+        if session.withholds(SESSION_WITHHELD_WORKSPACE) {
+            return Self::Remote;
+        }
+        Self::Local {
+            workspace: PathBuf::from(&session.workspace.mount_path),
+        }
+    }
+}
+
+/// The program and arguments that run `command` with the user's shell:
+/// `$SHELL -c <line>` (`/bin/sh` when `SHELL` is unset; `%COMSPEC% /C <line>`
+/// on Windows). One argument is the command line itself; several are quoted
+/// for a POSIX shell word by word, so `ah session run <ID> sh -c 'exit 3'`
+/// runs exactly that argv (on Windows they are joined with spaces, as `cmd`
+/// has no quoting a program can rely on).
+pub fn shell_invocation(command: &[String]) -> Result<(String, Vec<String>)> {
+    let line = match command {
+        [] => bail!("ah session run: no command was given"),
+        [line] => line.clone(),
+        argv if cfg!(windows) => argv.join(" "),
+        argv => shell_words::join(argv),
+    };
+    if line.trim().is_empty() {
+        bail!("ah session run: the command is empty");
+    }
+    let shell = ah_config_types::workspace_tools::login_shell_from_env();
+    let flag = if cfg!(windows) { "/C" } else { "-c" };
+    Ok((shell, vec![flag.to_string(), line]))
+}
+
+/// The `std::process::Command` that runs `command` in `workspace` on this
+/// machine: the user's shell, the workspace as its working directory, this
+/// process's environment and rights. Nothing of a sandbox is applied.
+pub fn local_command(workspace: &Path, command: &[String]) -> Result<std::process::Command> {
+    let (shell, args) = shell_invocation(command)?;
+    let mut invocation = std::process::Command::new(shell);
+    // `PWD` names the working directory for a shell's `pwd` and `cd -`; the
+    // caller's own would otherwise be inherited and disagree with it.
+    invocation.args(args).current_dir(workspace).env("PWD", workspace);
+    Ok(invocation)
+}
+
+/// Run `command` in a local session's `workspace` and wait for it; returns
+/// its exit status.
+///
+/// The command keeps this process's terminal, session and process group (it
+/// runs in the caller's terminal, which is how a tool gets a TTY), and
+/// termination signals sent to this process reach it
+/// ([`ah_proc_contain::forward_signals::run_as_stand_in`]), so a pane closed
+/// under it does not leave it running. Blocking: call it from a blocking
+/// context.
+pub fn run_local(workspace: &Path, command: &[String]) -> Result<std::process::ExitStatus> {
+    let metadata = std::fs::metadata(workspace).with_context(|| {
+        format!(
+            "the session's workspace {} is not available on this machine",
+            workspace.display()
+        )
+    })?;
+    if !metadata.is_dir() {
+        bail!(
+            "the session's workspace {} is not a directory",
+            workspace.display()
+        );
+    }
+    let mut invocation = local_command(workspace, command)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let status = ah_proc_contain::forward_signals::run_as_stand_in(&mut invocation);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let status = invocation.status();
+    status.with_context(|| format!("could not start {:?}", invocation.get_program()))
+}
+
+/// The exit code this command reports for the command's `status`: its own
+/// code, or `128 + N` when signal `N` ended it, as a shell reports it.
+pub fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        ah_proc_contain::forward_signals::stand_in_exit_code(status)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        status.code().unwrap_or(1)
+    }
+}
+
+/// Why a session's command was not run: the message for a runtime this
+/// command cannot enter yet. `None` for a local session.
+pub fn refusal(session_id: &str, runtime: &SessionRuntime) -> Option<String> {
+    match runtime {
+        SessionRuntime::Local { .. } => None,
+        SessionRuntime::Devcontainer => Some(format!(
+            "session {session_id} runs inside a devcontainer; running a command inside a \
+             session's devcontainer is not supported yet ({RUNTIME_SUPPORT_MILESTONE}), and it \
+             is not run on this machine instead"
+        )),
+        SessionRuntime::Vm => Some(format!(
+            "session {session_id} runs inside a VM; running a command inside a session's VM is \
+             not supported yet ({RUNTIME_SUPPORT_MILESTONE}), and it is not run on this machine \
+             instead"
+        )),
+        SessionRuntime::Remote => Some(format!(
+            "session {session_id} runs on another machine; running a command in a remote \
+             session is not supported yet ({RUNTIME_SUPPORT_MILESTONE})"
+        )),
+    }
+}
+
+/// Resolve where `session_id` runs: this machine's daemon first, then the
+/// server the caller named or configured, through the attach's own
+/// resolution order ([`crate::session_attach_resolve::resolve_attach`]).
+async fn resolve_runtime(
+    config: &Config,
+    rest: &RestTargetArgs,
+    session_id: &str,
+) -> Result<SessionRuntime> {
+    use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
+
+    // A direct `--api-base-url` bypasses this machine's daemon structurally
+    // (`specs/Remote-Mode.md` §4); every other command asks it first, because
+    // a local session is in no server's catalog.
+    let direct = matches!(
+        resolve_target_endpoint(rest, config),
+        TargetEndpoint::DirectRemote(_)
+    );
+    let mut local_failure: Option<anyhow::Error> = None;
+    let local_session = if direct {
+        None
+    } else {
+        match RestTarget::this_machines_daemon().await {
+            Ok(daemon) => match daemon.rest_client().get_session(session_id).await {
+                Ok(session) => Some(session),
+                Err(ah_rest_client::RestClientError::ServerError { status, .. })
+                    if status == reqwest::StatusCode::NOT_FOUND =>
+                {
+                    None
+                }
+                Err(error) => {
+                    local_failure = Some(anyhow::anyhow!(
+                        "this machine's daemon did not answer for the session: {error}"
+                    ));
+                    None
+                }
+            },
+            Err(error) => {
+                local_failure = Some(error.context("this machine's daemon is not available"));
+                None
+            }
+        }
+    };
+
+    let server = crate::session_cmd::attach_server_choice(config, rest);
+    // The server is asked ONLY when this machine missed, as the attach does.
+    let fleet_has_it = match (&local_session, &server) {
+        (None, Some(value)) => {
+            let target = rest.client_for_server(value, config)?;
+            let origin = target.base_url().as_str().trim_end_matches('/').to_string();
+            let mut backoff = crate::session_attach::FirstConnectBackoff::new(
+                crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE,
+            );
+            crate::session_cmd::session_exists_in_fleet(&target, session_id, &origin, &mut backoff)
+                .await?
+        }
+        _ => false,
+    };
+
+    let inputs = ResolutionInputs {
+        local_session_ids: local_session
+            .as_ref()
+            .map(|_| vec![session_id.to_string()])
+            .unwrap_or_default(),
+        server,
+        token: None,
+        base_url: None,
+    };
+    match resolve_attach(session_id, &inputs, |_| fleet_has_it) {
+        Ok(AttachRoute::Local { .. }) => {
+            let session = local_session.context("a local route without the session's record")?;
+            Ok(SessionRuntime::of(&session))
+        }
+        // A session in the fleet, or a share link: both are another machine's.
+        Ok(AttachRoute::Fleet { .. } | AttachRoute::Share { .. }) => Ok(SessionRuntime::Remote),
+        // The daemon that could not be asked is the cause the user may need
+        // to fix, so it is kept beneath the resolution's own message.
+        Err(error) => Err(match local_failure {
+            Some(failure) => failure.context(error.message()),
+            None => anyhow::anyhow!("{}", error.message()),
+        }),
+    }
+}
+
+/// `ah session run`: resolve the session, run the command where it belongs,
+/// and return the exit code this process should end with (the command's,
+/// for a local session).
+pub async fn handle_session_run(config: &Config, args: &SessionRunArgs) -> Result<i32> {
+    if args.tty {
+        tracing::debug!(
+            session_id = %args.session_id,
+            "--tty: a local session's command runs in this command's terminal"
+        );
+    }
+    let runtime = resolve_runtime(config, &args.rest, &args.session_id).await?;
+    if let Some(message) = refusal(&args.session_id, &runtime) {
+        bail!("{message}");
+    }
+    let SessionRuntime::Local { workspace } = runtime else {
+        bail!("ah session run: no runtime to run the command in");
+    };
+    tracing::info!(
+        session_id = %args.session_id,
+        workspace = %workspace.display(),
+        "running a command in the session's workspace"
+    );
+    let command = args.command.clone();
+    let status = tokio::task::spawn_blocking(move || run_local(&workspace, &command))
+        .await
+        .context("the command's waiter ended unexpectedly")??;
+    Ok(exit_code(status))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Pure classification and refusal tests: a session record is built in
+    //! memory exactly as the daemon serves it (the `ah-rest-api-contract`
+    //! type), so no daemon, container or VM is involved. Where a session's
+    //! guest would be entered there is no mechanism to mock: these tests pin
+    //! that such a session is classified as the guest it is and that its
+    //! command is refused rather than run on the host.
+    use super::*;
+    use ah_rest_api_contract::{DevcontainerInfo, RuntimeConfig};
+
+    fn session(provider: &str, runtime_type: RuntimeType, mount_path: &str) -> Session {
+        let mut value = serde_json::json!({
+            "id": "ses-1",
+            "task": { "prompt": "p", "attachments": {}, "labels": {} },
+            "agent": {
+                "agent": { "software": "claude", "version": "latest" },
+                "model": "default",
+                "count": 1
+            },
+            "runtime": { "type": "local" },
+            "workspace": { "snapshotProvider": provider, "mountPath": mount_path },
+            "vcs": {},
+            "status": "running",
+            "createdAt": "2026-11-27T00:00:00Z",
+            "updatedAt": "2026-11-27T00:00:00Z",
+            "links": { "self": "/s", "events": "/e", "logs": "/l" }
+        });
+        value["runtime"] = serde_json::to_value(RuntimeConfig {
+            runtime_type,
+            devcontainer_path: None,
+            resources: None,
+        })
+        .expect("runtime");
+        serde_json::from_value(value).expect("a session record")
+    }
+
+    #[test]
+    fn a_local_session_runs_in_its_workspace() {
+        let local = session("in_place", RuntimeType::Local, "/work/repo");
+        assert_eq!(
+            SessionRuntime::of(&local),
+            SessionRuntime::Local {
+                workspace: PathBuf::from("/work/repo")
+            }
+        );
+        assert_eq!(refusal("ses-1", &SessionRuntime::of(&local)), None);
+    }
+
+    #[test]
+    fn devcontainer_and_vm_sessions_are_routed_to_their_guest_and_refused_on_the_host() {
+        for devcontainer in [
+            session("in_place", RuntimeType::Devcontainer, "/w"),
+            session("devcontainer", RuntimeType::Local, "/w"),
+        ] {
+            assert_eq!(
+                SessionRuntime::of(&devcontainer),
+                SessionRuntime::Devcontainer
+            );
+        }
+        let mut detailed = session("in_place", RuntimeType::Local, "/w");
+        detailed.workspace.devcontainer_details = Some(DevcontainerInfo {
+            image: "img".to_string(),
+            container_id: "c1".to_string(),
+            workspace_folder: "/workspaces/w".to_string(),
+        });
+        assert_eq!(SessionRuntime::of(&detailed), SessionRuntime::Devcontainer);
+        let vm = session("vm", RuntimeType::Local, "/home/agent/w");
+        assert_eq!(SessionRuntime::of(&vm), SessionRuntime::Vm);
+
+        for runtime in [SessionRuntime::Devcontainer, SessionRuntime::Vm] {
+            let message = refusal("ses-1", &runtime).expect("refused");
+            assert!(message.contains("not supported yet"), "{message}");
+            assert!(message.contains("not run on this machine"), "{message}");
+            assert!(message.contains("M5"), "{message}");
+        }
+    }
+
+    #[test]
+    fn another_machines_session_is_remote_and_names_the_milestone() {
+        let mut registered = session("git_worktree", RuntimeType::Local, "");
+        registered.withheld = vec![SESSION_WITHHELD_WORKSPACE.to_string()];
+        assert_eq!(SessionRuntime::of(&registered), SessionRuntime::Remote);
+        let message = refusal("ses-1", &SessionRuntime::Remote).expect("refused");
+        assert!(message.contains("not supported yet"), "{message}");
+        assert!(message.contains("M5"), "{message}");
+    }
+
+    #[test]
+    fn the_shell_runs_one_line_as_given_and_several_words_quoted() {
+        let (_, args) = shell_invocation(&["pwd && exit 3".to_string()]).expect("one line");
+        assert_eq!(args.last().map(String::as_str), Some("pwd && exit 3"));
+        #[cfg(unix)]
+        {
+            let (_, args) =
+                shell_invocation(&["sh".to_string(), "-c".to_string(), "exit 3".to_string()])
+                    .expect("several words");
+            assert_eq!(args, ["-c", "sh -c 'exit 3'"]);
+        }
+        assert!(shell_invocation(&[]).is_err());
+        assert!(shell_invocation(&["  ".to_string()]).is_err());
+    }
+}
