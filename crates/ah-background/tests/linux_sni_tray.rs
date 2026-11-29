@@ -23,7 +23,25 @@
 //! item: everything it observes is what the production binary put on the
 //! bus and on the display.
 //!
-//! Needs `Xvfb` and `dbus-daemon`; it cannot run on macOS. Each test starts
+//! STL-M13 round B (the decision of 2026-11-27 in Fleet-Popup.md § Opening
+//! and closing) adds the desktops without a StatusNotifierWatcher. Further
+//! stand-ins, and why:
+//! - The XEmbed tray manager is this test: it owns `_NET_SYSTEM_TRAY_S0` on
+//!   the session's Xvfb and announces it as the System Tray Protocol says, as
+//!   i3bar, tint2 or stalonetray do. A real XEmbed-only bar needs a window
+//!   manager and a desktop session the host does not have. Like a real tray,
+//!   the test embeds each icon that asks to dock (`SYSTEM_TRAY_REQUEST_DOCK`):
+//!   it reparents the window, sends `XEMBED_EMBEDDED_NOTIFY` and maps it, and
+//!   then checks that the icon is shown inside it as an XEmbed client.
+//! - The activatable watcher is a D-Bus activation file on the private bus
+//!   whose program exits at once: the bus then lists the name as
+//!   activatable, which is all the app's choice reads.
+//! - The fallback's menu is read where libappindicator exports it, over
+//!   dbusmenu on the private bus, and its first item is clicked there, as an
+//!   indicator host would; the menu, libappindicator and the popup are real.
+//!
+//! Needs `Xvfb`, `dbus-daemon` and libappindicator on the loader path (the
+//! dev shell puts it there); it cannot run on macOS. Each test starts
 //! its own Xvfb (`-displayfd`, like `scripts/xvfb-run-test.sh` but owned by
 //! the test, so a display the session already has is never used).
 
@@ -190,23 +208,212 @@ fn start_xvfb(scratch: &Path) -> (Child, String) {
     (xvfb, format!(":{number}"))
 }
 
-/// The production binary with its tray registered on a private bus: the
-/// owned processes, the watcher's connection and the item's address.
-struct TrayUnderTest {
+/// What answers for `org.kde.StatusNotifierWatcher` on the private bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatcherOnBus {
+    /// The test watcher owns the name.
+    Running,
+    /// Nothing owns the name, but the bus has an activation file for it
+    /// (whose program fails to start, so the name stays unowned).
+    Activatable,
+    /// Nothing owns or can start it: an XEmbed-only desktop.
+    Absent,
+}
+
+/// A private Xvfb and session bus, the test's connection to that bus (the
+/// watcher, when there is one) and, once launched, the production binary.
+struct Session {
     _scratch: tempfile::TempDir,
     dir: std::path::PathBuf,
-    _owned: Owned,
+    owned: Owned,
     connection: zbus::Connection,
-    service: String,
-    item_path: String,
+    registrations: Registrations,
+    bus_address: String,
     display: String,
 }
 
-impl TrayUnderTest {
+impl Session {
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("background.log")).unwrap_or_default()
     }
 
+    /// Fails the test with the app's log when the app has exited.
+    fn assert_app_running(&mut self, before: &str) {
+        if let Ok(Some(status)) = self.owned.0.last_mut().expect("app").try_wait() {
+            panic!(
+                "ah-background exited ({status}) before {before}:\n{}",
+                self.log()
+            );
+        }
+    }
+
+    /// Starts the production binary, with every piece of state in the
+    /// scratch dir and no microphone.
+    fn launch_app(&mut self) {
+        let dir = self.dir.as_path();
+        let log = std::fs::File::create(dir.join("background.log")).expect("app log");
+        let app = Command::new(env!("CARGO_BIN_EXE_ah-background"))
+            .env_remove("TMUX")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", &self.display)
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.bus_address)
+            .env(
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                format!("unix:path={}/no-system-bus", dir.display()),
+            )
+            .env("HOME", dir.join("home"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("AH_BACKGROUND_ALWAYS_ON_AUDIO", "0")
+            .env("AH_DAEMON_PID_FILE", dir.join("server.pid"))
+            .env("AH_DAEMON_CONTROL_SOCK", dir.join("control.sock"))
+            .env(
+                "AH_BACKGROUND_INSTANCE_LOCK",
+                dir.join("ah-background.lock"),
+            )
+            .env("SLINT_BACKEND", "winit-skia-software")
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
+            .env("PULSE_SERVER", format!("unix:{}/no-audio", dir.display()))
+            .env("RUST_BACKTRACE", "1")
+            .stdout(log.try_clone().expect("log handle"))
+            .stderr(log)
+            .spawn()
+            .expect("start ah-background");
+        self.owned.0.push(app);
+    }
+
+    /// The line the app logs when it has chosen its tray (`SystemTray::install`).
+    async fn tray_backend_line(&mut self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(line) =
+                self.log().lines().find(|line| line.starts_with(TRAY_BACKEND_PREFIX))
+            {
+                return line.to_owned();
+            }
+            self.assert_app_running("choosing its tray");
+            assert!(
+                Instant::now() < deadline,
+                "the app never said which tray it chose (no {TRAY_BACKEND_PREFIX:?} line)\napp log:\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// The start of the diagnostic `SystemTray::install` writes on Linux.
+const TRAY_BACKEND_PREFIX: &str = "ah-background tray backend: ";
+
+async fn start_session(watcher: WatcherOnBus) -> Session {
+    let scratch = tempfile::Builder::new()
+        .prefix("stl-m1-sni-")
+        .tempdir_in("/tmp")
+        .expect("scratch dir");
+    let dir = scratch.path().to_path_buf();
+    let mut owned = Owned(Vec::new());
+
+    let (xvfb, display) = start_xvfb(&dir);
+    owned.0.push(xvfb);
+
+    // An activatable watcher: an activation file whose program exits at
+    // once, so the bus lists the name as activatable and never gets an
+    // owner for it.
+    let services = dir.join("services");
+    std::fs::create_dir_all(&services).expect("service dir");
+    if watcher == WatcherOnBus::Activatable {
+        let program = dir.join("no-watcher.sh");
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n").expect("activation program");
+        let mut permissions = std::fs::metadata(&program).expect("program").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&program, permissions).expect("program mode");
+        std::fs::write(
+            services.join("org.kde.StatusNotifierWatcher.service"),
+            format!(
+                "[D-BUS Service]\nName=org.kde.StatusNotifierWatcher\nExec={}\n",
+                program.display()
+            ),
+        )
+        .expect("activation file");
+    }
+
+    let bus_socket = dir.join("bus");
+    let bus_config = dir.join("bus.conf");
+    std::fs::write(
+        &bus_config,
+        format!(
+            "<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
+             <servicedir>{}</servicedir>\
+             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+            bus_socket.display(),
+            services.display()
+        ),
+    )
+    .expect("bus config");
+    owned.0.push(
+        Command::new("dbus-daemon")
+            .args(["--nofork", "--config-file"])
+            .arg(&bus_config)
+            .stderr(std::fs::File::create(dir.join("dbus.log")).expect("dbus log"))
+            .spawn()
+            .expect("start dbus-daemon"),
+    );
+    wait_for("the private session bus", Duration::from_secs(20), || {
+        bus_socket.exists().then_some(())
+    });
+    let bus_address = format!("unix:path={}", bus_socket.display());
+
+    // The test watcher, on the private bus, when the session has one.
+    let registrations = Registrations::default();
+    let builder = Builder::address(bus_address.as_str()).expect("bus address");
+    let builder = if watcher == WatcherOnBus::Running {
+        builder
+            .name("org.kde.StatusNotifierWatcher")
+            .expect("watcher name")
+            .serve_at(
+                "/StatusNotifierWatcher",
+                Watcher {
+                    registrations: registrations.clone(),
+                },
+            )
+            .expect("serve the watcher")
+    } else {
+        builder
+    };
+    let connection = builder.build().await.expect("connect to the private bus");
+
+    Session {
+        dir,
+        _scratch: scratch,
+        owned,
+        connection,
+        registrations,
+        bus_address,
+        display,
+    }
+}
+
+/// The production binary with its tray registered on a private bus: the
+/// session and the item's address.
+struct TrayUnderTest {
+    session: Session,
+    service: String,
+    item_path: String,
+}
+
+impl std::ops::Deref for TrayUnderTest {
+    type Target = Session;
+
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+impl TrayUnderTest {
     async fn item(&self) -> zbus::Proxy<'static> {
         zbus::Proxy::new(
             &self.connection,
@@ -231,139 +438,67 @@ impl TrayUnderTest {
 
     /// `(id, label, type)` of every top-level menu item, in order.
     async fn menu(&self) -> Vec<(i32, String, String)> {
-        let reply = self
-            .connection
-            .call_method(
-                Some(self.service.as_str()),
-                self.menu_path().await.as_str(),
-                Some("com.canonical.dbusmenu"),
-                "GetLayout",
-                &(0i32, -1i32, Vec::<&str>::new()),
-            )
+        dbusmenu_entries(&self.connection, &self.service, &self.menu_path().await)
             .await
-            .expect("GetLayout on the item's menu");
-        let (_revision, (_root_id, _root_properties, children)): DbusMenuLayout =
-            reply.body().deserialize().expect("a dbusmenu layout reply");
-        let mut entries = Vec::new();
-        for child in &children {
-            let mut one = Vec::new();
-            collect_menu(child, &mut one);
-            let id = match unwrap_value(child) {
-                Value::Structure(structure) => match unwrap_value(&structure.fields()[0]) {
-                    Value::I32(id) => *id,
-                    _ => -1,
-                },
-                _ => -1,
-            };
-            if let Some((label, kind)) = one.into_iter().next() {
-                entries.push((id, label, kind));
-            }
-        }
-        entries
+            .expect("GetLayout on the item's menu")
     }
 }
 
-async fn start_tray() -> TrayUnderTest {
-    let scratch = tempfile::Builder::new()
-        .prefix("stl-m1-sni-")
-        .tempdir_in("/tmp")
-        .expect("scratch dir");
-    let dir = scratch.path().to_path_buf();
-    let dir = dir.as_path();
-    let mut owned = Owned(Vec::new());
-
-    let (xvfb, display) = start_xvfb(dir);
-    owned.0.push(xvfb);
-
-    let bus_socket = dir.join("bus");
-    let bus_config = dir.join("bus.conf");
-    std::fs::write(
-        &bus_config,
-        format!(
-            "<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
-             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
-            bus_socket.display()
-        ),
-    )
-    .expect("bus config");
-    owned.0.push(
-        Command::new("dbus-daemon")
-            .args(["--nofork", "--config-file"])
-            .arg(&bus_config)
-            .stderr(std::fs::File::create(dir.join("dbus.log")).expect("dbus log"))
-            .spawn()
-            .expect("start dbus-daemon"),
-    );
-    wait_for("the private session bus", Duration::from_secs(20), || {
-        bus_socket.exists().then_some(())
-    });
-    let bus_address = format!("unix:path={}", bus_socket.display());
-
-    // The test watcher, on the private bus.
-    let registrations = Registrations::default();
-    let connection = Builder::address(bus_address.as_str())
-        .expect("bus address")
-        .name("org.kde.StatusNotifierWatcher")
-        .expect("watcher name")
-        .serve_at(
-            "/StatusNotifierWatcher",
-            Watcher {
-                registrations: registrations.clone(),
+/// `(id, label, type)` of every top-level item of the dbusmenu at
+/// `service`/`path`, in order.
+async fn dbusmenu_entries(
+    connection: &zbus::Connection,
+    service: &str,
+    path: &str,
+) -> zbus::Result<Vec<(i32, String, String)>> {
+    let reply = connection
+        .call_method(
+            Some(service),
+            path,
+            Some("com.canonical.dbusmenu"),
+            "GetLayout",
+            &(0i32, -1i32, Vec::<&str>::new()),
+        )
+        .await?;
+    let (_revision, (_root_id, _root_properties, children)): DbusMenuLayout =
+        reply.body().deserialize()?;
+    let mut entries = Vec::new();
+    for child in &children {
+        let mut one = Vec::new();
+        collect_menu(child, &mut one);
+        let id = match unwrap_value(child) {
+            Value::Structure(structure) => match unwrap_value(&structure.fields()[0]) {
+                Value::I32(id) => *id,
+                _ => -1,
             },
-        )
-        .expect("serve the watcher")
-        .build()
-        .await
-        .expect("connect the watcher to the private bus");
+            _ => -1,
+        };
+        if let Some((label, kind)) = one.into_iter().next() {
+            entries.push((id, label, kind));
+        }
+    }
+    Ok(entries)
+}
 
-    // The production binary, with every piece of state in the scratch dir and
-    // no microphone.
-    let log = std::fs::File::create(dir.join("background.log")).expect("app log");
-    let app = Command::new(env!("CARGO_BIN_EXE_ah-background"))
-        .env_remove("TMUX")
-        .env_remove("WAYLAND_DISPLAY")
-        .env("DISPLAY", &display)
-        .env("DBUS_SESSION_BUS_ADDRESS", &bus_address)
-        .env(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            format!("unix:path={}/no-system-bus", dir.display()),
-        )
-        .env("HOME", dir.join("home"))
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_DATA_HOME", dir.join("data"))
-        .env("XDG_STATE_HOME", dir.join("state"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env("XDG_RUNTIME_DIR", dir)
-        .env("AH_BACKGROUND_ALWAYS_ON_AUDIO", "0")
-        .env("AH_DAEMON_PID_FILE", dir.join("server.pid"))
-        .env("AH_DAEMON_CONTROL_SOCK", dir.join("control.sock"))
-        .env(
-            "AH_BACKGROUND_INSTANCE_LOCK",
-            dir.join("ah-background.lock"),
-        )
-        .env("SLINT_BACKEND", "winit-skia-software")
-        .env("LIBGL_ALWAYS_SOFTWARE", "1")
-        .env("PULSE_SERVER", format!("unix:{}/no-audio", dir.display()))
-        .env("RUST_BACKTRACE", "1")
-        .stdout(log.try_clone().expect("log handle"))
-        .stderr(log)
-        .spawn()
-        .expect("start ah-background");
-    owned.0.push(app);
+async fn start_tray() -> TrayUnderTest {
+    let mut session = start_session(WatcherOnBus::Running).await;
+    session.launch_app();
 
     // 1. The item registers with the watcher.
-    let (sender, argument) = wait_for(
-        "the item registering with the watcher",
-        Duration::from_secs(60),
-        || {
-            if let Ok(Some(status)) = owned.0.last_mut().expect("app").try_wait() {
-                let log = std::fs::read_to_string(dir.join("background.log")).unwrap_or_default();
-                panic!("ah-background exited ({status}) before registering a tray item:\n{log}");
-            }
-            registrations.0.lock().expect("registrations").first().cloned()
-        },
-    );
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let (sender, argument) = loop {
+        session.assert_app_running("registering a tray item");
+        let first = session.registrations.0.lock().expect("registrations").first().cloned();
+        if let Some(first) = first {
+            break first;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the item registering with the watcher\napp log:\n{}",
+            session.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
 
     // The item is named by its object path (the sender is then the service)
     // or by `service/path`.
@@ -376,13 +511,9 @@ async fn start_tray() -> TrayUnderTest {
     };
 
     TrayUnderTest {
-        dir: dir.to_path_buf(),
-        _scratch: scratch,
-        _owned: owned,
-        connection,
+        session,
         service,
         item_path,
-        display,
     }
 }
 
@@ -446,13 +577,13 @@ fn window_viewable(display: &str, title: &str) -> bool {
     })
 }
 
-async fn wait_until(label: &str, tray: &TrayUnderTest, mut check: impl FnMut() -> bool) {
+async fn wait_until(label: &str, session: &Session, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !check() {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for {label}\napp log:\n{}",
-            tray.log()
+            session.log()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -544,6 +675,422 @@ async fn e2e_linux_sni_activate_opens_popup_and_contextmenu_opens_menu() {
         .expect("Event clicked on Fleet overview…");
     wait_until("the popup after Fleet overview…", &tray, || {
         window_viewable(&tray.display, POPUP_TITLE)
+    })
+    .await;
+}
+
+/// STL-M13 round B (Fleet-Popup.md § Opening and closing, decided
+/// 2026-11-27): with a StatusNotifierWatcher on the session bus, the tray is
+/// this process's own StatusNotifierItem. The app says so, and the item the
+/// watcher received is the own one: named `org.kde.StatusNotifierItem-<pid>-1`
+/// at `/StatusNotifierItem`, with the popup as its primary action
+/// (`ItemIsMenu` false), not libappindicator's menu-only item under
+/// `/org/ayatana/NotificationItem`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_linux_tray_uses_own_sni_when_a_watcher_is_present() {
+    let mut tray = start_tray().await;
+    let line = tray.session.tray_backend_line().await;
+    assert_eq!(
+        line,
+        format!("{TRAY_BACKEND_PREFIX}own StatusNotifierItem (a StatusNotifierWatcher is running)"),
+        "app log:\n{}",
+        tray.log()
+    );
+    let pid = tray.session.owned.0.last().expect("app").id();
+    let registered = tray.registrations.0.lock().expect("registrations").clone();
+    assert_eq!(registered.len(), 1, "one item registered: {registered:?}");
+    assert_eq!(
+        (tray.service.as_str(), tray.item_path.as_str()),
+        (
+            format!("org.kde.StatusNotifierItem-{pid}-1").as_str(),
+            "/StatusNotifierItem"
+        ),
+        "the registered item is the process's own (registration {registered:?})"
+    );
+    let item_is_menu: bool =
+        tray.item().await.get_property("ItemIsMenu").await.expect("ItemIsMenu");
+    assert!(!item_is_menu, "the own item's primary action is the popup");
+}
+
+/// A watcher that the bus can start but that is not running yet counts as
+/// present: registering the item starts it (the selection's rule in
+/// `tray_sni::linux_tray_backend`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_linux_tray_counts_an_activatable_watcher_as_present() {
+    let mut session = start_session(WatcherOnBus::Activatable).await;
+    session.launch_app();
+    let line = session.tray_backend_line().await;
+    assert_eq!(
+        line,
+        format!(
+            "{TRAY_BACKEND_PREFIX}own StatusNotifierItem (a StatusNotifierWatcher is D-Bus activatable (registering starts it))"
+        ),
+        "app log:\n{}",
+        session.log()
+    );
+}
+
+/// The XEmbed side of an XEmbed-only tray (i3bar, tint2, stalonetray, …):
+/// a mapped window that owns `_NET_SYSTEM_TRAY_S<n>`, has announced itself
+/// with the `MANAGER` client message, and embeds each icon that asks to dock,
+/// as the System Tray Protocol
+/// (<https://specifications.freedesktop.org/systemtray-spec/latest/>) and
+/// XEmbed (<https://specifications.freedesktop.org/xembed-spec/latest/>)
+/// say: the icon window is reparented into the tray, told
+/// `XEMBED_EMBEDDED_NOTIFY`, and mapped.
+struct XembedTrayManager {
+    conn: x11rb::rust_connection::RustConnection,
+    window: u32,
+    opcode: u32,
+    xembed: u32,
+    xembed_info: u32,
+    /// What the manager saw, in order, for a failure message.
+    events: Vec<String>,
+}
+
+impl XembedTrayManager {
+    fn start(display: &str) -> Self {
+        use x11rb::{
+            COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME,
+            connection::Connection,
+            protocol::xproto::{
+                ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, WindowClass,
+            },
+            wrapper::ConnectionExt as _,
+        };
+        let (conn, screen) = x11rb::connect(Some(display)).expect("connect to the Xvfb");
+        let root = conn.setup().roots[screen].root;
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .expect("intern_atom")
+                .reply()
+                .expect("an atom")
+                .atom
+        };
+        let selection = atom(&format!("_NET_SYSTEM_TRAY_S{screen}"));
+        let manager = atom("MANAGER");
+        let opcode = atom("_NET_SYSTEM_TRAY_OPCODE");
+        let xembed = atom("_XEMBED");
+        let xembed_info = atom("_XEMBED_INFO");
+        // A visible strip, as a panel's tray area is; children that are
+        // destroyed are reported to it (SubstructureNotify).
+        let window = conn.generate_id().expect("a window id");
+        conn.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            64,
+            24,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )
+        .expect("create the manager window");
+        conn.map_window(window).expect("map the manager window");
+        conn.set_selection_owner(window, selection, CURRENT_TIME)
+            .expect("take the tray selection");
+        let owner = conn
+            .get_selection_owner(selection)
+            .expect("get_selection_owner")
+            .reply()
+            .expect("the selection owner")
+            .owner;
+        assert_eq!(owner, window, "the test owns the tray selection");
+        let announce =
+            ClientMessageEvent::new(32, root, manager, [CURRENT_TIME, selection, window, 0, 0]);
+        conn.send_event(false, root, EventMask::STRUCTURE_NOTIFY, announce)
+            .expect("announce the manager");
+        conn.sync().expect("sync with the X server");
+        Self {
+            conn,
+            window,
+            opcode,
+            xembed,
+            xembed_info,
+            events: Vec::new(),
+        }
+    }
+
+    /// Handles what has arrived: embeds each window that asks to dock
+    /// (`SYSTEM_TRAY_REQUEST_DOCK`, opcode 0) and notes destroyed children.
+    /// Returns the windows embedded by this call.
+    fn pump(&mut self) -> Vec<u32> {
+        use x11rb::{
+            CURRENT_TIME,
+            connection::Connection,
+            protocol::{
+                Event,
+                xproto::{ClientMessageEvent, ConnectionExt, EventMask},
+            },
+        };
+        /// `XEMBED_EMBEDDED_NOTIFY` (XEmbed, "Message types").
+        const XEMBED_EMBEDDED_NOTIFY: u32 = 0;
+        let mut embedded = Vec::new();
+        while let Some(event) = self.conn.poll_for_event().expect("X events") {
+            match event {
+                Event::ClientMessage(message)
+                    if message.type_ == self.opcode && message.window == self.window =>
+                {
+                    let data = message.data.as_data32();
+                    if data[1] != 0 {
+                        continue;
+                    }
+                    let icon = data[2];
+                    self.events.push(format!("dock request {icon:#x}"));
+                    let embed = self
+                        .conn
+                        .reparent_window(icon, self.window, 0, 0)
+                        .and_then(|_| {
+                            let notify = ClientMessageEvent::new(
+                                32,
+                                icon,
+                                self.xembed,
+                                [CURRENT_TIME, XEMBED_EMBEDDED_NOTIFY, 0, self.window, 0],
+                            );
+                            self.conn.send_event(false, icon, EventMask::NO_EVENT, notify)
+                        })
+                        .and_then(|_| self.conn.map_window(icon));
+                    match embed {
+                        Ok(_) => embedded.push(icon),
+                        Err(err) => self.events.push(format!("embedding {icon:#x}: {err}")),
+                    }
+                }
+                Event::DestroyNotify(destroyed) => {
+                    self.events.push(format!("destroyed {:#x}", destroyed.window));
+                }
+                Event::Error(err) => self.events.push(format!("X error {err:?}")),
+                _ => {}
+            }
+        }
+        let _ = self.conn.flush();
+        embedded
+    }
+
+    /// Whether `icon` is shown in the tray: a viewable child of the manager
+    /// window that carries `_XEMBED_INFO`, as an XEmbed client must.
+    fn shows(&self, icon: u32) -> bool {
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState};
+        let viewable = self
+            .conn
+            .get_window_attributes(icon)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+        let inside = self
+            .conn
+            .query_tree(icon)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|tree| tree.parent == self.window);
+        let info = self
+            .conn
+            .get_property(false, icon, self.xembed_info, AtomEnum::ANY, 0, 2)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.value_len >= 2);
+        viewable && inside && info
+    }
+
+    /// The names of `window`'s properties, for a failure message.
+    fn property_names(&self, window: u32) -> Vec<String> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let Some(atoms) =
+            self.conn.list_properties(window).ok().and_then(|cookie| cookie.reply().ok())
+        else {
+            return vec!["(the window is gone)".to_owned()];
+        };
+        atoms
+            .atoms
+            .iter()
+            .map(|&atom| {
+                self.conn
+                    .get_atom_name(atom)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
+                    .unwrap_or_else(|| atom.to_string())
+            })
+            .collect()
+    }
+}
+
+/// STL-M13 round B (Fleet-Popup.md § Opening and closing, decided
+/// 2026-11-27): with no StatusNotifierWatcher on the session bus, the tray
+/// falls back to tray-icon's libappindicator item, and its icon really
+/// appears on an XEmbed-only tray: libappindicator's XEmbed fallback asks
+/// the tray manager (this test, on the session's own Xvfb) to dock an XEmbed
+/// window, which the manager embeds and which is then shown inside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_linux_tray_falls_back_to_libappindicator_without_a_watcher() {
+    let mut session = start_session(WatcherOnBus::Absent).await;
+    let mut manager = XembedTrayManager::start(&session.display);
+    session.launch_app();
+
+    // Within nextest's 60 s per test.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut docked = Vec::new();
+    let shown = loop {
+        docked.extend(manager.pump());
+        if let Some(&icon) = docked.iter().rev().find(|&&icon| manager.shows(icon)) {
+            break icon;
+        }
+        session.assert_app_running("docking a tray icon");
+        assert!(
+            Instant::now() < deadline,
+            "no tray icon shown in the XEmbed tray; the manager saw {:?}; last docked window's properties: {:?}\napp log:\n{}",
+            manager.events,
+            docked.last().map(|&icon| manager.property_names(icon)),
+            session.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let line = session.tray_backend_line().await;
+    assert_eq!(
+        line,
+        format!(
+            "{TRAY_BACKEND_PREFIX}libappindicator fallback (no StatusNotifierWatcher on the session bus)"
+        ),
+        "app log:\n{}",
+        session.log()
+    );
+    assert!(
+        manager.shows(shown),
+        "the icon {shown:#x} stays in the tray; the manager saw {:?}",
+        manager.events
+    );
+}
+
+/// libappindicator exports its menu over dbusmenu at
+/// `/org/ayatana/NotificationItem/<id>/Menu` whether or not a watcher is
+/// there: the `(service, path)` of such a menu on the session's bus, found
+/// by introspection (the id is tray-icon's and is not fixed).
+async fn libappindicator_menu(
+    connection: &zbus::Connection,
+    seen: &mut Vec<String>,
+) -> Option<(String, String)> {
+    const ROOT: &str = "/org/ayatana/NotificationItem";
+    // A peer that never answers must not hold the search up.
+    const CALL: Duration = Duration::from_secs(3);
+    let dbus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+    let own = connection.unique_name().map(ToString::to_string);
+    for name in dbus.list_names().await.ok()? {
+        let name = name.to_string();
+        if !name.starts_with(':') || Some(&name) == own.as_ref() {
+            continue;
+        }
+        let introspected = tokio::time::timeout(
+            CALL,
+            connection.call_method(
+                Some(name.as_str()),
+                ROOT,
+                Some("org.freedesktop.DBus.Introspectable"),
+                "Introspect",
+                &(),
+            ),
+        )
+        .await;
+        let reply = match introspected {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => {
+                seen.push(format!("{name}: Introspect {ROOT}: {err}"));
+                continue;
+            }
+            Err(_) => {
+                seen.push(format!("{name}: Introspect {ROOT}: no answer in {CALL:?}"));
+                continue;
+            }
+        };
+        let Ok(xml) = reply.body().deserialize::<String>() else {
+            continue;
+        };
+        for child in xml.split("<node name=\"").skip(1) {
+            let Some(id) = child.split('"').next() else {
+                continue;
+            };
+            let path = format!("{ROOT}/{id}/Menu");
+            match tokio::time::timeout(CALL, dbusmenu_entries(connection, &name, &path)).await {
+                Ok(Ok(entries)) if !entries.is_empty() => return Some((name, path)),
+                Ok(Ok(_)) => seen.push(format!("{name}: {path}: an empty menu")),
+                Ok(Err(err)) => seen.push(format!("{name}: {path}: {err}")),
+                Err(_) => seen.push(format!("{name}: {path}: no answer in {CALL:?}")),
+            }
+        }
+    }
+    None
+}
+
+/// STL-M13 round B: the menu the libappindicator fallback installs (built
+/// by the app, read off the bus where libappindicator exports it) starts
+/// with "Fleet overview…", and choosing it opens the Fleet popup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tray_fallback_menu_first_item_is_fleet_overview() {
+    const POPUP_TITLE: &str = "Fleet overview";
+    let mut session = start_session(WatcherOnBus::Absent).await;
+    session.launch_app();
+
+    // Within nextest's 60 s per test, with room for the popup below.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    let (service, path) = loop {
+        seen.clear();
+        if let Some(found) = libappindicator_menu(&session.connection, &mut seen).await {
+            break found;
+        }
+        session.assert_app_running("exporting a libappindicator menu");
+        assert!(
+            Instant::now() < deadline,
+            "no libappindicator menu on the session bus; last search: {seen:#?}\napp log:\n{}",
+            session.log()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let entries = dbusmenu_entries(&session.connection, &service, &path)
+        .await
+        .expect("GetLayout on the libappindicator menu");
+    let (id, label, kind) = entries.first().expect("a menu").clone();
+    assert_eq!(
+        (label.as_str(), kind.as_str()),
+        ("Fleet overview…", "standard"),
+        "the first item is Fleet overview…: {entries:?}"
+    );
+    let labels: Vec<&str> = entries
+        .iter()
+        .filter(|(_, _, kind)| kind != "separator")
+        .map(|(_, label, _)| label.as_str())
+        .collect();
+    assert_eq!(
+        labels.last().copied(),
+        Some("Quit Agent Harbor"),
+        "the same menu as the other platforms: {labels:?}"
+    );
+
+    assert!(
+        !window_viewable(&session.display, POPUP_TITLE),
+        "no popup before the menu item"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.connection.call_method(
+            Some(service.as_str()),
+            path.as_str(),
+            Some("com.canonical.dbusmenu"),
+            "Event",
+            &(id, "clicked", Value::from(0i32), 0u32),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "libappindicator's menu did not answer Event\napp log:\n{}",
+            session.log()
+        )
+    })
+    .expect("Event clicked on Fleet overview…");
+    wait_until("the popup after Fleet overview…", &session, || {
+        window_viewable(&session.display, POPUP_TITLE)
     })
     .await;
 }

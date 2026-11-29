@@ -54,6 +54,8 @@ mod notifications;
 pub mod shortcuts;
 pub mod tray;
 pub mod tray_activity;
+#[cfg(all(feature = "tray", target_os = "linux"))]
+mod tray_appindicator;
 pub mod tray_feedback;
 #[cfg(all(feature = "tray", target_os = "linux"))]
 mod tray_sni;

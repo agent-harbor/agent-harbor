@@ -23,9 +23,11 @@ path = "src/main.rs"
 # Tier-1 owns the Agent Harbor tray icon (specs/Auto-Daemonization.md,
 # "Tier 1"); the feature exists so headless builds can drop it. On Linux the
 # tray is a StatusNotifierItem exported over D-Bus with zbus
-# (src/tray_sni.rs); on macOS and Windows it is tray-icon.
+# (src/tray_sni.rs) when a StatusNotifierWatcher is present, and tray-icon's
+# libappindicator item on its own GTK thread when none is
+# (src/tray_appindicator.rs); on macOS and Windows it is tray-icon.
 default = ["tray"]
-tray = ["dep:tray-icon", "dep:zbus"]
+tray = ["dep:gtk", "dep:tray-icon", "dep:zbus", "tray-icon/gtk"]
 
 [dependencies]
 ah-core = { workspace = true }
@@ -63,6 +65,7 @@ slint = { workspace = true, default-features = false, features = [
 ] }
 tokio = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
+tray-icon = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
@@ -88,9 +91,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(feature, values("cargo-clippy"))',
 ] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-tray-icon = { workspace = true, default-features = false, optional = true }
-
 # Feedback-request notifications elsewhere: the freedesktop D-Bus service on
 # Linux (zbus on the tokio runtime ashpd already uses), WinRT toasts on Windows.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
@@ -106,6 +106,9 @@ ashpd = { version = "0.13", default-features = false, features = [
   "tokio",
   "global_shortcuts",
 ] }
+# The GTK loop of the Linux tray's libappindicator fallback
+# (src/tray_appindicator.rs).
+gtk = { version = "0.18", optional = true }
 libc = { workspace = true }
 x11rb = { workspace = true, features = ["xtest"] }
 # The tray's StatusNotifierItem and dbusmenu (src/tray_sni.rs), on the

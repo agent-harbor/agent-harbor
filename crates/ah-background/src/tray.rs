@@ -6,7 +6,7 @@
 #[cfg(feature = "tray")]
 use std::sync::mpsc;
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
+#[cfg(feature = "tray")]
 use crate::fleet_popup::anchor::{ScreenPoint, ScreenRect};
 use crate::{
     fleet_popup::anchor::TrayAnchor,
@@ -17,7 +17,7 @@ use crate::{
     tray_feedback::{FeedbackEntry, FeedbackMenuRow, feedback_menu_section},
 };
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
+#[cfg(feature = "tray")]
 use anyhow::Context;
 
 /// "Fleet overview…", the menu's first item: opens the Fleet popup
@@ -691,7 +691,9 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// The Linux tray's thread ([`crate::tray_sni`]).
+/// The Linux tray's thread: the own StatusNotifierItem's
+/// ([`crate::tray_sni`]) or the libappindicator fallback's GTK loop
+/// (`crate::tray_appindicator`).
 #[cfg(all(feature = "tray", target_os = "linux"))]
 pub struct SystemTray {
     _thread: std::thread::JoinHandle<()>,
@@ -703,16 +705,18 @@ pub struct SystemTray {
     _private: (),
 }
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
-struct TrayComponents {
-    tray_icon: tray_icon::TrayIcon,
+/// A `tray-icon` item and its menu: the tray on macOS and Windows, and the
+/// Linux fallback when no StatusNotifierWatcher is present.
+#[cfg(feature = "tray")]
+pub(crate) struct TrayComponents {
+    pub(crate) tray_icon: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
     _items: Vec<Box<dyn tray_icon::menu::IsMenuItem>>,
     sections: TrayMenuSections,
 }
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
-fn show_render(tray_icon: &tray_icon::TrayIcon, render: &TrayRender) {
+#[cfg(feature = "tray")]
+pub(crate) fn show_render(tray_icon: &tray_icon::TrayIcon, render: &TrayRender) {
     let Ok(icon) = tray_icon::Icon::from_rgba(
         render.image.rgba.clone(),
         render.image.width,
@@ -729,15 +733,32 @@ fn show_render(tray_icon: &tray_icon::TrayIcon, render: &TrayRender) {
 
 #[cfg(all(feature = "tray", target_os = "linux"))]
 impl SystemTray {
-    /// The tray is a StatusNotifierItem this process exports over D-Bus,
-    /// served from its own thread.
+    /// With a StatusNotifierWatcher on the session bus the tray is a
+    /// StatusNotifierItem this process exports over D-Bus; without one it is
+    /// tray-icon's libappindicator item (Fleet-Popup.md § Opening and
+    /// closing). The choice is made once, here, and logged; each runs on its
+    /// own thread.
     pub fn install(
         action_tx: mpsc::Sender<TrayAction>,
         updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
         dark: bool,
         settings: TraySettings,
     ) -> anyhow::Result<Self> {
-        let thread = crate::tray_sni::install(action_tx, updates_rx, dark, settings)?;
+        use crate::tray_sni::{LinuxTrayBackend, linux_tray_backend, probe_watcher};
+
+        let probe = probe_watcher();
+        let backend = linux_tray_backend(&probe);
+        crate::write_diagnostic(format_args!(
+            "ah-background tray backend: {backend} ({probe})"
+        ));
+        let thread = match backend {
+            LinuxTrayBackend::OwnItem => {
+                crate::tray_sni::install(action_tx, updates_rx, dark, settings)?
+            }
+            LinuxTrayBackend::AppIndicator => {
+                crate::tray_appindicator::install(action_tx, updates_rx, dark, settings)?
+            }
+        };
         Ok(Self { _thread: thread })
     }
 }
@@ -866,8 +887,8 @@ impl SystemTray {
     }
 }
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
-fn build_tray_components(
+#[cfg(feature = "tray")]
+pub(crate) fn build_tray_components(
     action_tx: mpsc::Sender<TrayAction>,
     initial: &TrayRender,
 ) -> anyhow::Result<TrayComponents> {
@@ -884,7 +905,10 @@ fn build_tray_components(
     .context("failed to create AH constellation tray icon")?;
 
     // The primary click opens the Fleet popup and the secondary click the
-    // menu, on every platform (Fleet-Popup.md § Opening and closing).
+    // menu, on every platform (Fleet-Popup.md § Opening and closing). On
+    // Linux (the libappindicator fallback) libappindicator opens the menu on
+    // any click and tray-icon reports no icon events, so only the menu
+    // handler below fires there.
     let builder = TrayIconBuilder::new()
         .with_tooltip(initial.tooltip.as_str())
         .with_menu(Box::new(menu.clone()))
@@ -1072,7 +1096,7 @@ pub fn tray_menu_entries(sections: &TrayMenuSections) -> Vec<TrayMenuEntry> {
     entries
 }
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
+#[cfg(feature = "tray")]
 fn build_tray_menu(
     sections: &TrayMenuSections,
 ) -> anyhow::Result<(
@@ -1123,8 +1147,8 @@ fn build_tray_menu(
 }
 
 /// Rebuild the menu when the daemon-driven sections changed.
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
-fn refresh_tray_menu(components: &mut TrayComponents, sections: TrayMenuSections) {
+#[cfg(feature = "tray")]
+pub(crate) fn refresh_tray_menu(components: &mut TrayComponents, sections: TrayMenuSections) {
     if components.sections == sections {
         return;
     }

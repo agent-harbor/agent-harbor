@@ -25,6 +25,12 @@
 //! The icon, tooltip and menu follow the same [`TrayModel`] as on macOS and
 //! Windows; the animation's frames are scheduled on the runtime's clock and
 //! the loop sleeps while the icon is static.
+//!
+//! The item needs a StatusNotifierWatcher to be seen. When the tray starts
+//! the session bus is asked once whether one is there ([`probe_watcher`]);
+//! without one, [`linux_tray_backend`] picks tray-icon's libappindicator item
+//! instead (`crate::tray_appindicator`), whose XEmbed fallback keeps the icon
+//! on XEmbed-only trays (the decision of 2026-11-27 in Fleet-Popup.md).
 
 use std::{
     collections::HashMap,
@@ -466,6 +472,126 @@ async fn redraw(
     render.next_frame_in
 }
 
+/// What the session bus says about a StatusNotifierWatcher when the tray
+/// starts: the input of [`linux_tray_backend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WatcherProbe {
+    /// The bus has an owner for `org.kde.StatusNotifierWatcher`.
+    Running,
+    /// Nothing owns the name, but the bus can start a service for it (a
+    /// D-Bus activation file names it).
+    Activatable,
+    /// Nothing owns the name and nothing can start it.
+    Absent,
+    /// There is no usable session bus (none to connect to, or it does not
+    /// answer); the reason, for the diagnostic.
+    NoSessionBus(String),
+}
+
+/// Which Linux tray the process shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxTrayBackend {
+    /// This process's own StatusNotifierItem ([`install`]).
+    OwnItem,
+    /// `tray-icon`'s libappindicator item on a GTK thread
+    /// (`crate::tray_appindicator`): menu only, shown on XEmbed-only trays
+    /// through libappindicator's XEmbed fallback.
+    AppIndicator,
+}
+
+impl std::fmt::Display for LinuxTrayBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OwnItem => "own StatusNotifierItem",
+            Self::AppIndicator => "libappindicator fallback",
+        })
+    }
+}
+
+/// The tray for what the session bus offers (specs/Fleet-Balance/Fleet-Popup.md
+/// § Opening and closing, the decision of 2026-11-27): the process's own item
+/// whenever a StatusNotifierWatcher can receive it, else the libappindicator
+/// item, which keeps the icon on XEmbed-only trays (i3bar, awesome, tint2,
+/// stalonetray, the dwm systray).
+///
+/// A watcher that is D-Bus activatable but not running counts as present:
+/// registering the item (a method call to the watcher's name) makes the bus
+/// start it, so the own item reaches a host. Choosing the fallback there
+/// would give up the primary click for a host that would have appeared.
+pub(crate) fn linux_tray_backend(probe: &WatcherProbe) -> LinuxTrayBackend {
+    match probe {
+        WatcherProbe::Running | WatcherProbe::Activatable => LinuxTrayBackend::OwnItem,
+        WatcherProbe::Absent | WatcherProbe::NoSessionBus(_) => LinuxTrayBackend::AppIndicator,
+    }
+}
+
+impl std::fmt::Display for WatcherProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running => write!(f, "a StatusNotifierWatcher is running"),
+            Self::Activatable => write!(
+                f,
+                "a StatusNotifierWatcher is D-Bus activatable (registering starts it)"
+            ),
+            Self::Absent => write!(f, "no StatusNotifierWatcher on the session bus"),
+            Self::NoSessionBus(reason) => write!(f, "no usable session bus: {reason}"),
+        }
+    }
+}
+
+/// How long the probe waits for the session bus. It runs once, while the
+/// tray starts; a bus that does not answer in this time is treated as no bus,
+/// so a wedged bus cannot keep the tray from appearing at all.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn probe_session_bus() -> WatcherProbe {
+    let probe = async {
+        let connection = zbus::Connection::session().await?;
+        let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+        let watcher = zbus::names::BusName::try_from(WATCHER_NAME)?;
+        if dbus.name_has_owner(watcher).await? {
+            return Ok::<_, zbus::Error>(WatcherProbe::Running);
+        }
+        let activatable = dbus.list_activatable_names().await?;
+        Ok(
+            if activatable.iter().any(|name| name.as_str() == WATCHER_NAME) {
+                WatcherProbe::Activatable
+            } else {
+                WatcherProbe::Absent
+            },
+        )
+    };
+    match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Ok(probe)) => probe,
+        Ok(Err(err)) => WatcherProbe::NoSessionBus(err.to_string()),
+        Err(_) => {
+            WatcherProbe::NoSessionBus(format!("no answer within {} s", PROBE_TIMEOUT.as_secs()))
+        }
+    }
+}
+
+/// Asks the session bus whether a StatusNotifierWatcher is there, on a
+/// thread of its own (the caller may be on a thread that already runs an
+/// async runtime, or on the UI thread).
+pub(crate) fn probe_watcher() -> WatcherProbe {
+    let probe =
+        std::thread::Builder::new()
+            .name("ah-background-tray-probe".to_owned())
+            .spawn(
+                || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime.block_on(probe_session_bus()),
+                    Err(err) => {
+                        WatcherProbe::NoSessionBus(format!("no runtime for the probe: {err}"))
+                    }
+                },
+            );
+    match probe.map(std::thread::JoinHandle::join) {
+        Ok(Ok(probe)) => probe,
+        Ok(Err(_)) => WatcherProbe::NoSessionBus("the probe thread panicked".to_owned()),
+        Err(err) => WatcherProbe::NoSessionBus(format!("cannot start the probe thread: {err}")),
+    }
+}
+
 async fn register_with_watcher(connection: &zbus::Connection, service: &str) -> zbus::Result<()> {
     connection
         .call_method(
@@ -633,6 +759,28 @@ pub(crate) fn install(
 mod tests {
     use super::*;
     use crate::tray::{TRAY_MENU_FLEET_OVERVIEW_ID, TRAY_MENU_QUIT_ID, TrayMenuSections};
+
+    #[test]
+    fn test_linux_tray_backend_selection() {
+        // A running watcher, or one the bus starts on registration: the own item.
+        assert_eq!(
+            linux_tray_backend(&WatcherProbe::Running),
+            LinuxTrayBackend::OwnItem
+        );
+        assert_eq!(
+            linux_tray_backend(&WatcherProbe::Activatable),
+            LinuxTrayBackend::OwnItem
+        );
+        // None, or no bus at all: the libappindicator item.
+        assert_eq!(
+            linux_tray_backend(&WatcherProbe::Absent),
+            LinuxTrayBackend::AppIndicator
+        );
+        assert_eq!(
+            linux_tray_backend(&WatcherProbe::NoSessionBus("refused".to_owned())),
+            LinuxTrayBackend::AppIndicator
+        );
+    }
 
     #[test]
     fn pixmap_is_argb_in_network_order() {

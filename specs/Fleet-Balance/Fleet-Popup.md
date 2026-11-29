@@ -78,8 +78,17 @@ differ, Fleet-Summary.md's content and this document's presentation hold.
   as no position); `ContextMenu` asks the host to show the exported menu (dbusmenu
   `ItemActivationRequested` on the root), since the process draws no menu of
   its own; `SecondaryActivate` (middle click) does nothing, as on the other
-  platforms. A desktop with no StatusNotifierWatcher (an XEmbed-only tray)
-  shows no icon; libappindicator's XEmbed fallback is not kept. macOS and
+  platforms.
+  _Decided 2026-11-27 (operator, relayed by agent-upgrades):_ a desktop with
+  no StatusNotifierWatcher when the tray starts (an XEmbed-only tray such as
+  i3bar, awesome, tint2, stalonetray or the dwm systray) gets the
+  `tray-icon` libappindicator item instead, as before STL-M13, so the icon is
+  kept there through libappindicator's XEmbed fallback. That item is menu
+  only (any click opens the menu, and no position is known), and
+  "Fleet overview…" is its first item, so the popup stays reachable. It
+  shows no tooltip: `tray-icon`'s libappindicator backend has none. The
+  choice is made once, when the tray starts; with a watcher present the
+  process exports its own item as above. macOS and
   Windows stay on `tray-icon`, whose click events carry the button and the
   icon's rectangle; on macOS a Control-click opens the menu.
 - The popup closes on Esc, on a second click on the icon, and on focus loss.
