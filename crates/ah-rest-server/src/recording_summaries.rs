@@ -774,10 +774,7 @@ impl RecordingSummaryMaintainer {
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            wanted
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&session_id);
+            wanted.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&session_id);
             let elapsed = started.elapsed();
             let what = match kind {
                 FillKind::Usage => "filled a session's usage fold from its recording",
@@ -3034,15 +3031,15 @@ mod tests {
             if !stored.is_empty() {
                 break;
             }
-            assert!(Instant::now() < deadline, "the active recording got no checkpoint fill");
+            assert!(
+                Instant::now() < deadline,
+                "the active recording got no checkpoint fill"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         maintainer.settle().await;
         assert_eq!(maintainer.checkpoint_fills_of("active"), 1);
-        let row = RecordingSummaries::get(db.pool(), "active")
-            .await
-            .expect("read")
-            .expect("row");
+        let row = RecordingSummaries::get(db.pool(), "active").await.expect("read").expect("row");
         assert!(
             fold_of(&row).expect("parses").checkpoint_cursor.is_some(),
             "the fill left a cursor, so later folds keep checkpoints"
@@ -3050,13 +3047,18 @@ mod tests {
         let path = ahr_events::events_ahr_path(tmp.path(), "active");
         let whole = ahr_events::read_session_events_after(&path, 0, Some(350), usize::MAX)
             .expect("whole decode");
-        let read = ahr_events::session_events_after(&db, tmp.path(), "active", Some(350), usize::MAX)
-            .await
-            .expect("read");
+        let read =
+            ahr_events::session_events_after(&db, tmp.path(), "active", Some(350), usize::MAX)
+                .await
+                .expect("read");
         assert_eq!(indexed_json(&read), indexed_json(&whole));
         assert!(read.start > 0, "read from a checkpoint");
 
-        assert_eq!(maintainer.checkpoint_fills_of("ended"), 0, "no fill without appends");
+        assert_eq!(
+            maintainer.checkpoint_fills_of("ended"),
+            0,
+            "no fill without appends"
+        );
         assert!(
             ah_local_db::RecordingEventCheckpoints::all(db.pool(), "ended")
                 .await
@@ -3081,8 +3083,7 @@ mod tests {
             queue.queued.insert(session.to_string());
             queue.order.push_back(session.to_string());
         }
-        let taken: Vec<(String, FillKind)> =
-            std::iter::from_fn(|| queue.next_fill()).collect();
+        let taken: Vec<(String, FillKind)> = std::iter::from_fn(|| queue.next_fill()).collect();
         let kinds: Vec<FillKind> = taken.iter().map(|(_, kind)| *kind).collect();
         use FillKind::{Checkpoints as C, Usage as U};
         assert_eq!(kinds, [C, U, C, U, C, C, C]);
