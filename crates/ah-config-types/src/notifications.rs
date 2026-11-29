@@ -18,14 +18,20 @@
 //! types its policies as strings: a layer that fails schema validation is
 //! dropped whole, so a stricter type would let one malformed duration silently
 //! discard every other key of its file. The values are checked where they are
-//! read, by an error that starts with the key. `slow-threshold` and its per-command table are
-//! resolved by `ah_notification_routing::resolve_slow_threshold`; the two
-//! re-arm keys by [`NotificationsConfig::monitor_rearm_bounds`].
+//! read. `slow-threshold` and its per-command table are resolved by
+//! `ah_notification_routing::resolve_slow_threshold`. The two re-arm keys'
+//! values are parsed by [`MonitorRearmMinInterval`] and [`MonitorRearmMax`],
+//! and `ah agent start` resolves them through the configuration provenance,
+//! so that a malformed value is reported against the layer that set it and
+//! refuses the launch rather than silently restoring the default
+//! (`specs/Configuration.md` § "`[notifications]` Section").
 
 pub use ah_domain_types::monitor_bootstrap::{
     DEFAULT_MONITOR_REARM_MAX, DEFAULT_MONITOR_REARM_MIN_INTERVAL, MonitorRearmBounds,
 };
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+use std::time::Duration;
 
 use crate::duration::parse_config_duration;
 
@@ -125,31 +131,40 @@ impl NotificationsConfig {
                 .map_err(|e| format!("invalid [notifications] section: {e}")),
         }
     }
+}
 
-    /// The proxy's re-arm bounds (`specs/Agent-Notification-Channel.md`
-    /// § "Keeping the monitor armed: proxy re-arm after expiry"), with the
-    /// defaults for the keys no layer sets. A value that is not in its syntax
-    /// keeps that key's default and is returned among the errors, each naming
-    /// its key, so a typo never turns re-arm off.
-    pub fn monitor_rearm_bounds(&self) -> (MonitorRearmBounds, Vec<String>) {
-        let mut bounds = MonitorRearmBounds::default();
-        let mut errors = Vec::new();
-        if let Some(value) = &self.monitor_rearm_min_interval {
-            match parse_config_duration(&value.as_text()) {
-                Ok(interval) => bounds.min_interval_secs = interval.as_secs(),
-                Err(error) => errors.push(format!("{MONITOR_REARM_MIN_INTERVAL_KEY}: {error}")),
-            }
-        }
-        if let Some(value) = &self.monitor_rearm_max {
-            match value.as_text().trim().parse::<u32>() {
-                Ok(max) => bounds.max = max,
-                Err(_) => errors.push(format!(
-                    "{MONITOR_REARM_MAX_KEY}: a count of re-arms is a whole number from 0 to {}",
-                    u32::MAX
-                )),
-            }
-        }
-        (bounds, errors)
+/// A `monitor-rearm-min-interval` value: a duration in the configuration
+/// syntax (a bare number is seconds). `0` is honoured: it leaves only the
+/// other bounds (`specs/Configuration.md` § "`[notifications]` Section").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRearmMinInterval(pub Duration);
+
+impl FromStr for MonitorRearmMinInterval {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        parse_config_duration(raw)
+            .map(Self)
+            .map_err(|error| format!("{raw:?} is not a duration: {error}"))
+    }
+}
+
+/// A `monitor-rearm-max` value: a whole number of re-arms, from `0` (re-arm
+/// off for the session) to `u32::MAX`, written as a TOML integer or a string
+/// of digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRearmMax(pub u32);
+
+impl FromStr for MonitorRearmMax {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        raw.trim().parse::<u32>().map(Self).map_err(|_| {
+            format!(
+                "{raw:?} is not a count of re-arms: a whole number from 0 to {}",
+                u32::MAX
+            )
+        })
     }
 }
 
@@ -159,59 +174,44 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_rearm_bounds_default_and_parse_both_spellings() {
-        let (bounds, errors) = NotificationsConfig::default().monitor_rearm_bounds();
+    fn the_rearm_values_parse_both_spellings_and_zero() {
         assert_eq!(
-            (bounds, errors),
-            (
-                MonitorRearmBounds {
-                    min_interval_secs: 300,
-                    max: 200
-                },
-                vec![]
-            )
+            "10m".parse::<MonitorRearmMinInterval>(),
+            Ok(MonitorRearmMinInterval(Duration::from_secs(600)))
         );
+        assert_eq!(
+            " 90 ".parse::<MonitorRearmMinInterval>(),
+            Ok(MonitorRearmMinInterval(Duration::from_secs(90)))
+        );
+        assert_eq!(
+            "0".parse::<MonitorRearmMinInterval>(),
+            Ok(MonitorRearmMinInterval(Duration::ZERO))
+        );
+        assert_eq!("12".parse::<MonitorRearmMax>(), Ok(MonitorRearmMax(12)));
+        assert_eq!("0".parse::<MonitorRearmMax>(), Ok(MonitorRearmMax(0)));
         let section = NotificationsConfig::from_resolved(&json!({"notifications": {
-            "monitor-rearm-min-interval": "10m", "monitor-rearm-max": 12
+            "monitor-rearm-min-interval": 90, "monitor-rearm-max": "7"
         }}))
         .expect("parse");
         assert_eq!(
-            section.monitor_rearm_bounds(),
-            (
-                MonitorRearmBounds {
-                    min_interval_secs: 600,
-                    max: 12
-                },
-                vec![]
-            )
+            section.monitor_rearm_min_interval.map(|value| value.as_text()),
+            Some("90".to_string()),
+            "a bare TOML integer reads as its text"
         );
-        let bare = NotificationsConfig::from_resolved(&json!({"notifications": {
-            "monitor-rearm-min-interval": 90, "monitor-rearm-max": "0"
-        }}))
-        .expect("parse");
         assert_eq!(
-            bare.monitor_rearm_bounds().0,
-            MonitorRearmBounds {
-                min_interval_secs: 90,
-                max: 0
-            }
+            section.monitor_rearm_max,
+            Some(StringOrInteger::Text("7".to_string()))
         );
     }
 
     #[test]
-    fn a_malformed_rearm_value_keeps_its_default_and_names_its_key() {
-        let section = NotificationsConfig::from_resolved(&json!({"notifications": {
-            "monitor-rearm-min-interval": "5 minutes", "monitor-rearm-max": "-1"
-        }}))
-        .expect("parse");
-        let (bounds, errors) = section.monitor_rearm_bounds();
-        assert_eq!(bounds, MonitorRearmBounds::default());
-        assert_eq!(errors.len(), 2, "{errors:?}");
-        assert!(
-            errors[0].starts_with(MONITOR_REARM_MIN_INTERVAL_KEY),
-            "{errors:?}"
-        );
-        assert!(errors[1].starts_with(MONITOR_REARM_MAX_KEY), "{errors:?}");
+    fn a_malformed_rearm_value_is_refused_quoting_it() {
+        let interval = "5 minutes".parse::<MonitorRearmMinInterval>().unwrap_err();
+        assert!(interval.contains("\"5 minutes\""), "{interval}");
+        for raw in ["-1", "many", "4294967296", ""] {
+            let max = raw.parse::<MonitorRearmMax>().unwrap_err();
+            assert!(max.contains(&format!("{raw:?}")), "{max}");
+        }
         assert!(
             NotificationsConfig::from_resolved(&json!({"notifications": {"monitor-rearm": 1}}))
                 .is_err(),

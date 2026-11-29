@@ -57,3 +57,11 @@
   Found while reviewing FM2-S2, which added the two re-arm keys to
   =[notifications]=. The S2 commit keeps both shapes loading and renames
   nothing.
+
+  2026-11-29 (FM2 slice S2b): a file layer that sets the toggle as a string
+  (=notifications = "no"=, the shape =ah task --notifications= writes to its
+  flag layer) still fails ah-cli's typed =Config=: =toggle_unless_table=
+  refuses a string ("invalid type: string, expected a boolean"), so
+  =load_config= errors. =ah agent start='s re-arm bounds keep their defaults
+  for a configuration that does not load
+  (=the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config=).

@@ -204,9 +204,11 @@ OPTIONS
                            diff, governing specs, and key source files once, then
                            fork each selected specialist reviewer (`goal-adherence`,
                            `security`, `architecture`, `test-integrity`, …) from
-                           that warm session via `--seed-from` so every reviewer
-                           gets a 100% prompt-cache hit on the shared context
-                           (Variant Sweep, `FM-AREQ9`).
+                           that warm session by a fork mechanism that reproduces
+                           its prefix (Persistent-Agents.md § How a fork is made;
+                           not `--seed-from`, whose first request is a cache
+                           write) so every reviewer gets a 100% prompt-cache hit
+                           on the shared context (Variant Sweep, `FM-AREQ9`).
 
 THE LOOP IS AN AH-LIB WORKFLOW
   `ah review changes` and `ah review codebase` parse and validate their flags,
@@ -579,17 +581,18 @@ EXAMPLES
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
-**Pending operator approval (FM2 slice S3, 2026-11-29).** `--shared-context-fork`
-under COMMON REVIEW OPTIONS above forks each reviewer "via `--seed-from` so every reviewer gets a 100%
-prompt-cache hit on the shared context". That contradicts
-[Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session):
-"Seeding carries knowledge, not the parent's cache", and a seeded session's first
-request is a cache write. FM2 Spec Changes record 12 proposes that the option name
-the fork mechanisms of
+`--shared-context-fork` under COMMON REVIEW OPTIONS above names the fork
+mechanisms of
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made)
-for its cache claim, or drop the claim if it keeps `--seed-from`; the same applies to
-the option under `ah review milestone` below. The option text is unchanged until an
-operator rules.
+for its cache claim, not `--seed-from`: "Seeding carries knowledge, not the
+parent's cache"
+([Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session)),
+so a seeded session's first request is a cache write. The same applies to the
+option under `ah review milestone` below. Approved 2026-11-29 by the operator
+(relayed by fm-mgr; FM2 Spec Changes record 12). Record 12 offered two remedies: name the fork mechanisms for the cache claim,
+or drop the claim and keep `--seed-from`. The operator approved the record without
+choosing one; this text applies the first, and that choice is pending fm-mgr's
+confirmation.
 
 ### ah review milestone
 
@@ -657,12 +660,12 @@ EXAMPLES
   ah review milestone M4 milestones/Adaptive-Execution-Loops.milestones.org
 ```
 
-**Pending operator approval (FM2 slice S3, 2026-11-29).** The planned
-`--shared-context-fork` above promises every reviewer "a 100% prompt-cache hit on
-the shared context" from a fork of a warm session. It does not name `--seed-from`,
-but it is built "together with the same flag of COMMON REVIEW OPTIONS", which does;
-whether that fork may be `--seed-from` is FM2 Spec Changes record 12 (the note
-after COMMON REVIEW OPTIONS above). The text is unchanged until an operator rules.
+The planned `--shared-context-fork` above forks each reviewer by a mechanism of
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made),
+not `--seed-from`, as the same flag of COMMON REVIEW OPTIONS does (approved
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; which
+of the record's two remedies applies is pending fm-mgr's confirmation, as the note
+after COMMON REVIEW OPTIONS says).
 
 On pass it also announces the boundary on the agent notification channel: one
 `workflow.milestone_landed` into the queue of the session that launched the workflow, with

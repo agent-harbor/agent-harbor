@@ -2483,21 +2483,25 @@ The two re-arm keys:
 - `notifications.monitor-rearm-max`: a whole number (default **200**, enough
   for four days of 30-minute watches), the most re-arms one session gets.
 
-**Pending operator approval (FM2 slice S2, 2026-11-28).** How the two keys are
-resolved and checked is not in the approved re-arm text, and the rule for a
-malformed value differs from the `slow-threshold` rule above. The implementation
-does this until an operator rules: `monitor-rearm-max` accepts a TOML integer or
-a string of digits. `ah agent start` resolves both through the standard chain
-(no flag or environment variable maps them: file layers > built-in default) when
-it arms the monitor bootstrap, and hands them to the proxy in the session's
-bootstrap spec (`MonitorBootstrapSpec::rearm`). A value that is not in the
-syntax is reported naming its key and the launch keeps the default for that key,
-so a typo never turns re-arm off. `0` is honoured for both: an interval of `0`
-leaves only the other bounds, and a maximum of `0` turns re-arm off for the
-session. The root key `notifications` is shared with the boolean or string
-toggle that `ah task --notifications <yes|no>` writes
-([CLI/task.md](CLI/task.md)), so the schema admits a scalar there beside this
-table, and a scalar leaves both re-arm keys at their defaults.
+How the two keys are resolved and checked (FM2 Spec Changes record 5, approved
+2026-11-29 by the operator, relayed by fm-mgr, with the malformed-value rule
+below): `monitor-rearm-max` accepts a TOML integer or a string of digits.
+`ah agent start` resolves both through the standard chain (no flag or
+environment variable maps them: file layers > built-in default) when it arms the
+monitor bootstrap, and hands them to the proxy in the session's bootstrap spec
+(`MonitorBootstrapSpec::rearm`). A malformed value follows the `slow-threshold`
+rule above: it is reported against the layer that set it rather than silently
+replaced, so the launch is refused with an error naming the key and that layer
+(`invalid [notifications] monitor-rearm-max in the repo configuration layer: …`),
+and a typo in a repo config cannot restore the default while the file says
+otherwise. Every layer's value is checked, including one a higher layer
+overrides, and a value of a type the schema rejects (`monitor-rearm-max = -3`),
+which drops its whole layer, is refused the same way. `0` is honoured for both: an interval of `0` leaves only the other
+bounds, and a maximum of `0` turns re-arm off for the session. The root key
+`notifications` is shared with the boolean or string toggle that
+`ah task --notifications <yes|no>` writes ([CLI/task.md](CLI/task.md)), so the
+schema admits a scalar there beside this table, and a scalar leaves both re-arm
+keys at their defaults.
 
 ### `[task]` Section
 

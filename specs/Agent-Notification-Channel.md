@@ -1491,8 +1491,8 @@ router fails over, and a replacement monitor may attach later with `--since`.
 #### ✓ Keeping the monitor armed: proxy re-arm after expiry
 
 Proposed 2026-10-23; approved by the operator 2026-11-27 (relayed by fm-mgr), except
-the open question at the end of this section, which is still pending and not
-built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
+the open question at the end of this section and the allow-rule remedy proposed
+below (FM2 Spec Changes record 16), which are still pending and not built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
 (`consider_rearm`, `watch_history`), the bounds in
 `ah_domain_types::monitor_bootstrap::MonitorRearmBounds`, resolved by `ah agent
 start` from the two `[notifications]` keys
@@ -1536,10 +1536,9 @@ deaf after its first half hour. So the proxy **re-arms** the same way it armed:
 Where the harness declares `persistent`, the bootstrap already asks for a
 session-length watch and re-arm fires only when the monitor dies.
 
-**Pending operator approval (FM2 slice S2, 2026-11-28).** The approved text above
-leaves the points below open. The implementation reads them as follows, against
-claude-code 2.1.300's shipped bundle. They are not approved, and an operator
-ruling replaces any of them:
+**How these rules are read** (FM2 Spec Changes record 4, approved 2026-11-29 by
+the operator, relayed by fm-mgr; built in FM2 slice S2, and the database rule in
+slice S2b), against claude-code 2.1.300's shipped bundle:
 
 - The current watch is the latest synthesized tool use in the conversation. Its
   harness task is the one the harness's answer names
@@ -1562,16 +1561,47 @@ ruling replaces any of them:
 - A re-arm's 30-second presence check runs 30 seconds after it is delivered.
   A failed one turns the stale-presence key off until the next end-of-watch
   notice, or until a monitor of the session records presence again.
-- Pending question (FM2 S2, for the operator): when the proxy cannot read the
-  daemon database it cannot name the delivered position, and it does not
-  re-arm. Re-arming without `--since` would deliver again what the ended
-  monitor delivered.
-- Pending question (FM2 S2, for the operator): the launch's one allow rule
+- When the proxy cannot read the daemon database (the bootstrap spec names
+  none, it cannot be opened, or the session's presence and `monitor-delivered`
+  rows cannot be read), it cannot name the delivered position, and it re-arms
+  without `--since`: the call repeats the bound command exactly, and the new
+  monitor may deliver again what the ended one delivered. Only the end-of-watch
+  notice keys such a re-arm, since no presence record can be read, and the
+  bounds above still apply.
+- Open question (FM2 S2): the launch's one allow rule
   (§ "Launching the agent for it") admits the bound command exactly, so it
-  does not admit the re-arm's command, which adds `--since <id>`. Today's
-  launch also passes `--dangerously-skip-permissions`, so the re-arm runs; a
-  launch whose managed settings disable bypass mode would ask for it, or deny
-  it under `--print`.
+  does not admit a re-arm's command that adds `--since <id>`. Today's launch
+  also passes `--dangerously-skip-permissions`, so the re-arm runs; a launch
+  whose managed settings disable bypass mode would ask for it, or deny it
+  under `--print`. A remedy is proposed below.
+
+**Pending operator approval (FM2 slice S2b, 2026-11-29).** FM2 Spec Changes record
+16 proposes this remedy for the open question above. It is not approved and not
+built, and an operator ruling replaces it. The re-arm repeats the bound command
+exactly, with no `--since`, and the session's own monitor, started without
+`--since`, starts after the later of the note's position and the session's
+`monitor-delivered` row. That would amend step 3 above ("with
+`--since <the last event id the monitor delivered>`"), the `--since` bullet of
+§ "The command" (today the own monitor "starts after the events the session's
+Active Proxy note has already delivered"), and the last item of § "Active Proxy
+delivery (`proxy-inject`)", "No event twice, between the note and the monitor"
+("the session's own monitor, started without `--since`, starts after the note's
+position"). Why:
+
+- the launch's exact allow rule then admits the re-arm unchanged, with no `:*`
+  wildcard widening what the model may run;
+- it holds under managed settings that disable bypass mode, and under
+  `--print`, where no terminal UI can be driven to approve anything;
+- the resume position lives in the daemon, where the monitor already records
+  it (`monitor-delivered`), rather than in the command line.
+
+Considered and not chosen: admitting `--since <id>` in the permission rule, since
+a prefix rule admits any suffix; and driving the agent's terminal UI to approve
+the call, which needs an interactive UI and approves on the user's behalf. It
+does not change the database rule above: without the database, the monitor's
+start position is what it is today (the note's position, or the start of the
+queue), so a re-arm made without the database may still deliver again what the
+ended monitor delivered.
 
 **Open question — a blocking wait instead of a watch.** An alternative to
 re-arming a watch is to make each wait finite on purpose:

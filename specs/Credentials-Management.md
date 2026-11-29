@@ -6467,11 +6467,12 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
 >   `ah session new --seed-from` and ACP `session/fork` are not implemented
 >   yet ([Persistent-Agents.md](Persistent-Agents.md) plans them on these
 >   primitives), so they have no call site of their own.
->   _Pending operator approval (FM2 slice S3, 2026-11-29; FM2 Spec Changes
->   record 13):_ FM2 Spec Changes record 6 proposes that `--seed-from` import
->   the parent's AHR through `AhrImportCapability` rather than fork through
->   `SessionForker`; the seeded session would still resolve its account by
->   item 1's affinity rule.
+>   When built, `--seed-from` imports the parent's AHR through
+>   `AhrImportCapability` rather than forking through `SessionForker`
+>   ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)); the
+>   seeded session still resolves its account by item 1's affinity rule
+>   (approved 2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes
+>   record 13).
 > - **Resume (item 2).** `ah_local_db::resume_session_account_affinity` moves
 >   a `Dormant` session (`paused`, or `stopped` after a daemon/host crash) to
 >   `Resuming`, re-binds its persisted account whenever the registry still
@@ -6518,7 +6519,7 @@ The `associated_account` MUST be preserved across all three session-continuity o
 1. **Session Forking (`SessionForker`, native CLI forks, ACP `session/fork`, `--btw`, `--seed-from`)**:
    - When a parent session $S_{\text{parent}}$ is forked (via `SessionForker::fork_session`,
      `SessionForker::fork_session_in_place`, `--resume <id> --fork-session`, `codex exec fork`,
-     ACP `session/fork`, `ah session prompt --btw`, or `ah task create --seed-from`), the child
+     ACP `session/fork`, `ah session prompt --btw`, or `ah session new --seed-from`), the child
      session inherits both $S_{\text{parent}}$'s `associated_account` and its historical taint set
      $\text{HistoryExposedRepos}(S_{\text{fork}}) = \text{GovernedRepos}(S_{\text{parent}})$.
    - Because the fork's conversation history already contains context from
@@ -6527,21 +6528,17 @@ The `associated_account` MUST be preserved across all three session-continuity o
    - If the inherited `associated_account` is permitted by that combined intersection and is not in
      `AuthFailed`, the fork binds to that exact `associated_account` (without re-running
      unconstrained load balancing) so the fork's first turn hits the parent's warm prompt cache.
+     For `--seed-from` that reason does not apply: "Seeding carries knowledge, not the parent's
+     cache" ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)), so a seeded session's
+     first request is a cache write; it still inherits the parent's history exposure and, when
+     permitted, its `associated_account` (approved 2026-11-29 by the operator, relayed by fm-mgr;
+     FM2 Spec Changes record 13).
    - If the fork attempts to add or target a repository whose policy is disjoint from
      $\text{GovernedRepos}(S_{\text{parent}})$ (forbidding the parent's account and leaving an empty
      intersection), the transcript-carrying fork **must be refused** (`DisjointRepositoryLlmPolicy`)
      rather than switching to an account that is forbidden from seeing the parent's history; to work
      in the incompatible repository, a fresh session without inherited transcript history must be
      started.
-   - **Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record 13
-     proposes two corrections to this item, with no change to what is inherited:
-     `ah task create --seed-from` above would read `ah session new --seed-from`, the command
-     [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session) and
-     [CLI/session.md](CLI/session.md) specify; and the warm-cache reason for binding the inherited
-     account would not apply to `--seed-from`, because "Seeding carries knowledge, not the parent's
-     cache" (its first request is a cache write). A seeded session would still inherit the parent's
-     history exposure and, when permitted, its `associated_account`. The approved text stands until
-     an operator rules.
 2. **Crash Recovery and Dormant Resume (`Dormant` → `Resuming` → `Live`)**:
    - When a session is restored after an agent process crash, daemon restart, or `Dormant` park
      ([`Session-Lifecycle.md`](Session-Lifecycle.md) `Session::deliver`), the resume path MUST read

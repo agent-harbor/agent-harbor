@@ -452,15 +452,12 @@ executive-summary publish` after `ah agent executive-summary check`
 including agents-to-dev promotion. Inject scope, observed revisions, checkpoint,
 and completion predicate; resume the existing campaign instead of creating one
 per notification. A campaign manager may be seeded from a domain oracle with
-`--seed-from <alias>`
-([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)). See
+`--seed-from <SESSION_ID>`, an id or a handle such as `@<name>`
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)):
+the alias became the session's handle ([Session-Handles.md](Session-Handles.md) D1),
+and `ah session new` accepts a handle wherever a `SESSION_ID` is (approved
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 15). See
 [Server-Initiated Workflows](Server-Initiated-Workflows.md).
-
-**Pending operator approval (FM2 slice S3, 2026-11-29).** FM2 Spec Changes record 15
-proposes `--seed-from <SESSION_ID>` (an id or a handle, such as `@<name>`) for
-`--seed-from <alias>` above: the alias became the session's handle
-([Session-Handles.md](Session-Handles.md) D1), and `ah session new` accepts a handle
-wherever a `SESSION_ID` is. The text stands until an operator rules.
 
 ## Planned Changes: In-Prefix Workspace Index Superseding Separate `@spec-index` Hop
 

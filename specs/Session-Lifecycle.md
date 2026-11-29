@@ -252,12 +252,11 @@ on `SessionRecord` (`crates/ah-local-db/src/models.rs`) and in the `.ahr` stream
   repository policy) so the fork's first turn hits the parent's warm prompt cache without
   violating repository exposure boundaries.
 
-  **Pending operator approval (FM2 slice S3, 2026-11-29):** FM2 Spec Changes record 14
-  proposes that the warm-cache reason not apply to `--seed-from`: "Seeding carries knowledge, not
-  the parent's cache" ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)), so a
-  seeded session's first turn is a cache write. It would still inherit the parent's history
-  exposure and, when permitted, its account; record 6 proposes that it is made by an AHR import,
-  not by `SessionForker`. The approved text stands until an operator rules.
+  For `--seed-from` the warm-cache reason does not apply: "Seeding carries knowledge, not the
+  parent's cache" ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)), so a seeded
+  session's first turn is a cache write. It still inherits the parent's history exposure and, when
+  permitted, its account, and it is made by an AHR import, not by `SessionForker` (approved
+  2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 14).
 
 - **Executor migration (`switch-os`)**: When leadership migrates to another executor
   ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the target executor

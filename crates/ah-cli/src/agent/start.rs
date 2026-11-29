@@ -912,40 +912,105 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     Some((spec, launch))
 }
 
+/// `[notifications] monitor-rearm-min-interval`: set in the file layers only
+/// (no flag or environment variable maps it).
+const MONITOR_REARM_MIN_INTERVAL_SETTING: crate::layered_setting::LayeredSetting =
+    crate::layered_setting::LayeredSetting::file_only(
+        ah_config_types::notifications::MONITOR_REARM_MIN_INTERVAL_KEY,
+        "[notifications] monitor-rearm-min-interval",
+        "a duration such as 5m, or a whole number of seconds",
+    );
+
+/// `[notifications] monitor-rearm-max`: set in the file layers only.
+const MONITOR_REARM_MAX_SETTING: crate::layered_setting::LayeredSetting =
+    crate::layered_setting::LayeredSetting::file_only(
+        ah_config_types::notifications::MONITOR_REARM_MAX_KEY,
+        "[notifications] monitor-rearm-max",
+        "a whole number of re-arms",
+    );
+
 /// The bounds on the LLM API proxy's re-arm of this session's monitor
 /// (`[notifications] monitor-rearm-min-interval` and `monitor-rearm-max`;
 /// `specs/Agent-Notification-Channel.md` § "Keeping the monitor armed: proxy
 /// re-arm after expiry"), resolved through the merged configuration of the
-/// session's repository. A configuration that does not load, or a value that
-/// is not in its syntax, is logged and keeps the defaults for what it could
-/// not give, so a typo never turns re-arm off.
+/// session's repository, with the defaults for the keys no layer sets.
+///
+/// A malformed value follows the `slow-threshold` rule
+/// (`specs/Configuration.md` § "`[notifications]` Section"): it is reported
+/// against the layer that set it rather than silently replaced, so this is an
+/// error naming the key and that layer, and the launch is refused; a typo in a
+/// repository's file cannot restore the default while the file says otherwise.
+/// Every layer's value is checked, including one a higher layer overrides
+/// ([`crate::layered_setting::LayeredSetting::effective`]), and so is a value
+/// of a type the schema rejects, which drops its whole layer. When the root key
+/// holds `ah task`'s scalar toggle instead of the table, or the configuration
+/// does not load at all, both keys keep their defaults.
 fn configured_monitor_rearm_bounds(
     repo_root: Option<&str>,
-) -> ah_domain_types::monitor_bootstrap::MonitorRearmBounds {
-    use ah_config_types::notifications::NotificationsConfig;
-    let section = crate::config::load_config(repo_root, None, None)
-        .map_err(|error| format!("{error:#}"))
-        .and_then(|resolved| NotificationsConfig::from_resolved(&resolved.resolved_json));
-    let section = match section {
-        Ok(section) => section,
+) -> anyhow::Result<ah_domain_types::monitor_bootstrap::MonitorRearmBounds> {
+    use ah_config_types::notifications::{MonitorRearmMax, MonitorRearmMinInterval};
+    let mut bounds = ah_domain_types::monitor_bootstrap::MonitorRearmBounds::default();
+    // A configuration that does not load at all is not a malformed re-arm
+    // value: what fails to load is reported by the commands that need it, and
+    // the re-arm keeps its defaults rather than refusing the launch over it.
+    // (A file setting `ah task`'s toggle as a string fails ah-cli's typed
+    // configuration today; see the issue on the shared `notifications` key.)
+    let config = match crate::config::load_config(repo_root, None, None) {
+        Ok(config) => config,
         Err(error) => {
             tracing::warn!(
                 component = "ah-cli",
                 operation = "monitor_bootstrap",
-                "cannot read [notifications]; the monitor re-arm keeps its default bounds: {error}"
+                "cannot load the configuration; the monitor re-arm keeps its default bounds: \
+                 {error:#}"
             );
-            return Default::default();
+            return Ok(bounds);
         }
     };
-    let (bounds, errors) = section.monitor_rearm_bounds();
-    for error in errors {
-        tracing::warn!(
-            component = "ah-cli",
-            operation = "monitor_bootstrap",
-            "{error}; the monitor re-arm keeps that key's default"
-        );
+    // A value of a type the schema rejects (`monitor-rearm-max = -3`, `= true`,
+    // `= 1.5`) never reaches the provenance: config-core drops the whole layer
+    // and records it in `layer_errors`, so the merged document would silently
+    // give the defaults. The layer's fault on a re-arm key is refused here as a
+    // malformed value, naming the key and the layer.
+    for layer in &config.layer_errors {
+        for fault in &layer.faults {
+            let config_core::LayerFault::Key { key, problem } = fault else {
+                continue;
+            };
+            let setting = if key == ah_config_types::notifications::MONITOR_REARM_MIN_INTERVAL_KEY {
+                &MONITOR_REARM_MIN_INTERVAL_SETTING
+            } else if key == ah_config_types::notifications::MONITOR_REARM_MAX_KEY {
+                &MONITOR_REARM_MAX_SETTING
+            } else {
+                continue;
+            };
+            anyhow::bail!(
+                "invalid {} in {} ({}): {problem}; expected {}",
+                setting.file_label,
+                setting.layer_label(layer.scope),
+                layer.path.display(),
+                setting.expected
+            );
+        }
     }
-    bounds
+    if !config
+        .resolved_json
+        .get("notifications")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Ok(bounds);
+    }
+    if let Some((_, MonitorRearmMinInterval(interval))) =
+        MONITOR_REARM_MIN_INTERVAL_SETTING.effective_count(&config.provenance)?
+    {
+        bounds.min_interval_secs = interval.as_secs();
+    }
+    if let Some((_, MonitorRearmMax(max))) =
+        MONITOR_REARM_MAX_SETTING.effective_count(&config.provenance)?
+    {
+        bounds.max = max;
+    }
+    Ok(bounds)
 }
 
 /// The Active Proxy response note for this launch (Agent Notification Channel
@@ -10089,7 +10154,7 @@ impl AgentStartArgs {
         .await
         {
             Some((mut spec, launch)) => {
-                spec.rearm = configured_monitor_rearm_bounds(self.session_repo_root().as_deref());
+                spec.rearm = configured_monitor_rearm_bounds(self.session_repo_root().as_deref())?;
                 config = config.monitor_bootstrap(launch);
                 Some(spec)
             }
