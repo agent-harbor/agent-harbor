@@ -598,7 +598,7 @@ pub(crate) fn usage_bound_to_caller(
 /// EventSource, terminal WebSocket upgrades, raw/download responses and future
 /// `/sessions/:id/...` resources cannot accidentally bypass the same check.
 pub(crate) async fn session_team_scope_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     matched_path: Result<MatchedPath, MatchedPathRejection>,
     path_params: Result<RawPathParams, RawPathParamsRejection>,
     req: axum::extract::Request,
@@ -23922,6 +23922,16 @@ mod tests {
             let tenant = hub.tenant.clone();
             let state = hub.state.clone();
             async move {
+                // A search while the session index opens is answered `503` by
+                // design (specs/Encrypted-Chat-History-Database.md, "The
+                // migration never blocks the server", step 1); this test is
+                // about what a ready index finds.
+                crate::session_index::index_store_when_ready(
+                    &state,
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+                .expect("the session index opens");
                 let response = search_sessions(
                     Extension(tenant.clone()),
                     Extension(ah_local_db::TeamContext::new(tenant, None)),

@@ -30622,7 +30622,7 @@
           "requestsWithoutReal": {
             "type": "integer",
             "format": "int64",
-            "description": "Requests that have no real cost (a subscription plan's, whose cost is\nnot estimated, or an account the record does not name).",
+            "description": "Requests that have no real cost (a subscription plan's without a\nplan-cost estimate, or an account the record does not name).",
             "minimum": 0
           }
         }
@@ -30642,10 +30642,16 @@
             "description": "Served on an API key: the real cost is the API-equivalent cost.",
             "minimum": 0
           },
+          "planEstimate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on a subscription plan whose real cost is the plan cost of its\naccount's estimate (`specs/Credentials-Management.md` § Plan cost):\nan estimate, the `≈` of the real figure. Absent from a server that\npredates it, read as 0.",
+            "minimum": 0
+          },
           "planWithoutEstimate": {
             "type": "integer",
             "format": "int64",
-            "description": "Served on a subscription plan whose cost is not estimated: no real\ncost.",
+            "description": "Served on a subscription plan whose account has no plan-cost estimate\nfor the request's model class and mode: no real cost.",
             "minimum": 0
           },
           "unknown": {

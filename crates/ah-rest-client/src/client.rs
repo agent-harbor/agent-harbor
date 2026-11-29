@@ -2395,6 +2395,15 @@ impl RestClient {
             .map_err(|error| crate::herd::HubError { error, retry_after })
     }
 
+    /// The plan-worth listing (`GET /api/v1/account-limits/plan-worth`,
+    /// `specs/Account-Limits-Dashboard.md` AL-AREQ12): each priced plan
+    /// series of the server's accounts with its estimate of `K`. The session
+    /// viewer prices a subscription request's real cost with it
+    /// (`specs/Credentials-Management.md` § Plan cost).
+    pub async fn get_plan_worth(&self) -> RestClientResult<ah_rest_api_contract::PlanWorthList> {
+        self.get("/api/v1/account-limits/plan-worth").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level

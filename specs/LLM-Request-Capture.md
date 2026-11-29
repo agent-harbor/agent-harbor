@@ -2705,16 +2705,29 @@ rate history is kept in 1-minute buckets over the session's life, for the
   price table times the usage with every multiplier of
   [Pricing parity](#pricing-parity). A request without usage, or of a model
   the table does not price, is unpriced: counted apart, in no figure.
-- **Real cost** before the plan-cost estimate exists (M6): a request served
-  on an API key costs its API-equivalent cost
-  ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
+- **Real cost**: a request served on an API key costs its API-equivalent
+  cost ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
   which it was by its window headers: a response served on a subscription
   plan carries the plan's windows (`anthropic-ratelimit-unified-*`,
   `x-codex-*`), one served on an API key does not, so a proxy's record
   without them is an API key's. A transcript record carries no headers and
-  cannot tell. A plan request and a transcript request have no real cost; the
-  real figure then uses their API-equivalent cost and is marked
-  approximate (`~$`, [Segments](Session-Viewer-Status-Bar.md#segments)).
+  cannot tell. A request served on a subscription plan costs its plan cost,
+  from its account's estimate for its model class and speed mode (operator
+  decision of 2026-11-23, M6b: `request_cost_with_plan` with the estimates of
+  the plan-worth listing, `SessionCost::from_ledger_with_plans`); the real
+  figure is then an estimate, marked `≈$`
+  ([Segments](Session-Viewer-Status-Bar.md#segments)). A plan request whose
+  series has no estimate (its account has no priced plan, or the listing has
+  no row for its model class or mode, as a Claude plan's fast mode before it
+  has observations) and a transcript
+  request have no real cost; the real figure then uses their API-equivalent
+  cost and is marked approximate (`~$`), which wins over `≈$`.
+- **Basis counts** (`SessionCost::by_basis`, the usage summary's
+  `cost.byBasis`): `apiKey`, `planEstimate` (a plan request with its plan
+  cost), `planWithoutEstimate` (a plan request without one) and `unknown` (a
+  transcript request). The hub's usage summary prices with the
+  organization's plan-worth listing as the viewer does, so the two agree for
+  the same records and the same listing.
 - **Never decreasing**: the total is the sum over the de-duplicated records,
   so a `/clear`, a crash, a restart or a `--resume` inside the session,
   a replayed feed and a retried request change nothing. One correction can

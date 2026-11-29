@@ -1149,6 +1149,18 @@ impl Server {
                     ])
             }
         };
+        // The three middlewares that read the server's state share one
+        // `Arc<AppState>` instead of each holding a copy of `AppState`.
+        // `from_fn_with_state` clones its state into every request's
+        // middleware future, and in an unoptimized build each nested
+        // `Layer::layer` frame and each such future holds it by value, so
+        // copies of an `AppState` of well over a hundred fields cost the
+        // caller's stack several times over, at layering and on every
+        // request: with three copies, layering the routes took about 1 MiB of
+        // a 2 MiB test thread
+        // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org,
+        // issues/2026-11-24-ten-account-limits-api-e2e-tests-overflow-their-test-thread-stack.org).
+        let middleware_state = std::sync::Arc::new(state.clone());
         // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
         // tenant middleware's unauthenticated tenant-zero path. This layer
         // authenticates their callers (session capability token, UI
@@ -1157,7 +1169,7 @@ impl Server {
         // refuses a session capability token on every other route. See
         // `crate::data_auth`.
         let data_endpoint_auth = axum::middleware::from_fn_with_state(
-            state.clone(),
+            std::sync::Arc::clone(&middleware_state),
             crate::data_auth::data_endpoint_auth_middleware,
         );
         // Tenant middleware resolves TenantContext/TeamContext for every
@@ -1185,7 +1197,7 @@ impl Server {
         // SDK auth middleware: when an AhSdkToken is present, validate its
         // task scope and reject any endpoint outside the SDK allowlist.
         let sdk_auth = axum::middleware::from_fn_with_state(
-            state.clone(),
+            std::sync::Arc::clone(&middleware_state),
             crate::sdk_auth::sdk_auth_middleware,
         );
         // Every genuine by-id session resource is team-owned. Run this
@@ -1193,7 +1205,7 @@ impl Server {
         // and before handlers (including SSE and WebSocket upgrades), so
         // selected-team ownership is a transport-independent invariant.
         let session_team_scope = axum::middleware::from_fn_with_state(
-            state.clone(),
+            std::sync::Arc::clone(&middleware_state),
             handlers::sessions::session_team_scope_middleware,
         );
 
