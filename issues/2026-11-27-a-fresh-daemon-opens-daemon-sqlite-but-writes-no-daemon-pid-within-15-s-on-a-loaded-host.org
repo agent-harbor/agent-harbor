@@ -1,0 +1,79 @@
+#+TITLE: A fresh daemon opens daemon.sqlite but writes no daemon.pid within 15 s on a loaded host, failing daemon_hot_upgrade_m3's hand-over test
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-27
+  :observed_in: high-mem-server, agent-harbor lu-m7-step3 (on agents a889820d06) and agents 5fca46c8a7, load average 218-300
+  :area: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs (wait_for_pid, 15 s deadline), crates/ah-cli/src/daemon/runtime.rs (start-up order: the database is opened, and migrated, before the PID file is written), crates/ah-local-db (migration)
+  :kind: defect
+  :severity: medium
+  :source: lu-m7, the LU-M7 step (3) test runs of 2026-11-27
+  :END:
+
+* Observed
+
+  =upgrade_apply_hands_an_older_daemon_over_to_the_installed_version=
+  (crates/ah-cli/tests/daemon_hot_upgrade_m3.rs) failed twice on
+  high-mem-server on lu-m7-step3, and once on agents 5fca46c8a7, the same way
+  each time.
+  - Its first step, =ah upgrade apply= with no daemon, ran and printed the
+    expected lines.
+  - The test then spawns an older daemon N and waits 15 s for its PID file
+    (=wait_for_pid=). That wait timed out: =timed out waiting for daemon pid
+    file …/ah-home/daemon.pid with version N|bin:…; last raw pid file: None=.
+  - In all three runs, daemon N's stdout and stderr were empty. In the test's temp dir it had
+    taken =ah-home/daemon.pid.instance-lock= and created =daemon.sqlite= and
+    =daemon.sqlite.migrate.lock=, with no =daemon.pid=. Every open of the
+    database takes that lock file and none deletes it
+    (=crates/ah-local-db/src/connection.rs=), so this shows the database was
+    opened, not that a migration was still running. N stopped somewhere
+    between opening its database and writing its PID file. The migration of a
+    fresh database is the suspected stage, not a confirmed one.
+
+  | run | tree | started | load at start | result |
+  |-----+------+---------+---------------+--------|
+  | 1 | lu-m7-step3 | 2026-11-27 14:13 | about 300 | timed out (evidence /tmp/ahm3-1076506-1795784743011008412) |
+  | 2 | lu-m7-step3 | 2026-11-27 19:46 | 218 | timed out (evidence /tmp/ahm3-1231696-1795804761154331459) |
+  | 3 | agents 5fca46c8a7 | 2026-11-27 20:53 | 254 | timed out (evidence /tmp/ahm3-3550018-1795817735145412010) |
+
+* Expected
+
+  Not specified. Proposed: the test's start-up wait covers a fresh daemon's
+  migration on a loaded host. Either the deadline scales, or the test waits on
+  a start-up signal rather than a fixed 15 s. Alternatively, start-up writes
+  the PID file (or a "starting" record) before the migration, if the hand-over
+  protocol allows that.
+
+* Evidence
+
+  - The three evidence directories above, on high-mem-server (temporary;
+    copied into this issue's attachments if kept).
+  - Base agents fails the same way at the same load, so the failure is not
+    lu-m7-step3's (LU lead, 2026-11-27).
+  - The test's =wait_for_pid= deadline: =Duration::from_secs(15)=
+    (daemon_hot_upgrade_m3.rs, around line 275).
+
+* Suggested direction
+
+  Measure a fresh daemon's start-up (migration, then PID file) at load 0 and
+  at load about 250 on high-mem-server. If the migration dominates, bound the
+  test by readiness rather than by a fixed deadline. Leave the 15 s deadline
+  unchanged until then (LU lead, 2026-11-27).
+
+* Related
+
+  - =2026-10-29-the-m10-upstream-tests-time-out-starting-their-in-process-daemon-on-a-loaded-host=
+    (open): the same class of failure, a daemon start missing a fixed
+    PID-file deadline on a loaded host, in another test (5 s); its cause was
+    not found.
+  - =2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced=
+    (open): =daemon.sqlite.migrate.lock= blocking a start, there held by
+    another process.
+  - LU-M7 milestone Verification: the hand-over test, recorded as not
+    verified under load.
+
+* Confirmation
+
+  The test passes three times in a row at load about 250 on high-mem-server,
+  and on a quiet host.

@@ -864,7 +864,7 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 5. Minor 1
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 6. Minor 1
 /// is the `slot/upsert` method and the manifest's slot `location`
 /// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
 /// 2026-11-11 additions (§ Plugin Protocol): the optional `span` on `panels[]`
@@ -878,8 +878,14 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// on [`ContributionCloseParams`]; minor 5 is the 2026-11-25 intents layer
 /// (`specs/Intents.md`): the `intent/run` / `intent/result` pair
 /// ([`IntentRunParams`], [`IntentResultParams`]) and the `intent` kind of a
-/// widget's [`SlotAction`] (`url`).
-pub const PROTOCOL_MINOR: u32 = 5;
+/// widget's [`SlotAction`] (`url`); minor 6 is the 2026-11-22 core providers: a
+/// `service/invoke` whose provider is the core (`core:github`, the server's
+/// own `forge.provider@1.1` for GitHub) travels Host→Core tagged with the
+/// consumer's tenant and carries the calling `plugin` and the `provider`, and
+/// the core answers with one `service/result` that echoes the `plugin` and
+/// names a failure's `code` ([`crate::services::ServiceInvokeParams`],
+/// [`crate::services::ServiceResultParams`]).
+pub const PROTOCOL_MINOR: u32 = 6;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

@@ -1,0 +1,193 @@
+#+TITLE: auto_background takes over the stand-in harness's timeout-kill command, so a takeover test fails
+
+* Issue
+  :PROPERTIES:
+  :status: one of the two fixed on halt-discovery (the stale exit code);
+           the relayed-sessions one is open and unowned
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor halt-discovery =1c40b9ffd5=; gpu-server-001 (NixOS)
+  :area: crates/ah-cli/tests/live_anti_halting_record.rs, crates/ah-cli/tests/background_proc_cli.rs
+  :END:
+
+* Observed
+
+  With the =/bin/bash= harness fix in place, the four takeover shapes pass and
+  two further tests get far enough to fail on something else:
+
+  | test                                                      | result                      |
+  |-----------------------------------------------------------+-----------------------------|
+  | =test_a_relayed_sessions_ordinary_commands_are_unchanged=   | FAIL =live_anti_halting_record.rs:2796= |
+  | =test_ah_agent_background_cli_commands_interact_with_backgrounded_process= | FAIL =background_proc_cli.rs:265= |
+
+  Both expect a command the stand-in harness kills on its own timeout:
+
+  #+begin_src rust
+  // live_anti_halting_record.rs:2794
+  // The harness's timeout kill still kills the command and its tree.
+  let timed_out = calls.get("timed_out").expect("the timed-out call");
+  assert!(timed_out.killed, "{}", diagnostics(&log));
+  #+end_src
+
+  and get =killed: false= with the tool call's exit code =119=:
+
+  #+begin_example
+  "timed_out": ToolCallProbe {
+      code: Some(119),
+      text: "[AH-ANTI-HALT] Command detached - still running, not a failure
+             COMMAND: /nix/store/...-bash-5.3p9/bin/bash -c -l 'eval ...sleep 100000...'
+             ...
+             Exit code: 119 (detached - still running, not a failure; do not re-run)",
+      killed: false,
+  }
+  #+end_example
+
+  =background_proc_cli.rs:265= is the same thing one layer up:
+  =left: Some(119)=, =right: Some(130)= -- "the call reports the synthetic exit
+  code".
+
+* Root cause
+
+  Agent Harbor takes the command over before the harness's timeout can kill
+  it. From the test's own session log:
+
+  #+begin_example
+  ah_cli::live_anti_halting: stalls in the session's commands are delivered per
+    [anti_halting.process_timeouts]  session_id="ses_background_proc_cli"
+    mode=auto_background  agent_capability=claude_code reported no version, and
+    its Monitor stream-watching tool is verified only for 2.1.140..=2.1.312, so
+    it is treated as blocked by a foreground command
+
+  ah_cli::live_anti_halting: a hung foreground command of this session can be
+    taken over (auto_background): its commands run under ah-command-relay
+
+  ah_agents::...::live_anti_halting: took the hung foreground command over
+    (auto_background); the agent's tool call returned exit 119 with the
+    [AH-ANTI-HALT] block, and Agent Harbor now owns its tree
+    session_id=ses_background_proc_cli
+  #+end_example
+
+  The chain is:
+
+  1. the stand-in harness reports *no* agent version;
+  2. the capability check verifies the Monitor stream-watching tool only for
+     =2.1.140..=2.1.312=, so "no version" is treated conservatively as *blocked
+     by a foreground command*;
+  3. =[anti_halting.process_timeouts] mode = "auto_background"= therefore
+     applies, and the deliberately-hung =sleep 100000= is taken over;
+  4. the tool call returns =119= with the =[AH-ANTI-HALT]= block instead of the
+     harness's own kill, so =killed= is false and the synthetic exit code never
+     appears.
+
+  So the product does exactly what auto_background promises. The two tests were
+  written expecting the harness to own the timeout kill, and those two
+  expectations now disagree.
+
+** Not the session's command-trace shim
+
+  The obvious first guess is contamination from the developer's own session,
+  which sets =LD_PRELOAD=libah_command_trace_shim.so= and detaches long
+  commands with the same exit =119= and the same =[AH-ANTI-HALT]= banner. It is
+  not that: re-running both tests with =LD_PRELOAD= unset fails identically,
+  and the takeover is logged against the *test's* session ids
+  (=ses_relayed_session_transparency=, =ses_background_proc_cli=), not the
+  developer's.
+
+** Why this appears only now
+
+  Both tests previously died in the generated harness, which spawned
+  =/bin/bash= -- absent on NixOS -- long before any command ran
+  (=issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-...=). With
+  the shell resolved per host they reach their probes, and this surfaces. It is
+  not caused by that fix: the harness now spawns the resolved
+  =/nix/store/...-bash-5.3p9/bin/bash= and works.
+
+* Correction: the two failures are not the same thing
+
+  Filed as one cause; they are two, and only one is a question about the
+  product. Reading =background_proc_cli= in full settles it. The assertion
+  before the failing one is
+
+  #+begin_src rust
+  // The tool call completes: the command was taken over.
+  assert!(
+      poll_for(Duration::from_secs(90), || result.is_file()),
+      "the tool call must complete once its command is taken over: {}",
+      diagnostics(&log)
+  );
+  #+end_src
+
+  and it *passes*. That test wants the =auto_background= takeover -- it is what
+  the test is for. The disagreement at =:265= was only over the exit code the
+  taken-over tool call reports.
+
+** background_proc_cli:265 -- a stale expectation, fixed
+
+  The product's documented synthetic code for this path is =119=, stated
+  throughout =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=
+  ("the synthetic exit code 119 and the =[AH-ANTI-HALT]= block as its output").
+  There is no =130= in it. The dates:
+
+  | what                                | commit       | date       |
+  |-------------------------------------+--------------+------------|
+  | the test expects =Some(130)=          | =64f117adc6=   | 2026-10-20 |
+  | a detach exits 119, deliberately    | =200c8c33db=   | 2026-11-25 |
+
+  =200c8c33db= ("a detach exits 119 and says it is still running, not a
+  failure") changed the contract and this assertion was not updated. Nobody
+  noticed for three days because the test was already dying earlier, in a
+  harness that spawned =/bin/bash= -- so it never reached =:265=. One defect
+  masked another, exactly as the =/bin/bash= defect was itself masked by the
+  liveness probe.
+
+  Corrected to =Some(119)=, with the evidence in a comment at the assertion.
+  The test now passes end to end, which also confirms the product was right
+  and the expectation wrong: the assertions *after* =:265= -- =ah agent kill=
+  terminating the command, and the recording ending when the harness exits --
+  pass, and they would not if the takeover were misbehaving.
+
+** live_anti_halting_record:2796 -- still open
+
+  This one is a genuine question. The test asserts
+
+  #+begin_src rust
+  // The harness's timeout kill still kills the command and its tree.
+  assert!(timed_out.killed, "{}", diagnostics(&log));
+  #+end_src
+
+  and =auto_background= takes the command before the harness's timeout can
+  kill it, so =killed= is false. Here the test is not merely out of date about
+  a number: it expects the harness to own that kill, and the product disagrees.
+  Deciding between them is the owner's call -- see =Expected= below.
+
+* Expected
+
+  Undecided, and deliberately so -- this is a question about what the product
+  should do, not a defect with one obvious repair:
+
+  - If auto_background taking a hung foreground command is correct even when
+    the harness has its own timeout, then both assertions are stale and should
+    expect =119= and the =[AH-ANTI-HALT]= block.
+  - If a command the harness is about to kill should be left alone, the
+    takeover needs to not engage for it.
+  - Or the stand-in harness should report a version inside the verified range,
+    so the capability check does not fall back to "blocked" and these shapes
+    test the path they were written for. This looks cheapest, and would leave
+    the auto_background path to be tested deliberately rather than by accident.
+
+* Impact
+
+  None outstanding on the re-armed assertions. All four that =4132383dea= made
+  real are now exercised and hold: the =live_anti_halting_record.rs= pair
+  through =records_a_takeover(fixture, shape)=, which each of the four passing
+  shape tests calls, and =background_proc_cli.rs:377= and =:390= once the stale
+  exit code above was corrected.
+
+  What remains is the one open question in
+  =live_anti_halting_record:2796=, which keeps
+  =test_a_relayed_sessions_ordinary_commands_are_unchanged= red.
+
+* Related
+
+  - =issues/2026-11-26-the-stand-in-agent-harness-spawns-bin-bash-so-three-of-the-four-takeover-shapes-cannot-run-on-nixos.org=
+  - =issues/2026-11-25-a-taken-over-commands-kept-tree-does-not-survive-the-relays-exit-on-gpu-server-001.org=
+    -- the liveness-probe fix whose re-armed assertions this blocks.

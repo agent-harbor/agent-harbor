@@ -33,6 +33,7 @@
 
 pub mod browser_usage;
 pub mod claude_login;
+pub mod claude_oauth;
 pub mod consent;
 pub mod enrollment;
 pub mod inference;
@@ -154,12 +155,16 @@ pub struct AppState {
     /// The browser usage-page fixtures (Account Limits Dashboard AL13;
     /// [`crate::browser_usage`]).
     browser_usage: Arc<Mutex<crate::browser_usage::BrowserUsageState>>,
+    /// The Claude Code full-login fixture (Cloud Sessions CLD-M1;
+    /// [`crate::claude_oauth`]).
+    claude_oauth: Arc<Mutex<crate::claude_oauth::ClaudeOauthState>>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         Self {
             consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
+            claude_oauth: Arc::new(Mutex::new(crate::claude_oauth::ClaudeOauthState::default())),
             vendor: crate::vendor::new_state(),
             browser_usage: Arc::new(Mutex::new(
                 crate::browser_usage::BrowserUsageState::default(),
@@ -189,6 +194,53 @@ impl AppState {
     /// process; the HTTP form is `POST /api/consent/script`).
     pub fn set_consent_script(&self, script: crate::consent::ConsentScript) {
         self.with_consent(|consent| consent.set_script(script));
+    }
+
+    pub(crate) fn with_claude_oauth<R>(
+        &self,
+        f: impl FnOnce(&mut crate::claude_oauth::ClaudeOauthState) -> R,
+    ) -> R {
+        f(&mut self.claude_oauth.lock().expect("claude oauth lock"))
+    }
+
+    /// Script the Claude Code full-login fixture (signed in or out, granted
+    /// scopes, token lifetimes). Issued codes and tokens stay valid.
+    pub fn set_claude_oauth_script(&self, script: crate::claude_oauth::ClaudeOauthScript) {
+        self.with_claude_oauth(|oauth| oauth.set_script(script));
+    }
+
+    /// Decide the full-login fixture's signed-in account at each authorize
+    /// request with `oracle` (`None`: the script's `signed_in` again). A test
+    /// links it to the email sign-in mock's sessions
+    /// ([`crate::claude_login::ClaudeLoginHandle::session_probe`]), because two
+    /// browsers cannot share a cookie jar.
+    pub fn set_claude_oauth_signed_in_when(
+        &self,
+        oracle: Option<crate::claude_oauth::SignedInOracle>,
+    ) {
+        self.with_claude_oauth(|oauth| oauth.set_signed_in_when(oracle));
+    }
+
+    /// Revoke every token family of the full-login fixture: the held refresh
+    /// token is refused from now on (`invalid_grant`).
+    pub fn revoke_claude_oauth_families(&self) {
+        self.with_claude_oauth(|oauth| oauth.revoke_families());
+    }
+
+    /// What the Claude Code full-login fixture served and issued (counts and
+    /// digests, never a token).
+    pub fn claude_oauth_report(&self) -> crate::claude_oauth::ClaudeOauthReport {
+        self.with_claude_oauth(|oauth| oauth.report_snapshot())
+    }
+
+    /// Issue a bearer of `account` with `scopes` and no refresh token, as a
+    /// `claude setup-token` grant has ([`crate::claude_oauth::SETUP_TOKEN_SCOPES`]).
+    pub fn issue_claude_bare_access_token(
+        &self,
+        account: crate::claude_oauth::ClaudeOauthAccount,
+        scopes: &str,
+    ) -> String {
+        self.with_claude_oauth(|oauth| oauth.issue_bare_access_token(account, scopes))
     }
 
     /// What the consent fixture served, approved, issued and probed.
@@ -479,6 +531,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(vendor::routes())
         // Browser usage pages (Account Limits Dashboard AL13).
         .merge(browser_usage::routes())
+        // Claude Code's full login: authorize, token, profile, sessions
+        // (Cloud Sessions CLD-M1).
+        .merge(claude_oauth::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             soft_probe::count_login_ceremonies,

@@ -177,8 +177,10 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         id: id.clone(),
         org_id: None,
         project_id: None,
+        // The prompt's first line, as its server's frames name it: what a
+        // front-end shows the session as until it opens the server's own view.
         task: TaskInfo {
-            prompt: String::new(),
+            prompt: entry.title.clone().unwrap_or_default(),
             attachments: HashMap::new(),
             labels,
         },
@@ -201,7 +203,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         },
         vcs: VcsInfo {
             repo_url: entry.repo.clone(),
-            branch: None,
+            branch: entry.branch.clone(),
             commit: None,
         },
         sandbox: None,
@@ -223,12 +225,13 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         activity: Default::default(),
         priority: Default::default(),
         origin_front_end: entry.origin_front_end.clone(),
-        // The lifecycle index carries no launch label. Nothing is withheld in
-        // the `withheld` sense either: the index lacks the prompt and the
-        // working directory, and the server's own view supplies them.
-        description: None,
-        handle: None,
-        withheld: Vec::new(),
+        // As its server's frames and list carry them (FES-AREQ9), with what
+        // its machine withholds, so a reader tells "withheld" from "not
+        // known"; the full prompt and working directory come with the
+        // server's own view.
+        description: entry.description.clone(),
+        handle: entry.handle.clone(),
+        withheld: entry.withheld.clone(),
         manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
@@ -402,7 +405,7 @@ fn follow_change(
             if entry.server != server || entry.session_id != session_id {
                 return Followed::Unchanged;
             }
-            entry
+            *entry
         }
         FleetSessionChange::Removed {
             server: removed_server,
@@ -789,6 +792,11 @@ mod tests {
             ended_at: None,
             origin_front_end: Default::default(),
             host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
         }
     }
 
@@ -886,7 +894,7 @@ mod tests {
         let other = entry("hub", "other", SessionStatus::Completed);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(other),
+                FleetSessionChange::Upserted(Box::new(other)),
                 "hub",
                 "s1",
                 &running,
@@ -897,7 +905,7 @@ mod tests {
         let same = entry("hub", "s1", SessionStatus::Running);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(same),
+                FleetSessionChange::Upserted(Box::new(same)),
                 "hub",
                 "s1",
                 &running,
@@ -913,7 +921,7 @@ mod tests {
         placed.executor = Some("exec-a".to_string());
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(placed),
+                FleetSessionChange::Upserted(Box::new(placed)),
                 "hub",
                 "s1",
                 &running,
@@ -925,7 +933,7 @@ mod tests {
         let done = entry("hub", "s1", SessionStatus::Completed);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(done.clone()),
+                FleetSessionChange::Upserted(Box::new(done.clone())),
                 "hub",
                 "s1",
                 &running,
@@ -936,7 +944,7 @@ mod tests {
         let elsewhere = entry("other-name", "s1", SessionStatus::Completed);
         assert_eq!(
             follow_change(
-                FleetSessionChange::Upserted(elsewhere),
+                FleetSessionChange::Upserted(Box::new(elsewhere)),
                 "hub",
                 "s1",
                 &running,

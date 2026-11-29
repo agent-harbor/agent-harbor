@@ -1700,6 +1700,15 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
+Server and credential (FM23 step 4a, approved 2026-11-28 by operator, relayed by fm-mgr): unless the
+launch carries a parent endpoint for a message to its parent, the request is a
+`POST /api/v1/sessions/<AH_SESSION_ID>/messages` (the sender's own session; the recipient is in the
+body and the server resolves it, so no lookup precedes it) to `AH_API_BASE_URL`, else to
+`AH_REMOTE_SERVER`, with the credential the other REST commands present (`AH_API_KEY`, `AH_JWT`,
+`AH_BEARER`, …); with neither server set the command fails. A Manager session's environment
+carries `AH_API_BASE_URL` and `AH_JWT`, and its token may post this route to any session of its
+tenant with no consent check ([REST-Service/API.md](../REST-Service/API.md), the Manager allowlist).
+
 #### ah agent command fork
 
 ```text

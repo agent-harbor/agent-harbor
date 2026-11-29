@@ -993,6 +993,15 @@ pub enum InjectionError {
         /// Names the agent, the account and the fix.
         message: String,
     },
+    /// The provider refused this host as an untrusted device of a held
+    /// login's account. Not an expired login: a new login does not repair it.
+    #[error("{message}")]
+    HeldTrustedDeviceRequired {
+        /// The account name.
+        account: String,
+        /// Names the agent, the account and the refusal.
+        message: String,
+    },
     /// A held login cannot be refreshed now; retry later.
     #[error("{message}")]
     HeldRefreshUnavailable {
@@ -1124,6 +1133,9 @@ impl InjectionError {
         match failure {
             HeldFailure::NeedsLogin { .. } => Self::HeldNeedsLogin { account, message },
             HeldFailure::ReuseDetected => Self::HeldReuseDetected { account, message },
+            HeldFailure::TrustedDeviceRequired { .. } => {
+                Self::HeldTrustedDeviceRequired { account, message }
+            }
             HeldFailure::RefreshUnavailable { retry_after, .. } => Self::HeldRefreshUnavailable {
                 account,
                 // Rounded up: an agent that retries at once is refused again.
@@ -1203,6 +1215,7 @@ impl InjectionError {
             _ if self.is_final_policy_refusal() => 403,
             Self::HeldNeedsLogin { .. }
             | Self::HeldReuseDetected { .. }
+            | Self::HeldTrustedDeviceRequired { .. }
             | Self::GoogleNeedsLogin { .. }
             | Self::CursorKeyRejected { .. }
             | Self::CursorLoginExpired { .. }
@@ -1306,6 +1319,7 @@ impl InjectionError {
         match self {
             Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
             Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
+            Self::HeldTrustedDeviceRequired { .. } => ah_credentials::held::TRUSTED_DEVICE_REQUIRED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
             Self::GoogleRefreshUnavailable { .. } => {
@@ -1579,6 +1593,13 @@ pub trait UpstreamCredentialSource: Send + Sync {
     /// whatever its status: the agents and accounts the metrics export at 0
     /// before their first event (OBS-AREQ17). The default knows none.
     fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    /// The plan of every account this source serves, as this host records
+    /// it: the `plan` label of `account_tokens_total` (milestone M6c). The
+    /// default knows none, so every account is `unmapped`.
+    fn served_plan_tiers(&self) -> BoxFuture<'_, Vec<super::usage_metrics::AccountPlanTier>> {
         Box::pin(async { Vec::new() })
     }
 
@@ -2976,6 +2997,58 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
                 .into_iter()
                 .map(|account| (account.agent, account.name))
                 .collect()
+        })
+    }
+
+    /// Each registry account's limit provider (from its registry metadata,
+    /// as the account-limits import names it) and its recorded plan tier
+    /// (`ah_credentials::account_limits::account_plan_tier`: the telemetry's,
+    /// else the stored credential's), read now. An account whose credential
+    /// file could not be read is left out, and so keeps the plan it was last
+    /// resolved to ([`super::usage_metrics::UsageCounters::set_plans`]): a
+    /// passing I/O error must not relabel its counter as `unmapped`, which
+    /// would start four series and drop the fit's increment over the change.
+    /// A registry or configuration that cannot be read leaves every account
+    /// out, for the same reason.
+    fn served_plan_tiers(&self) -> BoxFuture<'_, Vec<super::usage_metrics::AccountPlanTier>> {
+        Box::pin(async move {
+            let Ok(config) = self.load_config() else {
+                return Vec::new();
+            };
+            let registry = AccountRegistry::new(config.clone());
+            if registry.load().await.is_err() {
+                return Vec::new();
+            }
+            let mut plans = Vec::new();
+            for account in registry.all_accounts().await {
+                let plan_tier = match ah_credentials::account_limits::account_plan_tier(
+                    &config, &account,
+                )
+                .await
+                {
+                    Ok(plan_tier) => plan_tier,
+                    Err(error) => {
+                        tracing::debug!(
+                            account = %account.name,
+                            %error,
+                            "the account's credential could not be read; its token \
+                             counter keeps the plan it had"
+                        );
+                        continue;
+                    }
+                };
+                let limit_provider = ah_account_limits::limit_provider_for(
+                    account.agent,
+                    ah_credentials::account_limits::registry_shape(&account),
+                );
+                plans.push(super::usage_metrics::AccountPlanTier {
+                    agent: account.agent,
+                    limit_provider: limit_provider.as_str().to_string(),
+                    plan_tier,
+                    account: account.name,
+                });
+            }
+            plans
         })
     }
 
@@ -4963,11 +5036,9 @@ impl UpstreamRequestHooks for ConnectionInjection {
         }
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
-        if sink.is_none() && holder.is_none() {
-            return;
-        }
         let record = self.session.record();
-        let account = self.attempt_credential(detour).account_name().to_string();
+        let attempt = self.attempt_identity(detour);
+        let account = attempt.account.clone();
         let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
         let event = ah_llm_usage::usage_event(
             &ah_llm_usage::CapturedUsage {
@@ -4992,6 +5063,22 @@ impl UpstreamRequestHooks for ConnectionInjection {
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );
+        // M6c: the request's tokens per account, counted here, where its one
+        // usage record is made, never where the record is posted (a re-post
+        // is the same request); a proxy-made answer served no tokens. The
+        // record is read as the plan-cost oracle reads it, so both count the
+        // same tokens.
+        if !capture.local_answer {
+            let served = ah_llm_usage::usage_record(&event);
+            self.accounts.usage_metrics.record_served(
+                &attempt.agent,
+                &account,
+                served.usage.as_ref(),
+            );
+        }
+        if sink.is_none() && holder.is_none() {
+            return;
+        }
         // LRC-AREQ4: a `main` request that completed with usage is the one a
         // context breakdown describes; its body stays in this process's memory.
         if let Some(holder) = holder {
@@ -6067,6 +6154,13 @@ mod tests {
                 502,
             ),
             (
+                InjectionError::HeldTrustedDeviceRequired {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
                 InjectionError::HeldReuseDetected {
                     account: account(),
                     message: message(),
@@ -6544,5 +6638,33 @@ mod tests {
             assert_eq!(session.binding().account.as_deref(), Some("account-a"));
             assert!(accounts.coordinator.counts().switches.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod trusted_device_tests {
+    use super::*;
+
+    /// CLD-M1 (operator decision 2026-11-26): a held login refused as an
+    /// untrusted device is refused with its own code, not as a needs-login.
+    #[test]
+    fn a_trusted_device_refusal_has_its_own_code() {
+        let account = Account::new("work".to_string(), AgentSoftware::Claude);
+        let error = InjectionError::held(
+            &account,
+            &HeldFailure::TrustedDeviceRequired {
+                refusal: "untrusted_device".into(),
+            },
+        );
+        assert!(matches!(
+            error,
+            InjectionError::HeldTrustedDeviceRequired { .. }
+        ));
+        assert_eq!(error.code(), ah_credentials::held::TRUSTED_DEVICE_REQUIRED);
+        assert_ne!(error.code(), ah_credentials::held::NEEDS_LOGIN);
+        assert!(
+            error.to_string().contains("not an expired login"),
+            "{error}"
+        );
     }
 }

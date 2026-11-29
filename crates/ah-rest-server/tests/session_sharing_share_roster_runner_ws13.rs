@@ -728,6 +728,7 @@ impl<'a> ShareRosterRunner<'a> {
             State(self.state.clone()),
             Path(self.session_id.clone()),
             Query(query),
+            axum::extract::RawQuery(None),
         )
         .await
         .expect("events history");

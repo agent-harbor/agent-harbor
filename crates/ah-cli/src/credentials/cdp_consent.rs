@@ -152,6 +152,24 @@ pub(crate) fn browser_executable(requested: Option<&str>) -> Result<PathBuf> {
     })
 }
 
+/// The launch of `executable` on `profile` with `settings`' window mode and
+/// the extra flags of [`BROWSER_ARGS_ENV`].
+pub(crate) fn browser_launch(
+    settings: &CdpMintSettings,
+    executable: PathBuf,
+    profile: &OpenProfile,
+) -> Result<BrowserLaunch> {
+    let mut launch = BrowserLaunch::new(executable, profile.user_data_dir.clone());
+    launch.headless = settings.headless;
+    launch.extra_args = match std::env::var(BROWSER_ARGS_ENV) {
+        Ok(value) => shell_words::split(&value).with_context(|| {
+            format!("{BROWSER_ARGS_ENV} is not a valid shell-quoted argument list")
+        })?,
+        Err(_) => Vec::new(),
+    };
+    Ok(launch)
+}
+
 pub(crate) fn parse_http_url(label: &str, value: &str) -> Result<Url> {
     let url = Url::parse(value).with_context(|| format!("{label} is not a valid URL"))?;
     if !matches!(url.scheme(), "http" | "https") {
@@ -194,15 +212,7 @@ pub async fn mint_in_profile(
     )?;
     let executable = browser_executable(settings.browser_bin.as_deref())?;
     let profile = open_profile(source)?;
-
-    let mut launch = BrowserLaunch::new(executable, profile.user_data_dir.clone());
-    launch.headless = settings.headless;
-    launch.extra_args = match std::env::var(BROWSER_ARGS_ENV) {
-        Ok(value) => shell_words::split(&value).with_context(|| {
-            format!("{BROWSER_ARGS_ENV} is not a valid shell-quoted argument list")
-        })?,
-        Err(_) => Vec::new(),
-    };
+    let launch = browser_launch(settings, executable, &profile)?;
 
     let mut request = ConsentRequest::new(consent_url);
     if let Some(secs) = settings.page_timeout {

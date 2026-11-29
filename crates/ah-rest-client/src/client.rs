@@ -2365,7 +2365,43 @@ impl RestClient {
     pub async fn get_account_limits(
         &self,
     ) -> RestClientResult<ah_rest_api_contract::AccountLimitsList> {
-        self.get("/api/v1/account-limits").await
+        self.get_account_limits_with_retry_after()
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`Self::get_account_limits`], keeping the hub's `Retry-After` of a
+    /// refusal, which a periodic poll honours ([`crate::herd::PollPacer`]).
+    pub async fn get_account_limits_with_retry_after(
+        &self,
+    ) -> Result<ah_rest_api_contract::AccountLimitsList, crate::herd::HubError> {
+        let unhinted = |error: RestClientError| crate::herd::HubError {
+            error,
+            retry_after: None,
+        };
+        let url = self
+            .base_url
+            .join("/api/v1/account-limits")
+            .map_err(|error| unhinted(error.into()))?;
+        let response =
+            self.send_authenticated(self.http_client.get(url)).await.map_err(unhinted)?;
+        let retry_after = if response.status().is_success() {
+            None
+        } else {
+            crate::herd::retry_after_header(response.headers())
+        };
+        self.handle_response(response)
+            .await
+            .map_err(|error| crate::herd::HubError { error, retry_after })
+    }
+
+    /// The plan-worth listing (`GET /api/v1/account-limits/plan-worth`,
+    /// `specs/Account-Limits-Dashboard.md` AL-AREQ12): each priced plan
+    /// series of the server's accounts with its estimate of `K`. The session
+    /// viewer prices a subscription request's real cost with it
+    /// (`specs/Credentials-Management.md` § Plan cost).
+    pub async fn get_plan_worth(&self) -> RestClientResult<ah_rest_api_contract::PlanWorthList> {
+        self.get("/api/v1/account-limits/plan-worth").await
     }
 
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
@@ -2391,6 +2427,22 @@ impl RestClient {
     pub async fn put_session_viewing(&self, session_id: &str) -> RestClientResult<()> {
         let url = format!("/api/v1/sessions/{}/viewing", session_id);
         self.request(Method::PUT, &url, None::<&()>).await
+    }
+
+    /// Report this client's attention (UI-Broker § Client Attention Reports).
+    pub async fn put_client_attention(
+        &self,
+        client_id: &str,
+        report: &ah_rest_api_contract::client_attention::ClientAttentionReport,
+    ) -> RestClientResult<ah_rest_api_contract::client_attention::ClientAttentionLease> {
+        let url = format!("/api/v1/ui/clients/{client_id}");
+        self.request(Method::PUT, &url, Some(report)).await
+    }
+
+    /// Withdraw this client's attention report.
+    pub async fn delete_client_attention(&self, client_id: &str) -> RestClientResult<()> {
+        let url = format!("/api/v1/ui/clients/{client_id}");
+        self.request(Method::DELETE, &url, None::<&()>).await
     }
 
     /// Stop a session
@@ -2913,6 +2965,23 @@ impl RestClient {
         after: Option<usize>,
     ) -> RestClientResult<SessionEventStream> {
         SessionEventStream::connect_after(self, session_id, after).await
+    }
+
+    /// `GET /api/v1/sessions/{id}/events?from=<id>&kinds=<kinds>`: the
+    /// session's events after the one with SSE id `from`, only the `kinds`
+    /// named, each with its id ([`SessionEventStream::connect_resuming`]; a
+    /// hub that predates the cursor or the filter ignores them).
+    pub async fn stream_session_events_resuming(
+        &self,
+        session_id: &str,
+        from: Option<&str>,
+        kinds: &[&str],
+    ) -> RestClientResult<crate::sse::IdentifiedSessionEventStream> {
+        Ok(
+            SessionEventStream::connect_resuming(self, session_id, from, kinds)
+                .await?
+                .identified(),
+        )
     }
 
     /// Append a batch of length-prefixed AHR record frames to the
