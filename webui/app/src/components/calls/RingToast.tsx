@@ -1,0 +1,271 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The ring toast (specs/WebUI-PRD.md WCALL-AREQ1): every page of every open
+ * tab shows each ringing call as a toast, top-right below the top bar
+ * (POP-27, specs/Design-System/WebUI/modals-and-popups.md § 2.6), above the
+ * other toasts and never over the top bar. It does not auto-dismiss: it
+ * leaves when the ring ends, after its notice ("Answered on …", "Missed
+ * call").
+ *
+ * - Each ring is an `alertdialog`, labelled by its title and described by
+ *   its reason or situation, and announced once through an assertive live
+ *   region (https://www.w3.org/TR/wai-aria-1.2/#alertdialog).
+ * - Focus: a new ring moves the focus to Answer (Accept) only when no text
+ *   field has it, so the ring never takes keystrokes.
+ * - `⌥⇧A` answers and `⌥⇧D` declines (Alt on Linux and Windows), matched by
+ *   `KeyboardEvent.code` and acting only while a ring shows; otherwise the
+ *   keys reach the page (on macOS, Option+Shift types "Å" and "Î").
+ * - The tab title alternates with "Call: <title>" each second while it rings;
+ *   with motion off (`ui.motion`), it reads "Call: <title>" for the whole
+ *   ring, since a title that changes every second is a flashing effect.
+ *
+ * The toast draws no entrance animation, so `ui.motion` is honoured
+ * trivially.
+ */
+
+import { For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+
+import { motionEnabled } from '@agent-harbor/webui-shared/lib/motion';
+
+import type { LaterChoice, RingsVM, ShownRing } from '~/lib/voice/calls/rings';
+import { stillRinging } from '~/lib/voice/calls/rings';
+import { IncomingCall } from './IncomingCall';
+
+export const LATER_CHOICES: { choice: LaterChoice; label: string }[] = [
+  { choice: '15m', label: 'In 15 minutes' },
+  { choice: '1h', label: 'In 1 hour' },
+  { choice: 'tomorrow_morning', label: 'Tomorrow morning' },
+];
+
+export interface RingToastProps {
+  vm: RingsVM;
+  /** macOS shows ⌥⇧, others Alt+Shift. */
+  platform?: 'mac' | 'other' | undefined;
+  /** Where this browser explains allowing the microphone. */
+  microphoneHelpUrl?: string | undefined;
+  /** The document whose title alternates; tests pass their own. */
+  document?: Document | undefined;
+}
+
+/** A field that takes typing: the ring never takes the focus from one. */
+export function isTextField(element: Element | null): boolean {
+  if (!element) return false;
+  if (element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) return true;
+  if (element instanceof HTMLInputElement) {
+    return ![
+      'button',
+      'checkbox',
+      'radio',
+      'submit',
+      'reset',
+      'range',
+      'color',
+      'file',
+      'image',
+    ].includes(element.type);
+  }
+  // jsdom does not implement isContentEditable: only `true` counts.
+  return element instanceof HTMLElement && element.isContentEditable === true;
+}
+
+/** The ring shortcut a key event is, or none. */
+export function ringShortcut(
+  event: Pick<KeyboardEvent, 'altKey' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'code'>,
+): 'answer' | 'decline' | undefined {
+  if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return undefined;
+  if (event.code === 'KeyA') return 'answer';
+  if (event.code === 'KeyD') return 'decline';
+  return undefined;
+}
+
+function PhoneIcon() {
+  return (
+    <svg
+      class="size-4 flex-none"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      aria-hidden="true"
+    >
+      <path d="M5.6 2.5 4 2.5c-.8 0-1.5.7-1.4 1.5.5 5 4.4 8.9 9.4 9.4.8.1 1.5-.6 1.5-1.4v-1.6l-2.6-1-1.3 1.3a7 7 0 0 1-3.3-3.3L7.6 6 6.6 3.4z" />
+    </svg>
+  );
+}
+
+export function RingToast(props: RingToastProps) {
+  const doc = () => props.document ?? document;
+  const keys = () =>
+    props.platform === 'mac'
+      ? { answer: '⌥⇧A', decline: '⌥⇧D' }
+      : { answer: 'Alt+Shift+A', decline: 'Alt+Shift+D' };
+  const ringingItems = () => props.vm.shown().filter(stillRinging);
+  const answerButtons = new Map<string, HTMLElement>();
+  const announced = new Set<string>();
+  const [announcement, setAnnouncement] = createSignal('');
+
+  // A new ring is announced once, and takes the focus only from no text field.
+  createEffect(() => {
+    for (const item of props.vm.shown()) {
+      const id = item.ring.ringId;
+      if (announced.has(id)) continue;
+      announced.add(id);
+      setAnnouncement(
+        `${item.ring.kind === 'urgent_call' ? 'Urgent call' : 'Call request'}: ${item.ring.title}`,
+      );
+      queueMicrotask(() => {
+        if (!isTextField(doc().activeElement)) {
+          answerButtons
+            .get(id)
+            ?.querySelector<HTMLButtonElement>('button:not([disabled])')
+            ?.focus();
+        }
+      });
+    }
+  });
+
+  // The shortcuts act only while a ring shows; otherwise the keys reach the page.
+  onMount(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const shortcut = ringShortcut(event);
+      const first = ringingItems()[0];
+      if (!shortcut || !first) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (shortcut === 'answer') void props.vm.answer(first.ring.ringId);
+      else void props.vm.decline(first.ring.ringId);
+    };
+    doc().defaultView?.addEventListener('keydown', onKey, { capture: true });
+    onCleanup(() => doc().defaultView?.removeEventListener('keydown', onKey, { capture: true }));
+  });
+
+  // The tab title (WCALL-AREQ1, and ux-home's motion rule).
+  createEffect(() => {
+    const first = ringingItems()[0];
+    if (!first) return;
+    const original = doc().title;
+    const ringTitle = `Call: ${first.ring.title}`;
+    if (!motionEnabled()) {
+      doc().title = ringTitle;
+      onCleanup(() => {
+        doc().title = original;
+      });
+      return;
+    }
+    let showRing = true;
+    doc().title = ringTitle;
+    const timer = setInterval(() => {
+      showRing = !showRing;
+      doc().title = showRing ? ringTitle : original;
+    }, 1000);
+    onCleanup(() => {
+      clearInterval(timer);
+      doc().title = original;
+    });
+  });
+
+  return (
+    <>
+      <div class="sr-only" aria-live="assertive" data-testid="call-ring-announcement">
+        {announcement()}
+      </div>
+      <Show when={props.vm.shown().length > 0}>
+        <div
+          class="pointer-events-none fixed right-4 z-50 flex w-[360px] max-w-[calc(100vw-2rem)] flex-col gap-2"
+          style={{ top: 'calc(max(var(--window-titlebar-height, 0px), 2.75rem) + 0.5rem)' }}
+          data-testid="call-ring-toasts"
+        >
+          {/* Keyed by ring id: the ViewModel replaces a ring's object on every
+              change, and a toast must keep its DOM (and its focus) across them. */}
+          <For each={props.vm.shown().map(shown => shown.ring.ringId)}>
+            {id => {
+              const item = () => currentItem(props.vm, id);
+              const urgent = () => item()?.ring.kind === 'urgent_call';
+              return (
+                <Show when={item()}>
+                  {current => (
+                    <section
+                      ref={element => answerButtons.set(id, element)}
+                      role="alertdialog"
+                      aria-labelledby={`call-ring-${id}-title`}
+                      aria-describedby={`call-ring-${id}-description`}
+                      class={`pointer-events-auto flex gap-3 rounded-lg border bg-surface-popup p-3 shadow-lg ${urgent() ? 'border-status-error' : 'border-bdr-popup'}`}
+                      data-testid="call-ring-toast"
+                      data-ring-id={id}
+                    >
+                      <span class={urgent() ? 'text-status-error' : 'text-primary'}>
+                        <PhoneIcon />
+                      </span>
+                      <div class="min-w-0 flex-1">
+                        <IncomingCall
+                          kind={urgent() ? 'urgent' : 'call_request'}
+                          ring={{
+                            call_id: id,
+                            title: current().ring.title,
+                            situation: current().ring.situation,
+                            why_now: current().ring.whyNow,
+                            talker: '',
+                          }}
+                          whoAsks={current().ring.whoAsks}
+                          reason={
+                            current().ring.reason ? reasonText(current().ring.reason!) : undefined
+                          }
+                          firstQuestion={current().ring.firstQuestion}
+                          notice={current().notice}
+                          busy={current().busy}
+                          answerDisabledReason={
+                            props.vm.secureContext ? undefined : 'Calls need HTTPS on this address.'
+                          }
+                          shortcuts={keys()}
+                          microphoneHelpUrl={props.microphoneHelpUrl}
+                          laterChoices={LATER_CHOICES}
+                          onLaterChoice={choice => void props.vm.later(id, choice)}
+                          answer={() => void props.vm.answer(id)}
+                          decline={() => void props.vm.decline(id)}
+                          later={() => void props.vm.later(id, '15m')}
+                          textMe={() => void props.vm.textMe(id)}
+                          titleId={`call-ring-${id}-title`}
+                          descriptionId={`call-ring-${id}-description`}
+                        />
+                      </div>
+                    </section>
+                  )}
+                </Show>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** The shown ring with this id now (the `For` item is the one it started with). */
+function currentItem(vm: RingsVM, ringId: string): ShownRing | undefined {
+  return vm.shown().find(item => item.ring.ringId === ringId);
+}
+
+/** An urgent call's reason from the closed list, in plain words
+ * (specs/Voice-Channel.md § What counts as urgent). */
+export function reasonText(reason: string): string {
+  switch (reason) {
+    case 'irreversible_soon':
+      return 'Something irreversible is about to happen.';
+    case 'security_or_secret':
+      return 'A security problem or a leaked secret.';
+    case 'production_impact':
+      return 'A live service or a release is failing.';
+    case 'spend_running':
+      return 'Money is being spent while work is blocked.';
+    case 'fleet_blocked':
+      return 'Several sessions are blocked on one decision.';
+    case 'deadline_at_risk':
+      return 'A deadline you set is at risk.';
+    case 'asked_to_be_called':
+      return 'You asked to be called about this.';
+    default:
+      return reason;
+  }
+}
