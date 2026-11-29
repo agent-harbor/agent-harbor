@@ -1,0 +1,84 @@
+#+TITLE: The fleet daemon on the system pin grows to 14 GB in 5 hours (high-mem-server), and home-pc's guarded daemon crosses its soft memory limit every 8 to 10 minutes with a flat footprint
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix is a pin: 25.3 and its infra PR, see Finding 1)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e (origin/agents); daemons measured: system-pin fleet-server i5bjkixm (high-mem-server, bare-001..004), agent-harbor-cli 0.6.17 (xps-nixos, home-pc before 11:37 EET), a guarded build on home-pc since 09:37Z
+  :area: crates/ah-memory-guard, crates/ah-rest-server/src/cache_warmth.rs, specs/Process-Memory-Bounds.md, infra pin of the system fleet-server
+  :kind: defect (Finding 1), design (Finding 2)
+  :severity: high (Finding 1), medium (Finding 2)
+  :source: read-only measurements by the ah-idle-cpu manager on 2026-11-29 15:30 EET, requested by agent-upgrades after a promotions report of a 15.7 GB daemon on home-pc
+  :END:
+
+* Observed
+
+  Nothing was restarted or signalled; every number is =ps=, =/proc/<pid>/status= or
+  =daemon.log= at 2026-11-29 15:30 EET.
+
+  | host             | daemon build                                    | uptime | RSS     | peak (VmHWM) | memory guard in daemon.log        |
+  |------------------+-------------------------------------------------+--------+---------+--------------+-----------------------------------|
+  | home-pc (old)    | pid 3896779, nix-profile 0.6.17                 | 3d21h  | 15.7 GB | not read     | none (the process was gone by 15:25) |
+  | home-pc (now)    | pid 614315, guarded build                       | 3.8 h  | 3.9 GB  | 4.8 GB       | started 09:37:15Z, cap 5 GiB, soft 4 GiB |
+  | high-mem-server  | system-pin fleet-server (i5bjkixm)              | 5.1 h  | 14.0 GB | 15.8 GB      | none                              |
+  | xps-nixos        | agent-harbor-cli 0.6.17 (855k6na6), =server start= | 3.3 d  | 3.6 GB  | 5.2 GB       | none                              |
+  | bare-004         | system-pin fleet-server                         | 5.2 h  | 1.9 GB  | not read     | not read                          |
+  | bare-001         | system-pin fleet-server                         | 6 min  | 0.9 GB  | not read     | not read                          |
+  | bare-002         | system-pin fleet-server                         | 6 min  | 3.6 GB  | not read     | not read                          |
+  | bare-003         | system-pin fleet-server                         | 5 min  | 2.7 GB  | not read     | not read                          |
+
+  *Finding 1: the system-pin fleet-server leaks about 2.7 GB per hour.*
+  high-mem-server's daemon reached 14.0 GB (peak 15.8 GB) in 5.1 hours: 14.0 GB
+  less a start-up baseline of 2.6 to 3.6 GB (bare-002 and bare-003 right after a
+  start), over 5.1 hours, is about 2.2 to 2.7 GB per hour. Its log has no
+  "memory guard started" line, so nothing caps it. The same build (i5bjkixm)
+  runs the daemon on bare-001 to bare-004; bare-004's is at 1.9 GB after
+  5.2 hours only because that host runs few sessions. The build lacks the
+  three fixes of the leak found on bare-001 earlier in this campaign:
+  =bc62c9d533= (the cache_warmth single-flight, the root cause), MEM5
+  (=9d81e39cf4b=, the in-process guard on the daemon) and MEM6
+  (=b392d95da0e=, the footprint measure and the unit limit). The 15.7 GB
+  home-pc daemon was the same family: an old build with no guard. A restart
+  frees the memory and the growth starts again.
+
+  *Finding 2 (separate): the soft limit on home-pc sits below the daemon's
+  working set.* The guarded daemon on home-pc (cap 5368709100 bytes, soft
+  4294967280) crossed its soft limit 22 times in 6 hours (09:42Z to 13:21Z
+  alone: every 8 to 10 minutes) and logged "the process crossed its soft
+  memory limit; shedding caches" with a footprint of 4.31 to 4.53 GB each
+  time. The footprint stays at about 4.4 GB over 3 hours: it does not grow
+  and shedding does not bring it below the soft limit. So the daemon is not
+  leaking there; its baseline is above the soft limit and 0.2 GB under the
+  cap (peak 4.8 GB of 5 GiB), and the guard's shed-and-warn cycle runs for
+  nothing. One unmeasured candidate for the baseline: =lifecycle_sync= on
+  that host logged "resuming the session-list resync where it stopped
+  server=macbook-2012 read=18110 sessions=18092".
+
+* Expected
+
+  1. No daemon on a fleet host runs without the guard, and none grows without
+     bound (=PMB-AREQ1= to =PMB-AREQ4= in =specs/Process-Memory-Bounds.md=).
+  2. The soft limit is above the daemon's steady working set on the busiest
+     host, so the shed-and-warn cycle fires on growth only; the cap leaves
+     room for that working set plus the growth limit.
+
+* Fix
+
+  1. *Finding 1:* the pin that carries =bc62c9d533= + MEM5 + MEM6 to the
+     system-pin hosts (high-mem-server's fleet-server, bare-001 to bare-004):
+     pin 25.3 and its infra PR. Pin 25.2's infra PR (#2510) reaches
+     bare-001's system-pin daemon with the earlier leak fixes; per
+     agent-upgrades, MEM8 (=d76f6f4a908=) is in 25.3 only. Until that pin is
+     deployed, high-mem-server's daemon regrows to the same size within a few
+     hours of any restart.
+  2. *Finding 2:* measure the daemon's heap on home-pc (what the 4.4 GB is;
+     start with the session-list resync of macbook-2012's 18,000 sessions),
+     then either shrink the baseline or raise the soft limit to the measured
+     working set plus headroom. Not decided here.
+
+* Observation (how to check it is fixed)
+
+  =ps -o rss,etimes= of each fleet host's daemon after 6 hours under the usual
+  load stays under the cap, every daemon's log has a "memory guard started"
+  line, and the home-pc daemon logs no "crossed its soft memory limit" while
+  its footprint is flat.
