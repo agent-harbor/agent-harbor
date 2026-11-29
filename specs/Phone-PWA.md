@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Phone PWA
 
-<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation -->
+<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation beforeinstallprompt appinstalled -->
 
 > **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
 
@@ -87,6 +87,23 @@ Served at `/manifest.webmanifest` (`application/manifest+json`) and linked from 
 - `shortcuts`: "New voice note" → `/notes/new?source=shortcut`, and "Inbox" → `/inbox`.
 
 Reference: [W3C, Web Application Manifest](https://www.w3.org/TR/appmanifest/).
+
+## Installing
+
+The WebUI offers the install in a small banner at the bottom of the app's pages, on a phone's
+browser only: a touch screen (`pointer: coarse`), not already the installed app
+(`display-mode: standalone`, or `navigator.standalone` on iOS), and not the desktop app.
+
+- **Android (Chrome):** the banner appears once Chrome fires `beforeinstallprompt`, which it does
+  only when the app is installable. Its **Install** button shows Chrome's own prompt; the banner
+  goes away when the app is installed (`appinstalled`) or the prompt is answered.
+- **iOS / iPadOS:** Safari has no prompt, so the banner is the guide: "Tap Share, then Add to Home
+  Screen."
+- **Not now** hides the banner on that browser (its local storage) until the site's data is
+  cleared. Installing from the browser's menu stays possible.
+
+References: [web.dev, How to provide your own in-app install experience](https://web.dev/articles/customize-install);
+[MDN, `display-mode`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/display-mode).
 
 ## The Service Worker
 

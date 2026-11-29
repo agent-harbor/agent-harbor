@@ -19,6 +19,7 @@ import 'solid-devtools';
 import { render } from 'solid-js/web';
 import { StartClient } from '@solidjs/start/client';
 
+import { appInstallOffer } from './lib/pwa/install-offer';
 import { registerServiceWorker } from './lib/pwa/register-service-worker';
 import { applyWindowControls } from './lib/window-controls';
 
@@ -26,6 +27,10 @@ import { applyWindowControls } from './lib/window-controls';
 // controls overlay a corner of the window), before the first render, so the
 // top bars never lay out under them.
 applyWindowControls();
+
+// Listen for Chrome's install prompt from the start: it can fire before the
+// shell that shows the install banner mounts (specs/Phone-PWA.md § Installing).
+appInstallOffer();
 
 // Initialize _$HY to prevent hydration errors
 // This tells SolidJS that we're in CSR mode with no hydration data

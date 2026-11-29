@@ -18,11 +18,28 @@
  *   offline.
  * - `phn_m1_permissions_policy`: the hub's own pages may use the microphone,
  *   and a frame from another origin may not.
+ * - `phn_m1_install_offer`: on the signed-in app (a workstation's WebUI), the
+ *   iPhone is shown the Share → Add to Home Screen guide, and the Pixel the
+ *   Install button once Chrome says the app is installable; "Not now" hides
+ *   the banner across reloads (specs/Phone-PWA.md § Installing).
+ *
+ * One stand-in, in `phn_m1_install_offer` only: headless Chromium never fires
+ * `beforeinstallprompt` (it has no install UI), so the test dispatches one
+ * whose `prompt()` records the call. That event's shape is Chrome's
+ * (https://web.dev/articles/customize-install); that a real Chrome on a
+ * phone fires it for this app is the real-device run's (PHN-M6).
  */
 
 import { expect, test, type Page } from '@playwright/test';
 
-import { type Hub, TestLog, removeRoot, startHub, tempRoot } from '../shf-m14/fleet-harness';
+import {
+  type Hub,
+  TestLog,
+  removeRoot,
+  startHub,
+  startWorkstation,
+  tempRoot,
+} from '../shf-m14/fleet-harness';
 
 /** The width and height a PNG declares in its IHDR chunk (bytes 16–23). */
 function pngSize(bytes: Buffer): { width: number; height: number } {
@@ -190,4 +207,74 @@ test('phn_m1_permissions_policy', async ({ page, browserName }) => {
       expect(allowed).toEqual({ self: true, otherOrigin: false, camera: false });
     }
   });
+});
+
+test('phn_m1_install_offer', async ({ page, browserName }) => {
+  const log = new TestLog('phn_m1_install_offer', 'phone-pwa');
+  const root = tempRoot('phone-pwa-install');
+  let workstation: Awaited<ReturnType<typeof startWorkstation>> | undefined;
+  try {
+    workstation = await startWorkstation(root, undefined, log);
+    // Signed in, as `ah webui --open` opens it, then the app's home page.
+    await page.goto(await workstation.loginUrl());
+    await page.goto(`${workstation.restUrl}/`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 120_000,
+    });
+    const banner = page.getByTestId('install-app-banner');
+
+    if (browserName === 'webkit') {
+      // iOS has no prompt: the banner is the guide.
+      await expect(page.getByTestId('install-app-ios-guide')).toContainText(
+        'tap Share, then Add to Home Screen',
+      );
+    } else {
+      // Nothing until Chrome says the app is installable.
+      await expect(banner).toHaveCount(0);
+      await page.evaluate(() => {
+        const event = new Event('beforeinstallprompt', { cancelable: true });
+        Object.assign(event, {
+          prompt: async () => {
+            (window as any).__installPrompted = ((window as any).__installPrompted ?? 0) + 1;
+          },
+          userChoice: Promise.resolve({ outcome: 'dismissed', platform: 'web' }),
+        });
+        window.dispatchEvent(event);
+        (window as any).__installDefaultPrevented = event.defaultPrevented;
+      });
+      // The app kept the event instead of letting Chrome show its own bar.
+      expect(await page.evaluate(() => (window as any).__installDefaultPrevented)).toBe(true);
+      await page.getByTestId('install-app-install').click();
+      expect(await page.evaluate(() => (window as any).__installPrompted)).toBe(1);
+      // Chrome's event is used once: after the answer the banner goes.
+      await expect(banner).toHaveCount(0);
+      // A later page load where Chrome offers it again shows it again.
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+        timeout: 120_000,
+      });
+      await page.evaluate(() => {
+        const event = new Event('beforeinstallprompt', { cancelable: true });
+        Object.assign(event, {
+          prompt: async () => undefined,
+          userChoice: Promise.resolve({ outcome: 'dismissed', platform: 'web' }),
+        });
+        window.dispatchEvent(event);
+      });
+    }
+
+    // "Not now" hides it, and it stays hidden after a reload.
+    await expect(banner).toBeVisible();
+    log.record(`banner offer: ${await banner.getAttribute('data-offer')}`);
+    await page.getByTestId('install-app-not-now').click();
+    await expect(banner).toHaveCount(0);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toHaveAttribute('data-hydrated', 'true', {
+      timeout: 120_000,
+    });
+    await expect(banner).toHaveCount(0);
+  } finally {
+    await workstation?.proc.stop();
+    removeRoot(root);
+  }
 });
