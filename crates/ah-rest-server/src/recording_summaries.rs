@@ -1281,11 +1281,25 @@ impl RecordingSummaryMaintainer {
         let maintainer = Arc::clone(self);
         let work = ah_local_db::group_commit::group_work(move |conn| {
             Box::pin(async move {
-                let mut kept = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    kept.push(maintainer.write_row_in(conn, row).await);
-                }
+                // HHP-M6: the rows run on the committer's task, outside the
+                // caller's collection ([`crate::wait_state::collect_writes`]),
+                // so their wait rows are collected here and installed in the
+                // startup facts (or forgotten) once the group commit's outcome
+                // is known.
+                let (kept, written_waits) = crate::wait_state::collect_writes(async {
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for row in &rows {
+                        kept.push(maintainer.write_row_in(conn, row).await);
+                    }
+                    kept
+                })
+                .await;
                 let done: ah_local_db::group_commit::GroupWorkDone = Box::new(move |committed| {
+                    if committed.is_ok() {
+                        crate::wait_state::install_writes(&written_waits);
+                    } else {
+                        crate::wait_state::forget_writes(&written_waits);
+                    }
                     let _ = told.send((rows, committed, kept));
                 });
                 done
@@ -2963,6 +2977,162 @@ mod tests {
             (installed.needs_input, &installed.status, &installed.fold),
             (stored.needs_input, &stored.status, &stored.fold),
             "the row the fold stored"
+        );
+    }
+
+    /// Startup facts taken for `ids` on a fresh hub state (none has a wait
+    /// row yet), for the group-commit tests below.
+    async fn facts_for(ids: &[&str]) -> crate::state::AppState {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        crate::wait_state::take_startup_facts(
+            &state,
+            &ids,
+            crate::wait_state::STARTUP_FACTS_WINDOW,
+        )
+        .await;
+        for id in &ids {
+            assert!(
+                matches!(crate::wait_state::startup_wait(&state, id), Some(None)),
+                "no row at the seed: {id}"
+            );
+        }
+        state
+    }
+
+    /// HHP-M6 with HHP-M5's group commits, the restart storm's shape: the
+    /// folds of appending sessions ride the appends' group commit, written on
+    /// the committer's task, outside the fold writer's own collection. Each
+    /// still installs its wait row in the startup facts once that commit
+    /// succeeded, so every session's next card answers from them (no read).
+    /// Revert check: without the collection in the group work, each write
+    /// only drops its fact, and the facts no longer answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn folds_in_the_appends_group_commit_keep_the_startup_facts_current() {
+        let ids: Vec<String> = (0..20).map(|n| format!("sess-group-facts-{n}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let state = facts_for(&refs).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        maintainer.commit_with_appends(Arc::new(db.clone()));
+        let before = db.hwm_commit_breakdown();
+        for id in &ids {
+            record(&registry, id, 3);
+        }
+        maintainer.settle().await;
+        let after = db.hwm_commit_breakdown();
+        assert!(
+            after.works > before.works,
+            "premise: the folds rode group commits: {before:?} -> {after:?}"
+        );
+        let stored = ah_local_db::SessionWaitStateStore::get_many(db.pool(), &ids)
+            .await
+            .expect("read");
+        assert_eq!(stored.len(), ids.len(), "every row stored");
+        for row in stored {
+            let installed = crate::wait_state::startup_wait(&state, &row.session_id)
+                .flatten()
+                .unwrap_or_else(|| {
+                    panic!("{}: the group-committed row is installed", row.session_id)
+                });
+            assert_eq!(
+                (installed.needs_input, &installed.status, &installed.fold),
+                (row.needs_input, &row.status, &row.fold),
+                "{}: the row the group commit stored",
+                row.session_id
+            );
+        }
+    }
+
+    /// The per-row rule inside a committed group: a fold whose wait-state
+    /// write fails rolls back to its savepoint and forgets that write, while
+    /// the group commits the other sessions' rows. The failed session's fact
+    /// is not installed (its card reads the row); the others' are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_rolled_back_inside_a_committed_group_installs_nothing() {
+        let poisoned = "sess-group-poisoned";
+        let healthy = "sess-group-healthy";
+        let state = facts_for(&[poisoned, healthy]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        for statement in [
+            "CREATE TRIGGER fanout_poison_insert BEFORE INSERT ON session_wait_state \
+             WHEN NEW.session_id = 'sess-group-poisoned' BEGIN SELECT RAISE(ABORT, 'poisoned'); END",
+            "CREATE TRIGGER fanout_poison_update BEFORE UPDATE ON session_wait_state \
+             WHEN NEW.session_id = 'sess-group-poisoned' BEGIN SELECT RAISE(ABORT, 'poisoned'); END",
+        ] {
+            sqlx::query(statement).execute(db.pool()).await.expect("trigger");
+        }
+        maintainer.commit_with_appends(Arc::new(db.clone()));
+        record(&registry, poisoned, 3);
+        record(&registry, healthy, 3);
+        maintainer.settle().await;
+        assert!(
+            RecordingSummaries::get(db.pool(), healthy).await.expect("read").is_some(),
+            "premise: the group committed"
+        );
+        assert!(
+            crate::wait_state::startup_wait(&state, healthy).flatten().is_some(),
+            "the healthy session's row is installed"
+        );
+        assert!(
+            crate::wait_state::startup_wait(&state, poisoned).flatten().is_none(),
+            "the rolled-back write is forgotten, not installed"
+        );
+    }
+
+    /// A group commit that fails installs nothing: the fold's wait-state
+    /// write succeeds inside the transaction, but its COMMIT fails (a
+    /// deferred foreign key the test's trigger violates), so the write is
+    /// forgotten and the session's fact stays dropped (its card reads the
+    /// row).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_group_commit_installs_nothing() {
+        let doomed = "sess-group-doomed";
+        let state = facts_for(&[doomed]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(db.pool())
+            .await
+            .expect("pragma");
+        assert_eq!(foreign_keys, 1, "premise: foreign keys are enforced");
+        for statement in [
+            "CREATE TABLE fanout_doomed_parent (id TEXT PRIMARY KEY)",
+            "CREATE TABLE fanout_doomed_child (parent TEXT REFERENCES fanout_doomed_parent(id) \
+             DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TRIGGER fanout_doom_insert AFTER INSERT ON session_wait_state \
+             WHEN NEW.session_id = 'sess-group-doomed' \
+             BEGIN INSERT INTO fanout_doomed_child (parent) VALUES ('missing'); END",
+            "CREATE TRIGGER fanout_doom_update AFTER UPDATE ON session_wait_state \
+             WHEN NEW.session_id = 'sess-group-doomed' \
+             BEGIN INSERT INTO fanout_doomed_child (parent) VALUES ('missing'); END",
+        ] {
+            sqlx::query(statement).execute(db.pool()).await.expect("schema");
+        }
+        maintainer.commit_with_appends(Arc::new(db.clone()));
+        let before = db.hwm_commit_breakdown();
+        record(&registry, doomed, 3);
+        maintainer.settle().await;
+        let after = db.hwm_commit_breakdown();
+        assert!(
+            after.works > before.works,
+            "premise: the fold rode a group commit"
+        );
+        assert!(
+            ah_local_db::SessionWaitStateStore::get(db.pool(), doomed)
+                .await
+                .expect("read")
+                .is_none(),
+            "premise: the group commit failed, so no row was stored"
+        );
+        assert!(
+            crate::wait_state::startup_wait(&state, doomed).flatten().is_none(),
+            "nothing installed from a failed group commit"
         );
     }
 
