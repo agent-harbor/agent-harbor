@@ -911,6 +911,12 @@ pub struct AdmittedOrder {
     /// hard exclusions to, by account name (the library's
     /// [`ah_credentials::AdmittedSelection::bounds`]); empty without the stage.
     pub bounds: Vec<(String, u32)>,
+    /// The gate's decision on every account it tested for this opening (the
+    /// library's [`ah_credentials::AdmittedSelection::evaluations`] of the
+    /// first pass, on the opening's snapshot), for the proxy host's store of
+    /// each account's latest admission (`ah_credentials::account_admissions`,
+    /// `MAS-AREQ9` Observation). It decides nothing.
+    pub evaluations: Vec<ah_credentials::AccountEvaluation>,
 }
 
 /// What `rank_candidates` collects beside the order.
@@ -923,6 +929,7 @@ struct RankNotes {
     gate_states: Vec<(String, Option<GateStateRow>)>,
     reset_order: ResetOrderFacts,
     bounds: Vec<(String, u32)>,
+    evaluations: Vec<ah_credentials::AccountEvaluation>,
 }
 
 // --- The reset-order outcome of a binding (OBS-AREQ17 § 4.9 item 1, EWS11). ---
@@ -1086,6 +1093,56 @@ impl AdmissionCause {
             Self::MaxConcurrent
         } else {
             Self::Other
+        }
+    }
+}
+
+/// The window that gated the account an opening's decision is about
+/// (`ah_llm_proxy_admission_decisions_total{window}`, `MAS-AREQ9`
+/// Observation: admissions and refusals by gating window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdmissionWindow {
+    /// The 5-hour gate decided the account.
+    FiveHour,
+    /// The weekly gate decided the account.
+    Weekly,
+    /// The decision is about no one account's gate: an opening refused with
+    /// no account (`denied`), the wait of an opening whose every account is
+    /// at its bound (`deferred` with `max_concurrent`), or a load-fallback
+    /// binding the admission stage did not rank.
+    None,
+}
+
+impl AdmissionWindow {
+    /// Every window, in exposition order: the closed label set.
+    pub const ALL: [Self; 3] = [Self::FiveHour, Self::Weekly, Self::None];
+
+    /// The `window` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveHour => "five_hour",
+            Self::Weekly => "weekly",
+            Self::None => "none",
+        }
+    }
+
+    /// The label of a gate decision on `window`, or of no gate decision.
+    pub fn of(window: Option<ah_credentials::admission::GatingWindow>) -> Self {
+        match window {
+            Some(ah_credentials::admission::GatingWindow::FiveHour) => Self::FiveHour,
+            Some(ah_credentials::admission::GatingWindow::Weekly) => Self::Weekly,
+            None => Self::None,
+        }
+    }
+
+    /// The window of a deferred opening, from its wait's cause
+    /// ([`AdmissionCause::of_deferral`]): the gate that denied the account the
+    /// eta belongs to, none for the concurrency-cap wait.
+    pub fn of_deferral(cause: &str) -> Self {
+        match AdmissionCause::of_deferral(cause) {
+            AdmissionCause::FiveHour => Self::FiveHour,
+            AdmissionCause::Weekly => Self::Weekly,
+            _ => Self::None,
         }
     }
 }
@@ -1423,6 +1480,15 @@ impl BindingDecision {
         }
     }
 
+    /// The `window` label of the admission decision this binding records
+    /// ([`Self::admission_decision`]): the window that gated the bound
+    /// account when the admission stage ranked it (whatever the outcome,
+    /// `cap_override` included), [`AdmissionWindow::None`] for a binding the
+    /// stage did not rank (the load fallback).
+    pub fn admission_window(&self) -> AdmissionWindow {
+        AdmissionWindow::of(self.admission.map(|admission| admission.window()))
+    }
+
     /// The days-to-reset bucket of the account's **weekly** window: the metric
     /// label ([`ah_account_limits::DAYS_TO_RESET_BUCKETS`]).
     pub fn days_to_reset_bucket(&self) -> &'static str {
@@ -1593,6 +1659,7 @@ fn explain(
         gate_states: notes.gate_states,
         reset_order: notes.reset_order,
         bounds: notes.bounds,
+        evaluations: notes.evaluations,
     })
 }
 
@@ -1791,6 +1858,7 @@ fn rank_candidates(
                     bounds.extend(selection.bounds.iter().cloned());
                     notes.bounds = selection.bounds.clone();
                     notes.gate_states = selection.gate_states.clone();
+                    notes.evaluations = selection.evaluations.clone();
                 }
                 if !hints_placed {
                     place_hints(&mut order, &denied);

@@ -23,7 +23,7 @@ fn usage() -> ! {
     // Output goes through `Write`, not the print macros, which clippy.toml disallows.
     let _ = writeln!(
         std::io::stderr(),
-        "usage: evaluate [--root <repo>] [--set <queries.json>] [--mode keyword] [--misses]"
+        "usage: evaluate [--root <repo>] [--set <queries.json>] [--mode keyword] [--misses] [--ranks]"
     );
     std::process::exit(2);
 }
@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut set_path: Option<PathBuf> = None;
     let mut mode = SearchMode::Keyword;
     let mut show_misses = false;
+    let mut show_ranks = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--misses" => show_misses = true,
+            "--ranks" => show_ranks = true,
             _ => usage(),
         }
     }
@@ -71,6 +73,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "\nNot found within the top 10:")?;
         for o in report.outcomes.iter().filter(|o| o.rank.is_none()) {
             writeln!(out, "  {} ({})", o.id, o.class.as_str())?;
+        }
+    }
+    if show_ranks {
+        // Each query's rank and where its target is, to see which queries a
+        // change moved (`-` is not within the top 10).
+        writeln!(out, "\nRanks:")?;
+        for (o, q) in report.outcomes.iter().zip(&set.queries) {
+            let rank = o.rank.map_or_else(|| "-".to_string(), |r| r.to_string());
+            writeln!(
+                out,
+                "  {:>2} {} {}#{}",
+                rank, o.id, q.target.path, q.target.section
+            )?;
         }
     }
     Ok(())

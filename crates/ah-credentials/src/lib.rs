@@ -10,6 +10,7 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_admissions;
 pub mod account_bindings;
 pub mod account_health;
 pub mod account_limits;
@@ -180,10 +181,10 @@ pub use registry::AccountRegistry;
 pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
-    ADMISSION_DEFERRED_CAUSE, AdmissionInputs, AdmissionWait, AdmittedSelection, LaunchClass,
-    SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission, WEEKLY_ADMISSION_DEFERRED_CAUSE,
-    gate_input_from_limits, reset_ordering_decided_admitted, select_assignments_admitted,
-    select_assignments_admitted_with_repo_policy,
+    ADMISSION_DEFERRED_CAUSE, AccountEvaluation, AdmissionInputs, AdmissionWait, AdmittedSelection,
+    LaunchClass, SHIPPED_MAX_CONCURRENT_PER_ACCOUNT, SlotAdmission,
+    WEEKLY_ADMISSION_DEFERRED_CAUSE, gate_input_from_limits, reset_ordering_decided_admitted,
+    select_assignments_admitted, select_assignments_admitted_with_repo_policy,
 };
 pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
