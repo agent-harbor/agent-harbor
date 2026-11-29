@@ -277,7 +277,18 @@ fn live_start_and_parent(pid: u32) -> Option<(u64, u32)> {
 /// The direct children of `pid` (`proc_listchildpids`, libproc.h), which
 /// answers the number of PIDs it wrote. The buffer grows while it comes back
 /// full, so a wide parent is listed whole.
-fn child_pids(pid: u32) -> Vec<u32> {
+///
+/// Public because a caller sometimes has to start a walk at **its own**
+/// children rather than at a process it spawned. [`walk_descendants`] and
+/// [`ProcessTable::descendants_of_all`] both drop a root that is not
+/// [`is_signallable_pid`], and the calling process never is — deliberately,
+/// so no sweep can signal itself — so a walk cannot be rooted at `getpid()`.
+/// Asking for its children and rooting the walk at those is the way to
+/// enumerate "everything below me", which is what
+/// `ah_safety_harness::bounded_macos` needs in order to refuse a case opened
+/// while another case's processes are still alive.
+#[must_use]
+pub fn child_pids(pid: u32) -> Vec<u32> {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
         return Vec::new();
     };
@@ -303,6 +314,33 @@ fn child_pids(pid: u32) -> Vec<u32> {
 #[must_use]
 pub fn is_current_now(identity: &ProcessIdentity) -> bool {
     is_signallable_pid(identity.pid) && live_start_time(identity.pid) == Some(identity.start_time)
+}
+
+/// [`ProcessTable::identify`] without the table: build an identity for `pid`
+/// at `depth` from **one** kernel read, or `None` when it is not a live,
+/// signallable process (a zombie included).
+///
+/// The table's `identify` is the right tool when a caller is already holding
+/// a snapshot, and the wrong one on a hot path: [`ProcessTable::capture`]
+/// scans the whole machine, which on a busy host takes long enough that a
+/// process the caller is asking about can exit while the scan runs. A
+/// container adopting a child it has just spawned is exactly that path —
+/// measured on an m4 under load ~150, where the scan outlived short launches
+/// and the adoption then found nothing to adopt.
+///
+/// It is also the companion the live-walk family was missing:
+/// [`is_current_now`] and [`walk_descendants`] read the kernel directly, and
+/// an identity for them to start from had to come from a snapshot.
+#[must_use]
+pub fn identify_now(pid: u32, depth: usize) -> Option<ProcessIdentity> {
+    if !is_signallable_pid(pid) {
+        return None;
+    }
+    Some(ProcessIdentity {
+        pid,
+        start_time: live_start_time(pid)?,
+        depth,
+    })
 }
 
 /// [`ProcessTable::descendants_of_all`] without the table: every root in

@@ -32,15 +32,16 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::vm_marker::{VirtualizationProbe, VmMarkerSpec};
 use crate::{
     LaunchRequest, PrivilegeFacts, STUBBED_COMMANDS, SafetyHarness, SafetyHarnessConfig,
-    SafetyHarnessError, SafetyLayer, SandboxLauncher, SbxHelperLauncher, StubPolicy,
-    resolve_sbx_helper,
+    SafetyHarnessError, SafetyLayer, SandboxLauncher, StubPolicy,
 };
+// Only the Linux launcher that breaks layer 2 names these.
+#[cfg(target_os = "linux")]
+use crate::{SbxHelperLauncher, resolve_sbx_helper};
 
 /// The uid the stand-in layer-1 checks run as: anything but the uid owning
 /// the stand-in marker (the test user) and root. `nobody`.
@@ -51,6 +52,43 @@ pub const STAND_IN_NONCE: &str = "0123456789abcdef0123456789abcdef";
 
 /// Exit status of a stand-in "real" tool, distinct from the stub's.
 pub const STAND_IN_EXIT_CODE: i32 = 42;
+
+/// Resolve `name` on the **host's** `PATH`, as an absolute path.
+///
+/// A test that has to invoke a real tool *inside* the sandbox cannot reach it
+/// by name. The sandboxed `PATH` holds the stub directory and the
+/// configuration's tail and nothing else ([`stand_in_config`] sets the tail
+/// to a directory of stand-ins), so a bare `mv` is not found, the shell exits
+/// 127, and an assertion that the move did not happen then passes without the
+/// sandbox having refused anything. The absolute path is resolved here, in the
+/// test process, which has the development environment's `PATH`; the sandbox
+/// shows the host read-only on both platforms, so the program is reachable
+/// through that path from inside.
+///
+/// # Panics
+///
+/// When `name` is nowhere on `PATH`, naming the directories searched. A
+/// `None` return would put the caller back where it started — a test built on
+/// a missing tool going quietly vacuous is the exact failure this exists to
+/// remove — so it is a loud failure instead.
+pub fn host_binary(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    for dir in &dirs {
+        let candidate = dir.join(name);
+        // An executable *regular file*: a directory of that name, or an entry
+        // without the bit, is not what an `exec` would reach.
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                return candidate;
+            }
+        }
+    }
+    panic!(
+        "`{name}` is not on this host's PATH, so a test that must invoke the real tool inside \
+         the sandbox cannot reach it and would assert nothing. Searched: {dirs:?}"
+    );
+}
 
 /// The effective uid of the current process.
 pub fn current_uid() -> u32 {
@@ -80,6 +118,14 @@ impl Scratch {
 
 /// A layer-1 stand-in a host test can satisfy. See the module docs for why
 /// this cannot weaken layer 1.
+///
+/// Everything it needs is a file the fixture writes, so it stands in on
+/// macOS too — which is the only way a macOS fail-closed test can reach
+/// [`SafetyHarness::establish`] at all. A *real* layer 1 on macOS does not
+/// exist: nothing provisions a disposable macOS machine, so a real macOS run
+/// uses [`SafetyHarness::establish_without_disposable_machine`] and must
+/// confine itself to cases whose expansion stays inside the harness's own
+/// tree.
 pub fn stand_in_vm_marker(scratch: &Path) -> VmMarkerSpec {
     let dir = scratch.join("vm-marker");
     std::fs::create_dir_all(&dir).expect("marker dir");
@@ -130,8 +176,8 @@ pub fn stand_in_tools(dir: &Path) {
 /// exists so a test that breaks layer 2 or 4 does not pay for a trace server
 /// and a shim it never reaches.
 pub fn stand_in_config(base_dir: impl Into<PathBuf>, scratch: &Path) -> SafetyHarnessConfig {
-    let helper = resolve_sbx_helper().unwrap_or_else(|e| panic!("resolve sbx-helper: {e}"));
-    let mut config = SafetyHarnessConfig::new(base_dir, Arc::new(SbxHelperLauncher::new(helper)));
+    let mut config = SafetyHarnessConfig::with_platform_sandbox(base_dir)
+        .unwrap_or_else(|e| panic!("provide this platform's sandbox (layer 2): {e}"));
     config.privilege = stand_in_privilege();
     config.vm_marker = stand_in_vm_marker(scratch);
     stand_in_tools(&scratch.join("fhs"));
@@ -257,9 +303,11 @@ impl SandboxLauncher for UnsandboxedLauncher {
 
 /// The real sandbox without `--static-mode`: a private mount namespace in
 /// which the host tree stays writable. The harness must refuse it.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct DynamicModeLauncher(pub PathBuf);
 
+#[cfg(target_os = "linux")]
 impl DynamicModeLauncher {
     /// Use the resolved `sbx-helper`.
     pub fn resolved() -> Self {
@@ -267,6 +315,7 @@ impl DynamicModeLauncher {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl SandboxLauncher for DynamicModeLauncher {
     fn command(&self, request: &LaunchRequest<'_>) -> Command {
         let mut command = Command::new(&self.0);
@@ -279,19 +328,122 @@ impl SandboxLauncher for DynamicModeLauncher {
     }
 }
 
+/// The macOS counterpart of [`DynamicModeLauncher`]: the real Seatbelt
+/// launcher, applying a profile that leaves the host writable. The harness
+/// must refuse it.
+///
+/// This is the negative control layer 2 cannot do without on macOS. A
+/// sandbox-less launcher ([`UnsandboxedLauncher`]) shows that the harness
+/// notices the *absence* of a sandbox; this one shows that it notices a
+/// sandbox that is **present and permissive**, which is the failure a
+/// profile typo actually produces. The profile below is the production one
+/// with its write rule widened to `/` and its `exec` denies dropped —
+/// nothing else differs, so what the harness refuses is exactly those two
+/// things.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct PermissiveSeatbeltLauncher {
+    launcher: PathBuf,
+    /// Which single rule of the production profile is weakened.
+    weakened: Weakened,
+}
+
+/// The one rule a [`PermissiveSeatbeltLauncher`] changes. One at a time, so
+/// each test knows which layer must refuse and why.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weakened {
+    /// The write allowance is widened from the read-write directory to `/`,
+    /// so the host stays writable. Layer 2 must refuse.
+    WriteAllowanceIsRoot,
+    /// The `exec` denies are dropped, so each absolute command path still
+    /// reaches a real removal tool. Layer 4 must refuse.
+    ///
+    /// This is the layer-4 counterpart of a launcher that is handed the
+    /// read-only binds and ignores them: the harness is told the paths are
+    /// inert and must not believe it.
+    ExecDeniesDropped,
+}
+
+#[cfg(target_os = "macos")]
+impl PermissiveSeatbeltLauncher {
+    /// The real launcher, applying the real profile with `weakened` changed.
+    pub fn with(weakened: Weakened) -> Self {
+        Self {
+            launcher: crate::resolve_macos_launcher()
+                .unwrap_or_else(|e| panic!("resolve ah-macos-launcher: {e}")),
+            weakened,
+        }
+    }
+
+    /// The write allowance widened to `/`; everything else as in production.
+    pub fn writable_host() -> Self {
+        Self::with(Weakened::WriteAllowanceIsRoot)
+    }
+
+    /// The `exec` denies dropped; everything else as in production.
+    pub fn without_exec_denies() -> Self {
+        Self::with(Weakened::ExecDeniesDropped)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SandboxLauncher for PermissiveSeatbeltLauncher {
+    fn command(&self, request: &LaunchRequest<'_>) -> Command {
+        let (rw, denied): (&Path, Vec<PathBuf>) = match self.weakened {
+            Weakened::WriteAllowanceIsRoot => (
+                Path::new("/"),
+                request.readonly_binds.iter().map(|(_, target)| target.clone()).collect(),
+            ),
+            Weakened::ExecDeniesDropped => (request.rw_dir, Vec::new()),
+        };
+        let profile = crate::seatbelt::profile(rw, &denied)
+            .unwrap_or_else(|e| panic!("build a weakened profile: {e}"));
+        let mut command = Command::new(&self.launcher);
+        command
+            .arg("--profile")
+            .arg(profile)
+            .arg("--workdir")
+            .arg(request.cwd)
+            .arg("--")
+            .args(request.argv);
+        command
+    }
+}
+
 /// A "sandbox" that never returns. The harness's own bound must cut it off
 /// and refuse at the layer; waiting forever would hand the diagnosis to the
 /// test runner's timeout, which cannot say which layer stalled.
 ///
-/// `exec` so the sleeping process *is* the launched child: killing the child
-/// then leaves nothing behind.
+/// The wait is `sleep`, resolved to an absolute path on the host
+/// ([`host_binary`]) and launched directly rather than through a shell.
+///
+/// It cannot be `sleep` by name: the harness gives a launch the environment
+/// it built — on macOS by clearing the launcher's own and setting only its
+/// entries, where `PATH` holds the stub directory and the configuration's
+/// tail and nothing else — so a by-name `sleep` was not found and this
+/// "hanging" sandbox exited 127 immediately, which the harness correctly
+/// reported as a preflight that did not complete rather than as one that
+/// never returned. The first fix for that was a shell loop
+/// (`sh -c 'while :; do :; done'`), which needs no `PATH` but spins a core
+/// for the whole preflight bound, on both platforms and so in Linux CI too.
+/// An absolute path needs no `PATH` either and costs nothing while it waits.
+/// Launching the program directly also keeps the wait *in* the launched
+/// child, which is what matters for the kill: there is no shell left behind
+/// holding it.
 #[derive(Debug)]
 pub struct HangingLauncher;
 
+/// How long the hanging "sandbox" waits: far longer than any preflight bound
+/// a test sets, so the harness's own bound is always what ends it. It is
+/// never reached — the harness kills the child — and bounds the stray process
+/// a harness killed in the wrong order could otherwise leave.
+const HANG_SECONDS: &str = "600";
+
 impl SandboxLauncher for HangingLauncher {
     fn command(&self, _request: &LaunchRequest<'_>) -> Command {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "exec sleep 600"]);
+        let mut command = Command::new(host_binary("sleep"));
+        command.arg(HANG_SECONDS);
         command
     }
 }
