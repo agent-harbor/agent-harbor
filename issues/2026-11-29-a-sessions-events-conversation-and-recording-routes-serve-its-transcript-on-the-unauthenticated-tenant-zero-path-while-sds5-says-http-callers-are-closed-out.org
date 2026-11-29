@@ -95,9 +95,9 @@
   3. The terminal view and other CLI readers of a local daemon use the
      connection-bound GUI token, as =ah session show --around= does since
      FSA5.
-  4. The § "Current state" sentence and the =Fleet-Session-Archive.md= § 4
-     sentence are removed, and =LLM-Traffic-Visualizer.md= points at the
-     classifier instead of deciding the question itself.
+  4. The § "Current state" sentence is removed, and
+     =LLM-Traffic-Visualizer.md= points at the classifier instead of
+     deciding the question itself, as =Fleet-Session-Archive.md= § 4 does.
 
   The question is which of the session routes' current consumers (the
   terminal view, =ah agent replay=, WebUI pages) need a data credential
