@@ -92,3 +92,4 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   spec commit names its gap record, or the evidence that none is needed. An audit of the existing
   spec commits against this rule is pending (reports of 2026-11-28/29 often wrote `Plans filed: 0`,
   with the gap inside an issue record, and some name no gap record at all).
+- **Landing hold on `agents`** (operator via main-manager, 2026-11-29): no direct push to the `agents` branch of agent-harbor or platform until the consolidated landing (land-queue3@agent-upgrades) reports its SHA. Campaign sessions commit locally and report SHAs under `pending push to agents`; the manager pushes after the landing. The campaign branches `bundle-m6@spec-review` and `attach-feature@spec-review` stay unregistered.
