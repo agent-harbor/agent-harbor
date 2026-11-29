@@ -1151,6 +1151,27 @@ let
     CudaUtils()
     print(\"triton launcher module built\")
     '"
+
+    # And Triton compiles a kernel for sm_86 to a cubin with its own ptxas, which
+    # the licence stripping had removed from the LLM environments.
+    cat > $TMPDIR/triton_kernel.py <<'EOF'
+    import triton, triton.language as tl
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    @triton.jit
+    def add_one(x_ptr, n, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < n
+        tl.store(x_ptr + i, tl.load(x_ptr + i, mask=m) + 1, mask=m)
+
+    src = ASTSource(fn=add_one, signature={"x_ptr": "*fp32", "n": "i32"}, constexprs={"BLOCK": 128})
+    k = triton.compile(src, target=GPUTarget("cuda", 86, 32))
+    assert len(k.asm["cubin"]) > 0
+    print("triton cubin for sm_86:", len(k.asm["cubin"]), "bytes")
+    EOF
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR TRITON_CACHE_DIR=$TMPDIR/triton-cache-2 \
+      ${pkgs.runtimeShell} -c ". ${cudaJitEnv}; ${vllm-env}/bin/python -I $TMPDIR/triton_kernel.py"
     echo ok > $out
   '';
 
