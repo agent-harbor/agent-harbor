@@ -71,7 +71,8 @@
 
   The SDK example records the decision the user made: it appends
   =milestone_completed=, and writes "User approved", only when =confirmed= is
-  true.
+  true. Fixed in =a23fd53cf=; what this record still asks is the decision
+  below.
 
 * Evidence
 
@@ -121,6 +122,11 @@
   strategy, and announce only publishes. The example does record
   =userApproved: confirmed=. The reader rated it =contradiction=, medium,
   not the HIGH the review gave it.
+
+  2026-11-29: =a23fd53cf= makes both SDK wrapper examples branch on
+  =confirmed=. The examples have no counterpart in code: =grep -rln -E
+  'Merge M2|User approved refresh-token' crates packages webui tests= prints
+  nothing at =7243c538f=.
 
   Searched =issues/= at =7243c538f= and its history (=git log origin/agents
   -i -S= over =issues/= for =milestone announce=, =milestone complete=,
