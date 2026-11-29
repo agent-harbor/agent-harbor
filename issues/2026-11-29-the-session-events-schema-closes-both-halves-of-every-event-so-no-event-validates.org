@@ -1,0 +1,156 @@
+#+TITLE: The session-events schema closes both halves of every event, so no event validates
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ bf9436fee
+  :area: specs/Schemas/session-events.schema.json, specs/Schemas/session-events.ingest.schema.json
+  :kind: mistake
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the session-core cluster, batch r2bah-b10), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Schemas/session-events.schema.json= (draft 2020-12) defines each of
+  the eight leader events as an =allOf= of three parts: a =type= discriminator,
+  an object of the event's own fields, and =#/definitions/base=. Both the
+  event's object and =base= set ="additionalProperties": false=.
+
+  =definitions/base=:
+
+  #+begin_src json
+  "base": {
+    "type": "object",
+    "properties": {
+      "ts": { "type": "string", "format": "date-time" },
+      "origin": { "type": "string", "enum": ["leader"] },
+      "transport": { "type": "string", "enum": ["ssh"] },
+      "seq": { "type": "integer", "minimum": 0 }
+    },
+    "additionalProperties": false
+  },
+  #+end_src
+
+  =definitions/hostExited= (the other seven have the same shape):
+
+  #+begin_src json
+  "hostExited": {
+    "allOf": [
+      { "properties": { "type": { "const": "hostExited" } }, "required": ["type", "host", "code"] },
+      {
+        "type": "object",
+        "properties": {
+          "type": { "const": "hostExited" },
+          "host": { "type": "string", "minLength": 1 },
+          "code": { "type": "integer" }
+        },
+        "additionalProperties": false
+      },
+      { "$ref": "#/definitions/base" }
+    ]
+  },
+  #+end_src
+
+  =additionalProperties= sees only the =properties= of its own subschema.
+  =base= therefore rejects the required =type= and every event field, and the
+  event's object rejects =ts=, =origin=, =transport= and =seq=. No instance
+  can satisfy both, so every event is invalid, and so is every batch or
+  single event checked through =session-events.ingest.schema.json=, which
+  references this schema. That includes the examples in
+  =specs/REST-Service/API.md= (for example
+  ={ "type": "hostExited", "host": "mac-02", "code": 0, "ts": "..." }=).
+
+* Expected
+
+  Each event accepts its own fields plus the =base= fields, and rejects any
+  other property. In draft 2020-12 that is =unevaluatedProperties: false= on
+  the composed event (beside its =allOf=), with neither part closed on its
+  own.
+
+* Evidence
+
+  Measured. A validator run over the schema at agent-harbor =bf9436fee=
+  (branch =agents=; the file is unchanged since the review snapshot
+  =f75b7d7ab6=), with python-jsonschema 4.26.0 from nixpkgs, Draft 2020-12
+  validator:
+
+  #+begin_src python
+  import json, sys, copy, jsonschema
+  schema = json.load(open(sys.argv[1]))
+  events = [
+    {"type": "hostExited", "host": "worker-1", "code": 0},
+    {"type": "hostExited", "host": "mac-02", "code": 0, "ts": "2026-11-29T10:00:00Z"},
+    {"type": "hostStarted", "host": "mac-02", "ts": "2026-11-29T10:00:00Z"},
+    {"type": "note", "message": "optional annotation", "ts": "2026-11-29T10:00:00Z"},
+    {"type": "fenceStarted", "snapshotId": "s1"},
+  ]
+  V = jsonschema.Draft202012Validator
+  v = V(schema, format_checker=V.FORMAT_CHECKER)
+  for e in events:
+      print("REAL   ", "valid  " if v.is_valid(e) else "INVALID", json.dumps(e))
+  # Control: the same schema with base and the event objects left open
+  ctl = copy.deepcopy(schema); ctl["definitions"]["base"].pop("additionalProperties")
+  for d in ctl["definitions"].values():
+      for part in d.get("allOf", []):
+          if part.get("type") == "object": part.pop("additionalProperties", None)
+  vc = V(ctl, format_checker=V.FORMAT_CHECKER)
+  for e in events:
+      print("CONTROL", "valid  " if vc.is_valid(e) else "INVALID", json.dumps(e))
+  #+end_src
+
+  #+begin_example
+  $ nix shell --impure --expr 'with import <nixpkgs> {}; python3.withPackages (p: [p.jsonschema])' \
+      --command python3 -I check_events.py specs/Schemas/session-events.schema.json
+  REAL    INVALID {"type": "hostExited", "host": "worker-1", "code": 0}
+  REAL    INVALID {"type": "hostExited", "host": "mac-02", "code": 0, "ts": "2026-11-29T10:00:00Z"}
+  REAL    INVALID {"type": "hostStarted", "host": "mac-02", "ts": "2026-11-29T10:00:00Z"}
+  REAL    INVALID {"type": "note", "message": "optional annotation", "ts": "2026-11-29T10:00:00Z"}
+  REAL    INVALID {"type": "fenceStarted", "snapshotId": "s1"}
+  CONTROL valid   {"type": "hostExited", "host": "worker-1", "code": 0}
+  CONTROL valid   {"type": "hostExited", "host": "mac-02", "code": 0, "ts": "2026-11-29T10:00:00Z"}
+  CONTROL valid   {"type": "hostStarted", "host": "mac-02", "ts": "2026-11-29T10:00:00Z"}
+  CONTROL valid   {"type": "note", "message": "optional annotation", "ts": "2026-11-29T10:00:00Z"}
+  CONTROL valid   {"type": "fenceStarted", "snapshotId": "s1"}
+  #+end_example
+
+  Reach: nothing in the repository validates against the schema.
+  =git grep -n -E 'session-events(\.ingest)?\.schema' -- ':!issues'= at
+  =bf9436fee= finds only the ingest schema's =$ref=, the =webui= bundle lists
+  in =.agents/config.toml= and the =Justfile=, and an unrelated Copilot schema
+  named in =crates/ah-agents/src/session_watchers/copilot.rs=. The harm is to
+  whoever adopts the schema, which is what it is published for.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the schema defect. It corrected the review's scenario,
+  which had the leader's event rejected at a REST ingest: no code validates,
+  and =API.md= carries these events over the QUIC control channel. It rated
+  the finding =mistake=, medium, not the CRITICAL the review gave it.
+
+  Searched =issues/= at =bf9436fee= and its history (=git log origin/agents
+  -i -G= over =issues/= for =additionalProperties= and
+  =session-events.schema=): no record of this defect.
+
+  2026-11-29: =23d47e35e= moves the closing to =unevaluatedProperties: false=
+  on each composed event. The same validator, extended to all eight event
+  types, a batch and a single event through the ingest schema, and four
+  invalid events (an unknown property, another event's field, a missing
+  required field, =origin= other than =leader=), prints =valid= for every
+  valid event and =INVALID= for every invalid one; at =bf9436fee= it prints
+  =INVALID= for all of them. What this record still asks is the regression
+  check of * Confirmation, enrolled where the repository checks its
+  schemas; it closes when that check runs in the gate.
+
+* Related
+
+  - [[file:../specs/Schemas/session-events.schema.json][session-events.schema.json]], [[file:../specs/Schemas/session-events.ingest.schema.json][session-events.ingest.schema.json]].
+  - =specs/REST-Service/API.md=, the leader event examples.
+
+* Confirmation
+
+  Confirmed by the validator run under * Evidence: every event of the schema
+  is rejected, and the control (the same schema with the two closings
+  removed) accepts the same events. The same script is the regression check:
+  after the fix it must print =valid= for every event of every type, and a
+  property outside the event's fields and =base= must still be rejected.
