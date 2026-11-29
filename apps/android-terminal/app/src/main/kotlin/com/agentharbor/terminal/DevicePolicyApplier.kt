@@ -25,6 +25,11 @@ class DevicePolicyApplier(private val context: Context) {
 
     val isDeviceOwner: Boolean get() = dpm.isDeviceOwnerApp(context.packageName)
 
+    /** Turns the screen off now (no lock-screen credential is set, so a wake is instant). */
+    fun screenOff() {
+        if (isDeviceOwner) dpm.lockNow()
+    }
+
     fun apply(plan: DevicePolicyPlan) {
         if (!isDeviceOwner) return
         dpm.setLockTaskPackages(admin, plan.lockTaskPackages.toTypedArray())
@@ -40,10 +45,13 @@ class DevicePolicyApplier(private val context: Context) {
             }
             dpm.addPersistentPreferredActivity(admin, home, ComponentName(context, HomeActivity::class.java))
         }
-        if (plan.stayOnWhilePluggedIn) {
-            val all = BatteryManager.BATTERY_PLUGGED_AC or BatteryManager.BATTERY_PLUGGED_USB or BatteryManager.BATTERY_PLUGGED_WIRELESS
-            dpm.setGlobalSetting(admin, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, all.toString())
+        val stayOn = if (plan.stayOnWhilePluggedIn) {
+            BatteryManager.BATTERY_PLUGGED_AC or BatteryManager.BATTERY_PLUGGED_USB or BatteryManager.BATTERY_PLUGGED_WIRELESS
+        } else {
+            0
         }
+        dpm.setGlobalSetting(admin, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, stayOn.toString())
+        dpm.setSystemSetting(admin, Settings.System.SCREEN_OFF_TIMEOUT, plan.screenOffTimeoutMs.toString())
         for (restriction in plan.userRestrictions) dpm.addUserRestriction(admin, restriction)
         dpm.setSystemUpdatePolicy(admin, SystemUpdatePolicy.createWindowedInstallPolicy(plan.updateWindow.startMinute, plan.updateWindow.endMinute))
     }

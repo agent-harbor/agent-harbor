@@ -42,7 +42,10 @@ class DevicePolicyPlanTest {
         val plan = DevicePolicyPlan.forTerminal(packageName = "com.agentharbor.terminal")
         assertEquals(listOf("com.agentharbor.terminal"), plan.lockTaskPackages)
         assertTrue(plan.persistentHomeActivity)
-        assertTrue(plan.stayOnWhilePluggedIn)
+        // The screen is off unless needed (operator, 2026-11-29): no stay-on,
+        // and a short timeout after any wake.
+        assertFalse(plan.stayOnWhilePluggedIn)
+        assertEquals(15_000, plan.screenOffTimeoutMs)
         assertTrue(plan.ignoreBatteryOptimizations)
         assertTrue("no_safe_boot" in plan.userRestrictions)
         assertTrue("no_factory_reset" in plan.userRestrictions)
@@ -63,11 +66,25 @@ class BootPolicyTest {
     }
 
     @Test
-    fun `the visible home activity starts the microphone service`() {
-        assertEquals(HomeAction.START_MIC_SERVICE, BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = true))
-        assertEquals(HomeAction.NONE, BootPolicy.onHomeResumed(micServiceRunning = true, hubPaired = true))
-        // Without a paired hub there is nowhere to send audio: show pairing.
-        assertEquals(HomeAction.SHOW_PAIRING, BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = false))
+    fun `the visible home activity starts the microphone service and then turns the screen off`() {
+        assertEquals(
+            HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF,
+            BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = true, captureEnabled = true),
+        )
+        // Local listening (no hub yet) is allowed when capture is enabled.
+        assertEquals(
+            HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF,
+            BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = false, captureEnabled = true),
+        )
+        // Already listening: the screen goes off again after a wake.
+        assertEquals(HomeAction.SCREEN_OFF, BootPolicy.onHomeResumed(micServiceRunning = true, hubPaired = true, captureEnabled = true))
+    }
+
+    @Test
+    fun `without capture the screen shows what is needed`() {
+        // Not paired and capture off: the pairing screen stays on.
+        assertEquals(HomeAction.SHOW_PAIRING, BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = false, captureEnabled = false))
+        assertEquals(HomeAction.NONE, BootPolicy.onHomeResumed(micServiceRunning = false, hubPaired = true, captureEnabled = false))
     }
 }
 

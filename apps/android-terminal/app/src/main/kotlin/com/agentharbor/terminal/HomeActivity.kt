@@ -36,21 +36,37 @@ class HomeActivity : Activity() {
         DevicePolicyApplier(this).apply(DevicePolicyPlan.forTerminal(packageName))
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         val policy = DevicePolicyApplier(this)
         if (policy.isDeviceOwner) startLockTask()
-        val hub = TerminalPrefs(this).hub
-        when (BootPolicy.onHomeResumed(micServiceRunning = MicService.running, hubPaired = hub != null)) {
-            HomeAction.START_MIC_SERVICE -> startForegroundService(Intent(this, MicService::class.java))
+        val prefs = TerminalPrefs(this)
+        if (intent?.hasExtra("capture_enabled") == true) {
+            prefs.captureEnabled = intent.getBooleanExtra("capture_enabled", false)
+        }
+        val hub = prefs.hub
+        when (BootPolicy.onHomeResumed(MicService.running, hubPaired = hub != null, captureEnabled = prefs.captureEnabled)) {
+            HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF -> {
+                startForegroundService(Intent(this, MicService::class.java))
+                // Give the service a moment to reach the foreground while Home
+                // is still visible, then turn the screen off.
+                status.postDelayed({ policy.screenOff() }, 3_000)
+            }
+            HomeAction.SCREEN_OFF -> status.postDelayed({ policy.screenOff() }, 10_000)
             HomeAction.SHOW_PAIRING -> {}
             HomeAction.NONE -> {}
         }
+        val prefsForText = prefs
         status.text = buildString {
             appendLine("Agent Harbor Terminal")
             appendLine(if (policy.isDeviceOwner) "Device Owner: yes" else "Device Owner: no")
             appendLine(if (hub != null) "Hub: ${hub.origin}" else "Not paired with a hub")
-            append(if (MicService.running) "Listening" else "Not listening")
+            append(if (MicService.running) "Listening" else if (prefsForText.captureEnabled) "Starting to listen" else "Not listening")
         }
     }
 }

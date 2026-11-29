@@ -59,6 +59,8 @@ data class DevicePolicyPlan(
     val lockTaskFeatures: Set<LockTaskFeature>,
     val persistentHomeActivity: Boolean,
     val stayOnWhilePluggedIn: Boolean,
+    /** The screen-off timeout after a wake (Settings.System.SCREEN_OFF_TIMEOUT). */
+    val screenOffTimeoutMs: Int,
     val ignoreBatteryOptimizations: Boolean,
     /** UserManager restriction keys (e.g. `no_safe_boot` = DISALLOW_SAFE_BOOT). */
     val userRestrictions: Set<String>,
@@ -70,7 +72,10 @@ data class DevicePolicyPlan(
             // Only the power menu: a person can still switch the phone off.
             lockTaskFeatures = setOf(LockTaskFeature.GLOBAL_ACTIONS),
             persistentHomeActivity = true,
-            stayOnWhilePluggedIn = true,
+            // The screen is off unless needed (operator, 2026-11-29): a
+            // phone that listens for weeks must not keep its OLED lit.
+            stayOnWhilePluggedIn = false,
+            screenOffTimeoutMs = 15_000,
             ignoreBatteryOptimizations = true,
             userRestrictions = setOf("no_safe_boot", "no_factory_reset", "no_system_error_dialogs"),
             updateWindow = UpdateWindow(startMinute = 3 * 60, endMinute = 5 * 60),
@@ -79,7 +84,7 @@ data class DevicePolicyPlan(
 }
 
 enum class BootAction { LAUNCH_HOME }
-enum class HomeAction { NONE, START_MIC_SERVICE, SHOW_PAIRING }
+enum class HomeAction { NONE, START_MIC_SERVICE_THEN_SCREEN_OFF, SCREEN_OFF, SHOW_PAIRING }
 
 /**
  * The boot path. Android 14+ refuses a microphone foreground service started
@@ -91,10 +96,17 @@ enum class HomeAction { NONE, START_MIC_SERVICE, SHOW_PAIRING }
 object BootPolicy {
     fun onBootCompleted(): BootAction = BootAction.LAUNCH_HOME
 
-    fun onHomeResumed(micServiceRunning: Boolean, hubPaired: Boolean): HomeAction = when {
+    /**
+     * What Home does when it becomes visible. With capture enabled it starts
+     * the microphone service while visible (the only moment Android 14+ allows
+     * it), then turns the screen off; the service keeps capturing with the
+     * screen off. Without capture it shows pairing when no hub is set.
+     */
+    fun onHomeResumed(micServiceRunning: Boolean, hubPaired: Boolean, captureEnabled: Boolean): HomeAction = when {
+        captureEnabled && !micServiceRunning -> HomeAction.START_MIC_SERVICE_THEN_SCREEN_OFF
+        captureEnabled -> HomeAction.SCREEN_OFF
         !hubPaired -> HomeAction.SHOW_PAIRING
-        micServiceRunning -> HomeAction.NONE
-        else -> HomeAction.START_MIC_SERVICE
+        else -> HomeAction.NONE
     }
 }
 
