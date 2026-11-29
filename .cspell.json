@@ -1237,6 +1237,7 @@
     "getuid",
     "getxattr",
     "GFIBH",
+    "ggml",
     "gguf",
     "ghapi",
     "GHES",

@@ -37,3 +37,17 @@ pinned, and that branch was deleted on 2026-11-16.
 When upstream merges either fix, move the pin to an upstream commit that has
 it, drop it from the fork branch we pin, and record the upstream commit in
 the bundle's `PR.md` (policy section 7).
+
+## ggml-org/llama.cpp
+
+The llama.cpp patch series for shared prefix caching (`specs/Inference-Node.md`
+§ The llama.cpp patch series; approved by Zahary Karadjov, 2026-11-29). Each
+bundle is cut on upstream `master`; the node's llama.cpp carries them once it
+moves past the base (see each NOTES.md).
+
+| Order | Bundle                       | Adds                                                               | Depends on | Standalone |
+| ----- | ---------------------------- | ------------------------------------------------------------------ | ---------- | ---------- |
+| 1     | `llama.cpp-cache-namespace/` | `cache_namespace`: cached prompts reused only within one namespace | nothing    | yes        |
+| 2     | (planned)                    | a disk tier for the prompt cache                                   | 1          | —          |
+| 3     | (planned)                    | cross-slot prefix sharing with `seq_cp` in a unified KV cache      | 1          | —          |
+| 4     | (planned)                    | hybrid models: sharing from context checkpoints                    | 3          | —          |
