@@ -14266,9 +14266,45 @@ pub async fn stream_session_events(
         // lifecycle index.
         Err(ServerError::SessionNotFound(missing)) => {
             return match fleet_session_of(&state, &session_id) {
-                Some((upstream, entry)) => Ok(
-                    crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
-                ),
+                // FES-AREQ9 (the daemon federation issue, item 7): the
+                // session's own stream from its server, with its ids, so a
+                // follower resumes after the last id it read; the lifecycle
+                // index's status when the server cannot be read now.
+                Some((upstream, entry)) => {
+                    let raw_query = (!query.is_empty()).then(|| {
+                        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                        for (key, value) in &query {
+                            serializer.append_pair(key, value);
+                        }
+                        serializer.finish()
+                    });
+                    let last_event_id =
+                        headers.get("last-event-id").and_then(|value| value.to_str().ok());
+                    match upstream
+                        .session_events(
+                            &entry.server,
+                            &entry.session_id,
+                            raw_query.as_deref(),
+                            last_event_id,
+                        )
+                        .await
+                    {
+                        Ok(frames) => Ok(crate::handlers::fleet_sessions::relayed_session_events(
+                            frames,
+                        )),
+                        Err(error) => {
+                            tracing::debug!(
+                                server = %entry.server,
+                                session_id = %entry.session_id,
+                                error = ?error,
+                                "serving a fleet session's events from the lifecycle index"
+                            );
+                            Ok(crate::handlers::fleet_sessions::fleet_session_events(
+                                upstream, entry,
+                            ))
+                        }
+                    }
+                }
                 // LRC-AREQ1: a session this hub holds no row for, which a
                 // remote proxy of the caller's organization bound to the
                 // caller, is served the proxy's usage records alone.
