@@ -185,18 +185,28 @@ async fn append_facts(
             slot: Some((Arc::clone(topic), *version)),
         });
     }
-    let generation = timed(
-        AppendStep::Generation,
-        session_recording_generation(state, tenant_ctx, session_id),
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
-    let direct = timed(
-        AppendStep::OriginCheck,
-        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, session_id),
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
+    let (generation, direct) = if state.db.backend() == DatabaseBackend::Sqlite
+        && !matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+    {
+        // HHP-M5: one transaction on the read pool, not two on the main one.
+        identity_facts_on_read_pool(&state.db, tenant_ctx.org_id().as_str(), session_id)
+            .await
+            .map_err(IntoResponse::into_response)?
+    } else {
+        let generation = timed(
+            AppendStep::Generation,
+            session_recording_generation(state, tenant_ctx, session_id),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        let direct = timed(
+            AppendStep::OriginCheck,
+            crate::handlers::direct_sessions::direct_session(state, tenant_ctx, session_id),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        (generation, direct)
+    };
     let (_, row) = timed(
         AppendStep::IndexRow,
         recordings_index_row(state, session_id),
@@ -1005,6 +1015,43 @@ pub(crate) async fn recording_generation_on(
     Ok(generation.map(|generation| u64::try_from(generation).unwrap_or_default()))
 }
 
+/// A session's recording generation and its direct-session row, the two
+/// facts of its first append that the main database holds, read in ONE
+/// transaction on the database's read pool (HHP-M5). Both are single-row
+/// reads; after a restart every session's first append made them on the
+/// main pool, which the restart's background work saturates, and waited
+/// for a connection twice (60+ ms each on the bench's larger seed). The
+/// read pool (`query_only`) sees every commit made before its transaction
+/// begins: a registration's generation is committed before its response.
+/// SQLite single-user servers only: [`append_facts`] keeps the two
+/// main-pool reads elsewhere (on PostgreSQL the read pool is the main pool,
+/// so nothing changes there). Timed as the two steps it replaces: the
+/// connection and the generation as `generation`, the direct session and
+/// the commit as `origin_check`.
+pub(crate) async fn identity_facts_on_read_pool(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+) -> ServerResult<(Option<u64>, Option<ah_local_db::DirectSessionRecord>)> {
+    use crate::append_timing::{AppendStep, timed};
+    let (mut tx, generation) = timed(AppendStep::Generation, async {
+        let mut tx = db.begin_tenant_read_tx(org_id).await?;
+        let generation = RecordingGenerations::get(tx.as_mut(), org_id, session_id).await?;
+        Ok::<_, ServerError>((tx, generation))
+    })
+    .await?;
+    let direct = timed(AppendStep::OriginCheck, async {
+        let direct = ah_local_db::DirectSessions::get(tx.as_mut(), org_id, session_id).await?;
+        tx.commit().await.map_err(ah_local_db::Error::from)?;
+        Ok::<_, ServerError>(direct)
+    })
+    .await?;
+    Ok((
+        generation.map(|generation| u64::try_from(generation).unwrap_or_default()),
+        direct,
+    ))
+}
+
 /// The recording generation an append or finalize of a session under
 /// recording generations names.
 /// Required: the registration response gave the client one.
@@ -1522,6 +1569,49 @@ pub fn validate_length_prefixed_frames(
 mod tests {
     use super::*;
     use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, RecData, Record};
+
+    /// HHP-M5: a session's first append reads its recording generation and
+    /// its direct-session row on the read pool, in one transaction, so they
+    /// resolve while every main-pool connection is held (as a restart's
+    /// background work holds them). On the main pool the read would wait for
+    /// a connection (30 s acquire timeout here) and miss the bound.
+    #[tokio::test]
+    async fn first_append_facts_resolve_while_the_main_pool_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_sqlite_path(&dir.path().join("hub.sqlite"), &Default::default())
+            .await
+            .expect("database");
+        let tenant = TenantContext::default();
+        let org_id = tenant.org_id().as_str().to_string();
+        ah_local_db::models::test_insert_minimal_session_row(db.pool(), "s-first", &org_id)
+            .await
+            .expect("session row");
+        {
+            let mut conn = db.pool().acquire().await.expect("connection");
+            RecordingGenerations::start(&mut conn, &org_id, "s-first")
+                .await
+                .expect("generation");
+        }
+        assert!(
+            !std::ptr::eq(db.read_pool(), db.pool()),
+            "premise: a file database has a read pool of its own"
+        );
+        let max = db.pool().options().get_max_connections();
+        let mut held = Vec::new();
+        for _ in 0..max {
+            held.push(db.pool().acquire().await.expect("main connection"));
+        }
+        let (generation, direct) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            identity_facts_on_read_pool(&db, &org_id, "s-first"),
+        )
+        .await
+        .expect("resolved with every main-pool connection held")
+        .expect("read");
+        assert_eq!(generation, Some(1), "the registered generation");
+        assert!(direct.is_none(), "not a direct session");
+        drop(held);
+    }
 
     fn encode_frame(record: &Record) -> Vec<u8> {
         let mut body = Vec::new();

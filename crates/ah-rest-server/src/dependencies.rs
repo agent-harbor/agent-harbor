@@ -216,8 +216,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
 /// Session-Handles milestone M7, and the recording summaries
-/// (`20261111000100_recording_summaries`), which only a single-user server
-/// keeps, and the Manager's evaluation records
+/// (`20261111000100_recording_summaries`) with their event checkpoints
+/// (`20261127000300_recording_event_checkpoints`), which only a single-user
+/// server keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
 /// Manager installed keeps (no real-hosted server installs one yet), the
 /// messages agents sent from an agent mailbox
@@ -246,7 +247,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 49] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 50] = [
     "agents",
     "runtimes",
     "operations",
@@ -282,6 +283,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 49] = [
     "spend_budget_overrides",
     "session_handles",
     "recording_summaries",
+    "recording_event_checkpoints",
     "manager_item_evaluations",
     "email_agent_messages",
     "email_outbound_messages",
@@ -5019,13 +5021,16 @@ impl DefaultServerDependencies {
             ah_hub_metrics::register_collector("group_commit", move || {
                 if let Some(db) = db.upgrade() {
                     let totals = db.hwm_commit_breakdown();
-                    ah_hub_metrics::set_group_commit_totals(
-                        totals.commits,
-                        totals.bumps,
-                        totals.acquire,
-                        totals.statements,
-                        totals.commit,
-                    );
+                    ah_hub_metrics::set_group_commit_totals(ah_hub_metrics::GroupCommitTotals {
+                        commits: totals.commits,
+                        bumps: totals.bumps,
+                        fold_batches: totals.works,
+                        fold_batches_alone: totals.works_alone,
+                        acquire: totals.acquire,
+                        statements: totals.statements,
+                        fold: totals.work,
+                        commit: totals.commit,
+                    });
                 }
             });
         }
@@ -5137,7 +5142,11 @@ impl DefaultServerDependencies {
                     spawn_recordings_index_backfill(Arc::clone(&background_db), recordings_dir);
                 background_abort_handles.push(handle.abort_handle());
             } else {
-                backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir).await?;
+                ah_hub_metrics::in_background(
+                    ah_hub_metrics::Job::StartupBackfill,
+                    backfill_recordings_index_from_events_ahr(&background_db, &recordings_dir),
+                )
+                .await?;
             }
         }
 
@@ -6777,15 +6786,20 @@ fn spawn_recordings_index_backfill(
     db: Arc<Database>,
     recordings_dir: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await {
-            tracing::warn!(
-                path = %recordings_dir.display(),
-                error = %err,
-                "background recordings_index backfill failed"
-            );
-        }
-    })
+    // HHP-M6: its acquires are labelled `startup_backfill`.
+    tokio::spawn(ah_hub_metrics::in_background(
+        ah_hub_metrics::Job::StartupBackfill,
+        async move {
+            if let Err(err) = backfill_recordings_index_from_events_ahr(&db, &recordings_dir).await
+            {
+                tracing::warn!(
+                    path = %recordings_dir.display(),
+                    error = %err,
+                    "background recordings_index backfill failed"
+                );
+            }
+        },
+    ))
 }
 
 const RECORDINGS_INDEX_BACKFILL_YIELD_EVERY: usize = 32;

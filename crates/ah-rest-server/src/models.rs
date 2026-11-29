@@ -110,7 +110,7 @@ fn write_event_to_ahr(
     false
 }
 
-fn durable_session_event_kind(event: &SessionEvent) -> anyhow::Result<(String, String)> {
+pub(crate) fn durable_session_event_kind(event: &SessionEvent) -> anyhow::Result<(String, String)> {
     // One canonical durable form, shared with `ah-local-db`'s own appends
     // (crash-restore account switches) and its account-lineage replay through
     // `DURABLE_ACCOUNT_EVENT_CODEC`.

@@ -361,9 +361,12 @@ impl RecordingSummaries {
         Ok(folds)
     }
 
+    /// Delete `session_id`'s summary and its recording's event checkpoints
+    /// ([`crate::RecordingEventCheckpoints`]), in one transaction.
     pub async fn delete(pool: &sqlx::AnyPool, session_id: &str) -> crate::Result<()> {
-        let sql = portable(pool, "DELETE FROM recording_summaries WHERE session_id = ?").await?;
-        sqlx::query(&sql).bind(session_id).execute(pool).await?;
+        let mut tx = pool.begin().await?;
+        Self::delete_on(&mut tx, session_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -371,6 +374,7 @@ impl RecordingSummaries {
     pub async fn delete_on(conn: &mut sqlx::AnyConnection, session_id: &str) -> crate::Result<()> {
         let sql = portable_conn(conn, "DELETE FROM recording_summaries WHERE session_id = ?");
         sqlx::query(&sql).bind(session_id).execute(&mut *conn).await?;
+        crate::RecordingEventCheckpoints::delete_on(conn, session_id).await?;
         Ok(())
     }
 }

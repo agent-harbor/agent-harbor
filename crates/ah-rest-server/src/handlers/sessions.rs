@@ -3966,9 +3966,20 @@ pub(crate) fn history_loads_of(session_id: &str) -> u64 {
 /// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]), and
 /// export it as `ah_hub_history_loads_total{source}` (HHP audit X1).
 /// `source` names the reader: `session_events`, `wait_state`.
+/// The `caller` of a whole-history read made outside any request or job
+/// ([`ah_hub_metrics::context::current`] is `None`).
+pub(crate) const UNTRACKED_HISTORY_CALLER: &str = "untracked";
+
 pub(crate) fn count_history_load(source: &'static str, session_id: &str) {
     HISTORY_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     ah_hub_metrics::hub().history_loads_total.with(&[source]).inc();
+    // Who read it (HHP-M6): the request or job it ran in, so the readers of
+    // whole histories can be told apart without a label per call site.
+    let context = ah_hub_metrics::context::current();
+    let caller = context
+        .as_ref()
+        .map_or(UNTRACKED_HISTORY_CALLER, |context| context.name.as_ref());
+    ah_hub_metrics::hub().history_load_callers_total.with(&[caller]).inc();
     #[cfg(test)]
     {
         *HISTORY_LOADS_BY_SESSION

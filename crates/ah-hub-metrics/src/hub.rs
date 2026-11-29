@@ -46,6 +46,10 @@ pub struct HubMetrics {
     pub db_pool_max_connections: Family<Gauge>,
     pub db_pool_acquire_duration_seconds: Family<Histogram>,
     pub db_pool_acquire_timeouts_total: Family<Counter>,
+    // Sampled acquisitions made outside any unit of work, by the code that
+    // made them (HHP-M6: what the `unattributed` workload is).
+    pub db_pool_unattributed_samples_total: Family<Counter>,
+    pub db_pool_unattributed_wait_seconds_total: Family<SecondsCounter>,
     pub db_budget_in_flight: Family<Gauge>,
     pub db_budget_limit: Family<Gauge>,
     pub db_admission_shed_total: Family<Counter>,
@@ -62,6 +66,8 @@ pub struct HubMetrics {
     // read at scrape time.
     pub group_commits_total: Family<Counter>,
     pub group_commit_bumps_total: Family<Counter>,
+    pub group_commit_fold_batches_total: Family<Counter>,
+    pub group_commit_fold_rides_total: Family<Counter>,
     pub group_commit_seconds_total: Family<SecondsCounter>,
     // The runtime.
     pub runtime_watchdog_lateness_seconds: Family<Histogram>,
@@ -74,6 +80,9 @@ pub struct HubMetrics {
     pub job_duration_seconds: Family<Histogram>,
     // The hot paths' known costs (HHP audit X1, X2).
     pub history_loads_total: Family<Counter>,
+    /// Whole-history reads by who made them (HHP-M6): the current task
+    /// context's name, a request's `METHOD /route` or a job's `job <name>`.
+    pub history_load_callers_total: Family<Counter>,
     pub history_load_events_total: Family<Counter>,
     /// Bounded reads of a session's history gap, and the events they read
     /// (HHP-M6: a topic's catch-up from a cursor).
@@ -95,6 +104,9 @@ pub struct HubMetrics {
     pub topic_history_only_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
+    // Recordings given event checkpoints by a fold from their start
+    // (HHP-M6).
+    pub recording_checkpoint_fills_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -143,6 +155,18 @@ impl HubMetrics {
                 "Connection acquisitions that hit the pool's acquire timeout.",
                 &["pool", "workload"],
                 Counter::default,
+            ),
+            db_pool_unattributed_samples_total: Family::new(
+                "ah_hub_db_pool_unattributed_samples_total",
+                "Sampled pooled-connection acquisitions made outside any unit of work (one in UNATTRIBUTED_SAMPLE_EVERY), by site: the innermost Agent Harbor frame above the database layers, then the task's outermost one.",
+                &["pool", "site"],
+                Counter::default,
+            ),
+            db_pool_unattributed_wait_seconds_total: Family::new(
+                "ah_hub_db_pool_unattributed_wait_seconds_total",
+                "The acquire wait of the sampled unattributed acquisitions, by site.",
+                &["pool", "site"],
+                SecondsCounter::default,
             ),
             db_budget_in_flight: Family::new(
                 "ah_hub_db_budget_in_flight",
@@ -204,9 +228,21 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            group_commit_fold_batches_total: Family::new(
+                "ah_hub_group_commit_fold_batches_total",
+                "Recording-summary fold batches committed inside the group commits (sharing their fsync).",
+                &[],
+                Counter::default,
+            ),
+            group_commit_fold_rides_total: Family::new(
+                "ah_hub_group_commit_fold_rides_total",
+                "Fold batches by how they committed: rode an append's group commit (outcome=rode) or, with no append within FOLD_RIDE_MAX_WAIT, alone (outcome=alone).",
+                &["outcome"],
+                Counter::default,
+            ),
             group_commit_seconds_total: Family::new(
                 "ah_hub_group_commit_seconds_total",
-                "Seconds the group commits spent, by phase: acquire (a connection), statements (waiting for and holding SQLite's write lock), commit (the fsync).",
+                "Seconds the group commits spent, by phase: acquire (a connection), statements (the bumps: waiting for and holding SQLite's write lock), fold (the fold batches they carried), commit (the fsync).",
                 &["phase"],
                 SecondsCounter::default,
             ),
@@ -267,6 +303,13 @@ impl HubMetrics {
                 &["source"],
                 Counter::default,
             ),
+            history_load_callers_total: Family::new(
+                "ah_hub_history_load_callers_total",
+                "Whole-history reads of a session, by caller: the request (METHOD /route) or job \
+                 that made it, `untracked` outside any.",
+                &["caller"],
+                Counter::default,
+            ),
             topic_history_only_total: Family::new(
                 "ah_hub_topic_history_only_total",
                 "Active-session topics whose followers are served from history only, by reason \
@@ -283,6 +326,12 @@ impl HubMetrics {
             topic_lagged_subscriptions_total: Family::new(
                 "ah_hub_topic_lagged_subscriptions_total",
                 "Topic subscribers told they lagged (slow consumers or a renumbered topic).",
+                &[],
+                Counter::default,
+            ),
+            recording_checkpoint_fills_total: Family::new(
+                "ah_hub_recording_checkpoint_fills_total",
+                "Recordings folded from their start in the background to give them event checkpoints: active sessions whose rows predate checkpoints.",
                 &[],
                 Counter::default,
             ),
@@ -353,6 +402,8 @@ impl HubMetrics {
             &self.db_pool_max_connections,
             &self.db_pool_acquire_duration_seconds,
             &self.db_pool_acquire_timeouts_total,
+            &self.db_pool_unattributed_samples_total,
+            &self.db_pool_unattributed_wait_seconds_total,
             &self.db_budget_in_flight,
             &self.db_budget_limit,
             &self.db_admission_shed_total,
@@ -364,6 +415,8 @@ impl HubMetrics {
             &self.fold_commit_rows,
             &self.group_commits_total,
             &self.group_commit_bumps_total,
+            &self.group_commit_fold_batches_total,
+            &self.group_commit_fold_rides_total,
             &self.group_commit_seconds_total,
             &self.runtime_watchdog_lateness_seconds,
             &self.runtime_stalls_total,
@@ -373,6 +426,7 @@ impl HubMetrics {
             &self.runtime_worker_busy_seconds_total,
             &self.job_duration_seconds,
             &self.history_loads_total,
+            &self.history_load_callers_total,
             &self.history_load_events_total,
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
@@ -385,6 +439,7 @@ impl HubMetrics {
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.recording_checkpoint_fills_total,
             &BuildInfo,
         ]
     }
@@ -470,6 +525,16 @@ pub enum Job {
     Reconciler,
     /// The sweep of ended active-session topics (HHP-M4 F5).
     TopicEviction,
+    /// The recording-summary maintainer's background usage (and warmth)
+    /// fills from a recording's start (HHP-M6). A context only
+    /// ([`crate::context::in_background`]): its acquires are attributed to
+    /// it, it records no job duration.
+    UsageFill,
+    /// The backfills that compare the recordings with their index rows and
+    /// summaries, at start and on each rescan (HHP-M5 X1). A context only,
+    /// as [`Self::UsageFill`]; the summary pass keeps its `summary_fold`
+    /// job duration.
+    StartupBackfill,
 }
 
 impl Job {
@@ -485,6 +550,8 @@ impl Job {
             Job::ScheduledTasks => "scheduled_tasks",
             Job::Reconciler => "reconciler",
             Job::TopicEviction => "topic_eviction",
+            Job::UsageFill => "usage_fill",
+            Job::StartupBackfill => "startup_backfill",
         }
     }
 }
@@ -544,6 +611,9 @@ mod tests {
             Job::Checkpoint,
             Job::ScheduledTasks,
             Job::Reconciler,
+            Job::TopicEviction,
+            Job::UsageFill,
+            Job::StartupBackfill,
         ];
         let labels: Vec<&str> = all.iter().map(|job| job.as_str()).collect();
         assert_eq!(
@@ -558,6 +628,9 @@ mod tests {
                 "checkpoint",
                 "scheduled_tasks",
                 "reconciler",
+                "topic_eviction",
+                "usage_fill",
+                "startup_backfill",
             ]
         );
     }
