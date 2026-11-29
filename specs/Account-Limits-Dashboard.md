@@ -1727,7 +1727,7 @@ as its weekly share allows. The account-limits dashboard only shows this (AL-ARE
 selection behavior. Two selection paths read the account-wide `rolling_5h` window and should
 treat an absent limit correctly:
 
-- the `ai --ah-lite` free-capacity pick (`ah <agent>`'s `auto` account resolution through the
+- the free-capacity pick of a host-home launch (`ah <agent>`'s `auto` account resolution through the
   Multi-Account Selection Policy);
 - the low-5h and round-robin pick of `ah accounts rotate` (`pick_claude_account`).
 

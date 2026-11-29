@@ -105,7 +105,7 @@ socket, never on the system-wide one a `release` build may now serve.
 
 Decisions of 2026-11-04
 ([issue](../issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org)):
-`ai --ah-lite` sessions never use a dev shell's isolated daemon, only the
+the fleet's `ah <agent>` sessions never use a dev shell's isolated daemon, only the
 user's primary daemon, which rollouts upgrade. Isolated daemons are for
 explicit dev-build tests; upgrading one that holds live sessions falls under
 the [Live-Upgrades](Live-Upgrades.md) policy.
