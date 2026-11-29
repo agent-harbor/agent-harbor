@@ -2957,9 +2957,21 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
     let args: Vec<String> =
         cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
+    // Grok has no system-prompt channel Agent Harbor delivers on, so the
+    // base prompt every launch receives (ANC-AREQ4) rides in front of the
+    // task in the headless prompt.
+    let prompt = args
+        .windows(2)
+        .find(|pair| pair[0] == "-p")
+        .map(|pair| pair[1].as_str())
+        .unwrap_or_else(|| {
+            panic!("direct Grok launcher must pass the prompt in headless mode: {args:?}")
+        });
     assert!(
-        args.windows(2).any(|pair| pair == ["-p", "hello"]),
-        "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && prompt.ends_with("\n\nhello"),
+        "direct Grok launcher must pass the base prompt, then the task, in headless mode: \
+         {args:?}"
     );
     assert!(
         args.iter().any(|arg| arg == "--no-memory"),
