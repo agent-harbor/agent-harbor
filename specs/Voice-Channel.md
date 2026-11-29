@@ -6,7 +6,7 @@ last_updated: 2026-11-27
 
 # Voice Channel
 
-<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers -->
+<!-- cspell:words ASR TTS VAD WebRTC WebSockets MCP getUserMedia getDisplayMedia sideband orchestrator-workers WCALL -->
 
 ## Summary
 
@@ -807,9 +807,10 @@ Milestone VMC8 - Urgent Calls:
 
 - The Manager places an urgent call with a reason from the closed list and a
   brief with **Why now**; a session can only propose one.
-- It rings presence-aware, escalates along the user's failover chain, honours
-  quiet hours below `override_for`, and ends as a call request plus a text brief
-  when unanswered.
+- It rings the user's reach order one target at a time (the screen they are
+  at, their phone, their chat channel), honours quiet hours below
+  `override_for`, and ends as a call request plus a text brief when
+  unanswered.
 - Tests: a session's direct urgent call is refused; a call without a listed
   reason is refused; a storm fixture of 20 urgent proposals in an hour rings at
   most `max_per_hour`; a declined situation does not ring again within the
@@ -832,15 +833,18 @@ interrupting them. Urgent calls are rare by design: the Manager must name a reas
 list, every urgent call is recorded with its outcome, a budget limits how often the user is rung,
 and the user can always decline.
 
-Notification Routing provides the delivery: the `Urgency` levels, failover chains, the built-in
-"Critical → fan out to all available sinks" route, the first response retracting sibling
-deliveries, and quiet hours with `override_for`
+Notification Routing provides the delivery: the `Urgency` levels, the presence-aware reach order
+that rings one target at a time in the order the user set (Critical included, with shorter
+timeouts), failover chains, the first response retracting every other notified target, and quiet
+hours with `override_for`
 ([Notification-Routing.md](Notification-Routing.md),
 [Communication-Channels.md](Communication-Channels.md) `[communication.quiet_hours]`). The
 budget below is the Voice Channel's own: the router has no rate limit on notifications to the user.
 
 _Approved 2026-11-21 by Zahary Karadjov, carrying out the operator's direction of 2026-11-20 that
 an agent may call the user without prior approval when a matter is urgent enough._
+
+_Ringing in turn approved 2026-11-27 by Zahary Karadjov (notif-routing questions 1–2)._
 
 ### What counts as urgent
 
@@ -872,12 +876,20 @@ or answers the session itself. No other agent can ring the user.
 
 1. The call is published as a notification of kind `UrgentCall`, with `urgency` High or Critical
    and `expect_response` set. Its responses are `answer`, `decline`, `later(time)` and `text_me`.
-2. **Ring:** it is delivered first through the presence-aware sink, to the surface where the user
-   is active: the desktop launcher's incoming-call overlay, the WebUI, or a channel.
-3. **Escalation:** if it is unanswered after `ring_timeout_s`, the route's failover chain moves to
-   the next sink the user configured, for example a phone push or a Telegram or Slack voice call,
-   up to `max_escalations` (default 2). A Critical call fans out to all available sinks at once,
-   and the first answer or decline retracts the others.
+2. **Ring:** it is delivered through the presence-aware sink's reach order
+   ([Notification-Routing.md](Notification-Routing.md) § Presence-Aware Resolution), which rings
+   one target at a time in the order the user set in their preferences. The default order is the
+   screen the user is at (the one Agent Harbor client with the most recent input within the last
+   2 minutes: the desktop launcher's incoming-call overlay, the desktop app, the WebUI, or the PWA
+   in the foreground); then the phone (the Agent Harbor app as a real incoming call, else the PWA
+   as a push notification whose tap opens the call); then the chat channel the user last wrote
+   from (Telegram, Slack, …), as a message with the plain situation and an **Open the call** link.
+3. **Escalation:** each target rings for its own timeout (by default `ring_timeout_s`, 45 s)
+   before the next is tried, and a target that is not available (no screen, no app or PWA, no
+   channel) is skipped at once. A Critical call walks the same order with 20 s per target instead
+   of ringing everything at once. Earlier targets stay answerable, and the first answer or decline
+   on any of them retracts every other notified target within 1 s. After the last target, the
+   route's failover chain continues, up to `max_escalations` (default 2).
 4. **Quiet hours:** only urgency at or above `override_for` rings during quiet hours, which is
    Critical by default. A High call waits for the end of quiet hours as a call request.
 5. **End of the chain:** an unanswered call becomes a call request in the inbox, and the brief is
