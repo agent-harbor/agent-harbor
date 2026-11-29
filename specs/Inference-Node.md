@@ -339,7 +339,7 @@ Until both exist, the engines are Nix derivations in the product repository, and
 - **Architectures.** The GPU variants are `linux/amd64` only. `cpu` may add `linux/arm64` later.
 - **Runtime.**
   - uid 65532, no capability.
-  - `--tmpfs /tmp` for Python and PyTorch caches.
+  - `--tmpfs /tmp:exec,size=2g` for Python and PyTorch caches. Docker's default tmpfs is 64 MiB and `noexec`, and the voice engines' phonemizer loads a private copy of libespeak-ng from a temp directory, which `noexec` refuses (found by the voice image's CPU rehearsal, 2026-11-29).
   - The talker's priority comes from `--cpu-shares`; `--cap-add SYS_NICE` is documented as optional tuning only.
   - The key is mounted at `/run/secrets/inference-node-key`.
   - `HEALTHCHECK` runs `ah-inference-node healthcheck`.
@@ -357,8 +357,8 @@ Until both exist, the engines are Nix derivations in the product repository, and
 **One-liners.** Each documented use is one line:
 
 ```sh
-docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shares 8192 --tmpfs /tmp -p 8769:8769 -p 8080:8080 -v ah-inference:/var/lib/ah-inference -v /etc/ah/inference-node-key:/run/secrets/inference-node-key:ro ghcr.io/agent-harbor/inference-node:<ver>-llm
-docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shares 8192 --tmpfs /tmp -p 8769-8772:8769-8772 -v ah-inference:/var/lib/ah-inference -v /etc/ah/inference-node-key:/run/secrets/inference-node-key:ro ghcr.io/agent-harbor/inference-node:<ver>-voice
+docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shares 8192 --tmpfs /tmp:exec,size=2g -p 8769:8769 -p 8080:8080 -v ah-inference:/var/lib/ah-inference -v /etc/ah/inference-node-key:/run/secrets/inference-node-key:ro ghcr.io/agent-harbor/inference-node:<ver>-llm
+docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shares 8192 --tmpfs /tmp:exec,size=2g -p 8769-8772:8769-8772 -v ah-inference:/var/lib/ah-inference -v /etc/ah/inference-node-key:/run/secrets/inference-node-key:ro ghcr.io/agent-harbor/inference-node:<ver>-voice
 ```
 
 On hosts that use the NVIDIA Container Device Interface, `--device nvidia.com/gpu=all` replaces `--gpus all`. Model files are never in the image: they go into the volume on first start (IN-AREQ3).

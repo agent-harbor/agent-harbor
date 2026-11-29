@@ -353,6 +353,17 @@ pub fn launch(
                 "WHISPER__COMPUTE_TYPE".into(),
                 str_arg(cfg, "compute-type", if gpu { "float16" } else { "int8" })?,
             );
+            if !gpu {
+                // Speaches asks ONNX Runtime for its CUDA provider whenever
+                // it is compiled in (its VAD); with no GPU and no driver that
+                // crashes the process instead of falling back to the CPU, so
+                // a CPU engine excludes it (Speaches' `OrtOptions`, nested
+                // settings with `__`).
+                env.insert(
+                    "UNSTABLE_ORT_OPTS__EXCLUDE_PROVIDERS".into(),
+                    r#"["TensorrtExecutionProvider","CUDAExecutionProvider"]"#.into(),
+                );
+            }
             env.insert("UVICORN_HOST".into(), listen.into());
             env.insert("UVICORN_PORT".into(), cfg.port.to_string());
             Ok(Launch {
@@ -590,10 +601,32 @@ args = { context-per-slot = 262144, slots = 8 }"#,
         assert_eq!(l.env["HF_HUB_OFFLINE"], "1");
         assert_eq!(l.env["WHISPER__INFERENCE_DEVICE"], "cuda");
         assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "1");
+        // A GPU engine keeps Speaches' own ONNX Runtime provider choice.
+        assert!(!l.env.contains_key("UNSTABLE_ORT_OPTS__EXCLUDE_PROVIDERS"));
         assert_eq!(
             l.warmup_post.as_deref(),
             Some("/api/ps/Systran/faster-whisper-large-v3")
         );
+    }
+
+    /// Regression (found by the CPU rehearsal of the voice image in Docker,
+    /// 2026-11-29): with no GPU and no driver, Speaches' VAD asked ONNX
+    /// Runtime for its CUDA provider and the process died with SIGSEGV. A
+    /// CPU engine excludes that provider.
+    #[test]
+    fn a_cpu_speaches_engine_excludes_the_cuda_provider() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("faster-whisper-tiny").unwrap();
+        let cfg = engine(
+            "capability = \"stt\"\nengine = \"speaches\"\nmodel = \"faster-whisper-tiny\"\nport = 8771\n",
+        );
+        let l = launch(&cfg, model, Path::new("/m/tiny"), "127.0.0.1", None).unwrap();
+        assert_eq!(l.env["WHISPER__INFERENCE_DEVICE"], "cpu");
+        assert_eq!(l.env["CUDA_VISIBLE_DEVICES"], "");
+        let excluded: Vec<String> =
+            serde_json::from_str(&l.env["UNSTABLE_ORT_OPTS__EXCLUDE_PROVIDERS"]).unwrap();
+        assert!(excluded.contains(&"CUDAExecutionProvider".to_string()));
+        assert!(excluded.contains(&"TensorrtExecutionProvider".to_string()));
     }
 
     #[test]
