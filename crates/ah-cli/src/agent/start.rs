@@ -12629,6 +12629,19 @@ impl AgentStartArgs {
                 let interpose_dll_refs: Vec<&std::path::Path> =
                     interpose_dlls.iter().map(|p| p.as_path()).collect();
 
+                // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+                // § "Who loads the daemon key"): a process in the sandbox
+                // never tries to load the daemon key itself. Set last, so
+                // nothing pushed above can unset it, mirroring the Linux
+                // setup helper's placement.
+                env_vars.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case(ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV)
+                });
+                env_vars.push((
+                    ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV.to_string(),
+                    ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
+                ));
+
                 launch_preparation.handoff();
                 let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                     &full_cmd,

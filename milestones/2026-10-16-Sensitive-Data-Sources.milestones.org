@@ -616,7 +616,96 @@ Manager decisions (fsa-mgr; reversible by the operator):
 - [ ] macOS and Windows: build and run the SDS3 suites on those platforms (the code is platform-neutral; SQLCipher's CommonCrypto/OpenSSL providers are SDS2's pending-CI item).
   - [ ] macOS (executor: m3, m3:sds3-macos@fsa-mgr, new driver 2026-11-27): build and run the SDS3 suites (history.sqlite, daemon.sqlite keying, the foreign helper, the segment index and its format upgrade) and fix what is platform-specific; the macOS sandbox marker and the Keychain item's reach (plan step 2).
     - [X] Result of the first macOS run (m3, Darwin 25.5 arm64, 2026-11-27): the SDS3 suites build and pass with =just test-rust-package-focused= (injected keys, no Keychain access). =ah-local-db= =sds3_migration=, =sds3_daemon_encrypt=, =sds3_key_logging=, =sds3_history_store_seam=, =sds3_chat_session_seam=, =sds3_session_index_seam=, =sds3_session_index_features=, =sds3_history_fts5=, =sds3_daemon_keyed_open=, =sds3_daemon_db_keying=, =sds3_test_key_custody_guard=, =in_process_open_keeps_sqlite_locks=, =migration_policy=: 73/73 passed (SQLCipher with FTS5 builds and opens on macOS). =ah-cli= =sds3_daemon_db_keying=, =sds3_sandboxed_daemon_routes=, =sds3_keying_end_to_end=, =sds3_foreign_helper=, =sds3_session_writer_helper=, =session_search_server=: 22 run, 22 passed, 1 skipped (the =#[ignore]=d sandboxed child of the snapshot-intent test, which its parent spawns). =ah-foreign-helper= =helper_fail_closed=: 2/2. *Not covered on macOS:* =sds3_keying_end_to_end= is =#![cfg(target_os = "linux")]= (it needs the real Linux sandbox), so it compiles to zero tests here, as do the Linux-only parts of =session_search_server=; the macOS launchers still set no =AH_AGENT_SANDBOX= marker (=issues/2026-11-27-the-macos-launchers-do-not-set-the-sandbox-marker-ah-agent-sandbox.org=), and the Keychain item's reach from a sandboxed agent is unmeasured (=issues/2026-11-27-the-keychain-items-reach-from-a-sandboxed-macos-agent-is-not-measured.org=; plan step 2). The segment-format upgrade test (=sds3_segment_format_upgrade=) had not landed, so it is not run. A fresh checkout needs =git submodule update --init platform= before cargo can load the workspace.
-  - [ ] Windows (executor: eli-pc, eli-pc:sds3-windows@fsa-mgr, new driver 2026-11-27): the same on Windows, including the conversion's close-before-rename and the Windows sandbox marker and Credential Manager reach.
+  - [X] Windows (executor: eli-pc, eli-pc:sds3-windows@fsa-mgr, new driver 2026-11-27): built and ran every listed suite natively on eli-pc (plain =cargo=/=just= in the dev env, the standing operator exception; =repro run setup-strawberry-perl= once, so =openssl-src= compiles under a native perl instead of failing under the ambient MSYS one, per =repro.nim='s own diagnostic). =CARGO_TARGET_DIR= and the test temp root pointed at the host's spare data volume (=AH_TEST_TMPDIR_BASE=), never the system drive. =ah-local-db=: =sds3_migration= 10/10, =sds3_daemon_encrypt= 1/1 (first real run of the close-before-rename path below), =sds3_key_logging=, =sds3_history_store_seam=, =sds3_chat_session_seam=, =sds3_session_index_seam=, =sds3_session_index_features=, =sds3_history_fts5=, =sds3_daemon_keyed_open=, =sds3_daemon_db_keying=, =sds3_test_key_custody_guard=, =migration_policy= all green after the fixes below; =in_process_open_keeps_sqlite_locks= is =#![cfg(unix)]= by design (POSIX advisory locks are process-wide and closing any descriptor drops them all; Windows locks are per-handle, so the bug class the test pins cannot occur there) and correctly builds to zero tests. =sds3_segment_format_upgrade= is session-archive's (not landed on =agents= yet; owner has =fts_segment_upgrade.rs=, "Do not collide"), so it is not in this run. =ah-cli=: =sds3_foreign_helper= 1/1, =sds3_session_writer_helper= and =session_search_server= green after the fixes below; =sds3_daemon_db_keying= (=#![cfg(unix)]=), =sds3_sandboxed_daemon_routes= (=#![cfg(unix)]=) and =sds3_keying_end_to_end= (=#![cfg(target_os = "linux")]=) each build to zero tests, by the same design as Linux's own keying-on work being Linux-first. =ah-foreign-helper= =helper_fail_closed= 1/1.
+
+    Four Windows-only bugs found and fixed, none in product code: (1)
+    =sds3_test_key_custody_guard='s =custody_resolution= fixture used =/keys=
+    as "an absolute path," which =Path::is_absolute()= agrees with only on
+    Unix (no drive letter) — a =const ABS_KEYS_DIR= picks a real absolute
+    path per platform. (2) =migration_policy='s
+    =python_hook_computes_the_same_checksums_for_the_real_migration_files=
+    passed all 444 pinned migration paths as =argv= to =python3=, long enough
+    (about 36 KB before quoting) to cross Windows' ~32,767-character
+    =CreateProcess= command-line limit (=ERROR_FILENAME_EXCED_RANGE=,
+    =std::process::Command='s os error 206); =check-migrations-append-only.py=
+    now takes argparse's =fromfile_prefix_chars="@"=, and the test writes the
+    list to a file and passes =@<file>= instead. (3)
+    =sds3_session_writer_helper='s =without_temp_names= stripped
+    =.tmp<rand>= segments by splitting on =/= only, a no-op on the =\\=-joined
+    tempfile paths the two writers actually produced, so the two sides'
+    otherwise-identical error text never matched; it now splits on both. (4)
+    =session_search_server='s =CliEnv::command= built the spawned real =ah=
+    binary's environment with =.env_clear()= plus an explicit allowlist that
+    (unlike Linux) omitted every Windows OS-essential variable: without
+    =SystemRoot= in the child's own environment, Winsock's provider catalog
+    (registry entries that embed =%SystemRoot%=, expanded against the
+    process's environment, not a global default) never resolves, and the
+    child's first socket fails closed with =WSAEPROVIDERFAILEDINIT= ("the
+    requested service provider could not be loaded or initialized," os error
+    10106) before reaching any of our code — reproduced on two different
+    ports, not transient. Fixed by restoring the same OS-essential set
+    =ah_sandbox_windows::env_policy::ESSENTIAL_VARS= already names for the
+    identical reason in the sandbox launcher.
+
+    The conversion's close-before-rename (spec: "On Windows the connection
+    closes before the rename, which the platform refuses while another
+    process has the file open (not yet run there)") ran for the first time
+    on real Windows in =sds3_daemon_encrypt='s
+    =test_plaintext_daemon_sqlite_is_encrypted_with_sqlcipher_export=: 1/1
+    passed, so =encrypt_sqlite_in_place='s =#[cfg(windows)]= branch
+    (=crates/ah-local-db/src/history/migration.rs=) is confirmed working, not
+    only written.
+
+    The Windows sandbox marker: neither of the two production Windows launch
+    paths set =AH_AGENT_SANDBOX= (=ah agent start='s sandboxed launch,
+    =crates/ah-cli/src/agent/start.rs=, and =ah sandbox=,
+    =crates/ah-cli/src/sandbox.rs=); both now push it last, mirroring the
+    Linux setup helper's placement, so
+    =ah_local_db::daemon_db_key::process_runs_in_agent_sandbox= sees it on
+    Windows for the first time. =ah-sandbox-windows='s own
+    =SandboxSession::env_vars()= (a separate helper exercised only by
+    =ah-sandbox-windows-e2e-tests=, not called by either production path)
+    still does not set it and was left alone.
+
+    The Credential Manager reach: measured by static review of the launch
+    paths and the interpose shim's hook set, never by touching the real
+    Credential Manager (the standing rule). Both production launch paths run
+    the sandboxed child under the launcher's own Windows token (no
+    AppContainer SID, no restricted/lower-integrity token; =ah-sandbox-windows=
+    does have an AppContainer path, =appcontainer.rs=, but nothing in
+    =ah-cli=/=ah-server= calls it). The interpose shim hooks only
+    filesystem, network and process-creation APIs
+    (=hooks_fs.rs=/=hooks_net.rs=/=hooks_proc.rs=); nothing hooks
+    =advapi32.dll='s =CredReadW=/=CredWriteW=. So a sandboxed Windows process
+    can call =CredReadW= directly and read back any credential the user's
+    logon session holds, with no boundary in either mechanism — worse than
+    Linux, where the readable =daemon-db.key= file could at least be hidden
+    behind the sandbox's own filesystem view (=SENSITIVE_STATE_FILE_NAMES=);
+    a Credential Manager entry is reached by RPC to a system service, not the
+    file system, so that fix has no Windows equivalent. No code follows from
+    this alone (keying stays off in every release build regardless of
+    platform); recorded for the operator's decision in
+    =issues/2026-11-27-the-windows-sandbox-does-not-restrict-credential-manager-reach.org=.
+    Spec amendment: Encrypted-Chat-History-Database.md § "Who loads the
+    daemon key", "Built on Windows (2026-11-27, SDS3 Windows driver,
+    eli-pc)".
+
+    =cargo fmt --check= clean on every changed file. =cargo clippy -p ah-cli
+    -p ah-local-db --no-deps= (with and without =--tests=) first surfaced
+    findings, but every one was in a file this driver never touched
+    (=ah-account-limits=, and =ah-cli='s own =agent/monitor.rs=,
+    =branch_interpose.rs=, =credentials/device_enrollment.rs=,
+    =daemon/status.rs=, =daemon/runtime.rs=) and did not reproduce under
+    =just lint-rust= (below) — a feature-unification artifact of narrowing
+    the package set on this host, not a real finding (confirmed by grepping
+    every clippy run's output for this driver's changed files: none ever
+    appear). =just lint-rust= itself (the Windows CI equivalent,
+    =cargo clippy --locked --workspace --exclude unified-e2e --exclude
+    cgroup-enforcement-tests=, which needs the same =OPENSSL_SRC_PERL= as the
+    test runs, since it is a shebang recipe that bypasses the =just=
+    =windows-shell= wrapper and thus the dev env's auto-detection) passed
+    clean: exit 0, zero warnings, across this workspace and the =platform=
+    submodule. =cargo sort= has nothing to check (no =Cargo.toml= touched).
 - [x] Decide the retention/removal of the SDS8 =history_sync_cursors= sealing path once cursors live in the page-encrypted =history.sqlite= (the new store stores positions in the clear within the encrypted file). — 2026-11-17: settled by the spec (page encryption drops the per-row AEAD envelope, and a sealed position is one): =history.sqlite= keeps positions in the clear; the sealing path stays only in the SDS8 store, which the migration reads, and is retired with it. Recorded in specs/Encrypted-Chat-History-Database.md.
 
 ** SDS4: Lockable history key, sealed ingest spool, recorder sealing
