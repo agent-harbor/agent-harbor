@@ -49,8 +49,29 @@
   against its layer some other way and still not use the default, is not
   decided by the spec; the spec only rules out the silent replacement.
 
-* Notes
+* Evidence
 
-  Found while reviewing FM2 slice S2b, which brought the re-arm keys under
-  the =slow-threshold= rule. Not changed there: the re-arm ruling does not
-  cover =slow-threshold=.
+  - Read, not run: =slow_threshold_for= and =config_value=
+    (=crates/ah-cli/src/session_progress.rs=) and =resolve_slow_threshold=
+    and =ThresholdError=
+    (=crates/ah-notification-routing/src/agent_session_producers.rs=), at
+    =9f3925b945= (=fm2=) and =origin/agents= @ =79a928ab07=. The fallback,
+    the =warn!= text and the doc comment quoted under Observed are the
+    source's; that a repository's =slow-threshold = "0"= or ="5 minutes"=
+    runs with the 1-hour default is inferred from them, not measured.
+  - Found while reviewing FM2 slice S2b, which brought the re-arm keys under
+    the =slow-threshold= rule. Not changed there: the re-arm ruling does not
+    cover =slow-threshold=.
+
+* Related
+
+  - =specs/Configuration.md= § "=[notifications]= Section" (the
+    malformed-value rule).
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=: the
+    2026-11-29 operator rulings and the FM2-S2b note, which apply the rule
+    to the monitor re-arm keys (=configured_monitor_rearm_bounds=).
+  - =issues/2026-11-28-the-notifications-config-key-is-both-ah-tasks-os-notification-toggle-and-the-notifications-table.org=
+    (a configuration that does not load, which =config_value= also turns
+    into "no value").
+  - =issues/2026-10-12-session-slow-is-detected-only-for-ah-review.org=
+    (=session.slow= is resolved only for =ah review=).

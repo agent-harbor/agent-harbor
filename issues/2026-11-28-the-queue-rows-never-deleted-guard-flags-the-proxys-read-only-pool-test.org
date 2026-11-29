@@ -10,9 +10,8 @@
 
 * Observed
 
-  =just test-rust-package ah-notification-routing= on the fm2 host,
-  2026-11-28: 329 of 331 tests pass. One of the two failures is the
-  safety-prompt wording already recorded in
+  329 of 331 =ah-notification-routing= tests pass. One of the two failures
+  is the safety-prompt wording already recorded in
   =2026-11-24-the-parked-safety-prompt-test-expects-the-old-refusal-wording.org=;
   the other is:
 
@@ -43,9 +42,28 @@
   table). The first keeps the guard's purpose without a workaround in the
   test.
 
-* Notes
+* Evidence
 
-  Found while running the package tests of FM2-S2 (the proxy re-arm), which
-  adds =MonitorPresence::observe= to =agent_session_presence.rs= of the same
-  crate and touches neither file above. The guard landed in =e9d4ac5a3c=
-  (2026-11-26); the read-pool test's statement in =3826af62c1= (2026-11-27).
+  - =just test-rust-package ah-notification-routing= on the fm2 host,
+    2026-11-28, at =88f0755d7a=: 331 run, 329 passed, the failure above
+    among the two.
+  - The flagged statement is in =daemon_access.rs='s in-source
+    =#[cfg(test)]= module, which asserts that the read-only pool refuses
+    =DELETE FROM agent_session_events= (read from the source, as quoted
+    under Expected).
+  - The guard landed in =e9d4ac5a3c= (2026-11-26); the read-pool test's
+    statement in =3826af62c1= (2026-11-27).
+  - Found while running the package tests of FM2-S2 (the proxy re-arm),
+    which adds =MonitorPresence::observe= to =agent_session_presence.rs= of
+    the same crate and touches neither file above.
+
+* Related
+
+  - =issues/2026-11-24-the-parked-safety-prompt-test-expects-the-old-refusal-wording.org=
+    (the other failure of the same package run).
+  - =milestones/2026-11-25-Single-Instance-Work.milestones.org=: the queue
+    foreign-write watch the guard protects (the item that landed with
+    =e9d4ac5a3c=), and RA-M7b, whose slice 1 (=3826af62c1=) added the
+    proxy's read-only pool and its test.
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM2
+    slice S2).

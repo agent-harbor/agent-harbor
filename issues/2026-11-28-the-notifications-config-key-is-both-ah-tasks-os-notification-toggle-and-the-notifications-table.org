@@ -27,20 +27,21 @@
   At =88f0755d7a= a configuration file that sets the =[notifications]= table
   fails ah-cli's typed =Config= (=TaskConfig::notifications: Option<bool>=),
   so =load_config= errors and every command that loads configuration fails:
-  the S2 working tree's debug =ah= (its =TaskConfig= is =88f0755d7a='s),
-  running =ah config get notifications= with
-  =[notifications] monitor-rearm-max = 3= in a repository's
-  =.agents/config.toml=, printed =Error: invalid type: map, expected a
-  boolean=. =ah agent start= therefore could not read the S2 re-arm keys at
-  all; the S2 review's =the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config=
-  failed on it. In the other direction, S2 typed the key in the root schema
-  as the table, and a file layer holding the toggle then failed validation
-  and was dropped whole (=a_scalar_notifications_toggle_still_loads_its_layer=).
+
+  #+begin_example
+  Error: invalid type: map, expected a boolean
+  #+end_example
+
+  =ah agent start= therefore could not read the S2 re-arm keys at all. In
+  the other direction, S2 typed the key in the root schema as the table, and
+  a file layer holding the toggle then failed validation and was dropped
+  whole.
 
   The S2 review made both shapes load again: the root schema admits a
   boolean or string beside the table (=notifications_key_schema=), and
   =TaskConfig::notifications= reads a table as unset
-  (=toggle_unless_table=).
+  (=toggle_unless_table=). A string toggle still fails (Evidence, the
+  2026-11-29 entry).
 
 * Expected
 
@@ -52,16 +53,33 @@
   =toggle_unless_table=. That moves a key existing files may set at the
   root, so it needs an operator decision on migrating them.
 
-* Notes
+* Evidence
 
-  Found while reviewing FM2-S2, which added the two re-arm keys to
-  =[notifications]=. The S2 commit keeps both shapes loading and renames
-  nothing.
+  - 2026-11-28, the FM2-S2 working tree's debug =ah= (its =TaskConfig= is
+    =88f0755d7a='s): =ah config get notifications= with
+    =[notifications] monitor-rearm-max = 3= in a repository's
+    =.agents/config.toml= printed =Error: invalid type: map, expected a
+    boolean=. The S2 review's
+    =the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config=
+    failed on it; =a_scalar_notifications_toggle_still_loads_its_layer=
+    covers the other direction (a toggle layer dropped by the table schema).
+  - Found while reviewing FM2-S2, which added the two re-arm keys to
+    =[notifications]=. The S2 commit keeps both shapes loading and renames
+    nothing.
+  - 2026-11-29 (FM2 slice S2b): a file layer that sets the toggle as a
+    string (=notifications = "no"=, the shape =ah task --notifications=
+    writes to its flag layer) still fails ah-cli's typed =Config=:
+    =toggle_unless_table= refuses a string ("invalid type: string, expected
+    a boolean"), so =load_config= errors. =ah agent start='s re-arm bounds
+    keep their defaults for a configuration that does not load
+    (=the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config=).
 
-  2026-11-29 (FM2 slice S2b): a file layer that sets the toggle as a string
-  (=notifications = "no"=, the shape =ah task --notifications= writes to its
-  flag layer) still fails ah-cli's typed =Config=: =toggle_unless_table=
-  refuses a string ("invalid type: string, expected a boolean"), so
-  =load_config= errors. =ah agent start='s re-arm bounds keep their defaults
-  for a configuration that does not load
-  (=the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config=).
+* Related
+
+  - =specs/Configuration.md= § "=[task]= Section" and § "=[notifications]=
+    Section"; =specs/CLI/task.md= ("Notifications System").
+  - =specs/Agent-Notification-Channel.md= (the monitor re-arm keys).
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (FM2
+    slices S2 and S2b, whose notes cite this issue).
+  - =issues/2026-11-29-a-malformed-slow-threshold-falls-back-to-the-default-instead-of-being-reported-against-its-layer.org=
+    (the same =[notifications]= section's malformed-value rule).

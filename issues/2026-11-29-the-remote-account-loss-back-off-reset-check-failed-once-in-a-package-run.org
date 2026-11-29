@@ -10,9 +10,8 @@
 
 * Observed
 
-  In =just test-rust-package llm-api-proxy --no-fail-fast= (2026-11-29, 1681
-  tests, =--profile single=, a host with about 14 GiB available), the test
-  failed at =remote_account_loss.rs:657= after 8.6 s:
+  In a full =llm-api-proxy= package run the test failed at
+  =remote_account_loss.rs:657= after 8.6 s:
 
   #+begin_example
   the first failure after a served tunnel waits the first wait again: [6514, 7568]
@@ -20,9 +19,7 @@
 
   The two failed requests after the reset were 1054 ms apart, against the
   check's =>= 395 && < 1000=. The same test run focused six times right
-  after (=just test-rust-package-focused llm-api-proxy --test
-  remote_account_loss with_no_account_left_the_agent_is_told_and_the_relay_backs_off=)
-  passed each time, in 7.4 to 7.9 s.
+  after passed each time, in 7.4 to 7.9 s.
 
 * Expected
 
@@ -37,9 +34,26 @@
   reset check reads those stamps too, so client-side lateness would still
   show.
 
-* Notes
+* Evidence
 
-  Found during the FM2 slice S2b review. Not investigated further there.
-  The test's log for the failing run was
-  =~/.aht-45083a1c/run-3963400/ah-serve-remote-tests/with_no_account_left_the_agent_is_told_and_the_relay_backs_off-324010.log=
-  (a per-run directory, not kept).
+  - The failing run: =just test-rust-package llm-api-proxy --no-fail-fast=,
+    2026-11-29, 1681 tests, =--profile single=, a host with about 14 GiB
+    available, on =9f3925b945= (=fm2=) plus the FM2-S2b working tree.
+  - The six passing focused runs:
+    =just test-rust-package-focused llm-api-proxy --test remote_account_loss
+    with_no_account_left_the_agent_is_told_and_the_relay_backs_off=.
+  - The test's log for the failing run was
+    =~/.aht-45083a1c/run-3963400/ah-serve-remote-tests/with_no_account_left_the_agent_is_told_and_the_relay_backs_off-324010.log=
+    (a per-run directory, not kept).
+  - Found during the FM2 slice S2b review. Not investigated further there:
+    whether the relay or the test's client is late is not established.
+
+* Related
+
+  - =specs/LLM-Request-Capture.md= LRC-AREQ5 (the re-registration back-off).
+  - =issues/2026-11-08-a-session-bound-to-a-removed-account-is-refused-until-its-agent-is-relaunched.org=
+    (the issue whose fix added =remote_account_loss.rs= and the back-off).
+  - =f309bb9593= (=test(llm-api-proxy): time the re-registration back-off
+    from the send=), the fix of the same kind of failure in section 2.
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= (the
+    FM2-S2b note, which records this run).
