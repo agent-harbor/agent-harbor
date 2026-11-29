@@ -187,7 +187,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Lines added plus lines edited (numstat's added lines), without generated, vendored and lock files.",
+      "description": "Lines added plus lines edited (numstat's added lines), without generated, vendored and lock files. Documentation (file type documentation) is hand-written and counts.",
       "gridPos": {
         "x": 12,
         "y": 0,
@@ -281,7 +281,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Lines added plus edited per file type, every repository (the per-type recording rule carries no repo label).",
+      "description": "Lines added plus edited per file type, every repository (the per-type recording rule carries no repo label). generated, vendored, lockfile and documentation are classes of files, not languages: a path is in the first of them it belongs to.",
       "gridPos": {
         "x": 12,
         "y": 9,

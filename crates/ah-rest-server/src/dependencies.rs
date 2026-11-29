@@ -239,14 +239,15 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261123000100_workspace_breaker_states`), which the dispatch gate
 /// writes beside the spend ledger and no hosted path reads or writes yet, and
 /// the VCS activity metrics' commit cache and last report
-/// (`20261126001300_vcs_activity_metrics`) and author registry
-/// (`20261127000100_vcs_activity_authors`), which only a single-tenant daemon
+/// (`20261126001300_vcs_activity_metrics`), author registry
+/// (`20261127000100_vcs_activity_authors`) and forge import lookups
+/// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
 /// or server keeps (a multi-tenant server refuses to run the consumer). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 49] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 50] = [
     "agents",
     "runtimes",
     "operations",
@@ -296,6 +297,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 49] = [
     "vcs_activity_reports",
     "vcs_authors",
     "vcs_author_features",
+    "vcs_forge_lookups",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
