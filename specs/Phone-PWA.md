@@ -102,6 +102,8 @@ browser only: a touch screen (`pointer: coarse`), not already the installed app
 - **Not now** hides the banner on that browser (its local storage) until the site's data is
   cleared. Installing from the browser's menu stays possible.
 
+_☐ Proposed 2026-11-29 (PHN-M1: the spec named only an iOS guide), approval pending._
+
 References: [web.dev, How to provide your own in-app install experience](https://web.dev/articles/customize-install);
 [MDN, `display-mode`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/display-mode).
 
