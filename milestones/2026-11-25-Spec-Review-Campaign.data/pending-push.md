@@ -1,6 +1,6 @@
 <!-- cspell:disable -->
 
-# Commits waiting for the `agents` push
+# Commits that waited for the `agents` push
 
 Operator decision of 2026-11-29 (relayed by main-manager): no direct push to the `agents` branch of
 agent-harbor or platform until the consolidated landing (land-queue3@agent-upgrades) reports its
@@ -23,3 +23,16 @@ row. The audit of these commits for gap records is `~/spec-review-run/reports/ga
 Open: the report of y4ah8 says "all five commits" are pending but lists four; check the clone. No campaign session is running
 under the hold now. Earlier sessions (before the hold) landed their agent-harbor and platform commits
 directly.
+
+## Status 2026-11-29 21:15
+
+The hold was lifted at about 20:40 (landing `be610611c7`). Landed so far:
+
+- platform clones (direct fast-forward push): `r4ap1` platform at `c31c382034`; `y4ap9` platform at `7341c50`
+  (13 commits).
+- agent-harbor, through the landing queue (branch registered without `--manager`, because the hub knows no
+  session named after the manager): `z4ah11` landed at `9ab40f784a`; `r4ap1` at `f76c11c001`; `z3ap33` too
+  (see `experiment/landing-report-land2-b003.md`).
+- Still to land: `r4ah1` (7 commits) and `y4ah8` (4 commits), session `land2-b002`.
+
+Landing reports: `experiment/landing-report-*.md`.
