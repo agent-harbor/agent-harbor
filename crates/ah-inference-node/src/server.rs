@@ -259,11 +259,19 @@ async fn load(State(state): State<AppState>) -> Json<Load> {
     let mut engines = Vec::new();
     for cfg in &state.node.engines {
         let name = crate::supervisor::engine_name(cfg);
+        // The engine's own port: a fronted engine's public port is the front.
+        let port = crate::front::engine_port(&state.node, cfg);
         let (busy, capacity) = match cfg.engine.as_str() {
             // llama-server's GET /slots lists every slot with is_processing.
+            // With the node's key on its port (--api-key-file), /slots needs
+            // the key too.
             "llama-cpp" => match state
-                .http
-                .get(format!("http://127.0.0.1:{}/slots", cfg.port))
+                .key
+                .iter()
+                .fold(
+                    state.http.get(format!("http://127.0.0.1:{port}/slots")),
+                    |req, key| req.bearer_auth(key.as_str()),
+                )
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())
@@ -280,7 +288,7 @@ async fn load(State(state): State<AppState>) -> Json<Load> {
             // The talker's GET /health reports its connected clients.
             "voice-talker" => match state
                 .http
-                .get(format!("http://127.0.0.1:{}/health", cfg.port))
+                .get(format!("http://127.0.0.1:{port}/health"))
                 .send()
                 .await
                 .and_then(|r| r.error_for_status())

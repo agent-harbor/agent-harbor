@@ -65,6 +65,14 @@ pub fn effective(node: &NodeConfig, cfg: &EngineConfig) -> (EngineConfig, String
     (cfg.clone(), node.listen.clone())
 }
 
+/// The loopback port where the node itself reaches an engine (its health
+/// probe, warm-up and load queries): the engine's own port, or a fronted
+/// engine's internal port. The public port of a fronted engine is the front,
+/// which answers 401 to anything without the key.
+pub fn engine_port(node: &NodeConfig, cfg: &EngineConfig) -> u16 {
+    effective(node, cfg).0.port
+}
+
 /// Compares two byte strings in time that depends only on their lengths.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

@@ -339,9 +339,11 @@ impl Supervisor {
                 s.settings_digest = digest;
             })
             .await;
+            // Probed on the engine's own port: for a fronted engine the
+            // public port is the key-checking front (IN-AREQ9).
             let health = format!(
                 "http://127.0.0.1:{}{}",
-                cfg.port, prepared.launch.health_path
+                prepared.engine_port, prepared.launch.health_path
             );
             let warmup = prepared
                 .launch

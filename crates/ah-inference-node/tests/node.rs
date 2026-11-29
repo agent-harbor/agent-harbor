@@ -389,3 +389,72 @@ fn the_settings_digest_follows_the_configuration() {
     );
     assert_ne!(launch(&a), launch(&b));
 }
+
+/// Regression (found in IN3's GPU smoke run, 2026-11-29): an engine the node
+/// fronts (no key support of its own, a key, a listen address beyond
+/// loopback) binds to its internal loopback port, and its public port belongs
+/// to the key-checking front, which answers 401 without the key. The
+/// supervisor probed the public port, so such an engine never became ready.
+/// It must probe the engine's own port. The front is not started here, so a
+/// probe of the public port finds nothing at all.
+#[tokio::test]
+async fn a_fronted_engine_becomes_ready_through_its_internal_port() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let data = b"a stand-in talker model\n".to_vec();
+    let sha = hex::encode(Sha256::digest(&data));
+    std::fs::write(
+        dir.join("catalog.toml"),
+        format!(
+            "schema = \"{CATALOG_SCHEMA}\"\n[[model]]\nid = \"talker\"\ndescription = \"t\"\nengine = \"voice-talker\"\ncapabilities = [\"dialogue\"]\nlicense = \"MIT\"\nrevision = \"r\"\n[[model.file]]\npath = \"weights.bin\"\nurl = \"http://127.0.0.1:9/weights.bin\"\nsize = {}\nsha256 = \"{sha}\"\n",
+            data.len()
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("key"), "s3cret\n").unwrap();
+    // The engine binds to public + 10000 (front::INTERNAL_PORT_OFFSET), so
+    // pick a free internal port and derive the public one from it.
+    let internal = loop {
+        let p = free_port();
+        if p > ah_inference_node::front::INTERNAL_PORT_OFFSET {
+            break p;
+        }
+    };
+    let public = internal - ah_inference_node::front::INTERNAL_PORT_OFFSET;
+    let engine = fixture_engine(&dir);
+    std::fs::write(
+        dir.join("node.toml"),
+        format!(
+            "[inference-node]\nlisten = \"0.0.0.0\"\nport = {}\napi-key-file = \"{}\"\nmodels-dir = \"{}\"\ncatalog = \"catalog.toml\"\npull-on-start = false\nprograms = {{ voice-talker = \"{}\" }}\n[[inference-node.engine]]\nname = \"llm\"\ncapability = \"dialogue\"\nengine = \"voice-talker\"\nmodel = \"talker\"\nport = {public}\n",
+            free_port(),
+            dir.join("key").display(),
+            dir.join("models").display(),
+            engine.display(),
+        ),
+    )
+    .unwrap();
+    let (file, catalog) = ConfigFile::load(&dir.join("node.toml")).unwrap();
+    let manager = ModelManager::new(&file.node.models_dir, None).unwrap();
+    let model = file.node.models_dir.join("talker/weights.bin");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, &data).unwrap();
+    manager.verify(catalog.get("talker").unwrap()).unwrap();
+
+    let sup = Arc::new(Supervisor::new(
+        Arc::new(file.node),
+        Arc::new(catalog),
+        manager,
+        GpuTool::default(),
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(sup.clone().run(rx));
+    wait_for_state(&sup, |s| *s == EngineState::Ready, "ready").await;
+    // The engine was started on the internal port, bound to loopback.
+    let argv = std::fs::read_to_string(dir.join("argv.txt")).unwrap();
+    assert!(
+        argv.contains(&format!("--port {internal}")) && argv.contains("--host 127.0.0.1"),
+        "{argv}"
+    );
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), task).await.unwrap().unwrap();
+}
