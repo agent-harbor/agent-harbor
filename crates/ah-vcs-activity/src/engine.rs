@@ -22,7 +22,8 @@
 //!    and the zero-context patch in one `git log -p`, the blinded patch ids
 //!    with the periodic merge detector's options
 //!    ([`ah_badge_attribution::MIRROR_PATCH_LOG_OPTIONS`]), the
-//!    `linguist-generated` / `linguist-vendored` attributes at the commit,
+//!    `linguist-generated` / `linguist-vendored` / `linguist-documentation`
+//!    attributes at the commit,
 //!    and the signing key of each commit's own signature header (`git log
 //!    --pretty=raw`, parsed by [`crate::identity`], never verified).
 //!    The rest are `backlog`; a commit whose blobs cannot be read is
@@ -63,7 +64,7 @@ use tracing::{debug, warn};
 use crate::count::{
     AuthorPolicy, CommitFacts, CountedRemote, UnresolvedAuthor, count, counted_date,
 };
-use crate::file_types::{FILE_TYPE_MAP_VERSION, PathAttributes, file_type};
+use crate::file_types::{FILE_TYPE_MAP_VERSION, LINGUIST_ATTRIBUTES, PathAttributes, file_type};
 use crate::forge::ForgeImportSettings;
 use crate::hunks::parse_patch;
 use crate::identity::{FeatureKind, SigningKey, signature_headers, signing_key_of_signature};
@@ -898,8 +899,8 @@ fn patch_ids_of(
     Ok(ids)
 }
 
-/// The `linguist-generated` and `linguist-vendored` attributes of `paths`
-/// in `commit`'s own tree (`git check-attr --source`,
+/// The `linguist-generated`, `linguist-vendored` and `linguist-documentation`
+/// attributes of `paths` in `commit`'s own tree (`git check-attr --source`,
 /// <https://git-scm.com/docs/git-check-attr>).
 fn attributes_of(
     reader: &MirrorReader,
@@ -909,25 +910,20 @@ fn attributes_of(
     let source = format!("--source={commit}");
     let mut attributes = HashMap::new();
     for chunk in paths.chunks(ATTRIBUTE_BATCH) {
-        let mut args: Vec<&str> = vec![
-            "check-attr",
-            "-z",
-            &source,
-            "linguist-generated",
-            "linguist-vendored",
-            "--",
-        ];
+        let mut args: Vec<&str> = vec!["check-attr", "-z", &source];
+        args.extend_from_slice(&LINGUIST_ATTRIBUTES);
+        args.push("--");
         args.extend(chunk.iter().map(String::as_str));
         let output = reader.bytes(&args)?;
         let text = String::from_utf8_lossy(&output);
         let fields: Vec<&str> = text.split('\0').collect();
-        // `-z`: `<path> NUL <attribute> NUL <info> NUL`, two per path, in
-        // the order asked.
+        // `-z`: `<path> NUL <attribute> NUL <info> NUL`, one per attribute
+        // per path, in the order asked.
         for (index, triple) in fields.chunks(3).enumerate() {
             let [_, attribute, info] = triple else {
                 continue;
             };
-            let Some(path) = chunk.get(index / 2) else {
+            let Some(path) = chunk.get(index / LINGUIST_ATTRIBUTES.len()) else {
                 continue;
             };
             let set = *info == "set" || *info == "true";
@@ -935,6 +931,7 @@ fn attributes_of(
             match *attribute {
                 "linguist-generated" => entry.generated |= set,
                 "linguist-vendored" => entry.vendored |= set,
+                "linguist-documentation" => entry.documentation |= set,
                 _ => {}
             }
         }

@@ -142,9 +142,33 @@ forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
 `window` is `7d`, `30d` or `90d`. A rebased, cherry-picked or forked copy of a
 change is counted once, so every change is in exactly one series per window.
 `added + edited` and `removed + edited` are what `git diff --numstat` reports:
-an `edited` line is one replaced in place. Generated, vendored and lock files
-have the file types `generated`, `vendored` and `lockfile`; filter them out
-with `file_type!~"generated|vendored|lockfile"`.
+an `edited` line is one replaced in place.
+
+`file_type` names a language or format by the file's name or extension
+(`rust`, `markdown`, `yaml`, `build`, ..., `other`), except for four classes
+that come first, in this order:
+
+1. `vendored`: a path with a `vendor`, `third_party`, `third-party`,
+   `node_modules` or `.yarn` directory, or marked `linguist-vendored` in
+   `.gitattributes`.
+2. `generated`: a path marked `linguist-generated`, or a file named
+   `*.min.js`, `*.min.css`, `*.pb.go`, `*_pb2.py`, `*.g.dart`, `*.snap` (test
+   snapshots) or `*.designer.cs` (Visual Studio designer code).
+3. `lockfile`: a dependency lock file such as `Cargo.lock`,
+   `package-lock.json` or `go.sum`.
+4. `documentation`: a path marked `linguist-documentation` in
+   `.gitattributes`, for example `docs/** linguist-documentation`. Only the
+   attribute counts; no directory or file name is documentation by itself.
+
+The attributes are read from each commit's own `.gitattributes`, as
+[GitHub Linguist](https://github.com/github-linguist/linguist/blob/main/docs/overrides.md)
+reads them. A path is in the first class it belongs to, so a minified file
+under a documentation directory is `generated`. Filter out what nobody wrote
+by hand with `file_type!~"generated|vendored|lockfile"`; documentation stays
+in, and `file_type!~"generated|vendored|lockfile|documentation"` leaves only
+code and configuration. When the classification rules change, the
+`file_type_map` label of `ah_vcs_activity_info` changes and every commit is
+counted again.
 
 Over OTLP the instruments are named with dots (`ah.vcs.author.commits`);
 a Prometheus that receives OTLP

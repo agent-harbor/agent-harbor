@@ -1,7 +1,7 @@
 ---
 title: VCS Activity Metrics
 status: Approved
-last_updated: 2026-11-27
+last_updated: 2026-11-29
 ---
 
 # VCS Activity Metrics
@@ -14,13 +14,15 @@ last_updated: 2026-11-27
 > `[status:approved]`. ◐ VAM-M1 (the counting engine, deduplication, file
 > types and the local `ah vcs-activity` report), VAM-M2 (OTLP export, the
 > series bound, the author label keys, the Grafana dashboard and recording
-> rules), VAM-M3 (the author registry from local features) and VAM-M4 (the
-> forge import) are implemented; the Prometheus scrape is planned. The
+> rules), VAM-M3 (the author registry from local features), VAM-M4 (the
+> forge import) and VAM-M6 (Q2's generated-list additions and the
+> `documentation` file type) are implemented; the Prometheus scrape is
+> planned. The
 > operator's answers of 2026-11-24 to four design questions are recorded in
 > [§ Decisions](#decisions) as direction ("decided 2026-11-24 by operator").
 >
 > **Milestones:** [2026-11-24-VCS-Activity-Metrics](../milestones/2026-11-24-VCS-Activity-Metrics.milestones.org)
-> (VAM-M0 to VAM-M5).
+> (VAM-M0 to VAM-M6).
 
 ## Overview
 
@@ -67,6 +69,7 @@ message-digest deduplication reused here),
 | Author registry from local features (email, signing keys, etc.) | ✓      | VAM-M3    |
 | Forge import of author features                                 | ✓      | VAM-M4    |
 | Prometheus scrape through the FOBS-M8 surface                   | ☐      | VAM-M5    |
+| Generated-list additions, the `documentation` file type (Q2)    | ✓      | VAM-M6    |
 
 <a id="decisions"></a>
 
@@ -403,14 +406,38 @@ consulted, so their lines are visible and any dashboard can exclude them with
    attribute is set.
 2. `generated`: a path whose `linguist-generated` attribute is set
    (<https://github.com/github-linguist/linguist/blob/main/docs/overrides.md>),
-   or a name ending `.min.js`, `.min.css`, `.pb.go`, `_pb2.py` or `.g.dart`.
+   or a name ending `.min.js`, `.min.css`, `.pb.go`, `_pb2.py`, `.g.dart`,
+   `.snap` or `.designer.cs` (the last two added in VAM-M6, decided with
+   [Q2](#q2) 2026-11-29; names are compared lowercased, so
+   `Form1.Designer.cs` is generated). `.snap` is any file so named, not only
+   one under a `__snapshots__` directory, as the decision names `*.snap`.
 3. `lockfile`: `Cargo.lock`, `package-lock.json`, `yarn.lock`,
    `pnpm-lock.yaml`, `bun.lockb`, `flake.lock`, `poetry.lock`, `uv.lock`,
    `Pipfile.lock`, `Gemfile.lock`, `composer.lock`, `go.sum`, `mix.lock`,
    `pubspec.lock`, `Podfile.lock`.
 
+After the three, VAM-M6 adds a fourth class, decided with [Q2](#q2)
+2026-11-29: `documentation`, a path whose `linguist-documentation`
+attribute is set. Its place (amended in VAM-M6, approval pending operator
+review) is after `vendored`, `generated` and `lockfile`, before the exact names and the
+extensions. A path that is also vendored, generated or a lock file keeps
+that class, so `file_type!~"generated|vendored|lockfile"` excludes exactly
+what it excluded before VAM-M6, and documentation, which is hand-written,
+stays in the hand-written views; a documentation path takes
+`documentation` whatever its name or extension (`docs/Makefile` too).
+Linguist applies the three attributes independently: each only removes a
+file from the language statistics
+(<https://github.com/github-linguist/linguist/blob/main/docs/overrides.md>),
+so it orders nothing, and the order is this label's. Only the attribute
+marks a path (amended in VAM-M6, approval pending operator review): the
+map has no built-in
+documentation paths (Linguist has defaults, such as `docs/` and `README`,
+which `-linguist-documentation` exists to undo; the decision names only
+the paths `.gitattributes` marks), so an unset, `false` or unspecified
+`linguist-documentation` marks nothing and has nothing to undo.
+
 Attributes are read from the commit's own tree with
-`git check-attr --source=<commit> linguist-generated linguist-vendored -- <paths>`
+`git check-attr --source=<commit> linguist-generated linguist-vendored linguist-documentation -- <paths>`
 (<https://git-scm.com/docs/git-check-attr>, Git 2.40 or later), so they are
 the repository's at that commit. `check-attr` is a read-only command that
 `MirrorReader` does not list today; VAM-M1 adds it. As implemented
@@ -426,11 +453,16 @@ undo a vendored path component.
 ### File types
 
 `file_type` is a closed set, mapped from the path by a versioned table in
-code (`FILE_TYPE_MAP_VERSION = 1`, exported as
-`ah_vcs_activity_info{file_type_map="1"}`). The match order is: the three
-classes above; an exact file name; the lowercased last extension; else
-`other`. A changed map bumps the version and recounts the cached commits
-([§ Computation and cost](#cost)). Exact names are compared without regard
+code (`FILE_TYPE_MAP_VERSION = 2`, exported as
+`ah_vcs_activity_info{file_type_map="2"}`). The match order is: the three
+classes above; `documentation`; an exact file name; the lowercased last
+extension; else `other`. A changed map bumps the version and recounts the
+cached commits ([§ Computation and cost](#cost)). Version 2 is VAM-M6's
+map (amended in VAM-M6, approval pending operator review): its two generated names and the
+`documentation` class change what a commit is counted as, so it is the map
+version that moves, by this rule, and `counting_rules` stays `2`; a commit
+cached under version 1 is read again at the next pass, which re-reads its
+attributes with `linguist-documentation`. Exact names are compared without regard
 to ASCII case (amended in VAM-M1, approved 2026-11-29 by operator, relayed by fm-mgr), so `Justfile` and `makefile`, which their
 tools accept, are `build` like `justfile` and `Makefile`; the vendored
 components are directory components (not the file name), as the badges'
@@ -490,9 +522,10 @@ components are directory components (not the file name), as the badges'
 | `notebook`                          | `.ipynb`                                                                                                                                                                              |
 | `svg`                               | `.svg`                                                                                                                                                                                |
 | `vendored`, `generated`, `lockfile` | the classes above                                                                                                                                                                     |
+| `documentation`                     | paths marked `linguist-documentation` (VAM-M6)                                                                                                                                        |
 | `other`                             | everything else (binary formats have no lines whatever their type)                                                                                                                    |
 
-That is 57 values. Exact names win over extensions (`build.gradle.kts` is
+That is 58 values (57 before VAM-M6). Exact names win over extensions (`build.gradle.kts` is
 `build`, not `kotlin`). The mapping is deliberately coarse: it groups what a
 dashboard groups, not what a linguist distinguishes.
 
@@ -1254,8 +1287,9 @@ as the record of what was weighed.
 > Decided 2026-11-29 by operator, relayed by fm-mgr: both. The name-based
 > `generated` list gains `*.snap` and `*.designer.cs`, and a new file type
 > `documentation` takes the paths `.gitattributes` marks
-> `linguist-documentation`. ☐ Planned (VAM-M6): not implemented yet; until
-> then the file-type map v1 applies.
+> `linguist-documentation`. ✓ Implemented in VAM-M6 as the file-type map
+> version 2 (§ "Generated, vendored and lock files" and
+> [§ File types](#file-types)).
 
 <a id="q3"></a>
 
@@ -1389,7 +1423,7 @@ as the record of what was weighed.
 
 ## Implementation
 
-◐ VAM-M1 to VAM-M4 implemented in this layout; the rest is planned:
+◐ VAM-M1 to VAM-M4 and VAM-M6 implemented in this layout; the rest is planned:
 
 - `crates/ah-vcs-activity`: the counting engine (walk, families, changes,
   representatives, windows), the hunk parser, the file-type map, the
@@ -1418,7 +1452,7 @@ as the record of what was weighed.
 
 ## Key Integration Tests
 
-◐ The VAM-M1 to VAM-M4 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
+◐ The VAM-M1 to VAM-M4 and VAM-M6 tests pass; the rest are planned. Every test uses real Git repositories and local bare remotes
 (`file://` and plain paths, with `insteadOf` where a test needs a canonical
 form), a real fetcher round, and no network, as the fetcher's own tests do
 ([Repository-State-Fetcher.md § Key Integration Tests](Repository-State-Fetcher.md#key-integration-tests)).
@@ -1442,7 +1476,7 @@ forge.
 | `vam_rebased_and_cherry_picked_changes_count_once`                     | VAM-M1    | A branch rebased onto another, a cherry-pick, and a fork carrying the same commits count each change once, under the upstream; an empty commit re-created within 14 days counts once.                  |
 | `vam_amended_predecessor_is_not_counted`                               | VAM-M1    | After a force-push of an amended commit, only the new commit counts.                                                                                                                                   |
 | `vam_windows_slide_with_the_clock`                                     | VAM-M1    | Moving the clock moves a commit out of `7d`, keeps it in `30d`; a future author date is skipped and reported.                                                                                          |
-| `vam_generated_vendored_and_lock_files_are_classified`                 | VAM-M1    | `linguist-generated` from `.gitattributes` at the commit, `vendor/`, `Cargo.lock`.                                                                                                                     |
+| `vam_generated_vendored_and_lock_files_are_classified`                 | VAM-M1    | `linguist-generated` at the commit, `vendor/`, `Cargo.lock`. Extended in VAM-M6: `.snap`, `.Designer.cs`; `linguist-documentation` after the three classes, unset or `false` marks nothing.            |
 | `vam_runs_no_git_network_command_of_its_own`                           | VAM-M1    | With a Git wrapper recording argv, every network command is the fetcher's or a lazy blob read through `MirrorReader`.                                                                                  |
 | `vam_reads_a_blobless_mirror_and_a_reprobuild_pool_without_writing_it` | VAM-M1    | A blob-less daemon mirror and a fixture pool: counts are right, the pool's configuration and refs are byte-identical after the pass.                                                                   |
 | `vam_a_label_the_scrubber_would_change_drops_its_pair`                 | VAM-M2    | Added in VAM-M2: a pair whose author label the shield redacts is not exported, and its series are counted in `series_dropped`.                                                                         |

@@ -530,7 +530,7 @@ async fn vam_otlp_series_match_the_local_report() {
                     "counting_rules",
                     &ah_vcs_activity::COUNTING_RULES_VERSION.to_string()
                 ),
-                ("file_type_map", "1")
+                ("file_type_map", "2")
             ]
         ),
         Some(1.0)
