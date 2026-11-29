@@ -123,6 +123,12 @@
   to § "WSIGN-AREQ1" for the 401 case instead of listing it among the
   failures the list survives.
 
+  2026-11-29: part 2 applied in =3357e41d4f= (TDP-AREQ12's design now
+  defers a 401 on a server that requires sign-in to WSIGN-AREQ1). The code
+  already matched. This record stays open for part 1, which waits on the
+  decision. An agent made the amendment; the operator accepts or reverts
+  it.
+
 * Related
 
   - [[file:2026-11-06-the-inbox-lists-sessions-the-daemon-cannot-open-and-next-lands-on-task-not-found.org]] (the sidebar's list and Next; another defect).
