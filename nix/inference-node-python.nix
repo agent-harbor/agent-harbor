@@ -22,9 +22,10 @@
 # plans in crates/ah-inference-node/src/engines.rs); the `*-env` attributes
 # are the bare virtual environments.
 #
-# CUDA: libcuda.so.1 is the driver's, mounted by the NVIDIA container toolkit
-# or provided by NixOS's /run/opengl-driver, so it is never bundled and is
-# allowed to be missing at build time.
+# CUDA: every NVIDIA library comes from PyTorch's `nvidia-*` wheels, which
+# the Q19 licence check covers. libcuda.so.1 is the driver's, mounted by the
+# NVIDIA container toolkit or provided by NixOS's /run/opengl-driver, so it
+# is never bundled and is allowed to be missing at build time.
 
 {
   pkgs,
@@ -32,8 +33,6 @@
   pyproject-nix,
   uv2nix,
   pyproject-build-systems,
-  # The CUDA package set the GPU image uses (nix/inference-node.nix).
-  cuda,
 }:
 let
   python = pkgs.python312;
@@ -48,13 +47,18 @@ let
 
   # The CUDA libraries Speaches' wheels (ctranslate2, onnxruntime-gpu) load
   # from the system rather than from `nvidia-*` wheels; upstream's image takes
-  # them from its nvidia/cuda cuDNN base image.
-  speachesCudaLibs = [
-    cuda.cuda_cudart
-    (lib.getLib cuda.libcublas)
-    (lib.getLib cuda.libcufft)
-    (lib.getLib cuda.libcurand)
-    (lib.getLib cuda.cudnn)
+  # them from its nvidia/cuda cuDNN base image. Here they come from the same
+  # `nvidia-*` wheels the talker and Kokoro-FastAPI already carry (CUDA 12.8,
+  # cuDNN 9), so the voice image holds one copy of each and every NVIDIA file
+  # in it comes from a wheel.
+  speachesCudaWheels = with talker-env.pythonSet; [
+    nvidia-cuda-runtime-cu12
+    nvidia-cublas-cu12
+    nvidia-cufft-cu12
+    nvidia-curand-cu12
+    nvidia-cudnn-cu12
+    # onnxruntime's CUDA provider compiles kernels with NVRTC.
+    nvidia-cuda-nvrtc-cu12
   ];
 
   # Clears the executable-stack flag (PF_X on PT_GNU_STACK) of each ELF64
@@ -89,12 +93,22 @@ let
                     print(f"cleared the executable stack of {path}")
   '';
 
-  # Adds system libraries to a binary wheel's autoPatchelf search and lets
-  # the driver library stay unresolved.
-  withLibs =
-    libs: pkg:
+  # Shell code adding the library directories of the given wheels (those of
+  # PyTorch's `nvidia-*` wheels, and torch's own) to autoPatchelf's search.
+  wheelLibSearch =
+    wheels:
+    lib.concatMapStrings (d: ''
+      for l in ${d}/${python.sitePackages}/nvidia/*/lib ${d}/${python.sitePackages}/torch/lib; do
+        if [ -d "$l" ]; then addAutoPatchelfSearchPath "$l"; fi
+      done
+    '') wheels;
+
+  # Links a binary wheel against the libraries of other wheels and lets the
+  # driver library stay unresolved.
+  withWheelLibs =
+    wheels: pkg:
     pkg.overrideAttrs (old: {
-      buildInputs = (old.buildInputs or [ ]) ++ libs;
+      preFixup = (old.preFixup or "") + wheelLibSearch wheels;
       autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcuda.so.1" ];
     });
 
@@ -131,16 +145,7 @@ let
             lib.unique (lib.filter (d: lib.hasPrefix "nvidia-" d || d == "torch") (direct ++ viaTorch))
           );
         in
-        pkg.overrideAttrs (old: {
-          preFixup =
-            (old.preFixup or "")
-            + lib.concatMapStrings (d: ''
-              for l in ${d}/${python.sitePackages}/nvidia/*/lib ${d}/${python.sitePackages}/torch/lib; do
-                if [ -d "$l" ]; then addAutoPatchelfSearchPath "$l"; fi
-              done
-            '') deps;
-          autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcuda.so.1" ];
-        });
+        withWheelLibs deps pkg;
     in
     # Selected by name; only the selected packages' dependency lists are
     # read, since forcing every value of the scope here would recurse.
@@ -184,7 +189,9 @@ let
         ]
       );
     in
-    pythonSet.mkVirtualEnv name deps;
+    # The package set rides along, so another environment can link against
+    # its wheels.
+    pythonSet.mkVirtualEnv name deps // { inherit pythonSet; };
 
   speachesSrc = fetchRelease {
     url = "https://github.com/speaches-ai/speaches/archive/refs/tags/v0.9.0-rc.3.tar.gz";
@@ -200,7 +207,7 @@ let
     overrides =
       final: prev:
       {
-        ctranslate2 = (withLibs speachesCudaLibs prev.ctranslate2).overrideAttrs (old: {
+        ctranslate2 = (withWheelLibs speachesCudaWheels prev.ctranslate2).overrideAttrs (old: {
           postInstall = (old.postInstall or "") + ''
             find $out -name '*.so*' -type f -exec ${clearExecstack} {} +
           '';
@@ -208,7 +215,7 @@ let
         # The TensorRT provider is dropped: Speaches uses the CUDA and CPU
         # providers, and TensorRT is a separate NVIDIA SDK this image does not
         # carry.
-        onnxruntime-gpu = (withLibs speachesCudaLibs prev.onnxruntime-gpu).overrideAttrs (old: {
+        onnxruntime-gpu = (withWheelLibs speachesCudaWheels prev.onnxruntime-gpu).overrideAttrs (old: {
           postInstall = (old.postInstall or "") + ''
             rm $out/${python.sitePackages}/onnxruntime/capi/libonnxruntime_providers_tensorrt.so
           '';

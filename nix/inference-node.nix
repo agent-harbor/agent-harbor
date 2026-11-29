@@ -198,7 +198,6 @@ let
       pyproject-nix
       uv2nix
       pyproject-build-systems
-      cuda
       ;
   };
 
