@@ -4404,14 +4404,16 @@ safety margin $m = n_{\text{sel}} \cdot b_{\max} \cdot \tau$ (selectors, largest
 rate, plan staleness bound). The proxy keeps serializing unnamed openings (its existing rule), so
 within one site the cap holds exactly. Locally the admission test and the registration of the
 admitted session in the session registry are one transaction per account, so two `ah agent start`
-processes on one device cannot both pass on the same snapshot (`MAS-INV13`). Sites are different:
-each site that holds the account's credential decides from its own snapshot. For an account
-selected from $n_{\text{sel}} > 1$ sites whose sessions reach each other's live set within the
-reading interval, the gate reduces $R_{\text{eff}}$ by $(n_{\text{sel}} - 1)\,\hat E_{0.9}$, the
-agent's 0.9 projected spend of one session (one candidate in flight per other site). Where the sites
-cannot see each other's sessions, each site tests against $1/n_{\text{sel}}$ of the budget, so
-the sum of what they admit never exceeds it, at the price of an idle share at a quiet site; the
-operator can instead name one admission owner (`planner-owner`) that all sites ask.
+processes on one device cannot both pass on the same snapshot (`MAS-INV13`). Across sites the
+planner owner is the admission owner (OD-13): every site asks it to admit an opening of the
+account, and it serializes the openings, so the cap holds across sites as it does within one.
+Only where no planner owner exists does each site that holds the account's credential decide
+from its own snapshot. For an account selected from $n_{\text{sel}} > 1$ such sites whose
+sessions reach each other's live set within the reading interval, the gate reduces
+$R_{\text{eff}}$ by $(n_{\text{sel}} - 1)\,\hat E_{0.9}$, the agent's 0.9 projected spend of one
+session (one candidate in flight per other site). Where the sites cannot see each other's
+sessions, each site tests against $1/n_{\text{sel}}$ of the budget, so the sum of what they admit
+never exceeds it, at the price of an idle share at a quiet site.
 
 **Staleness and fail-open.** The plan carries its hold path, so a stale plan still decays with the
 clock. It is honored until `valid_until_ms` plus a grace of 6 hours, then ignored: selection is the
