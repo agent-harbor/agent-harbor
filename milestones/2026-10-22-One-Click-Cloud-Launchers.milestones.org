@@ -606,9 +606,9 @@
       description: An empty state directory and TLS directory yield certificates, a token with the =_fp_= of =root-ca.crt= in the tmpfs directory only, an unchanged re-run, no re-init of a claimed hub, and a failed step that leaves the hub not listening; =ah login --bootstrap-token= against the HTTPS listener pins and redeems.
       status: pending, not written yet
     - test_name: healthcheck_reports_the_listener_truthfully
-      file: crates/ah-cli/tests/ (to be named at implementation)
+      file: crates/ah-cli/src/server/healthcheck.rs (tests module)
       description: Exit 0 against a healthy hub with the default and the mounted-certificate forms; exit 1 with a one-line reason for a stopped hub, a timeout, a wrong root and a 500; the output never holds a token or key.
-      status: pending, not written yet
+      status: passing (2026-11-29), 10 unit tests in =crates/ah-cli/src/server/healthcheck.rs= (module =server::healthcheck=), reviewed independently; the review's findings (IPv6 unspecified host, proxy environment, trust store, unreadable root, empty =AH_REST_TLS_DIR=) are fixed; the spawned-process exit path is not covered yet
     - test_name: container_form_vm_or_docker_test
       file: to be decided with BPP-M6
       description: The image's one-liner end to end (start, token via exec, login, healthcheck); owned by the image's milestone, the hub-side cases above are this milestone's.

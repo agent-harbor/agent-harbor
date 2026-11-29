@@ -965,14 +965,15 @@ and prints one line naming the reason (refused connection, timeout, certificate,
 status) and nothing else, never a token or a key. It is hidden from `--help`.
 
 - `--url <URL>`: The listener to probe. Default: the hub's own address, from
-  `AH_REST_HOST` (an unspecified address is probed on loopback) and
+  `AH_REST_HOST` (an unspecified address is probed on loopback: `127.0.0.1`, or
+  `localhost` for `::`) and
   `AH_REST_PORT`, with the scheme `https` when `--tls-dir` (default
   `$AH_REST_TLS_DIR`) is set. With neither a URL nor a port it fails, naming
   both.
 - `--tls-dir <DIR>`: Verify the certificate fully (chain, validity, name) with
   `<DIR>/root-ca.crt` as the only trust anchor, so the system's roots play no
-  part. Without `root-ca.crt` (a mounted certificate) the system's roots are
-  used.
+  part. Without `root-ca.crt` (a mounted certificate) the host's trust store is
+  used. The probe never goes through a proxy named in the environment.
 - `--server-name <NAME>`: Verify the certificate for NAME, connecting to the
   address in the URL (which must be an address). For a mounted certificate that
   does not cover `127.0.0.1`.
