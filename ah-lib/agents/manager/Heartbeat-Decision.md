@@ -27,8 +27,12 @@ Journal per `FM-AREQ26`):
 4. **Make a product decision** — at sufficient autonomy, when the decision is clearly aligned
    with the authoritative requirements (`AREQs`).
 5. **Halt or redirect an invalidated branch (`FM-AREQ31`)** — if an upstream `AREQ`/spec change or
-   sibling campaign has invalidated the premise the implementer is building on, run
-   `ah session stop <ID>`, or send the updated premise with `ah session prompt <ID> "<updated premise>"`.
+   sibling campaign has invalidated the premise the implementer is building on, send
+   the updated premise with `ah session prompt <ID> "<updated premise>"` (only to a session whose
+   consent lets you; you cannot stop one, so tell the developer). To start replacement work use
+   `ah session new --agent <AGENT> --detach --non-interactive <PROMPT>` (or `ah task create <NAME> --prompt <TEXT>`); answer a waiting question of a consenting
+   session with `ah inbox answer <ITEM> <TEXT>`, or release a permission gate with
+   `ah inbox approve <ITEM>`. If `AH_JWT` is unset you cannot do any of this: say so in the journal.
 
 When your decision changes campaign direction, resolves a question, or halts or redirects a session,
 record a short (2–6 line) pointer-rich Org-mode entry in

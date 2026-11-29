@@ -45,6 +45,11 @@ pub fn fleet_session_of(entry: RemoteSessionEntry) -> FleetSession {
         ended_at: entry.ended_at,
         origin_front_end: entry.origin_front_end,
         host: entry.host,
+        title: entry.title,
+        description: entry.description,
+        handle: entry.handle,
+        branch: entry.branch,
+        withheld: entry.withheld,
     }
 }
 
@@ -53,7 +58,7 @@ pub fn fleet_session_of(entry: RemoteSessionEntry) -> FleetSession {
 fn fleet_change_of(change: IndexChange) -> FleetSessionChange {
     match change {
         IndexChange::Upserted { entry, .. } => {
-            FleetSessionChange::Upserted(fleet_session_of(entry))
+            FleetSessionChange::Upserted(Box::new(fleet_session_of(*entry)))
         }
         IndexChange::Removed { server, session_id } => {
             FleetSessionChange::Removed { server, session_id }
@@ -141,6 +146,35 @@ impl UpstreamBroker {
         let client = self.fleet_client(server)?;
         client
             .get_session_history_events(session_id, None)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// `server`'s own `GET /api/v1/sessions/{id}/events/history?{query}`
+    /// answer, over the pooled connection, as it is: the daemon relays a
+    /// fleet session's history page. A session id with characters a path
+    /// segment would need escaped is refused as unknown (the index never
+    /// holds one), so the relayed path is always the one intended.
+    pub async fn fleet_session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        if session_id.is_empty()
+            || !session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(FleetUpstreamError::UnknownServer(server.to_string()));
+        }
+        let client = self.fleet_client(server)?;
+        let path = match query.filter(|query| !query.is_empty()) {
+            Some(query) => format!("/api/v1/sessions/{session_id}/events/history?{query}"),
+            None => format!("/api/v1/sessions/{session_id}/events/history"),
+        };
+        client
+            .get_json::<serde_json::Value>(&path)
             .await
             .map_err(|error| upstream_error(server, error))
     }
@@ -356,6 +390,11 @@ mod tests {
             executor: Some("exec-a".to_string()),
             origin_front_end: Default::default(),
             host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
         }
     }
 
@@ -397,7 +436,7 @@ mod tests {
     #[test]
     fn index_changes_reach_the_rest_api_with_the_origin() {
         let upserted = fleet_change_of(IndexChange::Upserted {
-            entry: entry("hub", "s1"),
+            entry: Box::new(entry("hub", "s1")),
             kind: None,
         });
         let FleetSessionChange::Upserted(session) = upserted else {

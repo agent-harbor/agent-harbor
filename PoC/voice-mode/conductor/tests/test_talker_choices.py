@@ -13,9 +13,13 @@ import talker_choices as tc
 
 
 def test_the_built_in_talkers_are_the_defaults():
+    """The cascade first, as the default; MiniCPM-o for experiments only (the
+    operator after window 4b, 2026-11-28: "The Qwen pipeline still works best")."""
     choices = tc.load_choices(None)
-    assert [(c.id, c.kind) for c in choices] == [("minicpm", "realtime"), ("cascade", "cascade")]
-    assert choices[1].label == "Cascaded (Whisper → Qwen → Kokoro)"
+    assert [(c.id, c.kind) for c in choices] == [("cascade", "cascade"), ("minicpm", "realtime")]
+    assert tc.DEFAULT == "cascade" == choices[0].id
+    assert choices[0].label == "Cascaded (Whisper → Qwen → Kokoro)"
+    assert choices[1].label == "MiniCPM-o speech-to-speech (experimental)"
 
 
 def test_more_talkers_come_from_a_file(tmp_path):
@@ -27,7 +31,7 @@ def test_more_talkers_come_from_a_file(tmp_path):
         {"id": "cascade", "label": "Cascade (en, Kokoro)", "kind": "cascade"},
     ]))
     choices = tc.load_choices(path)
-    assert [c.id for c in choices] == ["minicpm", "cascade", "cascade-bg-piper"]
+    assert [c.id for c in choices] == ["cascade", "minicpm", "cascade-bg-piper"]
     assert tc.find(choices, "cascade").label == "Cascade (en, Kokoro)"  # a file entry replaces a built-in one
     bg = tc.find(choices, "cascade-bg-piper")
     assert bg.options == {"tts_url": "http://gpu-server-002.home.arpa:8773/v1", "tts_voice": "dimitar",

@@ -1,0 +1,46 @@
+#+TITLE: The queue-deletion scan flags the proxy test that proves its read pool refuses a DELETE
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor agents 2e926a3cec merged with notif-routing work; the flagged line is from 3826af62c1 ("RA-M7b slice 1"), unchanged by that work
+  :area: crates/ah-notification-routing/tests/agent_session_queue.rs (queue_rows_are_never_deleted); crates/llm-api-proxy/src/daemon_access.rs
+  :related: [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] (the queue is append-only; the foreign-write watch attributes writes by rowid)
+  :END:
+
+* Observed
+
+  =cargo nextest run -p ah-notification-routing --test agent_session_queue= fails
+  =queue_rows_are_never_deleted=:
+
+  #+begin_example
+  these sources delete queue rows, which breaks the foreign-write watch's rowid attribution:
+  [".../crates/llm-api-proxy/src/daemon_access.rs"]
+  #+end_example
+
+  The only match in that file is a test (=daemon_access.rs:268=) asserting that the proxy's
+  read-only pool *refuses* a write:
+
+  #+begin_src rust
+  assert!(
+      sqlx::query("DELETE FROM agent_session_events").execute(&pool).await.is_err(),
+      "the read pool refused a write"
+  );
+  #+end_src
+
+  Nothing deletes queue rows; the scan matches the SQL text in a negative test.
+
+* Expected
+
+  The scan exists to keep the queue append-only (rowid attribution of foreign writes,
+  Agent-Notification-Channel.md). A test that proves a delete is refused does not break that,
+  so the guard should not fail on it. Not otherwise specified. Proposed: the scan skips
+  =#[cfg(test)]= modules and test files, or the proxy test builds its probe statement so the
+  literal does not match (for example, a write to another table, which the read-only pool also
+  refuses).
+
+* Suggested direction
+
+  Fix it in whichever of the two the RA-M7b owner prefers; the gate is red on every branch that
+  runs this binary until then.
