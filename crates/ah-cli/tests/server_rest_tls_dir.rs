@@ -30,8 +30,9 @@ use anyhow::{Context, Result};
 
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
-use fleet_connect_harness::{ah_bin, canonical_root};
+use fleet_connect_harness::{TestLog, UserHost, ah_bin, canonical_root, signal_daemon_stop};
 
+const SUITE: &str = "server-rest-tls-dir";
 const ANNOUNCEMENT: &str = "[ah-rest-server] Server listening on port ";
 
 struct Hub {
@@ -320,5 +321,221 @@ async fn non_loopback_bootstrap_hub_needs_tls_or_the_plain_http_flag() -> Result
     // Loopback needs neither.
     let mut loopback = Hub::spawn(&root, "loopback", &["--rest-port", "0"], &env, Some(&state))?;
     loopback.wait_for_port(Duration::from_secs(180))?;
+    Ok(())
+}
+
+fn files_below(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files_below(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn first_start_init_mints_the_pinned_token_once() -> Result<()> {
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state = root.join("hub-state");
+    let runtime = root.join("hub-runtime");
+    let tls = root.join("tls");
+    for dir in [&state, &runtime, &tls] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let env = [
+        (
+            "AH_BOOTSTRAP_RUNTIME_DIR",
+            runtime.to_str().context("utf-8")?,
+        ),
+        ("AH_REST_TLS_DIR", tls.to_str().context("utf-8")?),
+    ];
+
+    // First start: nothing exists; the hub creates the certificates and a
+    // token pinned to the new root, before it listens.
+    let mut hub = Hub::spawn(&root, "first", &["--rest-port", "0"], &env, Some(&state))?;
+    hub.wait_for_port(Duration::from_secs(180))?;
+    for file in [ROOT_CA_CERT_FILE, SERVER_CHAIN_FILE, SERVER_KEY_FILE] {
+        assert!(
+            tls.join(file).is_file(),
+            "{file} is created: {}",
+            hub.printed()
+        );
+    }
+    let token_file = runtime.join("initial-token");
+    let token = std::fs::read_to_string(&token_file)
+        .with_context(|| format!("the token is staged on the runtime dir; {}", hub.printed()))?
+        .trim()
+        .to_string();
+    let fingerprint =
+        ah_rest_server::tls_internal::root_fingerprint_of_file(&tls.join(ROOT_CA_CERT_FILE))?;
+    assert!(
+        token.ends_with(&format!("_fp_{fingerprint}")),
+        "the token pins the new root"
+    );
+    let mut below_state = Vec::new();
+    files_below(&state, &mut below_state);
+    for file in below_state {
+        let held = std::fs::read(&file).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&held).contains(&token),
+            "the plaintext token must not be on the data volume: {}",
+            file.display()
+        );
+    }
+    assert!(
+        !hub.printed().contains(&token),
+        "the token is never printed"
+    );
+
+    // A restart before the claim changes nothing: same root, same token.
+    let root_before = std::fs::read(tls.join(ROOT_CA_CERT_FILE))?;
+    drop(hub);
+    let mut again = Hub::spawn(&root, "again", &["--rest-port", "0"], &env, Some(&state))?;
+    let port_again = again.wait_for_port(Duration::from_secs(180))?;
+    assert_eq!(root_before, std::fs::read(tls.join(ROOT_CA_CERT_FILE))?);
+    assert_eq!(token, std::fs::read_to_string(&token_file)?.trim());
+
+    // `ah login --bootstrap-token` pins the root from the token and redeems it.
+    let mut log = TestLog::create(SUITE, "first_start_init_mints_the_pinned_token_once")?;
+    let user = UserHost::new(&root)?;
+    let login = user.run_ah(
+        &[
+            "login",
+            "--server",
+            &format!("https://127.0.0.1:{port_again}"),
+            "--bootstrap-token",
+            &token,
+            "--json",
+        ],
+        &mut log,
+    )?;
+    let _ = signal_daemon_stop(&user);
+    assert!(
+        login.status.success(),
+        "login against the pinned HTTPS listener must redeem the token; {}; {}",
+        String::from_utf8_lossy(&login.stderr),
+        again.printed()
+    );
+    drop(again);
+
+    // A claimed hub is left alone: no new token, same certificates.
+    let mut claimed = Hub::spawn(&root, "claimed", &["--rest-port", "0"], &env, Some(&state))?;
+    claimed.wait_for_port(Duration::from_secs(180))?;
+    assert!(!token_file.exists(), "a claimed hub gets no new token");
+    assert_eq!(root_before, std::fs::read(tls.join(ROOT_CA_CERT_FILE))?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn a_failed_first_start_step_stops_the_start() -> Result<()> {
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let runtime = root.join("hub-runtime");
+    std::fs::create_dir_all(&runtime)?;
+    let runtime_arg = runtime.to_str().context("utf-8")?.to_string();
+
+    // The state directory is a file: the init cannot proceed, the hub does
+    // not listen unclaimed.
+    let not_a_dir = root.join("state-is-a-file");
+    std::fs::write(&not_a_dir, b"x")?;
+    let mut broken = Hub::spawn(
+        &root,
+        "broken-state",
+        &["--rest-port", "0"],
+        &[("AH_BOOTSTRAP_RUNTIME_DIR", runtime_arg.as_str())],
+        Some(&not_a_dir),
+    )?;
+    let (status, printed) = broken.wait_for_exit(Duration::from_secs(180))?;
+    assert!(!status.success(), "{printed}");
+    assert!(!printed.contains(ANNOUNCEMENT), "{printed}");
+
+    // A non-loopback bind with an empty certificate directory and no
+    // AH_TLS_SANS cannot get a certificate for the address clients use.
+    let state = root.join("hub-state");
+    std::fs::create_dir_all(&state)?;
+    let tls = root.join("tls-empty");
+    std::fs::create_dir_all(&tls)?;
+    let mut no_sans = Hub::spawn(
+        &root,
+        "no-sans",
+        &["--rest-host", "0.0.0.0", "--rest-port", "0"],
+        &[
+            ("AH_BOOTSTRAP_RUNTIME_DIR", runtime_arg.as_str()),
+            ("AH_REST_TLS_DIR", tls.to_str().context("utf-8")?),
+        ],
+        Some(&state),
+    )?;
+    let (status, printed) = no_sans.wait_for_exit(Duration::from_secs(180))?;
+    assert!(!status.success(), "{printed}");
+    assert!(printed.contains("AH_TLS_SANS"), "{printed}");
+    assert!(
+        !tls.join(SERVER_KEY_FILE).exists(),
+        "nothing is created for a refused start"
+    );
+    Ok(())
+}
+
+fn run_healthcheck(root: &Path, port: u16, tls: &Path) -> Result<std::process::Output> {
+    let home = root.join("healthcheck-home");
+    std::fs::create_dir_all(&home)?;
+    Command::new(ah_bin())
+        .args(["server", "healthcheck", "--timeout", "5"])
+        .env("HOME", &home)
+        .env("AH_HOME", &home)
+        .env("AH_REST_HOST", "127.0.0.1")
+        .env("AH_REST_PORT", port.to_string())
+        .env("AH_REST_TLS_DIR", tls)
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .stdin(Stdio::null())
+        .output()
+        .context("run ah server healthcheck")
+}
+
+/// The real process, as the image's `HEALTHCHECK` runs it: exit 0 against the
+/// live TLS hub with the hub's own environment, and exit 1 with exactly one
+/// line (and no secret) once the hub is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn healthcheck_process_exit_codes_and_single_line() -> Result<()> {
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let tls = root.join("tls");
+    issue(&tls);
+    let mut hub = Hub::spawn(
+        &root,
+        "hc",
+        &["--rest-port", "0"],
+        &[("AH_REST_TLS_DIR", tls.to_str().context("utf-8")?)],
+        None,
+    )?;
+    let port = hub.wait_for_port(Duration::from_secs(180))?;
+    let healthy = run_healthcheck(&root, port, &tls)?;
+    assert!(
+        healthy.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&healthy.stderr),
+        hub.printed()
+    );
+    drop(hub);
+
+    let down = run_healthcheck(&root, port, &tls)?;
+    assert_eq!(down.status.code(), Some(1), "{:?}", down);
+    let stderr = String::from_utf8_lossy(&down.stderr).trim().to_string();
+    assert_eq!(stderr.lines().count(), 1, "one line only: {stderr:?}");
+    assert!(stderr.contains("unhealthy:"), "{stderr}");
+    assert!(
+        !stderr.contains(tls.to_str().unwrap_or("?")),
+        "no path of the key material: {stderr}"
+    );
+    assert!(String::from_utf8_lossy(&down.stdout).trim().is_empty());
     Ok(())
 }
