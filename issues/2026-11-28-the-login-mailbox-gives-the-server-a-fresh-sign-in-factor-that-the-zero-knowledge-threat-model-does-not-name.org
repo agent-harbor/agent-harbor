@@ -1,0 +1,142 @@
+#+TITLE: The login mailbox gives the server a fresh sign-in factor in plaintext, and the zero-knowledge threat model names no such exception
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (awaiting decision)
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03
+  :area: specs/Platform-Login-and-Credential-Sync.md, specs/Credential-Minting-and-Sync.md, specs/Email-Login-Link-Forwarding.md, specs/Communication-Channels.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the credential-sync-and-minting cluster, batch ah-b1), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading specs and a plan. Nothing was run.
+
+  What the platform promises. =specs/Platform-Login-and-Credential-Sync.md=,
+  the overview (lines 30-33 at 061ffb0a03): "The platform is a **blind relay
+  and metadata authority**: [...] It never holds a key that can decrypt a
+  secret." § "Threat model" (lines 307-310):
+
+  #+begin_quote
+  - **Honest-but-curious / fully-compromised server.** The platform sees all
+    ciphertext, wrapping blobs, public keys, and membership metadata, and may be
+    malicious. It must not be able to decrypt any secret, nor forge a credential
+    that a client will accept as authentic.
+  #+end_quote
+
+  What the login-mail channel does. =specs/Credential-Minting-and-Sync.md=
+  § "Hard Credential: Claude Magic-Link Email Channel" (lines 770-774): Agent
+  Harbor "drives the Claude login and consumes the magic-link or one-time code
+  delivered to that channel". § "Least-Privilege Mail Ingress and Two-Tier
+  Automated Setup" (lines 785-787): "a **sender-scoped forwarding filter**
+  (`from:mail.anthropic.com → {slug}.login-<token>@mail.agent-harbor.com`)".
+
+  What the server holds. =specs/Communication-Channels.md=, "**Held mail is
+  encrypted.**" (lines 614-623): the held mail's text "is sealed [...] under
+  the deployment's login mail key [...] The key is a runtime secret,
+  `AH_INBOUND_LOGIN_MAIL_KEY` [...] shared by every replica and held by no
+  database". =specs/Email-Login-Link-Forwarding.md= line 2570: "The link or
+  code is returned only by `take`, only to the owner, and only once".
+
+  What the mail threat model covers. =specs/Email-Login-Link-Forwarding.md=
+  § "Threat Model and Security Invariants" (lines 2277-2279): "A forwarded
+  login link or OTP is a **bearer credential**: anyone who could inject a
+  forged login email or read the raw link could hijack a sign-in. The
+  implementation enforces six mandatory controls:". The six controls deal
+  with forgery, injection and agent isolation. None deals with the server
+  or its operator reading the factor.
+
+  The reasoning. The server receives the provider's sign-in mail, seals it
+  under a key it holds, and decrypts it to answer =take=. A compromised
+  server or operator therefore reads a live sign-in factor in plaintext. It
+  can also start a login of its own for the account and take the resulting
+  code, obtaining a fresh provider session without ever holding the user's
+  master key. The vault's encryption does not cover this path. The "blind
+  relay" and "fully-compromised server" statements say nothing of it, so the
+  two documents cannot both hold as written.
+
+* Expected
+
+  The documents agree on one of two answers. Proposed: the platform threat
+  model names hosted login-mail ingestion as a trusted custody of an
+  authentication factor. It is excluded from the zero-knowledge claim, it
+  needs the owner's separate consent (the mailbox registration, which
+  =Email-Login-Link-Forwarding.md= already calls "the owner's explicit
+  opt-in to the `PlusEmail` rung", line 2434, says so in its copy), and it
+  is listed in § "Security Considerations". The alternative, which keeps the
+  claim whole, receives and opens login mail only on a holder the user
+  controls (their own executor or device), so the hosted server relays
+  ciphertext it cannot open. The choice between the two is the owner's.
+
+* Evidence
+
+  Inferred from reading the four specs named in =:area:= and
+  =milestones/2026-10-15-Inbound-Email.milestones.org= at agent-harbor
+  =061ffb0a03= (branch =agents=). The cited text of
+  =Credential-Minting-and-Sync.md= is the same at the review snapshot
+  =d99fdcbdc6=. Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it with two corrections, applied here:
+  - the inbound bridge does not consume the factor itself: it holds it,
+    sealed under a key the server holds, and returns it through =take= to
+    the owner's client, whose driver consumes it. The server still sees it
+    in plaintext;
+  - the AH-hosted ingress is not deployed. =Email-Login-Link-Forwarding.md=
+    line 52: "Hosted adapter: Amazon SES receipt rule + Lambda adapter on
+    `mail.agent-harbor.com` | ☐ | Planned (Inbound Email M6, M7)". Self-hosted
+    servers can configure =[inbound-email]= today, where the server's
+    operator is the user's own organization.
+  The finder rated it critical; the reader set =medium=, because the hosted
+  path is not in use yet.
+
+  Searched =issues/= at 061ffb0a03 for =magic.link=, =login.mail= and =login
+  mailbox=, and the deleted records for =magic= and =mail=. Related, not
+  duplicates:
+  =2026-11-18-ah-credentials-email-forwarding-status-without-an-account-asks-for-a-server-instead-of-using-the-recorded-one.org=.
+
+* Related
+
+  - [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]] § "Threat model", § "Security Considerations".
+  - [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]] § "Hard Credential: Claude Magic-Link Email Channel".
+  - [[file:../specs/Email-Login-Link-Forwarding.md][Email-Login-Link-Forwarding.md]] § "Threat Model and Security Invariants".
+  - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] ("Held mail is encrypted.").
+  - =milestones/2026-10-15-Inbound-Email.milestones.org= (M6, M7: the hosted adapter).
+
+* Confirmation
+
+  Not yet confirmed. The contradiction is between texts, and no program can
+  detect it: "never holds a key that can decrypt a secret" and a server that
+  holds =AH_INBOUND_LOGIN_MAIL_KEY= are both true only if a sign-in factor is
+  not a "secret", which no document says. The independent reading above
+  stands in for a test.
+
+  The behaviour that the reasoning relies on can be shown on a self-hosted
+  server today, with an attack-shaped integration test of the inbound login
+  mailbox (=crates/ah-rest-server/src/inbound_email/=): register a mailbox,
+  deliver a login mail carrying a code, then, as a process holding only the
+  server's database and =AH_INBOUND_LOGIN_MAIL_KEY= (no user key), open the
+  held row. Assertion: the code is recoverable. Control: without the key the
+  row does not open. That test shows the server can read the factor; it does
+  not decide whether that is a defect. That is the owner's choice below.
+
+* Decision needed
+
+  Which posture does hosted login-mail ingestion take?
+  - (a) Trusted custody, disclosed: the threat model and the onboarding copy
+    name it as an exception to the zero-knowledge claim, with its own
+    consent. Supported by the mailbox registration already being an explicit
+    opt-in (=Email-Login-Link-Forwarding.md= line 2434). Changes: two spec
+    sections and the onboarding copy; no code.
+  - (b) Zero-knowledge kept: login mail is opened only on a user-controlled
+    holder. Supported by the platform's "blind relay" statement. Changes:
+    the inbound bridge, the hosted adapter plan (Inbound Email M6/M7) and
+    =take=.
+  The project's order of authority does not settle it: both statements are
+  design text, and neither cites an authoritative requirement that ranks
+  unattended renewal (CRED-AREQ4, CRED-AREQ9, which the channel serves)
+  against the zero-knowledge claim. The reviewer proposes (a), stated before
+  the hosted adapter ships.

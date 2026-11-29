@@ -578,7 +578,7 @@ environment … Do you want to use this API key?" (default "No") whenever
 `customApiKeyResponses.approved` of the global configuration it reads
 (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; Claude Code 2.1.300).
 It asks about no other credential form. A launch with the caller's own HOME
-(`--home-isolation host`, the fleet's `ai --ah-lite`) reads the user's own
+(`--home-isolation host`, as the fleet launches agents) reads the user's own
 `~/.claude.json`, which Agent Harbor never writes, so approving the key there is
 not an option, and relocating `CLAUDE_CONFIG_DIR` would take the user's
 settings, history and projects away from the session. Therefore:
@@ -640,7 +640,7 @@ whose agent has active accounts in the registry uses one of them:
 - It is **never** chosen by prompting. The interactive "Select account" picker
   of [Account Selection](#account-selection-in-ah-agent-start) does not run for
   a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
-  pseudo-terminal (the dotfiles `ai --ah-lite` launcher does), so a terminal on
+  pseudo-terminal (the fleet's tmux launcher does), so a terminal on
   stdin is no evidence that someone is there to answer; a scripted `-p` launch
   used to stop at the picker until its timeout.
 - Only an account the launch can read is a candidate. An encrypted account
@@ -749,7 +749,7 @@ agy 1.3.5 has no other variable for them, checked by running it) and from
 the OS keyring (service `gemini`, account `antigravity`), which it prefers to
 both files. The CLI stack's data root is `antigravity-cli` unless agy's
 `--app_data_dir` names another: wrappers pass `--app_data_dir=antigravity`
-to share the Antigravity app's conversations (the dotfiles `ai` does), and
+to share the Antigravity app's conversations (the fleet's launches do), and
 agy 1.3.5 then reads its login from `~/.gemini/antigravity/` and asks for a
 browser sign-in when only `antigravity-cli` holds it (measured with a real
 stored account, HL13). So a host-home agy launch with a stored account runs
@@ -1571,7 +1571,7 @@ limit does not age, so the freshness budget of decision Q86 (15 minutes, or twic
 interval) never discards it, and a limit whose reset has passed holds nothing (the window rolled
 over). An account nobody has observed ("no data yet" in `ah credentials status`) is **not** known
 to be at a limit: it is usable. The rules, for every local launch path (`ah agent start`, the
-direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the remote proxy host:
+direct launchers, the host-home launch `ah <agent> --home-isolation host`) and the remote proxy host:
 
 1. **A launch never starts on an account known to be at a limit while another usable account
    covers the agent.** Such an account is removed from the candidates before the single-account
@@ -1663,7 +1663,7 @@ unobserved one (`weekly_pressure` returned 0 for zero remaining quota) and broke
 rotation hint, which `auto` never advances, so the first candidate in most-recently-used order won
 every time; the other strategies, the configured default, task hints and affinity read no limit
 at all. The account that reached its limit, being the one in use, was the most recently used, and
-a launch started on it again and again (`ai --ah-lite -p hi claude` on a weekly-limited account
+a launch started on it again and again (a host-home `ah claude -- -p hi` on a weekly-limited account
 while 19 other accounts had no data).
 
 <a id="a-limit-met-at-start"></a>
@@ -4798,9 +4798,26 @@ weekly one, and the same question is asked of it, with a horizon of days instead
   burn is the rung-4 default of [the estimator](#mas-burn) computed over the weekly window,
   `b_def = (1 - μ) Ĉ_w / (W_w · n_cap)` in the weekly row's units (`n_cap` sessions running the whole
   week spend `1 - μ` of it), as the 5-hour gate's is over the 5-hour window.
-- **Observation.** The WebUI and `ah credentials status` print the gating window and the headroom
-  used; the exporter counts admissions and refusals by `window="five_hour"|"weekly"` and
-  interrupted sessions at a weekly limit.
+- **Observation.** `ah credentials status` prints the gating window and the headroom used; the
+  exporter counts admissions and refusals by `window="five_hour"|"weekly"` and
+  interrupted sessions at a weekly limit. The proxy host keeps each account's latest admission
+  decision in its store (`account-admissions.json`): the record of the decision the gate returned
+  for the first slot of an opening (the gating window, the outcome, for a refusal its reason,
+  `over_budget`, `no_budget` or for the 5-hour gate `closed`, the live sessions counted, the load
+  and threshold, the headroom, the projected consumption and, for the weekly gate, `Ĉ_w`, the
+  remaining quota, the reserve and `T_r`). The headroom is the budget the gate tested against:
+  `Ĉ_w · r_f − R(T_r)` for the weekly gate and `(1 − μ) R_eff` of the binding window for the
+  5-hour gate. Every number is copied from the gate's decision, so a status surface shows what the
+  gate decided and evaluates nothing again (`MAS-CON1`); `ah credentials status` on that host reads
+  the file (`specs/CLI/credentials.md`). The WebUI shows the same record once it reaches the hub,
+  which no wire field carries yet. The wire is proposed, pending the operator, in the shape of
+  Option A of EWS10: an optional `admissions` member of the observations batch, accepted from a
+  proxy credential only, the newest `at_ms` per account winning, kept in a hub table (SQLite and
+  Postgres) and served as `latest_admission` on `AccountLimits` (milestone EWS13). The exporter's family is
+  `admission_decisions_total{agent,decision,cause,window}`, with `window="none"` for a decision
+  about no one account's gate, and the interrupted sessions are
+  `account_weekly_limit_interrupted_sessions_total` (`specs/Remote-LLM-Proxy.md` § Selection and
+  admission counters).
 
 **`MAS-AREQ9` decisions (`OD-37` and `OD-40` decided by the operator on 2026-11-17; the other rows
 proposed — pending operator).** A table of its own, not rows of the MAS
@@ -4810,14 +4827,14 @@ measure numbers are proposals; `OD-37` and `OD-40` are decided (rows below).
 
 <a id="mas-areq9-decisions"></a>
 
-| Row   | Decision                                          | Recommended default (proposed — pending operator)                                                                                                                                                                                                                                                                                                                                                              | Why                                                                                                                                                                                                                                                                  |
-| ----- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | `X15` measures the baseline (`MAS-AREQ9` _Baseline_) and the grid; the operator fixes the numbers on them                                                                                                                                                            |
-| OD-37 | The weekly reserve `R`                            | **Decided by the operator on 2026-11-17, as a rule.** `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity; `taper` = 1 while more than 48 h remain to the weekly reset, falling linearly to 0 at 6 h before it, and 0 from then on. The floor of one hour of the account's observed live burn applies only while `R(T_r) > 0`, so it reaches 0 too. 48 h and 6 h are proposals, tuned by `X15`. | The reserve is a margin for estimator error and for sessions that run longer than expected, but the quota unspent at the weekly reset is the loss this campaign exists to remove, so the reserve must not be a reason to leave quota unspent near the reset (below). |
-| OD-38 | Does the gate also read the plan tier             | No: the 5-hour state read from the telemetry decides; the plan tier is shown, never decisive                                                                                                                                                                                                                                                                                                                   | The tier field can be wrong or stale (`MAS-AREQ6` reads it for entitlement); an absent 5-hour row is direct evidence                                                                                                                                                 |
-| OD-39 | What "complete a session" means for the estimator | A session completes when it ends before its account's weekly limit; its expected duration is the estimator's p80 for the agent and project, the campaign slot length when known                                                                                                                                                                                                                                | The operator's risk is that none completes before the weekly limit; a session that ends at the limit is interrupted                                                                                                                                                  |
-| OD-40 | The fail-safe cap for an `absent` account         | **Decided by the operator on 2026-11-17: 25, the same as the cap of a 5-hour-limited account of the same agent** (`max-concurrent-per-account`, 25 on the fleet). Revisited only if `X15` shows a reason.                                                                                                                                                                                                      | The operator had said these accounts should have a higher cap "if anything" and chose 25 on 2026-11-17; the weekly gate, not the cap, is meant to limit them.                                                                                                        |
-| OD-41 | Staleness of the weekly reading for the gate      | The `telemetry-max-age` of the 5-hour gate (15 minutes): an older weekly reading makes the gate `Unavailable` for that decision and the cap of 2 applies; the reading refreshes when the account serves                                                                                                                                                                                                        | The proxy refreshes a reading only with served responses; the weekly window moves slowly, so a longer age is the first candidate for `X15`                                                                                                                           |
+| Row   | Decision                                          | Recommended default (proposed — pending operator)                                                                                                                                                                                                                                                                                                                                                              | Why                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ----- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OD-36 | The measure numbers of `MAS-AREQ9`                | Interrupted sessions at most half the baseline per account-week; at least 95% of admitted sessions end before the weekly limit; zero refuse-all bindings with headroom                                                                                                                                                                                                                                         | `X15` measures the baseline (`MAS-AREQ9` _Baseline_) and the grid. At the shipped point (cap 25, `R0` 10%) the interrupted sessions are 0.036 of the baseline's, 0.999 of the sessions end before the weekly limit and 0 of 3 607 refuse-all decisions had headroom, so all three proposed numbers hold there; caps 50 and 100 do worse on every measure, so `OD-40` (25) stands. The operator fixes the numbers on these figures |
+| OD-37 | The weekly reserve `R`                            | **Decided by the operator on 2026-11-17, as a rule.** `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity; `taper` = 1 while more than 48 h remain to the weekly reset, falling linearly to 0 at 6 h before it, and 0 from then on. The floor of one hour of the account's observed live burn applies only while `R(T_r) > 0`, so it reaches 0 too. 48 h and 6 h are proposals, tuned by `X15`. | The reserve is a margin for estimator error and for sessions that run longer than expected, but the quota unspent at the weekly reset is the loss this campaign exists to remove, so the reserve must not be a reason to leave quota unspent near the reset (below).                                                                                                                                                              |
+| OD-38 | Does the gate also read the plan tier             | No: the 5-hour state read from the telemetry decides; the plan tier is shown, never decisive                                                                                                                                                                                                                                                                                                                   | The tier field can be wrong or stale (`MAS-AREQ6` reads it for entitlement); an absent 5-hour row is direct evidence                                                                                                                                                                                                                                                                                                              |
+| OD-39 | What "complete a session" means for the estimator | A session completes when it ends before its account's weekly limit; its expected duration is the estimator's p80 for the agent and project, the campaign slot length when known                                                                                                                                                                                                                                | The operator's risk is that none completes before the weekly limit; a session that ends at the limit is interrupted                                                                                                                                                                                                                                                                                                               |
+| OD-40 | The fail-safe cap for an `absent` account         | **Decided by the operator on 2026-11-17: 25, the same as the cap of a 5-hour-limited account of the same agent** (`max-concurrent-per-account`, 25 on the fleet). Revisited only if `X15` shows a reason.                                                                                                                                                                                                      | The operator had said these accounts should have a higher cap "if anything" and chose 25 on 2026-11-17; the weekly gate, not the cap, is meant to limit them.                                                                                                                                                                                                                                                                     |
+| OD-41 | Staleness of the weekly reading for the gate      | The `telemetry-max-age` of the 5-hour gate (15 minutes): an older weekly reading makes the gate `Unavailable` for that decision and the cap of 2 applies; the reading refreshes when the account serves                                                                                                                                                                                                        | The proxy refreshes a reading only with served responses; the weekly window moves slowly, so a longer age is the first candidate for `X15`                                                                                                                                                                                                                                                                                        |
 
 **The weekly reserve tapers (`OD-37`, decided by the operator on 2026-11-17).** The reserve `R` in the weekly rule is not constant: `R(T_r) = R0 · taper(T_r)`, with `R0` = 10% of the weekly capacity, `taper` = 1 above 48 h to the reset, linear down to 0 at 6 h before the reset, and 0 from then on; the floor of one hour of observed live burn applies only while `R(T_r) > 0`, so it tapers too. Exactly:
 `R(T_r) = taper(T_r) · max(R0, F)`, with `F = Σ_live b_i · 1 h` over the live sessions whose expected
@@ -5960,7 +5977,7 @@ stored rows, or read the served object
    better candidate, as long as its weekly share allows. The concurrency cap that stands in for
    the 5-hour gate (2 per account) may be raised for it.
 4. **The two pickers the operator named.**
-   - The `ai --ah-lite` free-capacity pick: `ah <agent>` with `auto` account resolution, through
+   - The host-home launch's free-capacity pick: `ah <agent>` with `auto` account resolution, through
      this policy.
    - `ah accounts rotate`'s low-5h and round-robin pick (`pick_claude_account`).
 

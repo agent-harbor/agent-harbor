@@ -870,7 +870,7 @@ session has no data for (a milestone, a summary) is not shown rather than invent
 
 ### WDASH-AREQ1: The dashboard lists every session the server knows `[status:delivered]`
 
-Operator request R1 (2026-11-05): every `ai --ah-lite` session the hub knows is
+Operator request R1 (2026-11-05): every `ah <agent>` session the hub knows is
 listed on the dashboard and opens its task-details page, from
 `GET /api/v1/sessions`, beside the tasks of `GET /api/v1/tasks`. Delivered by
 `fix(webui): list every session the hub knows on its dashboard`; check
@@ -879,7 +879,7 @@ listed on the dashboard and opens its task-details page, from
 Operator decision (2026-11-05): every session the server knows can be listed
 on the dashboard and opens its task-details page, including the sessions that
 have no task on it. On a fleet hub those are most of them: sessions launched
-directly on fleet hosts (`ai --ah-lite`) and registered with the hub by each
+directly on fleet hosts (`ah <agent>` in a tmux pane) and registered with the hub by each
 host's daemon, and sessions started from the CLI.
 
 - **What is listed.** The dashboard lists the server's tasks and, below them,

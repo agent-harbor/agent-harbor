@@ -154,8 +154,9 @@ it answers:
 - when `expectation_proposed` is set, the test shows what the software does and the owner has
   still to agree that it is wrong: say so in the record's status, and list the proposal under
   the decisions needed;
-- make the record true if the confirmer could not: the confirmation section, the corrections,
-  the status;
+- make the record true where the confirmer did not: the confirmation section, the corrections,
+  the status. A promotion to `open` that you did not accept goes back to `provisional`, with
+  what was missing;
 - for `BEHAVIOUR_CORRECT`, close the issue as invalid, after noting on the corrections list
   any text that invited the misreading;
 - for `COULD_NOT_RUN`, leave the issue provisional with what stopped the run;
