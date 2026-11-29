@@ -296,6 +296,8 @@ nice = -20
 
 Until both exist, the engines are Nix derivations in the product repository, and the image is built from those same derivations with `dockerTools.streamLayeredImage`. That way one engine store path is one image layer, shared by every image that contains it. The recipes move to reprobuild when both prerequisites land; the move changes no requirement here.
 
+**Python engines.** Speaches, Kokoro-FastAPI and the talker are built with uv2nix, each from its own `uv.lock`, so each runs exactly the versions its upstream locked, pinned by hash (operator, 2026-11-29, inference-node question 7 (a)). The flake gains three inputs for this: `pyproject-nix`, `uv2nix` and `pyproject-build-systems`. Binary wheels are preferred, as upstream's images install them; each wheel that expects a library from the host gets it from nixpkgs, and libcuda stays the driver's. The talker's own `uv.lock` is its local MLX environment, so its CUDA environment is locked beside the node's recipes: its GPU requirements plus the PyTorch release its GPU image's base provides. That lock moves with the talker when the talker moves.
+
 **Image.** The node is the `ghcr.io/agent-harbor/inference-node` image of the server role images in [Packaging.md](Packaging.md), next to `hub` and `llm-proxy`. It follows that section's rules, with these declared variations (agreed with BPP, 2026-11-27):
 
 - **Variants.** One repository with the variants `cpu`, `llm`, `voice` and `all`.

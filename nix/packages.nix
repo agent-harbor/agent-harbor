@@ -1048,6 +1048,7 @@
       # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
       # The inference node and its cpu image (specs/Inference-Node.md, IN3).
       inferenceNode = import ./inference-node.nix {
+        inherit (inputs) pyproject-nix uv2nix pyproject-build-systems;
         inherit
           pkgs
           lib
@@ -3572,6 +3573,16 @@
           inference-node-image-cpu
           inference-node-image-llm
           inference-node-image-llm-closure-check
+          ;
+        inherit (inferenceNode)
+          speaches-env
+          ah-speaches
+          kokoro-env
+          ah-kokoro-fastapi
+          talker-env
+          ah-voice-talker
+          inference-node-image-voice
+          voice-engines-check
           ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.

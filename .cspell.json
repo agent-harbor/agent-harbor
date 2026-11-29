@@ -1644,6 +1644,7 @@
     "libclang",
     "libcrypto",
     "libcublas",
+    "libcuda",
     "libcudart",
     "libdbus",
     "libera",

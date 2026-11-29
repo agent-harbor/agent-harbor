@@ -23,9 +23,12 @@
 #   library outside Attachment A's list; it also proves it refuses a fixture
 #   closure that holds cuda_cccl.
 #
-# The `voice` and `all` variants need the voice engines' Python environments
-# and their own licence check (cuDNN, PyTorch's `nvidia-*` wheels); they
-# follow in a later change.
+# - `inference-node-image-voice`: the `voice` variant, the node plus the
+#   talker, Speaches and Kokoro-FastAPI (nix/inference-node-python.nix). It
+#   is built and tested but not pushed publicly until its own licence check
+#   (cuDNN, PyTorch's `nvidia-*` wheels; Q19) is approved.
+#
+# The `all` variant follows in a later change.
 #
 # Image rules (Packaging.md § Server role images, as agreed with BPP): uid
 # and gid 65532, no shell, no package manager, state in /var/lib/ah-inference,
@@ -39,6 +42,9 @@
   rustWorkspaceSource,
   workspaceCargoLock,
   agentHarborVersion,
+  pyproject-nix,
+  uv2nix,
+  pyproject-build-systems,
 }:
 let
   ah-inference-node = workspaceRustPlatform.buildRustPackage {
@@ -107,17 +113,16 @@ let
   '';
 
   # The OCI config every variant shares (Packaging.md § Server role images).
-  imageConfig = variant: {
+  imageConfig = variant: ports: {
     User = "${toString uid}:${toString uid}";
     Entrypoint = [ "${lib.getExe ah-inference-node}" ];
     Cmd = [ "serve" ];
     Env = [
       "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
     ];
-    ExposedPorts = {
-      "8769/tcp" = { };
-      "8080/tcp" = { };
-    };
+    ExposedPorts = lib.listToAttrs (
+      map (port: lib.nameValuePair "${toString port}/tcp" { }) ([ 8769 ] ++ ports)
+    );
     Volumes = {
       "/var/lib/ah-inference" = { };
     };
@@ -158,7 +163,7 @@ let
       cp ${cpuConfig} ./etc/ah-inference/inference-node.toml
     '';
     enableFakechroot = false;
-    config = imageConfig "cpu";
+    config = imageConfig "cpu" [ 8080 ];
   };
 
   # ---- The `llm` GPU variant (amd64 only) ----------------------------------
@@ -184,6 +189,18 @@ let
   };
   cuda = cudaPkgs.cudaPackages;
   llamaCuda = cudaPkgs.llama-cpp;
+
+  # The voice engines' Python environments (question 7 (a), uv2nix).
+  pythonEngines = import ./inference-node-python.nix {
+    inherit
+      pkgs
+      lib
+      pyproject-nix
+      uv2nix
+      pyproject-build-systems
+      cuda
+      ;
+  };
 
   # Only what the CUDA EULA's Attachment A lets an application redistribute
   # (inference-node question 5): the shared runtime libraries libcudart,
@@ -376,14 +393,100 @@ let
       cp ${llmConfig} ./etc/ah-inference/inference-node.toml
     '';
     enableFakechroot = false;
-    config = imageConfig "llm";
+    config = imageConfig "llm" [ 8080 ];
+  };
+  # ---- The `voice` GPU variant (amd64 only) --------------------------------
+  #
+  # The talker, Speaches and Kokoro-FastAPI, each from its own lock
+  # (nix/inference-node-python.nix), configured as gpu-server-002 runs them
+  # today: the talker alone on GPU 0, speech-to-text and text-to-speech on
+  # GPU 1. Its NVIDIA files (PyTorch's `nvidia-*` wheels and the cuDNN and
+  # cuBLAS that Speaches takes from nixpkgs) are not yet covered by an
+  # approved licence check (Q19), so it is built and tested but not pushed
+  # publicly; its notices and SBOM come with that check.
+  voiceConfig = (pkgs.formats.toml { }).generate "inference-node-voice.toml" {
+    inference-node = {
+      listen = "0.0.0.0";
+      port = 8769;
+      api-key-file = "/run/secrets/inference-node-key";
+      models-dir = "/var/lib/ah-inference/models";
+      programs = {
+        voice-talker = lib.getExe' pythonEngines.ah-voice-talker "ah-voice-talker";
+        speaches = lib.getExe' pythonEngines.ah-speaches "ah-speaches";
+        kokoro = lib.getExe' pythonEngines.ah-kokoro-fastapi "ah-kokoro-fastapi";
+      };
+      engine = [
+        {
+          name = "talker";
+          capability = "dialogue";
+          engine = "voice-talker";
+          model = "minicpm-o-4.5";
+          port = 8770;
+          gpus = [ 0 ];
+          cpu-weight = 8192;
+        }
+        {
+          name = "stt";
+          capability = "stt";
+          engine = "speaches";
+          model = "faster-whisper-large-v3-turbo";
+          port = 8771;
+          gpus = [ 1 ];
+        }
+        {
+          name = "tts";
+          capability = "tts";
+          engine = "kokoro";
+          model = "kokoro-82m-v1.0";
+          port = 8772;
+          gpus = [ 1 ];
+        }
+      ];
+    };
+  };
+
+  inference-node-image-voice = pkgs.dockerTools.streamLayeredImage {
+    name = "ghcr.io/agent-harbor/inference-node";
+    tag = "${agentHarborVersion}-voice";
+    maxLayers = 120;
+    contents = [
+      ah-inference-node
+      pythonEngines.ah-voice-talker
+      pythonEngines.ah-speaches
+      pythonEngines.ah-kokoro-fastapi
+      pkgs.cacert
+      pkgs.tzdata
+      stateDirs
+    ];
+    fakeRootCommands = ''
+      chown -R ${toString uid}:${toString uid} ./var/lib/ah-inference ./tmp
+      chmod 0750 ./var/lib/ah-inference
+      chmod 1777 ./tmp
+      cp ${voiceConfig} ./etc/ah-inference/inference-node.toml
+    '';
+    enableFakechroot = false;
+    config = imageConfig "voice" [
+      8770
+      8771
+      8772
+    ];
   };
 in
 {
   inherit
+    inference-node-image-voice
     ah-inference-node
     inference-node-image-cpu
     inference-node-image-llm
     inference-node-image-llm-closure-check
+    ;
+  inherit (pythonEngines)
+    speaches-env
+    ah-speaches
+    kokoro-env
+    ah-kokoro-fastapi
+    talker-env
+    ah-voice-talker
+    voice-engines-check
     ;
 }
