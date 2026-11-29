@@ -1,6 +1,6 @@
 # WebUI Task Details Page: Operator Design Requirements
 
-<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited timelne insturction scroller taskdetails -->
+<!-- cspell:words cardless lightbox visibile breadcrumps obscrures apprecaited timelne insturction scroller taskdetails betwen -->
 
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
@@ -1569,6 +1569,23 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   the form also shows the original agent's question in its header, collapsed to its text and
   options, so both are on screen, with **Ask the agent's question instead** as a secondary
   button.
+- **The asking session inside the form.** A reframed question's form embeds the asking
+  session's activity viewer, so the operator sees the whole original session without leaving
+  the question (operator, 2026-11-29: "When I land on a reframed question, what I need is a way
+  to easily see the full original session asking the question. I've suggested seeing its
+  terminal, but it could also be the agent harbor session activity viewer (it can offer the
+  usual switch betwen GUI, TUI and LLM - just embedded somehow within the reframed question
+  popup)").
+  - It is the task page's own viewer, with the same GUI / TUI / LLM switch (TDP-AREQ11): the
+    GUI feed, the session's terminal (one xterm and one socket, attached with `mode=auto`, an
+    inactive viewer that never sizes the agent's PTY until it has focus, TSIZE), or the LLM
+    view. Its links open in the files sidebar.
+  - It opens on the view the operator last used, the GUI feed at first, scrolled to the
+    asking question. It shows the session live, and the operator can talk to the agent there
+    when the terminal view has input.
+  - It can be enlarged to the form's full height or full screen, as the form's other content
+    can ([Agent-Feedback.md → WebUI presentation](Agent-Feedback.md#webui-presentation)).
+  - This is in addition to the top bar's pairing below.
 - **The Manager beside the asker.** For a reframed question, the live-agents pill
   ([WebUI-PRD.md → Session Breadcrumbs](WebUI-PRD.md)) draws the Manager's event fork as a
   purple `MG` glyph directly before the asking session's glyph, the two on one shared tinted
@@ -1590,16 +1607,18 @@ sessions. Then I can interact with the top bar to switch the currently displayed
   as one chip with the `MG` glyph in the Design System's chip style. A passed-on item shows the
   Manager's note as one line of plain secondary text above the agent's question (no border and
   no left rule), and **Send draft** when it has a proposal.
-- **Async feedback requests.** For an `async_feedback` item the form is shown without the
-  asking session's transcript: its agent has likely moved on (operator, 2026-11-27). Under the
-  form the central column shows the Manager's transcript when a Manager reframed the request,
-  and the request's own question and attachments otherwise.
+- **Async feedback requests.** For an `async_feedback` item the asking agent has likely moved
+  on (operator, 2026-11-27), so the form's embedded session view shows the session's history
+  from the request's creation, not its live state. Under the form the central column shows the
+  Manager's transcript when a Manager reframed the request, and the request's own question and
+  attachments otherwise.
 - **Related options** ([Agent-Feedback.md → Related options](Agent-Feedback.md#related-options))
   are drawn in the form: unmet options unavailable with their reason and a link that makes the
   needed choice, a choice that loses its requirement cleared with **Undo**, follow-up questions
   revealed one level deep, and a matrix where two questions are chosen together and it fits.
 - _Observed by:_ component tests that Next opens the form with focus in it and that the
-  paired glyphs switch the transcript and show which is selected; the Pages/TaskDetails
+  paired glyphs switch the transcript and show which is selected, and that the embedded
+  session view switches GUI / TUI / LLM without a second terminal; the Pages/TaskDetails
   stories, over stand-ins with no network, of a reframed blocking question, a reframed async
   request, a passed-on item with a proposal, the composing state, and the related-options
   cases (a two-question tree, a matrix with cells that cannot be chosen, an invalidated choice

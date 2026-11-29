@@ -445,7 +445,8 @@ agent adds them; names proposed):
   proposed): `pages-taskdetails-questions--reframed-blocking-question`,
   `…--reframed-async-request`, `…--passed-on-with-proposal`, `…--manager-composing`,
   `…--related-options-tree`, `…--related-options-matrix`,
-  `…--related-options-cleared-undo` and `…--related-options-phone-width` (at 390 px).
+  `…--related-options-cleared-undo`, `…--related-options-phone-width` (at 390 px), and
+  `…--reframed-question-session-view-{gui,tui,llm}` for the embedded session view.
 - `pages-taskdetails-questions--question-withdrawn-while-open` — FB-15.
 - `pages-taskdetails--feedback-answered-in-feed` — the "You" row of an
   answered question in the feed — FB-20/21.
