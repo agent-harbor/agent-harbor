@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from audio_io import OUT_RATE
 from conductor import Conductor
 from screen import stt_prompt
 import talker_prompts_bg
+import whisper_tokens
 from talker_prompts import brief_item, talker_instructions
 
 KINDS = ("urgent", "call_request")
@@ -240,6 +242,26 @@ PROMISE_BG = re.compile(r"\b(нека (?:проверя|помисля|погл�
                         re.IGNORECASE)
 
 
+log = logging.getLogger("call_mode")
+
+
+def _term_key(term: str) -> str:
+    """A term's identity for de-duplication, as the brief-terms comparison compared them
+    (../bulgarian/realvoice/briefterms._key): case, spaces and hyphens ignored."""
+    return term.lower().replace(" ", "").replace("-", "")
+
+
+def _unique_terms(terms) -> list[str]:
+    """The brief's terms, stripped, blanks dropped, each once (its first spelling), in order."""
+    out, seen = [], set()
+    for t in terms or ():
+        t = (t or "").strip()
+        if t and _term_key(t) not in seen:
+            seen.add(_term_key(t))
+            out.append(t)
+    return out
+
+
 @dataclass(frozen=True)
 class CallLanguage:
     """What a call says and listens for in one language: the talker's instructions,
@@ -256,6 +278,8 @@ class CallLanguage:
     next_item: Callable[[int, int], str]
     so_far: Callable[[list, int, int], str]
     stt_hint: str | None = None  # appended to the identifier prompt for STT (stt_prompt)
+    stt_glossary: str | None = None  # term names the STT prompt carries (stt_prompt)
+    stt_names: tuple = ()  # all glossary names, to fill a prompt led by the brief's terms (stt_prompt)
     stt_language: str = "en"  # the language STT is pinned to
 
     def opening(self, kind: str) -> str:
@@ -263,14 +287,76 @@ class CallLanguage:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
         return self.openings[kind]
 
-    def stt_prompt(self, ids) -> str | None:
-        """The STT prompt for a call with these identifiers: the identifier list
-        (screen.stt_prompt), then the language's hint, as the Bulgarian test's
-        "ids+bg" prompt (../bulgarian/fixture.group_prompts)."""
+    def stt_prompt(self, ids, terms=()) -> str | None:
+        """The STT prompt for a call with these identifiers and these brief terms.
+
+        With brief terms and glossary names to fill with (Bulgarian; "BG", adopted 2026-11-28
+        by Zahary Karadjov from the brief-terms comparison,
+        ../bulgarian/realvoice/results/2026-11-28-bg-briefterms.md): see _terms_prompt. Without
+        brief terms, or without a Whisper vocabulary to count with, the prompt is as below.
+
+        Without a glossary: the identifier list (screen.stt_prompt), then the
+        language's hint, as the Bulgarian test's "ids+bg" prompt
+        (../bulgarian/fixture.group_prompts).
+
+        With a glossary (Bulgarian, adopted 2026-11-28 from the real-voice
+        comparison, ../bulgarian/realvoice/): with no identifiers, the hint
+        then the glossary names, the measured prompt byte for byte. With
+        identifiers, the names come first, then the identifiers and the hint:
+        faster-whisper keeps only a prompt's last 223 tokens
+        (https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/transcribe.py,
+        get_prompt), so a prompt that is too long loses glossary names, never
+        the brief's identifiers or the hint. That combination was not measured."""
+        terms = _unique_terms(terms)
+        if terms and self.stt_names and self.stt_hint:
+            try:
+                count = whisper_tokens.counter()
+            except whisper_tokens.Unavailable as e:
+                log.warning("Bulgarian STT prompt: the brief's terms are not used, the glossary prompt is (%s)", e)
+            else:
+                built = self._terms_prompt(ids, terms, count)
+                if built is not None:
+                    return built
         prompt = stt_prompt(list(ids)) if ids else None
+        if self.stt_glossary and self.stt_hint:
+            if prompt:
+                return f"{self.stt_glossary}. {prompt}. {self.stt_hint}"
+            return f"{self.stt_hint} {self.stt_glossary}"
         if not self.stt_hint:
             return prompt
         return f"{prompt}. {self.stt_hint}" if prompt else self.stt_hint
+
+    def _terms_prompt(self, ids, terms: list[str], count) -> str | None:
+        """BG: the brief's terms, then glossary names not among them, whole names in order, while
+        the prompt stays within whisper_tokens.LIMIT tokens, each list stopping at the first name
+        that does not fit (../bulgarian/realvoice/briefterms.filled_prompt, which this rebuilds
+        byte for byte for every registered prompt).
+
+        With no identifiers: "<hint> <names>", the measured form. With identifiers they keep
+        the glossary prompt's place: "<names>. <identifiers>. <hint>", the whole within the
+        limit, so faster-whisper drops nothing. None when not even one term fits beside the
+        identifiers and the hint; the caller then uses the glossary prompt."""
+        idp = stt_prompt(list(ids)) if ids else None
+
+        def build(names):
+            body = ", ".join(names)
+            return f"{body}. {idp}. {self.stt_hint}" if idp else f"{self.stt_hint} {body}"
+
+        names: list[str] = []
+        for t in terms:
+            if count(build(names + [t])) > whisper_tokens.LIMIT:
+                break
+            names.append(t)
+        if not names:
+            return None
+        have = {_term_key(n) for n in names}
+        for n in self.stt_names:
+            if _term_key(n) in have:
+                continue
+            if count(build(names + [n])) > whisper_tokens.LIMIT:
+                break
+            names.append(n)
+        return build(names)
 
     def promised(self, text: str) -> bool:
         patterns = self.promise if isinstance(self.promise, tuple) else (self.promise,)
@@ -294,7 +380,9 @@ BULGARIAN = CallLanguage(
     end=lambda t: wants_to_end(t) or (bool(t) and _END_BG.search(t.strip()) is not None),
     next=lambda t: wants_next(t) or (bool(t) and _NEXT_BG.match(t.strip()) is not None),
     promise=(PROMISE_BG, PROMISE), next_item=talker_prompts_bg.bg_next_item_text,
-    so_far=talker_prompts_bg.bg_so_far_text, stt_hint=talker_prompts_bg.BG_STT_HINT, stt_language="bg")
+    so_far=talker_prompts_bg.bg_so_far_text, stt_hint=talker_prompts_bg.BG_STT_HINT,
+    stt_glossary=talker_prompts_bg.BG_STT_GLOSSARY, stt_names=talker_prompts_bg.BG_STT_GLOSSARY_NAMES,
+    stt_language="bg")
 LANGUAGES = {"en": ENGLISH, "bg": BULGARIAN}
 
 
@@ -364,7 +452,7 @@ class CallConductor(Conductor):
     """A Conductor that runs one prepared call and reports it as page events."""
 
     def __init__(self, args, talker, stt, brain, timeline, detector, *, kind, summary, emit,
-                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), record=None, screen_sources=None,
+                 max_duration=DEFAULT_MAX_DURATION_SECS, stt_ids=(), stt_terms=(), record=None, screen_sources=None,
                  primed=False, multi=False, opening=None, stitch=None, language=None):
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r} is not one of {', '.join(KINDS)}")
@@ -399,6 +487,9 @@ class CallConductor(Conductor):
         # "The brief's identifiers are the ASR prompt for the call"
         # (Voice-Channel.md, The call brief; Voice-Transcription.md).
         self.stt_ids = list(stt_ids)
+        # The brief writer's terms for the call (Brief.terms): a Bulgarian call's STT prompt
+        # leads with them (CallLanguage.stt_prompt, "BG", adopted 2026-11-28 by Zahary Karadjov).
+        self.stt_terms = list(stt_terms)
         self.answered = False
         self.ended = None  # one of END_REASONS once the call has ended
         self.ended_at = None
@@ -425,10 +516,10 @@ class CallConductor(Conductor):
         return talker_audio_stats(self.responses)
 
     def stt_prompt(self):
-        """The STT prompt: the brief's identifiers (with the call language's hint), else the
-        conductor's own (screen) prompt."""
+        """The STT prompt: the brief's identifiers and terms (with the call language's hint),
+        else the conductor's own (screen) prompt."""
         if self.stt_ids or self.language.stt_hint:
-            return self.language.stt_prompt(self.stt_ids)
+            return self.language.stt_prompt(self.stt_ids, self.stt_terms)
         return super().stt_prompt()
 
     def emit(self, event):
