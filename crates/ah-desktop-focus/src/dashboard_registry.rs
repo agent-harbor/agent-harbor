@@ -22,6 +22,36 @@ use std::collections::BTreeMap;
 /// How long a dashboard's lease lasts without renewal, in milliseconds.
 pub const LEASE_MS: u64 = 10_000;
 
+/// Admits a caller to a per-user registry: attested, outside every sandbox,
+/// and of the registry's owner uid. Shared by the dashboard and the viewer
+/// registries, so both refuse the same callers for the same reasons.
+pub fn admit_user(owner_uid: u32, caller: &Caller) -> Result<(), Refusal> {
+    if !caller.attested {
+        return Err(Refusal::Unattested);
+    }
+    if caller.sandboxed {
+        return Err(Refusal::Sandboxed);
+    }
+    if caller.uid != owner_uid {
+        return Err(Refusal::OtherUser);
+    }
+    Ok(())
+}
+
+/// Whether a registration is live at `now_ms`: its lease was renewed within
+/// [`LEASE_MS`] and `(pid, process start time)` still names the process that
+/// registered. A recycled pid is a different process and is not live.
+pub fn live_at(
+    renewed_at_ms: u64,
+    pid: u32,
+    process_start_time: u64,
+    now_ms: u64,
+    procs: &dyn ProcessTable,
+) -> bool {
+    now_ms.saturating_sub(renewed_at_ms) <= LEASE_MS
+        && procs.start_time(pid) == Some(process_start_time)
+}
+
 /// The operating system's answer about a process: its start time, or nothing
 /// when no such process exists. The start time distinguishes a recycled pid.
 pub trait ProcessTable {
@@ -134,24 +164,19 @@ impl DashboardRegistry {
     /// mutation applies it; the daemon applies it to a query of the primary,
     /// whose answer names a process.
     pub fn admit(&self, caller: &Caller) -> Result<(), Refusal> {
-        if !caller.attested {
-            return Err(Refusal::Unattested);
-        }
-        if caller.sandboxed {
-            return Err(Refusal::Sandboxed);
-        }
-        if caller.uid != self.owner_uid {
-            return Err(Refusal::OtherUser);
-        }
-        Ok(())
+        admit_user(self.owner_uid, caller)
     }
 
     /// Whether an entry is live at `now_ms`: its lease is current and its
     /// process is still the one that registered.
     fn is_live(entry: &Entry, now_ms: u64, procs: &dyn ProcessTable) -> bool {
-        now_ms.saturating_sub(entry.renewed_at_ms) <= LEASE_MS
-            && procs.start_time(entry.registration.pid)
-                == Some(entry.registration.process_start_time)
+        live_at(
+            entry.renewed_at_ms,
+            entry.registration.pid,
+            entry.registration.process_start_time,
+            now_ms,
+            procs,
+        )
     }
 
     /// Registers a dashboard, or re-registers it after a daemon restart. The

@@ -1,0 +1,199 @@
+#+TITLE: A session's /events, /conversation and /recording routes serve its transcript on the unauthenticated tenant-zero path, while SDS5 says HTTP-only callers are closed out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e
+  :area: specs/Sensitive-Data-Sources.md, specs/Fleet-Session-Archive.md, specs/LLM-Traffic-Visualizer.md, crates/ah-rest-server/src/data_auth.rs
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think reviews of the sensitive-data-protection and session-import-search-archive clusters, batch x2bah6), checked 2026-11-29
+  :END:
+
+* Observed
+
+  On a single-user daemon (=AH_API_KEY= and =AH_JWT_SECRET= unset, the
+  loopback default) the session search and excerpt are =session-history=
+  data endpoints. A session's other content routes are not, and they keep
+  the unauthenticated tenant-zero path. The specs say so in three places:
+
+  - =specs/Sensitive-Data-Sources.md= § "Current state": "The rest of the
+    loopback REST API still takes it, including a session's =/events=,
+    =/conversation= and =/recording= routes, which serve one recording's
+    events."
+  - § "Daemon authentication as implemented (SDS5)", *Data endpoints*:
+    "=/api/v1/search/sessions= and =/api/v1/sessions/{id}/excerpt= (exactly
+    these two paths, so no other route under =/api/v1/sessions/= is
+    classified)" … "The session's other routes (=/events=, =/conversation=,
+    =/recording=) are not data endpoints yet and keep the tenant-zero path".
+  - =specs/Fleet-Session-Archive.md= § 4, *Access on a single-user server*:
+    "The session's other routes (=/events=, =/conversation=, =/recording=,
+    …) are not data endpoints and keep the tenant-zero path." Its § 5,
+    *Resume*, step 1 *Fetch*: "=GET /api/v1/sessions/{id}/recording?format=ahr=
+    answers the session's =events.ahr= byte for byte".
+
+  =specs/LLM-Traffic-Visualizer.md= keeps the =llm-traffic= routes out of
+  the classifier for the same reason: "=GET /sessions/{id}/events= and =GET
+  /sessions/{id}/conversation= already serve the same =LlmTraffic= events
+  under the ordinary session ownership rule. A stricter rule on these routes
+  alone would protect nothing those routes leave open."
+
+  These routes serve the same content as the excerpt (a session's
+  transcript), so every content control the excerpt has (data credential,
+  read budget, masking, audit) can be bypassed by reading the session
+  through =/conversation= or =/recording=. That contradicts what the same
+  spec says SDS5 achieves, and its requirements:
+
+  - § "Daemon authentication as implemented (SDS5)", *What SDS5 does not
+    stop*: "What SDS5 closes is content access by any caller that can only
+    make HTTP requests: other local users, browser pages and DNS rebinding,
+    and sandboxed agents. The one gap left among them is a signed-in WebUI's
+    cookie reaching another loopback server". The tenant-zero routes are a
+    second gap: another local user can call them on the loopback port, which
+    the same section calls "reachable by every local user and by browser
+    pages".
+  - *Data endpoints*: "A data endpoint is a REST path that serves content of
+    a data source." =/conversation= and =/recording= serve
+    =session-history= content and are not classified.
+  - SDS-AREQ1: "a process running as the user that is not an Agent Harbor
+    binary, and holds no grant, cannot read conversation content from the
+    files or bulk-download it from the API without a user-visible
+    confirmation." SDS-AREQ5: "Data endpoints refuse callers that present
+    neither such a credential nor an authenticated human UI session,
+    including on loopback."
+
+  The code matches the texts (read, not run): =data_endpoint_sources= and
+  =is_session_search_route= in =crates/ah-rest-server/src/data_auth.rs=
+  classify only the two search paths, and =server.rs= registers
+  =/sessions/:id/recording=, =/sessions/:id/events= and
+  =/sessions/:id/conversation= as ordinary routes.
+
+  Limits on the reach, from the check: a sandboxed agent cannot use these
+  routes, because the session listener answers =401= outside the data
+  endpoints and SDS1 hides =recordings/= from every sandbox. A same-user
+  process outside a sandbox can also read the unsealed =events.ahr= from
+  disk today, because sealing on write is outstanding
+  (=milestones/2026-10-16-Sensitive-Data-Sources.milestones.org=, SDS4). The
+  routes are the only way in for another local user and for browser-reachable
+  callers.
+
+* Expected
+
+  SDS-AREQ1 and SDS-AREQ5 govern (authoritative requirements, above any
+  design text): every route that serves a session's recorded content on a
+  single-user daemon refuses the tenant-zero path and is charged, masked and
+  audited like the excerpt. That covers =/events=, =/conversation=,
+  =/recording= in every format, and the =llm-traffic= routes that read the
+  same events. Proposed:
+
+  1. *Data endpoints* lists a session's content routes as =session-history=
+     data endpoints, with their charge (a full read as one transcript; a
+     streamed =/events= subscription as one transcript per session).
+  2. The unmasked raw download (=/recording?format=ahr=) needs a step-up
+     grant, because the bytes cannot be masked.
+  3. The terminal view and other CLI readers of a local daemon use the
+     connection-bound GUI token, as =ah session show --around= does since
+     FSA5.
+  4. The § "Current state" sentence is removed, and
+     =LLM-Traffic-Visualizer.md= points at the classifier instead of
+     deciding the question itself, as =Fleet-Session-Archive.md= § 4 does.
+
+  The question is which of the session routes' current consumers (the
+  terminal view, =ah agent replay=, WebUI pages) need a data credential
+  first. That ordering is the plan's to settle, not a reason to keep the
+  routes open.
+
+* Evidence
+
+  Demonstrated by a comparison over the documents at agent-harbor
+  =0949f7841e= (branch =agents=):
+
+  #+begin_src sh
+  git grep -n \
+    -e 'cannot read conversation content from the files or bulk-download it from the' \
+    -e 'Data endpoints refuse callers that present neither such a' \
+    -e 'A data endpoint is a REST path that serves content of a' \
+    -e 'SDS5 closes is content access by any caller' \
+    -e 'other local users, browser pages and DNS rebinding' \
+    -e 'routes (`/events`, `/conversation`, `/recording`) are not data endpoints yet' \
+    -e "takes it, including a session's" \
+    0949f7841e -- specs/Sensitive-Data-Sources.md
+  git grep -n \
+    -e '(`/events`, `/conversation`, `/recording`, …) are not data endpoints and' \
+    -e 'events.ahr` byte for byte' \
+    0949f7841e -- specs/Fleet-Session-Archive.md
+  git grep -n -e 'Decided: they are not data endpoints' \
+    -e 'the same `LlmTraffic` events under the ordinary session ownership rule' \
+    0949f7841e -- specs/LLM-Traffic-Visualizer.md
+  #+end_src
+
+  #+begin_example
+  0949f7841e:specs/Sensitive-Data-Sources.md:64:cannot read conversation content from the files or bulk-download it from the
+  0949f7841e:specs/Sensitive-Data-Sources.md:93:granted to it. Data endpoints refuse callers that present neither such a
+  0949f7841e:specs/Sensitive-Data-Sources.md:202:  takes it, including a session's `/events`, `/conversation` and `/recording`
+  0949f7841e:specs/Sensitive-Data-Sources.md:582:**Data endpoints.** A data endpoint is a REST path that serves content of a
+  0949f7841e:specs/Sensitive-Data-Sources.md:606:routes (`/events`, `/conversation`, `/recording`) are not data endpoints yet
+  0949f7841e:specs/Sensitive-Data-Sources.md:823:SDS5 closes is content access by any caller that can only make HTTP requests:
+  0949f7841e:specs/Sensitive-Data-Sources.md:824:other local users, browser pages and DNS rebinding, and sandboxed agents. The
+  0949f7841e:specs/Fleet-Session-Archive.md:1322:  (`/events`, `/conversation`, `/recording`, …) are not data endpoints and
+  0949f7841e:specs/Fleet-Session-Archive.md:1376:     session's `events.ahr` byte for byte (`application/vnd.ah.ahr`), read
+  0949f7841e:specs/LLM-Traffic-Visualizer.md:261:**Decided: they are not data endpoints** in the sense of
+  0949f7841e:specs/LLM-Traffic-Visualizer.md:264:the same `LlmTraffic` events under the ordinary session ownership rule. A
+  #+end_example
+
+  The exclusion is not a recorded owner decision. The FSA5 resolution
+  (=milestones/2026-10-21-Fleet-Session-Archive.milestones.org=) says only
+  "The session's =/events=, =/conversation= and =/recording= routes stay
+  outside (SDS "Current state" says so)". The =LLM-Traffic-Visualizer.md=
+  "Decided" carries no date or decider. No milestone plans classifying
+  these routes: searched =milestones/= for those three paths together with
+  "data endpoint".
+
+  Two independent readers (fresh sub-agents, each given one of the two
+  review findings and its citations, nothing else) upheld the finding after
+  corrections, which this record applies. The trigger is another local user
+  or a browser-reachable caller, not same-user malware: that malware can
+  also read the unsealed recordings on disk until SDS4 sealing lands. The
+  exclusion is written down, so the defect is that it is unplanned and
+  contradicts the requirements, not that it is hidden. One reader rated it
+  high and the other medium. This record takes medium: a local daemon is
+  the reach, and sandboxed agents are already refused.
+
+  This is the case the resolved record
+  =issues/2026-10-27-session-search-is-not-a-data-endpoint-on-a-single-user-daemon.org=
+  (closed by =87d4cc97e8=, which classified search and excerpt) named and
+  left open: "the per-session routes that serve a recording's events
+  (=/api/v1/sessions/{id}/events=, =/conversation=, =/recording=) are not
+  data endpoints either". Searched every version of every file ever under
+  =issues/= in agent-harbor (3082 blobs), platform (72) and
+  agent-harbor-pm (278) for =tenant-zero=, =tenant zero= and
+  =Sensitive-Data-Sources= with =recording=, =conversation= or =/events=:
+  no other record.
+
+* Related
+
+  - =issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org=
+    (another read path that escapes the SDS6 controls).
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= SDS4
+    (sealing recordings on write; needed for SDS-AREQ1 together with this).
+
+* Confirmation
+
+  The contradiction between the texts is confirmed by the comparison under
+  =* Evidence=, which prints the requirements, the SDS5 claim and the
+  exclusion while they stand together.
+
+  Not yet confirmed by a run: the attack itself. A test in
+  =crates/ah-rest-server/tests/= against a real loopback daemon with no
+  REST authentication configured: record a session whose transcript holds a
+  canary secret, then call =GET /api/v1/sessions/{id}/conversation=, =GET
+  /api/v1/sessions/{id}/recording= and =?format=ahr=, and =GET
+  /api/v1/sessions/{id}/events= with no credential. Assert each is refused
+  with =401 data-auth-required=, and that with a UI credential each read is
+  charged to the read budget, masks the canary (except the step-up raw
+  download) and writes an audit row. Control: =GET
+  /api/v1/sessions/{id}/excerpt= under the same setup is refused without a
+  credential today. Linux, macOS and Windows: the classifier is shared, so
+  one platform suffices for the refusal; the listener carve-out is
+  per-platform.

@@ -1,0 +1,90 @@
+#+TITLE: Seven ah-rest-server tests and =cargo fmt --all --check= fail on a Linux base, unrelated to the change under review
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =saas-m8= @ 79ba04a441 (the slice A review's base) and @ 3b71881ee2, Linux, debug build, =just test-rust-package-focused ah-rest-server=; the seven test sources and the seven unformatted files are byte-identical at =origin/agents= @ 77ac19dc93
+  :area: crates/ah-rest-server (lib tests and five integration tests); seven Rust files outside it that =cargo fmt= would rewrite
+  :END:
+
+* Observed
+
+  Found while reviewing Department SaaS Connectors M8 slice A, which touches
+  none of these files. Re-run on 3b71881ee2 as one focused nextest run
+  (=--lib= plus the five =--test= targets below, filtered to these seven
+  tests): 7 run, 0 passed.
+
+  1. =manager_acp_launch::tests::the_process_gets_the_servers_agent_environment=
+     (=crates/ah-rest-server/src/manager_acp_launch.rs:372=): the host config's
+     =env= is =[("AH_HOME", "/srv/ah-home"), ("AH_ORIGIN_FRONT_END", "manager")]=
+     where the test expects only =AH_HOME=. FES-M2 (a2d157a482, "record each
+     session's originating front-end") added the variable and did not update
+     the test.
+  2. =handlers::direct_sessions::tests::a_direct_sessions_view_identifies_it_without_placeholders=
+     (=direct_sessions.rs:1167=): the serialized view contains one of the
+     forbidden placeholders (=/tmp/workspace=, =Unknown task=, =in_place=,
+     =unknown=); the message prints the view, beginning
+     ={"id":"s-direct","task":{"prompt":""},…,"workspace":{…,"host":"build-07"},…=.
+  3. =email_correspondence correspondence_reply_new_until_recorded=: aborts
+     with "thread … has overflowed its stack" (SIGABRT after 22 s). Same class
+     as the open stack-overflow issues below, which do not list this test.
+  4. =inbox_read_independent_of_history inbox_read_is_independent_of_history=
+     (line 335, HHP-M3): "the claim check reads the one session's row, not the
+     inbox" — the claim issues a =session_handles= query and a query over the
+     session state rows beyond what the test allows.
+  5. =onboard_modes_m6 the_onboarding_endpoints_are_live_only_when_a_backend_is_injected=
+     (line 374): "with the home redirected, the real backend registers the
+     startup service in the isolated home" fails.
+  6. =recording_m3_contract recording_append_broadcasts_uploaded_session_events_to_sse_and_timeline=
+     (line 436): the SSE stream carries only =event: lagged= ={"after":null}=,
+     never the uploaded recording event.
+  7. =session_sharing_viewer_m4 e2e_late_joiner_replays_then_tails_live=
+     (line 331): the late joiner replays steps one to four but never receives
+     the live "step.five: PR merged".
+
+  The review also saw 4 and =handlers::sessions::tests::test_ni_od6_*= pass on
+  some runs (flaky); 1, 2, 5, 6 and 7 failed on every run.
+
+  =cargo fmt --all --check= reports diffs in seven files: =crates/ah-claude-cloud/src/bundle.rs=,
+  =multi_repo.rs= and =repo_url.rs=, =crates/ah-domain-types/src/cloud_session.rs=,
+  =crates/ah-rest-api-contract/tests/account_limits_bindings.rs=,
+  =crates/ah-rest-server/src/models.rs= and
+  =crates/ah-rest-server/tests/session_lifecycle_executor.rs= (unchanged at
+  =origin/agents=).
+
+* Expected
+
+  Each test passes on the mainline: they are the Verification rows of the
+  milestones that own them (FES-M2's Manager origin for 1; the direct-session
+  view of Auto-Daemonization.md § Daemon as local proxy item 6 for 2; HHP-M3,
+  =milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org=, for 4; the
+  onboarding modes M6, recording M3 and session-sharing viewer M4 contracts for
+  5-7). Where a test is stale against an approved change (1), the test is
+  updated with the change. =cargo fmt --all --check= is a required local gate
+  and passes on =agents=.
+
+* Already recorded, not repeated here
+
+  - 503 "the session index is still opening" in =data_access_step_up= (13),
+    =history_delivery= (6), =data_source_governance= (2) and
+    =data_endpoint_auth= (4): =2026-11-25-ah-rest-server-package-tests-fail-broadly-on-macos-at-origin-agents.org=
+    (recorded on macOS; seen on Linux too in this review).
+  - =spawn_audit::tests::every_server_spawn_is_scrubbed_or_explained=:
+    =2026-11-19-the-rest-servers-spawn-audit-fails-on-agents-because-the-changes-sidebars-branch-git-runner-is-neither-scrubbed-nor-listed.org=.
+  - =acp_models::acp_session_new_includes_model_catalog=:
+    =2026-11-07-acp-session-new-current-model-is-not-in-its-model-catalog.org=.
+  - =approval_surfaces::approval_surface_browser_has_no_debugging_port=:
+    =2026-11-18-the-approval-surface-debugging-port-test-reads-chromiums-rewritten-process-title-as-one-argument.org=.
+  - =email_first_message::email_new_address_hard_bounce_suppresses_resend=:
+    =2026-11-18-twenty-nine-more-ah-rest-server-tests-overflow-their-test-thread-stack.org=.
+  - =handlers::sessions::tests::test_ni_od5_*=:
+    =2026-11-14-the-session-list-projection-sometimes-disagrees-with-the-detail-for-a-dormant-session-under-load.org=.
+  - =handlers::sessions::tests::test_ni_od6_*= (flaky):
+    =2026-11-21-a-session-delete-in-the-ni-od6-tests-intermittently-answers-500-internal-server-error.org=
+    (marked resolved; it recurs).
+
+* Related
+
+  - =issues/2026-11-17-session-lifecycle-feed-and-dormant-feedback-tests-overflow-their-test-thread-stack.org=
+  - =issues/2026-11-18-twenty-nine-more-ah-rest-server-tests-overflow-their-test-thread-stack.org=

@@ -37,3 +37,25 @@ pinned, and that branch was deleted on 2026-11-16.
 When upstream merges either fix, move the pin to an upstream commit that has
 it, drop it from the fork branch we pin, and record the upstream commit in
 the bundle's `PR.md` (policy section 7).
+
+## ggml-org/llama.cpp
+
+The llama.cpp patch series for shared prefix caching (`specs/Inference-Node.md`
+§ The llama.cpp patch series; approved by Zahary Karadjov, 2026-11-29). Each
+bundle is cut on upstream `master`; the node's llama.cpp carries them once it
+moves past the base (see each NOTES.md).
+
+Patches 1 and 2 are each standalone on the base but conflict with each other
+in `server-slot-sched.{h,cpp}`. The fork branch the node will carry applies 2,
+then 1 with the resolution that makes the disk tier honour namespaces; it is
+described in `llama.cpp-cache-disk/NOTES.md`, and whichever PR merges second
+upstream must carry it. Patch 3 applies on top without a conflict but would
+share cells across namespaces; the series adds the namespace check described in
+`llama.cpp-cache-share-slots/NOTES.md`.
+
+| Order | Bundle                         | Adds                                                                       | Depends on | Standalone |
+| ----- | ------------------------------ | -------------------------------------------------------------------------- | ---------- | ---------- |
+| 1     | `llama.cpp-cache-namespace/`   | `cache_namespace`: cached prompts reused only within one namespace         | nothing    | yes        |
+| 2     | `llama.cpp-cache-disk/`        | `--cache-disk`: prompt cache states evicted from RAM kept on disk          | nothing    | yes        |
+| 3     | `llama.cpp-cache-share-slots/` | `--cache-share-slots`: a slot starts from another slot's prefix (`seq_cp`) | nothing    | yes        |
+| 4     | (planned)                      | hybrid models: sharing from context checkpoints                            | 3          | —          |

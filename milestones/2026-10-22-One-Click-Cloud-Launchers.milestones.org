@@ -581,3 +581,57 @@
     - packaging/cloud-launchers/release/
     - packaging/cloud-launchers/image-manifest.json
     - crates/ah-cloud-bootstrap/tests/cloud_launchers_validation.rs
+
+** M7: Hub container image support in ah server (BPP SI8: REST TLS, first-start init, healthcheck)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+   Requested 2026-11-29 by fm-mgr for voice-mgr's BPP-M6 (the hub's Docker image), with the operator's approval to ask. Sources: =si8-note.md= and =bpp-si8-source.md= (SI8, SI11 to SI13) at the workspace root. APPROVED AS A WHOLE 2026-11-29 by operator (relayed by fm-mgr) with these rulings: first-start init is IMPLICIT (runs whenever =AH_HUB_STATE_DIR= is set and the hub is unclaimed; the explicit flag is dropped, no alias); certificate renewal is a re-read on modification-time change; the refusal of a non-loopback bind without TLS stays unless =--rest-allow-plain-http=; the =PGPASSFILE= question is settled by a test, and if the hub does not read it =AH_HUB_POSTGRES_URL_FILE= is added, approved now. Built test-first in slices, each reviewed independently: (1) PGPASSFILE test, (2) =ah server healthcheck=, (3) =--rest-tls-dir=, (4) first-start init. Until it lands, BPP ships the hub image loopback-only.
+
+*** Deliverables
+    - [ ] =ah server start --rest-tls-dir <DIR>=: HTTPS on the REST listener from the files of =ah server tls-internal= (internal CA by default, a mounted certificate in the same layout), key owner and mode checked, files re-read on change, plus the fail-closed refusal of a non-loopback bind without TLS on a hub that serves the bootstrap redemption.
+    - [ ] First-start init (implicit, no flag): =ah server start= runs the =bootstrap-token --init= step (and, for an empty TLS directory, the =tls-internal= step) in process before listening, with the =_fp_= pin and the plaintext on tmpfs.
+    - [ ] Hidden =ah server healthcheck=: =GET /api/v1/healthz= against the local listener, full verification against the internal root, exit 0 only on 200 and status ok.
+
+*** Verification
+    - test_name: rest_tls_dir_serves_https_and_refuses_bad_files
+      file: crates/ah-cli/tests/server_rest_tls_dir.rs (+ unit tests in crates/ah-rest-server/src/tls_serve.rs)
+      description: Real hub process; HTTPS answers with the chain of =server-chain.crt= and refuses a client without the hub's root; a missing file, a key of mode 0640 and a key that does not match the certificate each refuse the start (a key of another owner is by code reading only, it needs root); unit tests cover replaced files picked up on a changed modification time and a bad replacement keeping the old certificate, the peer address as =ConnectInfo=, and the TLS marker (a request on the TLS listener counts as HTTPS for the LLM-proxy token channel and the WebUI cookie; a client cannot forge it on a plain listener); a non-loopback bind of a bootstrap hub without TLS is refused and =--rest-allow-plain-http= allows it (=non_loopback_bootstrap_hub_needs_tls_or_the_plain_http_flag=).
+      status: passing (2026-11-29), 2 process tests and 4 unit tests; the independent review's findings are fixed (TLS marker, key opened once and checked on the handle, reload stamp with size and inode); not covered: WebSocket and SSE over the TLS listener, exec-in-place with TLS
+    - test_name: first_start_init_mints_the_pinned_token_once
+      file: crates/ah-cli/tests/server_bootstrap_token.rs (extended)
+      description: An empty state directory and TLS directory yield certificates, a token with the =_fp_= of =root-ca.crt= in the tmpfs directory only, an unchanged re-run, no re-init of a claimed hub, and a failed step that leaves the hub not listening; =ah login --bootstrap-token= against the HTTPS listener pins and redeems.
+      status: pending, not written yet
+    - test_name: healthcheck_reports_the_listener_truthfully
+      file: crates/ah-cli/src/server/healthcheck.rs (tests module)
+      description: Exit 0 against a healthy hub with the default and the mounted-certificate forms; exit 1 with a one-line reason for a stopped hub, a timeout, a wrong root and a 500; the output never holds a token or key.
+      status: passing (2026-11-29), 10 unit tests in =crates/ah-cli/src/server/healthcheck.rs= (module =server::healthcheck=), reviewed independently; the review's findings (IPv6 unspecified host, proxy environment, trust store, unreadable root, empty =AH_REST_TLS_DIR=) are fixed; the spawned-process exit path is not covered yet
+    - test_name: container_form_vm_or_docker_test
+      file: to be decided with BPP-M6
+      description: The image's one-liner end to end (start, token via exec, login, healthcheck); owned by the image's milestone, the hub-side cases above are this milestone's.
+      status: pending, not written yet
+
+*** Implementation Details
+    - TLS reuses the M2 code (=ensure_internal_tls=, the certificate and key match check of the runtime selector); the REST server gains a rustls acceptor with a reloading certificate resolver. The first-start init calls the =bootstrap-token --init= function directly, not a subprocess. =ah server healthcheck= is a thin client of the same trust-anchor code =ah login= uses for the pin.
+
+*** Spec Changes
+    - spec: specs/CLI/server.md
+      sections: ah server start (OPTIONS: new group "REST TLS and first-start init"); ah server healthcheck (new, hidden)
+      summary: OLD: =ah server start= serves REST over plain HTTP only; the first-start token comes from a separate unit (=ah-hub-first-boot.service=); no probe subcommand exists. NEW: =--rest-tls-dir <DIR>= (HTTPS from =server-chain.crt= and =server.key=, owner and mode checked, re-read on change); =--rest-allow-plain-http= (a non-loopback bind without TLS on a claimable hub is refused otherwise); the first-start init, implicit and flagless (the =bootstrap-token --init= step in process before listening whenever =AH_HUB_STATE_DIR= is set and the hub is unclaimed, certificates created for an empty TLS directory, =_fp_= pin, plaintext on tmpfs); hidden =ah server healthcheck= with =--url=, =--tls-dir=, =--server-name=, =--state-dir=, =--timeout=, never skipping verification.
+      commits: pending
+      approval: approved 2026-11-29 by operator (relayed by fm-mgr), with the rulings in the milestone text
+
+    - spec: specs/One-Click-Cloud-Launchers.md
+      sections: Container Form of the Hub (new); Health Check & Operational Verification (one bullet)
+      summary: OLD: the spec describes the appliance only; the first-boot step is a systemd unit and TLS is nginx's. NEW: a section stating what the hub's container image shares with the appliance (tag, flags, layout, token flow) and what differs (TLS in the process with the internal-CA default and the same pin, first-start init inside =ah server start=, the probe, uid 65532, no ACME or PostgreSQL), and that the appliance sets neither new flag; the health section names =ah server healthcheck=.
+      commits: pending
+      approval: approved 2026-11-29 by operator (relayed by fm-mgr), with the rulings in the milestone text
+
+*** Key Source Files
+    - specs/CLI/server.md
+    - specs/One-Click-Cloud-Launchers.md
+    - crates/ah-cli/src/server/tls_internal.rs
+    - crates/ah-cli/src/server/bootstrap_token.rs

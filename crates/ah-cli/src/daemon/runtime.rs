@@ -91,6 +91,12 @@ pub struct UnifiedServerConfig {
     /// When `true`, the REST listener is not bound and no
     /// `webui.pid` shim is written.
     pub no_rest: bool,
+    /// HTTPS for the REST listener from `<dir>/server-chain.crt` and
+    /// `<dir>/server.key` (`ah server start --rest-tls-dir`, M7).
+    pub rest_tls_dir: Option<PathBuf>,
+    /// Allow a non-loopback REST bind without TLS on a hub serving the
+    /// bootstrap-token redemption (`--rest-allow-plain-http`, M7).
+    pub rest_allow_plain_http: bool,
     /// Override path for the legacy `webui.pid` shim.
     pub webui_pid_file: Option<PathBuf>,
     /// Override path for the recordings directory.
@@ -1509,6 +1515,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest_host,
         rest_port_pref,
         no_rest,
+        rest_tls_dir,
+        rest_allow_plain_http,
         webui_pid_file,
         recordings_dir,
         remote_server,
@@ -1926,6 +1934,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret =
         session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
+    // The scheme of this daemon's own REST URL (M7: HTTPS with `--rest-tls-dir`).
+    let rest_scheme = if rest_tls_dir.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     // The daemon database the recording aggregator indexes recordings in:
     // the handle, not only its pool, so the aggregator's marks go through
     // the database's group committer (RA-M1a).
@@ -2016,6 +2030,32 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bail!(
                 "refusing to bind unauthenticated daemon REST to non-loopback host {rest_host}; \
                  set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1"
+            );
+        }
+
+        // M7: HTTPS from the certificate directory. Opened before anything
+        // binds so a missing file, a key of the wrong owner or mode, or a key
+        // that does not match refuses the start with the reason.
+        let rest_tls = match &rest_tls_dir {
+            Some(dir) => Some(Arc::new(
+                ah_rest_server::tls_serve::TlsDirSource::open(dir).with_context(|| {
+                    format!("loading the REST TLS files from {}", dir.display())
+                })?,
+            )),
+            None => None,
+        };
+        // M7: a hub that serves the bootstrap redemption sends the token and
+        // the owner key it mints over this listener; off loopback that must
+        // not be clear text unless the operator says so.
+        if rest_tls.is_none()
+            && !rest_host.is_loopback()
+            && bootstrap_state.is_some()
+            && !rest_allow_plain_http
+        {
+            bail!(
+                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
+                 {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
+                 --rest-allow-plain-http when TLS ends in front of the hub"
             );
         }
 
@@ -3310,7 +3350,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_database = hub_database.clone();
-                let server_url = format!("http://{bound}");
+                let server_url = format!("{rest_scheme}://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
                         .ok()
@@ -3471,11 +3511,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             if rest_database_ready.get().await.is_none() {
                 return Ok(());
             }
-            let bound_server = server
+            let mut bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
                 .context("attaching retained REST listener to daemon-hosted server")?
                 .with_session_listener(session_listener);
+            if let Some(tls) = rest_tls {
+                bound_server = bound_server.with_tls(tls);
+            }
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -3912,8 +3955,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // given AND it points at an HTTP(S) endpoint. WebSocket upstreams
         // are still consumed by the ACP gateway path; the M10 uploader is
         // strictly REST-based.
-        let self_rest_url =
-            rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
+        let self_rest_url = rest_endpoint
+            .as_ref()
+            .map(|rest| format!("{rest_scheme}://{}:{}", rest.host, rest.port));
         let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
@@ -5597,6 +5641,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port_pref: Some(0),
             no_rest: false,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             webui_pid_file: None,
             recordings_dir: None,
             remote_server: None,

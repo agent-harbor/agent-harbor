@@ -1,0 +1,55 @@
+#+TITLE: The package test recipes run sandbox_repository_boundary outside a delegated cgroup, so it fails on hosts whose shell is not in one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor at a76e67e256 (status-bar-m6b), a focused ah-cli run over ssh on high-mem-server
+  :area: Justfile =test-rust-package= and =test-rust-package-focused=; scripts/in-delegated-cgroup.sh; crates/ah-cli/tests/sandbox_repository_boundary.rs
+  :reported_by: nixos-ci-bare-003 (ah-status-row campaign), at the manager's request
+  :END:
+
+* Observed
+
+  M6b's post-merge check ran a focused ah-cli set on high-mem-server through
+  =just test-rust-package-focused ah-cli=, from a plain ssh login shell.
+  =e2e_sandboxed_agent_reaches_granted_source_only_through_daemon= (in
+  =sandbox_repository_boundary=) failed before it reached the code under test:
+  creating its child cgroup was refused with "permission denied" (the run's
+  logs were removed with its clone, so the exact panic line is not kept).
+
+  The same test passed on nixos-ci-bare-003. There the agent session's shell
+  already runs inside an AH sandbox cgroup (=sbx-*=), which is writable.
+
+* Expected
+
+  =scripts/in-delegated-cgroup.sh= states the suite's precondition and why it
+  must be met rather than degraded: the suite "creates a child cgroup below the
+  one the test runs in", which "needs the current cgroup to be writable";
+  "outside a delegated cgroup every test of the suite fails on 'create child
+  cgroup', which reads as a product regression". The Justfile wraps the suite in
+  that script for =test-sandboxed-session-suites-linux= and
+  =test-sandbox-repository-boundary-zfs=.
+
+  =test-rust-package= and =test-rust-package-focused= do not use the wrapper,
+  and they do not exclude =sandbox_repository_boundary=. So =just
+  test-rust-package ah-cli=, the gate every ah-cli change runs, passes or fails
+  depending on the caller's cgroup. It passes inside an AH sandbox or a
+  delegated scope, and fails from an ssh shell, a tmux pane under a user
+  service, or a CI runner's service cgroup. With heavy builds now sent to
+  high-mem-server and arch, every session running ah-cli gates there over ssh
+  hits it, and reads it as a regression of its own change.
+
+* Possible direction (not decided)
+
+  - Run the package recipes' nextest command through
+    =scripts/in-delegated-cgroup.sh=, which is a no-op when the current cgroup
+    is already writable and otherwise enters a =Delegate=yes= user scope; or
+  - exclude =sandbox_repository_boundary= (and the other suites that need
+    delegation: =connector_broker_launch=, =connector_approved_call=, the
+    sandbox cells of =sub_session_reporting=) from =test-rust-package ah-cli=,
+    since =test-sandboxed-session-suites-linux= already runs them under the
+    wrapper.
+
+  Either way, keep the suite failing (not skipping) when it is run without
+  delegation on purpose.

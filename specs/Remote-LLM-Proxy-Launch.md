@@ -525,7 +525,7 @@ refusals itself, logged them only on its stderr, which in an interactive
 session is the agent's terminal and is drawn over by the agent's screen, and
 it did not log the most frequent ones at all (a target it could not dial from
 the device, a proxy it could not reach). The fleet report behind Q104 (an
-interactive `ai --ah-lite --no-tmux claude` that never got a reply, with no
+interactive host-home `ah claude` outside tmux that never got a reply, with no
 `/v1/messages` in the proxy host's log) could therefore not say which tunnel
 was refused.
 
@@ -587,9 +587,9 @@ without a line before: a target outside its routes
 (`remote_proxy_capture_session_required`).
 
 **What the fleet reports show, read with this rule.** 🚧 The cause is not
-established. Two reports, both Claude Code 2.1.312 under `ai --ah-lite`:
+established. Two reports, both Claude Code 2.1.312 under a host-home `ah claude`:
 
-- Linux, interactive (`--no-tmux`): `ERR_PROXY_TUNNEL`, retried; the proxy
+- Linux, interactive (outside tmux): `ERR_PROXY_TUNNEL`, retried; the proxy
   host logged the capture session issued, the two path refusals above
   (answered `403` inside an open tunnel, not tunnel refusals) and no
   `/v1/messages`. One-shot `-p` on Linux answers.
@@ -664,10 +664,10 @@ agent's. Devcontainer and VM guests get the same variable (Q65's payload is
 built from the same overrides).
 
 _Which launches._ Only a launch of Claude Code in remote mode: `[llm-proxy]
-url` is set and `claude` is not in `direct-agents` (Q5, Q31). `ai --ah-lite`
-runs `ah claude …`, so on a device in remote mode it is covered; the device
+url` is set and `claude` is not in `direct-agents` (Q5, Q31). The fleet's
+launches run `ah claude …`, so on a device in remote mode they are covered; the device
 of the fleet report was (the proxy host issued its capture session). A local
-launch, `ai --ah-lite` on a device without a remote proxy among them, does
+launch, `ah claude …` on a device without a remote proxy among them, does
 not set the variable, and Claude Code may update itself there as before. 🚧
 Open: whether local launches should set it too is the operator's decision
 (nothing in a local launch rests on a measured Claude Code version the way
@@ -683,7 +683,7 @@ environment given to `ah` does not set it.
 **The real Claude Code.** `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
 `e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal`
 runs the real Claude Code TUI through `ah claude --no-sandbox --working-copy
-in-place --fs-snapshots disable --home-isolation host` (the `ai --ah-lite`
+in-place --fs-snapshots disable --home-isolation host` (the fleet's
 composition) in a private tmux pane, without the switches that turn its
 non-essential traffic, telemetry and auto-updater off, on the proxy host's
 held claude.ai login and on its setup token: each turn is answered through
@@ -1396,7 +1396,7 @@ ah-guest:<key>`, required on every request (`407`
   object) would need a handle list of its own.
 
 - **A refused tunnel nobody could name; connector paths; a self-updating
-  Claude Code.** An interactive `ai --ah-lite --no-tmux claude` on a fleet
+  Claude Code.** An interactive host-home `ah claude` outside tmux on a fleet
   device never got a reply: Claude Code 2.1.312 (updated by itself from the
   pinned 2.1.300) retried `ERR_PROXY_TUNNEL` while the proxy host's log held
   only the refusals of `POST api.anthropic.com/api/artifacts/mcp` and `GET

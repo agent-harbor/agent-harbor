@@ -1,0 +1,2253 @@
+{
+ "schema": "vuc.bg-briefterms.export.v1",
+ "prereg": {
+  "path": "PoC/voice-mode/bulgarian/realvoice/prereg-brief-terms.json",
+  "sha256": "150dd4658aafdaaf789c59134c3be36c305e681b43f9cc2b884efce15b519b9a",
+  "commit": "0e22a1fd0aac15f23aa61d8da418d06b5afc3fc0"
+ },
+ "started": "2026-11-28T03:18:47Z",
+ "finished": "2026-11-28T03:20:23Z",
+ "validity": [],
+ "summary": {
+  "G": {
+   "cer_bg": 0.0704,
+   "cer_mix": 0.2765,
+   "term_recall": 0.4898,
+   "term_recall_ci95": [
+    0.3273,
+    0.6596
+   ],
+   "glossary_recall": 0.5556,
+   "other_recall": 0.3077,
+   "terms_cyrillic": 19,
+   "runaway": [],
+   "p50_s": 0.6391,
+   "p95_s": 0.7804,
+   "per_take": {
+    "s01": {
+     "text": "Връл утро, днес ще прегледаме какво е останало от вчера.",
+     "secs": 0.642,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s02": {
+     "text": "Обадим се след обятък, ако нещо се обърка.",
+     "secs": 0.595,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s03": {
+     "text": "Не съм сигурен, че това е правилното решение.",
+     "secs": 0.6363,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s04": {
+     "text": "Нека изчакваме до утре и тогава ще решим.",
+     "secs": 0.7282,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s05": {
+     "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+     "secs": 0.5926,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s06": {
+     "text": "Кажи ми накратко докъде стигне и какво те спира.",
+     "secs": 0.6879,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s07": {
+     "text": "Implementation Agent е приключива, но Auditor е точно не е пусната.",
+     "secs": 0.7705,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s08": {
+     "text": "Провери дали сесията е Status Finished или вече е Reclaimed.",
+     "secs": 0.5935,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s09": {
+     "text": "Менеджер е едиен тетрадът, които те колобрива преди убазването.",
+     "secs": 0.7742,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s10": {
+     "text": "Shell Executionът е с 3 Pipeline сегмента и вторият е по 1.",
+     "secs": 0.5815,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s11": {
+     "text": "Пусни ревюара върху последния майлстон и ми кажи какво намери.",
+     "secs": 0.7214,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s12": {
+     "text": "Lending Qt. упак е справа и затова нищо не е в ряд of Agents.",
+     "secs": 0.749,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s13": {
+     "text": "Направи мърс на Agents бранча, да провери бейс.",
+     "secs": 0.6942,
+     "terms_hit": 1,
+     "terms": 4
+    },
+    "s14": {
+     "text": "Сият на пури, кое сте червензали и в Allmatrix.",
+     "secs": 0.5966,
+     "terms_hit": 0,
+     "terms": 3
+    },
+    "s15": {
+     "text": "Рейдбекът трябва да повтори решението, при да го запишем.",
+     "secs": 0.6834,
+     "terms_hit": 0,
+     "terms": 1
+    },
+    "s16": {
+     "text": "Voice Channelът звъни когато има Urgent Call.",
+     "secs": 0.7854,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s17": {
+     "text": "Продължение на следващия път",
+     "secs": 0.5658,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s18": {
+     "text": "Domain Error Correction трябва да оправи термините от решника.",
+     "secs": 0.6092,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s19": {
+     "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+     "secs": 0.6323,
+     "terms_hit": 1,
+     "terms": 3
+    },
+    "s20": {
+     "text": "Добави го като ръв новот и ще го разгледаме в менеджер журнала.",
+     "secs": 0.6819,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s21": {
+     "text": "Супервайзерът реши да продължи сам следващия milestone.",
+     "secs": 0.6182,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s22": {
+     "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+     "secs": 0.7401,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s23": {
+     "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+     "secs": 0.547,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s24": {
+     "text": "Activity Card за Tool Invocation не показва резултата.",
+     "secs": 0.5254,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s25": {
+     "text": "Fleet Manager-ът и Campaign Manager-ът си разменят съобщения.",
+     "secs": 0.7092,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s26": {
+     "text": "Хартбитът на координатора закъснява с няколко минути.",
+     "secs": 0.6124,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s27": {
+     "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+     "secs": 0.7966,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s28": {
+     "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+     "secs": 0.5843,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s29": {
+     "text": "Мисля, че антихолтинга спря агента твърде рано.",
+     "secs": 0.6804,
+     "terms_hit": 0,
+     "terms": 1
+    },
+    "s30": {
+     "text": "Пузни, Short-Lived Fork, Improved Session Handle",
+     "secs": 0.632,
+     "terms_hit": 2,
+     "terms": 2
+    }
+   }
+  },
+  "B-on": {
+   "cer_bg": 0.0704,
+   "cer_mix": 0.2063,
+   "term_recall": 0.6939,
+   "term_recall_ci95": [
+    0.5636,
+    0.8261
+   ],
+   "glossary_recall": 0.6944,
+   "other_recall": 0.6923,
+   "terms_cyrillic": 10,
+   "runaway": [],
+   "p50_s": 0.6105,
+   "p95_s": 0.756,
+   "per_take": {
+    "s01": {
+     "text": "Вроутро, днес ще прегледаме какво е останало от вчера.",
+     "secs": 0.6642,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s02": {
+     "text": "Обадим се след обятък, ако нещо се обърка.",
+     "secs": 0.5471,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s03": {
+     "text": "Не съм сигурен, че това е правилното решение.",
+     "secs": 0.5585,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s04": {
+     "text": "Нека изчакваме до утро и тогава ще решим.",
+     "secs": 0.5674,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s05": {
+     "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+     "secs": 0.7138,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s06": {
+     "text": "Кажи ми накратко докъде стигне и какво те спира.",
+     "secs": 0.7507,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s07": {
+     "text": "Implementation Agent е приключива, но Auditor е точно не е пусната.",
+     "secs": 0.5422,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s08": {
+     "text": "Провери дали сесията е Status Finished или вече е Reclaimed.",
+     "secs": 0.5496,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s09": {
+     "text": "Manager Agent трябва да прочета и Call Brief, а преди обазването.",
+     "secs": 0.7046,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s10": {
+     "text": "Shell Executionът е с 3 Pipeline Сегмента и вторият е по 1.",
+     "secs": 0.5903,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s11": {
+     "text": "Пусни ревюара върху последния milestone и ми кажи какво намери.",
+     "secs": 0.6349,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s12": {
+     "text": "Landing queueто пак е спрямо и затова нищо не е в ряд of agents.",
+     "secs": 0.6451,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s13": {
+     "text": "Направи merge на Agents бранча, да провери бейс.",
+     "secs": 0.6109,
+     "terms_hit": 2,
+     "terms": 4
+    },
+    "s14": {
+     "text": "Сият на pull request е червен за eval-matrix.",
+     "secs": 0.5467,
+     "terms_hit": 2,
+     "terms": 3
+    },
+    "s15": {
+     "text": "Read-Backът трябва да повтори решението, при да го запишем.",
+     "secs": 0.6109,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s16": {
+     "text": "Voice Channelът звъни когато има Urgent Call.",
+     "secs": 0.5289,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s17": {
+     "text": "Абонирайте се!",
+     "secs": 0.5074,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s18": {
+     "text": "Domain Error Correction трябва да оправи термините от решника.",
+     "secs": 0.5686,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s19": {
+     "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+     "secs": 0.8143,
+     "terms_hit": 1,
+     "terms": 3
+    },
+    "s20": {
+     "text": "Добави го като rough note и ще го разгледаме в менеджер журнала.",
+     "secs": 0.6588,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s21": {
+     "text": "Supervisorът реши да продължи сам следващия milestone.",
+     "secs": 0.6792,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s22": {
+     "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+     "secs": 0.5935,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s23": {
+     "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+     "secs": 0.5268,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s24": {
+     "text": "Activity Card за Tool Invocation не показва резултата.",
+     "secs": 0.7604,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s25": {
+     "text": "Лид менеджерът и кампейн менеджерът си разменят съобщения.",
+     "secs": 0.6102,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s26": {
+     "text": "Heartbeatът на координатора закъснява с няколко минути.",
+     "secs": 0.6511,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s27": {
+     "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+     "secs": 0.669,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s28": {
+     "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+     "secs": 0.5292,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s29": {
+     "text": "Мисля, че Anti-Halting спря агента твърде рано.",
+     "secs": 0.7229,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s30": {
+     "text": "Пускни Short-Lived Fork и провери Session Handle.",
+     "secs": 0.5634,
+     "terms_hit": 2,
+     "terms": 2
+    }
+   }
+  },
+  "B-off": {
+   "cer_bg": 0.0704,
+   "cer_mix": 0.3374,
+   "term_recall": 0.3061,
+   "term_recall_ci95": [
+    0.1875,
+    0.4375
+   ],
+   "glossary_recall": 0.2778,
+   "other_recall": 0.3846,
+   "terms_cyrillic": 23,
+   "runaway": [],
+   "p50_s": 0.6057,
+   "p95_s": 0.7898,
+   "per_take": {
+    "s01": {
+     "text": "Вроутро, днес ще прегледаме какво е останало от вчера.",
+     "secs": 0.5697,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s02": {
+     "text": "Обадим се след обятък, ако нещо се обърка.",
+     "secs": 0.5147,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s03": {
+     "text": "Не съм сигурен, че това е правилното решение.",
+     "secs": 0.5752,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s04": {
+     "text": "Нека изчакваме до утро и тогава ще решим.",
+     "secs": 0.6174,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s05": {
+     "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+     "secs": 0.5885,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s06": {
+     "text": "Кажи ми накратко докъде стигне и какво те спира.",
+     "secs": 0.6926,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s07": {
+     "text": "Implementation Agent да те приключива, но ходите за то, че не е пусната.",
+     "secs": 0.6073,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s08": {
+     "text": "Провери дали сесията е Status Finished или вече е Reclaimed.",
+     "secs": 0.5416,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s09": {
+     "text": "Менеджер е един от отряда, които те колобрива преди убазването.",
+     "secs": 0.6627,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s10": {
+     "text": "Ще въкзекюшната с 3 pipeline сегмента и втората по 1.",
+     "secs": 0.8025,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s11": {
+     "text": "Пусни ревюара върху последния milestone и ми кажи какво намери.",
+     "secs": 0.7586,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s12": {
+     "text": "Lending Q2 пак е справа и затова нищо не е в рядов Agents.",
+     "secs": 0.6415,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s13": {
+     "text": "Направи мърс на Agents бранча, да провери бейс.",
+     "secs": 0.5109,
+     "terms_hit": 1,
+     "terms": 4
+    },
+    "s14": {
+     "text": "си, аятно, пури кое сте червензали и в Allmatrix.",
+     "secs": 0.6783,
+     "terms_hit": 0,
+     "terms": 3
+    },
+    "s15": {
+     "text": "Ридбекът трябва да повтори решението, при да го запишем.",
+     "secs": 0.6732,
+     "terms_hit": 0,
+     "terms": 1
+    },
+    "s16": {
+     "text": "Въобще нямат звъни, когато има Urgent Call.",
+     "secs": 0.5656,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s17": {
+     "text": "Абонирайте се на нашия канал!",
+     "secs": 0.4003,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s18": {
+     "text": "Domain Error Correction трябва да оправи термините от решника.",
+     "secs": 0.5199,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s19": {
+     "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+     "secs": 0.7156,
+     "terms_hit": 1,
+     "terms": 3
+    },
+    "s20": {
+     "text": "Добави го като ръв новот и ще го разгледаме в менеджер журнала.",
+     "secs": 0.9693,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s21": {
+     "text": "Супервайзърът реши да продължи сам следващия milestone.",
+     "secs": 0.5371,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s22": {
+     "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+     "secs": 0.5952,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s23": {
+     "text": "Служи Persistent Agent в Workspace Feeder да го виждам.",
+     "secs": 0.6433,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s24": {
+     "text": "Activity Card за Tool Invocation не показва резултата.",
+     "secs": 0.542,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s25": {
+     "text": "Лид менеджерът и кампейн менеджерът си разменят съобщения.",
+     "secs": 0.6244,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s26": {
+     "text": "Артбитът на координатора закъснява с няколко минути.",
+     "secs": 0.6041,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s27": {
+     "text": "Статусът е терминал, но терминала оплата още липсва.",
+     "secs": 0.7742,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s28": {
+     "text": "Отворих Хирокарда и виспекъв Question Jack отговор.",
+     "secs": 0.5012,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s29": {
+     "text": "Мисля, че Anti-Holding спря агента твърде рано.",
+     "secs": 0.7385,
+     "terms_hit": 0,
+     "terms": 1
+    },
+    "s30": {
+     "text": "Пусни, Shortly, Forked и Free Recession Handle",
+     "secs": 0.5536,
+     "terms_hit": 0,
+     "terms": 2
+    }
+   }
+  },
+  "BG-on": {
+   "cer_bg": 0.0704,
+   "cer_mix": 0.1877,
+   "term_recall": 0.7347,
+   "term_recall_ci95": [
+    0.617,
+    0.8478
+   ],
+   "glossary_recall": 0.7222,
+   "other_recall": 0.7692,
+   "terms_cyrillic": 7,
+   "runaway": [],
+   "p50_s": 0.6241,
+   "p95_s": 0.7494,
+   "per_take": {
+    "s01": {
+     "text": "Враутро, днес ще прегледаме какво е останало от вчера.",
+     "secs": 0.6631,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s02": {
+     "text": "Обадим се след обятък, ако нещо се обърка.",
+     "secs": 0.6232,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s03": {
+     "text": "Не съм сигурен, че това е правилното решение.",
+     "secs": 0.7301,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s04": {
+     "text": "Нека изчакваме до утре и тогава ще решим.",
+     "secs": 0.6007,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s05": {
+     "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+     "secs": 0.6512,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s06": {
+     "text": "Кажи ми накратко докъде стигне и какво те спира.",
+     "secs": 0.6539,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s07": {
+     "text": "Implementation Agent е приключива, но Auditor точно не е пусната.",
+     "secs": 0.5564,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s08": {
+     "text": "Провери дали сесията е статус Finished или вече е Reclaimed.",
+     "secs": 0.5416,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s09": {
+     "text": "Менеджер Ейджът трябва да прочета и Call Brief, а преди обазнато.",
+     "secs": 0.7434,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s10": {
+     "text": "Shell Executionът е с 3 Pipeline сегмента и вторият е по 1.",
+     "secs": 0.6064,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s11": {
+     "text": "Пусни ревюара върху последния milestone и ми кажи какво намери.",
+     "secs": 0.6859,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s12": {
+     "text": "Landing queueто пак е спрямо и затова нищо не е в ряд of agents.",
+     "secs": 0.6461,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s13": {
+     "text": "Направи merge на agents бранча. Направи rebase.",
+     "secs": 0.5298,
+     "terms_hit": 3,
+     "terms": 4
+    },
+    "s14": {
+     "text": "Сият на pull request е червен за eval-matrix.",
+     "secs": 0.5538,
+     "terms_hit": 2,
+     "terms": 3
+    },
+    "s15": {
+     "text": "Read-Back-ът трябва да повтори решението, при да го запишем.",
+     "secs": 0.6746,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s16": {
+     "text": "Voice Channelът звъни когато има Urgent Call.",
+     "secs": 0.559,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s17": {
+     "text": "Абонирайте се на нашия канал!",
+     "secs": 0.4841,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s18": {
+     "text": "Domain Error Correction трябва да оправи термините от решника.",
+     "secs": 0.663,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s19": {
+     "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+     "secs": 0.6251,
+     "terms_hit": 1,
+     "terms": 3
+    },
+    "s20": {
+     "text": "Добави го като Rough Note и ще го разгледаме в Менеджер журнала.",
+     "secs": 0.7349,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s21": {
+     "text": "Supervisorът реши да продължи сам следващия milestone.",
+     "secs": 0.5724,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s22": {
+     "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+     "secs": 0.6259,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s23": {
+     "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+     "secs": 0.5857,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s24": {
+     "text": "Activity Card за Tool Invocation не показва резултата.",
+     "secs": 0.558,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s25": {
+     "text": "Fleet Manager-ът и Campaign Manager-ът си разменят съобщения.",
+     "secs": 0.6533,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s26": {
+     "text": "Heartbeat-ът на координатора закъснява с няколко минути.",
+     "secs": 0.621,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s27": {
+     "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+     "secs": 0.829,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s28": {
+     "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+     "secs": 0.5647,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s29": {
+     "text": "Мисля, че Anti-Halting спря агента твърде рано.",
+     "secs": 0.7544,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s30": {
+     "text": "PUSNI, Short-Lived Fork, Improved Session Handle",
+     "secs": 0.6105,
+     "terms_hit": 2,
+     "terms": 2
+    }
+   }
+  },
+  "BG-off": {
+   "cer_bg": 0.0704,
+   "cer_mix": 0.2901,
+   "term_recall": 0.4694,
+   "term_recall_ci95": [
+    0.3137,
+    0.6304
+   ],
+   "glossary_recall": 0.5278,
+   "other_recall": 0.3077,
+   "terms_cyrillic": 19,
+   "runaway": [],
+   "p50_s": 0.6265,
+   "p95_s": 0.752,
+   "per_take": {
+    "s01": {
+     "text": "Враутро, днес ще прегледаме какво е останало от вчера.",
+     "secs": 0.6854,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s02": {
+     "text": "Обадим се след обятък, ако нещо се обърка.",
+     "secs": 0.5159,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s03": {
+     "text": "Не съм сигурен, че това е правилното решение.",
+     "secs": 0.569,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s04": {
+     "text": "Нека изчакваме до утре и тогава ще решим.",
+     "secs": 0.5609,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s05": {
+     "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+     "secs": 0.5809,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s06": {
+     "text": "Кажи ми накратко докъде стигне и какво те спира.",
+     "secs": 0.6656,
+     "terms_hit": 0,
+     "terms": 0
+    },
+    "s07": {
+     "text": "Implementation Agent е приключива, но Auditor е точно не е пусната.",
+     "secs": 0.6153,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s08": {
+     "text": "Провери дали сесията е статус Finished или вече е Reclaimed.",
+     "secs": 0.615,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s09": {
+     "text": "Менеджер е едиен тетрадът, които те колобрива преди убазването.",
+     "secs": 0.6512,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s10": {
+     "text": "Shell Executionът е с 3 Pipeline сегмента и вторият е по 1.",
+     "secs": 0.6221,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s11": {
+     "text": "Пусни ревюара върху последния майонс, то не ми кажи какво намери.",
+     "secs": 0.6707,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s12": {
+     "text": "Lending Qt. упак е справа и затова нищо не е в ряд of Agents.",
+     "secs": 0.6614,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s13": {
+     "text": "Направи мърс на Agents бранча, да провери бейс.",
+     "secs": 0.568,
+     "terms_hit": 1,
+     "terms": 4
+    },
+    "s14": {
+     "text": "Сие аятно пури кое сте червензали Evolumatrix.",
+     "secs": 0.5215,
+     "terms_hit": 0,
+     "terms": 3
+    },
+    "s15": {
+     "text": "Рейдбекът трябва да повтори решението, при да го запишем.",
+     "secs": 0.6279,
+     "terms_hit": 0,
+     "terms": 1
+    },
+    "s16": {
+     "text": "Въобще нямат звъни, когато има Urgent Call.",
+     "secs": 0.6466,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s17": {
+     "text": "Продължение на следващия път",
+     "secs": 0.5362,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s18": {
+     "text": "Domain Error Correction трябва да оправи термините от решника.",
+     "secs": 0.6483,
+     "terms_hit": 1,
+     "terms": 1
+    },
+    "s19": {
+     "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+     "secs": 0.9206,
+     "terms_hit": 1,
+     "terms": 3
+    },
+    "s20": {
+     "text": "Добави го като ръв в новото и ще го разгледаме в менеджер журнала.",
+     "secs": 0.7746,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s21": {
+     "text": "Супервайзерът реши да продължи сам следващия milestone.",
+     "secs": 0.6539,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s22": {
+     "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+     "secs": 0.7244,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s23": {
+     "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+     "secs": 0.6251,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s24": {
+     "text": "Activity Card за Tool Invocation не показва резултата.",
+     "secs": 0.5753,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s25": {
+     "text": "Fleet Manager и Campaign Manager си разменят съобщения.",
+     "secs": 0.6405,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s26": {
+     "text": "Артбитът на координатора закъснява с няколко минути.",
+     "secs": 0.6008,
+     "terms_hit": 0,
+     "terms": 2
+    },
+    "s27": {
+     "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+     "secs": 0.7102,
+     "terms_hit": 1,
+     "terms": 2
+    },
+    "s28": {
+     "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+     "secs": 0.5531,
+     "terms_hit": 2,
+     "terms": 2
+    },
+    "s29": {
+     "text": "Мисля, че антихолтинга спря агента твърде рано.",
+     "secs": 0.6385,
+     "terms_hit": 0,
+     "terms": 1
+    },
+    "s30": {
+     "text": "Пузни, Short-Lived Fork, Infrared Session Handle",
+     "secs": 0.6243,
+     "terms_hit": 2,
+     "terms": 2
+    }
+   }
+  }
+ },
+ "verdict": {
+  "baseline": "G",
+  "judged": {
+   "B": {
+    "on_diff": 0.2041,
+    "on_diff_ci95": [
+     0.0408,
+     0.36
+    ],
+    "off_diff": -0.1837,
+    "checks": {
+     "on_brief_gain": true,
+     "off_brief_loss": false,
+     "cer": false,
+     "latency": true,
+     "no_runaway": true
+    },
+    "passes": false
+   },
+   "BG": {
+    "on_diff": 0.2449,
+    "on_diff_ci95": [
+     0.1277,
+     0.3654
+    ],
+    "off_diff": -0.0204,
+    "checks": {
+     "on_brief_gain": true,
+     "off_brief_loss": true,
+     "cer": true,
+     "latency": true,
+     "no_runaway": true
+    },
+    "passes": true
+   }
+  },
+  "winner": "BG",
+  "outcome": "replace the glossary prompt with BG"
+ },
+ "raw": {
+  "schema": "vuc.bg-briefterms.raw.v1",
+  "prereg_sha256": "150dd4658aafdaaf789c59134c3be36c305e681b43f9cc2b884efce15b519b9a",
+  "prereg_commit": "0e22a1fd0aac15f23aa61d8da418d06b5afc3fc0",
+  "started": "2026-11-28T03:18:47Z",
+  "warmup": {
+   "text": "Продължение на следващия път",
+   "language": "bg",
+   "secs": 0.7686,
+   "attempts": 1
+  },
+  "requests": [
+   {
+    "take": "s09",
+    "condition": "BG-on",
+    "text": "Менеджер Ейджът трябва да прочета и Call Brief, а преди обазнато.",
+    "language": "bg",
+    "secs": 0.7434,
+    "attempts": 1
+   },
+   {
+    "take": "s09",
+    "condition": "BG-off",
+    "text": "Менеджер е едиен тетрадът, които те колобрива преди убазването.",
+    "language": "bg",
+    "secs": 0.6512,
+    "attempts": 1
+   },
+   {
+    "take": "s09",
+    "condition": "B-off",
+    "text": "Менеджер е един от отряда, които те колобрива преди убазването.",
+    "language": "bg",
+    "secs": 0.6627,
+    "attempts": 1
+   },
+   {
+    "take": "s09",
+    "condition": "G",
+    "text": "Менеджер е едиен тетрадът, които те колобрива преди убазването.",
+    "language": "bg",
+    "secs": 0.7742,
+    "attempts": 1
+   },
+   {
+    "take": "s09",
+    "condition": "B-on",
+    "text": "Manager Agent трябва да прочета и Call Brief, а преди обазването.",
+    "language": "bg",
+    "secs": 0.7046,
+    "attempts": 1
+   },
+   {
+    "take": "s03",
+    "condition": "B-off",
+    "text": "Не съм сигурен, че това е правилното решение.",
+    "language": "bg",
+    "secs": 0.5752,
+    "attempts": 1
+   },
+   {
+    "take": "s03",
+    "condition": "BG-on",
+    "text": "Не съм сигурен, че това е правилното решение.",
+    "language": "bg",
+    "secs": 0.7301,
+    "attempts": 1
+   },
+   {
+    "take": "s03",
+    "condition": "G",
+    "text": "Не съм сигурен, че това е правилното решение.",
+    "language": "bg",
+    "secs": 0.6363,
+    "attempts": 1
+   },
+   {
+    "take": "s03",
+    "condition": "B-on",
+    "text": "Не съм сигурен, че това е правилното решение.",
+    "language": "bg",
+    "secs": 0.5585,
+    "attempts": 1
+   },
+   {
+    "take": "s03",
+    "condition": "BG-off",
+    "text": "Не съм сигурен, че това е правилното решение.",
+    "language": "bg",
+    "secs": 0.569,
+    "attempts": 1
+   },
+   {
+    "take": "s07",
+    "condition": "B-off",
+    "text": "Implementation Agent да те приключива, но ходите за то, че не е пусната.",
+    "language": "bg",
+    "secs": 0.6073,
+    "attempts": 1
+   },
+   {
+    "take": "s07",
+    "condition": "BG-on",
+    "text": "Implementation Agent е приключива, но Auditor точно не е пусната.",
+    "language": "bg",
+    "secs": 0.5564,
+    "attempts": 1
+   },
+   {
+    "take": "s07",
+    "condition": "BG-off",
+    "text": "Implementation Agent е приключива, но Auditor е точно не е пусната.",
+    "language": "bg",
+    "secs": 0.6153,
+    "attempts": 1
+   },
+   {
+    "take": "s07",
+    "condition": "B-on",
+    "text": "Implementation Agent е приключива, но Auditor е точно не е пусната.",
+    "language": "bg",
+    "secs": 0.5422,
+    "attempts": 1
+   },
+   {
+    "take": "s07",
+    "condition": "G",
+    "text": "Implementation Agent е приключива, но Auditor е точно не е пусната.",
+    "language": "bg",
+    "secs": 0.7705,
+    "attempts": 1
+   },
+   {
+    "take": "s30",
+    "condition": "BG-off",
+    "text": "Пузни, Short-Lived Fork, Infrared Session Handle",
+    "language": "bg",
+    "secs": 0.6243,
+    "attempts": 1
+   },
+   {
+    "take": "s30",
+    "condition": "G",
+    "text": "Пузни, Short-Lived Fork, Improved Session Handle",
+    "language": "bg",
+    "secs": 0.632,
+    "attempts": 1
+   },
+   {
+    "take": "s30",
+    "condition": "B-on",
+    "text": "Пускни Short-Lived Fork и провери Session Handle.",
+    "language": "bg",
+    "secs": 0.5634,
+    "attempts": 1
+   },
+   {
+    "take": "s30",
+    "condition": "B-off",
+    "text": "Пусни, Shortly, Forked и Free Recession Handle",
+    "language": "bg",
+    "secs": 0.5536,
+    "attempts": 1
+   },
+   {
+    "take": "s30",
+    "condition": "BG-on",
+    "text": "PUSNI, Short-Lived Fork, Improved Session Handle",
+    "language": "bg",
+    "secs": 0.6105,
+    "attempts": 1
+   },
+   {
+    "take": "s22",
+    "condition": "G",
+    "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+    "language": "bg",
+    "secs": 0.7401,
+    "attempts": 1
+   },
+   {
+    "take": "s22",
+    "condition": "BG-on",
+    "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+    "language": "bg",
+    "secs": 0.6259,
+    "attempts": 1
+   },
+   {
+    "take": "s22",
+    "condition": "BG-off",
+    "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+    "language": "bg",
+    "secs": 0.7244,
+    "attempts": 1
+   },
+   {
+    "take": "s22",
+    "condition": "B-off",
+    "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+    "language": "bg",
+    "secs": 0.5952,
+    "attempts": 1
+   },
+   {
+    "take": "s22",
+    "condition": "B-on",
+    "text": "Толкът на GPU сервера е спрям, а каскадата работи.",
+    "language": "bg",
+    "secs": 0.5935,
+    "attempts": 1
+   },
+   {
+    "take": "s10",
+    "condition": "BG-off",
+    "text": "Shell Executionът е с 3 Pipeline сегмента и вторият е по 1.",
+    "language": "bg",
+    "secs": 0.6221,
+    "attempts": 1
+   },
+   {
+    "take": "s10",
+    "condition": "B-off",
+    "text": "Ще въкзекюшната с 3 pipeline сегмента и втората по 1.",
+    "language": "bg",
+    "secs": 0.8025,
+    "attempts": 1
+   },
+   {
+    "take": "s10",
+    "condition": "BG-on",
+    "text": "Shell Executionът е с 3 Pipeline сегмента и вторият е по 1.",
+    "language": "bg",
+    "secs": 0.6064,
+    "attempts": 1
+   },
+   {
+    "take": "s10",
+    "condition": "G",
+    "text": "Shell Executionът е с 3 Pipeline сегмента и вторият е по 1.",
+    "language": "bg",
+    "secs": 0.5815,
+    "attempts": 1
+   },
+   {
+    "take": "s10",
+    "condition": "B-on",
+    "text": "Shell Executionът е с 3 Pipeline Сегмента и вторият е по 1.",
+    "language": "bg",
+    "secs": 0.5903,
+    "attempts": 1
+   },
+   {
+    "take": "s17",
+    "condition": "B-on",
+    "text": "Абонирайте се!",
+    "language": "bg",
+    "secs": 0.5074,
+    "attempts": 1
+   },
+   {
+    "take": "s17",
+    "condition": "B-off",
+    "text": "Абонирайте се на нашия канал!",
+    "language": "bg",
+    "secs": 0.4003,
+    "attempts": 1
+   },
+   {
+    "take": "s17",
+    "condition": "BG-on",
+    "text": "Абонирайте се на нашия канал!",
+    "language": "bg",
+    "secs": 0.4841,
+    "attempts": 1
+   },
+   {
+    "take": "s17",
+    "condition": "BG-off",
+    "text": "Продължение на следващия път",
+    "language": "bg",
+    "secs": 0.5362,
+    "attempts": 1
+   },
+   {
+    "take": "s17",
+    "condition": "G",
+    "text": "Продължение на следващия път",
+    "language": "bg",
+    "secs": 0.5658,
+    "attempts": 1
+   },
+   {
+    "take": "s19",
+    "condition": "B-on",
+    "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+    "language": "bg",
+    "secs": 0.8143,
+    "attempts": 1
+   },
+   {
+    "take": "s19",
+    "condition": "BG-on",
+    "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+    "language": "bg",
+    "secs": 0.6251,
+    "attempts": 1
+   },
+   {
+    "take": "s19",
+    "condition": "G",
+    "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+    "language": "bg",
+    "secs": 0.6323,
+    "attempts": 1
+   },
+   {
+    "take": "s19",
+    "condition": "B-off",
+    "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+    "language": "bg",
+    "secs": 0.7156,
+    "attempts": 1
+   },
+   {
+    "take": "s19",
+    "condition": "BG-off",
+    "text": "Семантик индекса и Agent Memory се обновяват по време на Dreaming сесиите.",
+    "language": "bg",
+    "secs": 0.9206,
+    "attempts": 1
+   },
+   {
+    "take": "s27",
+    "condition": "BG-off",
+    "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+    "language": "bg",
+    "secs": 0.7102,
+    "attempts": 1
+   },
+   {
+    "take": "s27",
+    "condition": "B-off",
+    "text": "Статусът е терминал, но терминала оплата още липсва.",
+    "language": "bg",
+    "secs": 0.7742,
+    "attempts": 1
+   },
+   {
+    "take": "s27",
+    "condition": "B-on",
+    "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+    "language": "bg",
+    "secs": 0.669,
+    "attempts": 1
+   },
+   {
+    "take": "s27",
+    "condition": "G",
+    "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+    "language": "bg",
+    "secs": 0.7966,
+    "attempts": 1
+   },
+   {
+    "take": "s27",
+    "condition": "BG-on",
+    "text": "Статусът е Terminal, но Terminal Output-а още липсва.",
+    "language": "bg",
+    "secs": 0.829,
+    "attempts": 1
+   },
+   {
+    "take": "s06",
+    "condition": "BG-on",
+    "text": "Кажи ми накратко докъде стигне и какво те спира.",
+    "language": "bg",
+    "secs": 0.6539,
+    "attempts": 1
+   },
+   {
+    "take": "s06",
+    "condition": "G",
+    "text": "Кажи ми накратко докъде стигне и какво те спира.",
+    "language": "bg",
+    "secs": 0.6879,
+    "attempts": 1
+   },
+   {
+    "take": "s06",
+    "condition": "B-on",
+    "text": "Кажи ми накратко докъде стигне и какво те спира.",
+    "language": "bg",
+    "secs": 0.7507,
+    "attempts": 1
+   },
+   {
+    "take": "s06",
+    "condition": "B-off",
+    "text": "Кажи ми накратко докъде стигне и какво те спира.",
+    "language": "bg",
+    "secs": 0.6926,
+    "attempts": 1
+   },
+   {
+    "take": "s06",
+    "condition": "BG-off",
+    "text": "Кажи ми накратко докъде стигне и какво те спира.",
+    "language": "bg",
+    "secs": 0.6656,
+    "attempts": 1
+   },
+   {
+    "take": "s05",
+    "condition": "BG-on",
+    "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+    "language": "bg",
+    "secs": 0.6512,
+    "attempts": 1
+   },
+   {
+    "take": "s05",
+    "condition": "B-off",
+    "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+    "language": "bg",
+    "secs": 0.5885,
+    "attempts": 1
+   },
+   {
+    "take": "s05",
+    "condition": "BG-off",
+    "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+    "language": "bg",
+    "secs": 0.5809,
+    "attempts": 1
+   },
+   {
+    "take": "s05",
+    "condition": "B-on",
+    "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+    "language": "bg",
+    "secs": 0.7138,
+    "attempts": 1
+   },
+   {
+    "take": "s05",
+    "condition": "G",
+    "text": "Всичко мине добре, няма нужда да правиш нищо повече.",
+    "language": "bg",
+    "secs": 0.5926,
+    "attempts": 1
+   },
+   {
+    "take": "s14",
+    "condition": "G",
+    "text": "Сият на пури, кое сте червензали и в Allmatrix.",
+    "language": "bg",
+    "secs": 0.5966,
+    "attempts": 1
+   },
+   {
+    "take": "s14",
+    "condition": "B-off",
+    "text": "си, аятно, пури кое сте червензали и в Allmatrix.",
+    "language": "bg",
+    "secs": 0.6783,
+    "attempts": 1
+   },
+   {
+    "take": "s14",
+    "condition": "BG-on",
+    "text": "Сият на pull request е червен за eval-matrix.",
+    "language": "bg",
+    "secs": 0.5538,
+    "attempts": 1
+   },
+   {
+    "take": "s14",
+    "condition": "B-on",
+    "text": "Сият на pull request е червен за eval-matrix.",
+    "language": "bg",
+    "secs": 0.5467,
+    "attempts": 1
+   },
+   {
+    "take": "s14",
+    "condition": "BG-off",
+    "text": "Сие аятно пури кое сте червензали Evolumatrix.",
+    "language": "bg",
+    "secs": 0.5215,
+    "attempts": 1
+   },
+   {
+    "take": "s16",
+    "condition": "B-off",
+    "text": "Въобще нямат звъни, когато има Urgent Call.",
+    "language": "bg",
+    "secs": 0.5656,
+    "attempts": 1
+   },
+   {
+    "take": "s16",
+    "condition": "G",
+    "text": "Voice Channelът звъни когато има Urgent Call.",
+    "language": "bg",
+    "secs": 0.7854,
+    "attempts": 1
+   },
+   {
+    "take": "s16",
+    "condition": "B-on",
+    "text": "Voice Channelът звъни когато има Urgent Call.",
+    "language": "bg",
+    "secs": 0.5289,
+    "attempts": 1
+   },
+   {
+    "take": "s16",
+    "condition": "BG-on",
+    "text": "Voice Channelът звъни когато има Urgent Call.",
+    "language": "bg",
+    "secs": 0.559,
+    "attempts": 1
+   },
+   {
+    "take": "s16",
+    "condition": "BG-off",
+    "text": "Въобще нямат звъни, когато има Urgent Call.",
+    "language": "bg",
+    "secs": 0.6466,
+    "attempts": 1
+   },
+   {
+    "take": "s20",
+    "condition": "B-on",
+    "text": "Добави го като rough note и ще го разгледаме в менеджер журнала.",
+    "language": "bg",
+    "secs": 0.6588,
+    "attempts": 1
+   },
+   {
+    "take": "s20",
+    "condition": "G",
+    "text": "Добави го като ръв новот и ще го разгледаме в менеджер журнала.",
+    "language": "bg",
+    "secs": 0.6819,
+    "attempts": 1
+   },
+   {
+    "take": "s20",
+    "condition": "BG-on",
+    "text": "Добави го като Rough Note и ще го разгледаме в Менеджер журнала.",
+    "language": "bg",
+    "secs": 0.7349,
+    "attempts": 1
+   },
+   {
+    "take": "s20",
+    "condition": "BG-off",
+    "text": "Добави го като ръв в новото и ще го разгледаме в менеджер журнала.",
+    "language": "bg",
+    "secs": 0.7746,
+    "attempts": 1
+   },
+   {
+    "take": "s20",
+    "condition": "B-off",
+    "text": "Добави го като ръв новот и ще го разгледаме в менеджер журнала.",
+    "language": "bg",
+    "secs": 0.9693,
+    "attempts": 1
+   },
+   {
+    "take": "s11",
+    "condition": "G",
+    "text": "Пусни ревюара върху последния майлстон и ми кажи какво намери.",
+    "language": "bg",
+    "secs": 0.7214,
+    "attempts": 1
+   },
+   {
+    "take": "s11",
+    "condition": "B-off",
+    "text": "Пусни ревюара върху последния milestone и ми кажи какво намери.",
+    "language": "bg",
+    "secs": 0.7586,
+    "attempts": 1
+   },
+   {
+    "take": "s11",
+    "condition": "B-on",
+    "text": "Пусни ревюара върху последния milestone и ми кажи какво намери.",
+    "language": "bg",
+    "secs": 0.6349,
+    "attempts": 1
+   },
+   {
+    "take": "s11",
+    "condition": "BG-on",
+    "text": "Пусни ревюара върху последния milestone и ми кажи какво намери.",
+    "language": "bg",
+    "secs": 0.6859,
+    "attempts": 1
+   },
+   {
+    "take": "s11",
+    "condition": "BG-off",
+    "text": "Пусни ревюара върху последния майонс, то не ми кажи какво намери.",
+    "language": "bg",
+    "secs": 0.6707,
+    "attempts": 1
+   },
+   {
+    "take": "s26",
+    "condition": "BG-on",
+    "text": "Heartbeat-ът на координатора закъснява с няколко минути.",
+    "language": "bg",
+    "secs": 0.621,
+    "attempts": 1
+   },
+   {
+    "take": "s26",
+    "condition": "B-on",
+    "text": "Heartbeatът на координатора закъснява с няколко минути.",
+    "language": "bg",
+    "secs": 0.6511,
+    "attempts": 1
+   },
+   {
+    "take": "s26",
+    "condition": "B-off",
+    "text": "Артбитът на координатора закъснява с няколко минути.",
+    "language": "bg",
+    "secs": 0.6041,
+    "attempts": 1
+   },
+   {
+    "take": "s26",
+    "condition": "BG-off",
+    "text": "Артбитът на координатора закъснява с няколко минути.",
+    "language": "bg",
+    "secs": 0.6008,
+    "attempts": 1
+   },
+   {
+    "take": "s26",
+    "condition": "G",
+    "text": "Хартбитът на координатора закъснява с няколко минути.",
+    "language": "bg",
+    "secs": 0.6124,
+    "attempts": 1
+   },
+   {
+    "take": "s28",
+    "condition": "B-off",
+    "text": "Отворих Хирокарда и виспекъв Question Jack отговор.",
+    "language": "bg",
+    "secs": 0.5012,
+    "attempts": 1
+   },
+   {
+    "take": "s28",
+    "condition": "BG-off",
+    "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+    "language": "bg",
+    "secs": 0.5531,
+    "attempts": 1
+   },
+   {
+    "take": "s28",
+    "condition": "G",
+    "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+    "language": "bg",
+    "secs": 0.5843,
+    "attempts": 1
+   },
+   {
+    "take": "s28",
+    "condition": "B-on",
+    "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+    "language": "bg",
+    "secs": 0.5292,
+    "attempts": 1
+   },
+   {
+    "take": "s28",
+    "condition": "BG-on",
+    "text": "Отворих Hero Card-а и виспекъв Question Jack отговор.",
+    "language": "bg",
+    "secs": 0.5647,
+    "attempts": 1
+   },
+   {
+    "take": "s08",
+    "condition": "BG-off",
+    "text": "Провери дали сесията е статус Finished или вече е Reclaimed.",
+    "language": "bg",
+    "secs": 0.615,
+    "attempts": 1
+   },
+   {
+    "take": "s08",
+    "condition": "B-off",
+    "text": "Провери дали сесията е Status Finished или вече е Reclaimed.",
+    "language": "bg",
+    "secs": 0.5416,
+    "attempts": 1
+   },
+   {
+    "take": "s08",
+    "condition": "B-on",
+    "text": "Провери дали сесията е Status Finished или вече е Reclaimed.",
+    "language": "bg",
+    "secs": 0.5496,
+    "attempts": 1
+   },
+   {
+    "take": "s08",
+    "condition": "G",
+    "text": "Провери дали сесията е Status Finished или вече е Reclaimed.",
+    "language": "bg",
+    "secs": 0.5935,
+    "attempts": 1
+   },
+   {
+    "take": "s08",
+    "condition": "BG-on",
+    "text": "Провери дали сесията е статус Finished или вече е Reclaimed.",
+    "language": "bg",
+    "secs": 0.5416,
+    "attempts": 1
+   },
+   {
+    "take": "s02",
+    "condition": "G",
+    "text": "Обадим се след обятък, ако нещо се обърка.",
+    "language": "bg",
+    "secs": 0.595,
+    "attempts": 1
+   },
+   {
+    "take": "s02",
+    "condition": "B-off",
+    "text": "Обадим се след обятък, ако нещо се обърка.",
+    "language": "bg",
+    "secs": 0.5147,
+    "attempts": 1
+   },
+   {
+    "take": "s02",
+    "condition": "BG-off",
+    "text": "Обадим се след обятък, ако нещо се обърка.",
+    "language": "bg",
+    "secs": 0.5159,
+    "attempts": 1
+   },
+   {
+    "take": "s02",
+    "condition": "B-on",
+    "text": "Обадим се след обятък, ако нещо се обърка.",
+    "language": "bg",
+    "secs": 0.5471,
+    "attempts": 1
+   },
+   {
+    "take": "s02",
+    "condition": "BG-on",
+    "text": "Обадим се след обятък, ако нещо се обърка.",
+    "language": "bg",
+    "secs": 0.6232,
+    "attempts": 1
+   },
+   {
+    "take": "s18",
+    "condition": "B-on",
+    "text": "Domain Error Correction трябва да оправи термините от решника.",
+    "language": "bg",
+    "secs": 0.5686,
+    "attempts": 1
+   },
+   {
+    "take": "s18",
+    "condition": "B-off",
+    "text": "Domain Error Correction трябва да оправи термините от решника.",
+    "language": "bg",
+    "secs": 0.5199,
+    "attempts": 1
+   },
+   {
+    "take": "s18",
+    "condition": "BG-on",
+    "text": "Domain Error Correction трябва да оправи термините от решника.",
+    "language": "bg",
+    "secs": 0.663,
+    "attempts": 1
+   },
+   {
+    "take": "s18",
+    "condition": "BG-off",
+    "text": "Domain Error Correction трябва да оправи термините от решника.",
+    "language": "bg",
+    "secs": 0.6483,
+    "attempts": 1
+   },
+   {
+    "take": "s18",
+    "condition": "G",
+    "text": "Domain Error Correction трябва да оправи термините от решника.",
+    "language": "bg",
+    "secs": 0.6092,
+    "attempts": 1
+   },
+   {
+    "take": "s12",
+    "condition": "B-on",
+    "text": "Landing queueто пак е спрямо и затова нищо не е в ряд of agents.",
+    "language": "bg",
+    "secs": 0.6451,
+    "attempts": 1
+   },
+   {
+    "take": "s12",
+    "condition": "B-off",
+    "text": "Lending Q2 пак е справа и затова нищо не е в рядов Agents.",
+    "language": "bg",
+    "secs": 0.6415,
+    "attempts": 1
+   },
+   {
+    "take": "s12",
+    "condition": "G",
+    "text": "Lending Qt. упак е справа и затова нищо не е в ряд of Agents.",
+    "language": "bg",
+    "secs": 0.749,
+    "attempts": 1
+   },
+   {
+    "take": "s12",
+    "condition": "BG-on",
+    "text": "Landing queueто пак е спрямо и затова нищо не е в ряд of agents.",
+    "language": "bg",
+    "secs": 0.6461,
+    "attempts": 1
+   },
+   {
+    "take": "s12",
+    "condition": "BG-off",
+    "text": "Lending Qt. упак е справа и затова нищо не е в ряд of Agents.",
+    "language": "bg",
+    "secs": 0.6614,
+    "attempts": 1
+   },
+   {
+    "take": "s23",
+    "condition": "BG-off",
+    "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+    "language": "bg",
+    "secs": 0.6251,
+    "attempts": 1
+   },
+   {
+    "take": "s23",
+    "condition": "B-off",
+    "text": "Служи Persistent Agent в Workspace Feeder да го виждам.",
+    "language": "bg",
+    "secs": 0.6433,
+    "attempts": 1
+   },
+   {
+    "take": "s23",
+    "condition": "BG-on",
+    "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+    "language": "bg",
+    "secs": 0.5857,
+    "attempts": 1
+   },
+   {
+    "take": "s23",
+    "condition": "B-on",
+    "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+    "language": "bg",
+    "secs": 0.5268,
+    "attempts": 1
+   },
+   {
+    "take": "s23",
+    "condition": "G",
+    "text": "Служи Persistent Agent в Workspace Feed да да го виждам.",
+    "language": "bg",
+    "secs": 0.547,
+    "attempts": 1
+   },
+   {
+    "take": "s13",
+    "condition": "B-on",
+    "text": "Направи merge на Agents бранча, да провери бейс.",
+    "language": "bg",
+    "secs": 0.6109,
+    "attempts": 1
+   },
+   {
+    "take": "s13",
+    "condition": "G",
+    "text": "Направи мърс на Agents бранча, да провери бейс.",
+    "language": "bg",
+    "secs": 0.6942,
+    "attempts": 1
+   },
+   {
+    "take": "s13",
+    "condition": "BG-off",
+    "text": "Направи мърс на Agents бранча, да провери бейс.",
+    "language": "bg",
+    "secs": 0.568,
+    "attempts": 1
+   },
+   {
+    "take": "s13",
+    "condition": "B-off",
+    "text": "Направи мърс на Agents бранча, да провери бейс.",
+    "language": "bg",
+    "secs": 0.5109,
+    "attempts": 1
+   },
+   {
+    "take": "s13",
+    "condition": "BG-on",
+    "text": "Направи merge на agents бранча. Направи rebase.",
+    "language": "bg",
+    "secs": 0.5298,
+    "attempts": 1
+   },
+   {
+    "take": "s21",
+    "condition": "BG-off",
+    "text": "Супервайзерът реши да продължи сам следващия milestone.",
+    "language": "bg",
+    "secs": 0.6539,
+    "attempts": 1
+   },
+   {
+    "take": "s21",
+    "condition": "B-on",
+    "text": "Supervisorът реши да продължи сам следващия milestone.",
+    "language": "bg",
+    "secs": 0.6792,
+    "attempts": 1
+   },
+   {
+    "take": "s21",
+    "condition": "BG-on",
+    "text": "Supervisorът реши да продължи сам следващия milestone.",
+    "language": "bg",
+    "secs": 0.5724,
+    "attempts": 1
+   },
+   {
+    "take": "s21",
+    "condition": "B-off",
+    "text": "Супервайзърът реши да продължи сам следващия milestone.",
+    "language": "bg",
+    "secs": 0.5371,
+    "attempts": 1
+   },
+   {
+    "take": "s21",
+    "condition": "G",
+    "text": "Супервайзерът реши да продължи сам следващия milestone.",
+    "language": "bg",
+    "secs": 0.6182,
+    "attempts": 1
+   },
+   {
+    "take": "s01",
+    "condition": "G",
+    "text": "Връл утро, днес ще прегледаме какво е останало от вчера.",
+    "language": "bg",
+    "secs": 0.642,
+    "attempts": 1
+   },
+   {
+    "take": "s01",
+    "condition": "B-off",
+    "text": "Вроутро, днес ще прегледаме какво е останало от вчера.",
+    "language": "bg",
+    "secs": 0.5697,
+    "attempts": 1
+   },
+   {
+    "take": "s01",
+    "condition": "BG-on",
+    "text": "Враутро, днес ще прегледаме какво е останало от вчера.",
+    "language": "bg",
+    "secs": 0.6631,
+    "attempts": 1
+   },
+   {
+    "take": "s01",
+    "condition": "B-on",
+    "text": "Вроутро, днес ще прегледаме какво е останало от вчера.",
+    "language": "bg",
+    "secs": 0.6642,
+    "attempts": 1
+   },
+   {
+    "take": "s01",
+    "condition": "BG-off",
+    "text": "Враутро, днес ще прегледаме какво е останало от вчера.",
+    "language": "bg",
+    "secs": 0.6854,
+    "attempts": 1
+   },
+   {
+    "take": "s29",
+    "condition": "B-off",
+    "text": "Мисля, че Anti-Holding спря агента твърде рано.",
+    "language": "bg",
+    "secs": 0.7385,
+    "attempts": 1
+   },
+   {
+    "take": "s29",
+    "condition": "B-on",
+    "text": "Мисля, че Anti-Halting спря агента твърде рано.",
+    "language": "bg",
+    "secs": 0.7229,
+    "attempts": 1
+   },
+   {
+    "take": "s29",
+    "condition": "BG-on",
+    "text": "Мисля, че Anti-Halting спря агента твърде рано.",
+    "language": "bg",
+    "secs": 0.7544,
+    "attempts": 1
+   },
+   {
+    "take": "s29",
+    "condition": "G",
+    "text": "Мисля, че антихолтинга спря агента твърде рано.",
+    "language": "bg",
+    "secs": 0.6804,
+    "attempts": 1
+   },
+   {
+    "take": "s29",
+    "condition": "BG-off",
+    "text": "Мисля, че антихолтинга спря агента твърде рано.",
+    "language": "bg",
+    "secs": 0.6385,
+    "attempts": 1
+   },
+   {
+    "take": "s25",
+    "condition": "B-off",
+    "text": "Лид менеджерът и кампейн менеджерът си разменят съобщения.",
+    "language": "bg",
+    "secs": 0.6244,
+    "attempts": 1
+   },
+   {
+    "take": "s25",
+    "condition": "BG-off",
+    "text": "Fleet Manager и Campaign Manager си разменят съобщения.",
+    "language": "bg",
+    "secs": 0.6405,
+    "attempts": 1
+   },
+   {
+    "take": "s25",
+    "condition": "G",
+    "text": "Fleet Manager-ът и Campaign Manager-ът си разменят съобщения.",
+    "language": "bg",
+    "secs": 0.7092,
+    "attempts": 1
+   },
+   {
+    "take": "s25",
+    "condition": "BG-on",
+    "text": "Fleet Manager-ът и Campaign Manager-ът си разменят съобщения.",
+    "language": "bg",
+    "secs": 0.6533,
+    "attempts": 1
+   },
+   {
+    "take": "s25",
+    "condition": "B-on",
+    "text": "Лид менеджерът и кампейн менеджерът си разменят съобщения.",
+    "language": "bg",
+    "secs": 0.6102,
+    "attempts": 1
+   },
+   {
+    "take": "s24",
+    "condition": "B-on",
+    "text": "Activity Card за Tool Invocation не показва резултата.",
+    "language": "bg",
+    "secs": 0.7604,
+    "attempts": 1
+   },
+   {
+    "take": "s24",
+    "condition": "B-off",
+    "text": "Activity Card за Tool Invocation не показва резултата.",
+    "language": "bg",
+    "secs": 0.542,
+    "attempts": 1
+   },
+   {
+    "take": "s24",
+    "condition": "BG-on",
+    "text": "Activity Card за Tool Invocation не показва резултата.",
+    "language": "bg",
+    "secs": 0.558,
+    "attempts": 1
+   },
+   {
+    "take": "s24",
+    "condition": "G",
+    "text": "Activity Card за Tool Invocation не показва резултата.",
+    "language": "bg",
+    "secs": 0.5254,
+    "attempts": 1
+   },
+   {
+    "take": "s24",
+    "condition": "BG-off",
+    "text": "Activity Card за Tool Invocation не показва резултата.",
+    "language": "bg",
+    "secs": 0.5753,
+    "attempts": 1
+   },
+   {
+    "take": "s04",
+    "condition": "BG-on",
+    "text": "Нека изчакваме до утре и тогава ще решим.",
+    "language": "bg",
+    "secs": 0.6007,
+    "attempts": 1
+   },
+   {
+    "take": "s04",
+    "condition": "B-off",
+    "text": "Нека изчакваме до утро и тогава ще решим.",
+    "language": "bg",
+    "secs": 0.6174,
+    "attempts": 1
+   },
+   {
+    "take": "s04",
+    "condition": "B-on",
+    "text": "Нека изчакваме до утро и тогава ще решим.",
+    "language": "bg",
+    "secs": 0.5674,
+    "attempts": 1
+   },
+   {
+    "take": "s04",
+    "condition": "BG-off",
+    "text": "Нека изчакваме до утре и тогава ще решим.",
+    "language": "bg",
+    "secs": 0.5609,
+    "attempts": 1
+   },
+   {
+    "take": "s04",
+    "condition": "G",
+    "text": "Нека изчакваме до утре и тогава ще решим.",
+    "language": "bg",
+    "secs": 0.7282,
+    "attempts": 1
+   },
+   {
+    "take": "s15",
+    "condition": "G",
+    "text": "Рейдбекът трябва да повтори решението, при да го запишем.",
+    "language": "bg",
+    "secs": 0.6834,
+    "attempts": 1
+   },
+   {
+    "take": "s15",
+    "condition": "B-on",
+    "text": "Read-Backът трябва да повтори решението, при да го запишем.",
+    "language": "bg",
+    "secs": 0.6109,
+    "attempts": 1
+   },
+   {
+    "take": "s15",
+    "condition": "B-off",
+    "text": "Ридбекът трябва да повтори решението, при да го запишем.",
+    "language": "bg",
+    "secs": 0.6732,
+    "attempts": 1
+   },
+   {
+    "take": "s15",
+    "condition": "BG-on",
+    "text": "Read-Back-ът трябва да повтори решението, при да го запишем.",
+    "language": "bg",
+    "secs": 0.6746,
+    "attempts": 1
+   },
+   {
+    "take": "s15",
+    "condition": "BG-off",
+    "text": "Рейдбекът трябва да повтори решението, при да го запишем.",
+    "language": "bg",
+    "secs": 0.6279,
+    "attempts": 1
+   }
+  ],
+  "finished": "2026-11-28T03:20:23Z",
+  "locks_after": []
+ }
+}

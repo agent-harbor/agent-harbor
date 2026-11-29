@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use ah_local_db::{TenantContext, TenantId};
 use ah_rest_server::plugin_frames::routes as frame_routes;
+use ah_rest_server::plugin_host_supervisor::register_host_supervisor;
 use ah_rest_server::plugin_host_supervisor::{PluginHostConfig, PluginHostSupervisor};
-use ah_rest_server::plugin_install::register_host_supervisor;
 use ah_rest_server::plugin_tenancy;
 use ah_rest_server::plugin_tenancy::routes as tenancy_routes;
 use axum::Router;

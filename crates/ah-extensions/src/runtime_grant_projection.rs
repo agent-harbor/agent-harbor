@@ -92,7 +92,7 @@ use crate::capability::{
     ResolvedCapabilities, narrow_capabilities,
 };
 use crate::grants::{
-    ApprovalStatus, GrantBinding, GrantError, GrantRole, PARTS_KEY, PartGrantState,
+    ApprovalStatus, GrantBinding, GrantError, GrantLayer, GrantRole, PARTS_KEY, PartGrantState,
     RepositoryNarrowing, RuntimeSupport, TrustedGrants, TrustedScope, applicable,
 };
 use crate::install::{FragmentStore, InstallError};
@@ -551,16 +551,16 @@ pub trait GrantState {
     /// declaration is unsupported, and therefore authorizes nothing.
     fn runtime_support(&self) -> Result<RuntimeSupport, RuntimeGrantError>;
 
-    /// Configuration layer the owner document came from. Must classify as
+    /// Layer the owner document came from. Must classify as
     /// [`GrantRole::Owner`].
-    fn owner_scope(&self) -> Scope {
-        Scope::User
+    fn owner_layer(&self) -> GrantLayer {
+        GrantLayer::Config(Scope::User)
     }
 
-    /// Configuration layer the administrator document came from. Must classify
-    /// as [`GrantRole::Administrator`].
-    fn admin_scope(&self) -> Scope {
-        Scope::System
+    /// Layer the administrator document came from. Must classify as
+    /// [`GrantRole::Administrator`].
+    fn admin_layer(&self) -> GrantLayer {
+        GrantLayer::Config(Scope::System)
     }
 }
 
@@ -571,7 +571,7 @@ pub trait GrantState {
 /// loads the file again.
 pub struct LayeredGrantState<'a> {
     owner: &'a dyn FragmentStore,
-    owner_scope: Scope,
+    owner_layer: GrantLayer,
     admin: Option<&'a dyn FragmentStore>,
     admin_scope: Scope,
     repository: Option<&'a dyn FragmentStore>,
@@ -592,7 +592,7 @@ impl<'a> LayeredGrantState<'a> {
     ) -> Self {
         Self {
             owner,
-            owner_scope: Scope::User,
+            owner_layer: GrantLayer::Config(Scope::User),
             admin: None,
             admin_scope: Scope::System,
             repository: None,
@@ -605,6 +605,13 @@ impl<'a> LayeredGrantState<'a> {
     pub fn with_admin(mut self, admin: &'a dyn FragmentStore, scope: Scope) -> Self {
         self.admin = Some(admin);
         self.admin_scope = scope;
+        self
+    }
+
+    /// Read the owner layer as the organization's owner grants record rather
+    /// than the machine owner's configuration.
+    pub fn with_org_owner_record(mut self) -> Self {
+        self.owner_layer = GrantLayer::OrgOwnerRecord;
         self
     }
 
@@ -641,12 +648,12 @@ impl GrantState for LayeredGrantState<'_> {
         Ok(self.runtime.clone())
     }
 
-    fn owner_scope(&self) -> Scope {
-        self.owner_scope
+    fn owner_layer(&self) -> GrantLayer {
+        self.owner_layer
     }
 
-    fn admin_scope(&self) -> Scope {
-        self.admin_scope
+    fn admin_layer(&self) -> GrantLayer {
+        GrantLayer::Config(self.admin_scope)
     }
 }
 
@@ -685,12 +692,12 @@ impl<S: GrantState> RuntimeGrantBroker<S> {
         let owner = TrustedGrants::from_document(
             &owner_document,
             extra,
-            TrustedScope::of(self.state.owner_scope())?,
+            TrustedScope::classify(self.state.owner_layer())?,
         )?;
         let admin = TrustedGrants::from_document(
             &admin_document,
             extra,
-            TrustedScope::of(self.state.admin_scope())?,
+            TrustedScope::classify(self.state.admin_layer())?,
         )?;
         RuntimeGrantProjection::project(
             &owner_document,

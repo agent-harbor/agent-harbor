@@ -1,0 +1,47 @@
+#+TITLE: The large-file hook trusts a landed OpenAPI schema only under a remote named =origin=, so a clone with another remote name rebuilds the generator on every R2 push
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =agents= =8250371856=, a registered branch pushed after its R2 merge, in a clone whose only remote is not named =origin=
+  :area: =scripts/hooks/check-added-large-files.py= (=LANDED_REFS=, =matches_a_landed_schema=)
+  :END:
+
+* Observed
+
+  - A registered branch fast-forwarded onto =agents= (=9d6176e303..8250371856=,
+    rule R2) and was pushed. The pre-push range holds every file =agents=
+    changed since the branch's last landing, among them
+    =public-repo/api/openapi.json= (1232883 bytes, over the 1 MiB limit).
+  - The hook refused the push:
+
+    #+begin_example
+    File too large: public-repo/api/openapi.json (1232883 bytes); cannot check it against the generator: cargo timed out after 900 s
+    #+end_example
+
+  - The schema was byte for byte the one on =agents=, so the hook's
+    landed-schema shortcut should have accepted it at once. It did not,
+    because =LANDED_REFS= names only =refs/remotes/origin/agents= and
+    =refs/remotes/origin/dev=. This clone's remote has another name, so
+    those refs do not exist, =matches_a_landed_schema= answers False, and
+    the hook falls back to =cargo run --package ah-rest-api-contract
+    --example dump_openapi=.
+  - On a host at load average about 100, that build took more than the
+    hook's 900 s =GENERATOR_TIMEOUT_SECONDS=. A retry right after passed,
+    because the first attempt left most crates built, but the retry still
+    cost another full pre-push run.
+
+* Expected
+
+  - The landed-schema shortcut works whatever the remote is called. For
+    example, it can look up the remote the push goes to (pre-push passes
+    its name), or accept any =refs/remotes/*/agents= and
+    =refs/remotes/*/dev=. Either way, a schema =agents= already accepted
+    never needs the generator.
+  - A test covers a clone whose remote is not named =origin=.
+
+* Notes
+
+  - Related: =2026-11-24-a-registered-branch-that-merges-agents-back-is-refused-at-pre-push-over-the-openapi-schema-agents-already-accepted-on-a-host-under-42-gib-free.org=,
+    the R2 refusal the landed-schema shortcut addresses.
