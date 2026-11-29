@@ -2854,6 +2854,11 @@ pub(crate) mod catch_up_fixture {
         pub late_mirror: Option<(usize, u32)>,
         /// Fold the recording, so its checkpoints exist (test (3) does not).
         pub fold: bool,
+        /// Whether a mirror's `event_idx` (the hub's in-memory list length)
+        /// counts the uploads too: `true` when that list was reseeded from a
+        /// merged history (the idx then collides with upload numbers),
+        /// `false` for the hub's own events only (a small idx, below `p`).
+        pub mirrors_count_uploads: bool,
     }
 
     impl Default for Options {
@@ -2864,6 +2869,7 @@ pub(crate) mod catch_up_fixture {
                 per_block: 25,
                 late_mirror: None,
                 fold: true,
+                mirrors_count_uploads: true,
             }
         }
     }
@@ -2912,6 +2918,13 @@ pub(crate) mod catch_up_fixture {
         let mut late: Option<SessionEvent> = None;
         let mut hub_count = 0_u32;
         let mut next_hub = 0_usize;
+        let mirror_idx = |upload: u32, hubs_before: u32| {
+            if options.mirrors_count_uploads {
+                upload + 1 + hubs_before
+            } else {
+                hubs_before
+            }
+        };
         for index in 0..options.uploads {
             let (written, failed) = registry.write_raw_records(
                 &session_id,
@@ -2935,7 +2948,7 @@ pub(crate) mod catch_up_fixture {
                     late = Some(event);
                 } else {
                     registry
-                        .write_event(&session_id, &event, index + 1 + hub_count)
+                        .write_event(&session_id, &event, mirror_idx(index, hub_count))
                         .expect("mirror");
                 }
                 hub_count += 1;
@@ -2945,7 +2958,7 @@ pub(crate) mod catch_up_fixture {
                 if after == index {
                     let event = late.take().expect("late mirror");
                     registry
-                        .write_event(&session_id, &event, index + 1 + hub_count)
+                        .write_event(&session_id, &event, mirror_idx(index, hub_count))
                         .expect("late mirror");
                 }
             }
