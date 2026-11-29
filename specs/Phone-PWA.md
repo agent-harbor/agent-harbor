@@ -210,6 +210,18 @@ voice-mgr), which decided the points but not this wording:
 - The charge cap is the phone's own (Battery Defender on a Pixel; the vendor's on others),
   checked on each phone; no custom ROM.
 
+☐ Proposed, approval pending (2026-11-29), from the operator's request that the terminal listen
+with the screen off (relayed by voice-mgr):
+
+- **The screen is off unless needed.** The microphone service keeps capturing with the screen
+  off; only its start needs a visible app. So Home starts the service while visible, at boot and
+  after a restart, and then turns the screen off (`DevicePolicyManager.lockNow()`). Stay-on while
+  plugged in is off, and a wake (a touch, the power button) turns the screen off again after 15 s.
+  Since the phone has no screen lock, a wake shows Home at once.
+- **The screen is used for:** a pairing code, an error the terminal cannot report to the hub, and
+  a deliberate wake.
+- **The service keeps the CPU awake** with a partial wake lock while it listens.
+
 ## Cross-References
 
 - [Communication-Channels.md](Communication-Channels.md#rough-notes) — rough notes.
