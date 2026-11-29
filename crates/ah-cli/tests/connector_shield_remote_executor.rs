@@ -5,7 +5,10 @@
 //! remote executor (`--sandbox-type devcontainer` or `vm`) whose connectors
 //! declare `shield_patterns` is refused before any side effect. So is (M7d,
 //! operator decision F3) one under a third-party grant whose connectors
-//! declare credentials.
+//! declare credentials, `[[executor_credentials]]` included (the platform's
+//! Third-Party-Web-Integration.md § "Department SaaS connector hosts through
+//! the out-of-uid broker", rule 9), which the built-in `quickbooks-accounting`
+//! is checked for.
 //!
 //! The patterns run only in the session's `llm-api-proxy`, which only the
 //! local launch hands them to. A remote executor receives the Extension set as
@@ -275,5 +278,58 @@ fn a_remote_executor_launch_of_a_credentialed_connector_is_refused_in_a_third_pa
                 "{kind} {connector} (grant {grant}): past the check:\n{stderr}"
             );
         }
+    }
+}
+
+/// The platform's Third-Party-Web-Integration.md § "Department SaaS connector
+/// hosts through the out-of-uid broker", rule 9 (last bullet) and decision 5,
+/// on the remote-executor route: under a third-party grant the built-in
+/// `quickbooks-accounting`, which declares only `[[executor_credentials]]`,
+/// is refused as a credentialed connector on both remote executor kinds,
+/// naming it and M8. It also declares `shield_patterns`, which this route
+/// refuses too, but the third-party refusal runs first, so the message tells
+/// which one fired. Control: without the grant the same launch is refused by
+/// the shield-pattern check only, not as a third-party session.
+#[test]
+fn a_remote_executor_launch_of_quickbooks_is_refused_in_a_third_party_session() {
+    let mut log = TestLog::new("remote-executor-third-party-executor-only");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join(".agents")).expect("create the repository");
+
+    for kind in ["vm", "devcontainer"] {
+        let (ok, stderr) =
+            launch_with_grant(&mut log, &home, &repo, kind, "quickbooks-accounting", true);
+        assert!(!ok, "{kind}: the launch is refused");
+        for needle in [
+            "this is a third_party_no_store session",
+            "connector(s) [\"quickbooks-accounting\"] declare credentials",
+            "executor credentials",
+            "(Department SaaS Connectors M8)",
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "{kind}: missing {needle:?} in:\n{stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains(REFUSAL),
+            "{kind}: the third-party refusal fires before the shield-pattern one:\n{stderr}"
+        );
+
+        let (ok, stderr) = launch(&mut log, &home, &repo, kind, "quickbooks-accounting");
+        assert!(
+            !ok,
+            "{kind}: the control is refused by the shield-pattern check"
+        );
+        assert!(
+            !stderr.contains("third_party_no_store session"),
+            "{kind}: not refused as a third-party session:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("connector(s) [\"quickbooks-accounting\"] declare shield_patterns"),
+            "{kind}: refused by the shield-pattern check:\n{stderr}"
+        );
     }
 }

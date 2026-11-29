@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! **VCS activity metrics** (`specs/VCS-Activity-Metrics.md`; milestones
-//! VAM-M1, VAM-M2 and VAM-M3): for every author, per repository, the number of commits and the
+//! VAM-M1, VAM-M2, VAM-M3 and VAM-M4): for every author, per repository, the number of commits and the
 //! lines added, removed and edited per file type, over rolling 7, 30 and 90
 //! day windows of authored dates, counted from the repository state
 //! fetcher's mirrors.
@@ -27,10 +27,16 @@
 //!   from the commit object and never verified (no `gpg`, no `ssh-keygen`).
 //! * [`authors`] is the registry's CLI source: what `ah vcs-activity authors
 //!   add|link|unlink` store, checked against the higher sources.
-//! * [`registry`] is the author registry: its configuration, self, CLI (and
-//!   later forge) sources in precedence order, and the resolution of a
+//! * [`registry`] is the author registry: its configuration, self, CLI and
+//!   forge sources in precedence order, and the resolution of a
 //!   commit's features (`ssh_key`, `openpgp_key`, `forge_account`, `email`)
 //!   to one author key, with conflicts counted.
+//! * [`forge`] is the registry's forge source (VAM-M4): off unless
+//!   `forge-import = true`, it asks GitHub and GitLab for the accounts of
+//!   unknown emails, the public signing keys of known accounts and the
+//!   user's own verified emails, bounded per run and by the forges'
+//!   rate-limit headers. It is the one part of this crate that calls a
+//!   network API.
 //! * [`report`] holds the series, bounds them by `max-series` (whole pairs,
 //!   least active first) and renders them as text, JSON and the Prometheus
 //!   exposition format (`ah vcs-activity show`).
@@ -49,17 +55,20 @@ pub mod count;
 pub mod engine;
 pub mod export;
 pub mod file_types;
+pub mod forge;
 pub mod hunks;
 pub mod identity;
 pub mod mailmap;
 pub mod registry;
 pub mod report;
 
+pub use count::UnresolvedAuthor;
 pub use engine::{
     DEFAULT_MAX_SERIES, DEFAULT_REFRESH_INTERVAL, Engine, EngineSettings, READ_BATCH,
 };
 pub use export::{OtlpRecorder, RecordSummary};
 pub use file_types::FILE_TYPE_MAP_VERSION;
+pub use forge::{ForgeImportSettings, ForgeImporter, ForgeKind, ImportSummary, StopReason};
 pub use identity::FeatureKind;
 pub use registry::{Registry, SelfIdentity, Source};
 pub use report::{COUNTING_RULES_VERSION, ChangeKind, GroupBy, Report, Series};

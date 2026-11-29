@@ -525,3 +525,45 @@ async fn only_the_managers_session_posts_manager_turns() {
     assert_eq!(approve.status(), StatusCode::FORBIDDEN);
     harness.shutdown();
 }
+
+/// FM-AREQ40: an event only tells the server to recompute sooner. A commit
+/// on a branch the ledger reads (what a push does to the server's view)
+/// shows in `GET /api/v1/areqs` within the refresher's watch interval, with
+/// no `refresh=true` and long before the five-minute timer.
+#[tokio::test]
+async fn a_moved_branch_is_in_the_ledger_without_waiting_for_the_timer() {
+    let ws = workspace();
+    let conversations = tempfile::tempdir().unwrap();
+    let harness = start(ws.path(), conversations.path()).await;
+    let client = Client::new();
+    let base = format!("{}/api/v1", harness.rest_url);
+    let has = |ledger: &Value, key: &str| {
+        ledger["items"].as_array().unwrap().iter().any(|e| e["key"] == key)
+    };
+    let before = get(&client, format!("{base}/areqs")).await;
+    assert!(has(&before, "product:P-AREQ1"), "{before}");
+    assert!(!has(&before, "product:P-AREQ2"));
+
+    let repo = ws.path().join("product");
+    git(&repo, &["checkout", "-q", "agents"]);
+    std::fs::write(
+        repo.join("specs/Product.md"),
+        "# P\n\n### P-AREQ1: Ledger works\n\nText.\n\n### P-AREQ2: Pushed later\n\nNew text.\n",
+    )
+    .unwrap();
+    git(&repo, &["commit", "-q", "-am", "add P-AREQ2"]);
+
+    let deadline = std::time::Instant::now() + ah_rest_server::areq_ledger::WATCH_INTERVAL * 3;
+    loop {
+        let ledger = get(&client, format!("{base}/areqs")).await;
+        if has(&ledger, "product:P-AREQ2") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the moved branch was not picked up within three watch intervals"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    harness.shutdown();
+}

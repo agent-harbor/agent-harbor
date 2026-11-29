@@ -699,6 +699,63 @@ pub struct AdmissionDecision {
     pub weekly: Option<WeeklyBudget>,
 }
 
+/// Why the gate refused a candidate (`MAS-AREQ9` Observation: "for a
+/// refusal, the reason"), read from the terms of the refusal itself
+/// ([`AdmissionDecision::refusal_reason`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// The budget is not positive: for the weekly gate the remaining weekly
+    /// quota does not exceed the reserve, for the 5-hour gate the binding
+    /// window has nothing left (`R_eff` = 0).
+    NoBudget,
+    /// The projected consumption exceeds the budget.
+    OverBudget,
+    /// The 5-hour gate only: the projected consumption fits the budget but
+    /// not the lowered threshold `1 - h` of an account the gate closed
+    /// (`#mas-admission` § Hysteresis).
+    Closed,
+}
+
+impl RefusalReason {
+    /// A stable identifier for the status surfaces.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefusalReason::NoBudget => "no_budget",
+            RefusalReason::OverBudget => "over_budget",
+            RefusalReason::Closed => "closed",
+        }
+    }
+}
+
+impl AdmissionDecision {
+    /// Why the gate refused the candidate, `None` unless it did. Read from
+    /// the decision's own terms ([`Self::headroom`], [`Self::threshold`]),
+    /// with the gate's tolerance ([`ADMISSION_RELATIVE_TOLERANCE`]), so the
+    /// status surfaces name the reason of the refusal the gate made and never
+    /// a re-evaluation of the rule.
+    pub fn refusal_reason(&self) -> Option<RefusalReason> {
+        if !matches!(self.outcome, AdmissionOutcome::Denied { .. }) {
+            return None;
+        }
+        let Some(headroom) = self.headroom else {
+            // A denial always carries its headroom; a decision without one
+            // has no budget to fit in.
+            return Some(RefusalReason::NoBudget);
+        };
+        // A budget that is not a positive number (NaN included) has no room.
+        if headroom.budget.is_nan() || headroom.budget <= 0.0 {
+            return Some(RefusalReason::NoBudget);
+        }
+        let fits_budget =
+            headroom.projected <= headroom.budget * (1.0 + ADMISSION_RELATIVE_TOLERANCE);
+        if self.threshold < 1.0 && fits_budget {
+            Some(RefusalReason::Closed)
+        } else {
+            Some(RefusalReason::OverBudget)
+        }
+    }
+}
+
 /// The earliest instant a denied candidate would pass (`#mas-admission`
 /// § When no account passes), if the live sessions kept their burn and
 /// nothing else were admitted: an upper bound on the wait.

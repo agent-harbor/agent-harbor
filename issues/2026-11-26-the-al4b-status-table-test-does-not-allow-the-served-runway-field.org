@@ -1,0 +1,38 @@
+#+TITLE: The AL4b status-table test does not allow the served =runway= field, so it fails on a clean tree
+
+* Issue
+  :PROPERTIES:
+  :status: filed, unowned
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor =6d739bc40c= (origin/ews9, merged with origin/agents); hosts nixos-ci-bare-001 and high-mem-server
+  :area: crates/ah-cli/tests/credentials_status.rs (=e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --test credentials_status -E
+  'test(e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet)'= fails on a
+  clean worktree at =6d739bc40c= (high-mem-server, rc=100), and on the EWS9 S7 change
+  tree on nixos-ci-bare-001 (twice), at the same assertion:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/credentials_status.rs:1768:9:
+  assertion `left == right` failed: only additions: {"account_id":"claude:work-a", ...}
+    left: ["created_at_ms", "credential_summary", "limit_eta", "pacing", "runway", "standing", "vault_credentials"]
+   right: ["created_at_ms", "credential_summary", "limit_eta", "pacing", "standing", "vault_credentials"]
+  #+end_example
+
+* Expected
+
+  =specs/CLI/credentials.md= § =ah credentials status=: "--json is the REST list shape;
+  every existing field is unchanged", and the REST contract's =AccountLimits::runway=
+  (=specs/Account-Limits-Dashboard.md= AL-AREQ13) is served for an account with a
+  =rolling_5h= or =weekly= window. The test's list of the fields added since AL4
+  names every later addition (AL28, AL44, ASC3) except =runway=, so the served shape
+  that the spec requires fails the test.
+
+* Proposed fix
+
+  Add =runway= to the test's allowed additions, with the AL-AREQ13 citation the other
+  entries carry, and assert it is present exactly for the accounts that have a
+  =rolling_5h= or =weekly= window.

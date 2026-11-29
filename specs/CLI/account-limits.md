@@ -285,6 +285,61 @@ device's readings and the other devices' readings it pulled while it was in
 sync, not necessarily all of them; the fallback line says so ("… showing this
 device's local history as of 12:58").
 
+## ah account-limits plan-worth
+
+```text
+ah account-limits plan-worth [--json]
+
+DESCRIPTION
+  What each priced subscription plan of the server's accounts is worth a month
+  in API-equivalent dollars, one row per account, model class and speed mode
+  the plan-cost oracle prices, with the estimate's state and interval
+  (Account-Limits-Dashboard.md AL-AREQ12). Read from the local daemon.
+
+OPTIONS
+  --json                        The listing as the server serves it:
+                                {now_ms, rows: [PlanWorthRow]}
+```
+
+`plan-worth` takes the place of ACCOUNT, which it can never be: an account id
+holds `:`. It reads `GET /api/v1/account-limits/plan-worth`
+([REST-Service/API.md § Plan worth](../REST-Service/API.md#plan-worth)) from the
+server the CLI's REST target resolves to with no target given: this machine's
+daemon, found as an observer. It does not read the hub, and the options of "Hub
+selection and the local copy" and the other options of `ah account-limits` are
+accepted and have no effect on it
+(issues/2026-11-24-ah-account-limits-plan-worth-reads-the-local-daemon-not-the-hub.org).
+
+**Output.** A header and one line per row, in the server's order (each
+account's series with a prior first, then its observed series):
+
+```text
+ACCOUNT                  PLAN                            CLASS       MODE      STATE                 K USD/WEEK   K 90% INTERVAL   WORTH/MONTH   PRICE/MO  WORTH/$  OBS
+claude:work              claude-max (assumed tier)       opus        standard  prior (unrescaled)           775   520-1316                3371        100    33.71    0
+```
+
+| Column           | Meaning                                                                                                                                             |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ACCOUNT`        | `<agent>:<name>`                                                                                                                                    |
+| `PLAN`           | the prior rows' plan; `(assumed tier)` when the plan-tier mapping is assumed, not confirmed by the operator (Credentials-Management.md § Plan cost) |
+| `CLASS`          | the model class: `opus`, `sonnet`, `sol`, ...                                                                                                       |
+| `MODE`           | `standard` or `fast`                                                                                                                                |
+| `STATE`          | the estimate's state, `prior`, `blended` or `measured`; `(unrescaled)` on a `prior` row whose prior is not rescaled to the account's cache mix      |
+| `K USD/WEEK`     | the estimate of `K`, API-equivalent USD of one full weekly window                                                                                   |
+| `K 90% INTERVAL` | its 90% interval                                                                                                                                    |
+| `WORTH/MONTH`    | `K` × 4.35, API-equivalent USD                                                                                                                      |
+| `PRICE/MO`       | the plan's price per month, USD                                                                                                                     |
+| `WORTH/$`        | worth per dollar of the price; `-` for a plan priced at 0                                                                                           |
+| `OBS`            | usable window observations behind the measurement                                                                                                   |
+
+With no priced row it prints the header and `(no priced plan: no account has a
+priced plan tier)`. `--json` prints the listing with every field of the REST
+row, `mapping_source`, `provider` and `prior_derived` among them.
+
+**Exit status.** 0 when the listing was printed (an empty one included); 1 when
+no daemon answered or its answer was an error or not a listing; 2 for a usage
+error.
+
 ## Examples
 
 ```sh
@@ -295,6 +350,8 @@ ah account-limits claude:work-a
 ah account-limits claude:work-a --history 5h --since 36h
 ah account-limits --hub hub-b --no-fallback --json
 ah account-limits --local
+ah account-limits plan-worth
+ah account-limits plan-worth --json
 ```
 
 ---

@@ -861,11 +861,15 @@ pub(super) async fn watch(ctx: &Ctx, args: &WatchArgs) -> CmdResult<()> {
     loop {
         match run_pass(ctx, &client, &registry, &account, &settings).await {
             Ok(events) => print_events(ctx, &events)?,
-            // A login that is gone ends the watcher; anything else is
-            // retried at the next pass (a single pass reports it).
+            // A login that is gone, or refused as an untrusted device, ends
+            // the watcher; anything else is retried at the next pass (a
+            // single pass reports it).
             Err(error)
                 if args.once
-                    || matches!(error.code.as_str(), "login_missing" | "login_expired") =>
+                    || matches!(
+                        error.code.as_str(),
+                        "login_missing" | "login_expired" | "trusted_device_required"
+                    ) =>
             {
                 return Err(error);
             }

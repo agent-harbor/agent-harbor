@@ -698,7 +698,8 @@ pub struct SessionViewerViewModel {
 
     /// Whether the status row leaves the switch affordance out: in the live
     /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
-    /// switch is reached through the leader (`t`) and the command palette.
+    /// switch is reached through the leader (`Tab`, or `F4`) and the command
+    /// palette.
     /// The Agent Activity view and the post-record viewer keep it.
     pub switch_hidden_in_row: bool,
 

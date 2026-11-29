@@ -1,0 +1,71 @@
+#+TITLE: The EP2 prompt goldens were not regenerated after two ah-lib prompt changes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor =agents= @ 22e92c5302 (clean detached worktree) and the harness-messages branch @ 6a485d344a, both on nixos-ci-bare-002
+  :area: crates/ah-cli/tests/enabled_practices_ep2.rs, crates/ah-cli/tests/golden/enabled-practices-ep2/, ah-lib/roles/
+  :END:
+
+* Observed
+
+  =e2e_practices_prompt_golden_per_combination= fails: all 36 golden files
+  (=none= and =default= sets, six roles, =lite= and =full= tiers) differ from
+  the prompts assembled now.
+
+  #+begin_example
+  assembled prompts drifted from their golden files (rerun with AH_UPDATE_GOLDEN=1 if the change is intended): [".../golden/enabled-practices-ep2/none/auditor-lite.golden", ...]
+  #+end_example
+
+  Every difference is text added to the assembled prompt by one of two
+  =ah-lib= commits that did not regenerate the goldens (the goldens were last
+  written by =930aaa2207=):
+
+  - =2c33059d5e= ("ah-lib: a custom form is authored by a forked sub-agent"):
+    the =lite= goldens gain "- **Custom form?** A fork writes it from
+    `feedback-kit.md`." (=ah-lib/roles/fragments/session-capabilities-lite.md=),
+    the =full= goldens gain the "A custom form is authored by a fork, not by
+    you" paragraph.
+  - =c4c0b2d5a8= ("docs(manager): AREQ approval policy in the distiller and
+    reviewer prompts"): the six =reviewer= goldens also gain the AREQ-card
+    review guidance.
+
+  No other line differs beyond the =system_sha256= header.
+
+* Expected
+
+  Not specified. Proposed: a change to an =ah-lib= asset that alters an
+  assembled prompt regenerates the goldens in the same commit.
+  [[file:../specs/Enabled-Practices.md][Enabled-Practices.md]] § "Prompt
+  assembly" specifies the assembly, not the goldens; the test's module docs
+  (=crates/ah-cli/tests/enabled_practices_ep2.rs=) say an intended change
+  rewrites the goldens with =AH_UPDATE_GOLDEN=1= "the diff then shows in
+  review".
+
+* Evidence
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli -E 'binary(=enabled_practices_ep2)' --no-fail-fast
+  #+end_src
+
+  Fails the same way (2 of 5 failed, exit 100) on =origin/agents= at
+  =22e92c5302= and on harness-messages at =6a485d344a=. The other failure in
+  that run, =e2e_practices_prompt_program_is_pure= ("the runner passed
+  'AH_CMDTRACE_SOCKET' to the program"), is a different defect: it is listed in
+  =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=
+  and occurs when the test runs inside a command-traced session, which exports
+  =AH_CMDTRACE_SOCKET=.
+
+* Suggested direction
+
+  Review the two prompt changes and regenerate the goldens with
+  =AH_UPDATE_GOLDEN=1= on =agents=. The alternative, reverting the prompt
+  text, would undo two reviewed =ah-lib= changes.
+
+* Related
+
+  - =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=
+    (the =AH_CMDTRACE_SOCKET= failure of the same binary).
+  - =milestones/harness-messages.milestones.org= HMSG3, whose verification
+    found it.
