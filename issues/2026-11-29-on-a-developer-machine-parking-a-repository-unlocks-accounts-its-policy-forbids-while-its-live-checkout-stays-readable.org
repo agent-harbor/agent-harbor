@@ -1,0 +1,166 @@
+#+TITLE: On a developer machine, parking a repository unlocks accounts its LLM policy forbids, while the same spec says its live checkout and clones cache stay readable to the session
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Workspace-Repositories.md, specs/Credentials-Management.md, crates/ah-execution-profiles/src/session_policy.rs
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 3 (deep-think review of the workspaces-and-execution-profiles cluster, batch z4ah11), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Workspace-Repositories.md= § "Per-repository LLM provider and
+  account restrictions over the reduced session subset" (marked ✓, =RAR3=)
+  drops a parked repository from the account intersection because the
+  sandbox hides it, with no condition on where the session runs:
+
+  #+begin_quote
+  For a newly spawned implementation sub-session with a clean history
+  ($\text{HistoryExposedRepos}(S) = \emptyset$), parked repositories in `.ah-parked/`
+  are hidden by the sandbox and **excluded** from the intersection, so a workspace
+  that mixes personal, open-source, and company-governed repositories can run
+  implementation sessions on a coherent subset whose allowed accounts intersect
+  non-emptily.
+  #+end_quote
+
+  The same document, § "Full workspace starting points and session
+  subsets", "What a narrowed selection guarantees", says that on a
+  developer's machine only the parking directory is hidden:
+
+  #+begin_quote
+  **A developer's own machine — a focus and speed aid, not a boundary.** Only the
+  parking directory is hidden. The developer's live checkout and the shared clones
+  cache stay readable, as everything else on the machine does. The session records
+  `selection_isolation = "focus"` and the UI says so; `"enforced"` is reserved for
+  the hosted case.
+  #+end_quote
+
+  On a developer machine, then, a parked repository's code stays readable
+  to the session at its live checkout and in the clones cache, while the
+  account intersection treats it as unseen. A session on a personal
+  repository, with a company repository parked, may therefore run on a
+  personal account that the company repository's =allowed-accounts=
+  forbids, with the company code one path away.
+
+  Two authoritative requirements of =specs/Credentials-Management.md= §
+  "Authoritative Requirements (RAR-AREQ1..RAR-AREQ8)" pull apart here:
+
+  - =RAR-AREQ1= Outcome: "No prompt, context snippet, review diff,
+    compaction summary, or proxy model route carrying content from that
+    repository is ever sent to a provider outside its permitted set" (and
+    =RAR-AREQ2= the same for accounts).
+  - =RAR-AREQ3= Rationale: "Narrowing a workspace for a fresh implementation
+    session must unlock repository-specific accounts".
+
+  The project has decided the same question for part of a repository and
+  answered it the other way. =specs/Named-Starting-Points.md= § "NSP-AREQ11:
+  Monorepo path subsets are focus-only in version 1": "the excluded paths
+  remain readable ... An agent that is admissible only on part of a monorepo
+  is therefore not admitted through a path subset of it in version 1"
+  (developer decision, 2026-11-15). No such rule covers whole repositories
+  parked on a focus-only machine.
+
+* Expected
+
+  Not decided by the documents; see * Decision needed. Proposed: on an
+  executor whose selection is focus-only (=selection_isolation = "focus"=),
+  parked repositories stay in $\text{GovernedRepos}(S)$, so an account they
+  forbid is not selected, and a launch whose only admissible accounts need
+  the exclusion is refused with a reason naming the focus-only limit, as
+  NSP-AREQ11 does for path subsets. The exclusion of parked repositories
+  from the intersection applies only where the exclusion is enforced.
+
+* Evidence
+
+  Demonstrated by a comparison over the documents at agent-harbor
+  =8b3c12e15= (=agents=), plus one search of the code. Nothing was built
+  or run.
+
+  #+begin_example
+  $ grep -n -B2 -A2 'are hidden by the sandbox and \*\*excluded\*\*' specs/Workspace-Repositories.md
+  1100-- For a newly spawned implementation sub-session with a clean history
+  1101-  ($\text{HistoryExposedRepos}(S) = \emptyset$), parked repositories in `.ah-parked/`
+  1102:  are hidden by the sandbox and **excluded** from the intersection, so a workspace
+  1103-  that mixes personal, open-source, and company-governed repositories can run
+  1104-  implementation sessions on a coherent subset whose allowed accounts intersect
+  $ grep -n -A3 'a focus and speed aid, not a boundary' specs/Workspace-Repositories.md
+  1049:- **A developer's own machine — a focus and speed aid, not a boundary.** Only the
+  1050-  parking directory is hidden. The developer's live checkout and the shared clones
+  1051-  cache stay readable, as everything else on the machine does. The session records
+  1052-  `selection_isolation = "focus"` and the UI says so; `"enforced"` is reserved for
+  $ grep -n -A1 "Narrowing a workspace for a fresh implementation session must unlock" specs/Credentials-Management.md
+  6154:  - _Rationale_: Narrowing a workspace for a fresh implementation session must unlock repository-specific
+  6155-    accounts, while sessions carrying prior transcript history must never leak previously ingested
+  $ grep -rn -i "selection_isolation\|SelectionIsolation" crates/ah-execution-profiles/src/session_policy.rs
+  (no output, exit 1)
+  #+end_example
+
+  The last search shows that the module the spec names as the
+  implementation (=ah_execution_profiles::session_policy=, which derives
+  $\text{RemainingRepos}(S)$) does not read the selection's isolation, so the
+  code follows the unconditional rule. That an agent then reads the live
+  checkout and sends its content to the model is inferred, not run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim (design, medium). It found NSP-AREQ11 as the
+  contrasting decision, and noted the =Workspace-Repositories.md= open
+  question that a delegated session's Linux sandbox "already hides =/home=
+  and the cache", so on that platform the readable surface may be smaller
+  than the normative focus text says.
+
+  Searched =issues/= at =8b3c12e15= for parked, =.ah-parked=, focus,
+  contraction and =selection_isolation=, and the names of every resolved
+  record in the history of =issues/=: no record of this defect. Related,
+  not duplicate:
+  =issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=
+  (the parking directory itself is readable on Linux).
+
+* Related
+
+  - [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Full workspace starting points and session subsets" (What a narrowed selection guarantees), § "Per-repository LLM provider and account restrictions over the reduced session subset", § "Open Questions".
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] § "Authoritative Requirements (RAR-AREQ1..RAR-AREQ8)".
+  - [[file:../specs/Named-Starting-Points.md][Named-Starting-Points.md]] § "NSP-AREQ11: Monorepo path subsets are focus-only in version 1".
+  - =issues/2026-11-16-ah-sandbox-on-linux-does-not-enforce-the-path-classes-sandbox-path-classes-tests.org=.
+
+* Confirmation
+
+  The contradiction is confirmed by the comparison under * Evidence.
+
+  Once the decision is made, an integration test of the CLI launch path
+  demonstrates the code half on a developer machine (Linux and macOS, the
+  two focus-only platforms): a workspace with repository =personal=
+  (=allowed-accounts = ["me"]=) and =company= (=allowed-accounts =
+  ["corp"]=); a Manager parks =company= and spawns a clean-history
+  implementation sub-session on =personal=. Assert, under the proposed
+  answer, that =resolve_session_llm_policy= keeps =company= in the governed
+  set when the selection is =focus= (so =me= is not selected and the launch
+  is refused with the focus-only reason), and, as the control, that the
+  same launch on an executor with =selection_isolation = "enforced"= is
+  admitted on =me=. A second assertion reads =company='s live checkout path
+  from inside the focus-only session and shows it is readable, which is
+  what makes the first assertion necessary.
+
+* Decision needed
+
+  On an executor where parking is a focus aid and not a boundary, does
+  parking a repository remove it from the account intersection?
+
+  - *No (proposed).* Parked repositories stay governed on a focus-only
+    executor; the exclusion is honoured only where it is enforced. This
+    keeps =RAR-AREQ1= and =RAR-AREQ2= as written and matches NSP-AREQ11.
+    =RAR-AREQ3='s unlock then holds only on enforcing executors, so its
+    rationale would say so. Document change: the clean-history bullet of
+    § "Per-repository LLM provider and account restrictions" names the
+    condition; =RAR-AREQ3= gains the qualifier. Code change:
+    =session_policy= reads the selection's isolation.
+  - *Yes.* Keep the unlock on developer machines, accept that the parked
+    code stays readable, and record that limit in =RAR-AREQ1= and in § "What
+    a narrowed selection guarantees". Document change only.
+
+  The order of authority does not settle it: both answers change an
+  authoritative requirement (=RAR-AREQ1= or =RAR-AREQ3=), which only the
+  developer may do.
