@@ -2990,6 +2990,17 @@ pub(crate) mod catch_up_fixture {
             events_ahr_path(self.dir.path(), &self.session_id)
         }
 
+        /// Write upload `index` now, as the producer's next upload does (a
+        /// later upload after the catch-up's read), in a block of its own.
+        pub(crate) fn append_upload(&self, index: u32) {
+            let (written, failed) = self.registry.write_raw_records(
+                &self.session_id,
+                vec![session_event_to_record(&upload(index), index, &self.session_id)],
+            );
+            assert!(written == 1 && failed.is_none(), "upload {index}: {failed:?}");
+            self.registry.flush_session(&self.session_id);
+        }
+
         /// Fold the recording (summary, wait state, checkpoints).
         pub(crate) async fn fold(&self) {
             let maintainer = Arc::new(crate::recording_summaries::RecordingSummaryMaintainer::new(
@@ -3075,6 +3086,11 @@ pub(crate) mod catch_up_fixture {
             .filter(|index| uploads_after.contains(index))
             .collect();
         assert_eq!(read_uploads, uploads_after);
+
+        // A later upload lands after everything, in the whole answer too.
+        session.append_upload(10_000);
+        let last = session.whole_answer(cursor).await.last().map(|(id, _)| *id);
+        assert_eq!(last, Some(EventId::from(10_000_u64)));
     }
 
     /// The edge case is written as described: the late mirror lands after the
