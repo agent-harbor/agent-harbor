@@ -1,5 +1,5 @@
 {
-  "protocol": "1.5",
+  "protocol": "1.6",
   "interfaces": {
     "ci.provider": "1",
     "forge.provider": "1"
@@ -10,7 +10,7 @@
     "activity-feed",
     "slot"
   ],
-  "schema_sha256": "cf2a195c6a80ec6067d243e3daaa57e1c58fc04354f13ab274ec8b2c65e4f4f1",
+  "schema_sha256": "3e29a6df21e369587e6debd0281fbe1892b6bd4326e160a6da6f96e105c9cde4",
   "goldens": {
     "contribution_close_viewer": "6414c0ce15218cf0c663fb79571cd903fa6a990cae1f102227688e7818c2789a",
     "contribution_event": "c3734747daef7d633244600d6a110abc7cbfd5b98f646bfab7d4b99301474df1",
@@ -31,6 +31,9 @@
     "panels_register": "04aa78923008a622ed0c9234a00783dcaacae4cc6e54ee5c6cda965238f41f11",
     "panels_register_span": "9483db67eb9e06cc88bc5a55126a4d96b742381a99dd077b03252e51885cdb92",
     "plugin_options": "ccffe5a6506c6c8ce36f677d8ba1f4e7bfa9cbd70a771c102f155887e7bfe7e7",
+    "service_invoke_core": "af516ef24af066cf4ade6221749301aa164d0a37501778d0c693bdfe330a7a01",
+    "service_result_core": "677e48c6835ec88a96bcb7d4de0da032f60ecb7c9943e88a80f6ff7866c02857",
+    "service_result_core_refused": "97b85c87bca9061684d5afd824831659972fb74fdcad2dfa2a1e42baa93b466a",
     "sessions_query": "2c9f5fa5b284a5ff360cfdd79a1c5eb7797396031868824a5b6fd7eba43696b4",
     "sessions_result": "e0a60169934205683e717e309309be4a2545a1ece3d0f2644a659c1ae9d009f5",
     "sessions_result_refused": "88b725a487b08e1a0f6591cdcc4b50fca101a601a16682e53f88b0f3a848abeb",

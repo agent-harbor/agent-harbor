@@ -170,6 +170,8 @@ pub mod perf;
 pub mod person_credential;
 pub mod person_passkey;
 pub mod placement;
+pub mod plugin_core_services;
+pub mod plugin_forge_github;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;
