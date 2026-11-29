@@ -71,7 +71,9 @@
 ## unanswered prompt does not wait. On 2026-11-29 one was cancelled with no
 ## input about two minutes after it appeared (msiexec exit 1602), while the
 ## loaded host spent 90 s on a single OCR frame, so the host answers from the
-## first frame that shows the prompt.
+## first frame that shows the prompt. When consent.exe exits before an
+## answer was sent, the run fails at once and says so, with msiexec's exit
+## code from the step's record (`ConsentWatch`, `vanishedMessage`).
 ##
 ## Commands:
 ##   baseline  boot a CoW overlay of the golden (gosti bootFromMedia), make
@@ -261,6 +263,23 @@ proc ocrFacts(r: var Runner, frame: string): PromptFacts =
   ## The prompt's text, read by OCR from a saved frame.
   readPrompt(r.screen(frame, capture = false))
 
+proc stepExitCode(r: var Runner, step: string): Option[int] =
+  ## msiexec's exit code from the step's record in the guest, waiting up to
+  ## 60 s for the step to write it (msiexec returns soon after a prompt is
+  ## cancelled). None when it is not there by then.
+  let path = GuestRoot & "\\exchange\\" & step & "\\result.json"
+  let until = epochTime() + 60
+  while true:
+    try:
+      let q = r.backend.execInGuest(r.vm, initTable[string, string](),
+        @[GuestPwsh, "-NoProfile", "-Command",
+          "Get-Content -Raw -LiteralPath '" & path & "' -ErrorAction SilentlyContinue"], timeoutSec = 60)
+      result = stepMsiexecExitCode(q.stdout)
+    except CatchableError:
+      result = none(int)
+    if result.isSome or epochTime() > until: return
+    sleep(5000)
+
 proc pressAnswer(r: var Runner, answer: string, credentialLines: seq[string],
                  adminPassword: string): seq[string] =
   ## The prompt's buttons have access keys (Alt+Y, Alt+N). A standard user's
@@ -301,13 +320,20 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
   var consentSince = 0.0
   var activatedAt = 0.0
   var frame = ""
+  var watch = ConsentWatch()
   while true:
     if epochTime() > deadline:
       raise newException(IOError, step & ": no UAC prompt within " & $r.opts.promptTimeoutSec & " s")
-    if not r.consentRunning():
-      consentSince = 0.0
+    case watch.observe(r.consentRunning())
+    of cwWaiting:
       sleep(2000)
       continue
+    of cwVanished, cwClosed:
+      # Seen, then gone, and nothing answered it: Windows cancelled the
+      # prompt. Fail now, with msiexec's exit code when the step has
+      # recorded it, instead of waiting out the prompt timeout.
+      raise newException(IOError, vanishedMessage(step, r.stepExitCode(step)))
+    of cwRunning: discard
     if consentSince == 0.0: consentSince = epochTime()
     inc n
     frame = dir / ("frame-" & align($n, 3, '0') & ".png")

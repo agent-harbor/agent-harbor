@@ -20,7 +20,7 @@
 ## `OcrWord`); `ocrLines` joins them into lines in reading order, and
 ## `readPrompt` finds the prompt in those lines.
 
-import std/[algorithm, strutils, tables]
+import std/[algorithm, json, options, strutils, tables]
 
 type
   OcrToken* = object
@@ -259,3 +259,57 @@ proc looksLikeMsiName*(programName: string): bool =
   if words.len == 0: return false
   let w = words[^1]
   w.endsWith("msi") and w.strip(chars = {'.'}).len >= 6
+
+# ---------------------------------------------------------------------------
+# A prompt that goes away without an answer
+# ---------------------------------------------------------------------------
+
+type
+  ConsentState* = enum
+    cwWaiting   ## consent.exe has not been seen yet
+    cwRunning   ## consent.exe runs: a prompt is up (or held back)
+    cwClosed    ## it exited after the answer was sent: the prompt closed
+    cwVanished  ## it exited before any answer: Windows cancelled the prompt
+
+  ConsentWatch* = object
+    ## Follows consent.exe across samples, so the host fails at once when a
+    ## prompt goes away unanswered (Windows cancels one after about two
+    ## minutes) instead of waiting out its own prompt timeout.
+    seen*: bool
+    answered*: bool    ## set by the caller once it has sent the answer
+
+proc observe*(w: var ConsentWatch, consentRunning: bool): ConsentState =
+  ## One sample of whether consent.exe runs.
+  if consentRunning:
+    w.seen = true
+    return cwRunning
+  if not w.seen: return cwWaiting
+  if w.answered: cwClosed else: cwVanished
+
+proc stepMsiexecExitCode*(resultJson: string): Option[int] =
+  ## msiexec's exit code from a step's record (guest/user-step.ps1's
+  ## result.json): ``msiexecExitCode`` for the install step,
+  ## ``apply.finished.msiexecExitCode`` for an update. None when the record
+  ## is missing, unreadable or has none yet.
+  var text = resultJson
+  if text.startsWith("\xEF\xBB\xBF"): text = text[3 .. ^1]
+  if text.strip().len == 0: return none(int)
+  try:
+    let j = parseJson(text)
+    if j.hasKey("msiexecExitCode") and j["msiexecExitCode"].kind == JInt:
+      return some(j["msiexecExitCode"].getInt)
+    let apply = j{"apply"}
+    if apply != nil and apply.kind == JObject:
+      let fin = apply{"finished"}
+      if fin != nil and fin.kind == JObject and fin{"msiexecExitCode"} != nil and
+          fin["msiexecExitCode"].kind == JInt:
+        return some(fin["msiexecExitCode"].getInt)
+  except JsonParsingError:
+    discard
+  none(int)
+
+proc vanishedMessage*(step: string, msiexecExitCode: Option[int]): string =
+  ## The failure the host reports when a prompt vanished unanswered.
+  step & ": consent.exe was seen and has exited, and no answer was sent: " &
+    "the prompt was cancelled without one (msiexec exit code " &
+    (if msiexecExitCode.isSome: $msiexecExitCode.get else: "not known yet") & ")"

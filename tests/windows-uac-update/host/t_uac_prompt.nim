@@ -8,7 +8,7 @@
 ##
 ## Run: nim r --hints:off tests/windows-uac-update/host/t_uac_prompt.nim
 
-import std/unittest
+import std/[options, unittest]
 import ./uac_prompt
 
 suite "readPrompt":
@@ -244,3 +244,40 @@ suite "package name":
     check not looksLikeMsiName("Windows Command Processor")
     check not looksLikeMsiName("")
     check not looksLikeMsiName("msi")
+
+suite "a prompt that vanishes unanswered":
+  test "consent.exe seen, then gone, with no answer: vanished at that sample":
+    # The uac-user accept step of 2026-11-29 (run 4): consent.exe started,
+    # the prompt was cancelled before an answer, and the runner kept
+    # polling until its 15-minute timeout.
+    var w = ConsentWatch()
+    check w.observe(false) == cwWaiting
+    check w.observe(false) == cwWaiting
+    check w.observe(true) == cwRunning
+    check w.observe(true) == cwRunning
+    check w.observe(false) == cwVanished
+  test "consent.exe never seen: still waiting":
+    var w = ConsentWatch()
+    for i in 1 .. 5: check w.observe(false) == cwWaiting
+  test "after the answer, consent.exe exiting is the prompt closing, not vanishing":
+    var w = ConsentWatch()
+    check w.observe(true) == cwRunning
+    w.answered = true
+    check w.observe(false) == cwClosed
+
+  test "msiexec's exit code from an install step's record":
+    # evidence-user-1/guest/install/result.json (excerpt): the prompt timed out.
+    check stepMsiexecExitCode("""{"step":"install","user":"REPRO-N226DFJUD\\uac-user","elevated":false,"msiexecExitCode":1602,"error":null}""") == some(1602)
+  test "msiexec's exit code from an update step's record":
+    # evidence-admin-8/guest/decline/result.json (excerpt).
+    check stepMsiexecExitCode("""{"step":"update","apply":{"exitCode":13,"finished":{"event":"finished","msiexecExitCode":1602,"status":13}},"error":null}""") == some(1602)
+  test "no exit code yet, or no record":
+    check stepMsiexecExitCode("""{"step":"update","apply":null,"error":"stage failed"}""") == none(int)
+    check stepMsiexecExitCode("") == none(int)
+    check stepMsiexecExitCode("\xEF\xBB\xBF{\"msiexecExitCode\":1625}") == some(1625)  # PowerShell writes a BOM
+
+  test "the failure names the cause":
+    check vanishedMessage("accept", some(1602)) ==
+      "accept: consent.exe was seen and has exited, and no answer was sent: the prompt was cancelled without one (msiexec exit code 1602)"
+    check vanishedMessage("install", none(int)) ==
+      "install: consent.exe was seen and has exited, and no answer was sent: the prompt was cancelled without one (msiexec exit code not known yet)"
