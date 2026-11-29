@@ -143,12 +143,23 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
   themselves with a normalizer, a source and a candidate list per entry; sources push additions
   and removals; lookup of a token returns zero, one or many targets in time independent of the
   registry size.
-- [ ] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
+- [x] Implement the one annotation stage in the recorder at the AHR-writer boundary, over the
   changed rows of the vt100 grid and over the text of every outgoing session event (thoughts,
   messages, tool results), emitting the existing source-map spans (extended with the kind).
-- [ ] Move the file kind onto the registry and the stage; delete the second resolver at the
+  Evidence: =crates/ah-recorder/src/annotation_stage.rs=; the command output =ah serve= logs
+  from its command-trace bridge is annotated by the recorder in front of it
+  (=relayed_command_output_batches= in =crates/ah-tui/src/record.rs=, test
+  =test_relayed_command_output_is_marked_on_the_recording_and_the_live_stream=), and a =Log=
+  batch carries its text (=test_log_event_batch_carries_its_text=).
+- [x] Move the file kind onto the registry and the stage; delete the second resolver at the
   =ah serve= forwarding seam (FM3, FM4) and the raw-byte scanner, so no code recognizes
   identifiers outside the stage. No viewer contains identifier detection.
+  Evidence: =test_no_identifier_detection_outside_the_annotation_stage= passes and fails when a
+  stage is constructed in =handle_recorder_connection=. The WebUI terminal panel's own matchers
+  (=terminal-link-tokens.ts= and three other files) remain, exempt by name in that test, because
+  CLK7 owns them: "Re-base the WebUI terminal panel on the stage's spans: delete the matchers and
+  the session directory in the browser". The WebUI timeline places the stage's event-text marks
+  and recognizes nothing (=webui/shared/src/lib/event-text-marks.ts=).
 - [x] Point the code and generated-API comments that still cite the former spec name
   (=Click-To-Open-File.md=, in =crates/=, =js-libs/=, =webui/= and the generated =openapi.json=
   copies) at =specs/Clickable-Identifiers.md=, regenerating the generated files with their generator.

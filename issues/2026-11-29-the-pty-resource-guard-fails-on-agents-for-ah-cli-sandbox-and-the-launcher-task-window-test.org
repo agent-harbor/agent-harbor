@@ -1,0 +1,42 @@
+#+TITLE: The PTY resource guard fails on agents for ah-cli's sandbox module and the launcher task-window test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ f75b7d7ab6 (origin/agents, clean worktree, Linux debug build, dev shell)
+  :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (COVERED_PTY_SOURCES, PTY_SOURCES_IN_SERIALIZED_GROUPS, UNCONSTRAINED_PTY_SOURCES); crates/ah-cli/src/sandbox.rs; tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs
+  :END:
+
+* Observed
+
+  Found while running the CLK2 gates of
+  =milestones/2026-11-16-Clickable-Identifiers.milestones.org=. On a clean
+  worktree of =origin/agents= (=f75b7d7ab6=), built into the shared target
+  directory and run under =scripts/run-test-suite.sh
+  scripts/with-ephemeral-postgres.sh -- scripts/rust-test-binary-env.sh
+  cargo nextest run -p cargo-test-catalog --test nextest_resource_config_tests=,
+  =detected_pty_test_sources_are_accounted_for_by_resource_group= fails:
+
+  #+begin_example
+  found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES
+  (or PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may be missing nextest resource control:
+  crates/ah-cli/src/sandbox.rs
+  tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs
+  #+end_example
+
+  The CLK2 branch (merged with =origin/agents= at =111766c355=) fails the
+  same test for =crates/ah-cli/src/sandbox.rs= only; it touches neither file.
+
+* Expected
+
+  The guard's own contract: every source the detector flags is listed in
+  one of the three tables with its nextest resource control, or the guard
+  is red (the test's assertion message). Both sources need an entry (or the
+  detector a reasoned exemption), with the selector fragments the default
+  profile's PTY group or a serialized group carries.
+
+* Confirmation
+
+  Rerun the command above on =origin/agents=; it fails until both sources
+  are accounted for.

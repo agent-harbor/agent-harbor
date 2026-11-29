@@ -27,7 +27,10 @@
   finished run's =flock= as the holder and every other agent on the host
   waited behind it until the three were killed by PID. The same happened
   after an earlier run of the same suite that was stopped with SIGTERM to
-  nextest (two =mailpit= processes).
+  nextest (two =mailpit= processes), and after a run of 191 selected tests
+  of =ah-rest-server= and =ah-tui= on a clean worktree of =origin/agents=
+  (=f75b7d7ab6=), which left two =mailpit= and one plugin-host =tsx=
+  holding the lock the same way.
 
 * Expected
 
