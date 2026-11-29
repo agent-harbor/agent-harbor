@@ -191,6 +191,13 @@
                 inherit pkgs system;
               };
 
+          # The inference node module: one unit per engine, with its own
+          # CPUWeight= and Nice= (specs/Inference-Node.md IN-AREQ8).
+          ah-inference-node-test = import ./nixos-modules/tests/ah-inference-node-test.nix {
+            inherit pkgs;
+            ah-inference-node = self'.packages.ah-inference-node;
+          };
+
           # Test the PostgreSQL service module
           ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
             inherit pkgs;

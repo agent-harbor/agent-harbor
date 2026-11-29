@@ -108,7 +108,10 @@
           and =PoC/voice-mode/talker/integ/tests=.
           Until then the node runs the talker from =PoC/= (the =voice-talker=
           program), and nothing edits its sources.
-    - [ ] NixOS module with per-engine CPU weight and nice (IN-AREQ8).
+    - [x] NixOS module with per-engine CPU weight and nice (IN-AREQ8):
+          =nix/nixos-modules/ah-inference-node.nix=, verified by
+          =checks.x86_64-linux.ah-inference-node-test= (2026-11-29: both
+          engines' cgroup cpu.weight and nice as configured).
     - [x] The key on every engine port (IN-AREQ9): llama.cpp (=--api-key-file=)
           and Speaches (=API_KEY=) check it natively; the talker and
           Kokoro-FastAPI have no key support, so the node fronts their ports
