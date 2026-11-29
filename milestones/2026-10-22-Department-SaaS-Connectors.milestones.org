@@ -3234,7 +3234,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Legal and knowledge connector handlers (the section's status; "Modes" now as built for `google-workspace-docs` and `docusign-pandadoc-legal` only; the "Write tools" status note); Extension Manifest Schema ("The executor's write credential", the pending note on the legal credentials); Department Preset Bundles (the `legal-suite` sentence); Implementation; Key Integration Tests
       summary: Records slice S1 of the write tools (2026-11-29): Notion's write-gated mode, rules and `notion-write-token` are built, test-first and ahead of the approval of their text, at the coordinating manager's direction; the Google Workspace and PandaDoc/DocuSign tools are not. Status and as-built text only, except one consequence of the existing decision-C rule that the text now states: a launch path that cannot broker refuses `legal-suite` from S1 on, because one credentialed write-gated member (Notion) is enough to refuse a stack; the text said it would once all three write tiers were built. Nothing normative in "The write-gated mode" or "Write tools" changed.
-      commits: (uncommitted; the reviewer commits S1)
+      commits: 8925db0302
       approval: pending
 
 *** Verification
