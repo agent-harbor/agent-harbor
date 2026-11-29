@@ -321,8 +321,14 @@ OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (rel
                               or the key does not belong to the certificate.
                               The two files are re-read when their
                               modification time changes, so the weekly
-                              renewal needs no restart. Without the flag the
-                              listener stays plain HTTP, as today.
+                              renewal needs no restart; a replacement that
+                              fails the same checks is logged and the previous
+                              certificate keeps serving. A request on this
+                              listener counts as HTTPS for the remote LLM-proxy
+                              token routes and for the WebUI session cookie's
+                              `Secure` attribute (Q29), as one behind a TLS
+                              front end does. Without the flag the listener
+                              stays plain HTTP, as today.
   --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
                               `--rest-tls-dir` on a hub that serves the
                               bootstrap redemption (`AH_HUB_STATE_DIR` set).

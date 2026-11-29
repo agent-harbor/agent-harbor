@@ -189,6 +189,8 @@ pub struct BoundServer {
     /// SDS5: the token-only session listener, when the embedding daemon
     /// attached one ([`BoundServer::with_session_listener`]).
     session_listener: Option<TcpListener>,
+    /// HTTPS for the main listener (`--rest-tls-dir`); `None` serves plain HTTP.
+    tls: Option<std::sync::Arc<crate::tls_serve::TlsDirSource>>,
     /// The deployment's token issuer, with which the session listener's gate
     /// verifies every token it admits.
     session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
@@ -4245,6 +4247,7 @@ impl Server {
         Ok(BoundServer {
             listener,
             session_listener: None,
+            tls: None,
             session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
             acp_gateway: self.acp_gateway,
@@ -5433,6 +5436,14 @@ impl BoundServer {
         self
     }
 
+    /// Serve the main listener over HTTPS with the certificate directory's
+    /// files, re-read when their modification time changes
+    /// ([`crate::tls_serve`]). The session listener stays plain loopback HTTP.
+    pub fn with_tls(mut self, tls: std::sync::Arc<crate::tls_serve::TlsDirSource>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     /// Get the actual local address the server is bound to.
     ///
     /// This is particularly useful when the server was configured to bind to port 0,
@@ -5538,6 +5549,7 @@ impl BoundServer {
         let BoundServer {
             listener,
             session_listener,
+            tls,
             session_tokens,
             app,
             acp_gateway,
@@ -5551,6 +5563,12 @@ impl BoundServer {
             product_worker_pool,
             metrics_listen,
         } = self;
+
+        // The plain listeners drop a client-supplied TLS marker; only
+        // `serve_tls` sets it (`crate::tls_serve::TLS_MARKER_HEADER`).
+        let plain_app = app.clone().layer(axum::middleware::from_fn(
+            crate::tls_serve::strip_tls_marker,
+        ));
 
         // HHP-M1: the runtime watchdog (once per process) and `GET /metrics`
         // on its own listener while this server runs. A metrics listener that
@@ -5576,7 +5594,7 @@ impl BoundServer {
             if let Ok(addr) = session_listener.local_addr() {
                 info!("Serving the token-only session listener on {addr}");
             }
-            let gated = app.clone().layer(axum::middleware::from_fn_with_state(
+            let gated = plain_app.clone().layer(axum::middleware::from_fn_with_state(
                 session_tokens,
                 crate::data_auth::session_listener_gate,
             ));
@@ -5604,12 +5622,21 @@ impl BoundServer {
         // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
         // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
         // https://www.rfc-editor.org/rfc/rfc896
-        let rest_server = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .tcp_nodelay(true)
-        .with_graceful_shutdown(shutdown);
+        let rest_server: std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+        > = match tls {
+            Some(tls) => Box::pin(crate::tls_serve::serve_tls(
+                listener, app, tls, true, shutdown,
+            )),
+            None => Box::pin(std::future::IntoFuture::into_future(
+                axum::serve(
+                    listener,
+                    plain_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .tcp_nodelay(true)
+                .with_graceful_shutdown(shutdown),
+            )),
+        };
 
         // M3: the supervisor's per-bot workers run as a detached task
         // tree owned by the BotSupervisorHandle.  We park the handle on

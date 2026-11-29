@@ -598,9 +598,9 @@
 
 *** Verification
     - test_name: rest_tls_dir_serves_https_and_refuses_bad_files
-      file: crates/ah-cli/tests/ (to be named at implementation)
-      description: Real listener; HTTPS answers with the chain of =server-chain.crt=; a missing file, a key of another owner or mode 0644, and a key that does not match the certificate each refuse the start; replacing the files is picked up without a restart; a non-loopback bind without TLS is refused and =--rest-allow-plain-http= allows it.
-      status: pending, not written yet
+      file: crates/ah-cli/tests/server_rest_tls_dir.rs (+ unit tests in crates/ah-rest-server/src/tls_serve.rs)
+      description: Real hub process; HTTPS answers with the chain of =server-chain.crt= and refuses a client without the hub's root; a missing file, a key of mode 0640 and a key that does not match the certificate each refuse the start (a key of another owner is by code reading only, it needs root); unit tests cover replaced files picked up on a changed modification time and a bad replacement keeping the old certificate, the peer address as =ConnectInfo=, and the TLS marker (a request on the TLS listener counts as HTTPS for the LLM-proxy token channel and the WebUI cookie; a client cannot forge it on a plain listener); a non-loopback bind of a bootstrap hub without TLS is refused and =--rest-allow-plain-http= allows it (=non_loopback_bootstrap_hub_needs_tls_or_the_plain_http_flag=).
+      status: passing (2026-11-29), 2 process tests and 4 unit tests; the independent review's findings are fixed (TLS marker, key opened once and checked on the handle, reload stamp with size and inode); not covered: WebSocket and SSE over the TLS listener, exec-in-place with TLS
     - test_name: first_start_init_mints_the_pinned_token_once
       file: crates/ah-cli/tests/server_bootstrap_token.rs (extended)
       description: An empty state directory and TLS directory yield certificates, a token with the =_fp_= of =root-ca.crt= in the tmpfs directory only, an unchanged re-run, no re-init of a claimed hub, and a failed step that leaves the hub not listening; =ah login --bootstrap-token= against the HTTPS listener pins and redeems.

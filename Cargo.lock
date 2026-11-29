@@ -4406,6 +4406,7 @@ dependencies = [
  "http-body 1.0.1",
  "httpdate",
  "hyper 1.10.1",
+ "hyper-util",
  "iana-time-zone",
  "jsonschema 0.29.1",
  "jsonwebtoken 10.4.0",
