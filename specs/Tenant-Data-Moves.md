@@ -5,8 +5,8 @@
 > TDM-AREQ8 restate the operator's own requirements; TDM-AREQ2 to
 > TDM-AREQ7 are approved as drafted. Two questions stay open
 > ([Open Questions](#open-questions)): the approval does not answer them.
-> The source recheck of Protocol step 7 and its part of test 4 are
-> Proposed.
+> The source and target rechecks of Protocol step 7 and their part of
+> test 4 are Proposed.
 
 **Milestone:** FSA12 (second deliverable) of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
@@ -457,7 +457,10 @@ The same archive travels by either transport:
 7. **Finish.** The move is closed and its import key is destroyed.
    Deleting the moved items from the source is a separate, explicit act
    (`ah tenant move finish --delete-source`), and only a verified move
-   offers it. The source deletes item by item. In the transaction that
+   offers it. It first verifies the move again, as
+   [Verification](#verification) describes, and deletes nothing unless
+   the target answers and the move is verified at that moment. The source
+   then deletes item by item. In the transaction that
    deletes an item, it rechecks the item against the manifest: the same
    recording generation, the same plaintext hash and, for a recording,
    the exported `acknowledged_seq`. An item that changed since the
@@ -600,7 +603,10 @@ exercise the real stores and keys; no store is mocked.
    that item and leaves the move unverified. `finish --delete-source` is
    refused. In a verified move, a recording that gained a frame after the
    export, a conversation updated after it, and a `live-at-source`
-   session all survive `finish --delete-source`, which reports them.
+   session all survive `finish --delete-source`, which reports them. An
+   item removed or corrupted on the target after a successful `verify`,
+   or an unreachable target, makes `finish --delete-source` delete
+   nothing.
 5. **Isolation.** Tenants A and B each have their own database. A move
    into tenant A leaves tenant B unable to see any moved item through any
    route, and leaves another member of A unable to see the moved member's
