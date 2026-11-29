@@ -3,9 +3,9 @@
 :PROPERTIES:
 :status: active
 :manager: @harness-mgr
-:last_updated: 2026-11-28
+:last_updated: 2026-11-29
 :current_milestone: HMSG3
-:next_steps: HMSG3 (tier-specific session prompt), then HMSG4, HMSG5, HMSG6 and the HMSG8 plan.
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c). Finish and land HMSG3 (tier-specific session prompt), then HMSG4, HMSG5, HMSG6 and the HMSG8 plan.
 :END:
 
 * Introduction
@@ -73,7 +73,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 - spec: specs/Agent-Notification-Channel.md
   sections: Proxy first-response monitor bootstrap; What the provider is sent: the fold
   summary: The synthetic turn's text is ANC-AREQ6's, answered only on the Anthropic Messages endpoint (SSE over HTTP/1.1 or HTTP/2, or JSON); the fold also removes the text an earlier release gave the turn, so a conversation resumed across the upgrade is folded to the same request.
-  commits: (this commit)
+  commits: 15d386bced (landed on agents in 00eeb5fd3c, 2026-11-29; named tests re-run green on the merged tree: llm-api-proxy monitor_bootstrap 5/5 within 38/38)
   approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ6)
 *** Implementation Details
 - =BOOTSTRAP_ASSISTANT_TEXT= (=crates/ah-domain-types/src/monitor_bootstrap.rs=) is the one place the text is produced; the proxy's SSE and JSON synthesis both read it. The earlier text moves to =EARLIER_BOOTSTRAP_ASSISTANT_TEXTS=, and =is_bootstrap_assistant_text= is what the fold's =is_bootstrap_text= now matches, because the fold keyed the text block on its exact string: without it, a conversation resumed across the upgrade would send the provider the earlier text as model output.
@@ -161,7 +161,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 - spec: specs/Agent-Notification-Channel.md
   sections: Active Proxy delivery (The note's text; What the provider is sent: the fold); TUI injection (The text)
   summary: The note's text is ANC-AREQ5's elements, one per line, with the rules the areq leaves open: severity names (anything else and every withdrawal is =info=), the =(untrusted)= and =(withdrawn)= marks, a withdrawal's fixed text, no source, follow-up or waiting count, and the escaping. The fold puts the note into the next turn unchanged, finds it as the element run that ends a text after a blank line, keys it by its exact text against the ledger's =note_text=, folds a text at most as often as the ledger records it, and still folds an earlier =ahnote= note with its earlier lead. TUI injection types the same elements; Codex's =<external_…>= wrapper and the markers are gone. These are design amendments following the approved ANC-AREQ5, whose wording is unchanged.
-  commits: (this commit)
+  commits: ab9c89f2d7 (landed on agents in 00eeb5fd3c, 2026-11-29; named tests re-run green on the merged tree: llm-api-proxy 38/38, ah-domain-types 21/21, ah-tui notification_inject 10/10, notification_inject_matrix test_injected_event_is_framed_as_substrate_not_operator 1/1)
   approval: approved 2026-11-27 by operator (relayed by agents ccf0f8d5c3e, ANC-AREQ5)
 *** Implementation Details
 - =ah_domain_types::notification_notice::render_harness_elements= / =harness_element= is the one renderer for both writers; the hook keeps =render_notice_batch=, which ANC-AREQ5 does not cover. Event text is bounded, put on one line, freed of control characters and escaped (=&=, =<=, =>=), so the only =<= and =>= on a line are its tags.
