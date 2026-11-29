@@ -993,6 +993,15 @@ pub enum InjectionError {
         /// Names the agent, the account and the fix.
         message: String,
     },
+    /// The provider refused this host as an untrusted device of a held
+    /// login's account. Not an expired login: a new login does not repair it.
+    #[error("{message}")]
+    HeldTrustedDeviceRequired {
+        /// The account name.
+        account: String,
+        /// Names the agent, the account and the refusal.
+        message: String,
+    },
     /// A held login cannot be refreshed now; retry later.
     #[error("{message}")]
     HeldRefreshUnavailable {
@@ -1124,6 +1133,9 @@ impl InjectionError {
         match failure {
             HeldFailure::NeedsLogin { .. } => Self::HeldNeedsLogin { account, message },
             HeldFailure::ReuseDetected => Self::HeldReuseDetected { account, message },
+            HeldFailure::TrustedDeviceRequired { .. } => {
+                Self::HeldTrustedDeviceRequired { account, message }
+            }
             HeldFailure::RefreshUnavailable { retry_after, .. } => Self::HeldRefreshUnavailable {
                 account,
                 // Rounded up: an agent that retries at once is refused again.
@@ -1203,6 +1215,7 @@ impl InjectionError {
             _ if self.is_final_policy_refusal() => 403,
             Self::HeldNeedsLogin { .. }
             | Self::HeldReuseDetected { .. }
+            | Self::HeldTrustedDeviceRequired { .. }
             | Self::GoogleNeedsLogin { .. }
             | Self::CursorKeyRejected { .. }
             | Self::CursorLoginExpired { .. }
@@ -1306,6 +1319,7 @@ impl InjectionError {
         match self {
             Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
             Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
+            Self::HeldTrustedDeviceRequired { .. } => ah_credentials::held::TRUSTED_DEVICE_REQUIRED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
             Self::GoogleRefreshUnavailable { .. } => {
@@ -1489,6 +1503,41 @@ impl LimitEntry {
                 placed.saturating_add(forced),
             );
         }
+    }
+}
+
+/// Record `evaluations` (the gate's decisions on one opening's candidates)
+/// as each account's latest admission in the store `dir`
+/// (`ah_credentials::account_admissions`). An account `agent_of` cannot
+/// place is skipped; a store that cannot be written is logged and never
+/// affects the opening.
+async fn record_admissions(
+    dir: Option<PathBuf>,
+    evaluations: &[ah_credentials::AccountEvaluation],
+    agent_of: impl Fn(&str) -> Option<AgentSoftware>,
+) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    let records: Vec<_> = evaluations
+        .iter()
+        .filter_map(|evaluation| {
+            let agent = agent_of(&evaluation.account_name)?;
+            Some((
+                ah_account_limits::account_id(agent, &evaluation.account_name),
+                ah_credentials::account_admissions::LatestAdmission::of(
+                    &evaluation.decision,
+                    evaluation.live_sessions,
+                    at_ms,
+                ),
+            ))
+        })
+        .collect();
+    if let Err(error) =
+        ah_credentials::account_admissions::record_account_admissions(&dir, records).await
+    {
+        tracing::warn!(%error, "the accounts' latest admissions were not recorded in the store");
     }
 }
 
@@ -2080,6 +2129,10 @@ impl RegistryCredentialSource {
             };
             book.store_gate_states(&admitted.gate_states, agent_of);
             book.store_bounds(&admitted.bounds, agent_of);
+            // Each tested account's latest admission, for `ah credentials
+            // status` on this host (`MAS-AREQ9` Observation): the gate's own
+            // decision, deferred openings included.
+            record_admissions(config.storage_dir().ok(), &admitted.evaluations, agent_of).await;
             bounds.extend(admitted.bounds.iter().cloned());
             if let Some(wait) = admitted.deferred {
                 return Err(InjectionError::AdmissionDeferred {
@@ -3162,20 +3215,29 @@ impl RemoteAccounts {
         named: bool,
         selected: &Result<SelectedCredential, InjectionError>,
     ) {
-        use super::selection::{AdmissionCause, AdmissionDecision};
+        use super::selection::{AdmissionCause, AdmissionDecision, AdmissionWindow};
         let decision = match selected {
-            Ok(selected) => selected.decision.admission_decision(),
+            Ok(selected) => selected
+                .decision
+                .admission_decision()
+                .map(|(decision, cause)| (decision, cause, selected.decision.admission_window())),
             Err(InjectionError::AdmissionDeferred { cause, .. }) => Some((
                 AdmissionDecision::Deferred,
                 AdmissionCause::of_deferral(cause),
+                AdmissionWindow::of_deferral(cause),
             )),
             // An opening whose candidates are all at the cap is bound by the
             // load fallback, so no refusal is the cap's in today's code.
-            Err(_) if !named => Some((AdmissionDecision::Denied, AdmissionCause::Other)),
+            Err(_) if !named => Some((
+                AdmissionDecision::Denied,
+                AdmissionCause::Other,
+                AdmissionWindow::None,
+            )),
             Err(_) => None,
         };
-        if let Some((decision, cause)) = decision {
-            self.selection_counters.record_admission(agent.cli_arg(), decision, cause);
+        if let Some((decision, cause, window)) = decision {
+            self.selection_counters
+                .record_admission(agent.cli_arg(), decision, cause, window);
         }
     }
 
@@ -6019,6 +6081,13 @@ mod tests {
                 502,
             ),
             (
+                InjectionError::HeldTrustedDeviceRequired {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
                 InjectionError::HeldReuseDetected {
                     account: account(),
                     message: message(),
@@ -6496,5 +6565,33 @@ mod tests {
             assert_eq!(session.binding().account.as_deref(), Some("account-a"));
             assert!(accounts.coordinator.counts().switches.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod trusted_device_tests {
+    use super::*;
+
+    /// CLD-M1 (operator decision 2026-11-26): a held login refused as an
+    /// untrusted device is refused with its own code, not as a needs-login.
+    #[test]
+    fn a_trusted_device_refusal_has_its_own_code() {
+        let account = Account::new("work".to_string(), AgentSoftware::Claude);
+        let error = InjectionError::held(
+            &account,
+            &HeldFailure::TrustedDeviceRequired {
+                refusal: "untrusted_device".into(),
+            },
+        );
+        assert!(matches!(
+            error,
+            InjectionError::HeldTrustedDeviceRequired { .. }
+        ));
+        assert_eq!(error.code(), ah_credentials::held::TRUSTED_DEVICE_REQUIRED);
+        assert_ne!(error.code(), ah_credentials::held::NEEDS_LOGIN);
+        assert!(
+            error.to_string().contains("not an expired login"),
+            "{error}"
+        );
     }
 }

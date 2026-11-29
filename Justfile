@@ -1312,6 +1312,11 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
+[doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]
+[positional-arguments]
+eval-semantic-index *args:
+    cargo run -q -p ah-semantic-index --example evaluate -- --root "{{root-dir}}" "$@"
+
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
@@ -4388,6 +4393,31 @@ webui-mock-server:
 webui-storybook: webui-build-libs
     ./scripts/webui-storybook-dev.sh
 
+# Check that Storybook's preview builds: a static build into a temporary
+# directory that fails on any build error and on Vite's "@import must precede
+# all other statements" (which otherwise only warns while it drops the later
+# imports from app.css). Heavy (several GB of memory): run it on a host with
+# room, not alongside other builds. The fast guard for the import order is
+# webui/app/src/architecture/app-css-imports.test.ts.
+webui-storybook-build-check: webui-build-libs
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d)
+    log="$out/build.log"
+    trap 'rm -rf "$out"' EXIT
+    if ! (cd webui/app && yarn exec storybook build --test --quiet -o "$out/static") > "$log" 2>&1; then
+        tail -n 60 "$log"
+        echo "webui-storybook-build-check: storybook build failed" >&2
+        exit 1
+    fi
+    if grep -q '@import must precede' "$log"; then
+        grep -n '@import must precede' "$log" | head -n 20
+        echo "webui-storybook-build-check: an @import follows another statement; Vite drops it" >&2
+        exit 1
+    fi
+    test -f "$out/static/iframe.html"
+    echo "webui-storybook-build-check: the preview builds"
+
 # Capture Storybook screenshots for visual design review. Review groups
 # (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
 # into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
@@ -5217,6 +5247,11 @@ test-verify-electron-linux-staging:
 # (release dry run 45768959783: an unshipped binary failed to link on arm64).
 test-release-cli-build-bins:
     @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
+
+# ah-cli names no Unix-only ah-server module unguarded: that breaks the Windows
+# build only after hours of compiling (release dry run 45768959783).
+test-ah-cli-unix-only-server-modules:
+    @python3 -I "{{root-dir}}/tests/ah_cli_unix_only_server_modules_test.py"
 
 # Validate that the Nix-bundler agent-harbor-fs .deb and .rpm link the same
 # executables beside the bundler's own link, and that the whole agent-harbor
@@ -7391,6 +7426,130 @@ smoke-hosted-local-with-negative-control:
     @echo "=== positive arm: dev services UP, the check must report UP ==="
     @just hosted-local-bootstrap
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
+
+# ----------------------------------------------------------------------------
+# Local TPWI THIRD-PARTY lane (TPWI M30 D5)
+# ----------------------------------------------------------------------------
+# The three third-party ingresses M30 D2 declared, serving the contract rows
+# D2b mounted, on the three `.test` origins D4's retarget produces, behind the
+# workspace's one development TLS edge. Three recipes, in the order the
+# hosted-local bring-up above establishes:
+#
+#   just start-tpwi-local-lane                        # foreground, Ctrl-C to stop
+#   just smoke-tpwi-local-lane                        # assert, from the running processes
+#   just smoke-tpwi-local-lane-with-negative-control  # both arms, one command
+#
+# WHAT IS NOT IN THIS REPOSITORY. These recipes start three PLAIN-HTTP
+# listeners on loopback. They do not terminate TLS, hold a certificate or own
+# a hostname: `infra`'s `edge` activity fronts `agent-harbor.test`,
+# `embed.agent-harbor.test` and `callback.agent-harbor.test` on one listener
+# with one wildcard leaf, and proxies each to the port
+# `scripts/tpwi-local-lane-env.sh` declares here. Bring it up from the infra
+# checkout with `REPRO_ENVIRONMENT=development repro up --activity edge`; that
+# repository's `tests/unit/test-dev-edge-route-table.sh` asserts its committed
+# route table against this repository's port declaration, and its
+# `tests/integration-real/dev-edge-routes-what-it-declares.sh` asserts, against
+# the real nginx and the real certificates, which backend each hostname
+# reaches.
+#
+# WHY THE BUILD CARRIES A FEATURE. The three `serve_*` entry points classify
+# the origin they are handed against `PLATFORM_ORIGINS`, and a DEFAULT platform
+# build compiles the PRODUCTION origin constants -- so a bind would be accepted
+# and a developer's loopback would be serving `agent-harbor.com`. D4's
+# `dev-origin-retarget` feature is what makes those constants `.test` names
+# (M30 Decision 2 option A, ruled 2026-11-14), the lane refuses to serve
+# without it before opening any socket, and the serving script passes it.
+
+# Run the three third-party ingresses behind the shared dev TLS edge
+start-tpwi-local-lane:
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-serve.sh"
+
+# The check asserts that each of the three listeners answers, that a declared
+# contract row on each is answered by its own HANDLER rather than by the router
+# (not 404, not 405, each paired with an undeclared path that must be 404), and
+# that the embed document is 200 for the registered client and 404 for an
+# unregistered one. Defaults to `--expect-up`; pass `--expect-down` for the
+# negative control, or use the recipe below to run both arms in one command.
+
+# Smoke-check the local third-party lane from the running processes
+[positional-arguments]
+smoke-tpwi-local-lane *args:
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" "$@"
+
+# This is the recipe to run when reporting a green. The down arm requires the
+# check to REPORT the three ports as unserved; the up arm then starts the lane
+# and requires a pass. A smoke check only ever observed in its passing arm
+# cannot be distinguished from one that asserts nothing.
+#
+# The down arm runs FIRST and is also the collision check: if something is
+# already listening on the three ports, it fails there and names them, rather
+# than letting the up arm pass against someone else's lane.
+
+# The local third-party lane smoke check AND its negative control, in one command
+smoke-tpwi-local-lane-with-negative-control:
+    @echo "=== negative control: the lane is DOWN, the check must report it unserved ==="
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-down
+    @echo ""
+    @echo "=== positive arm: the lane is started here, the check must pass ==="
+    @bash "{{root-dir}}/scripts/tpwi-local-lane-smoke.sh" --expect-up
+
+# TPWI M30's browser row: a REAL Chromium completes a relay WebSocket upgrade
+# against the running local lane, through the workspace's real development TLS
+# edge, with the chain verified against the org development root CA — no
+# `--ignore-certificate-errors` and no `ignoreHTTPSErrors`.
+#
+# What the row adds over `smoke-tpwi-local-lane`, whose probes are loopback over
+# plain HTTP: the `Origin` the relay contract compares for exact equality is a
+# header a browser GENERATES and a page cannot choose, the 101 has to survive
+# nginx's upgrade proxying, and `ConnectInfo<SocketAddr>` has to reach the
+# handler (`admit` refuses an unknown peer before anything else). One positive
+# arm and FOUR negative controls — a wrong path, no subprotocol offered, and the
+# canonical and callback origins — all in the one test, because a lone "the
+# socket opened" is satisfied by a permissive proxy.
+#
+# TWO SERVICES MUST ALREADY BE UP, and the test FAILS (never skips) naming the
+# command for each:
+#
+#   (cd ../../infra && REPRO_ENVIRONMENT=development repro up --activity edge)
+#   just start-tpwi-local-lane
+#
+# The edge comes from the infra checkout because nginx is not in this
+# repository's dev shell. The lane must be the committed recipe's build: it
+# carries `--features dev-origin-retarget`, without which the binary refuses to
+# serve before opening any socket.
+#
+# THE EDGE COMMAND ABOVE DID NOT WORK ON gpu-server-002 ON 2026-11-27, and the
+# workaround is recorded here because the next reader will hit it. `repro up
+# --activity edge` never gets past `preparing the environment`: its
+# provider-compile action spins in user space indefinitely (three invocations
+# observed, two of them 6.5 and 6.2 CPU-hours deep, 8 voluntary context
+# switches in seven hours, no artifact written). Filed as
+# `reprobuild-pm/issues/2026-11-27-the-dev-env-provider-compile-spins-in-user-space-forever-so-repro-up-never-starts-its-activity.md`.
+# Until that is fixed, start the edge from the PACKAGED launcher with the route
+# members taken out of the dev-env artifact a previous run produced -- which is
+# what infra's own `tests/integration-real/dev-edge-routes-what-it-declares.sh`
+# does, so the members are reprobuild's and not hand-typed:
+#
+#   cd ../../infra
+#   EDGE=$(nix build --no-link --print-out-paths "path:$PWD#dev-edge")
+#   mapfile -t M < <(strings .repro/dev-env/edge/dev-env.rbde \
+#     | grep -o 'scripts/dev-edge.sh.*' | head -1 | sed 's/^.*--routes//' \
+#     | sed 's/--[a-z].*$//' | sed 's/\(vhost|\|route|\)/\n&/g' \
+#     | grep -E '^(vhost|route)\|')
+#   mkdir -p /tmp/edge/edge-session /tmp/edge/state && cd /tmp/edge
+#   DEV_EDGE_STATE_HOME=/tmp/edge/state "$EDGE/bin/dev-edge" \
+#     --identity com.metacraft-labs.dev-edge --environment development \
+#     --https-port 8443 --cert-root /etc/mcl-dev-certs \
+#     --session-dir edge-session --routes "${M[@]}"
+#
+# It is a workaround and depends on an artifact a previous partially-successful
+# run left behind, so it is not available from a clean `.repro`.
+test-tpwi-m30-browser-relay-upgrade:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}/webui/e2e-tests"
+    "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=tpwi-m30/playwright.config.ts
 
 # ----------------------------------------------------------------------------
 # TPWI M29 Phase C1: a scenario task end to end, nothing mocked but the LLM

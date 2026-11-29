@@ -22,12 +22,16 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Terminal Status**
 
-- **Definition**: A session status meaning no further events will arrive for
-  that session. `completed`, `failed`, `cancelled`, `stopped`, `finished` and
-  `reclaimed`.
+- **Definition**: A session status meaning no further events of the session's
+  current execution will arrive. `completed`, `failed`, `cancelled`,
+  `finished` and `reclaimed` also end the session's work. `stopped` and
+  `interrupted` end only the execution: the session is `Dormant`, keeps its
+  resources and can be resumed under the same id, and a resumed execution
+  produces events again
+  ([Agent Session Supervision](Agent-Session-Supervision.md) § 2.1).
 - **Code**: `SessionStatus::is_terminal`;
   `ah_notification_routing::agent_session_records::TERMINAL_STATUSES` for the
-  raw column.
+  raw column. Both hold all seven statuses above.
 - **Notes**: Distinct from **Terminal Outcome**. A status omitted from the
   terminal set does not produce an error; it strands every monitor and waiter
   that exits on one.
@@ -406,6 +410,11 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: An async voice recording submitted by the user, which is transcribed, domain-corrected, parsed for intent, and routed to the Manager Agent. Enables hands-free task submission.
 - **Notes**: Flow: record → transcribe → correct → parse intent → read back → OK → route. See [Communication-Channels.md](Communication-Channels.md#voice-channel).
+
+**Rough Note**
+
+- **Definition**: A voice memo recorded on the go that expects no answer; kept as a note draft and later distilled, with other notes, into proposals the user reviews.
+- **Notes**: See [Communication-Channels.md](Communication-Channels.md#rough-notes). _Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr; the phone proposal, rough notes)._
 
 **Transcription**
 

@@ -26,13 +26,15 @@ _Summary, Goals and Non-Goals: re-scoped to prepared calls, approved 2026-11-21 
 ## Non-Goals
 
 - Voice input outside a call (dictation, review narration, voice memos): see the voice-input specs named in the Summary and each surface's PRD.
-- Calls that open the microphone without the user answering. An urgent call rings; it never listens before the user answers.
-- Building a general-purpose voice assistant. Voice is a channel to Agent Harbor, not a standalone product.
-- Speaker identification or multi-speaker diarization (single-user assumption).
-  Verifying that the speaker is the one enrolled user
-  ([Voice enrollment](Voice-Activation.md#voice-enrollment)) is not speaker identification and is
-  in scope (MN-Q12, approved 2026-11-03 by Zahary Karadjov).
+- Calls that open the microphone without the user answering or asking. An urgent call rings; it never listens before the user answers. A voice app's `call` opens after the user's own verified trigger, which is the user asking ([Voice Apps](Voice-Apps.md)).
+- A built-in general-purpose voice assistant. What a voice session can do comes from the voice apps the user installs and the workspaces and tools they are given ([Voice Apps](Voice-Apps.md)); Agent Harbor ships the channel, not the assistant.
+- Multi-speaker diarization within a call. A call has one user. Telling enrolled household
+  members apart to gate a voice app's trigger is in scope
+  ([Voice Apps → Speaker Gating](Voice-Apps.md#speaker-gating)); it is a signal, never
+  authentication.
 - Voice-controlled IDE operations (voice is for communication, not for controlling the editor).
+
+_Non-Goals 2, 3 and 4 amended for voice apps, approved 2026-11-27 by Zahary Karadjov (voice-apps question 2, D5 and D6; relayed by voice-mgr)._
 
 ## Architecture
 
@@ -519,7 +521,11 @@ decision and why it matters rather than the identifiers behind it. It names a pu
 number, a commit hash or revision, a file name or path, a task, milestone or question id, a
 configuration key or a host name only when the user asked for that identifier. The live responder
 tells a finding as its own: the call is one mind to the user, and speech never refers to a thinking
-assistant or any other agent. The page may show each request to the assistant and its outcome as it
+assistant or any other agent. A voice app may declare characters
+([Voice Apps → Characters](Voice-Apps.md#characters)): each talker segment is then tagged with one
+character and spoken in its voice. The characters are voices of that one mind, and none of them
+refers to a thinking assistant or any agent either (approved 2026-11-27 by Zahary Karadjov,
+voice-apps question 2; relayed by voice-mgr). The page may show each request to the assistant and its outcome as it
 happens (asked, then a finding, nothing to add, or a failure, with how long it took). _Approved 2026-11-26 by Zahary Karadjov (call-demo question 5, S4; relayed by voice-mgr)._
 
 Assistants run as agent sessions that Agent Harbor starts through its ACP

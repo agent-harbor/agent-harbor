@@ -379,6 +379,39 @@ pub(crate) async fn edit_registry_document<T>(
 /// document-side counterpart of `registry.accounts[index]` inside an
 /// [`edit_registry_document`] edit. `None` when there is no such entry or it
 /// is not a table.
+/// Set `browser_profile` of the account `name` of `agent` under the registry
+/// lock, editing that one key in place, so an update made by another process
+/// meanwhile (a held refresh recording its outcome) is never overwritten by a
+/// stale copy of the entry. Returns whether the account exists.
+pub async fn record_browser_profile(
+    config: &CredentialsConfig,
+    name: &str,
+    agent: &crate::types::AgentSoftware,
+    profile: &str,
+) -> Result<bool> {
+    let edited = edit_registry_document(config, |registry, document| {
+        let Some(index) = registry.accounts.iter().position(|account| {
+            account.name == name
+                && &account.agent == agent
+                && !crate::validation::is_stale_account(account)
+        }) else {
+            return Ok(false);
+        };
+        if registry.accounts[index].browser_profile.as_deref() == Some(profile) {
+            return Ok(true);
+        }
+        let account = registry_document_account_mut(document, index).ok_or_else(|| {
+            Error::Config(format!(
+                "accounts.toml: account entry {index} is not a table"
+            ))
+        })?;
+        account.insert("browser_profile", toml_edit::value(profile));
+        Ok(true)
+    })
+    .await?;
+    edited.unwrap_or(Ok(false))
+}
+
 pub(crate) fn registry_document_account_mut(
     document: &mut toml_edit::Document,
     index: usize,

@@ -1043,7 +1043,10 @@ single-tenant server, the same binary):
    `diff-tree -p -r -M --root` gives whatever the user's diff settings (the
    porcelain `log` reads `diff.algorithm`, `diff.context` and
    `diff.interHunkContext`, which the plumbing ignores, so each is named at
-   its default).
+   its default). The read also takes `--no-show-signature` (amended in VAM-M3, approval
+   pending operator review): the porcelain `log` honours a user's
+   `log.showSignature = true` and would run `gpg` or `ssh-keygen` on every
+   signed commit it reads.
 6. **Emit** a merge observation for each request judged merged, with the
    fields `SessionPullRequestMergeObserved` carries except the session:
    `repo_fingerprint`, `forge_kind`, `pr_number`, `head_sha`, `evidence` and

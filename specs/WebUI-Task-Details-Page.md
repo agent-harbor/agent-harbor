@@ -752,7 +752,10 @@ status }`, where `status` is `fresh`, `refreshing` or `stale(reason)`. A
   timeout) never replaces `items`: the previous list stays, `status` becomes
   `stale` with the reason, and the sidebar shows a one-line notice with a Retry
   button (for a 429, the retry-after time; for a step-up challenge, a link that
-  starts the confirmation). A successful response replaces the items. Only a
+  starts the confirmation). On a server that requires sign-in, a 401 instead
+  replaces the page with the sign-in page
+  ([WebUI-PRD.md → WSIGN-AREQ1](WebUI-PRD.md#wsign-areq1-any-page-signed-out-leads-to-sign-in-and-back-statusproposed)).
+  A successful response replaces the items. Only a
   successful response with no sessions renders the empty state. Rapid Next
   presses never start more than one list read at a time; later requests
   coalesce into one trailing read. The currently focused session is always
