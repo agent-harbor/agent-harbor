@@ -5275,19 +5275,23 @@ impl DefaultServerDependencies {
         // precedence chain.  The resolver holds the shipped built-in
         // routes in-memory (see `ah_notification_routing::builtin`); no
         // DB writes are required at boot.
+        // Notification-Routing A.10a/A.10b: the live client attention state the
+        // PresenceTracker reads (fed by `PUT /api/v1/ui/clients/{id}`).
+        let notification_screens = ah_notification_routing::InMemoryScreens::new();
         let notification_resolver: Option<Arc<ah_notification_routing::RouteResolver>> =
-            notification_routes
-                .as_ref()
-                .map(|store| Arc::new(ah_notification_routing::RouteResolver::new(store.clone())));
+            notification_routes.as_ref().map(|store| {
+                // A.10a: `presence_state` route filters read the live attention state.
+                Arc::new(
+                    ah_notification_routing::RouteResolver::new(store.clone())
+                        .with_screens(notification_screens.clone()),
+                )
+            });
 
         // Notification-Routing A.6: shared awaiters registry threaded
         // through every per-request router.  Always present so
         // in-process source code can register awaiters even when the
         // store is `None`.
         let notification_awaiters = Arc::new(ah_notification_routing::PendingAwaitRegistry::new());
-        // Notification-Routing A.10a/A.10b: the live client attention state the
-        // PresenceTracker reads (fed by `PUT /api/v1/ui/clients/{id}`).
-        let notification_screens = ah_notification_routing::InMemoryScreens::new();
 
         // Notification-Routing A.6: spawn the TTL reaper when the store
         // is wired.  The reaper sweeps notifications past `expires_at`
@@ -6275,6 +6279,8 @@ impl DefaultServerDependencies {
             // threaded through every per-request router.
             // Notification-Routing A.10c — the Web Push provider, when a VAPID key is configured.
             notification_webpush,
+            // Notification-Routing A.10a — the live attention state the tracker reads.
+            notification_screens,
             notification_awaiters,
             // AMPA v1.1 E.2 — manifest store starts empty.  The
             // discovery loader (E.4) will populate it at startup;

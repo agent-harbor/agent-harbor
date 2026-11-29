@@ -16,6 +16,7 @@ pub mod bindings;
 pub mod budget_approval;
 pub mod capability_policy;
 pub mod channels;
+pub mod client_attention;
 pub mod composer_autocomplete;
 pub mod compute_orders;
 pub mod connector_catalog;

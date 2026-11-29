@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1a (client attention reports) is built by Notification Routing's A.10a (notif-routing@voice-mgr); then implement M1b: UI presence aggregation and file/diff viewing
+  :next_steps: M1a (client attention reports) is completed (Notification Routing A.10a, 2026-11-28); next, M1b: UI presence aggregation and file/diff viewing
   :last_updated: 2026-11-27
-  :current_milestone: M1a
+  :current_milestone: M1b
   :executive_summary: Implements first-principles UI introspection and code-anchored steering broker, enabling agent sessions (e.g. manager agents) to query real-time user presence, non-intrusively reveal files and diffs, anchor interactive question threads to code ranges, mount custom SolidJS components in top-bar and on-demand popup indicator areas, and enforce milestone/proxy summary precedence.
   :status: active
   :END:
@@ -30,7 +30,8 @@
 
 ** M1a: Client Attention Reports
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-11-28
    :owner: notif-routing@voice-mgr (built with Notification-Routing A.10a)
    :complexity: medium
    :END:
@@ -42,9 +43,9 @@
     approval (Zahary Karadjov); FES-M5 depends on M1a, not on all of M1.
 
 *** Deliverables
-    - [ ] Typed client attention report in =ah-rest-api-contract=; =PUT= and =DELETE /api/v1/ui/clients/{client_id}= with a 60 s lease
-    - [ ] Reporters in the WebUI and PWA, the desktop app and the TUI
-    - [ ] Unknown fields refused; no document, path or title data accepted
+    - [X] Typed client attention report in =ah-rest-api-contract=; =PUT= and =DELETE /api/v1/ui/clients/{client_id}= with a 60 s lease
+    - [X] Reporters in the WebUI and PWA, the desktop app and the TUI (the WebUI shell's start call waits for its owner)
+    - [X] Unknown fields refused; no document, path or title data accepted
 
 *** Verification
     Tracked as Notification-Routing A.10a's verification (=crates/ah-rest-server/tests/notification_whereabouts.rs=, =webui/e2e-tests/whereabouts.spec.ts=, =crates/ah-tui/tests/whereabouts_focus.rs=).

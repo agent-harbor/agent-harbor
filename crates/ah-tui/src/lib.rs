@@ -10,6 +10,7 @@ pub mod account_limits;
 pub mod acp_client;
 pub(crate) mod activity_tree;
 pub mod agent_session_loop;
+pub mod attention;
 pub mod click_to_open;
 pub mod clock;
 pub mod compositor;

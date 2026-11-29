@@ -39,6 +39,7 @@ pub mod agent_session_producers;
 pub mod agent_session_records;
 pub mod agent_session_safety_prompt;
 pub mod agent_session_workflow;
+pub mod attention_handlers;
 pub mod builtin;
 pub mod drain_endpoint;
 pub mod escalation;
@@ -133,6 +134,9 @@ pub use agent_session_safety_prompt::{
 pub use agent_session_workflow::{
     LandedMilestone, WORKFLOW_MILESTONE_LANDED, milestone_landed_event, milestone_status_command,
     register_workflow_milestone_producer, workflow_milestone_landed_kind,
+};
+pub use attention_handlers::{
+    ATTENTION_LEASE_SECS, ATTENTION_REPORT_EVERY_SECS, AttentionApiState, attention_router,
 };
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
 pub use escalation::{DEFAULT_ESCALATION_INTERVAL, Escalator};

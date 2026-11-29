@@ -85,11 +85,16 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
             state.notification_routes.clone().expect("store present"),
         ),
     );
+    // A.10a: client attention reports feed the live attention state.
+    let attention = ah_notification_routing::attention_router(
+        ah_notification_routing::AttentionApiState::new(state.notification_screens.clone()),
+    );
     Some(
         routes
             .merge(inbox)
             .merge(push)
             .merge(preferences)
+            .merge(attention)
             .layer(axum::middleware::from_fn(inject_tenant_id)),
     )
 }

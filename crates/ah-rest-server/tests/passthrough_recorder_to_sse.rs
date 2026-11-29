@@ -275,6 +275,7 @@ impl PassthroughRecorderTestHarness {
             notification_sinks: ah_notification_routing::SinkRegistry::new(),
             notification_resolver: None,
             notification_webpush: None,
+            notification_screens: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),

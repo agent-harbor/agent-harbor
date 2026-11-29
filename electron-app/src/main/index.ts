@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from 'electron';
+import { type OsAttention, startOsAttention } from './attention';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -1035,6 +1036,23 @@ ipcMain.handle('get-platform', () => {
 // The WebUI's `ui.motion` / `ui.motionSpeed` for the wizard and the Health page,
 // `file://` pages that cannot read the WebUI's store (Design-System.md § Motion).
 ipcMain.handle('ui:motion', () => readWebuiMotion(mainWindow));
+
+// Notification Routing A.10a: the OS lock state and idle time the WebUI's
+// attention report carries (main/attention.ts). powerMonitor is usable only
+// once the app is ready; the renderer reads it through one narrow bridge.
+let osAttention: { current(): OsAttention; stop(): void } | null = null;
+app.whenReady().then(() => {
+  osAttention = startOsAttention(powerMonitor, process.platform, state => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('attention:changed', state);
+    }
+  });
+});
+app.on('will-quit', () => osAttention?.stop());
+ipcMain.handle(
+  'attention:current',
+  () => osAttention?.current() ?? { locked: null, idleSecs: null },
+);
 
 // The WebUI's theme bar colours (window-controls.ts): the Windows and Linux
 // overlay is repainted with them, so the controls sit on the top bar's colour

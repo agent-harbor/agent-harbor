@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: A.10b is completed and A.10c lacks only its real-browser test (it needs the PWA's service worker); A.10a is next, then A.10d; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :next_steps: A.10a and A.10b are completed (A.10a's WebUI shell call waits for ux-home); A.10c lacks only its real-browser test (it needs the PWA's service worker); A.10d is next; A.12 follows A.10a. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
   :campaign_update: 2026-11-27 adds A.10a-A.10d (whereabouts, the PresenceAware sink with failover execution and the CommunicationChannel sink, the Web Push sink, and the reach order that rings one target at a time) and planned A.11 (APNs/FCM), approved by Zahary Karadjov in notif-routing question 1. 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
   :last_updated: 2026-11-27
-  :current_milestone: A.10a
+  :current_milestone: A.10d
   :executive_summary: Implementation plan for [[file:../specs/Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
@@ -646,9 +646,10 @@
 
 ** A.10a: Whereabouts: client attention reports and the PresenceTracker
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :completed: 2026-11-28
    :depends_on: A.3
-   :external_prereqs: none outstanding: UI-Broker M1 split with M1a built here (operator, 2026-11-27); front_end_id is an FES-M0 descriptor id (FES owner, 2026-11-27); the Electron reporter per the Agent-Harbor-GUI owner's conditions (2026-11-27)
+   :external_prereqs: none outstanding: UI-Broker M1 split with M1a built here (operator, 2026-11-27); front_end_id is an FES-M0 descriptor id (FES owner, 2026-11-27); the Electron reporter per the Agent-Harbor-GUI owner's conditions N1-N3 (2026-11-27). Pending: ux-home's OK for the one-line WebUI shell call (notif-routing question 3) and the single-user id convention (question 5)
    :complexity: large
    :END:
 
@@ -657,28 +658,33 @@
    aggregates the reports per device.
 
 *** Deliverables
-    - [ ] Client attention report (UI-Broker § Client Attention Reports, drafted for approval with this milestone): =PUT /api/v1/ui/clients/{client_id}=, 60 s lease, 20 s re-report; typed in =ah-rest-api-contract=
-    - [ ] =src/presence.rs=: the PresenceTracker per § Whereabouts; the =presence_state= match filter evaluated against it
-    - [ ] Reporters: WebUI and PWA (visibility, focus/blur, last input), Electron (=powerMonitor= lock/unlock and idle through the preload), TUI (terminal focus events, last key)
-    - [ ] The tracker drops document, cursor and window-title fields
+    - [X] Client attention report (UI-Broker § Client Attention Reports): =PUT/DELETE /api/v1/ui/clients/{client_id}= (=src/attention_handlers.rs=), 60 s lease, 20 s re-report, unknown fields refused; typed in =ah-rest-api-contract= (=client_attention.rs=); an unauthenticated report on a single-user daemon counts for =local-user=
+    - [X] =src/presence.rs=: the live attention state (=InMemoryScreens=) and the PresenceTracker per § Whereabouts; the =presence_state= match filter evaluated against it (=RouteResolver::with_screens=)
+    - [X] Reporters: WebUI and PWA (=webui/app/src/lib/attention-reporter.ts=: visibility, focus/blur, last input), the desktop app (=electron-app/src/main/attention.ts= with the =agentHarborAttention= bridge: lock state on macOS and Windows, OS idle time, Linux idle stuck at 0 as unknown), the TUI (=crates/ah-tui/src/attention.rs=: terminal focus events, last key; focus reporting enabled in =terminal.rs=)
+    - [X] The tracker keeps no document, cursor or window-title data
+    - [ ] The WebUI app shell starts the reporter (one call; waits for ux-home's OK, question 3)
 
 *** Verification
     - test_name: presence_device_at_screen_follows_reports
       file: crates/ah-rest-server/tests/notification_whereabouts.rs
-      description: Real reports over HTTP make a device at the screen; blur plus idle past idle_limit, a locked report, or lease expiry each make it away; two clients on one device count once.
-      status: pending
+      description: Real reports over HTTP make a device at the screen; hidden, idle past idle_limit, locked or withdrawn make it away; input on any client counts for the device; a future last_input_at is clamped; a report with document data is refused; an unnamed report on a single-user daemon counts for local-user.
+      status: passing
     - test_name: presence_state_filter_matches_active_and_idle
       file: crates/ah-rest-server/tests/notification_whereabouts.rs
-      description: A route with presence_state=Active matches only while a device is at the screen; Idle matches otherwise.
-      status: pending
-    - test_name: webui_reports_visibility_focus_and_input
-      file: webui/e2e-tests/whereabouts.spec.ts
-      description: In a real browser, hiding the tab, blurring the window and typing each produce the expected report.
-      status: pending
+      description: A route with presence_state=active fires only while a device is at the screen; otherwise the lower-priority route does.
+      status: passing
+    - test_name: attention reporter (7 cases)
+      file: webui/app/src/lib/attention-reporter.test.ts
+      description: In jsdom with fake timers, the reporter reports at once and every 20 s, on visibility and focus changes, throttles input, keeps the device id and gives each tab its own client id, withdraws on pagehide, survives a failing transport, and inside the desktop app reports as ah-gui with the OS lock state and idle time. (A real-browser variant waits for the shell call.)
+      status: passing
+    - test_name: OS attention (4 cases)
+      file: electron-app/src/main/__tests__/attention.test.ts
+      description: Lock and unlock on macOS and Windows, unknown lock on Linux (N1), idle in 10 s buckets, a Linux idle stuck at 0 becomes unknown (N2).
+      status: passing
     - test_name: tui_reports_terminal_focus
       file: crates/ah-tui/tests/whereabouts_focus.rs
-      description: Terminal focus-in and focus-out events and a keystroke produce reports with the expected focused and last-input values.
-      status: pending
+      description: Terminal focus-out and focus-in are reported at once, focus gain counts as input, a keystroke within the throttle sends nothing, the device id is kept, and dropping the reporter withdraws the report.
+      status: passing
 
 ** A.10b: PresenceAware sink, failover execution and the CommunicationChannel sink
    :PROPERTIES:
@@ -792,6 +798,17 @@
    APNs (including PushKit VoIP pushes) and FCM =PushProvider=s behind the
    A.10c Push sink, and the Declarative Web Push format for iOS 18.4+
    subscriptions.
+
+*** Deliverables
+    - [ ] =ApnsProvider= (token-based APNs auth; alert pushes, and PushKit VoIP pushes for calls) and =FcmProvider= (HTTP v1), registered behind the =Push= sink by provider id
+    - [ ] Subscriptions with =provider= =apns= / =fcm= from the native shell, through the same =/api/v1/push/subscriptions= routes
+    - [ ] The Declarative Web Push payload for iOS 18.4+ Web Push subscriptions
+
+*** Verification
+    - test_name: apns_and_fcm_providers_send_and_retract
+      file: crates/ah-rest-server/tests/notification_push_native.rs
+      description: Against loopback stand-ins for the APNs and FCM endpoints, a notify and its retract reach the right provider with valid auth; a gone token deletes the subscription.
+      status: pending
 
 ** A.12: OS lock and idle from ah-background
    :PROPERTIES:

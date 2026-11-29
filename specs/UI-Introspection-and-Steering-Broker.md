@@ -183,6 +183,11 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
   it), which echo it as `os_session_id`; its lock and idle apply only to
   those clients ([Notification-Routing.md](Notification-Routing.md)
   § Whereabouts). Under Wayland, OS idle time counts as unknown.
+- **Whose report.** The authenticated user's. A single-user daemon
+  authenticates nobody: there a report may name its user (`?user_id=`), and
+  without one it counts for `local-user`, the id the daemon's other
+  unauthenticated paths use. Notifications that should follow the user's
+  whereabouts on such a daemon address that same id.
 - **Privacy.** A report carries no document, path, window title or
   application name. The broker refuses a report with unknown fields.
 
