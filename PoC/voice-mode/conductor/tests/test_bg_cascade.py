@@ -135,7 +135,7 @@ def bg_choices():
 
 def test_the_bulgarian_talkers_file():
     choices = bg_choices()
-    assert [c.id for c in choices] == ["minicpm", "cascade", "cascade-bg-piper", "cascade-bg-bgtts"]
+    assert [c.id for c in choices] == ["cascade", "minicpm", "cascade-bg-piper", "cascade-bg-bgtts"]
     assert tc.public(choices)[2:] == [{"id": "cascade-bg-piper", "label": "Cascade (bg, Piper)"},
                                       {"id": "cascade-bg-bgtts", "label": "Cascade (bg, BgTTS)"}]
     bg = [tc.find(choices, t) for t in ("cascade-bg-piper", "cascade-bg-bgtts")]
@@ -282,7 +282,7 @@ async def test_a_bulgarian_call_runs_in_bulgarian():
 async def test_bulgarian_choices_are_offered_only_with_the_talkers_file():
     async with Server("subset") as talker, Harness(talker) as h:  # no --talkers: the built-in two
         page, hello = await h.page()
-        assert [t["id"] for t in hello["talkers"]] == ["minicpm", "cascade"]
+        assert [t["id"] for t in hello["talkers"]] == ["cascade", "minicpm"]
         problem = await h.call_server.stage("urgent", 0, "cascade-bg-bgtts")
-        assert problem == "talker must be one of minicpm, cascade" and h.asked == []
+        assert problem == "talker must be one of cascade, minicpm" and h.asked == []
         await page.close()
