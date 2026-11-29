@@ -25,7 +25,7 @@ import { ScenarioRunner } from '../scenario-runner';
 import type { ScenarioState } from '../scenario-runner';
 import { LiveStore } from '~/state/live-store';
 import { createTestRuntime } from '../TestRuntime';
-import { resetTestTime } from '~/services/clock';
+import { resetTestTime } from '@agent-harbor/webui-shared/services/clock';
 import { Effect } from 'effect';
 import type { Session, SessionEvent } from '~/lib/api';
 import * as path from 'node:path';

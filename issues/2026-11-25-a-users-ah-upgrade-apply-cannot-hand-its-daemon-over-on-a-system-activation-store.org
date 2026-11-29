@@ -1,0 +1,95 @@
+#+TITLE: A user's ah upgrade apply cannot hand its daemon over on a system activation store, because the hand-over republishes the store's current pointer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =agents= @ =2a8d96325c7= (read from the code; not run)
+  :area: =crates/ah-cli/src/upgrade_cmd.rs= (=hand_over_daemon=, =apply_daemon_step=); =crates/ah-cli/src/daemon/activate.rs= (=ActivationRequest::repeating=, =run_activate_installed_version=)
+  :END:
+
+* Observed
+
+  Inferred from the code, not measured: no ordinary user can run the step
+  today, because opening the system store already fails with EACCES
+  (issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org).
+
+  =ah upgrade apply= step (1) hands the user's daemon over through
+  =hand_over_daemon=. It opens the store named by =AH_ACTIVATION_STORE=, reads
+  =current_runtime=, builds =ActivationRequest::repeating= from the current
+  pointer's metadata, and calls =run_activate_installed_version=. That
+  function is the activation itself: it takes the store's gate exclusive and
+  publishes the current pointer (=publication.publish(&store)= in each of its
+  branches, including the one that only republishes the same version), and
+  only then, or around it, starts the successor daemon.
+
+  On the native Linux packages the store is =/var/lib/agent-harbor=, written
+  by root's postinstall. An ordinary user can read it once BPP-M2q lands, but
+  never write =current.json= or =current=. So once BPP-M2q lands, a user
+  whose daemon is behind gets a failed daemon step from =ah upgrade apply=,
+  even though the current pointer already names the version the user wants:
+  the step needs to start that version, not to publish it.
+
+  BPP-M2q (operator decision AS6, Zahary Karadjov, 2026-11-25) makes this
+  fail with a message that names the cause (the system's current version is
+  published by the package manager) instead of EACCES. It does not hand the
+  daemon over.
+
+* Expected
+
+  Not specified. Proposed:
+
+  =specs/Live-Upgrades.md= § CLI defines step (1) as "hands the per-user
+  daemon over to the installed version with =activate-installed-version=
+  when the running daemon is older", "by repeating the activation that
+  installed the current version". It does not consider a store the user
+  cannot write. =specs/Packaging.md= § Store access by other users (BPP-M2q,
+  approved 2026-11-25) makes the native packages' store root's: "only root
+  writes its versions, its current pointer and its own =live-references/=".
+
+  Proposed: on a store the caller cannot write, step (1) hands the user's
+  daemon over to the version the current pointer names without republishing
+  the pointer: the successor is started and pinned in the user's scope
+  (=users/<uid>/=), and the pointer, already correct, is left alone. The
+  rollback of § Daemon replacement then restores only the daemon, since no
+  pointer was moved.
+
+  The same holds for =ah daemon activate-installed-version= run by a user
+  against the system store: it publishes, so it is root's (the package's
+  postinstall); BPP-M2q makes it fail naming that.
+
+* Evidence
+
+  - =hand_over_daemon= and =apply_daemon_step= in =crates/ah-cli/src/upgrade_cmd.rs=.
+  - =ActivationRequest::repeating= and =run_activate_installed_version= in
+    =crates/ah-cli/src/daemon/activate.rs=: every branch calls
+    =publication.publish(&store)=.
+  - BPP-M2q's test
+    =hand_over_on_a_store_the_user_cannot_write_names_the_package_manager=
+    (=crates/ah-cli/src/upgrade_cmd.rs=) pins the interim message.
+
+* Suggested direction
+
+  - A. A hand-over mode of =activate-installed-version= that skips
+    =publication.publish= when the store's scope is a user scope, and
+    refuses unless the requested version is the one the pointer already
+    names. Small, but it adds a second meaning to the activation command.
+  - B. A separate hand-over entry point that =ah upgrade apply= calls on a
+    user scope, sharing the successor start and rollback with the
+    activation. Clearer, at the cost of a second path to keep in step.
+
+  Either way the rollback has to change too: =rollback_to_previous_daemon_generation=
+  (=daemon/activate.rs=) restores the previous current pointer it captured,
+  which on a user scope it may neither need nor be able to write.
+
+* Ownership
+
+  Live-Upgrades (=milestones/Live-Upgrades.milestones.org=; no manager).
+  BPP-M2q (=milestones/2026-11-02-Background-Process-Packaging.milestones.org=)
+  delivers only the interim message.
+
+* Related
+
+  - issues/2026-11-25-an-ordinary-users-ah-cannot-open-the-root-owned-native-package-activation-store.org
+  - =specs/Packaging.md= § Store access by other users.
+  - =specs/Live-Upgrades.md= § CLI (step (1)), § Fleet Procedure.

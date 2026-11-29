@@ -55,7 +55,7 @@
 //!
 //! ## How it types
 //!
-//! As one bracketed paste of the framed text
+//! As one bracketed paste of the batch's harness elements
 //! ([`ah_domain_types::tui_inject::render_injection`]), then, after
 //! [`SUBMIT_DELAY`] (TUIs render a paste before they accept the submit key —
 //! the same gap the recorder's `--initial-input` uses), a carriage return.
@@ -597,14 +597,12 @@ pub enum InjectorEvent {
     Finished,
 }
 
-/// The injector's side of one session: its claimers and how notices are
-/// worded.
+/// The injector's side of one session: its claimers and the boundary its
+/// notices land at.
 #[derive(Debug)]
 pub struct Injector {
     scope: InjectionScope,
     boundary: InjectionBoundary,
-    /// Wrap external content in Codex's `<external_…>` shape.
-    codex_external_tag: bool,
     /// The database route, kept so its store is opened once.
     database: InjectionClaimer,
     /// The handed-down endpoint's route, preferred when there is one.
@@ -616,9 +614,8 @@ pub struct Injector {
 }
 
 impl Injector {
-    /// An injector for `scope` whose notices land at `boundary`, for the agent
-    /// whose capability-record key is `agent`.
-    pub fn new(scope: InjectionScope, boundary: InjectionBoundary, agent: &str) -> Self {
+    /// An injector for `scope` whose notices land at `boundary`.
+    pub fn new(scope: InjectionScope, boundary: InjectionBoundary) -> Self {
         // The recorder claims on the daemon database; the daemon that owns it
         // performs the claim (`specs/Agent-Notification-Channel.md` § "The
         // daemon is the single writer").
@@ -634,7 +631,6 @@ impl Injector {
         Self {
             scope,
             boundary,
-            codex_external_tag: agent == "codex",
             database,
             endpoint,
             warned: std::sync::atomic::AtomicBool::new(false),
@@ -684,13 +680,7 @@ impl Injector {
             return;
         };
         let injection_id = format!("{INJECTION_ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let Some(text) = render_injection(
-            &injection_id,
-            &batch.notices,
-            batch.remaining,
-            self.boundary,
-            self.codex_external_tag,
-        ) else {
+        let Some(text) = render_injection(&batch.notices) else {
             return;
         };
         match claimer.claim(&batch).await {
@@ -916,7 +906,7 @@ impl TuiInjectionHost {
             endpoint = scope.endpoint.as_ref().map(|path| path.display().to_string()).unwrap_or_default(),
             "TUI injection armed: queued events are typed into the agent at its boundary"
         );
-        let (offers, events) = spawn_injector(Injector::new(scope, boundary, &decision.agent));
+        let (offers, events) = spawn_injector(Injector::new(scope, boundary));
         self.state = HostState::Armed(Box::new(Armed {
             gate: PromptGate::new(boundary),
             offers,
@@ -1602,11 +1592,7 @@ mod tests {
     #[tokio::test]
     async fn the_injectors_database_route_claims_through_the_daemon() {
         let ledger = Ledger::new().await;
-        let injector = Injector::new(
-            ledger.scope(None),
-            InjectionBoundary::NextTurn,
-            "claude_code",
-        );
+        let injector = Injector::new(ledger.scope(None), InjectionBoundary::NextTurn);
         assert!(
             injector.database.has_forwarder(),
             "a recorder that claims on the database itself would hold the write lock the \
@@ -1630,7 +1616,6 @@ mod tests {
         let injector = Injector::new(
             ledger.scope(Some(PathBuf::from("/nonexistent/ah-tui-inject/drain.sock"))),
             InjectionBoundary::NextTurn,
-            "claude_code",
         );
 
         let refused = offer(&injector, false).await.expect("the database route delivers");
@@ -1638,7 +1623,10 @@ mod tests {
         assert_eq!(ledger.position().await, 0, "the event stays queued");
 
         let typed = offer(&injector, true).await.expect("offered again");
-        assert!(typed.starts_with(ah_domain_types::tui_inject::INJECTION_BEGIN_MARKER));
+        assert_eq!(
+            typed, "<harness-info>session.finished: builder-02 finished</harness-info>",
+            "one harness element per event (ANC-AREQ5)"
+        );
         assert_eq!(ledger.position().await, event);
         assert_eq!(
             offer(&injector, true).await,

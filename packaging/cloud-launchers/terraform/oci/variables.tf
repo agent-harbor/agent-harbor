@@ -153,3 +153,17 @@ variable "custom_key_file" {
     error_message = "An absolute path."
   }
 }
+
+# The database the hub runs on (specs/One-Click-Cloud-Launchers.md, Runtime
+# Selection of TLS Mode and Database). The image's first-boot selector reads
+# AH_DATABASE_BACKEND from /etc/ah/hub-launcher.env once and records the choice
+# on the data volume; a volume that already holds the other database is refused.
+variable "database_backend" {
+  type        = string
+  default     = "sqlite"
+  description = "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql, written to /etc/ah/hub-launcher.env at first boot. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console)."
+  validation {
+    condition     = contains(["sqlite", "postgresql"], var.database_backend)
+    error_message = "database_backend is sqlite or postgresql."
+  }
+}

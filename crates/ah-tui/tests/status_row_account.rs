@@ -693,8 +693,9 @@ fn default_layout() -> StatusBarLayout {
 // The runway segment
 // ---------------------------------------------------------------------------
 
-/// The model the test session's usage ledger names.
-const MODEL: &str = "claude-opus-5-5";
+/// The model the test session's usage ledger names (`claude-opus-5-5`), as
+/// the `model` widget names it (assets/model-names.json).
+const MODEL: &str = "Opus 5.5";
 
 /// One state of the native live recorder's row: the left (global
 /// shortcuts), centre (indicators) and right (contextual shortcuts) groups,
@@ -710,15 +711,15 @@ struct RowState {
 /// {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer}
 /// {tools} {switch} {leader}`; the inbox, shared and tools widgets have no
 /// source), widest first, as § "When the row is too narrow" narrows it
-/// (SVSB-AREQ14): the leader caption, the switch, the halts and changes
-/// labels shorten (steps 1 to 4); then New conversation (global, tier 3),
-/// the switch (contextual, tier 2) and All shortcuts (global, tier 2) drop,
-/// the caption with the last leader command; then the indicators: the
-/// spending rate, the runway, the changes, the halts, the model, the cost.
+/// (SVSB-AREQ14): the leader caption, the halts and changes labels shorten
+/// (steps 1 to 4); then New conversation (global, tier 3) and All shortcuts
+/// (global, tier 2) drop, the caption with the last leader command; then the
+/// indicators: the spending rate, the runway, the changes, the halts, the
+/// model, the cost. The live row has no switch (SVSB-AREQ4), so steps 2 and
+/// 6 change nothing.
 fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
     let mut states = Vec::new();
     let (mut new, mut help, mut rate, mut model, mut cost) = (true, true, true, true, true);
-    let mut switch = Some("t Switch to AH TUI");
     let mut caption = "Ctrl+6 then key";
     let mut halts = Some("0 halts prevented");
     let mut changes = Some("0 changes recorded \u{b7} 0 MB");
@@ -727,14 +728,14 @@ fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
         match step {
             0 => {}
             1 => caption = "Ctrl+6 \u{2026}",
-            2 => switch = Some("AH TUI"),
+            2 => {}
             3 => {
                 halts = Some("0 halts");
                 changes = Some("0 changes \u{b7} 0 MB");
             }
             4 => changes = Some("0 changes"),
             5 => new = false,
-            6 => switch = None,
+            6 => {}
             7 => help = false,
             8 => rate = false,
             9 => runway = None,
@@ -745,7 +746,7 @@ fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
         }
         let mut left = Vec::new();
         if new {
-            left.push("Ctrl+N New conversation");
+            left.push("n New conversation");
         }
         if help {
             left.push("? All shortcuts");
@@ -764,9 +765,9 @@ fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
         centre.push("0% ctx".to_string());
         centre.extend(halts.map(str::to_string));
         centre.extend(changes.map(str::to_string));
-        let mut right: Vec<&'static str> = switch.into_iter().collect();
-        // The caption is shown while a leader command is (all three are).
-        if new || help || switch.is_some() {
+        let mut right: Vec<&'static str> = Vec::new();
+        // The caption is shown while a leader command is (both are).
+        if new || help {
             right.push(caption);
         }
         states.push(RowState {
@@ -1397,26 +1398,26 @@ async fn the_leader_mode_row_lists_the_follower_after_cost() {
     // gutter (2) to three columns before it, separated by three columns, in
     // the spec's order, cut from the right at whole items. In 120 columns
     // that is 116 less the item's 20 and 3 = 93 for the followers, which hold
-    // everything through `F10 Close session` (88 columns); `F6 Views` would
-    // make 99.
+    // everything through `F10 Close session` (90 columns); `F6 Views` would
+    // make 101.
     let followers = [
         "h All commands",
-        "t Switch to AH TUI",
+        "Tab Switch to AH TUI",
         "c Context",
         "$ Cost",
         "a Account",
         "F10 Close session",
     ]
     .join("   ");
-    assert_eq!(followers.chars().count(), 88);
+    assert_eq!(followers.chars().count(), 90);
     let expected = row_of(120, 2, &followers, "Agent Harbor unknown");
     assert_eq!(row, expected);
-    // At 160 columns every follower fits (131 columns of them, 156 less the
+    // At 160 columns every follower fits (133 columns of them, 156 less the
     // item and its gap leaves 133), `Esc Cancel` last.
     let wide = status_row(&mut session, 160, HEIGHT);
     let all = [
         "h All commands",
-        "t Switch to AH TUI",
+        "Tab Switch to AH TUI",
         "c Context",
         "$ Cost",
         "a Account",
@@ -1588,6 +1589,13 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
     )
     .expect("client");
     session.set_account_source(RestAccountSource::new(client, SESSION));
+    // The first poll is drawn within the poll interval (RA-M11): a test's
+    // short interval puts it within moments.
+    session
+        .activity_mut()
+        .session_usage_mut()
+        .account_mut()
+        .set_poll_interval(Duration::from_millis(50));
     let row = row_until(&mut session, 120, TALL, |row| {
         row.contains("\u{27f3} 1h40m")
     })

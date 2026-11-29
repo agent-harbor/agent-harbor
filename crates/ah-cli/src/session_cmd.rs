@@ -125,6 +125,13 @@ pub enum SessionCommands {
     /// Open the Agent Activity TUI viewer for a remote REST session, with the
     /// Share popup (Ctrl+Alt+S) wired live to the server.
     View(SessionViewArgs),
+    /// Deliver a popup to the live viewers of a session (M9e): the most
+    /// recently focused viewer opens it. Prints `{"outcome":"delivered",…}`
+    /// or `{"outcome":"no-viewer"}`, so the app opens the task page instead.
+    Popup(SessionPopupArgs),
+    /// Deliver the Switch Account confirmation of a session to its viewers,
+    /// with `--to` preselected. Same answer as `popup`.
+    SwitchAccount(SessionSwitchAccountArgs),
     /// Join a session from a liberal `<TARGET>`: a WebUI permalink
     /// (`https://…/s/<id>?st=<token>`), an `agent-harbor://` share link, a bare
     /// `<session_id>` reached with `--token`/`--server`, or a local session
@@ -134,6 +141,10 @@ pub enum SessionCommands {
     /// that session is running. Resolves local → fleet → share link, so
     /// locality is not something the user has to know or state.
     Attach(SessionAttachArgs),
+    /// Run a command in a session's workspace and runtime context, with your
+    /// own rights rather than the agent's sandbox: directly for a session on
+    /// this machine. Exits with the command's status.
+    Run(crate::session_run::SessionRunArgs),
     /// Internal: what a viewer's tmux pane runs when its process dies — start
     /// a crashed viewer again in the pane, or let the pane end
     /// (`specs/Live-Upgrades.md` § Restart in place).
@@ -201,6 +212,12 @@ pub enum SessionCommands {
     /// node here — a count that is right about the ledger can be lower than the
     /// number of agents running. See `specs/CLI/session.md`.
     Children(SessionChildrenArgs),
+    /// The execution contract a session launched under, from the REST
+    /// server; for a session started from a named starting point, its
+    /// contraction record: each removed repository and why, and what it
+    /// keeps (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). `--json` prints the whole contract record.
+    Contract(SessionContractArgs),
     /// Walk the SESSION DAG downward from one session, children of children
     /// included.
     ///
@@ -366,6 +383,35 @@ pub struct SessionShowArgs {
     pub context: Option<usize>,
 }
 
+/// Args for `ah session contract` (NSP5).
+#[derive(Args, Clone)]
+pub struct SessionContractArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session.
+    pub session_id: String,
+}
+
+/// The lines `ah session contract` prints for `record`: the contract's
+/// identity, then its contraction record as every surface shows it
+/// (`ContractContraction::display_lines`), or that the session did not
+/// start from a named starting point.
+pub fn session_contract_lines(
+    record: &ah_rest_api_contract::ExecutionContractRecord,
+) -> Vec<String> {
+    let mut lines = vec![format!("contract {} ({})", record.id, record.digest)];
+    match &record.contract.contraction {
+        Some(contraction) => {
+            lines.push("contraction:".to_string());
+            lines.extend(contraction.display_lines().into_iter().map(|line| format!("  {line}")));
+        }
+        None => {
+            lines.push("contraction: none (not started from a named starting point)".to_string())
+        }
+    }
+    lines
+}
+
 /// Args for `ah session children` and `ah session tree` (milestone M2).
 ///
 /// One struct for both because `tree` *is* `children --recursive`: a second
@@ -442,9 +488,11 @@ pub struct SessionResumeArgs {
     /// --approve-budget grammar (`campaign=+$50`, `org=+2M-tokens`, or a new
     /// USD ceiling, `org=$150`). When raising the tripped ceiling alone would
     /// leave another ceiling tripping again (an ancestor's, a narrower
-    /// level's, or another window of the tripped level), the approval is
-    /// refused and names each level's minimum; one amount raises every such
-    /// ceiling of its level, and nothing is ever topped up automatically.
+    /// level's, another window of the tripped level, or a resumed sibling
+    /// session's own), the approval is refused and names each level's
+    /// minimum; an addition raises every such ceiling of its level by the
+    /// same amount, an absolute value becomes each one's new ceiling, and
+    /// nothing is ever topped up automatically.
     #[arg(
         long = "top-up",
         value_name = "LEVEL=DELTA",
@@ -653,6 +701,21 @@ pub struct SessionJoinArgs {
     /// else a generated id).
     #[arg(long = "as", value_name = "USER")]
     pub as_user: Option<String>,
+    /// Where the link being joined came from (`os` or `surface`), as the
+    /// process that started the joiner states it: the dashboard's joiner
+    /// window and `ah open` pass `os`. A `drive` join from `os` asks in this
+    /// terminal before it steers (`specs/Intents.md` § Joining a shared
+    /// session to drive it). Without the flag the join is the user's own
+    /// command and does not ask. Not for people to type, so hidden.
+    #[arg(long = "intent-origin", value_name = "ORIGIN", hide = true, value_parser = parse_intent_origin)]
+    pub intent_origin: Option<ah_intents::OriginKind>,
+}
+
+/// Read `--intent-origin`: `os` or `surface`. `extension` is not accepted, as
+/// only the core states an Extension's origin.
+fn parse_intent_origin(value: &str) -> std::result::Result<ah_intents::OriginKind, String> {
+    ah_intents::OriginKind::from_arg(value)
+        .ok_or_else(|| format!("{value:?} is not an intent origin (os or surface)"))
 }
 
 /// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
@@ -1707,9 +1770,20 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
+        SessionCommands::Popup(args) => handle_session_popup(args).await,
+        SessionCommands::SwitchAccount(args) => handle_session_switch_account(args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
         SessionCommands::ViewerExited(args) => {
             crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
+        }
+        SessionCommands::Run(args) => {
+            let code = crate::session_run::handle_session_run(config, &args).await?;
+            if code != 0 {
+                // The command's own status is this command's (CLI/session.md
+                // § "ah session run").
+                std::process::exit(code);
+            }
+            Ok(())
         }
         SessionCommands::Attach(args) => {
             let session_id = args.session_id.clone();
@@ -1872,6 +1946,19 @@ pub async fn handle_session_command(
         // `Children --recursive` with the flag implied, one implementation.
         SessionCommands::Children(args) => handle_session_children(config, json, args, false).await,
         SessionCommands::Tree(args) => handle_session_children(config, json, args, true).await,
+        SessionCommands::Contract(args) => {
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let record =
+                target.rest_client().get_session_execution_contract(&args.session_id).await?;
+            if json {
+                write_stdout_line(serde_json::to_string_pretty(&record)?)?;
+            } else {
+                for line in session_contract_lines(&record) {
+                    write_stdout_line(line)?;
+                }
+            }
+            Ok(())
+        }
         SessionCommands::Summarize(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -2084,6 +2171,10 @@ fn session_id_slots(
         | SessionCommands::ResumeAhr(_)
         // A label, not a session id.
         | SessionCommands::Responsibility(_)
+        // The popup and the switch name the exact session id the app holds: the
+        // daemon's viewer registry matches it, so nothing is resolved here.
+        | SessionCommands::Popup(_)
+        | SessionCommands::SwitchAccount(_)
         // `cost` resolves a bare session id to a local recording itself
         // (`session_cost::resolve_recording`), so it needs no server.
         | SessionCommands::Cost(_) => {}
@@ -2156,6 +2247,8 @@ fn session_id_slots(
                 slots.push((a.rest.clone(), LocalFirst, session_id));
             }
         }
+        // Resolved as the attach resolves: a session on this machine first.
+        SessionCommands::Run(a) => slots.push((a.rest.clone(), LocalFirst, &mut a.session_id)),
         SessionCommands::Snapshots(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Snapshot(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Moment(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -2165,6 +2258,7 @@ fn session_id_slots(
         SessionCommands::Children(a) | SessionCommands::Tree(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }
+        SessionCommands::Contract(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Summarize(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Recording(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Plan(a) | SessionCommands::Loop(a) => {
@@ -2645,6 +2739,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 None,
                 args.read_only,
                 None,
+                // `ah session attach <link>` is the user's own command.
+                ah_intents::OriginKind::Surface,
             )
             .await;
         }
@@ -3037,6 +3133,7 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
                 mode_hint,
                 args.read_only,
                 args.as_user.clone(),
+                args.intent_origin.unwrap_or(ah_intents::OriginKind::Surface),
             )
             .await
         }
@@ -3073,6 +3170,9 @@ pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
         predict: crate::show_execution::PredictionMode::Auto,
         predict_threshold_ms: 15,
         as_user: None,
+        // `ah open` delivers with origin `os` (`specs/Intents.md` § Origins, D1):
+        // an agent or a script can run it as easily as the user can.
+        intent_origin: Some(ah_intents::OriginKind::Os),
     };
     handle_session_join(config, args).await
 }
@@ -3109,6 +3209,7 @@ async fn join_remote_share(
     mode_hint: Option<ah_rest_api_contract::sharing::ShareMode>,
     read_only: bool,
     as_user: Option<String>,
+    intent_origin: ah_intents::OriginKind,
 ) -> Result<()> {
     use ah_core::session_event_from_contract;
     use ah_rest_api_contract::sharing::{GranteeIdentity, ShareMode};
@@ -3156,6 +3257,48 @@ async fn join_remote_share(
     let mut effective = descriptor.clone();
     if read_only {
         effective.mode = ShareMode::View;
+    }
+
+    // A `drive` join from a link asks first (`specs/Intents.md` § Joining a
+    // shared session to drive it, D4): before the roster registration and
+    // before the composer is enabled. The resolved grant decides, never the
+    // link's `scope=` hint or `--mode`.
+    let resolved_grant = match effective.mode {
+        ShareMode::View => ah_intents::JoinGrant::View,
+        ShareMode::Suggest => ah_intents::JoinGrant::Suggest,
+        ShareMode::Drive => ah_intents::JoinGrant::Drive,
+    };
+    if ah_intents::drive_join_asks(intent_origin, resolved_grant) {
+        let prompt = crate::drive_join_confirm::DriveJoinPrompt {
+            session_id: session_id.clone(),
+            description: descriptor.description.clone(),
+            server: base_url.clone(),
+        };
+        let choice = crate::drive_join_confirm::ask_on_terminal(&prompt)
+            .context("asking before joining the shared session to drive it")?;
+        tracing::info!(
+            session_id = %session_id,
+            origin = %intent_origin,
+            choice = ?choice,
+            "intent form=open-page target=shared: drive join confirmation answered"
+        );
+        use crate::drive_join_confirm::DriveJoinChoice;
+        match choice {
+            DriveJoinChoice::Drive => {}
+            DriveJoinChoice::ReadOnly => effective.mode = ShareMode::View,
+            DriveJoinChoice::Cancelled => {
+                bail!("not joined: you cancelled joining session {session_id} to drive it")
+            }
+            DriveJoinChoice::TimedOut => bail!(
+                "not joined: the confirmation to drive session {session_id} was not answered \
+                 within 60 seconds"
+            ),
+            DriveJoinChoice::NoTerminal => bail!(
+                "not joined: session {session_id} is shared with steering rights, and a link \
+                 must be confirmed in a terminal first; open it in a terminal, or join with \
+                 --read-only"
+            ),
+        }
     }
     let interactive = effective.mode >= ShareMode::Suggest;
     tracing::info!(
@@ -3472,6 +3615,37 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     Box::pin(handle_session_view_usual(config, args)).await
 }
 
+/// Registers this viewer for `session_id` with the daemon and forwards each
+/// intent the daemon delivers into the viewer's update channel. The returned
+/// lease keeps the registration alive; dropping it ends the registration.
+async fn register_session_viewer(
+    session_id: &str,
+    updates: crossbeam_channel::Sender<ah_tui::follower_updates::FollowerUpdate>,
+) -> Option<crate::dashboard_lease::ViewerLease> {
+    let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+    let lease = match crate::dashboard_lease::register_viewer(&control_sock, session_id).await {
+        Ok(lease) => lease,
+        Err(reason) => {
+            tracing::debug!(%reason, "session viewer not registered; no intents reach this view");
+            return None;
+        }
+    };
+    if let Some(mut intents) = lease.take_intents() {
+        tokio::spawn(async move {
+            while let Some(intent) = intents.recv().await {
+                let update = ah_tui::follower_updates::FollowerUpdate::Intent(intent);
+                if updates.send(update).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Err(reason) = lease.report_focus().await {
+        tracing::debug!(%reason, "session viewer focus not reported");
+    }
+    Some(lease)
+}
+
 /// `ah session view` over a session socket, the daemon tunnel, or the REST
 /// target's terminal WebSocket (the pre-M3 path, unchanged).
 async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Result<()> {
@@ -3552,6 +3726,10 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // Self-Hosted-Fleet M5: the terminal WebSocket presents the same credential
     // (stored session or catalog API key) as the REST target.
     let terminal_client = Some(target.rest_client().clone());
+    // M9e: this viewer registers with the daemon for its session, so the intents
+    // decided for it reach this view. The lease lives as long as the view; with
+    // no daemon running, no intent reaches it and the view runs as before.
+    let _viewer_lease = register_session_viewer(&args.session_id, updates_tx.clone()).await;
     let follower_updates_tx = updates_tx;
     // The follower reports whether it reached the session BEFORE the viewer
     // starts. Otherwise a failure was only a log line and the viewer opened
@@ -6151,7 +6329,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm) -> String {
     format!(
-        "{}\t{}{}{}{}{}{}",
+        "{}\t{}{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         // Beside the status, never in place of it (`specs/Live-Upgrades.md`
@@ -6173,8 +6351,25 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
         format_upgrade_column(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
+        format_unregistered(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
         format_session_identity_columns(session, form),
     )
+}
+
+/// `unregistered (<servers>)` for a running session whose host's daemon has
+/// not had its registration accepted by those servers yet
+/// (`SessionActivity::unregistered_with`, `specs/Auto-Daemonization.md`
+/// AD-AREQ2): the session runs, but those servers answer `404` for it, so it
+/// has no WebUI page and no notice reaches it through them. `None` otherwise.
+fn format_unregistered(session: &Session) -> Option<String> {
+    let servers = &session.activity.unregistered_with;
+    (!servers.is_empty()).then(|| {
+        let names: Vec<String> =
+            servers.iter().map(|server| crate::session_report::inert_text(server)).collect();
+        format!("unregistered ({})", names.join(", "))
+    })
 }
 
 /// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
@@ -6433,6 +6628,12 @@ fn format_session_detail_with(session: &Session, responsibilities: &[String]) ->
         ));
     }
     out.push_str(&format!("Status:    {}\n", session.status));
+    if let Some(phrase) = format_unregistered(session) {
+        out.push_str(&format!(
+            "Upstream:  {phrase}: the daemon keeps registering it; until then those servers \
+             do not know the session\n"
+        ));
+    }
     // The daemon restarted and the session's recorder has not reconnected yet
     // (`specs/Live-Upgrades.md` § Display, OD-5).
     if session.activity.reconnecting {
@@ -7345,12 +7546,14 @@ pub(crate) mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -7909,6 +8112,32 @@ pub(crate) mod tests {
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
         assert_eq!(ids, ["pending"]);
+    }
+
+    /// A running session that a server has not accepted yet reads
+    /// `unregistered (<servers>)` after the status columns, and `ah session
+    /// show` says so on its own line; a registered one says nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_a_server_does_not_know_yet_is_listed_and_shown_as_unregistered() {
+        let mut pending = sample_session();
+        pending.status = SessionStatus::Running;
+        pending.activity.unregistered_with =
+            vec!["macbook-2012".to_string(), "staging".to_string()];
+        let row = format_session_list_row(&pending, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[1], "running", "{row}");
+        assert_eq!(columns[2], "unregistered (macbook-2012, staging)", "{row}");
+        let shown = format_session_detail(&pending);
+        assert!(
+            shown.contains("Upstream:  unregistered (macbook-2012, staging)"),
+            "{shown}"
+        );
+
+        let mut known = pending.clone();
+        known.activity.unregistered_with.clear();
+        assert!(!format_session_list_row(&known, &[], HandleForm::Short).contains("unregistered"));
+        assert!(!format_session_detail(&known).contains("Upstream:"));
     }
 
     /// A running session whose runner is on an older build reads `runner
@@ -9165,6 +9394,7 @@ mod approve_budget_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9525,6 +9755,183 @@ mod approve_budget_tests {
         let _ = serving.await;
         Ok(())
     }
+
+    /// Round G1 (the operator's answer M5-1 (b) of 2026-11-24):
+    /// `--top-up org=$20` is the new ceiling of each of the organization's
+    /// windows that would trip again. The day ($10.00) tripped at $10.04 and
+    /// the week ($9.00) and the month ($8.00) would trip again. Vacuity guard:
+    /// the approval without `--top-up` is refused naming the `org` gap.
+    /// Negative control: `org=$9.50` is above the month's ceiling but not the
+    /// week's spend, and is refused naming the week; nothing is written. Then
+    /// `org=$20` writes +$11.00 on the week and +$12.00 on the month and
+    /// resumes the session. Same harness and seams as the test above, in a
+    /// solo workspace (no `[org]`) whose operator presents the server's API
+    /// key.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ah_session_resume_absolute_top_up_sets_each_window() -> anyhow::Result<()> {
+        crate::on_ah_main_stack(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(absolute_top_up_sets_each_window()))
+        })
+    }
+
+    async fn absolute_top_up_sets_each_window() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db_path = temp.path().join("rest.sqlite");
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse()?,
+            database_path: db_path.to_string_lossy().to_string(),
+            recordings_dir: Some(temp.path().join("recordings")),
+            api_key: Some(OWNER_KEY.to_string()),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await?;
+        let (state, _abort_handles) = deps.into_state_with_abort_handles();
+        let store = Arc::clone(&state.session_store);
+        let server = ah_rest_server::Server::with_state(config, state).await?;
+        let bound = server.bind().await?;
+        let base_url = format!("http://{}", bound.local_addr());
+        let serving = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+
+        let db =
+            ah_local_db::Database::open_sqlite_path(&db_path, &ah_local_db::PoolConfig::default())
+                .await?;
+        let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        ah_local_db::ConfigFragmentsStore::for_database(&db)
+            .upsert_fragment(
+                &org_id,
+                &ah_local_db::NewConfigFragment {
+                    scope: ah_local_db::FragmentScope::Org,
+                    scope_key: String::new(),
+                    fragment_name: "g1-org-windows".to_string(),
+                    document: serde_json::json!({ "spend": {
+                        "daily_usd": 10, "weekly_usd": 9, "monthly_usd": 8
+                    } }),
+                    enforced: Vec::new(),
+                    updated_by: None,
+                },
+            )
+            .await?;
+
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace)?;
+        let owner = ah_rest_client::RestClient::from_url(
+            &base_url,
+            ah_rest_client::AuthConfig::with_api_key(OWNER_KEY),
+        )?;
+        let created: CreateTaskResponse = owner.create_task(&task_request(&workspace)).await?;
+        let session_id = created
+            .session_ids
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("the task has a session: {created:?}"))?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        ah_local_db::SpendLedgerStore::new(db.pool())
+            .record_turn(&ah_local_db::SpendTurn {
+                scopes: ah_local_db::SpendTurnScopes {
+                    org_id: org_id.clone(),
+                    team_id: None,
+                    campaign_id: Some(created.task_id.clone()),
+                    session_id: session_id.clone(),
+                    role: "implementation".to_string(),
+                },
+                request_id: "turn-1".to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4-5".to_string(),
+                credential_account: None,
+                usage: ah_domain_types::spend::SpendTurnUsage {
+                    uncached_input: 1_000,
+                    output: 1_000,
+                    ..Default::default()
+                },
+                cost_microdollars: Some(SPENT),
+                recorded_at_ms: now_ms,
+            })
+            .await?;
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::BudgetCircuitBreakerTripped(
+                    SessionBudgetCircuitBreakerTrippedEvent::new(
+                        "org",
+                        "daily",
+                        "usd",
+                        CAP,
+                        SPENT,
+                        100,
+                        u64::try_from(now_ms)?,
+                    ),
+                ),
+            )
+            .await?;
+        wait_for(&store, &session_id, SessionStatus::PausedByBudget).await;
+
+        let resume = |top_up: Option<&'static str>| {
+            let mut argv = vec![
+                session_id.clone(),
+                "--approve-budget".to_string(),
+                "+$5".to_string(),
+                "--api-key".to_string(),
+                OWNER_KEY.to_string(),
+            ];
+            if let Some(top_up) = top_up {
+                argv.extend(["--top-up".to_string(), top_up.to_string()]);
+            }
+            let base_url = base_url.clone();
+            async move {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                ah_session_resume(&base_url, &argv).await
+            }
+        };
+        let refused = format!(
+            "{:#}",
+            resume(None).await.expect_err("the week and the month trip again")
+        );
+        assert!(refused.contains("--top-up org=+$2.05"), "{refused}");
+        let refused = format!(
+            "{:#}",
+            resume(Some("org=$9.50")).await.expect_err("not above the week's spend")
+        );
+        for says in ["422", "spend_top_up_invalid", "org weekly", "already spent"] {
+            assert!(refused.contains(says), "{says:?} in {refused}");
+        }
+        assert!(audit_rows(&db).await.is_empty(), "a refusal writes nothing");
+        assert_eq!(
+            status(&store, &session_id).await,
+            SessionStatus::PausedByBudget
+        );
+
+        resume(Some("org=$20")).await?;
+        let mut rows: Vec<(String, Option<i64>)> = audit_rows(&db)
+            .await
+            .into_iter()
+            .map(|(_, _, delta, _, _, window, _, _)| (window, delta))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("daily".to_string(), Some(5_000_000)),
+                ("monthly".to_string(), Some(12_000_000)),
+                ("weekly".to_string(), Some(11_000_000)),
+            ],
+            "each window's new ceiling is $20.00, recorded as its own difference"
+        );
+        wait_for(&store, &session_id, SessionStatus::Running).await;
+
+        serving.abort();
+        let _ = serving.await;
+        Ok(())
+    }
 }
 
 /// The attach viewer's version popup reads its agent row from the session
@@ -9609,6 +10016,7 @@ mod attach_version_sources_tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }
@@ -9776,4 +10184,71 @@ mod attach_version_sources_tests {
         let _ = serving.await;
         Ok(())
     }
+}
+
+/// The popups a viewer can be asked to open (`specs/Intents.md` § "Open a
+/// session popup"), as the command line names them.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum SessionPopupKind {
+    Cost,
+    Context,
+    Account,
+    Version,
+}
+
+impl From<SessionPopupKind> for ah_core::dashboard_wire::ViewerPopup {
+    fn from(kind: SessionPopupKind) -> Self {
+        match kind {
+            SessionPopupKind::Cost => Self::Cost,
+            SessionPopupKind::Context => Self::Context,
+            SessionPopupKind::Account => Self::Account,
+            SessionPopupKind::Version => Self::Version,
+        }
+    }
+}
+
+/// `ah session popup <SESSION> <POPUP>`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct SessionPopupArgs {
+    /// The session whose viewers receive the popup.
+    pub session_id: String,
+    /// The popup to open.
+    #[arg(value_enum)]
+    pub popup: SessionPopupKind,
+}
+
+/// `ah session switch-account <SESSION> [--to <ACCOUNT>]`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct SessionSwitchAccountArgs {
+    /// The session whose viewers receive the confirmation.
+    pub session_id: String,
+    /// The account to preselect in the picker, as the hub names it.
+    #[arg(long, value_name = "ACCOUNT")]
+    pub to: Option<String>,
+}
+
+/// Sends one intent to the viewers of a session through the daemon and prints
+/// the daemon's answer as one JSON line. A daemon that is not running answers
+/// `no-viewer`, which is the caller's cue to open the task page.
+async fn deliver_session_intent(
+    session_id: &str,
+    intent: ah_core::dashboard_wire::ViewerIntent,
+) -> Result<()> {
+    let control_sock = ah_server::paths::control_socket_path_from_env_or_default();
+    let outcome = crate::dashboard_lease::deliver_to_viewers(&control_sock, session_id, intent)
+        .await
+        .map_err(|reason| anyhow::anyhow!(reason))?;
+    print_json(&outcome)
+}
+
+async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {
+    let intent = ah_core::dashboard_wire::ViewerIntent::Popup {
+        popup: args.popup.into(),
+    };
+    deliver_session_intent(&args.session_id, intent).await
+}
+
+async fn handle_session_switch_account(args: SessionSwitchAccountArgs) -> Result<()> {
+    let intent = ah_core::dashboard_wire::ViewerIntent::SwitchAccount { to: args.to };
+    deliver_session_intent(&args.session_id, intent).await
 }

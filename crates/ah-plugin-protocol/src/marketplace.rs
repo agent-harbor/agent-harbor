@@ -1,13 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! X6 — Extras marketplace packaging: the extra bundle (`ah-extra.json`) and
-//! per-plugin manifest (`ah-plugin.json`), with **install-time version-
-//! compatibility checks** and **capability-grant** flow.
+//! X6 — the per-plugin manifest (`ah-plugin.json`), with **install-time
+//! version-compatibility checks** and **capability-grant** flow.
 //!
-//! Installing an extra installs each part into the right place; this module owns
-//! the plugin part of that flow (the agent-skill/asset parts are enumerated but
-//! delegated to `ah-agents`). Two things gate an install:
+//! A plugin ships in an Extension (`extension.toml`'s `[[ui_plugins]]`), which
+//! is installed through the one Extension install path; this module owns the
+//! plugin part of that flow. Two things gate an install:
 //!
 //! 1. **Version compatibility.** A plugin declares the protocol version it was
 //!    built against and the service interfaces it `provides`/`consumes`. The host
@@ -103,43 +102,6 @@ pub enum InstallError {
     InvalidOptions(#[from] OptionDeclError),
 }
 
-/// The parsed extra bundle (`ah-extra.json`): a marketplace entry that may bundle
-/// plugins, agent skills/plugin files, and assets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtraBundle {
-    pub id: String,
-    pub version: String,
-    /// Relative dirs of the plugins this extra bundles.
-    pub plugins: Vec<String>,
-    /// Agent skill/plugin-file parts installed into the agent adapter layer.
-    pub agent_skills: Vec<String>,
-    /// Supporting asset parts (icons, docs, default config).
-    pub assets: Vec<String>,
-}
-
-impl ExtraBundle {
-    /// Parse an `ah-extra.json` value. Missing `parts` sections default to empty.
-    pub fn parse(extra: &Value) -> Option<Self> {
-        let id = extra.get("id")?.as_str()?.to_string();
-        let version = extra.get("version").and_then(Value::as_str).unwrap_or("0.0.0").to_string();
-        let parts = extra.get("parts");
-        let list = |key: &str| -> Vec<String> {
-            parts
-                .and_then(|p| p.get(key))
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
-                .unwrap_or_default()
-        };
-        Some(Self {
-            id,
-            version,
-            plugins: list("plugins"),
-            agent_skills: list("agentSkills"),
-            assets: list("assets"),
-        })
-    }
-}
-
 /// An install plan produced by the compatibility check: it carries the grants the
 /// plugin will hold once approved, and the human-readable list of capabilities
 /// surfaced for the grant decision.
@@ -199,6 +161,15 @@ pub fn requested_capabilities(caps: &Value) -> Vec<String> {
     }
     if obj.get("poll").and_then(Value::as_bool).unwrap_or(false) {
         out.push("poll".to_string());
+    }
+    // Protocol 1.3: read-only visibility of the tenant's sessions, prompted
+    // for on its own (never folded into `data.read`).
+    if obj
+        .get("sessions")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v == "read"))
+    {
+        out.push("sessions.read".to_string());
     }
     out
 }
@@ -370,18 +341,5 @@ mod tests {
         });
         assert!(matches!(r, Err(InstallError::CapabilityDenied { .. })));
         assert!(!broker.is_enabled(&TenantId::new("t1"), "github"));
-    }
-
-    #[test]
-    fn extra_bundle_parses_parts() {
-        let extra = json!({
-            "id": "repo-stats",
-            "version": "0.3.0",
-            "parts": { "plugins": ["."], "agentSkills": ["skills/query"], "assets": ["icon.png"] }
-        });
-        let b = ExtraBundle::parse(&extra).unwrap();
-        assert_eq!(b.plugins, vec!["."]);
-        assert_eq!(b.agent_skills, vec!["skills/query"]);
-        assert_eq!(b.assets, vec!["icon.png"]);
     }
 }

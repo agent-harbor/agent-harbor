@@ -1,7 +1,7 @@
 ---
 title: Voice Activation
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-24
 ---
 
 # Voice Activation
@@ -49,7 +49,7 @@ for.
 
 | Mode                | Starts                                                        | Ends                                                                                                                                                        | Indicator                                                                         |
 | ------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **Click-to-talk**   | a press of the surface's microphone control                   | a second press, or a spoken end phrase ("done")                                                                                                             | the control shows recording until the end                                         |
+| **Click-to-talk**   | a press of the surface's microphone control                   | a second press, or a spoken closing phrase ([Voice Read-Back → Closing phrases](Voice-Read-Back.md#closing-phrases))                                        | the control shows recording until the end                                         |
 | **Hold-to-talk**    | holding the control or the shortcut                           | its release                                                                                                                                                 | recording while held                                                              |
 | **Open microphone** | answering a call (calls only)                                 | the call's end; each turn ends by the call's VAD policy ([Voice Channel → Persistent Voice Call Contract](Voice-Channel.md#persistent-voice-call-contract)) | the call's recording state, always visible                                        |
 | **Always-on**       | the wake phrase ([Always-On Listening](#always-on-listening)) | the end of the utterance after it                                                                                                                           | the always-on indicator while listening; recording while an utterance is captured |
@@ -246,8 +246,13 @@ recordings).
    the name starts. Only an utterance the spotter accepts is transcribed; the
    resident budget is in
    [Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword).
-2. **Onset rule.** A spotter hit MUST count only when the name starts within
-   0.5 s of the VAD speech onset of its segment. On the synthetic set this
+2. **Onset rule.** For a Manager name and every other `leader` trigger, a
+   spotter hit MUST count only when the name starts within 0.5 s of the VAD
+   speech onset of its segment. A voice app's `phrase` trigger has no onset
+   rule; its verifier decides instead
+   ([Voice Apps → The verifier](Voice-Apps.md#the-verifier); amended
+   2026-11-27, approved by Zahary Karadjov, voice-apps question 2, D1;
+   relayed by voice-mgr). On the synthetic set this
    removed every mid-sentence hit ("the harbor", "Honestly, harbor seals":
    24/32 to 0/32) and kept every name-first utterance (the gap was 0.32 s at
    most).
@@ -511,9 +516,13 @@ On the developer's recordings it separated the speaker from every synthetic
 impostor (lowest score for the speaker 0.43, highest for an impostor 0.18).
 
 Enrollment is optional. Without it, always-on mode acts on any voice that says
-the name. Verifying that the speaker is the one enrolled user is not the
-"speaker identification" that [Voice Channel → Non-Goals](Voice-Channel.md#non-goals) excludes: only one user is
-ever enrolled and nobody is told apart from anyone else (MN-Q12).
+the name. Enrollment may hold several profiles: the user's own, and the members of the
+user's household whom the user enrolls
+([Voice Apps → Speaker Gating](Voice-Apps.md#speaker-gating)). Stage 4 for a
+Manager wake verifies the user's own profile, as before. Telling household
+members apart is used only to gate voice apps, never to authenticate (MN-Q12,
+amended 2026-11-27, approved by Zahary Karadjov, voice-apps question 2, D5;
+relayed by voice-mgr).
 
 - **Threshold.** The threshold is calibrated from the user's own takes (the
   say-it check's takes and the enrollment passages), not fixed (MN-Q6): the

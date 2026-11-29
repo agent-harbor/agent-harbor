@@ -81,7 +81,7 @@ pub enum KeeperMessage {
     },
     /// The command left the agent: the keeper left the agent's session and
     /// process group and closed every copy of the agent's descriptors, and
-    /// the relay was told to return the block with exit 130.
+    /// the relay was told to return the block with exit 119.
     Committed {
         /// Whether the relay confirmed it wrote the block and is exiting.
         relay_released: bool,

@@ -10,8 +10,12 @@ import { fileURLToPath } from 'node:url';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(scriptDir, '..');
 
-const iconsDir = path.resolve(projectRoot, 'src/assets/icons');
-const outputPath = path.resolve(projectRoot, 'src/components/common/Icon/iconManifest.ts');
+// The icons and their manifest live in webui-shared, whose Icon renders them.
+const iconsDir = path.resolve(projectRoot, '../shared/src/assets/icons');
+const outputPath = path.resolve(
+  projectRoot,
+  '../shared/src/components/common/Icon/iconManifest.ts',
+);
 
 async function readIconNames(directory: string): Promise<string[]> {
   const entries = await fs.readdir(directory, { withFileTypes: true });

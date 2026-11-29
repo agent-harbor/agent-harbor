@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from 'electron';
+import { type OsAttention, startOsAttention } from './attention';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -37,6 +38,15 @@ import {
 import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
 import { execFile } from 'node:child_process';
 import { deliverToDashboard, deliveryNotice, type AhRunner } from './tui-delivery';
+import { decideIntent, parseIntent } from './intent-resolver';
+import {
+  deliverSessionIntent,
+  isSessionIntent,
+  readSessionPopupPolicy,
+  taskPageRoute,
+  type SessionIntent,
+} from './session-intent';
+import { OsConfirmationGate, askOsConfirmation, type DialogAnswer } from './session-intent-confirm';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
@@ -56,12 +66,23 @@ import {
 // import { checkAndPromptForCliSymlink } from './cli-symlink';
 // import { checkAndActivateFskitExtension } from './fskit-extension';
 // import { checkAndPromptForDaemonInstall } from './daemon-installer';
-// import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { readSourceRevision } from './app-version';
 import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
+import { readWebuiMotion } from './ui-motion';
 import { routeWindowOpensToBrowser } from './external-links';
 import { showWhenFirstReady } from './window-show';
+import {
+  DEFAULT_TITLE_BAR_COLORS,
+  overlayTakesColors,
+  parseTitleBarColors,
+  resolveWindowFrame,
+  TITLE_BAR_COLORS_CHANNEL,
+  windowChromeOptions,
+  type TitleBarColors,
+  type WindowFrame,
+} from './window-controls';
 import { InboxNotifier, inboxItemRoute, inboxNotification } from './inbox-notifications';
 import {
   EDITORS,
@@ -356,6 +377,9 @@ const APP_NAME = 'Agent Harbor';
 const WINDOW_WIDTH = 1200;
 const WINDOW_HEIGHT = 800;
 
+/** The channel telling the WebUI the window entered or left full screen (no window controls there). */
+const WINDOW_FULL_SCREEN_CHANNEL = 'window:full-screen';
+
 /** Log tags for the `level` of a WebContents `console-message` event. */
 const CONSOLE_MESSAGE_TAGS: Readonly<Record<string, string>> = {
   debug: '[verbose]',
@@ -394,6 +418,15 @@ function restoreWindowState(): WindowState | null {
   if (!store) return null; // Skip in automation mode
   return store.get('windowState') as WindowState | null;
 }
+
+/** The main window's frame, decided when it is created (window-controls.ts). */
+let windowFrame: WindowFrame = 'overlay';
+
+/**
+ * The overlay's colours: the WebUI's theme bar colours once it reports them
+ * (kept across a re-created window), the loading page's before.
+ */
+let titleBarColors: TitleBarColors = DEFAULT_TITLE_BAR_COLORS;
 
 /**
  * The daemon credential the window was last authorized with; the account
@@ -490,6 +523,11 @@ function authorizeMainWindowForDaemon(): Promise<void> {
 function createMainWindow(): void {
   // Restore previous window state
   const windowState = restoreWindowState();
+  windowFrame = resolveWindowFrame(
+    process.platform,
+    isAutomationMode ? 'auto' : getGuiConfig().windowFrame,
+    process.env,
+  );
 
   // Create the browser window
   mainWindow = new BrowserWindow({
@@ -498,7 +536,12 @@ function createMainWindow(): void {
     x: windowState?.x,
     y: windowState?.y,
     title: APP_NAME,
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    // No title bar on any OS: the WebUI draws the whole window and the OS
+    // window controls are drawn over its top bar (the Window Controls
+    // Overlay; the WebUI reserves their room from its geometry), unless the
+    // `gui.windowFrame` setting or a Linux tiling WM keeps the native frame
+    // (window-controls.ts, Agent-Harbor-GUI.md § Window Management).
+    ...windowChromeOptions(process.platform, windowFrame, titleBarColors),
     // The WebUI's page colour, so no frame is ever painted in another
     // colour between the loading page and the WebUI (DAPP-AREQ2).
     backgroundColor: LOADING_PAGE_BACKGROUND,
@@ -680,6 +723,20 @@ function createMainWindow(): void {
     }
   });
 
+  // In full screen every OS hides the window controls, so the WebUI drops its
+  // window-controls safe area (src/lib/window-controls.ts in the WebUI). The
+  // overlay's own geometry follows too, but late on Linux (Electron 41).
+  if (windowFrame === 'overlay') {
+    const sendFullScreen = () => {
+      if (mainWindow) {
+        mainWindow.webContents.send(WINDOW_FULL_SCREEN_CHANNEL, mainWindow.isFullScreen());
+      }
+    };
+    mainWindow.on('enter-full-screen', sendFullScreen);
+    mainWindow.on('leave-full-screen', sendFullScreen);
+    mainWindow.webContents.on('did-finish-load', sendFullScreen);
+  }
+
   mainWindow.on('maximize', () => {
     if (mainWindow) {
       saveWindowState(mainWindow);
@@ -806,6 +863,14 @@ function openFeedbackInApp(link: string): void {
 function handleDeepLink(url: string): void {
   console.log(`[main] Handling deep link: ${url}`);
 
+  // A session popup or an account switch (M9e) is parsed by the intent
+  // resolver: the URL parser below does not know the session forms.
+  const parsedIntent = parseIntent(url);
+  if (parsedIntent.ok && isSessionIntent(parsedIntent.intent)) {
+    void handleSessionLink(parsedIntent.intent);
+    return;
+  }
+
   // A link that asks for the TUI goes to the user's primary dashboard when one
   // runs (AUL-AREQ2). The parser is first asked as if a dashboard were
   // available; `ah tui open` then finds out whether one is, and when none is
@@ -830,6 +895,71 @@ function handleDeepLink(url: string): void {
     return;
   }
   openLinkInApp(url, { noticeShown: false });
+}
+
+/** The confirmations from OS links: at most one open (`session-intent-confirm.ts`). */
+const osConfirmations = new OsConfirmationGate();
+
+/**
+ * Runs a session popup or an account switch from an OS link (M9e,
+ * `specs/Intents.md` § "Open a session popup"): decided by the link policy,
+ * confirmed when it asks, delivered to the session's live viewers, and when no
+ * viewer takes it, the task page opens with the popup.
+ */
+async function handleSessionLink(intent: SessionIntent): Promise<void> {
+  const policy = await readSessionPopupPolicy(runAh);
+  const decision = decideIntent(intent, 'os', false, { sessionPopup: policy });
+  if (decision.decision === 'refuse') {
+    console.log(`[main] Session link refused: ${decision.reason}`);
+    return;
+  }
+  if (decision.decision === 'ask') {
+    const outcome = await askOsConfirmation(osConfirmations, Date.now, signal =>
+      confirmSessionIntent(intent, signal),
+    );
+    if (outcome !== 'confirmed') {
+      console.log(`[main] Session link not run (${outcome})`);
+      return;
+    }
+  }
+  const delivery = await deliverSessionIntent(intent, runAh);
+  if (delivery.kind === 'delivered') {
+    console.log(`[main] Session link delivered to a live viewer of ${intent.session}`);
+    return;
+  }
+  console.log(
+    `[main] Session link not taken by a viewer (${delivery.kind}); opening the task page`,
+  );
+  navigateToRoute(taskPageRoute(intent));
+}
+
+/**
+ * The confirmation of a session intent from an OS link: a native dialog that
+ * names the action from the validated parts only, with Cancel as the default.
+ * Its answer is classified by the timing rules in `session-intent-confirm.ts`.
+ */
+async function confirmSessionIntent(
+  intent: SessionIntent,
+  signal: AbortSignal,
+): Promise<DialogAnswer> {
+  const action =
+    intent.form === 'account.switch'
+      ? `Switch the account of session ${intent.session}${intent.to === undefined ? '' : ` to ${intent.to}`}?`
+      : `Open the ${intent.popup} popup for session ${intent.session}?`;
+  const options = {
+    type: 'question' as const,
+    message: action,
+    detail:
+      'A link from a browser or another app asked for this. Nothing changes until you confirm.',
+    buttons: ['Cancel', 'Confirm'],
+    defaultId: 0,
+    cancelId: 0,
+    signal,
+  };
+  const result = mainWindow
+    ? await dialog.showMessageBox(mainWindow, options)
+    : await dialog.showMessageBox(options);
+  return result.response === 1 ? 'confirm' : 'cancel';
 }
 
 /** Runs the bundled `ah` with an argument vector, bounded to 10 s. */
@@ -972,8 +1102,52 @@ ipcMain.handle('get-app-version', () => {
   return app.getVersion();
 });
 
+// The About panel shows `<version> (<revision>)`, the value the Background
+// Process status and the Health window report (specs/Packaging.md § "Version
+// and revision stamp"): macOS renders `version` in parentheses after
+// `applicationVersion`.
+app.setAboutPanelOptions({
+  applicationVersion: app.getVersion(),
+  version: readSourceRevision(app.getAppPath()),
+});
+
 ipcMain.handle('get-platform', () => {
   return process.platform;
+});
+
+// The WebUI's `ui.motion` / `ui.motionSpeed` for the wizard and the Health page,
+// `file://` pages that cannot read the WebUI's store (Design-System.md § Motion).
+ipcMain.handle('ui:motion', () => readWebuiMotion(mainWindow));
+
+// Notification Routing A.10a: the OS lock state and idle time the WebUI's
+// attention report carries (main/attention.ts). powerMonitor is usable only
+// once the app is ready; the renderer reads it through one narrow bridge.
+let osAttention: { current(): OsAttention; stop(): void } | null = null;
+app.whenReady().then(() => {
+  osAttention = startOsAttention(powerMonitor, process.platform, state => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('attention:changed', state);
+    }
+  });
+});
+app.on('will-quit', () => osAttention?.stop());
+ipcMain.handle(
+  'attention:current',
+  () => osAttention?.current() ?? { locked: null, idleSecs: null },
+);
+
+// The WebUI's theme bar colours (window-controls.ts): the Windows and Linux
+// overlay is repainted with them, so the controls sit on the top bar's colour
+// in every theme. Only the main window's page is listened to.
+ipcMain.on(TITLE_BAR_COLORS_CHANNEL, (event, value: unknown) => {
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || event.sender !== window.webContents) return;
+  const colors = parseTitleBarColors(value);
+  if (!colors) return;
+  titleBarColors = colors;
+  if (windowFrame === 'overlay' && overlayTakesColors(process.platform)) {
+    window.setTitleBarOverlay(colors);
+  }
 });
 
 ipcMain.handle('test-native-addon', () => {

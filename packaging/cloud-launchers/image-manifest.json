@@ -97,10 +97,6 @@
       "provider": "aws"
     },
     {
-      "name": "deployment.yaml",
-      "provider": "gcp"
-    },
-    {
       "name": "azuredeploy.json",
       "provider": "azure"
     },
@@ -115,7 +111,7 @@
       "terraform/aws"
     ],
     "gcp": [
-      "gcp/deployment.yaml",
+      "terraform/gcp/tutorial.md",
       "terraform/gcp"
     ],
     "azure": [

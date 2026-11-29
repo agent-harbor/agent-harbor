@@ -37,7 +37,7 @@ import {
   validateTargetBranch,
   validateAttachmentPath,
   ITERATIVE_STRATEGIES,
-} from '../advanced-options-vm';
+} from '@agent-harbor/webui-shared/viewmodel/advanced-options-vm';
 
 // =============================================================================
 // Test Fixtures

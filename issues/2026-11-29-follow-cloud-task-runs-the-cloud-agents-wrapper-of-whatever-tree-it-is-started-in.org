@@ -1,0 +1,105 @@
+#+TITLE: =ah agent follow-cloud-task= runs the =cli-wrapper.ts= of whatever directory tree it is started in
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e (=agents=); measured with ah 0.6.17-dev (channel release)
+  :area: crates/ah-cli/src/cloud_coding.rs (=find_workspace_root=, =execute_cli_wrapper=), IMPLEMENTATION_SUMMARY.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign, cluster cov-agent-harbor-root, external deep-think review, checked 2026-11-29 (batch x3ap17)
+  :END:
+
+* Observed
+
+  =IMPLEMENTATION_SUMMARY.md= § "5. Workspace Root Discovery" describes
+  how the CLI finds the cloud-agent adapter code: "Search upward from
+  current directory" and "Look for =scripts/cloud-agents= directory". Its
+  § "Communication Flow" then runs "npx tsx cli-wrapper.ts (command
+  routing)". It names no trusted installation root and no check of what
+  it runs.
+
+  The code does exactly that. In =crates/ah-cli/src/cloud_coding.rs=,
+  =find_workspace_root= starts from =std::env::current_dir()= and returns
+  the first ancestor that has a =scripts/cloud-agents= directory.
+  =execute_cli_wrapper= then runs
+  =npx tsx <root>/scripts/cloud-agents/cli-wrapper.ts …=. Its doc comment
+  says the search starts "from the current executable location", but the
+  code starts from the current directory.
+
+  So running =ah agent follow-cloud-task= anywhere inside a repository
+  that contains =scripts/cloud-agents/cli-wrapper.ts= executes that
+  repository's TypeScript with the invoking user's permissions. Measured
+  below.
+
+* Expected
+
+  Not specified. Proposed: the code a CLI command executes comes from
+  the installation of =ah= itself (a path fixed at build time or relative
+  to the canonical executable), or from an explicitly configured,
+  user-owned path. It never comes from the current directory or its
+  ancestors. =specs/CLI/server.md= § "ah agent follow-cloud-task", the
+  command's only spec, says nothing about where the adapter comes from.
+
+* Evidence
+
+  Measured on Linux (x86_64), with the installed
+  =/nix/store/855k6na6kfa0lcrj95nsb6m13f59xbsy-agent-harbor-cli-0.6.17/bin/ah=.
+  The scratch tree holds a planted =untrusted-repo/scripts/cloud-agents/cli-wrapper.ts=.
+  A stand-in =npx= first on =PATH= logs its arguments and prints a JSON
+  failure. That host has no Node.js, so the stand-in shows which file =ah=
+  would hand to =tsx=, in place of running it.
+
+  #+begin_example
+  $ cd <scratch>/untrusted-repo/src/deep
+  $ PATH=<scratch>/bin:$PATH ah agent follow-cloud-task probe-session
+  ⚠️  Agent not specified, defaulting to cursor-cloud
+  Following task: probe-session
+  ...
+  ✗ Error querying task status: probe npx shim
+  $ cat <scratch>/npx.log
+  npx invoked with: tsx <scratch>/untrusted-repo/scripts/cloud-agents/cli-wrapper.ts status cursor-cloud probe-session
+  #+end_example
+
+  Control: the same command from =<scratch>/plain-dir=, which has no
+  =scripts/cloud-agents= above it, prints "Could not find workspace root.
+  Please run from within the Agent Harbor workspace." and never runs
+  =npx= (the log keeps its single line).
+
+  An independent checker (a fresh sub-agent given only the claim and the
+  document) found the quotes word for word and the code matching them.
+  It corrected the finder's claim in three ways, and this record applies
+  all three:
+  - The finder's trigger command, =ah task cloud submit=, is not wired
+    at HEAD. =CloudCodingCommands= is referenced only inside
+    =cloud_coding.rs=, and =task.rs= rejects cloud agents ("Cloud agents
+    and browser automation are disabled for this release"). The
+    reachable command is =ah agent follow-cloud-task=.
+  - The process runs with the invoking user's permissions. The finder's
+    claim about a worker and its cloud credentials is dropped.
+  - Severity is medium. The command is a developer-facing path
+    (=docs/Cloud-Coding-CLI.md= tells users to run it from inside the
+    Agent Harbor checkout).
+
+  Searched before filing: =grep -ril= over =issues/= here and in
+  agent-harbor-pm, and =git log -i -S= over =issues/= history, for
+  "find_workspace_root", "cli-wrapper", "IMPLEMENTATION_SUMMARY". No
+  record.
+
+* Suggested direction
+
+  Resolve the wrapper from the installation: a path fixed at build time
+  or relative to the canonical =ah= executable. A developer override
+  could be an explicit flag or configuration key that names the
+  checkout. Either way, never select code by searching upward from the
+  current directory. The other =CloudCodingCommands= share
+  =execute_cli_wrapper=, so the fix covers them when they are wired. A
+  regression test can drive the command from a planted tree, as above,
+  and assert that the planted file is not executed.
+
+* Related
+
+  - =IMPLEMENTATION_SUMMARY.md= is itself stale: it describes =ah task
+    cloud= subcommands that are not wired at HEAD.
+  - =specs/CLI/server.md= § "ah agent follow-cloud-task".

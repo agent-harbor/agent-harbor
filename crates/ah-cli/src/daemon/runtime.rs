@@ -47,9 +47,9 @@ use ah_rest_server::enrollment::svid::SvidIssuer;
 use anyhow::Context;
 use anyhow::{Result, bail};
 use chrono::Utc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
-use super::handover::{HandoverPhase, SuccessorHandover, duration_secs_from_env};
+use super::handover::{HandoverPhase, SuccessorHandover};
 use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
@@ -60,9 +60,8 @@ use super::serve::{
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
 use super::upgrade::{
-    DEFAULT_UPGRADE_DRAIN_TIMEOUT, UPGRADE_DRAIN_TIMEOUT_ENV, send_drain_signal,
-    should_fail_upgrade_before_drain, signal_readiness_if_requested,
-    test_prepare_delay_if_requested, validate_upgrade_before_drain, wait_for_predecessor_release,
+    commit_and_drain, should_fail_upgrade_before_drain, signal_readiness_if_requested,
+    test_prepare_delay_if_requested, validate_upgrade_before_drain,
 };
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
@@ -92,6 +91,12 @@ pub struct UnifiedServerConfig {
     /// When `true`, the REST listener is not bound and no
     /// `webui.pid` shim is written.
     pub no_rest: bool,
+    /// HTTPS for the REST listener from `<dir>/server-chain.crt` and
+    /// `<dir>/server.key` (`ah server start --rest-tls-dir`, M7).
+    pub rest_tls_dir: Option<PathBuf>,
+    /// Allow a non-loopback REST bind without TLS on a hub serving the
+    /// bootstrap-token redemption (`--rest-allow-plain-http`, M7).
+    pub rest_allow_plain_http: bool,
     /// Override path for the legacy `webui.pid` shim.
     pub webui_pid_file: Option<PathBuf>,
     /// Override path for the recordings directory.
@@ -101,6 +106,9 @@ pub struct UnifiedServerConfig {
     pub remote_server: Option<String>,
     /// Target tokens-per-second value forwarded to the M8 tray feed.
     pub target_tokens_per_sec: f64,
+    /// The `--manager-*` flags of the Manager's event-fork lifetime, which
+    /// outrank the configuration layers.
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
     /// Whether this process idles out, and the `--idle-timeout` override of
     /// `daemon.idle-timeout-secs` when one was given
     /// (Auto-Daemonization.md §_Activity and idle shutdown_).
@@ -195,10 +203,21 @@ pub struct UnifiedServerConfig {
     /// recorder slows it by an order of magnitude) and the listener must not
     /// give up on its own process. `None` when nothing in the process waits.
     pub pid_file_written: Option<tokio::sync::watch::Sender<bool>>,
+    /// Take in-place hand-over requests (`super::exec_in_place`,
+    /// `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"). Set for
+    /// the per-user daemon only (`ah server start --no-access-point-loop`
+    /// without a fleet listener), whose listening sockets are all ones the
+    /// exec passes.
+    pub exec_in_place: bool,
+    /// Where the REST server serves `GET /metrics` (`--metrics-listen`);
+    /// `None` serves no metrics (HHP-M1).
+    pub metrics_listen: Option<std::net::SocketAddr>,
 }
 
+/// Read through `server_secrets::var`: the daemon took its secrets out of its
+/// environment at start-up, and several of these names are secrets.
 pub(crate) fn nonempty_env(name: &str) -> Option<String> {
-    std::env::var(name)
+    ah_proc_contain::server_secrets::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
 }
@@ -439,6 +458,89 @@ fn manager_spawn_from_env(
         workdir,
         feed_state,
     })
+}
+
+/// The task-manager sockets a daemon serves (`specs/Auto-Daemonization.md`
+/// AD-AREQ10 and § Sockets and ports).
+///
+/// A daemon with its own `AH_HOME` (and no `AH_SOCKET_DIR`) configured with
+/// either of that home's task-manager sockets — the default
+/// `$AH_HOME/run/task-manager/task-manager.sock`, or the transition path
+/// `$AH_HOME/task-manager.sock` that an older recorder spawns it with and a
+/// hot-upgrade successor inherits from a predecessor's PID file — serves
+/// both. Every other daemon serves the one it is configured with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskManagerSockets {
+    /// The bind and registration order: the transition path first, so that
+    /// an in-place exec passes it first and an image that predates `run/`,
+    /// which takes the first task-manager socket by role alone, takes the
+    /// path it knows.
+    bind_order: Vec<PathBuf>,
+    /// `$AH_HOME/run/task-manager/task-manager.sock`, when served.
+    run: Option<PathBuf>,
+}
+
+impl TaskManagerSockets {
+    /// The sockets of a daemon configured with `configured` (absolute, or
+    /// `None` without recording), in this process's environment.
+    fn for_daemon(configured: Option<&Path>) -> Self {
+        let layout = ah_core::task_manager_wire::ah_home_task_manager_sockets().map(|layout| {
+            ah_core::task_manager_wire::AhHomeTaskManagerSockets {
+                run: absolutize(&layout.run),
+                legacy: absolutize(&layout.legacy),
+            }
+        });
+        Self::of(configured, layout.as_ref())
+    }
+
+    /// [`Self::for_daemon`] with the `AH_HOME` layout passed in.
+    pub(crate) fn of(
+        configured: Option<&Path>,
+        layout: Option<&ah_core::task_manager_wire::AhHomeTaskManagerSockets>,
+    ) -> Self {
+        let Some(configured) = configured else {
+            return Self {
+                bind_order: Vec::new(),
+                run: None,
+            };
+        };
+        match ah_core::task_manager_wire::daemon_task_manager_socket_paths(configured, layout)
+            .as_slice()
+        {
+            [run, legacy] => Self {
+                bind_order: vec![legacy.clone(), run.clone()],
+                run: Some(run.clone()),
+            },
+            paths => Self {
+                bind_order: paths.to_vec(),
+                run: None,
+            },
+        }
+    }
+
+    /// Every socket, in bind and registration order.
+    pub(crate) fn bind_order(&self) -> std::slice::Iter<'_, PathBuf> {
+        self.bind_order.iter()
+    }
+
+    /// The PID file's `task_manager_sock`: the transition path when both are
+    /// served (older readers read only that field), else the one socket.
+    pub(crate) fn advertised(&self) -> Option<&PathBuf> {
+        self.bind_order.first()
+    }
+
+    /// The PID file's `task_manager_run_sock`.
+    pub(crate) fn run(&self) -> Option<&PathBuf> {
+        self.run.as_ref()
+    }
+
+    /// Serve the transition path alone: the `run/` socket's directory was
+    /// refused (AD-AREQ10).
+    pub(crate) fn drop_run(&mut self) {
+        if let Some(run) = self.run.take() {
+            self.bind_order.retain(|path| *path != run);
+        }
+    }
 }
 
 /// Removal of a stale on-disk socket file before rebinding it.
@@ -777,8 +879,12 @@ fn reconcile_startup_image_artifacts(
         let image_gc_started_at = Utc::now();
         match crate::gc::ProductionImageGcBackend::with_default_backends_async(db, &tenant).await {
             Ok(backend) => {
-                match crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false)
-                    .await
+                // HHP-M1: timed as the `gc` job.
+                match ah_hub_metrics::time_job(
+                    ah_hub_metrics::Job::Gc,
+                    crate::gc::reconcile_image_artifacts(&starting_point_store, &backend, false),
+                )
+                .await
                 {
                     Ok(outcome) => {
                         let image_gc_finished_at = Utc::now();
@@ -1109,12 +1215,54 @@ async fn key_daemon_database() -> Result<()> {
         return Ok(());
     }
     let path = opened_daemon_database();
+    // Once per file per process: the fleet hub's access point keys before it
+    // opens the file for its fleet service, and the unified server it then
+    // runs reaches this again (`key_daemon_database_before_opening`).
+    let once = {
+        let mut keyed = KEYED_DATABASES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match keyed.iter().find(|(keyed, _)| *keyed == path) {
+            Some((_, once)) => std::sync::Arc::clone(once),
+            None => {
+                let once = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                keyed.push((path.clone(), std::sync::Arc::clone(&once)));
+                once
+            }
+        }
+    };
+    once.get_or_init(|| async {
+        key_daemon_database_at(path).await.map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .clone()
+    .map_err(anyhow::Error::msg)
+}
+
+/// The databases this process has keyed (or tried to), each with the
+/// outcome of its one keying ([`key_daemon_database`]).
+type KeyedDatabases = Vec<(
+    std::path::PathBuf,
+    std::sync::Arc<tokio::sync::OnceCell<Result<(), String>>>,
+)>;
+static KEYED_DATABASES: std::sync::Mutex<KeyedDatabases> = std::sync::Mutex::new(Vec::new());
+
+/// SDS3 item 11 (`specs/Encrypted-Chat-History-Database.md` § "Who loads the
+/// daemon key"): key `daemon.sqlite` before a caller outside the unified
+/// server opens it. The fleet hub's access point (`ah server start
+/// --fleet-listen --db-path`) opens the file for its fleet service before it
+/// runs the unified server; opened first, that pool would be "another
+/// process's" to the conversion, which would then never run. The unified
+/// server's own keying is the same call and does nothing a second time.
+pub(crate) async fn key_daemon_database_before_opening() -> Result<()> {
+    key_daemon_database().await
+}
+
+/// [`key_daemon_database`]'s one keying of `path`.
+async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
     }
-    let storage = crate::chat_history_cmd::configured_history_key_storage();
-    let loader = ah_local_db::history::migration::daemon_database_key_loader(storage, &path);
+    let loader = crate::chat_history_cmd::host_daemon_database_key_loader(&path);
     let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
         .await
         .context("the daemon key loader stopped unexpectedly")?;
@@ -1192,8 +1340,61 @@ pub(crate) fn install_foreign_database_helpers() {
     }
 }
 
+/// Run `setup` (a slow, non-fatal startup step) to completion here, or, when
+/// `defer`, in the background, returning at once with a value requests wait
+/// for (`ah_rest_server::deferred_capability`). The background step logs how
+/// long it took, as a startup step does.
+///
+/// A background step starts only once `database_ready` is: in the image
+/// started as the new build of an in-place hand-over, that is the commit
+/// point, after the migrations held back until then are applied, so the step
+/// never runs against the schema the previous build left (where a new
+/// migration it depends on would fail it, leaving its capability off until
+/// the next restart). When the start ends before the commit, the step never
+/// runs and its readers get `None`. Nothing before the commit may wait for a
+/// deferred value, or the start would never reach it.
+async fn ready_or_deferred<T>(
+    defer: bool,
+    database_ready: &ah_rest_server::deferred_capability::Deferred<()>,
+    what: &'static str,
+    setup: impl std::future::Future<Output = T> + Send + 'static,
+) -> ah_rest_server::deferred_capability::Deferred<T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    use ah_rest_server::deferred_capability::Deferred;
+    if !defer {
+        return Deferred::ready(setup.await);
+    }
+    let (deferred, init) = Deferred::pending();
+    let database_ready = database_ready.clone();
+    tokio::spawn(async move {
+        if database_ready.get().await.is_none() {
+            // The start ended before its commit: dropping `init` releases
+            // every reader with `None`.
+            return;
+        }
+        let started = Instant::now();
+        let value = setup.await;
+        info!(
+            step = what,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "deferred startup step finished (in the background, after the image answered)"
+        );
+        init.set(value);
+    });
+    deferred
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
-    Box::pin(run_unified_server_inner(config)).await
+    let result = Box::pin(run_unified_server_inner(config)).await;
+    // The new build of an in-place hand-over that cannot start runs the
+    // previous build in place instead (`super::exec_in_place`); it returns
+    // here only when that is not possible.
+    if let Err(error) = &result {
+        super::exec_in_place::fall_back_after_failed_start(error);
+    }
+    result
 }
 
 async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
@@ -1203,6 +1404,40 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // Installed as early, for the same reason: a request may arrive at any
+    // time once the coordinator sees the PID file. Never resolves for a
+    // daemon that does not take in-place hand-overs.
+    let mut exec_requests =
+        super::exec_in_place::ExecRequests::install(config.exec_in_place, &config.pid_file_path)?;
+    super::exec_in_place::log_startup();
+    // The new build of an in-place hand-over opens its databases without
+    // migrating them until it commits, right before it serves: until then a
+    // failure runs the previous build again, which must find its database as
+    // it left it (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over
+    // (macOS)", step 6, "The database"; DBISO-AREQ1). The startup steps run
+    // against the schema as the previous build left it (a step a new
+    // migration breaks fails, and the previous build runs); the REST server
+    // serves only after `database_ready`, as the accept loops start only
+    // after the commit.
+    let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
+    {
+        ah_local_db::connection::deferred_migrations::defer();
+        // `exec_handover` is `#[cfg(unix)]`-gated in `ah-server` (in-place
+        // hand-over is unix-only; `started_as_new_build()` above always
+        // returns `false` off unix, so this body never runs there, but it
+        // still has to type-check).
+        #[cfg(unix)]
+        if std::env::var_os(ah_server::exec_handover::TEST_EXTRA_MIGRATION_ENV).is_some() {
+            ah_local_db::connection::deferred_migrations::enable_test_extra_migration();
+        }
+        let (ready, init) = ah_rest_server::deferred_capability::Deferred::pending();
+        (ready, Some(init))
+    } else {
+        (
+            ah_rest_server::deferred_capability::Deferred::ready(()),
+            None,
+        )
+    };
     // SDS3: the goose and opencode session writers parse SQLite databases
     // Agent Harbor did not create. The daemon will hold the history key, which
     // must never share a process with such a parse (the SDS2 isolation rule),
@@ -1280,10 +1515,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest_host,
         rest_port_pref,
         no_rest,
+        rest_tls_dir,
+        rest_allow_plain_http,
         webui_pid_file,
         recordings_dir,
         remote_server,
         target_tokens_per_sec,
+        manager_forks,
         idle_shutdown,
         upgrade_from,
         svid_issuer,
@@ -1296,6 +1534,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         llm_proxy,
         fleet_server_leaf,
         pid_file_written,
+        exec_in_place: _,
+        metrics_listen,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1314,12 +1554,31 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // created on a server through this daemon). The upstream broker starts
     // after the REST server and is installed into this shared handle then.
     let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
+    // Badge milestone M6: where the periodic merge detector delivers the
+    // user's session-less merge observations: each server that holds one of
+    // the request's sessions (D6), the `--remote-server` uploader's under the
+    // user's `ah login` credential and each catalog server over its pooled
+    // connection. Installed below with the AHR uploader and the direct
+    // upstream; empty otherwise, and then the observations reach this
+    // daemon's own ledger only.
+    let badge_observation_delivery =
+        ah_rest_server::badge_periodic_merge::BadgeObservationDeliverySlot::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
     let control_sock_path = absolutize(&control_sock_path);
     let acp_sock_path = acp_sock_path.as_deref().map(absolutize);
     let task_manager_sock_path = task_manager_sock_path.as_deref().map(absolutize);
+    // Every task-manager socket this daemon serves, in the order it binds and
+    // registers them: for a daemon with its own `AH_HOME` configured with
+    // either of its sockets, both — the transition path
+    // `$AH_HOME/task-manager.sock` first, then `$AH_HOME/run/task-manager/task-manager.sock`
+    // (`specs/Auto-Daemonization.md` AD-AREQ10) — otherwise the one
+    // configured. Registered in this order, an in-place exec passes the
+    // transition path first, which is the one an image that predates `run/`
+    // takes ([`TaskManagerSockets`]).
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut task_manager_socks = TaskManagerSockets::for_daemon(task_manager_sock_path.as_deref());
 
     ah_server::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
@@ -1339,7 +1598,45 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         ah_server::paths::ensure_parent_dir(acp)
             .with_context(|| format!("creating parent dir for {}", acp.display()))?;
     }
-    if let Some(tm) = task_manager_sock_path.as_ref() {
+    // The `run/` socket's leaf directory, `$AH_HOME/run/task-manager/`, is
+    // created owner-only before anything binds in it, or refused when it
+    // exists and is not a `0700` directory this user owns (AD-AREQ10, AQ7
+    // (b)). Only when no `run/` listener was passed: an image an in-place
+    // exec started from a build with `run/` adopts that listener, and one
+    // started from an older build (which passes only the transition path),
+    // like an overlapping hand-over's successor, runs no other step that
+    // creates the directory, so it is made here too.
+    //
+    // A refused leaf does not fail the start (the manager's ruling of
+    // 2026-11-25): the daemon binds nothing there, serves the transition
+    // path alone, logs the path and the reason, and publishes the reason in
+    // its PID file (`task_manager_run_sock_problem`), which `ah daemon
+    // status` prints and the `daemon` health check reports. The same holds
+    // on a fresh start and in a hand-over.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut task_manager_run_sock_problem: Option<String> = None;
+    #[cfg(unix)]
+    if let Some(run) = task_manager_socks.run().cloned() {
+        if !super::exec_in_place::adopted(super::exec_in_place::ListenerRole::TaskManager, &run) {
+            if let Some(dir) = run.parent() {
+                if let Err(error) = ah_core::task_manager_wire::ensure_private_socket_dir(dir) {
+                    warn!(
+                        path = %dir.display(),
+                        %error,
+                        "not binding the task-manager socket in its run/ directory; serving \
+                         the transition path alone"
+                    );
+                    task_manager_run_sock_problem = Some(error.to_string());
+                    task_manager_socks.drop_run();
+                }
+            }
+        }
+    }
+    // Every other socket directory is created owner-only as before.
+    for tm in task_manager_socks.bind_order() {
+        if task_manager_socks.run() == Some(tm) {
+            continue;
+        }
         ah_server::paths::ensure_parent_dir(tm)
             .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
@@ -1370,9 +1667,22 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         scopeguard::ScopeGuard<SuccessorHandover, fn(SuccessorHandover)>,
     > = None;
 
+    // An image started by an in-place exec finds its own pid in the PID file
+    // (the exec kept the pid): the file is its own, and it stays in place
+    // until this image rewrites it, so no client ever finds it missing.
+    let own_pid_file_after_exec = super::exec_in_place::started_by_exec()
+        && read_pid_file_opt(&pid_file_path)?
+            .is_some_and(|existing| existing.pid == std::process::id());
+    // An image started by an in-place exec answers its inherited listeners
+    // first: the slow startup steps (the VM launchers' probes, the sandbox-job
+    // manager) run in the background, and a request that needs one waits for
+    // it (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)",
+    // "Answering first").
+    let defer_slow_startup = super::exec_in_place::started_by_exec();
     // Reject startup if a live daemon already owns the PID file unless this
     // process is explicitly a hot-upgrade successor for that PID file.
-    if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
+    if let Some(existing) = read_pid_file_opt(&pid_file_path)?.filter(|_| !own_pid_file_after_exec)
+    {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
                 // Phase 1 — prepare (specs/Daemon-Hot-Upgrades.md § Current
@@ -1407,27 +1717,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 // keeps serving. From here on this process must take over; it
                 // never gives up on a predecessor that is already shutting
                 // down.
-                handover.commit(|| send_drain_signal(existing.pid))?;
+                //
+                // Phase 3 — bounded drain. A predecessor of this build exits
+                // within its shutdown watchdog deadline; one that overruns the
+                // drain timeout (an older build with an unbounded shutdown) is
+                // force-terminated, so the hand-over always completes. The
+                // launchd-started successor of DMI-AREQ1 D6 hands over through
+                // the same steps (`upgrade::commit_and_drain`).
+                commit_and_drain(&handover, existing.pid, &pid_file_path).await?;
                 handover_failure_guard = Some(scopeguard::guard(
                     handover.clone(),
                     mark_handover_failed_after_commit as fn(SuccessorHandover),
                 ));
-
-                // Phase 3 — bounded drain. A predecessor of this build exits
-                // within its shutdown watchdog deadline; one that overruns the
-                // drain timeout (an older build with an unbounded shutdown) is
-                // force-terminated, so the hand-over always completes.
-                handover.record(HandoverPhase::Draining, None);
-                wait_for_predecessor_release(
-                    existing.pid,
-                    &pid_file_path,
-                    duration_secs_from_env(
-                        UPGRADE_DRAIN_TIMEOUT_ENV,
-                        DEFAULT_UPGRADE_DRAIN_TIMEOUT,
-                    ),
-                    &handover,
-                )
-                .await?;
                 startup.step("taking the instance lock the predecessor released");
                 // Take the instance lock the predecessor just released before
                 // anything slow (the database open and migration below, the
@@ -1560,13 +1861,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but
     // doing it here keeps the PID file write and socket bind consistent.
+    // A socket an in-place exec passed is this image's own and stays bound.
     let refuse_live = !is_upgrade_successor && daemon_has_own_state_root();
-    remove_stale_socket_file(&control_sock_path, refuse_live).await?;
-    if let Some(acp) = acp_sock_path.as_ref() {
+    use super::exec_in_place::{ListenerRole, adopted};
+    if !adopted(ListenerRole::Control, &control_sock_path) {
+        remove_stale_socket_file(&control_sock_path, refuse_live).await?;
+    }
+    if let Some(acp) = acp_sock_path.as_ref().filter(|acp| !adopted(ListenerRole::Acp, acp)) {
         remove_stale_socket_file(acp, refuse_live).await?;
     }
-    if let Some(tm) = task_manager_sock_path.as_ref() {
-        remove_stale_socket_file(tm, refuse_live).await?;
+    for tm in task_manager_socks.bind_order() {
+        if !adopted(ListenerRole::TaskManager, tm) {
+            remove_stale_socket_file(tm, refuse_live).await?;
+        }
     }
 
     startup.step("reading the REST API keys");
@@ -1627,7 +1934,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret =
         session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
-    let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
+    // The scheme of this daemon's own REST URL (M7: HTTPS with `--rest-tls-dir`).
+    let rest_scheme = if rest_tls_dir.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    // The daemon database the recording aggregator indexes recordings in:
+    // the handle, not only its pool, so the aggregator's marks go through
+    // the database's group committer (RA-M1a).
+    let mut recording_index_db: Option<ah_local_db::Database> = None;
     // The REST server's task controller, handed to the recording aggregator so
     // an ACP client that registers for prompts on `task_manager_sock` lands in
     // the registry `ah session prompt` delivers through. `None` without REST,
@@ -1717,18 +2033,63 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             );
         }
 
-        let rest_listener = bind_rest_listener(rest_host, rest_port_pref)
-            .await
-            .context("binding REST listener for daemon-hosted server")?;
+        // M7: HTTPS from the certificate directory. Opened before anything
+        // binds so a missing file, a key of the wrong owner or mode, or a key
+        // that does not match refuses the start with the reason.
+        let rest_tls = match &rest_tls_dir {
+            Some(dir) => Some(Arc::new(
+                ah_rest_server::tls_serve::TlsDirSource::open(dir).with_context(|| {
+                    format!("loading the REST TLS files from {}", dir.display())
+                })?,
+            )),
+            None => None,
+        };
+        // M7: a hub that serves the bootstrap redemption sends the token and
+        // the owner key it mints over this listener; off loopback that must
+        // not be clear text unless the operator says so.
+        if rest_tls.is_none()
+            && !rest_host.is_loopback()
+            && bootstrap_state.is_some()
+            && !rest_allow_plain_http
+        {
+            bail!(
+                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
+                 {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
+                 --rest-allow-plain-http when TLS ends in front of the hub"
+            );
+        }
+
+        // The listener an in-place exec passed (the same port, never closed
+        // in between), else a fresh bind.
+        let rest_listener = match super::exec_in_place::adopt_tcp_listener(
+            ListenerRole::Rest,
+            rest_host,
+            rest_port_pref,
+        ) {
+            Some(listener) => listener,
+            None => bind_rest_listener(rest_host, rest_port_pref)
+                .await
+                .context("binding REST listener for daemon-hosted server")?,
+        };
+        super::exec_in_place::register_listener(ListenerRole::Rest, &rest_listener);
         let bound: SocketAddr = rest_listener.local_addr().context("reading REST local_addr")?;
         // SDS5: the token-only session listener, the one daemon port a
         // sandbox may reach (`ah_rest_server::data_auth`). Always loopback,
         // on an OS-assigned port, bound now for the same TOCTOU reason as the
-        // REST listener.
-        let session_listener =
-            tokio::net::TcpListener::bind((std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0))
+        // REST listener. Sessions this daemon launched before an in-place
+        // exec still hold its address, so the exec passes it too.
+        let session_host = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let session_listener = match super::exec_in_place::adopt_tcp_listener(
+            ListenerRole::Session,
+            session_host,
+            None,
+        ) {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind((session_host, 0))
                 .await
-                .context("binding the daemon's session listener")?;
+                .context("binding the daemon's session listener")?,
+        };
+        super::exec_in_place::register_listener(ListenerRole::Session, &session_listener);
         let session_bound: SocketAddr =
             session_listener.local_addr().context("reading the session listener address")?;
         let started_at = Utc::now().to_rfc3339();
@@ -1882,7 +2243,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // can still serve non-Telegram traffic but `ah manager join
         // telegram` will fail.
         let token_encryption_key_path =
-            std::env::var("AH_TOKEN_ENCRYPTION_KEY_PATH").ok().map(std::path::PathBuf::from);
+            ah_proc_contain::server_secrets::var("AH_TOKEN_ENCRYPTION_KEY_PATH")
+                .ok()
+                .map(std::path::PathBuf::from);
         if token_encryption_key_path.is_none() {
             warn!(
                 "AH_TOKEN_ENCRYPTION_KEY_PATH is not set; Telegram bot registration will fail. \
@@ -1908,7 +2271,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // ran `age -d` on the encrypted token).  Branded per-team bots
         // (M5) don't use this path; they live in the channels DB.
         let platform_bot_token_source =
-            if let Ok(path) = std::env::var("AH_PLATFORM_BOT_TOKEN_FILE") {
+            if let Ok(path) = ah_proc_contain::server_secrets::var("AH_PLATFORM_BOT_TOKEN_FILE") {
                 let trimmed = path.trim();
                 if trimmed.is_empty() {
                     None
@@ -1917,7 +2280,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         std::path::PathBuf::from(trimmed),
                     ))
                 }
-            } else if std::env::var_os("AH_PLATFORM_BOT_TOKEN").is_some() {
+            } else if ah_proc_contain::server_secrets::var_os("AH_PLATFORM_BOT_TOKEN").is_some() {
                 Some(ah_bot_manager::PlatformTokenSource::EnvVar(
                     "AH_PLATFORM_BOT_TOKEN".to_string(),
                 ))
@@ -1925,10 +2288,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        let manager = configured_manager();
+        let manager = configured_manager(&manager_forks);
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
+            metrics_listen,
             enable_webui: true,
             rendezvous_url: load_daemon_rendezvous_url(),
             recordings_dir: recordings_dir
@@ -1948,12 +2312,15 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             bootstrap_state: bootstrap_state.clone(),
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
+            history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
+            manager_executor: manager.executor,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
+            manager_event_forks: manager.event_forks,
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
@@ -2016,6 +2383,32 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 .then(crate::daemon::account_limits_sync::hub_relay_setup),
             breakage_reports: breakage_reports.clone(),
             fleet_upstream: fleet_upstream.clone(),
+            badge_observation_delivery: badge_observation_delivery.clone(),
+            // RSF-M1 stage 4: the `[repository-fetcher]` section of the user's
+            // own configuration (system, managed and user files only), over
+            // the daemon's defaults on a device daemon (5 minutes active,
+            // blob-less mirrors) and a server's for `ah server start`
+            // (`specs/Repository-State-Fetcher.md` § "Configuration"). The
+            // device daemon is the process that runs the account limits
+            // scheduler, as for the breakage-report outbox above.
+            repository_fetcher: crate::repository_fetcher_config::configured_fetcher_config(
+                if account_limits_scheduler {
+                    ah_repository_fetcher::FetcherConfig::daemon()
+                } else {
+                    ah_repository_fetcher::FetcherConfig::server()
+                },
+            ),
+            // Badge M6 (D7): the `[badges]` section of the same host files,
+            // for the device daemon and `ah server start` alike (one set of
+            // defaults); `None`, the detector off, when it is refused.
+            badge_merge_detector: crate::badges_config::configured_detector_settings(),
+            // VAM-M1: the `[vcs-activity-metrics]` section of the same host
+            // files (counting off by default); `None`, the consumer off, when
+            // it is refused.
+            vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
+            // VAM-M2: the daemon's host emitter, through which the consumer
+            // exports when `export = ["otlp"]` (never a session's table).
+            vcs_activity_telemetry: daemon_telemetry.emitter(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2097,7 +2490,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
-        recording_index_pool = Some(state.db.pool().clone());
+        recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
         // The sessions whose launch narrowed the browser's network below
@@ -2313,83 +2706,35 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         );
 
         startup.step("VM and devcontainer session launchers");
-        // LR3: install the production Tart-backed VM session launcher
-        // so the new `POST /api/v1/vm-sessions/launch` endpoint can
-        // stage the BI1 share + boot a Tart VM in-process. The
-        // launcher is wired only when Tart is available on the host
-        // (it builds the orchestrator lazily); other platforms keep
-        // the default unconfigured launcher and surface a clear
-        // 200+status="error" REST response.
-        //
-        // SC10: in addition to the Tart-backed VM launcher, install a
-        // Docker/Podman-backed devcontainer launcher when one of the
-        // container runtimes is on PATH. The two launchers are wrapped
-        // in a `RoutingVmSessionLauncher` that dispatches per request
-        // by the `vm_orchestrator` token (`"devcontainer"` / `"docker"`
-        // / `"podman"` → container; anything else → VM). The endpoint
-        // shape stays identical so existing callers don't break.
-        let vm_launcher: std::sync::Arc<
-            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-        > = {
-            #[cfg(target_os = "macos")]
-            {
-                match ah_vm::backends::tart::TartOrchestrator::new_macos() {
-                    Ok(orch) => {
-                        let l = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
-                            std::sync::Arc::new(orch),
-                        );
-                        l as std::sync::Arc<
-                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                        >
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "LR3: TartOrchestrator unavailable; falling back to \
-                             UnconfiguredVmSessionLauncher for VM requests"
-                        );
-                        state.vm_session_launcher.clone()
-                    }
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                #[cfg(target_os = "linux")]
-                {
-                    // GOSTI opt-in: a deployment can point the production
-                    // sandbox VM path at the gosti `vm-harness` binding by
-                    // setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti` on the daemon
-                    // host. This is per-deployment and additive: unset (or
-                    // `qemu`/`auto`) keeps the historical QemuKvmOrchestrator,
-                    // so hosts without libvirt/cloud-init are unaffected.
-                    //
-                    // PRECONDITION (deployment's responsibility, not enforced
-                    // here): a gosti-selected host must run a cloud-init-capable
-                    // gosti backend (libvirt/NoCloud) and have the `vm-harness`
-                    // binary (`AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`).
-                    // Otherwise gosti's `create_vm` returns `NotAvailable`
-                    // LOUDLY at launch — deliberately never a silent boot — so
-                    // we do NOT fall back to the unconfigured launcher for the
-                    // gosti selection.
-                    if sandbox_vm_orchestrator_is_gosti() {
-                        let orch = ah_vm::backends::gosti::GostiOrchestrator::new();
-                        tracing::info!(
-                            orchestrator = "gosti",
-                            "LR3: sandbox VM backend selected via \
-                             AH_SANDBOX_VM_ORCHESTRATOR=gosti; wrapping the gosti \
-                             vm-harness binding in the cloud-init VM launcher"
-                        );
-                        let l = crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
-                            std::sync::Arc::new(orch),
-                        );
-                        l as std::sync::Arc<
-                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                        >
-                    } else {
-                        match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+        // An image started by an in-place exec answers before this is done
+        // (`tart --version` alone can take its full 15 s): the launchers are
+        // set up in the background, and a VM launch waits for them
+        // (`DeferredVmSessionLauncher`). Every other start sets them up here.
+        let unconfigured_vm_launcher = state.vm_session_launcher.clone();
+        let vm_hub_database = hub_database.clone();
+        let vm_fleet_server_leaf = fleet_server_leaf.clone();
+        let vm_launchers = ready_or_deferred(
+            defer_slow_startup,
+            &database_ready,
+            "VM and devcontainer session launchers",
+            async move {
+                let vm_launcher: std::sync::Arc<
+                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                > = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // `tart --version` blocks for up to its 15 s timeout.
+                        match tokio::task::spawn_blocking(ah_vm::backends::tart::TartOrchestrator::new_macos)
+                            .await
+                            .unwrap_or_else(|error| {
+                                Err(ah_vm::VmError::NotAvailable(if error.is_panic() {
+                                    "the tart probe panicked"
+                                } else {
+                                    "the tart probe was cancelled"
+                                }))
+                            }) {
                             Ok(orch) => {
-                                let l =
-                                crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                let l = crate::agent::vm_session_launcher::TartVmSessionLauncher::new(
                                     std::sync::Arc::new(orch),
                                 );
                                 l as std::sync::Arc<
@@ -2399,113 +2744,194 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                             Err(err) => {
                                 tracing::debug!(
                                     error = %err,
-                                    "LR3: QemuKvmOrchestrator unavailable; falling back to \
-                                     UnconfiguredVmSessionLauncher for local VM requests"
+                                    "LR3: TartOrchestrator unavailable; falling back to \
+                                     UnconfiguredVmSessionLauncher for VM requests"
                                 );
-                                state.vm_session_launcher.clone()
+                                unconfigured_vm_launcher.clone()
                             }
                         }
                     }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    state.vm_session_launcher.clone()
-                }
-            }
-        };
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        #[cfg(target_os = "linux")]
+                        {
+                            // GOSTI opt-in: a deployment can point the production
+                            // sandbox VM path at the gosti `vm-harness` binding by
+                            // setting `AH_SANDBOX_VM_ORCHESTRATOR=gosti` on the daemon
+                            // host. This is per-deployment and additive: unset (or
+                            // `qemu`/`auto`) keeps the historical QemuKvmOrchestrator,
+                            // so hosts without libvirt/cloud-init are unaffected.
+                            //
+                            // PRECONDITION (deployment's responsibility, not enforced
+                            // here): a gosti-selected host must run a cloud-init-capable
+                            // gosti backend (libvirt/NoCloud) and have the `vm-harness`
+                            // binary (`AH_VM_HARNESS_BIN`/`AH_VM_HARNESS_BACKEND`).
+                            // Otherwise gosti's `create_vm` returns `NotAvailable`
+                            // LOUDLY at launch — deliberately never a silent boot — so
+                            // we do NOT fall back to the unconfigured launcher for the
+                            // gosti selection.
+                            if sandbox_vm_orchestrator_is_gosti() {
+                                let orch = ah_vm::backends::gosti::GostiOrchestrator::new();
+                                tracing::info!(
+                                    orchestrator = "gosti",
+                                    "LR3: sandbox VM backend selected via \
+                                     AH_SANDBOX_VM_ORCHESTRATOR=gosti; wrapping the gosti \
+                                     vm-harness binding in the cloud-init VM launcher"
+                                );
+                                let l = crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                    std::sync::Arc::new(orch),
+                                );
+                                l as std::sync::Arc<
+                                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                >
+                            } else {
+                                match ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new() {
+                                    Ok(orch) => {
+                                        let l =
+                                        crate::agent::vm_session_launcher::CloudInitVmSessionLauncher::new(
+                                            std::sync::Arc::new(orch),
+                                        );
+                                        l as std::sync::Arc<
+                                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                        >
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "LR3: QemuKvmOrchestrator unavailable; falling back to \
+                                             UnconfiguredVmSessionLauncher for local VM requests"
+                                        );
+                                        unconfigured_vm_launcher.clone()
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            unconfigured_vm_launcher.clone()
+                        }
+                    }
+                };
 
-        let dc_launcher: Option<
-            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
-        > = crate::agent::devcontainer_session_launcher::DevcontainerSessionLauncher::detect().map(
-            |l| l as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
-        );
+                let dc_launcher: Option<
+                    std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+                > = tokio::task::spawn_blocking(
+                    crate::agent::devcontainer_session_launcher::DevcontainerSessionLauncher::detect,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(
+                    |l| l as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+                );
 
-        if dc_launcher.is_some() {
-            tracing::info!(
-                "SC10: DevcontainerSessionLauncher available; vm-sessions/launch \
-                 routes container requests to docker/podman"
-            );
-        }
-
-        // Durable-Execution-State-and-HA M2: install the cloud VM session
-        // launcher so cloud orchestrator ids (aws-ec2/gcp-compute/azure-vm/
-        // oci-compute/hetzner-cloud/digitalocean/ovh-cloud/openstack/
-        // kube-pod/kubevirt/nomad-job) write through the durable lease layer
-        // and stop falling through to UnconfiguredVmSessionLauncher. The
-        // launcher resolves the per-cloud adapter from env credentials only
-        // when a launch for that cloud actually arrives. Installed on every
-        // platform (on macOS it sits ALONGSIDE the Tart launcher; on Linux
-        // it closes the non-container VM gap).
-        let cloud_launcher: Option<
-            std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
-        > = {
-            match hub_database.open().await {
-                Ok(db) => {
-                    let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
-                        deployment_id: std::env::var("AH_DEPLOYMENT_ID")
-                            .unwrap_or_else(|_| "ah-local".to_string()),
-                        org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
-                        team_id: "default".to_string(),
-                        region: std::env::var("AH_CLOUD_REGION").ok(),
-                        // M10: tenants are mutually untrusted by default — the
-                        // conservative posture. An operator asserts same-org
-                        // trust (and enables bare-executor sharing) via the
-                        // explicit AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING
-                        // knob, which the launcher resolves from the env.
-                        tenant_trust:
-                            crate::agent::session_isolation::SessionIsolationConfig::from_env()
-                                .resolved_tenant_trust(),
-                    };
-                    // NSP9: cloud guests call back on the configured public
-                    // address and pin the fleet listener's certificate.
-                    let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
-                        db.pool().clone(),
-                        identity,
-                        fleet_server_leaf.clone(),
-                    );
+                if dc_launcher.is_some() {
                     tracing::info!(
-                        "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
-                         cloud orchestrator ids through the durable lease layer"
+                        "SC10: DevcontainerSessionLauncher available; vm-sessions/launch \
+                         routes container requests to docker/podman"
                     );
-                    Some(
-                        l as std::sync::Arc<
-                            dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
-                        >,
-                    )
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "M2: could not open the lease DB; cloud VM launches will surface a \
-                         clear error instead of writing through leases"
-                    );
-                    None
-                }
-            }
-        };
 
-        state.vm_session_launcher =
-            crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::with_cloud(
-                vm_launcher,
-                dc_launcher,
-                cloud_launcher,
-            );
+                // Durable-Execution-State-and-HA M2: install the cloud VM session
+                // launcher so cloud orchestrator ids (aws-ec2/gcp-compute/azure-vm/
+                // oci-compute/hetzner-cloud/digitalocean/ovh-cloud/openstack/
+                // kube-pod/kubevirt/nomad-job) write through the durable lease layer
+                // and stop falling through to UnconfiguredVmSessionLauncher. The
+                // launcher resolves the per-cloud adapter from env credentials only
+                // when a launch for that cloud actually arrives. Installed on every
+                // platform (on macOS it sits ALONGSIDE the Tart launcher; on Linux
+                // it closes the non-container VM gap).
+                let cloud_launcher: Option<
+                    std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>,
+                > = {
+                    match vm_hub_database.open().await {
+                        Ok(db) => {
+                            let identity = crate::agent::cloud_vm_session_launcher::LeaseIdentity {
+                                deployment_id: std::env::var("AH_DEPLOYMENT_ID")
+                                    .unwrap_or_else(|_| "ah-local".to_string()),
+                                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                                team_id: "default".to_string(),
+                                region: std::env::var("AH_CLOUD_REGION").ok(),
+                                // M10: tenants are mutually untrusted by default — the
+                                // conservative posture. An operator asserts same-org
+                                // trust (and enables bare-executor sharing) via the
+                                // explicit AH_ALLOW_CROSS_TENANT_BARE_EXECUTOR_SHARING
+                                // knob, which the launcher resolves from the env.
+                                tenant_trust:
+                                    crate::agent::session_isolation::SessionIsolationConfig::from_env()
+                                        .resolved_tenant_trust(),
+                            };
+                            // NSP9: cloud guests call back on the configured public
+                            // address and pin the fleet listener's certificate.
+                            let l = crate::agent::cloud_vm_session_launcher::DaemonCloudVmSessionLauncher::with_server_leaf(
+                                db.pool().clone(),
+                                identity,
+                                vm_fleet_server_leaf.clone(),
+                            );
+                            tracing::info!(
+                                "M2: CloudVmSessionLauncher installed; vm-sessions/launch routes \
+                                 cloud orchestrator ids through the durable lease layer"
+                            );
+                            Some(
+                                l as std::sync::Arc<
+                                    dyn ah_rest_server::vm_session_launcher::VmSessionLauncher,
+                                >,
+                            )
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "M2: could not open the lease DB; cloud VM launches will surface a \
+                                 clear error instead of writing through leases"
+                            );
+                            None
+                        }
+                    }
+                };
+                crate::agent::devcontainer_session_launcher::RoutingVmSessionLauncher::with_cloud(
+                    vm_launcher,
+                    dc_launcher,
+                    cloud_launcher,
+                ) as std::sync::Arc<dyn ah_rest_server::vm_session_launcher::VmSessionLauncher>
+            },
+        )
+        .await;
+        state.vm_session_launcher = vm_launchers.try_get().unwrap_or_else(|| {
+            ah_rest_server::vm_session_launcher::DeferredVmSessionLauncher::shared(vm_launchers)
+        });
 
         // AH2: direct (no-agent) sandbox jobs. Opening the manager runs the
         // startup reconcile (R4: free every job a previous daemon instance
         // left live) before the REST server accepts launches. A failure only
         // disables the endpoints (501), never the daemon.
+        // An image started by an in-place exec opens it in the background
+        // (the snapshot-provider probe and the reconcile take tens of seconds
+        // on a loaded Mac) once it has committed; a sandbox-job request, and
+        // the in-use check of a starting point, wait for it, so no launch
+        // precedes the R4 reconcile.
         startup.step("sandbox-job manager (frees jobs a previous daemon left live)");
-        match crate::sandbox_jobs::open_daemon_manager().await {
-            Ok(manager) => {
-                tracing::info!(?manager, "AH2 sandbox-job manager installed");
-                state.sandbox_jobs = Some(manager);
+        let open_sandbox_jobs = async {
+            match crate::sandbox_jobs::open_daemon_manager().await {
+                Ok(manager) => {
+                    tracing::info!(?manager, "AH2 sandbox-job manager installed");
+                    Some(manager)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
+                    );
+                    None
+                }
             }
-            Err(err) => tracing::warn!(
-                error = %format!("{err:#}"),
-                "AH2 sandbox-job manager unavailable; /api/v1/sandbox-jobs will answer 501"
-            ),
-        }
+        };
+        state.sandbox_jobs = ready_or_deferred(
+            defer_slow_startup,
+            &database_ready,
+            "sandbox-job manager",
+            open_sandbox_jobs,
+        )
+        .await;
 
         startup.step("durable-execution workers and the admission gate");
         // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
@@ -2924,7 +3350,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_database = hub_database.clone();
-                let server_url = format!("http://{bound}");
+                let server_url = format!("{rest_scheme}://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
                         .ok()
@@ -3077,12 +3503,22 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .await
             .context("constructing ah_rest_server::Server")?
             .with_request_activity(Arc::new(activity.clone()));
+        let rest_database_ready = database_ready.clone();
         let join = tokio::spawn(async move {
-            let bound_server = server
+            // Connections wait in the listener's queue until the database is
+            // migrated (an image started by an in-place exec); a start that
+            // fails before that never serves.
+            if rest_database_ready.get().await.is_none() {
+                return Ok(());
+            }
+            let mut bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
                 .context("attaching retained REST listener to daemon-hosted server")?
                 .with_session_listener(session_listener);
+            if let Some(tls) = rest_tls {
+                bound_server = bound_server.with_tls(tls);
+            }
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -3153,16 +3589,37 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     //
     // If bind fails we have NOT written the PID file yet, so the
     // unhappy path also cannot leak a stale PID file.
-    let mut bind_paths: Vec<PathBuf> = Vec::with_capacity(3);
+    let mut bind_paths: Vec<PathBuf> = Vec::with_capacity(4);
     bind_paths.push(control_sock_path.clone());
     if let Some(p) = acp_sock_path.as_ref() {
         bind_paths.push(p.clone());
     }
-    if let Some(p) = task_manager_sock_path.as_ref() {
-        bind_paths.push(p.clone());
+    bind_paths.extend(task_manager_socks.bind_order().cloned());
+    // The roles of the paths, in the same order: an in-place exec passes
+    // (and the next image takes) each socket by role and bound path, so a
+    // passed socket is adopted only at the path it is bound to; a path no
+    // passed socket is bound at (`run/`, after an image that predates it)
+    // is bound afresh.
+    let ipc_roles: Vec<(PathBuf, ListenerRole)> =
+        std::iter::once((control_sock_path.clone(), ListenerRole::Control))
+            .chain(acp_sock_path.clone().map(|p| (p, ListenerRole::Acp)))
+            .chain(task_manager_socks.bind_order().cloned().map(|p| (p, ListenerRole::TaskManager)))
+            .collect();
+    let role_of =
+        |path: &Path| ipc_roles.iter().find(|(p, _)| p.as_path() == path).map(|(_, role)| *role);
+    let mut pre_bound = ah_server::lifecycle::bind_paths_adopting(bind_paths, |path| {
+        role_of(path).and_then(|role| super::exec_in_place::adopt_ipc_listener(role, path))
+    })
+    .context("binding daemon IPC listeners")?;
+    for listener in &pre_bound.listeners {
+        if let Some(role) = role_of(&listener.socket_path) {
+            super::exec_in_place::register_listener(role, &listener.listener);
+        }
     }
-    let mut pre_bound =
-        ah_server::lifecycle::bind_paths(bind_paths).context("binding daemon IPC listeners")?;
+    // Test hook of an image started as the new build of an in-place
+    // hand-over: a start that fails (or hangs, or dies) after taking the
+    // passed sockets and before it is ready.
+    super::exec_in_place::test_fault_before_ready()?;
 
     // Phase 2b: pair each pre-bound listener with its accept handler in
     // the same input order used for `bind_paths` above. The
@@ -3253,9 +3710,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // reconciler uses, so "which session backs this row" has one answer. A
     // daemon whose fleet inputs could not be resolved gets no recovery, exactly
     // as it gets no reconciliation.
-    let mut fleet_pool_config = crate::server::enrollment_pool::PoolConfig::new(Arc::new(
-        crate::server::enrollment_pool::production_connector::ProductionConnector::new(),
-    ));
+    // `network.quic-handshake-timeout` (FOBS-AREQ12): the connector bounds
+    // each handshake by it, and the whole dial is given room to outlast it.
+    let fleet_connector =
+        crate::server::enrollment_pool::production_connector::ProductionConnector::from_host_configuration();
+    let fleet_connect_timeout =
+        crate::server::enrollment_pool::production_connector::connect_timeout_covering(
+            fleet_connector.handshake_timeout(),
+        );
+    let mut fleet_pool_config =
+        crate::server::enrollment_pool::PoolConfig::new(Arc::new(fleet_connector));
+    fleet_pool_config.connect_timeout = fleet_connect_timeout;
     if let Some(ctx) = fleet_context.clone() {
         fleet_pool_config = fleet_pool_config
             .with_revocation_recovery(Arc::new(crate::fleet::SelfEnrollRecovery::new(ctx)));
@@ -3281,7 +3746,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
     // Federated-Remote-Daemon M3: route session commands — local when this
     // daemon's REST store holds the session, else to its connected server.
-    if let Some(store) = local_session_store {
+    if let Some(store) = local_session_store.clone() {
         upstream = upstream.with_local_sessions(Arc::new(
             ah_server::session_router::StoreSessionLookup(store),
         ));
@@ -3293,6 +3758,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));
+    // FES-M2: and put the fleet's sessions on this daemon's own lifecycle
+    // feed, with their front-ends, so a surface following the local daemon
+    // sees the federated fleet appear, change and go (OPERATOR DECISION, Note
+    // 373: the local daemon must be properly federated).
+    let fleet_lifecycle_relay = local_session_store.and_then(|store| {
+        ah_rest_server::fleet_lifecycle_relay::spawn_fleet_lifecycle_relay(
+            store,
+            Arc::new(upstream.clone()),
+        )
+    });
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -3357,6 +3832,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // writer"). Opened lazily, on the first request.
     let queue_writer = super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database())
         .into_control_writer();
+    // RA-M1b S2: wrappers' writes of the session registry arrive as
+    // `SessionWrite` requests and are performed here, so the daemon is the
+    // file's only writer. Opened lazily, on the first request that needs it.
+    let session_writer = super::session_writer::DaemonSessionWriter::new(&opened_daemon_database())
+        .into_control_writer();
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -3369,7 +3849,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let upstream_for_control = upstream.clone();
     // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
     // it has no backend. Built once; each connection gets a handle.
-    let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
+    let desktop_service_for_loop =
+        crate::daemon::desktop_input::service_for_this_daemon(&pid_file_path);
     // M11 (AUL-AREQ2): the user's registry of TUI dashboards, in memory and
     // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
     // § "The primary dashboard", decision L6).
@@ -3386,6 +3867,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let fleet = fleet_reconciler.clone();
                 let fleet_status = fleet_status.clone();
                 let queue_writer = queue_writer.clone();
+                let session_writer = session_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let dashboards = dashboards_for_loop.clone();
@@ -3401,6 +3883,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_desktop_service(desktop)
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer))
+                        .with_session_writer(Some(session_writer))
                         .with_dashboards(Some(dashboards));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
@@ -3450,7 +3933,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut shutdown_aggregator: Option<AggregatorShutdownOnDrop> = None;
     let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
-        let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
+        // One listener per task-manager socket (two for an `AH_HOME` daemon,
+        // AD-AREQ10), the last of the pre-bound listeners, each served by the
+        // same aggregator.
+        let tm_pres: Vec<_> = pre_iter.by_ref().collect();
+        assert!(
+            !tm_pres.is_empty(),
+            "task-manager pre-bound listener must be present"
+        );
         let recordings_dir = recordings_dir
             .clone()
             .unwrap_or_else(ah_server::recorder::default_recordings_dir);
@@ -3465,8 +3955,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // given AND it points at an HTTP(S) endpoint. WebSocket upstreams
         // are still consumed by the ACP gateway path; the M10 uploader is
         // strictly REST-based.
-        let self_rest_url =
-            rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
+        let self_rest_url = rest_endpoint
+            .as_ref()
+            .map(|rest| format!("{rest_scheme}://{}:{}", rest.host, rest.port));
         let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
@@ -3476,13 +3967,39 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             }
             Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                let env_auth_set =
-                    std::env::var("AH_REST_TOKEN").ok().is_some_and(|s| !s.is_empty())
-                        || std::env::var("AH_REST_BEARER").ok().is_some_and(|s| !s.is_empty());
+                let env_auth_set = ah_proc_contain::server_secrets::var("AH_REST_TOKEN")
+                    .ok()
+                    .is_some_and(|s| !s.is_empty())
+                    || ah_proc_contain::server_secrets::var("AH_REST_BEARER")
+                        .ok()
+                        .is_some_and(|s| !s.is_empty());
                 let uploader_res = match remote_server_access.as_ref() {
                     Some(access)
                         if !env_auth_set && access.method != ah_rest_client::AuthMethod::None =>
                     {
+                        // Badge milestone M6: the same server, under the same
+                        // user credential, receives the periodic detector's
+                        // observations of the requests whose sessions it
+                        // holds (D6; retried by the detector on failure).
+                        match access.rest_client(ah_rest_client::AuthConfig::default()) {
+                            Ok(client) => badge_observation_delivery.install(
+                                ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                Arc::new(
+                                    ah_rest_server::badge_periodic_merge::RestObservationDelivery::new(
+                                        ah_server::badge_delivery::REMOTE_SERVER_DELIVERY,
+                                        client,
+                                        ah_server::badge_delivery::uploaded_sessions(
+                                            recordings_dir.clone(),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            Err(err) => warn!(
+                                remote = %url,
+                                error = %err,
+                                "badge observations are not delivered upstream"
+                            ),
+                        }
                         access.rest_client(ah_rest_client::AuthConfig::default()).map(|client| {
                             ah_server::uploader::AhrUploader::with_client(
                                 client,
@@ -3543,13 +4060,29 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
         });
         shutdown_direct_upstream = direct_upstream.clone();
+        // Badge milestone M6 (D6): each catalog server the sessions are
+        // streamed to receives the periodic detector's observations of the
+        // requests whose sessions it holds, over its pooled connection
+        // (the access those sessions are streamed with).
+        if direct_upstream.is_some() {
+            badge_observation_delivery.install(
+                ah_server::badge_delivery::POOL_DELIVERY,
+                Arc::new(ah_server::badge_delivery::PoolObservationDelivery::new(
+                    &server_pool,
+                    recordings_dir.clone(),
+                )),
+            );
+        }
         shutdown_uploader = uploader.clone();
+        // Where the upload state of each session is kept, for the marks of the
+        // sessions a server has not accepted yet (below).
+        let upstream_recordings_dir = recordings_dir.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
                 recordings_dir,
                 Some(tray_metrics.clone()),
                 uploader,
-                recording_index_pool.clone(),
+                recording_index_db.clone(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
@@ -3557,7 +4090,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // The sessions this start awaits, shown `reconnecting` over REST until
         // their recorder registers (`specs/Live-Upgrades.md` OD-5).
         let aggregator = match direct_upstream_state.as_ref() {
-            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            Some(state) => aggregator
+                .with_reconnect_window(state.reconnect_window.clone())
+                // Checkpoint heartbeats are noted in memory, not recorded,
+                // and laid over the recording on session reads (RA-M1a).
+                .with_checkpoint_liveness(state.checkpoint_liveness.clone()),
             None => aggregator,
         };
         // The recordings the aggregator writes are listed from the REST
@@ -3596,6 +4133,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 pid_file_path.clone(),
                 Arc::clone(&recheck),
                 aggregator.upgrade_frames(),
+                upstream_recordings_dir.clone(),
             ));
             // The `eager` agent policy (`specs/Live-Upgrades.md` § Policy): the
             // runner of a session with an upgrade pending is asked to prepare
@@ -3637,23 +4175,38 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 },
             );
         }
-        info!(
-            path = %tm_pre.socket_path.display(),
-            "daemon recording aggregator listening"
-        );
-        handlers.push(
-            ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
-                tm_pre,
-                move |stream, peer| {
-                    let agg = aggregator.clone();
-                    async move {
-                        if let Err(err) = agg.handle_connection_from(stream, peer).await {
-                            warn!(?err, "task_manager_sock session ended with error");
+        for tm_pre in tm_pres {
+            info!(
+                path = %tm_pre.socket_path.display(),
+                "daemon recording aggregator listening"
+            );
+            let aggregator = aggregator.clone();
+            handlers.push(
+                ah_server::lifecycle::BoundListenerWithHandler::new_with_peer(
+                    tm_pre,
+                    move |stream, peer| {
+                        let agg = aggregator.clone();
+                        async move {
+                            if let Err(err) = agg.handle_connection_from(stream, peer).await {
+                                warn!(?err, "task_manager_sock session ended with error");
+                            }
                         }
-                    }
-                },
-            ),
-        );
+                    },
+                ),
+            );
+        }
+    }
+
+    // The commit point of an in-place hand-over: every step that can still
+    // run the previous build instead is behind; apply the migrations held
+    // back, then serve. A failure from here on is not replaced by a fallback.
+    if let Some(init) = database_ready_init.take() {
+        startup.step("committing the in-place hand-over and applying the deferred migrations");
+        super::exec_in_place::commit();
+        ah_local_db::connection::deferred_migrations::apply()
+            .await
+            .context("applying the database migrations deferred until the hand-over committed")?;
+        init.set(());
     }
 
     startup.step("spawning the accept loop and publishing the PID file");
@@ -3706,7 +4259,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest: rest_endpoint.clone(),
         fleet: None,
         acp_sock: acp_sock_path.clone(),
-        task_manager_sock: task_manager_sock_path.clone(),
+        // AD-AREQ10: the transition path stays in the field every reader
+        // knows; `run/` is the new field a current client prefers.
+        task_manager_sock: task_manager_socks.advertised().cloned(),
+        task_manager_run_sock: task_manager_socks.run().cloned(),
+        task_manager_run_sock_problem: task_manager_run_sock_problem.clone(),
         // The database the REST server opened, from the same function, so a
         // command acting on this server writes beside it (SETPW-AREQ1).
         database: Some(opened_daemon_database()),
@@ -3837,28 +4394,33 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         })
     });
 
-    // M14: start the background credential-sync driver for an enrolled,
-    // logged-in host. The driver runs `ah-vault-sync-client`'s `run_interval`
-    // on a config-driven interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon
-    // knob, default 5 min), building a `VaultSyncClient` from the bearer token
-    // `ah login` stored for the daemon's configured platform server. It is
-    // gated on session+vault presence: a host with no platform session or no
-    // initialized vault simply does not start the driver (no error). The
-    // returned handle is shut down cleanly below alongside the other tasks.
-    let vault_sync_handle = match remote_server.as_deref() {
-        Some(server) if server.starts_with("http://") || server.starts_with("https://") => {
-            match ah_credentials::CredentialsConfig::default().storage_dir() {
-                Ok(credentials_dir) => {
-                    crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, server)
-                }
-                Err(err) => {
-                    warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
-                    None
-                }
+    // M14: start the background credential-sync driver on a vault device. The
+    // driver runs `ah-vault-sync-client`'s `run_interval` on a config-driven
+    // interval (the `AH_VAULT_SYNC_INTERVAL_SECS` daemon knob, default 5 min)
+    // against the server `ah credentials pull` would use, with the credential
+    // it would present: the catalog entry's API key (a self-hosted single-user
+    // `ah server`, which issues no `ah login` session) or the session `ah login`
+    // stored (Self-Hosted-Fleet.md § 3.6.2, decision of 2026-10-31). That is
+    // why the target is resolved from the configuration when the daemon has
+    // no `remote_server`: `resolve_daemon_remote_server` requires a login
+    // session. A host that does not qualify does not start the driver (no
+    // error) and the log says why. The returned handle is shut down cleanly
+    // below alongside the other tasks.
+    let vault_sync_handle = match crate::daemon::vault_sync_startup::resolve_daemon_sync_target(
+        remote_server.as_deref(),
+        loaded_config.as_ref(),
+    ) {
+        Ok(target) => match ah_credentials::CredentialsConfig::default().storage_dir() {
+            Ok(credentials_dir) => {
+                crate::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, &target)
             }
-        }
-        _ => {
-            debug!("no http(s) platform server configured; background credential sync disabled");
+            Err(err) => {
+                warn!(error = %err, "could not resolve credentials dir; background credential sync disabled");
+                None
+            }
+        },
+        Err(skip) => {
+            crate::daemon::vault_sync_startup::log_skip(&skip);
             None
         }
     };
@@ -3931,12 +4493,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         .filter(|ctx| !ctx.declared.entries.is_empty() || ctx.declared.vault_join.is_some())
         .map(|ctx| tokio::spawn(crate::fleet::declared::maintain(ctx, fleet_pool.clone())));
 
+    // The crash-recovery sweep of the lease directory runs here, once per
+    // host, on start and every `DAEMON_SWEEP_PERIOD`, instead of at the start
+    // of every short-lived `ah` (`specs/Auto-Daemonization.md` R5). Each
+    // sweep stamps the directory, which is what tells those processes to
+    // skip theirs; a daemon that stops stamping hands the sweep back to them
+    // within `SWEEP_INTERVAL`.
+    #[cfg(unix)]
+    let lease_sweeper = crate::live_anti_halting::spawn_daemon_lease_sweeper();
+
     // Phase 4b: signal the launcher / upgrade coordinator that we are ready.
     // Every readiness invariant now holds (PID file written, all IPC endpoints bound, the
     // accept loop pumping, REST serving), so this is the precise "serving" point.
     // Best-effort and never fatal: a daemon that cannot signal must still serve,
     // and a launcher that predates this protocol simply never set the token.
     signal_readiness_if_requested();
+    // An image started by an in-place exec is serving: its hand-over is done.
+    super::exec_in_place::mark_ready();
 
     // Phase 5: race the daemon's accept-loop join handle against the OS
     // shutdown signals so SIGTERM/SIGINT/Ctrl-C trigger a graceful exit. If
@@ -3960,7 +4533,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .collect(),
         sockets: std::iter::once(control_sock_path.clone())
             .chain(acp_sock_path.clone())
-            .chain(task_manager_sock_path.clone())
+            .chain(task_manager_socks.bind_order().cloned())
             .map(super::shutdown::OwnedSocket::bound)
             .collect(),
     };
@@ -4034,6 +4607,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     tokio::pin!(idle_watch);
     let mut idled_out = false;
     let mut watchdog: Option<ShutdownWatchdog> = None;
+    let mut exec_plan: Option<super::exec_in_place::ExecPlan> = None;
     super::displacement::spawn_test_child_if_requested();
     // A daemon whose coordinates are taken over while it runs leaves once its
     // children are gone, instead of running on unreachable beside its
@@ -4062,6 +4636,28 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             watchdog = Some(ShutdownWatchdog::arm(signal, owned_endpoints.clone(), 0));
             daemon_handle.abort();
             let _ = daemon_handle.await;
+            Ok(())
+        }
+        plan = exec_requests.next() => {
+            // In-place hand-over (`super::exec_in_place`): keep the sockets
+            // and the PID file for the next image, stop accepting (the
+            // sockets stay listening through the duplicates the exec passes,
+            // so new connections queue), let in-flight requests finish, run
+            // the shutdown sequence, and exec at its end.
+            info!(target = %plan.target().display(), "in-place hand-over: draining before the exec");
+            super::exec_in_place::retain_endpoints();
+            watchdog = Some(ShutdownWatchdog::arm("in-place-hand-over", owned_endpoints.clone(), 0));
+            super::exec_in_place::stop_accepting();
+            if let Some(watchdog) = watchdog.as_ref() {
+                watchdog.phase("exec-drain");
+            }
+            super::exec_in_place::drain_in_flight(&activity).await;
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            rest_handle.abort();
+            let _ = (&mut rest_handle).await;
+            rest_join_completed = true;
+            exec_plan = Some(plan);
             Ok(())
         }
         reason = displaced => {
@@ -4126,6 +4722,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         handle.abort();
         let _ = handle.await;
     }
+    // A sweep in flight on the blocking pool finishes within its budget; the
+    // runtime's bounded shutdown covers it.
+    #[cfg(unix)]
+    lease_sweeper.abort();
     {
         let announced = crate::server::enrollment_pool::broadcast_goodbye(
             fleet_pool.handles(),
@@ -4148,6 +4748,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // The elevated streams and the lifecycle feeds ride those connections;
     // stop them first.
     watchdog.phase("upstream-shutdown");
+    if let Some(relay) = fleet_lifecycle_relay {
+        relay.abort();
+    }
     upstream.shutdown();
     // Self-Hosted-Fleet M20: its workers ride the pool's connections; stop them
     // first. What they still owe is on disk and paid by the next daemon.
@@ -4207,6 +4810,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     drop(cleanup);
     drop(instance_lock_guard);
     watchdog.test_stall_if_requested(StallPoint::AfterPidRelease);
+    if let Some(plan) = exec_plan {
+        // The PID files stayed (they name this pid, which the next image
+        // keeps); the instance lock was released above and the next image
+        // takes it again. Returns only when neither the new build nor the
+        // previous one could be exec'd.
+        watchdog.phase("exec");
+        let failed = super::exec_in_place::exec_in_place(&pid_file_path, &plan);
+        error!(error = %format!("{failed:#}"), "the in-place hand-over failed");
+        watchdog.finished();
+        return Err(failed);
+    }
     watchdog.finished();
     result
 }
@@ -4259,6 +4873,11 @@ fn rest_join_result(
 }
 
 fn remove_daemon_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
+    // An in-place exec keeps the pid, and with it the PID files, for the next
+    // image (`super::exec_in_place`).
+    if super::exec_in_place::endpoints_retained() {
+        return;
+    }
     match read_pid_file_opt(path) {
         Ok(Some(contents)) if contents.pid == owner_pid => {
             if let Err(err) = fs::remove_file(path) {
@@ -4301,6 +4920,9 @@ fn resolve_configured_webui_shim_path(
 }
 
 fn remove_json_pid_file_if_owned(path: &PathBuf, owner_pid: u32, label: &str) {
+    if super::exec_in_place::endpoints_retained() {
+        return;
+    }
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == ErrorKind::NotFound => return,
@@ -4581,8 +5203,9 @@ fn autostart_self_heal_targets_this_daemon(
 /// `interrupted` (a lost execution nobody decided:
 /// `specs/Session-Activity-States.md` § A stop or a lost execution does not
 /// end a session), before REST is served, except those whose recording under
-/// `recordings_dir` still awaits its recorder and those in
-/// `live_runner_sessions`, whose runner lives
+/// `recordings_dir` still awaits its recorder, those in
+/// `live_runner_sessions`, whose runner lives, and the direct sessions other
+/// machines registered here, which their origins decide
 /// (`ah_server::session_adoption::interrupt_persisted_running_sessions`),
 /// logging each one it marks
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
@@ -5018,10 +5641,13 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port_pref: Some(0),
             no_rest: false,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             webui_pid_file: None,
             recordings_dir: None,
             remote_server: None,
             target_tokens_per_sec: 0.0,
+            manager_forks: Default::default(),
             idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
                 timeout_override_secs: Some(30),
             },
@@ -5036,6 +5662,8 @@ mod tests {
             llm_proxy: None,
             fleet_server_leaf: Default::default(),
             pid_file_written: None,
+            exec_in_place: false,
+            metrics_listen: None,
         };
 
         assert_send(run_unified_server(config));

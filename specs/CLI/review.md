@@ -204,9 +204,11 @@ OPTIONS
                            diff, governing specs, and key source files once, then
                            fork each selected specialist reviewer (`goal-adherence`,
                            `security`, `architecture`, `test-integrity`, …) from
-                           that warm session via `--seed-from` so every reviewer
-                           gets a 100% prompt-cache hit on the shared context
-                           (Variant Sweep, `FM-AREQ9`).
+                           that warm session by a fork mechanism that reproduces
+                           its prefix (Persistent-Agents.md § How a fork is made;
+                           not `--seed-from`, whose first request is a cache
+                           write) so every reviewer gets a 100% prompt-cache hit
+                           on the shared context (Variant Sweep, `FM-AREQ9`).
 
 THE LOOP IS AN AH-LIB WORKFLOW
   `ah review changes` and `ah review codebase` parse and validate their flags,
@@ -579,6 +581,19 @@ EXAMPLES
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
+`--shared-context-fork` under COMMON REVIEW OPTIONS above names the fork
+mechanisms of
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made)
+for its cache claim, not `--seed-from`: "Seeding carries knowledge, not the
+parent's cache"
+([Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session)),
+so a seeded session's first request is a cache write. The same applies to the
+option under `ah review milestone` below. Approved 2026-11-29 by the operator
+(relayed by fm-mgr; FM2 Spec Changes record 12). Record 12 offered two remedies: name the fork mechanisms for the cache claim,
+or drop the claim and keep `--seed-from`. The operator approved the record without
+choosing one; this text applies the first, and that choice is pending fm-mgr's
+confirmation.
+
 ### ah review milestone
 
 ```text
@@ -590,9 +605,13 @@ DESCRIPTION
   (structural integrity, all deliverables `[x]`, verification criteria and
   per-entry specification approval satisfied), i.e. the `ah milestone complete`
   check-then-close logic — and ONLY
-  if every gate passes flips the milestone's `:status:` to `completed`. On any
+  if every gate passes flips the milestone's `:status:` to `completed` and
+  records the passed review in the milestone's properties as
+  `:review: passed <YYYY-MM-DD> by <who>` (operator decision, 2026-11-24; the
+  AREQ ledger's `reviewed` stage reads it, Manager-Agent.md FM-AREQ42). A
+  review of a milestone that is already completed records it too. On any
   failure it exits non-zero, prints the failing gate, and leaves `:status:`
-  unchanged.
+  and `:review:` unchanged. `ah milestone complete` never writes `:review:`.
 
   This is the single close step for the agentic outer loop: implement (via
   `ah implement <file> <milestone> "<guidance>"`) → review (via
@@ -609,6 +628,9 @@ DESCRIPTION
 
 OPTIONS
   --run-tests           Also run referenced tests before closing.
+  --reviewer <WHO>      Who reviewed, as `:review:` records it. Default: the
+                        running session's id (`AH_SESSION_ID`), else the
+                        operating-system user.
 
                         NOT IMPLEMENTED: `--diff-base <REV>` (also check the
                         milestone's review record against the diff since REV, the
@@ -630,13 +652,20 @@ OPTIONS
                         binary answers `unexpected argument '--shared-context-fork'`.
 
 EXIT CODES
-  0   Review passed; milestone status set to `completed`
+  0   Review passed; milestone status set to `completed`, `:review:` recorded
   1   Review failed; status left unchanged
 
 EXAMPLES
   ah review milestone M2
   ah review milestone M4 milestones/Adaptive-Execution-Loops.milestones.org
 ```
+
+The planned `--shared-context-fork` above forks each reviewer by a mechanism of
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made),
+not `--seed-from`, as the same flag of COMMON REVIEW OPTIONS does (approved
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; which
+of the record's two remedies applies is pending fm-mgr's confirmation, as the note
+after COMMON REVIEW OPTIONS says).
 
 On pass it also announces the boundary on the agent notification channel: one
 `workflow.milestone_landed` into the queue of the session that launched the workflow, with

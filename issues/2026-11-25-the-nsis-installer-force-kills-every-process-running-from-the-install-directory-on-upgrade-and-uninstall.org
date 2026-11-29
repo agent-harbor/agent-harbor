@@ -1,0 +1,214 @@
+#+TITLE: The NSIS installer force-kills every process running from the install directory on upgrade and uninstall
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-25
+  :resolved: 2026-11-25
+  :observed_in: code reading on origin/agents a412bd7c02f (the cited files are unchanged since 634b5cefbba) and electron-builder 26.18.1's NSIS templates (=app-builder-lib@26.18.1=, the version =electron-app/package.json= pins); nothing was built or run on Windows
+  :area: =electron-app/build-resources/installer.nsh= (no =customCheckAppRunning=), =electron-app/electron-builder.yml= (=nsis:=); upstream =templates/nsis/include/allowOnlyOneInstallerInstance.nsh= (=CHECK_APP_RUNNING=, =_CHECK_APP_RUNNING=, =KILL_PROCESS=)
+  :related: [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 13 and § "Packaged Component Upgrade Stance"; [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § "Windows"; [[file:../milestones/Installed-Version-Activation.milestones.org][IVA]] M5; the pending Windows installer decision MSI1 (voice-mgr, =bpp-msi-only-question.md=, 2026-11-25, audit rows 10 and 14, § 3.5)
+  :END:
+
+* Observed
+
+  Our NSIS installer uses electron-builder's default running-app check.
+  =installer.nsh= defines only =customInit= (the WinFsp prompt); it does not
+  define =customCheckAppRunning=, so electron-builder's =CHECK_APP_RUNNING=
+  inserts its own =_CHECK_APP_RUNNING=. That macro runs from the install
+  section (=installSection.nsh=, twice) and from the uninstaller
+  (=uninstaller.nsh=, first line), so it runs on every install over an
+  existing one, every upgrade (which also runs the old version's
+  uninstaller silently) and every uninstall.
+
+  =_CHECK_APP_RUNNING= matches processes by *path*, not by name:
+
+  #+begin_example
+  Get-CimInstance -ClassName Win32_Process | ? {$_.Path -and $_.Path.StartsWith('$INSTDIR', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $_.ProcessId $0 }
+  #+end_example
+
+  When any such process exists it shows "appRunning" with =/SD IDOK=, so a
+  silent (=/S=) or =--updated= run answers OK by itself. It then runs
+  =KILL_PROCESS ... 0= (=Stop-Process=), waits, and runs =KILL_PROCESS ... 1=
+  (=Stop-Process -Force=) in a retry loop. =Stop-Process= terminates the
+  process (=Process.Kill=) with or without =-Force=; =-Force= only skips the
+  confirmation for processes of other users
+  (<https://learn.microsoft.com/powershell/module/microsoft.powershell.management/stop-process>).
+  No process is asked to close first.
+
+  On Windows today every long-lived Agent Harbor process runs from the
+  install directory: the GUI (=Agent Harbor.exe=), =resources\cli\ah-background.exe=,
+  and the daemon, session runners (=ah agent record=), =llm-api-proxy.exe=
+  and =agentharborfs-winfsp-host.exe=, all from =resources\cli\=, because
+  the Windows activation store (IVA M5) is not built. So an upgrade or
+  uninstall of the NSIS package terminates the GUI, the Background Process,
+  the daemon and every live agent session, without warning under =/S=.
+
+* Expected
+
+  - [[file:../specs/Packaging.md][Packaging.md]] § "Packaged Component Upgrade Stance": for the GUI shell,
+    "Running GUI processes are not force-quit to protect active sessions";
+    for =ah-background= (packaged in "Windows =resources/cli="), "never
+    force-quit by a package upgrade". The table's default is that
+    "long-running processes keep using the version they started from".
+  - PKG-AREQ8 item 13 (operator decision 2026-11-24) defines what is *not*
+    a force-quit (a SIGTERM restart of =ah-background=, a quit of a GUI
+    with no live sessions) and states that "a SIGKILL, or a quit of a GUI
+    with live sessions, still is". =TerminateProcess= is the Windows
+    equivalent of SIGKILL, and the installer applies it whether or not
+    sessions are live.
+  - [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § "Summary": a package upgrade "must be able to
+    start the new daemon binary, hand off daemon-owned listeners and adopt
+    active sessions, then shut down the old daemon only after the new
+    daemon is serving". § "Windows": "MSI/NSIS updates install or update
+    the package source, activate the new version directory, update
+    =current.json= atomically, then ask the old daemon to hot-upgrade".
+
+  The specs do not say what an uninstall does with live sessions. Not
+  specified. Proposed: the same rule as an upgrade, refuse rather than
+  kill while sessions are live, unless the user forces it.
+
+* Evidence
+
+  #+begin_src sh
+  git -C agent-harbor show origin/agents:electron-app/build-resources/installer.nsh | grep -n macro   # customInit only
+  git -C agent-harbor show origin/agents:electron-app/electron-builder.yml | sed -n '/^nsis:/,/^msi:/p'
+  git -C agent-harbor show origin/agents:electron-app/package.json | grep '"electron-builder"'      # 26.18.1
+  curl -sfL https://unpkg.com/app-builder-lib@26.18.1/templates/nsis/include/allowOnlyOneInstallerInstance.nsh | sed -n '/^!macro CHECK_APP_RUNNING/,/^!macroend/p;/^!macro KILL_PROCESS/,/^!macroend/p;/^!macro _CHECK_APP_RUNNING/,/^!macroend/p'
+  curl -sfL https://unpkg.com/app-builder-lib@26.18.1/templates/nsis/uninstaller.nsh | grep -n CHECK_APP_RUNNING
+  curl -sfL https://unpkg.com/app-builder-lib@26.18.1/templates/nsis/installSection.nsh | grep -n CHECK_APP_RUNNING
+  #+end_src
+
+  That the processes listed above run from =$INSTDIR= is from the stance
+  table (=ah-background= in "Windows =resources/cli=") and
+  Daemon-Hot-Upgrades.md § "Windows" ("Packages that launch =ah agent
+  record= directly from installer-owned =resources\cli\ah.exe= are not
+  hot-upgrade capable"), not from a process listing on a Windows install.
+
+  The MSI is not covered by this issue: it does not run this macro, and
+  Windows Installer's Restart Manager shuts applications down under a
+  silent install instead, which the same decision has to settle.
+
+* Suggested direction
+
+  This is part of the Windows installer decision pending as MSI1 in
+  =bpp-msi-only-question.md=:
+
+  - *MSI1 (a), NSIS only* (recommended there): define our own
+    =customCheckAppRunning= in =installer.nsh=, which replaces
+    electron-builder's macro on every route (the updater, the install
+    script, a manual re-run, the uninstaller). It asks =Agent Harbor.exe=
+    and =ah-background.exe= to close through their quit path, never with
+    =Stop-Process=; if any other process still runs from =$INSTDIR= it
+    kills nothing and aborts (exit code 3 under =/S=, a message
+    interactively: "Agent Harbor has running sessions; finish or stop them
+    and try again"). The app applies a downloaded update only when the
+    daemon reports no live sessions, and otherwise keeps it "pending
+    restart", as PKG-AREQ8 item 13 does on macOS.
+  - *MSI1 (b), MSI only*: this macro goes away with NSIS, but Restart
+    Manager cannot refuse an install; a silent MSI shuts the same
+    processes down, so our own updater and the install script would have
+    to check for live sessions before running =msiexec=.
+  - *MSI1 (c), both*: needs both of the above.
+
+  Test-first: an NSIS contract test that =installer.nsh= defines
+  =customCheckAppRunning= and contains no =Stop-Process= / =taskkill=, and
+  a Windows end-to-end test that an =/S= upgrade with a live session exits
+  non-zero and leaves the session's runner running.
+
+  Once IVA M5 moves runners into the activation store, the refusal narrows
+  to "no process but the GUI and the Background Process in the install
+  directory", and the upgrade can hand the daemon over instead.
+
+* Related
+
+  - [[file:../specs/Packaging.md][Packaging.md]] PKG-AREQ8 item 13; § "Packaged Component Upgrade Stance".
+  - [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § "Summary", § "Windows".
+  - [[file:../milestones/Installed-Version-Activation.milestones.org][Installed-Version-Activation]] M5 ("Windows Installer Activation").
+  - =issues/2026-11-25-the-windows-release-signs-its-installers-after-electron-builder-packs-them-so-every-binary-inside-is-unsigned.org=,
+    the other defect of the same audit.
+
+* Resolution (2026-11-25)
+
+  The operator chose MSI only (MSI1 (b), Zahary Karadjov, 2026-11-25,
+  =bpp-answers-2026-11-25.md= Part 6: "Drop NSIS: target, installer.nsh,
+  recipes, toolset and tests ... The MSI stays dual-purpose. Fix the
+  per-machine Path component"). The NSIS installer is no longer built, so
+  its =CHECK_APP_RUNNING= kills nothing any more:
+
+  - =electron-builder.yml=: =win.target= is =msi= alone and the =nsis:=
+    block is gone; =build-resources/installer.nsh= is deleted.
+  - The =build-electron-windows-nsis= and =-nsis-arm64= recipes, the NSIS
+    toolset (=electron-builder-nsis=, =-nsis-resources= in =repro.nim=,
+    =ELECTRON_BUILDER_NSIS_DIR= in =scripts/electron-builder-windows-toolsets.sh=)
+    and the =windows-nsis= release-gate family are removed.
+  - Release and CI collect, verify and install-test the MSI only
+    (=collect-windows-artifacts.ps1=, =verify-windows-installer-signatures.ps1=,
+    =assert-ah-webui-installed-windows.ps1=).
+  - =windows_packaging_contract_tests.rs= =windows_ships_only_the_msi= fails
+    if an NSIS target, =nsis:= block, =installer.nsh= or NSIS recipe returns.
+  - specs/Packaging.md § Windows Packaging describes the MSI-only Windows.
+
+  The same force-close question remains for the MSI: a silent MSI shuts
+  running processes down through Restart Manager. That is recorded
+  separately, in
+  [[file:2026-11-25-a-silent-msi-install-or-upgrade-shuts-down-running-agent-harbor-sessions-through-restart-manager.org][a silent MSI install or upgrade shuts down running Agent Harbor sessions through Restart Manager]],
+  and its fix belongs to the Windows updater design (UPD2).
+
+** The NSIS vs MSI audit, for migration
+
+   Every behaviour difference between the two installers as they were on
+   origin/agents before NSIS was dropped (from =bpp-msi-only-question.md=
+   § 1, verified from =electron-builder.yml=, =installer.nsh=,
+   =msiWinFsp.cjs= and app-builder-lib 26.18.1's templates and source;
+   nothing was built on Windows, and rows marked † needed a real build to
+   confirm). It is kept for migration: an installation made by an earlier
+   release's NSIS installer behaves as its column says.
+
+  | # | Behaviour | NSIS (=Agent Harbor Setup <ver>[-arm64].exe=) | MSI (=Agent Harbor <ver>[ arm64].msi=) |
+  |---+---+---+---|
+  | 1 | Install scope | *Per machine only.* =perMachine: true= defines =INSTALL_MODE_PER_ALL_USERS=, so there is no mode page and UAC is always needed. | *Dual-purpose.* =ALLUSERS=2= + =MSIINSTALLPERUSER=1=: per user by default; "everyone" in InstallScopeDlg sets =ALLUSERS=1=. |
+  | 2 | Default directory | =$PROGRAMFILES64\Agent Harbor= | Per user =%LOCALAPPDATA%\Programs\Agent Harbor=; per machine =ProgramFiles64Folder\Agent Harbor= |
+  | 3 | Directory choice | Always (=allowToChangeInstallationDirectory=); =/D=<dir>= silent | Dialog only on the per-machine branch; =APPLICATIONFOLDER=<dir>= on the command line |
+  | 4 | Unattended | =/S= | =/qn= (=/passive=) |
+  | 5 | =Path= | *Not changed* | Appends =[APPLICATIONFOLDER]resources\cli= to the *user* =Path= (HKCU, =System="no"=), even in a per-machine install †; removed on uninstall (WQ8) |
+  | 6 | WinFsp missing | MessageBox: "Agent Harbor requires WinFsp for filesystem isolation and sandboxing … Do you want to continue installing Agent Harbor anyway?" Yes/No; *No aborts*; skipped under =/S= | JScript =Session.Message= warning with the winfsp.dev URL; =Return="ignore"=, so it *cannot abort*; shown only at =UILevel >= 4=, so not under =/qn= or =/passive= |
+  | 7 | License page | LICENSE (AGPL) page | None (the template skips WixUI's license dialog) |
+  | 8 | Shortcuts | Desktop (=always=) + Start menu, *all users'* (=SetShellVarContext all=); =KeepShortcuts= across upgrades | Desktop + Start menu in the installing scope (the user's, for per-user) |
+  | 9 | Run after finish | Finish-page checkbox; under =/S= only with =--force-run= | Exit-dialog checkbox "Run Agent Harbor" (assisted) |
+  | 10 | Running processes at install, upgrade or uninstall | =CHECK_APP_RUNNING=: every process whose *path starts with =$INSTDIR=* is =Stop-Process='d, then force-killed. Under =/S= the prompt auto-answers OK. | Restart Manager: full UI shows FilesInUse; *silent installs "always shut down applications and services"* |
+  | 11 | Upgrade mechanics | Runs the old version's uninstaller silently (keeping shortcuts), then installs | =MajorUpgrade= (UpgradeCode from =appId=, =AllowSameVersionUpgrades="yes"=) |
+  | 12 | Downgrade | No version check in the template; an older installer installs over a newer one | Refused: "A newer version of "Agent Harbor" is already installed." |
+  | 13 | Uninstall entry | =…\Uninstall\<GUID from appId>= under HKLM; DisplayName "Agent Harbor <ver>"; =QuietUninstallString= | Windows Installer's ARP entry under the install scope; DisplayName "Agent Harbor" |
+  | 14 | Uninstall removes | Install dir, shortcuts, its registry key; kills processes under =$INSTDIR= (row 10); app data kept (=deleteAppDataOnUninstall= default false) | Its components, shortcuts, the =Path= entry; Restart Manager as in row 10 |
+  | 15 | =agent-harbor://= handler | Neither installer registers it. The app calls =app.setAsDefaultProtocolClient= at run time (HKCU), and neither uninstall removes it. | same |
+  | 16 | Startup =Run= value | Neither installer writes it (open issue 2026-11-21) | same |
+  | 17 | Extra files | =elevate.exe= packed in (per-machine helper); the update metadata =latest.yml= + =.blockmap= are produced for this target only | No update metadata. Both carry the same =win-unpacked= tree, including =app-update.yml= (today pointing at =blocksense/agent-harbor=) |
+  | 18 | Exit codes | NSIS: 0 OK, 1 cancelled, 2 aborted by script | msiexec: 0, 3010, 1602, 1618, … (install.ps1 maps these) |
+  | 19 | Signing (release.yml) | =sign-windows-local.sh --skip-build= signs *after* electron-builder: the outer =.exe= (and every =.exe= in =release/<ver>/=, including =win-unpacked/=, *after* it has been packed). The embedded uninstaller and the packed =resources\cli\*.exe= therefore ship *unsigned* †, and =latest.yml=/=.blockmap= hash the unsigned installer. | The same: the outer =.msi= is signed, its packed contents are not † |
+  | 20 | arm64 name | =Agent Harbor Setup <ver>-arm64.exe= (=NsisTarget.installerFilenamePattern= adds the arch suffix for a single non-x64 arch) | =Agent Harbor <ver> arm64.msi= |
+  | 21 | Published where | Internal GitHub releases only; 0 downloads in every release (v0.4.0 to v0.6.17, both repos) | The same, plus channel 3 once signed (never yet) |
+
+   Row 5 changed with this decision: a per-machine MSI install now writes
+   the machine's =Path= (an HKLM-keyed component, =System="yes"=), and a
+   per-user one the user's. Row 19 is being changed separately (signing
+   inside electron-builder, MSI4 (a)).
+
+** Migration
+
+   - *No NSIS installation is known to exist.* Every NSIS and MSI asset ever
+     published (internal GitHub releases v0.4.0 to v0.6.17, both
+     repositories) has 0 downloads, none was published on channel 3, and no
+     fleet or infra code installs Windows packages. So no migration step is
+     run.
+   - *An MSI cannot upgrade an NSIS installation*, and the reverse: they
+     share no upgrade mechanism (row 11).
+   - *The install script still detects one* (specs/Packaging.md § Windows
+     Install Script, step 4): an uninstall entry named "Agent Harbor
+     <ver>" that is not a Windows Installer product and is per machine. It
+     stops with exit status 1, saying the installation was made "for all
+     users, by the Agent Harbor Setup (NSIS) installer of an earlier
+     release" and must be uninstalled from Settings, Apps first
+     (=install/install.ps1=, =Get-AhExistingDecision=; Pester
+     =Install.Tests.ps1=, "refuses a per-machine installation (the legacy
+     NSIS installer)").

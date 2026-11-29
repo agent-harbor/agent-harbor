@@ -8,6 +8,9 @@ A call brief is a Markdown document with these sections, in this order:
 - **Why now**, for urgent calls only: the urgency reason (one of the closed
   list in "Urgent Calls -> What counts as urgent") and the cost of waiting;
 - **Questions**, each with options and a recommendation;
+- **Expected questions** (optional): what the user is likely to ask, each
+  with a short answer drawn from the Facts, or "not known". They prepare
+  quick answers and do not bound the call (approved 2026-11-23);
 - **Facts**: repositories and branches, files, identifiers, figures, links,
   session and task ids;
 - **Not known**.
@@ -43,10 +46,14 @@ KINDS = ("call_request", "urgent")
 SITUATION = "Situation"
 WHY_NOW = "Why now"
 QUESTIONS = "Questions"
+EXPECTED = "Expected questions"
 FACTS = "Facts"
 NOT_KNOWN = "Not known"
 SECTIONS_CALL_REQUEST = (SITUATION, QUESTIONS, FACTS, NOT_KNOWN)
 SECTIONS_URGENT = (SITUATION, WHY_NOW, QUESTIONS, FACTS, NOT_KNOWN)
+# The answer an expected question gets when the brief does not know it
+# (the spec: "a short answer drawn from the Facts, or 'not known'").
+NOT_KNOWN_ANSWER = "Not known."
 
 # The Facts section's groups, in the spec's order, with their headings.
 FACT_GROUPS = (
@@ -62,9 +69,14 @@ FACT_GROUPS = (
 NOTHING_UNKNOWN = "Nothing recorded as unknown."
 
 
-def sections_for(kind: str) -> tuple[str, ...]:
-    """The section headings a brief of this kind has, in order."""
-    return SECTIONS_URGENT if kind == "urgent" else SECTIONS_CALL_REQUEST
+def sections_for(kind: str, expected: bool = False) -> tuple[str, ...]:
+    """The section headings a brief of this kind has, in order; with
+    `expected`, Expected questions follows Questions (the spec's order)."""
+    base = SECTIONS_URGENT if kind == "urgent" else SECTIONS_CALL_REQUEST
+    if not expected:
+        return base
+    at = base.index(QUESTIONS) + 1
+    return base[:at] + (EXPECTED,) + base[at:]
 
 
 @dataclass
@@ -79,6 +91,12 @@ class Question:
     options: list[Option]
     recommendation: str  # the label of the recommended option
     reason: str  # why that option
+
+
+@dataclass
+class ExpectedQuestion:
+    question: str  # what the user is likely to ask
+    answer: str  # a short answer from the Facts, or NOT_KNOWN_ANSWER with what the brief says
 
 
 @dataclass
@@ -97,6 +115,8 @@ class Brief:
     facts: dict[str, list[str]] = field(default_factory=dict)  # FACT_GROUPS keys -> items
     not_known: list[str] = field(default_factory=list)
     why_now: WhyNow | None = None
+    # Optional: an empty list renders no Expected questions section.
+    expected_questions: list[ExpectedQuestion] = field(default_factory=list)
 
 
 def validate(brief: Brief) -> list[str]:
@@ -134,6 +154,11 @@ def validate(brief: Brief) -> list[str]:
             problems.append(f"question {n} recommends {q.recommendation!r}, which is not one of its options")
         if not q.reason.strip():
             problems.append(f"question {n} gives no reason for its recommendation")
+    for n, e in enumerate(brief.expected_questions, 1):
+        if not e.question.strip():
+            problems.append(f"expected question {n} is empty")
+        if not e.answer.strip():
+            problems.append(f"expected question {n} has no answer")
     unknown_groups = set(brief.facts) - {key for key, _ in FACT_GROUPS}
     if unknown_groups:
         problems.append(f"unknown fact groups: {', '.join(sorted(unknown_groups))}")
@@ -164,6 +189,11 @@ def render(brief: Brief) -> str:
         out += [f"### {n}. {_one_line(q.question)}", "", "Options:", ""]
         out += [f"- **{o.label}.** {_one_line(o.description)}" for o in q.options]
         out += ["", f"**Recommendation:** {q.recommendation}. {_one_line(q.reason)}", ""]
+    expected = [e for e in brief.expected_questions if e.question.strip()]
+    if expected:
+        out += [f"## {EXPECTED}", ""]
+        out += [f"- **{_one_line(e.question)}** {_one_line(e.answer)}" for e in expected]
+        out += [""]
     out += [f"## {FACTS}", ""]
     for key, heading in FACT_GROUPS:
         items = [i for i in brief.facts.get(key, []) if i.strip()]
@@ -193,19 +223,63 @@ def section_body(markdown: str, title: str) -> str:
     return markdown[match.end():nxt.start() if nxt else len(markdown)].strip()
 
 
-def check_markdown(markdown: str, kind: str) -> list[str]:
+_EXPECTED_ITEM = re.compile(r"^- \*\*(.+?)\*\* (.+)$", re.MULTILINE)
+
+
+def expected_questions(markdown: str) -> list[tuple[str, str]]:
+    """The (question, answer) pairs of a brief's Expected questions section."""
+    return _EXPECTED_ITEM.findall(section_body(markdown, EXPECTED))
+
+
+# The heading of the talker summary's Expected-questions appendix (C9-4).
+TALKER_EXPECTED_HEADING = "Expected questions, with their answers:"
+
+
+def talker_summary(summary: str, markdown: str) -> str:
+    """The talker summary with the brief's Expected questions appended.
+
+    specs/Voice-Channel.md, the delegation item (C9-4, approved 2026-11-24 by
+    Zahary Karadjov): "The live responder's prompt carries the brief's
+    Expected questions with their answers, within the talker summary's 4000
+    tokens." The written summary may paraphrase some of them; the appendix
+    carries every one verbatim, so what the talker may answer from an
+    Expected question is exactly what the brief prepared. It is plain text,
+    one question and its answer per line, because the summary is spoken
+    context (no Markdown). A brief without Expected questions leaves the
+    summary unchanged."""
+    pairs = expected_questions(markdown)
+    text = summary.strip()
+    if not pairs:
+        return text
+    lines = [f"{_one_line(q)} {_one_line(a)}" for q, a in pairs]
+    return text + "\n\n" + TALKER_EXPECTED_HEADING + "\n" + "\n".join(lines)
+
+
+def check_markdown(markdown: str, kind: str, expected_questions_required: bool | None = None) -> list[str]:
     """Every way a brief's Markdown breaks the template for a call of `kind`.
 
     Checks the section headings (exactly the template's, in order: Why now
-    present for an urgent call and absent otherwise), a non-empty Situation,
-    at least one question with options and a recommendation, and a Why now
-    that names a reason from the closed list.
+    present for an urgent call and absent otherwise; Expected questions, if
+    present, right after Questions), a non-empty Situation, at least one
+    question with options and a recommendation, and a Why now that names a
+    reason from the closed list. Expected questions is optional (None);
+    True requires it, with at least one question and answer, and False
+    refuses it (a brief written before the section existed).
     """
     problems = []
-    expected = list(sections_for(kind))
     found = section_titles(markdown)
+    has_expected = EXPECTED in found if expected_questions_required is None else expected_questions_required
+    expected = list(sections_for(kind, has_expected))
     if found != expected:
         problems.append(f"sections {found} are not the template's {expected}")
+    if has_expected and EXPECTED in found:
+        body = section_body(markdown, EXPECTED)
+        items = [ln for ln in body.splitlines() if ln.strip()]
+        if not items:
+            problems.append("the Expected questions section is empty")
+        for ln in items:
+            if not _EXPECTED_ITEM.fullmatch(ln):
+                problems.append(f"expected question line {ln[:60]!r} is not '- **question** answer'")
     if not section_body(markdown, SITUATION):
         problems.append("the Situation section is empty")
     questions = section_body(markdown, QUESTIONS)

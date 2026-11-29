@@ -1,4 +1,4 @@
-3730
+3736
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -80,6 +80,7 @@ alikes
 alist
 alives
 aliyuncs
+ALLUSERS
 almalinux
 alnum
 Alpc
@@ -123,6 +124,7 @@ appleid
 AppleScript
 applesmc
 applicationcredential
+APPLICATIONFOLDER
 applypatch
 appname
 AppRole
@@ -444,6 +446,7 @@ CKPT
 cksum
 clangarm
 classmethod
+claudeai
 Cleura
 Clickability
 clickjacking
@@ -1834,6 +1837,7 @@ MSDOS
 msghdr
 msgpack
 msgrcv
+MSIINSTALLPERUSER
 msince
 MSIX
 MSRV
@@ -2535,6 +2539,7 @@ relid
 relname
 reloadable
 relogin
+relogs
 remarshals
 remediations
 remint
@@ -2688,6 +2693,7 @@ scanability
 scandir
 Scannability
 sccache
+SCCM
 Sceptical
 Schannel
 sched

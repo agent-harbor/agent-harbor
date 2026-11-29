@@ -48,7 +48,7 @@ pub fn repro_program() -> String {
     );
     assert!(
         found >= MINIMUM_REPRO,
-        "{program} is repro {version}; the Reprobuild cache backend needs 0.2.29 or newer (`repro cache key`, `explain`, `sharing`): move the repro-pin flake input or set AH_TEST_REPRO"
+        "{program} is repro {version}; the Reprobuild cache backend needs 0.2.29 or newer (`repro cache key`, `explain`, `sharing`): move the Reprobuild pin (metacraft-github-actions pins/reprobuild.json) or set AH_TEST_REPRO"
     );
     program
 }

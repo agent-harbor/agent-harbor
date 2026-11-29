@@ -83,7 +83,7 @@ mod failure_log;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -94,6 +94,10 @@ use ah_cli::session_import::{ConvertedSession, ImportOptions, convert_native_ses
 use ah_config_types::data_sources::{
     DataAccessPolicy, HumanAccess, LLM_CHAT_HISTORY_SOURCE, ReadBudget, SESSION_HISTORY_SOURCE,
     SourceAccessPolicy, SourceAgentPolicy,
+};
+use ah_local_db::chat_history::{
+    ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatRole, ChatSessionAccount, ChatSurface,
+    ChatTurn, UpsertChatSessionRequest,
 };
 use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
@@ -163,6 +167,9 @@ struct Harness {
     tmp: TempDir,
     ui_auth: Arc<UiAuth>,
     sdk_tokens: Arc<SdkTokenIssuer>,
+    /// The SDS3 migration lock, held by the test while it stands in for a
+    /// migration that is still running (see [`spawn_server_during_migration`]).
+    migration_lock: Option<std::fs::File>,
 }
 
 impl Drop for Harness {
@@ -183,6 +190,30 @@ async fn spawn_server_with(
     mode: DeploymentMode,
     rest_auth: bool,
     policy: DataAccessPolicy,
+) -> Harness {
+    spawn_server_inner(mode, rest_auth, policy, false).await
+}
+
+/// A server whose first start finds legacy chat history in `daemon.sqlite`
+/// to migrate, with the migration still running: the test holds
+/// `history.sqlite.migrate.lock`, which the migration takes first, until it
+/// takes [`Harness::migration_lock`] away. This is what the first start
+/// after an upgrade looks like for as long as the copy runs.
+async fn spawn_server_during_migration() -> Harness {
+    spawn_server_inner(
+        DeploymentMode::SingleUser,
+        true,
+        DataAccessPolicy::default(),
+        true,
+    )
+    .await
+}
+
+async fn spawn_server_inner(
+    mode: DeploymentMode,
+    rest_auth: bool,
+    policy: DataAccessPolicy,
+    during_migration: bool,
 ) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let recordings_dir = tmp.path().join("recordings");
@@ -207,6 +238,19 @@ async fn spawn_server_with(
     let (mut state, mut abort_handles) = deps.into_state_with_abort_handles();
     state.chat_history_keys = Arc::new(FixedKeys);
     let db = state.db.clone();
+    let migration_lock = if during_migration {
+        seed_legacy_history(&db).await;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(tmp.path().join("history.sqlite.migrate.lock"))
+            .expect("the migration lock file");
+        lock.lock().expect("hold the migration lock");
+        Some(lock)
+    } else {
+        None
+    };
     let ui_auth = Arc::clone(&state.ui_auth);
     let sdk_tokens = Arc::clone(&state.sdk_tokens);
     let server = Server::with_state(config, state).await.expect("server");
@@ -241,7 +285,57 @@ async fn spawn_server_with(
         tmp,
         ui_auth,
         sdk_tokens,
+        migration_lock,
     }
+}
+
+/// Put one chat session into the legacy SDS8 `chat_sessions` of `db`, so the
+/// first open of the index has a migration to run.
+async fn seed_legacy_history(db: &Database) {
+    let store = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        SymmetricKey::from_bytes([0x5a; 32]),
+    )
+    .await
+    .expect("open the legacy store");
+    let turn = |turn_index: u32, role, content: &str| ChatTurn {
+        turn_index,
+        role,
+        content: content.to_string(),
+        created_at: None,
+        model: None,
+        citations: Vec::new(),
+    };
+    store
+        .upsert_session(&UpsertChatSessionRequest {
+            session_id: "claude:default:legacy-1".to_string(),
+            provider: "claude".to_string(),
+            profile_name: "default".to_string(),
+            provider_conversation_id: Some("legacy-1".to_string()),
+            origin: ChatOrigin::Human {
+                surface: ChatSurface::Backfill,
+            },
+            cipher: ChatAeadCipher::Aes256Gcm,
+            created_at: "2026-10-01T08:00:00.000Z".to_string(),
+            updated_at: "2026-10-01T09:00:00.000Z".to_string(),
+            payload: ChatConversationPayload {
+                title: "Invented legacy conversation".to_string(),
+                provider_url: None,
+                model: None,
+                turns: vec![
+                    turn(0, ChatRole::User, "an invented question"),
+                    turn(1, ChatRole::Assistant, "an invented answer"),
+                ],
+                extra_metadata: BTreeMap::new(),
+            },
+            source: None,
+            account: Some(ChatSessionAccount {
+                account_key: "archived:1".to_string(),
+                label: None,
+            }),
+        })
+        .await
+        .expect("seed the legacy history");
 }
 
 #[derive(Clone)]
@@ -736,6 +830,50 @@ async fn occurrences_in_entry(h: &Harness, org_id: &str, session_id: &str, marke
         .sum()
 }
 
+/// [`occurrences_in_entry`] once the session's entry holds `marker`, or
+/// after 20 seconds: a live append is acknowledged before its frames reach
+/// the index (Hub Hot-Path Performance HHP-M5, I8: a session's flusher adds
+/// them after a debounce window, `ah_rest_server::session_index::APPEND_DEBOUNCE`),
+/// so a test that reads the entry without searching waits for it.
+async fn occurrences_once_indexed(
+    h: &Harness,
+    org_id: &str,
+    session_id: &str,
+    marker: &str,
+) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if entry_exists(h, org_id, session_id).await {
+            let found = occurrences_in_entry(h, org_id, session_id, marker).await;
+            if found > 0 || tokio::time::Instant::now() >= deadline {
+                return found;
+            }
+        } else if tokio::time::Instant::now() >= deadline {
+            return occurrences_in_entry(h, org_id, session_id, marker).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether the session has an index entry.
+async fn entry_exists(h: &Harness, org_id: &str, session_id: &str) -> bool {
+    let store = ah_local_db::history::open_history_backend(
+        EncryptedChatHistoryStore::open_for_session_index(h.db.pool().clone(), Arc::new(FixedKeys))
+            .await
+            .expect("open the index"),
+    )
+    .await
+    .expect("open the index store")
+    .into_index();
+    let mut tx = h.db.begin_tenant_tx(org_id).await.expect("tx");
+    let entry = store
+        .session_index_entry(tx.as_mut(), org_id, session_id)
+        .await
+        .expect("read the entry");
+    tx.commit().await.expect("commit");
+    entry.is_some()
+}
+
 fn default_org() -> String {
     TenantContext::default().org_id().as_str().to_string()
 }
@@ -1124,7 +1262,7 @@ async fn repeated_appends_and_finalizes_never_index_an_event_twice() {
     }
     for marker in ["UNIQUE-OCELOT-2", "UNIQUE-OCELOT-3", "UNIQUE-OCELOT-4"] {
         assert_eq!(
-            occurrences_in_entry(&h, &org, "fsa5-live-2", marker).await,
+            occurrences_once_indexed(&h, &org, "fsa5-live-2", marker).await,
             1,
             "{marker} after the appends"
         );
@@ -2020,6 +2158,32 @@ impl CliEnv {
             .env("TMPDIR", &self.tmpdir)
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
+        // `env_clear` alone leaves Windows unable to open a socket at all:
+        // Winsock's provider catalog expands registry-stored paths against
+        // `%SystemRoot%` in the PROCESS environment, not a global default, so
+        // a child missing it fails every connection with
+        // `WSAEPROVIDERFAILEDINIT` ("the requested service provider could
+        // not be loaded or initialized", os error 10106) before it ever
+        // reaches our code. Same OS-essential set as
+        // `ah_sandbox_windows::env_policy::ESSENTIAL_VARS`, minus the ones
+        // already set above.
+        #[cfg(windows)]
+        for name in [
+            "SystemRoot",
+            "SystemDrive",
+            "windir",
+            "PATHEXT",
+            "COMSPEC",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
         command
     }
 
@@ -2397,4 +2561,79 @@ async fn postgres_session_index_operations() {
         assert_eq!(rows, 0, "this build wrote to {table}");
     }
     tx.commit().await.expect("commit");
+}
+
+/// While the SDS3 migration of the legacy history runs (hours, on a large
+/// database), a search, an append and a finalize answer at once instead of
+/// waiting for it, and what they could not index is indexed when the store is
+/// ready. Before, `index_store` held the store slot across the whole open, so
+/// every one of them queued behind the migration.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_append_and_finalize_do_not_wait_for_the_history_migration() {
+    let mut h = spawn_server_during_migration().await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let org = default_org();
+    let patience = Duration::from_secs(10);
+
+    // A search is answered "not ready" at once.
+    let started = tokio::time::Instant::now();
+    let (status, body) = tokio::time::timeout(patience, search(&h, &owner, "NARWHAL"))
+        .await
+        .expect("a search must not wait for the migration");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "answered in {:?}",
+        started.elapsed()
+    );
+
+    // So is a chat-history read: its open used to start, or wait for, the
+    // migration inside the request.
+    let response = tokio::time::timeout(
+        patience,
+        owner
+            .apply(h.client.get(format!("{}/api/v1/chat-history/sessions", h.base_url)))
+            .send(),
+    )
+    .await
+    .expect("a chat-history read must not wait for the migration")
+    .expect("chat-history request");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // An append and a finalize of a live session are accepted, unindexed.
+    ah_local_db::test_insert_minimal_session_row(h.db.pool(), "mig-live-1", &org)
+        .await
+        .expect("session row");
+    let all = live_records(
+        1,
+        &[
+            user("Start the narwhal task."),
+            assistant("UNIQUE-NARWHAL-2 found later"),
+        ],
+    );
+    let (status, ack) =
+        tokio::time::timeout(patience, append(&h, &owner, "mig-live-1", None, &all, 2))
+            .await
+            .expect("an append must not wait for the migration");
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let status = tokio::time::timeout(patience, finalize(&h, &owner, "mig-live-1", None, 2))
+        .await
+        .expect("a finalize must not wait for the migration");
+    assert_eq!(status, StatusCode::OK);
+
+    // The migration ends: the store becomes ready, and the session the
+    // append and the finalize could not index is found.
+    drop(h.migration_lock.take());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = search(&h, &owner, "UNIQUE-NARWHAL-2").await;
+        if status == StatusCode::OK && hit_ids(&body) == vec!["mig-live-1".to_string()] {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the deferred session was never indexed: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

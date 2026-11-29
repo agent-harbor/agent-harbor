@@ -1,0 +1,144 @@
+#+TITLE: Membership is said to live in the root checkout and in the workspace source repository, and a dedicated or db-only source has no membership revision
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Workspace-Repositories.md, specs/Execution-Profiles.md, specs/CLI/workspace.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Workspace-Repositories.md= at =79a928ab07= states where project
+  membership lives in two ways.
+
+  § "Overview": "A workspace repository authors shared configuration and
+  project membership. Its checkout normally occupies the workspace root;
+  an explicitly selected dedicated repository may supply configuration
+  instead."
+
+  § "Configuration source and precedence": "The workspace repository is
+  normally the root checkout containing membership metadata and
+  `.agents/workspace.toml`. Configuration may instead come from a named
+  dedicated repository with a pinned commit and path." The same section
+  defines the three source kinds. =dedicated= reads a file "from the
+  pinned commit's tree in the object store of `repo`", and "**db-only**
+  reads no file."
+
+  § "Project materializer protocol", "Plain Git adapter": "The membership
+  file lives in the workspace source repository (`.agents/projects.toml`
+  unless the descriptor's `config` sets `membership-path`)".
+
+  The first two passages read as if membership stays with the root
+  checkout while configuration moves to a dedicated repository. The third
+  passage puts membership in "the workspace source repository", a term
+  that no passage defines. It is either the root or the configuration
+  source.
+
+  The revisions that select membership differ by caller:
+
+  - § "Project materializer protocol" (=ah workspace materialize=):
+    "--source <REPO@REV>  Workspace repository and source revision
+    (default: the workspace root checkout at HEAD)." A pure preview plans
+    "locally by the checkout and `HEAD` (what `ah workspace materialize`
+    resolves), on a server by the enrolled commit".
+  - =specs/Execution-Profiles.md= § "Pure preview": "by the commit the
+    checkout's `HEAD` names now locally, by the enrolled commit on a
+    server".
+  - =specs/CLI/workspace.md= § "ah workspace enroll": enrollment
+    accepts "its configuration source at the revision its workspace file
+    was loaded from (an uncommitted workspace file is refused)".
+  - § "Tracked branches": the server "plans every project of the catalog
+    at the accepted source revision through the workspace's
+    materializer", from "the resolution snapshot its preparer recorded
+    for that commit".
+
+  So the server keys membership by the accepted configuration-source
+  revision, and the local default keys it by the root's =HEAD=. With
+  =kind = "dedicated"= these are commits of two different repositories.
+  The snapshot that a local =ah workspace materialize= records (root at
+  =HEAD=) is then not the one the server looks up (the dedicated
+  repository's pinned commit). Two implementers can also read membership
+  from different repositories. With =db-only= there is no workspace file,
+  so enrollment's "revision its workspace file was loaded from" names
+  nothing, and no passage says where that workspace's membership comes
+  from.
+
+* Expected
+
+  One rule for where membership lives and which revision selects it, for
+  each source kind, that § "Configuration source and precedence", the
+  Plain Git adapter, =ah workspace materialize=, enrollment, the server's
+  tracked-branch sweep and pure preview all follow.
+
+  Not specified. Proposed: the workspace records a membership source
+  apart from the configuration source, each with its own repository and
+  revision. By default the membership source is the root checkout, and
+  for =dedicated= and =db-only= it is stated explicitly. Enrollment
+  accepts both revisions (for =db-only=, the membership revision alone).
+  Preparation, preview and the server sweep key the resolution snapshot
+  by the membership revision. The other answer is that membership always
+  lives in the configuration source, so a dedicated source carries
+  =projects.toml=. Then the § "Overview" sentence and § "Configuration
+  source and precedence" say so, the =--source= default follows the
+  declared source, and =db-only= stores membership in the DB scope.
+
+* Evidence
+
+  Demonstrated by a comparison over the documents at agent-harbor
+  =79a928ab07= (branch =agents=):
+
+  #+begin_src sh
+  git grep -n -e "containing membership" -e "may supply configuration instead" \
+    -e "membership file lives in the" -e "accept its configuration source at the revision" \
+    -e "the accepted source revision through" -e "by the commit the checkout's" \
+    -e "the workspace root checkout at HEAD" -e "reads no file" \
+    79a928ab07 -- specs/Workspace-Repositories.md specs/Execution-Profiles.md specs/CLI/workspace.md
+  #+end_src
+
+  #+begin_example
+  79a928ab07:specs/CLI/workspace.md:68:  and accept its configuration source at the revision its workspace file
+  79a928ab07:specs/Execution-Profiles.md:222:by the commit the checkout's `HEAD` names now locally, by the enrolled commit
+  79a928ab07:specs/Workspace-Repositories.md:11:repository may supply configuration instead. A project materializer maps project
+  79a928ab07:specs/Workspace-Repositories.md:155:The workspace repository is normally the root checkout containing membership
+  79a928ab07:specs/Workspace-Repositories.md:188:- **db-only** reads no file.
+  79a928ab07:specs/Workspace-Repositories.md:518:                           the workspace root checkout at HEAD).
+  79a928ab07:specs/Workspace-Repositories.md:534:the conformance suite is developed against. The membership file lives in the
+  79a928ab07:specs/Workspace-Repositories.md:584:the accepted source revision through the workspace's materializer, and each
+  #+end_example
+
+  The review snapshot =d99fdcbdc6= (=origin/dev=) has the same passages.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it in part. It corrected the reviewer's premise that
+  =projects.toml= stays in the root while configuration moves: the spec
+  does not say that. It says it in one place and the opposite in another.
+  The reader kept the two parts above: the unstated membership source for
+  dedicated and db-only sources, and the divergent revision defaults. It
+  did not read the code under =ah_rest_server::workspace_materializers= or
+  the preparer's snapshot index.
+
+  Searched every version of every file that has existed under =issues/= on =agents= (2677 blobs, read with =git cat-file --batch=) and under agent-harbor-pm =issues/= on =latest= (278 blobs) for =membership=, =projects.toml=,
+  =membership-path= and =dedicated (source|repository)=: no record of
+  this defect.
+
+* Related
+
+  - [[file:2026-11-29-a-materialized-workspace-tree-has-no-place-for-its-enrolled-identity-so-discovery-inside-it-finds-per-repository-workspaces.org]] (identity of the same prepared tree).
+  - [[file:2026-11-29-a-new-hosted-workspace-has-no-specified-operation-that-records-its-first-resolution-snapshot.org]] (the snapshot the server plans from).
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org= (WA milestones that implement dedicated sources and enrollment).
+
+* Confirmation
+
+  Confirmed by the document comparison under =* Evidence=: the
+  membership location is stated two ways, and the local and server
+  revisions name different repositories when the source is dedicated. A
+  test of the code would add to this: enroll a workspace with a
+  =dedicated= source at commit =C= whose root is at =R ≠ C=, run =ah
+  workspace materialize=, then ask the server for a preview of a project.
+  Assert that the preview finds the snapshot and that it plans the same
+  membership as the local materialization.

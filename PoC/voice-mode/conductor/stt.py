@@ -23,6 +23,17 @@ LOCAL_MODELS = {
     "tiny": "mlx-community/whisper-tiny",
 }
 DEFAULT_SPEECH_URL = "http://127.0.0.1:8771"
+# How long an idle pooled connection to the speech service may be reused.
+# The service is uvicorn, which closes an idle keep-alive connection after
+# 5 s (its timeout_keep_alive default,
+# https://www.uvicorn.org/settings/#timeouts); aiohttp keeps one for 15 s
+# (TCPConnector keepalive_timeout,
+# https://docs.aiohttp.org/en/stable/client_reference.html#tcpconnector).
+# A request sent as the server closes the connection then fails with
+# ServerDisconnectedError: VUC-R6 lost two of 585 requests that way,
+# each exactly 5.0 s after the previous reply. Dropping idle connections
+# well before the server does removes the race.
+KEEPALIVE_SECS = 3.0
 
 
 def wav_bytes(pcm16: bytes, rate=RATE) -> bytes:
@@ -45,7 +56,7 @@ def transcriptions_url(url):
 
 
 class HttpSTT:
-    def __init__(self, url, model=None, api_key=None, language="en"):
+    def __init__(self, url, model=None, api_key=None, language="en", keepalive_secs=KEEPALIVE_SECS):
         self.url = transcriptions_url(url)
         self.model = model or os.environ.get("STT_MODEL", "whisper-1")
         self.api_key = api_key or os.environ.get("STT_API_KEY")
@@ -53,7 +64,17 @@ class HttpSTT:
             self.api_key = os.environ.get("OPENAI_API_KEY")
         self.language = language
         self.name = f"{self.url} ({self.model})"
+        self.keepalive_secs = keepalive_secs
         self._session = None
+
+    def session(self):
+        """The client session, made on first use (inside the event loop),
+        whose pool drops idle connections after `keepalive_secs`."""
+        import aiohttp
+
+        if self._session is None:
+            self._session = aiohttp.ClientSession(connector=aiohttp.TCPConnector(keepalive_timeout=self.keepalive_secs))
+        return self._session
 
     async def warm(self):
         await self.transcribe(np.zeros(RATE // 2, dtype=np.int16).tobytes())
@@ -64,8 +85,6 @@ class HttpSTT:
         identifiers (screen.stt_prompt)."""
         import aiohttp
 
-        if self._session is None:
-            self._session = aiohttp.ClientSession()
         form = aiohttp.FormData()
         form.add_field("file", wav_bytes(pcm16), filename="turn.wav", content_type="audio/wav")
         form.add_field("model", self.model)
@@ -75,7 +94,7 @@ class HttpSTT:
         if prompt:
             form.add_field("prompt", prompt)
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        async with self._session.post(self.url, data=form, headers=headers,
+        async with self.session().post(self.url, data=form, headers=headers,
                                       timeout=aiohttp.ClientTimeout(total=60)) as r:
             if r.status != 200:
                 raise RuntimeError(f"STT {r.status}: {(await r.text())[:200]}")
@@ -90,10 +109,11 @@ class HttpSTT:
 class LocalSTT:
     """MLX Whisper on one worker thread (MLX binds its stream to a thread)."""
 
-    def __init__(self, model="small"):
+    def __init__(self, model="small", language="en"):
         from concurrent.futures import ThreadPoolExecutor
 
         self.model = LOCAL_MODELS.get(model, model)
+        self.language = language
         self.name = f"mlx-whisper {self.model}"
         self._pool = ThreadPoolExecutor(max_workers=1)
 
@@ -101,7 +121,7 @@ class LocalSTT:
         import mlx_whisper
 
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language="en",
+        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model, language=self.language,
                                         condition_on_previous_text=False, initial_prompt=prompt or None)
         return (result.get("text") or "").strip()
 
@@ -128,22 +148,23 @@ def _answers(url, timeout=1.0):
     return False
 
 
-def make_stt(spec, model=None):
+def make_stt(spec, model=None, language="en"):
+    """The STT for `spec`; `language`: the language it is pinned to (a Bulgarian call: "bg")."""
     if spec == "none":
         return None
     if spec == "auto":
         url = os.environ.get("VOICE_STT_URL")
         if url:
-            return HttpSTT(url, model)
+            return HttpSTT(url, model, language=language)
         if _answers(DEFAULT_SPEECH_URL):
-            return HttpSTT(DEFAULT_SPEECH_URL, model)
-        return LocalSTT(model or "small")
+            return HttpSTT(DEFAULT_SPEECH_URL, model, language=language)
+        return LocalSTT(model or "small", language=language)
     if spec == "local" or spec.startswith("local:"):
-        return LocalSTT(spec.partition(":")[2] or model or "small")
+        return LocalSTT(spec.partition(":")[2] or model or "small", language=language)
     if spec == "openai":
-        return HttpSTT("https://api.openai.com/v1", model or "gpt-4o-mini-transcribe")
+        return HttpSTT("https://api.openai.com/v1", model or "gpt-4o-mini-transcribe", language=language)
     if spec.startswith(("http://", "https://")):
-        return HttpSTT(spec, model)
+        return HttpSTT(spec, model, language=language)
     raise SystemExit(f"--stt: expected a URL, local[:model], openai, auto or none, got {spec!r}")
 
 

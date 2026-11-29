@@ -10,7 +10,9 @@
 
 mod common;
 
-use ah_areq_ledger::ops::{self, Proposal};
+use ah_areq_ledger::card::Person;
+use ah_areq_ledger::card_edit::CardStatus;
+use ah_areq_ledger::writes::{self, Decision, NewProposal};
 use ah_areq_ledger::{LedgerPolicy, StageClock, compute};
 use ah_rest_api_contract::areq_ledger::AreqListResponse;
 use chrono::{DateTime, Utc};
@@ -58,14 +60,21 @@ fn areq_ledger_rebuild_equals_incremental() {
             )
         }),
         Box::new(|fx| {
-            ops::propose(
-                fx.root(),
-                Proposal {
+            let input = fx.reader().read();
+            writes::propose(
+                &input,
+                NewProposal {
                     repo: "spec-repo".into(),
                     spec: "specs/S.md".into(),
+                    branch: None,
+                    namespace: None,
                     title: "Second spec requirement".into(),
                     text: "More.".into(),
-                    ..Default::default()
+                    words: "\"more, please\"".into(),
+                    conversation: Some("conv_1".into()),
+                    status: CardStatus::Proposed,
+                    by: "manager".into(),
+                    policy: Some("judgement".into()),
                 },
                 at(2),
             )
@@ -82,8 +91,22 @@ fn areq_ledger_rebuild_equals_incremental() {
         Box::new(|fx| fx.merge("product", "agents", "dev")),
         Box::new(|fx| {
             let input = fx.reader().read();
-            let key = ops::record_key("proposal:second-spec-requirement").unwrap();
-            ops::approve(fx.root(), &input, &key, None, None, at(3)).unwrap();
+            let by = Person {
+                person: "zahary".into(),
+                role: None,
+            };
+            writes::decide(
+                &input,
+                "spec-repo:S-AREQ2",
+                Decision::Approve {
+                    by,
+                    title: None,
+                    text: None,
+                },
+                "zahary",
+                at(3),
+            )
+            .unwrap();
         }),
     ];
     let mut last = None;
@@ -127,11 +150,11 @@ fn areq_ledger_rebuild_equals_incremental() {
 }
 
 #[test]
-fn an_unreadable_record_makes_the_ledger_incomplete_not_empty() {
+fn an_unreadable_journal_makes_the_ledger_incomplete_not_empty() {
     let fx = Fixture::new();
-    let dir = fx.root().join(".ah/areqs/proposed");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("broken.org"), "not a record").unwrap();
+    // A file where the Manager Journal directory should be.
+    std::fs::create_dir_all(fx.root().join(".ah")).unwrap();
+    std::fs::write(fx.root().join(".ah/manager-journal"), "not a directory").unwrap();
     let ledger = compute(
         &fx.reader().read(),
         &LedgerPolicy::default(),
@@ -141,4 +164,26 @@ fn an_unreadable_record_makes_the_ledger_incomplete_not_empty() {
     assert!(!ledger.complete);
     assert_eq!(ledger.errors.len(), 1);
     assert!(ledger.items.iter().any(|e| e.key == "product:P-AREQ1"));
+}
+
+#[test]
+fn the_fingerprint_changes_exactly_when_a_ref_moves() {
+    let fx = Fixture::new();
+    let mut reader = fx.reader();
+    assert_eq!(reader.fingerprint(), None, "nothing read yet");
+    let _ = reader.read();
+    let before = reader.fingerprint().expect("after a read");
+    assert_eq!(reader.fingerprint().unwrap(), before, "nothing moved");
+    // A commit on a branch (what a push or a fetch also does to a ref).
+    fx.commit_file(
+        "product",
+        "agents",
+        "milestones/Plan.milestones.org",
+        &Fixture::plan("planned", "=P-AREQ1="),
+    );
+    let moved = reader.fingerprint().unwrap();
+    assert_ne!(moved, before);
+    // A new tag moves it too.
+    fx.git("product", &["tag", "v9.9.9", "agents"]);
+    assert_ne!(reader.fingerprint().unwrap(), moved);
 }

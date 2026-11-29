@@ -25,6 +25,9 @@
 #                                        Standard library (review agents, skills, prompts)
 #   /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
 #                                        The Electron app (electron-builder's linux-unpacked)
+#   /usr/bin/agent-harbor-gui           - Stable launcher of the activated app
+#   /usr/share/applications/agent-harbor.desktop, /usr/share/icons/hicolor/*/apps/agent-harbor.png
+#                                        The desktop entry and its icons
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
@@ -67,8 +70,17 @@ priority: 'optional'
 #   system chromium, plus the GUI's desktop integration. APT and DNF install
 #   them by default; `--no-install-recommends` /
 #   `install_weak_deps=False` leaves them out on a headless host. A system
-#   chromium is soft: Electron is the default browser, and on Ubuntu 24.04 the
-#   name resolves to the snap transitional package, which pulls in snapd.
+#   chromium is soft: Electron is the default browser.
+# - chromium where it is a real package only (operator decision H3 (a),
+#   Zahary Karadjov, 2026-11-25): Debian and Fedora recommend it, Ubuntu does
+#   not. On Ubuntu 24.04 `chromium` is only the unversioned Provides of the
+#   snap transitional `chromium-browser`, which pulls in snapd. One .deb serves
+#   both, so it recommends `chromium (>= 1)`: a relation with a version is
+#   satisfied only by a real package or a versioned Provides (Debian Policy
+#   § 7.5, https://www.debian.org/doc/debian-policy/ch-relationships.html#virtual-packages-provides),
+#   so apt skips it on Ubuntu and installs Debian's chromium (any release has a
+#   version above 1). On Ubuntu `--browser chromium` needs a browser the user
+#   installs (docs/Installing-And-Upgrading.md).
 # - Arch: nFPM writes no `optdepends`, so the desktop-automation stack, nodejs
 #   and chromium are hard there (archlinux override).
 # - apk: no Electron library and no desktop stack. The bundled Electron is a
@@ -121,7 +133,7 @@ recommends:
   - ffmpeg
   - tesseract-ocr
   - nodejs
-  - chromium
+  - chromium (>= 1)
   - xdg-utils
   - libsecret-1-0
   - libnotify4
@@ -388,9 +400,68 @@ contents:
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/opt/agent-harbor/electron/
     type: tree
 
-  # M2: Desktop entry for Electron app
+  # The desktop integration electron-builder's .deb and .rpm installed
+  # (BPP-M2p, specs/Packaging.md § Package Hierarchy); postinstall.sh does
+  # the rest (chrome-sandbox mode, the desktop and MIME databases, AppArmor).
+  #
+  # The desktop entry starts the app through /usr/bin/agent-harbor-gui, the
+  # stable launcher, which runs the activated payload's
+  # opt/agent-harbor/electron/agent-harbor-gui.
   - src: ${DESKTOP_DIR}/agent-harbor.desktop
     dst: /usr/share/applications/agent-harbor.desktop
+    file_info:
+      mode: 0644
+
+  - src: ${LAUNCHER_DIR}/agent-harbor-launcher
+    dst: /usr/bin/agent-harbor-gui
+    file_info:
+      mode: 0755
+
+  # The app's icons (electron-app/assets/icons, through the desktop/icons
+  # link), under the name the desktop entry's Icon= gives, in the hicolor
+  # theme's sizes, the ones electron-builder installed
+  # (https://specifications.freedesktop.org/icon-theme-spec/latest/).
+  - src: ${DESKTOP_DIR}/icons/16x16.png
+    dst: /usr/share/icons/hicolor/16x16/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/24x24.png
+    dst: /usr/share/icons/hicolor/24x24/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/32x32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/48x48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/64x64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/128x128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/256x256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/512x512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+  - src: ${DESKTOP_DIR}/icons/1024x1024.png
+    dst: /usr/share/icons/hicolor/1024x1024/apps/agent-harbor.png
+    file_info:
+      mode: 0644
+
+  # The AppArmor profile postinstall.sh copies to /etc/apparmor.d where
+  # AppArmor accepts it (Ubuntu 24.04 and later).
+  - src: ${DESKTOP_DIR}/apparmor/agent-harbor
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/apparmor/agent-harbor
     file_info:
       mode: 0644
 
@@ -402,9 +473,15 @@ scripts:
   preremove: ${SCRIPTS_DIR}/preremove.sh
 
 # RPM-specific settings
+# %posttrans restores /usr/bin/agent-harbor-gui after electron-builder's
+# agent-harbor's %postun removed it, and names the snapshot socket's enable
+# command when an earlier package's removal left it disabled (BPP-M2p;
+# packaging/nfpm/scripts/posttrans-rpm.sh).
 rpm:
   group: 'Development/Tools'
   compression: xz
+  scripts:
+    posttrans: ${SCRIPTS_DIR}/posttrans-rpm.sh
 
 # DEB-specific settings
 deb:

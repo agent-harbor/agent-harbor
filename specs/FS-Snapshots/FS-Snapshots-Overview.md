@@ -123,8 +123,8 @@ Decided by Zahary Karadjov on 2026-11-20.
 
 Every consumer that prepares an isolated copy-on-write workspace uses this
 matrix through the one selection in § "Provider Selection (Auto)". That
-covers agent workspaces, starting points, and session views
-([Workspace Repositories](../Workspace-Repositories.md#full-workspace-starting-points-and-session-views)).
+covers agent workspaces, starting points, and session subsets
+([Workspace Repositories](../Workspace-Repositories.md#full-workspace-starting-points-and-session-subsets)).
 An experimental cell is never picked by `auto` unless this section says so.
 Interpose is used only when named
 (`--fs-snapshots agentharborfs-interpose`), or on macOS as the transport
@@ -666,6 +666,20 @@ running a test selects it itself:
 
 `scripts/check_test_daemon_selection.py` (the `verify-test-daemon-selection`
 hook) fails when a dev environment sets it or a test entry point does not.
+
+**A missing production daemon is reported, never replaced by the test daemon**
+(operator decision, 2026-11-23,
+[issue](../../issues/2026-11-17-ah-autostarts-the-snapshots-daemon-with-the-checkouts-test-daemon-script.org)).
+When a workspace needs the privileged snapshots daemon and its ping fails, `ah`
+does not look for or run `scripts/start-ah-fs-snapshots-daemon.sh` (the
+checkout's test-daemon script), outside the test harness and whatever
+`AH_FS_SNAPSHOTS_DAEMON_AUTOSTART` says. It fails the launch with a message that
+names the missing production daemon, the socket it tried and how to enable the
+`ah-fs-snapshots-daemon` system service. The test harness keeps starting its own
+test daemon through the test entry points above. A host whose daemon is down (for
+example after a reboot) therefore refuses snapshot-backed launches until the
+daemon is started, instead of silently working on a daemon that allows only the
+test dataset.
 
 A `release` build resolves these paths as if `AH_DEV_MODE` were unset
 ([Local-State-Channels.md § Build channels](../Local-State-Channels.md#build-channels)):

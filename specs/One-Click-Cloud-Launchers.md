@@ -1,7 +1,7 @@
 ---
 title: 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-24
 ---
 
 # 1-Click Cloud Launchers & IaC Modules (Self-Hosted OSS Edition)
@@ -41,7 +41,7 @@ hand. This specification closes that deployment gap across six cloud providers:
 - Separate the immutable OS root filesystem from a dedicated persistent data volume mounted at
   `/var/lib/ah` so appliance upgrades replace the boot image without touching the database, SVID
   CA keys, blind vault blobs, or `.ahr` session recordings.
-- Provide zero-touch HTTPS via automatic ACME (Let's Encrypt HTTP-01 / TLS-ALPN-01) when a DNS
+- Provide zero-touch HTTPS via automatic ACME (Let's Encrypt, HTTP-01 only) when a DNS
   domain is supplied, and automatic internal CA generation with SHA-256 certificate fingerprint
   pinning when launched on a raw public IP or private tailnet (Tailscale / NetBird / WireGuard).
 - Replace manual API-key file editing over SSH with a single-use initial admin bootstrap token
@@ -91,9 +91,10 @@ Every cloud image and 1-click stack provisions two storage volumes:
 ├── db/                      (0700, ah:ah)
 │   ├── daemon.sqlite        # Default single-org SQLite WAL database
 │   ├── daemon.sqlite-wal
-│   └── backups/             # Hourly zstd-compressed online SQLite/pgBackRest snapshots
+│   └── backups/             # Hourly zstd-compressed online SQLite snapshots (sqlite only)
 ├── postgresql/              (0700, postgres:postgres)
-│   └── 16/                  # Populated when database_backend = "postgresql" is selected
+│   ├── 16/                  # Populated when database_backend = "postgresql" is selected
+│   └── pgbackrest/          # The pgBackRest repository (postgresql only; § Backups of the PostgreSQL profile)
 ├── recordings/              (0750, ah:ah)
 │   └── <session-id>/        # Uploaded events.ahr session archives & snapshot indexes
 │       └── events.ahr
@@ -113,9 +114,10 @@ Every cloud image and 1-click stack provisions two storage volumes:
   (`crates/ah-local-db/src/connection.rs`, which explains why `NORMAL` can lose a committed
   transaction on power loss); this spec previously said `NORMAL`.
 - **`postgresql` (Recommended for single-org teams with 10–250 executors, ≥ 4 vCPU / 8 GiB RAM)**:
+  _(Amended 2026-11-26, decision K: the 8 GiB is enforced at boot, § Runtime Selection §6.)_
   Enables `services.agent-harbor.postgresql` (`nix/nixos-modules/ah-postgresql.nix`) storing
   PostgreSQL 16 data under `/var/lib/ah/postgresql/16/` with PgBouncer transaction pooling and
-  `pgBackRest` retention. PostgreSQL is reachable only over its local socket, so the appliance
+  `pgBackRest` backups (§ Backups of the PostgreSQL profile). PostgreSQL is reachable only over its local socket, so the appliance
   defaults `database.enableSSL` to `false` (_amended 2026-11-14_; the module's own default of
   `true` cannot evaluate without a certificate, and an operator who exposes PostgreSQL sets it back
   with certificate paths). The units are ordered after the volume
@@ -130,6 +132,44 @@ is made at boot from `AH_DATABASE_BACKEND` in `/etc/ah/hub-launcher.env` (absent
 not at image build time, and one image serves both; an operator's own NixOS configuration still sets
 `database.backend` as before. The rules, including what a volume that already holds the other
 database's data does, are in § Runtime Selection of TLS Mode and Database (Appliance Image) §2.
+
+#### Backups of the PostgreSQL profile
+
+_Added 2026-11-26 (M6; J, approved 2026-11-26 by operator, relayed by fm-mgr; the earlier text only
+said that "pgBackRest keeps the backups"). The encryption choice below is approved 2026-11-27 by
+operator, relayed by fm-mgr._ In PostgreSQL mode, and only then (the units
+are gated on the `db-postgresql` selection marker, so in SQLite mode none of them exists as a running
+unit and `postgresql/pgbackrest/` is never created), the appliance keeps its backups with
+[pgBackRest](https://pgbackrest.org/):
+
+- **Repository.** `/var/lib/ah/postgresql/pgbackrest/` on the data volume (`0700`,
+  `postgres:postgres`), next to the cluster (`postgresql/16/`). It therefore follows a retained
+  volume. It is seen by the units through the same bind view as the cluster
+  (`/run/ah-postgresql/pgbackrest`) because the volume's root is the hub account's private
+  directory. A backup on the same volume does not protect against losing the volume; copying the
+  repository elsewhere is the operator's job and is not built.
+- **WAL archiving.** `archive_mode = on`; every WAL segment is pushed to the repository
+  (`archive-push`), so a restore can replay to the end of the archive.
+- **Schedule and retention** (the module's defaults, `services.agent-harbor.postgresql.backup`):
+  a full backup on Sunday 02:00, a differential one Monday to Saturday 02:00, an incremental one at
+  02:00, 08:00, 14:00 and 20:00 (`pgbackrest-full|diff|incr.timer`, `Persistent`); two full and
+  seven differential backups are kept, and pgBackRest expires the WAL of the backups it expires.
+  `pgbackrest-stanza-create.service` creates the stanza `agent-harbor` once PostgreSQL runs and
+  checks that archiving reaches the repository.
+- **Encryption.** The repository is not encrypted by pgBackRest (the module's option is set to
+  `false` on the appliance): an appliance has no operator-held secret at first boot, and a
+  passphrase stored beside the repository on the same volume would add nothing. At-rest protection
+  is the cloud volume's. An operator who wants it sets the module's `backup.encryption` options. Revisit when a
+  copy-off-volume feature is specified.
+- **Restore.** `sudo ah-hub-pgbackrest <pgbackrest arguments>` runs pgBackRest as `postgres` in the
+  view of the volume the units use. `sudo ah-hub-pgbackrest --stanza=agent-harbor info` lists the
+  backups. To inspect a backup without touching the live cluster, restore into a fresh directory
+  with `--pg1-path=/run/ah-postgresql/<new-directory> restore` and start a second server on it. To
+  replace the live cluster: stop `ah-fleet-hub.service` and `postgresql.service`, run
+  `sudo ah-hub-pgbackrest --stanza=agent-harbor --delta restore` (add `--type=time
+--target='<timestamp>'` for point-in-time recovery), then start PostgreSQL and the hub. The
+  VM test restores a backup, with WAL written after it, into a fresh directory and a second
+  server and checks the data.
 
 #### Single-owner PostgreSQL mode
 
@@ -281,17 +321,20 @@ and an ACME contact email (`AH_ACME_EMAIL=ops@example.com`):
 1. The reverse proxy (`ah-load-balancer`, nginx) binds TCP ports `80` and `443`.
 2. Port `80` serves ACME HTTP-01 challenges and redirects all other traffic (`308 Permanent Redirect`)
    to `https://<AH_PUBLIC_DOMAIN>`.
-3. Port `443` negotiates TLS 1.3 / TLS 1.2 with a Let's Encrypt certificate (HTTP-01, through NixOS's
-   ACME module) and proxies `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket
+3. Port `443` negotiates TLS 1.3 / TLS 1.2 with a Let's Encrypt certificate (HTTP-01, ordered by an
+   ACME client: `lego`, run by the hub module's `ah-hub-acme.service`, on the appliance image; NixOS's
+   ACME module in an operator's own build-time configuration) and proxies `/api/*`, `/badges/*`, and WebUI routes (including SSE and WebSocket
    attach upgrades) to the local `ah server start` listener on `127.0.0.1:3001` (the module's
    `rest.port`).
 
 The contact email is required (amended M2): NixOS's ACME module refuses to register an account
-without one, so a launcher whose user supplies none must supply its own address. TLS-ALPN-01 is not
-offered (amended M2): the nginx and NixOS ACME path validates by HTTP-01 only.
+without one, and the appliance's `lego` unit keeps that rule, so a launcher whose user supplies none
+must supply its own address. TLS-ALPN-01 is not offered (amended M2; reworded 2026-11-24): both the
+appliance's `lego` unit, which is configured for HTTP-01 only, and NixOS's ACME path validate by
+HTTP-01 only.
 
-_Amended 2026-11-23 (M6; approved 2026-11-23 by operator, relayed by fm-mgr; the wording is the
-implementer's reading of the approval and awaits the operator's review):_ on the appliance image the
+_Amended 2026-11-23 (M6; approved 2026-11-23 by operator, relayed by fm-mgr; the wording, `lego` from
+the hub module's own unit, confirmed as written: approved 2026-11-27 by operator, relayed by fm-mgr):_ on the appliance image the
 certificate is issued by `lego`, the ACME client, run from the hub module's own unit with the domain
 and the email of the recorded choice, not by NixOS's `security.acme` module. That module's domain,
 virtual host and certificate paths are evaluated into the Nix store at build time, while on the image
@@ -303,6 +346,19 @@ setting it there is an unknown key (§1). The statements above about the ACME mo
 requirement describe an operator's own NixOS configuration; the launcher still requires the email, so
 the same input is refused in both. In every mode other than `acme` the ACME units and timers exist in
 the image but are inactive and never started: nothing renews, requests or contacts an ACME directory.
+
+_Amended 2026-11-24 (M6; stage 5 of the runtime selector; approved 2026-11-26 by operator, relayed by fm-mgr):_ how the appliance's unit
+behaves, as implemented. `ah-hub-acme.service` is a oneshot started by `ah-hub-acme.timer`, 30 seconds
+after boot and then one hour after each run (a failed order is retried by the same timer; Let's
+Encrypt allows five failed validations per hour for one name), and it orders with `lego run` when
+`acme/certificates/<domain>.crt` is absent and checks with `lego renew --days 30` otherwise. The
+challenge is written to a webroot on tmpfs (`/run/ah-hub/acme-challenge`) and answered by nginx on port
+`80`; every other path there is the `308`. lego's account and certificates live under `acme/` on the
+data volume, so a retained volume keeps them. Until the first certificate exists, port `443` serves a
+self-signed placeholder certificate for the domain (valid for 30 days, a new key at every boot, named
+"ACME placeholder", never the internal CA's); a successful run points the TLS slot at the issued
+certificate and restarts nginx onto it, a run that changes nothing restarts nothing. A failed order
+fails the unit, is logged with its reason and leaves the slot as it was.
 
 ### Mode 2: Raw IP or Tailnet Hostname with Internal CA (`tls_mode = "internal-ca"`)
 
@@ -340,7 +396,7 @@ carries no `_fp_` suffix; the operator's certificate must be trusted by the clie
 
 ## Runtime Selection of TLS Mode and Database (Appliance Image)
 
-_Amended 2026-11-21 (M6; decision A; approval pending):_ the section is new. The operator decided
+_Amended 2026-11-21 (M6; decision A; approved 2026-11-26 by operator, relayed by fm-mgr):_ the section is new. The operator decided
 on 2026-11-21 (relayed by fm-mgr) that the OSS Hub appliance is **one image per architecture**,
 and that a first-boot unit of the hub module reads `/etc/ah/hub-launcher.env` and selects, at
 boot, the TLS mode (ACME, operator certificate, internal CA) and the database (SQLite or
@@ -377,15 +433,15 @@ The selection inputs are the launcher document's two environment files, written 
   reads it only to check its characters and refuses a malformed value in the same way as §6.
 
 What the launcher document guarantees: it writes `hub-launcher.env` in every launch, with the five
-TLS keys always present (a parameter the user did not give is written as an empty value, and
-`AH_TLS_MODE` as `auto` when no mode was forced), one `KEY=value` per line, each value restricted to
+TLS keys and `AH_DATABASE_BACKEND` always present (a parameter the user did not give is written as
+an empty value, `AH_TLS_MODE` as `auto` when no mode was forced and `AH_DATABASE_BACKEND` as
+`sqlite` when no database was chosen), one `KEY=value` per line, each value restricted to
 the characters above so that no value can inject a line or a variable. It refuses, before any
 instance exists, what the selector refuses: ACME without both a domain and an email, a certificate
 without a key or the reverse, a relative path. `AH_DATABASE_BACKEND` is a new key of this contract.
-The launcher of this repository does not write it yet (the launcher gains a database parameter,
-written as one of the two values; this is implementation work recorded in the milestone),
-so the selector MUST treat its absence as `sqlite`, which is what every launcher document written
-before the key existed means. The file format the selector accepts is strict: blank lines and
+The launcher of this repository writes it in every document (the launcher's database parameter,
+written as one of the two values), but the selector MUST still treat its absence as `sqlite`, which
+is what every launcher document written before the key existed means. The file format the selector accepts is strict: blank lines and
 lines starting with `#` are ignored; every other line is `KEY=value` with no quoting, no `export`
 and no whitespace around `=`; a malformed line, a duplicate key or a key not listed above is a
 refusal (§6), because a newer launcher's key that this image does not understand must not be
@@ -418,7 +474,8 @@ are given, else **acme** when a public domain is given, else **internal-ca**. Th
   `postgresql`, PostgreSQL 16 data lives under `/var/lib/ah/postgresql/16/` (`0700`,
   `postgres:postgres`), the hub runs in single-owner PostgreSQL mode (§ Single-owner PostgreSQL
   mode), `db/daemon.sqlite` holds only the per-host state that section keeps on SQLite, and the
-  SQLite snapshot timer is not active (pgBackRest keeps the PostgreSQL backups).
+  SQLite snapshot timer is not active (pgBackRest keeps the PostgreSQL backups in
+  `/var/lib/ah/postgresql/pgbackrest/`, § Backups of the PostgreSQL profile).
 - **What the TLS choice implies on `/var/lib/ah`.** `internal-ca` creates and renews
   `identity/tls-internal/`; `acme` populates `acme/certificates/`; `custom` creates neither. A mode
   that is not selected leaves its directory absent or untouched (an `identity/tls-internal/` that a
@@ -445,8 +502,9 @@ Per TLS mode:
 
 In `acme` mode, while issuance is pending or has failed, port `443` MUST NOT serve a certificate of
 the internal CA or of any other mode; a clearly placeholder certificate that no client trusts MAY be
-served so that nginx can start (NixOS's own ACME module does this; the `lego` unit of the image MUST
-do the equivalent, a certificate generated for the purpose and not issued by the internal CA), so a
+served so that nginx can start (NixOS's own ACME module does this; the image does the equivalent in
+`ah-hub-tls-slot.service`, a self-signed certificate generated for the purpose and not issued by the
+internal CA), so a
 client either verifies the ACME certificate or fails to verify, never connects to a weaker mode. A failed issuance is not a
 selection failure (§6): the mode was validly selected, and the ACME unit's own failure is reported
 by `ah server status` and the journal.
@@ -458,6 +516,40 @@ reports `database: sqlite` or `database: postgresql`. `GET /api/v1/healthz` keep
 endpoint, and the endpoint answers only when the hub runs, which (§4, §6) it does only after a
 successful selection. `ah server status` also prints the recorded choice, its source (the launcher
 document, or a volume adopted without a record) and any drift (§5).
+
+_Amended 2026-11-24 (M6; stage 6 of the runtime selector; wording proposed by the implementer, the
+operator reviews it):_ the lines are, in this order, each one `label: value` (the `tls` lines repeat
+once per fact of the mode):
+
+```text
+tls: acme | custom | internal-ca
+tls domain: <domain>                                (acme)
+tls certificate subject: <subject>                  (custom)
+tls root fingerprint: <sha256 of the root's SPKI>   (internal-ca)
+tls root expires: <RFC 3339> (in N days)            (internal-ca)
+tls certificate expires: <RFC 3339> (in N days | EXPIRED N days ago)
+tls certificate: none issued yet (port 443 serves a placeholder)   (acme, before the first issuance)
+acme: last run ok|failed at <time>: <message> | no run has finished yet   (acme)
+database: sqlite | postgresql
+database connectivity: ok (<detail>) | FAILED (<reason>)
+selection: recorded <time>, from the launcher document | from a volume adopted without a record
+selection drift: none | changed <KEY>...; the recorded choice stays in force | the launcher file is invalid now (<reason>); ...
+```
+
+A refused selection (§6) replaces all of it with `selection: refused` and the message of the refusal
+on the next line. The drift is computed when `status` runs, from the launcher file as it is now
+against the record (so an edit made after the boot shows at once, not only after the next boot);
+without the privilege to read the record, `status` falls back to the tmpfs outputs of the selection
+unit and says that the record is not readable. The `acme:` line reports the last run of
+`ah-hub-acme.service` from the one-line file `/run/ah-hub/acme-status` that the unit writes
+(`<ok|failed> <RFC 3339 time> <message>`; it lives on tmpfs, so after a boot it reads "no run has
+finished yet" until the unit has run). The exit status is `1` when the hub is not running, when the
+selection was refused, or when the selected database does not answer; a failed ACME run alone does
+not change it (above). The SQLite check is `PRAGMA quick_check` on a read-only connection; an
+encrypted `daemon.sqlite` (no plain SQLite header) is reported as not checked here, because its key
+is the hub's. When `status` runs as root it makes the database probes as the account that owns the
+file (SQLite) or as the role named by the URL (PostgreSQL, whose `peer` authentication needs that
+account), never as root, so a probe cannot leave root-owned files in the hub's data.
 
 ### 4. Ordering
 
@@ -475,9 +567,16 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
    timers, the SQLite snapshot timer, `ah-hub-first-boot.service`, `ah-fleet-hub.service`,
    `ah-enrollment-daemon.service`, and
 3. before `ah-bootstrap-from-carrier.service`, the consumer of the bootstrap payload: the payload
-   enrolls over loopback and carries no TLS pin, so it does not depend on the mode, but the consumer
-   must not start in a boot whose selection was refused, and the first-boot token's `_fp_` suffix
-   depends on the mode.
+   enrolls over loopback and carries no TLS pin, so it does not depend on the mode, but the enrolling
+   part must not start in a boot whose selection was refused, and the first-boot token's `_fp_` suffix
+   depends on the mode. The creator's break-glass key is **not** part of the enrolling part: it is
+   installed by its own unit (`ah-hub-creator-key.service`, `ah server bootstrap-from-carrier
+--creator-key-only`) that runs after cloud-init and the data volume's mount and does not wait for,
+   or require, the selection, so it runs whatever the selection did.
+   _Amended 2026-11-26 (decision G; approved 2026-11-26 by operator, relayed by fm-mgr):_ item 3 narrows
+   from "the consumer must not start" to "the enrolling part must not start", and the creator-key step
+   is split out of the consumer as above. The key unit installs the key and nothing else: it stages
+   no payload, seeds no registry and leaves the carrier for the enrolling step.
 
 ### 5. Idempotence, reboot and late changes
 
@@ -488,6 +587,17 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
   domain, email and certificate and key paths that mode uses, the parameters it ignored, the database
   backend, the time, and a digest of the normalised input. It holds no secret. Because it lives on the
   volume, it follows a retained volume to a new instance.
+- **A retained volume with a different payload.** The volume is the identity: when a new instance
+  attaches a retained volume whose staged bootstrap payload differs from the new launcher document's
+  payload (another `vm_id`, creator key or token), the volume keeps its staged state and its enrollment
+  registry, the new document's creator key is still installed (so the operator who launched the new
+  instance can log in), the new document's root-owned handoff is scrubbed, its enrollment token is
+  not used, and the payload consumer succeeds; it does not fail on that boot or on any later one. The
+  key is taken only from the root-owned handoff that this launch's cloud-init wrote, never from the
+  service-owned staged copy. _Amended 2026-11-26 (decision L; approved 2026-11-26 by operator, relayed
+  by fm-mgr):_ this replaces the earlier behaviour, a failed unit and no key, and settles the
+  silence of this section about the payload. A scrub-and-re-enroll of the inherited identity
+  (Cloud-VM-Bootstrap-Wire.md § 4.1) is not done by the appliance.
 - **A recorded choice is authoritative.** On every later boot the unit reads the record and applies
   it; it does not resolve the inputs again, so a reboot never changes the TLS mode or the database.
   A record that cannot be read, has an unknown schema or holds a value outside §1 makes the unit fail
@@ -502,9 +612,16 @@ name `ah-hub-selection.service`), and the choice is made on the first boot that 
   would orphan the database or invalidate the clients that pinned the old root; (c) ignoring with a
   visible reason is safe because the recorded state is complete and valid by construction. Changing
   the choice on purpose is an explicit operator action that the logged message names: with the hub
-  stopped, remove the record (the exact command is the implementer's; it MUST refuse to run while the
-  hub runs), after which the next boot selects again under §2, including the rule that data of
+  stopped, run `ah server hub-select --reset`, which removes the record and nothing else and MUST
+  refuse to run while the hub runs (its PID file names a live process, or exists and cannot be
+  read). After it the next boot (or a restart of `ah-hub-selection.service`, then of the hub)
+  selects again under §2, including the rule that data of
   another database refuses the choice. The database is never migrated by this path.
+  _Amended 2026-11-24 (M6, `--reset`; approved 2026-11-26 by operator, relayed by fm-mgr):_ the command is `ah server hub-select
+--reset` (specs/CLI/server.md § `ah server hub-select`). Chosen where this section was silent: with
+  no record it succeeds and says there is nothing to remove; an unparsable record is removed (it is
+  the remedy of its refusal); a PID file that cannot be read counts as a running hub; the state
+  directory must be the mounted volume; the tmpfs outputs of the current boot are left in place.
 - **What is not frozen.** The contents of the custom certificate and key files (read at each nginx
   start), `AH_TLS_SANS` (the internal-CA certificate is re-issued when the machine's addresses
   change, as § Mode 2 says), and the ACME certificate (renewed by its timer).
@@ -526,14 +643,24 @@ and the problem, on the journal and the serial console (so a cloud console log s
   certificate of the chain (checked at selection, so a mismatch is found at first boot rather than as
   a failed nginx start);
 - `AH_TLS_SANS` is malformed;
+- a **new** selection resolves to `postgresql` on an instance whose `MemTotal` (the kernel's report,
+  `/proc/meminfo`) is below 7 GiB, or cannot be read (decision K, approved 2026-11-26 by operator,
+  relayed by fm-mgr): the PostgreSQL profile needs an instance of at least 8 GiB, and the 8 GiB
+  instance class reports 7.4 to 7.9 GiB of `MemTotal`, so the threshold is 7168 MiB
+  (`ah server hub-select --postgres-min-memory-mib`, the module option
+  `runtimeSelection.postgresMinMemoryMiB`; 0 turns the check off). The message names the key
+  `AH_DATABASE_BACKEND`, the memory the instance has, and the remedy (`sqlite` or a larger instance).
+  A recorded `postgresql` choice is not refused for lack of memory (§5: the record is authoritative,
+  and a serving hub is not taken down because its instance was resized); the unit logs a warning;
 - the volume holds data for another database than the requested one and no record exists (§2), or
   the record is unusable (§5).
 
 While the unit has failed: nothing listens on `80`, `443`, `9443` or the PostgreSQL socket; the hub,
-nginx, the ACME and certificate units, PostgreSQL and the bootstrap consumer do not start; no
+nginx, the ACME and certificate units, PostgreSQL and the enrolling bootstrap consumer do not start; no
 PostgreSQL cluster is initialised, no certificate or CA is created, no bootstrap token is generated
-and no record is written. sshd and cloud-init are unaffected, so the operator can log in as `admin`
-and read the message (`ah server status` also prints it). There is no fallback to `internal-ca`,
+and no record is written. sshd and cloud-init are unaffected, and the creator-key unit of §4 item 3
+has run, so the operator can log in as `admin` and read the message (`ah server status` also prints
+it); the bootstrap consumer's enrolling part does not start. There is no fallback to `internal-ca`,
 `sqlite` or any other weaker or different choice. The failure is repeated on every boot until the
 input is corrected, because no record was written. After correcting the file the operator restarts
 the unit or reboots.
@@ -541,7 +668,7 @@ the unit or reboots.
 ### 7. Launchers and the release pipeline
 
 A launcher passes the document it already renders (the payload and the two environment files, §
-First-boot UserData) plus `AH_DATABASE_BACKEND` once the launcher gains the parameter. It chooses no
+First-boot UserData; it includes `AH_DATABASE_BACKEND`). It chooses no
 image by TLS mode or database: **one image per architecture** serves every launch, so the release
 manifest has one row per provider and architecture (as `image-manifest.json` already has) and the
 release job builds exactly one NixOS configuration per architecture, the `x86_64-linux` and `aarch64-linux` UEFI images and their plain file conversions to the provider formats (§ Release Pipeline & Documentation). The
@@ -550,10 +677,11 @@ separate PostgreSQL image variant (`ah-oss-hub-postgresql-<system>` configuratio
 known; the candidates the implementer must check before deleting it are listed as open questions in
 the milestone, and the decision to keep it is not the implementer's: a reason that holds is reported
 to the operator, and until then no document, manifest row or launcher refers to such an image.
-_Amended 2026-11-23 (M6; technical decision fm-mgr, awaits the operator's review):_ the retirement
+_Amended 2026-11-23 (M6; technical decision fm-mgr; approved 2026-11-26 by operator, relayed by fm-mgr):_ the retirement
 stands. The candidates were checked and no hard reason to keep a separate PostgreSQL image was
-found, so the `-postgresql` image is retired and the configurations and packages named above are to
-be deleted by the implementation.
+found, so the `-postgresql` image is retired. _Amended 2026-11-24 (stage 7):_ the configurations and
+packages named above are deleted from the flake, and the evaluation test and a Rust contract test
+(`test_no_postgresql_image_variant_exists`) pin their absence.
 
 ### 8. Test obligations
 
@@ -573,11 +701,16 @@ launcher document, and asserts the observable outcomes of §3:
 - **sqlite** and **postgresql**, each combined with at least one TLS mode: the backend of §2 runs
   and the other does not, the directories of §2 are as stated, and `ah server status` reports it;
 - **idempotence**: a reboot keeps the choice; an env file changed between boots is ignored, logged
-  and reported as drift; a record on a retained volume wins over a new instance's file;
+  and reported as drift; a record on a retained volume wins over a new instance's file; a retained
+  volume whose staged payload differs from the new launch's keeps its staged state and registry, the
+  new creator key logs in, and the payload consumer does not fail (§5);
 - **refusals** (§6), each asserting the message, that no listener and no hub unit started and that no
-  record, cluster, CA or token exists: ACME without an email, ACME without a domain, custom with a
+  record, cluster, CA or token exists, and that `ssh admin@host` with the launcher's key works and `sudo ah server status` prints the
+  refusal (asserted for an unknown key and an absent file; the other cases differ only in the
+  message): ACME without an email, ACME without a domain, custom with a
   missing certificate, custom with a mismatched key, a lone certificate, an unknown mode, an unknown
-  database, an unknown key, an absent file, and a volume holding the other database's data.
+  database, an unknown key, an absent file, PostgreSQL on an instance below the memory minimum (a VM
+  with the module's default threshold and less than 7 GiB), and a volume holding the other database's data.
 
 An evaluation-only check (as `ah-oss-hub-appliance-eval-test` is) additionally asserts that the
 appliance has one configuration per architecture and no PostgreSQL-profile configuration.
@@ -683,6 +816,40 @@ ah login --server https://ah.example.com --bootstrap-token bootstrap_v1_...
 
 ---
 
+## Container Form of the Hub (M7, approved 2026-11-29 by operator, relayed by fm-mgr)
+
+_Approved 2026-11-29 by operator, relayed by fm-mgr, with the rulings below (M7; requested for the
+hub's Docker image, whose own plan is outside this spec). Implementation is test-first, in slices._ The hub's container image runs
+`ah server start` from the release's portable `ah`, as uid 65532, with one volume at
+`/var/lib/ah` in the layout of § Directory Hierarchy (without `postgresql/` and `acme/`, which a
+container does not use). It shares with the appliance the release tag, the `ah server start` flags,
+the layout and the bootstrap-token flow; it does not share the build, and neither image replaces
+the other. Its differences, all in `ah server start` ([CLI/server.md](CLI/server.md)):
+
+1. **TLS in the process.** `--rest-tls-dir` serves the REST listener over HTTPS from the files of
+   `ah server tls-internal`, so a published port never carries the token, the owner key or a session
+   in clear text. The image's default is the internal-CA mode of § Mode 2: the same root, the same
+   `server-chain.crt` and `server.key`, the same `_fp_` pin in the token, verified by `ah login` as in
+   § CLI & WebUI Redemption. A custom certificate is mounted in the same layout (§ Mode 3). ACME is
+   not available in the container. A non-loopback bind without TLS is refused unless
+   `--rest-allow-plain-http` says otherwise.
+2. **First start without a shell.** `ah server start` runs the step of § First-Boot Generation
+   inside the process before it listens, whenever `AH_HUB_STATE_DIR` is set and the hub has not been
+   claimed (after the certificate exists, so the pin is known; no flag). The
+   plaintext token goes to `AH_BOOTSTRAP_RUNTIME_DIR`, which the image sets to `/dev/shm/ah-bootstrap`;
+   the owner reads it with `docker exec <container> ah server bootstrap-token`, the counterpart of
+   `ssh <host> sudo ah server bootstrap-token`. The ownership rules of § First-Boot Generation
+   hold unchanged: only the verifier is persisted, a claimed hub is never re-initialised.
+3. **The health probe** is `ah server healthcheck` (§ Health Check & Operational Verification).
+4. **The database password** may stay out of the environment: with `AH_HUB_POSTGRES_URL` carrying no
+   password, the hub's PostgreSQL client takes it from the libpq password file `PGPASSFILE` names
+   (`host:port:database:user:password`). Verified 2026-11-29 by
+   `test_hub_takes_the_postgres_password_from_pgpassfile`; no `_FILE` variable is needed.
+
+The appliance does not pass `--rest-tls-dir`, and its `ah-hub-first-boot.service` has already run
+the step when the hub starts, so the hub's own run changes nothing: its units and ordering
+(`ah-hub-tls-internal.service`, `ah-hub-first-boot.service`, nginx) are unchanged.
+
 ## Provider-Specific 1-Click Launchers & IaC Modules
 
 All provider templates live under `packaging/cloud-launchers/` and are tested in CI for schema
@@ -705,8 +872,7 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
   - Elastic IP, always allocated and associated (amended M3): its address is the public address
     the internal-CA certificate must cover (see Mode 2), and it survives a stop/start, so a
     `DomainName` record (Route 53 or other) can point at it. A stack output names it.
-- **Image import** (_amended 2026-11-23, M6; technical decision fm-mgr, awaits the operator's
-  review; specified, not yet implemented_): the primary route from the raw disk to an AMI is the
+- **Image import** (_amended 2026-11-23, M6; technical decision fm-mgr; approved 2026-11-26 by operator, relayed by fm-mgr; specified, not yet implemented_): the primary route from the raw disk to an AMI is the
   EBS direct APIs (`StartSnapshot`, `PutSnapshotBlock`, `CompleteSnapshot`, which a snapshot-uploader
   tool uses), then `RegisterImage` on the snapshot with UEFI boot mode and the architecture of the row.
   It needs no VM Import service role and accepts the `arm64` image. `ec2 import-image` is only an `x86_64`
@@ -727,17 +893,17 @@ validity, Terraform `validate`/`plan` cleanliness, and end-to-end bootstrap payl
     architecture, so the two architectures are two families; the project name is provisional).
   - Terraform module: `packaging/cloud-launchers/terraform/gcp/`, which is the one definition of the
     resources. _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, item B; the drafted
-    wording awaits the operator's review; **specified, not yet implemented**):_ Google Cloud
+    wording approved 2026-11-26 by operator, relayed by fm-mgr; **implemented 2026-11-23**, the Cloud Shell button was chosen):_ Google Cloud
     Deployment Manager is replaced before M3 completes, because its support ended on 2026-04-01
-    (Google's documentation, as read by an agent: not re-verified here). The Deployment Manager
+    (Google's documentation, re-verified 2026-11-23: see the milestone). The Deployment Manager
     template `packaging/cloud-launchers/gcp/deployment.yaml` and its tests are dropped. The 1-click
     path is the same Terraform module, offered by either or both of: Infrastructure Manager
     (a managed Terraform deployment from the module, launched from a link or `gcloud infra-manager`)
-    and a Cloud Shell "Open in" button (`https://shell.cloud.google.com/cloudshell/open?...` with
+    and a Cloud Shell "Open in" button (`https://shell.cloud.google.com/cloudshell/editor?...` (the path Google's page documents) with
     `cloudshell_git_repo`, `cloudshell_workspace` and `cloudshell_tutorial` pointing at the module
     and a walkthrough, which runs `terraform init` and `terraform apply`). Which of the two is the
     button is the implementer's choice, recorded in the milestone; neither needs a template that
-    duplicates the module. Until it lands, the repository still holds the Deployment Manager files.
+    duplicates the module.
 - **Provisioned Resources**:
   - GCE VM (`e2-standard-2` default) with Shielded VM (Secure Boot + vTPM) enabled.
   - Persistent Disk (`pd-ssd`, `100 GiB`) attached under the device name `ah-data` (the guest's
@@ -773,7 +939,7 @@ writes:
   `AH_TLS_CUSTOM_CERT_FILE`, `AH_TLS_CUSTOM_KEY_FILE` and `AH_DATABASE_BACKEND`): the stack parameters that become
   `tls.mode`, `tls.publicDomain`, `tls.acmeEmail` and `tls.custom.*`
   (`LauncherParams::nixos_tls_options` is the one place that mapping lives).
-  _Amended 2026-11-23 (M6; technical decision fm-mgr, awaits the operator's review):_ the launcher
+  _Amended 2026-11-23 (M6; technical decision fm-mgr; approved 2026-11-26 by operator, relayed by fm-mgr):_ the launcher
   parameter that becomes `AH_DATABASE_BACKEND` is named `database_backend` in Terraform (all
   modules: AWS, GCP, Azure, Hetzner, DigitalOcean, OCI), the OCI Resource Manager schema, the
   Hetzner and DigitalOcean documents, `DatabaseBackend` in CloudFormation and `databaseBackend` in
@@ -940,7 +1106,7 @@ names of the Provider-Specific sections (SSM parameter, image family, gallery de
 name, label selector); the feed described in the amendment below is the only way an id reaches a
 template default.
 
-_Amended 2026-11-21 (M6; approval pending):_ the feed from published ids to the manifest and the
+_Amended 2026-11-21 (M6; approved 2026-11-26 by operator, relayed by fm-mgr):_ the feed from published ids to the manifest and the
 template defaults is offline and runs from an ids file, so it is tested with fixture ids and the real
 publication stays external. `build_release_artifacts.py --apply-ids <file>` (in place) and `--ids <file>`
 (at assembly) read a JSON file of schema `agent-harbor.cloud-launchers.image-ids.v1`: `release` and
@@ -976,8 +1142,11 @@ image. It is an operator or release-environment step:
 other mode.
 
 _Amended 2026-11-23 (M6; operator decision relayed by fm-mgr, items Q2 and Q4; technical decision
-fm-mgr, item Q3; the drafted wording awaits the operator's review; **specified, not yet
-implemented**, because `.github/workflows/cloud-launcher-release.yml` does not yet contain the job):_
+fm-mgr, item Q3; the drafted wording approved 2026-11-26 by operator, relayed by fm-mgr; **implemented in
+`.github/workflows/cloud-launcher-release.yml` (job `oss-hub-images`) on 2026-11-23; the arm64 leg is
+gated off by the repository variable `OSS_HUB_IMAGE_ARM64` until the `eph-linux-arm64` facts below are
+verified; "attached to the release" was first implemented as workflow artifacts of the tag run and,
+from 2026-11-26, as release assets of the `attach-release-checksums` job below; nothing has run on CI**):_
 the sentence "The workflow assembles artifacts and prints the plans; it does not build or publish an
 image, attach release assets, or hold credentials" is replaced. **The release workflow builds the
 images; publishing them to the providers is the external step.** The workflow gains one job, run on
@@ -988,12 +1157,34 @@ manual run of an untagged ref):
   provider formats of `packages.<system>.ah-oss-hub-images-release` (§ Appliance image below), and
   the `SHA256SUMS` of that directory. The `ah` inside the image is the **release-channel** `ah` of the
   tag being released, not a development build.
-- **Secrets allow-list.** The job may hold exactly: a read-only token for checking out the
-  repository, and the attic binary cache's pull token and push token. It holds no provider
-  credential of any kind (no AWS, GCP, Azure, OCI, Hetzner or DigitalOcean secret, no marketplace
-  token) and no token that can write to the repository, its releases or its packages. A Rust test
-  pins this allow-list: it reads the workflow and fails when the job names any other secret, or
-  holds a token with write permission other than the attic push token.
+- **Secrets allow-list.** The image job (`oss-hub-images`) may hold exactly: the credentials that mint
+  a read-only token for checking out the repository (the GitHub App's ID and private key,
+  `CI_TOKEN_PROVIDER_APP_ID` and `CI_TOKEN_PROVIDER_PRIVATE_KEY`, which can only mint a token with
+  `permission-contents: read`), and the attic binary cache's pull token and push token
+  (`ATTIC_PULL_TOKEN`, `ATTIC_TOKEN`): four secrets. It holds no provider credential of any kind (no
+  AWS, GCP, Azure, OCI, Hetzner or DigitalOcean secret, no marketplace token) and no token that can
+  write to the repository, its releases or its packages: its workflow permission is `contents: read`.
+  A Rust test pins this allow-list: it reads the workflow and fails when any job names a secret
+  outside it, when the secrets appear outside the image job, or when the image job holds a token with
+  write permission other than the attic push token. _Amended 2026-11-26 (decision I; approved
+  2026-11-26 by operator, relayed by fm-mgr):_ the four names are the "read-only checkout token" of
+  this paragraph, accepted as they are (earlier text said "a read-only token", which two of the
+  four secrets mint); no change to the workflow.
+- **The release assets are attached by a second job.** _Amended 2026-11-26 (decision H; approved
+  2026-11-26 by operator, relayed by fm-mgr):_ the checksums are real GitHub Release assets, attached
+  by a small separate job, `attach-release-checksums`, which holds `permissions: contents: write`
+  and **no secret at all** (it authenticates with the run's own `github.token`, narrowed by that
+  job-level permission): no attic token, no checkout token, no provider credential, no checkout and no
+  build. It runs on release-tag pushes only, after the `artifacts` and `oss-hub-images` jobs, downloads
+  their workflow artifacts and uploads, with `gh release upload` and nothing else, the launcher
+  artifacts (`stack.zip`, the templates, `image-manifest.json` and their `SHA256SUMS`) and the image
+  `SHA256SUMS` of each architecture as `SHA256SUMS-images-<system>`. It never creates, edits or
+  deletes a release (publish-release.yml creates it from the same tag push, and the job waits for it,
+  at most 20 minutes). So the workflow has two jobs of two kinds, and neither holds both powers: the
+  image job reads secrets and can not write a release, the attach job writes a release and can read
+  no secret. The Rust test pins both jobs: the attach job's one permission and its absence of
+  secrets, checkout, cache and provider words, and its upload-only commands, and for every other job
+  the absence of any write permission.
 - **Where the images go.** The built images are pushed to the attic cache. Only their checksums (the
   `SHA256SUMS`) are attached to the release, together with the artifacts above; the image files are
   not release assets, and a provider publisher fetches them from the cache.
@@ -1010,7 +1201,7 @@ manual run of an untagged ref):
 Credentials for publishing stay outside the workflow, so "the workflow holds no provider credential"
 and "publishing is external" are the same rule.
 
-_Amended 2026-11-21 (M6; approval pending):_ the NixOS appliance image is a Nix output of this
+_Amended 2026-11-21 (M6; approved 2026-11-26 by operator, relayed by fm-mgr):_ the NixOS appliance image is a Nix output of this
 repository. `nix/ah-oss-hub-appliance.nix` composes `ah-fleet-hub.nix` (which configures the load
 balancer and PostgreSQL), cloud-init and sshd on a 20 GiB ext4 root, with `/var/lib/ah` mounted from
 the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not stop the boot). `nix/ah-oss-hub-images.nix` exposes
@@ -1019,7 +1210,7 @@ the volume labelled `ah-data` (`nosuid,nodev`, and an absent device does not sto
 builds with `nix build .#ah-oss-hub-image` on a host of the image's architecture. Its fleet URL for
 executors is the first address of `AH_TLS_SANS`.
 
-_Amended 2026-11-22 (M6; approval pending):_ the sentence "Conversion to each provider's import
+_Amended 2026-11-22 (M6; approved 2026-11-26 by operator, relayed by fm-mgr):_ the sentence "Conversion to each provider's import
 format (raw, fixed VHD, GCE tarball) is not built" is replaced by the following. The provider
 disk formats are plain file conversions of that one qcow2 (`nix/image-formats.nix`), with no second
 evaluation of the NixOS configuration, so there is still one image per architecture: AWS the raw
@@ -1042,9 +1233,8 @@ beside it. Those statements become false when decision A lands and are replaced 
 There is **one image per architecture** (the two outputs above and nothing else). The image carries
 every TLS mode and both database profiles, and its selection unit reads `/etc/ah/hub-launcher.env`
 at first boot and chooses among them (§ Runtime Selection of TLS Mode and Database (Appliance
-Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section). Until the implementation
-lands the repository's image is still the one the earlier text described (milestone M6, Implementation
-Notes, RUNTIME TLS/DB SELECTOR).
+Image) §1 to §6). The PostgreSQL variant is retired (§7 of that section) and the repository's flake
+no longer defines it (milestone M6, Implementation Notes, RUNTIME SELECTOR STAGE 7).
 
 `README.md` and `docs/guides/self-hosted-cloud-launchers.md` carry a launch link per cloud
 (AWS Launch Stack, Google Cloud Shell, Deploy to Azure, Deploy to Oracle Cloud; Hetzner and
@@ -1064,7 +1254,7 @@ Every deployed appliance exposes:
   `{ "status": "ok", "timestamp": "<RFC 3339 time>" }` and nothing else. It is the endpoint a load
   balancer, a launcher's wait loop and `ah login` may probe, and its body MUST stay free of
   deployment facts, because anyone who can reach port `443` can read it.
-- `GET /api/v1/server/status` (**proposed path and wording; approval pending**): the authenticated
+- `GET /api/v1/server/status` (**proposed path and wording; approved 2026-11-26 by operator, relayed by fm-mgr**): the authenticated
   detail endpoint. It requires the same credentials as the rest of the API (the shared API key,
   the owner key or a session) and returns `200 OK` with the JSON
   `{ "status": "ok", "edition": "oss", "deployment_mode": "single-user", "bootstrap_redeemed": true|false, "storage_mounted": true|false }`;
@@ -1076,9 +1266,15 @@ Every deployed appliance exposes:
   exempt from authentication (`auth_middleware`); every other route, including this one, is
   authenticated without a new exemption, which is why the detail does not go on `/healthz`.
   Not implemented: implementation is test-first after this wording is reviewed.
+- `ah server healthcheck` (M7, approved 2026-11-29 by operator, relayed by fm-mgr): the hidden local probe of the
+  hub's container image; it performs the `GET /api/v1/healthz` above against the local listener,
+  verifying the internal root, and exits `0` only on `200` with status `ok`
+  ([CLI/server.md](CLI/server.md#ah-server-healthcheck-hidden-m7-approved-2026-11-29-by-operator-relayed-by-fm-mgr)).
 - `ah server status` (run locally on the appliance): verifies that `/var/lib/ah` is a separate
   mountpoint, checks SVID CA certificate validity, confirms SQLite/PostgreSQL connectivity, and
-  reports connected fleet executors. It finds the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else
+  reports connected fleet executors (the selection block, the certificate expiry and the connectivity
+  of the selected database are implemented, M6 stage 6; the mount check, the SVID CA validity and the
+  executor count are not yet printed). It finds the hub's `server.pid` in `$AH_HUB_STATE_DIR` (else
   `/var/lib/ah`) when the user's standard PID file does not exist
   ([`CLI/server.md` § `ah server status`](CLI/server.md#ah-server-status)), so `sudo ah server status`
   works on an appliance without any environment.

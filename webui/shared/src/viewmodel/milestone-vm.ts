@@ -21,8 +21,9 @@
  * ```typescript
  * getMilestoneStatusIcon('completed');     // 'check-circle'
  * getMilestoneStatusColor('blocked');      // 'error'
- * calculateProgress(milestones);           // 60
- * getDeliverableProgress(milestone);       // '3/5'
+ * calculateProgress(milestones);           // 67 (10 of 15 deliverables)
+ * progressText(planProgress(milestones));  // '10 of 15 deliverables · 3 of 5 milestones'
+ * getDeliverableProgress(milestone);       // '3 of 5 deliverables'
  * getBlockedReason(milestone, all);        // 'Blocked by: User Authentication'
  * sortByDependency(milestones);            // topologically sorted
  * ```
@@ -55,6 +56,14 @@ export interface Milestone {
   completedAt?: string;
   deliverables: MilestoneDeliverable[];
   dependsOn?: string[];
+  /**
+   * The counts of a milestone that is a plan of its own whose record counts
+   * its milestones and deliverables but does not list them (a branch's
+   * campaign), shown in place of a checklist; `current` names its milestone
+   * under way.
+   */
+  progress?: PlanProgress;
+  current?: string;
 }
 
 // =============================================================================
@@ -123,30 +132,128 @@ export function getMilestoneStatusColor(status: MilestoneStatus): string {
   }
 }
 
+/** A count of things done out of a total. */
+export interface ProgressRatio {
+  done: number;
+  total: number;
+}
+
 /**
- * Calculates overall progress as a percentage (0-100) based on completed milestones.
+ * A plan's progress as the pies, their tooltips and the progress popups read
+ * it (WHOME-AREQ8, TOP-12): its milestones, completed of total, and its
+ * deliverables, checked of total. `deliverables` is absent when they are not
+ * known (a record that counts milestones only) or the plan has none.
+ */
+export interface PlanProgress {
+  milestones: ProgressRatio;
+  deliverables?: ProgressRatio;
+}
+
+/** A plan's progress from its milestones: their statuses and their deliverables' checkboxes. */
+export function planProgress(milestones: readonly Milestone[]): PlanProgress {
+  const deliverables = milestones.flatMap(m => m.deliverables);
+  return {
+    milestones: {
+      done: milestones.filter(m => m.status === 'completed').length,
+      total: milestones.length,
+    },
+    ...(deliverables.length > 0
+      ? {
+          deliverables: {
+            done: deliverables.filter(d => d.done).length,
+            total: deliverables.length,
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * The progress of several plans (a branch's campaigns, a branch's sessions):
+ * their milestones summed, and their deliverables summed when every plan
+ * knows its deliverables (else none, so the sum falls back to milestones
+ * rather than mixing the two). `null` for no plans.
+ */
+export function sumPlanProgress(parts: readonly PlanProgress[]): PlanProgress | null {
+  if (parts.length === 0) return null;
+  const add = (a: ProgressRatio, b: ProgressRatio): ProgressRatio => ({
+    done: a.done + b.done,
+    total: a.total + b.total,
+  });
+  const milestones = parts.reduce((sum, p) => add(sum, p.milestones), { done: 0, total: 0 });
+  const known = parts.every(p => p.deliverables && p.deliverables.total > 0);
+  return {
+    milestones,
+    ...(known
+      ? {
+          deliverables: parts.reduce((sum, p) => add(sum, p.deliverables!), {
+            done: 0,
+            total: 0,
+          }),
+        }
+      : {}),
+  };
+}
+
+/**
+ * The share of a plan done (0-1), what a pie's arc and a progress bar draw:
+ * its deliverables checked of total (the operator, 2026-11-24: "We can count
+ * the deliverables for the circles"); a plan whose deliverables are not known
+ * falls back to its milestones completed of total; a plan with neither is 0
+ * (an empty arc).
+ */
+export function progressFraction(progress: PlanProgress): number {
+  const { deliverables, milestones } = progress;
+  const ratio = deliverables && deliverables.total > 0 ? deliverables : milestones;
+  return ratio.total > 0 ? Math.min(1, Math.max(0, ratio.done / ratio.total)) : 0;
+}
+
+/**
+ * The share done as a percentage (0-100), rounded, but never 100 before
+ * everything is done nor 0 once something is.
+ */
+export function progressPercent(progress: PlanProgress): number {
+  const fraction = progressFraction(progress);
+  if (fraction <= 0 || fraction >= 1) return Math.round(fraction * 100);
+  return Math.min(99, Math.max(1, Math.round(fraction * 100)));
+}
+
+/**
+ * Both ratios as the tooltips and the progress popups print them (the
+ * operator, 2026-11-24): "9 of 19 deliverables · 0 of 3 milestones"; the
+ * milestones alone when the deliverables are not known.
+ */
+export function progressText(progress: PlanProgress): string {
+  const { deliverables, milestones } = progress;
+  const ms = `${milestones.done} of ${milestones.total} milestone${milestones.total === 1 ? '' : 's'}`;
+  if (!deliverables || deliverables.total <= 0) return ms;
+  return `${deliverables.done} of ${deliverables.total} deliverable${
+    deliverables.total === 1 ? '' : 's'
+  } · ${ms}`;
+}
+
+/**
+ * Calculates overall progress as a percentage (0-100): the deliverables
+ * checked of all the milestones' deliverables, or the milestones completed
+ * when no milestone lists a deliverable (`progressPercent`).
  *
  * @param milestones - Array of milestones
  * @returns Progress percentage (0-100)
  */
-export function calculateProgress(milestones: Milestone[]): number {
-  if (milestones.length === 0) {
-    return 0;
-  }
-
-  const completed = milestones.filter(m => m.status === 'completed').length;
-  return Math.round((completed / milestones.length) * 100);
+export function calculateProgress(milestones: readonly Milestone[]): number {
+  return progressPercent(planProgress(milestones));
 }
 
 /**
  * Returns a human-readable string showing deliverable completion progress.
  *
  * @param milestone - Milestone with deliverables
- * @returns Progress string like "3/5"
+ * @returns The ratio as the plan summary words it, like "3 of 5 deliverables"
  */
 export function getDeliverableProgress(milestone: Milestone): string {
   const done = milestone.deliverables.filter(d => d.done).length;
-  return `${done}/${milestone.deliverables.length}`;
+  const total = milestone.deliverables.length;
+  return `${done} of ${total} deliverable${total === 1 ? '' : 's'}`;
 }
 
 /**

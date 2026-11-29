@@ -2993,15 +2993,23 @@ impl AgentHarborFsWinFsp {
                 }
             }
             Request::SnapshotList(_) => {
-                let snapshots = self.core.snapshot_list();
-                let infos: Vec<SnapshotInfo> = snapshots
+                // Version 2 adds each snapshot's source branch and orphan flag.
+                let infos = self
+                    .core
+                    .snapshot_records()
                     .into_iter()
-                    .map(|(id, name)| SnapshotInfo {
-                        id: id.to_string().into_bytes(),
-                        name: name.map(|n| n.into_bytes()),
+                    .map(|s| agentharborfs_proto::SnapshotGenesisInfo {
+                        id: s.id.to_string().into_bytes(),
+                        name: s.name.map(String::into_bytes),
+                        source_branch: s
+                            .source_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
+                        orphaned: s.orphaned,
                     })
                     .collect();
-                let response = Response::snapshot_list(infos);
+                let response = Response::snapshot_list_reply(request.wants_genesis(), infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             Request::BranchCreate((_, req)) => {
@@ -3076,11 +3084,30 @@ impl AgentHarborFsWinFsp {
                     }
                 }
             }
+            // `snapshot.delete`: `EBUSY` while a live branch was made from the
+            // snapshot (`AgentHarborFS-Control-Messages.md` § Operations).
+            Request::SnapshotDelete((_, req)) => {
+                let snapshot = String::from_utf8_lossy(&req.snapshot).into_owned();
+                let snapshot_id = snapshot
+                    .parse::<agentharborfs_core::SnapshotId>()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                let response = match self.core.snapshot_delete_reclaiming(snapshot_id) {
+                    Ok(bytes_reclaimed) => Response::snapshot_delete(req.snapshot, bytes_reclaimed),
+                    Err(agentharborfs_core::FsError::Busy) => Response::error(
+                        format!("snapshot {snapshot} is in use: a live branch was made from it"),
+                        Some(16),
+                    ),
+                    Err(err) => {
+                        Response::error(format!("{:?}", err), Some(Self::fs_error_to_errno(&err)))
+                    }
+                };
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
             Request::BranchList(_) => {
                 let branches = self.core.branch_list();
-                let infos: Vec<BranchInfo> = branches
+                let infos = branches
                     .into_iter()
-                    .map(|branch| BranchInfo {
+                    .map(|branch| agentharborfs_proto::BranchGenesisInfo {
                         id: branch.id.to_string().into_bytes(),
                         name: branch.name.map(|n| n.into_bytes()),
                         parent: branch
@@ -3088,9 +3115,15 @@ impl AgentHarborFsWinFsp {
                             .map(|p| p.to_string())
                             .unwrap_or_default()
                             .into_bytes(),
+                        parent_branch: branch
+                            .parent_branch
+                            .map(|b| b.to_string())
+                            .unwrap_or_default()
+                            .into_bytes(),
                     })
                     .collect();
-                let response = Response::branch_list(infos);
+                // Version 2 adds each branch's genesis parent.
+                let response = Response::branch_list_reply(request.wants_genesis(), infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             // Which host serves this mount — what a launcher checks before it

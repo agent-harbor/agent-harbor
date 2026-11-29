@@ -140,9 +140,22 @@ pub struct ContributionOpenParams {
     pub time_range: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Protocol 1.4: the id of the session a status row widget's viewer shows
+    /// (`specs/Plugin-Framework.md` § Per-viewer slot content).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Protocol 1.4: the view that viewer shows it in, one of [`SLOT_VIEWS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+
+/// The views a status row widget is opened in (protocol 1.4,
+/// `contribution/open`'s `view`): the native live recorder, the native
+/// post-record viewer (and the `.ahr` replay viewer), and the Agent Activity
+/// view, named as the per-view template keys name them.
+pub const SLOT_VIEWS: [&str; 3] = ["native-live", "post-record", "activity"];
 
 /// The payload of a `contribution/event`: a typed interaction the container
 /// forwards to a panel. `type` is one of `action`, `input`, `key`, `scope`,
@@ -187,6 +200,10 @@ pub struct ContributionResizeParams {
 #[serde(rename_all = "camelCase")]
 pub struct ContributionCloseParams {
     pub contribution_id: String,
+    /// Protocol 1.4: the session viewer that stopped showing a status row
+    /// widget; absent when the contribution's box was removed for everyone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -494,8 +511,10 @@ pub struct SlotForm {
 
 /// What a click on a `slot/upsert` widget does: `kind` is `panel` (open the
 /// plugin's `panel` contribution `panel` as a popup above the widget),
-/// `command` (run the plugin's input command `command`) or `link` (open
-/// `href`).
+/// `command` (run the plugin's input command `command`), `link` (open
+/// `href`) or, from protocol 1.5, `intent` (send the `agent-harbor://` intent
+/// `url` with the plugin's Extension as its origin, `specs/Intents.md` § A
+/// status row widget's `intent` action).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SlotAction {
@@ -506,6 +525,9 @@ pub struct SlotAction {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub href: Option<String>,
+    /// The intent URL of an `intent` action (protocol 1.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -550,6 +572,285 @@ pub struct PluginOptionsParams {
     pub extra: Map<String, Value>,
 }
 
+// ---------------------------------------------------------------------------
+// Protocol 1.3 — the `sessions.read` capability's one-shot session query.
+// ---------------------------------------------------------------------------
+
+/// The Host→Core request method of the `sessions.read` capability (protocol
+/// 1.3, `specs/Plugin-Framework.md` § Host Capabilities, "Sessions read").
+pub const SESSIONS_QUERY_METHOD: &str = "sessions/query";
+/// The Core→Host reply to a [`SESSIONS_QUERY_METHOD`] request (protocol 1.3).
+pub const SESSIONS_RESULT_METHOD: &str = "sessions/result";
+
+/// [`SessionsQueryError::code`]: the plugin was not granted `sessions.read`
+/// (its manifest does not declare `"sessions": ["read"]`, or it is not
+/// enabled for the tenant that asked).
+pub const SESSIONS_ERROR_NOT_GRANTED: &str = "not-granted";
+/// [`SessionsQueryError::code`]: the query came from a shared-tier execution,
+/// which has no tenant whose sessions it could read.
+pub const SESSIONS_ERROR_SHARED_TIER: &str = "shared-tier";
+/// [`SessionsQueryError::code`]: the query is malformed (no request id or
+/// plugin, or a status filter that is not a status word).
+pub const SESSIONS_ERROR_INVALID: &str = "invalid";
+/// [`SessionsQueryError::code`]: this core or host has no session source to
+/// answer from (a host with no core, a core that keeps no sessions), or the
+/// core did not answer in time (a core of an older minor drops the method).
+pub const SESSIONS_ERROR_UNAVAILABLE: &str = "unavailable";
+/// [`SessionsQueryError::code`]: the core has a session source but reading it
+/// failed this time.
+pub const SESSIONS_ERROR_FAILED: &str = "failed";
+
+/// The most sessions one [`SessionsResultParams`] carries: the most recently
+/// updated ones, with `truncated` set when more matched.
+pub const SESSIONS_QUERY_MAX: usize = 1000;
+
+/// `sessions/query` — Host→Core (protocol 1.3): a plugin granted
+/// `sessions.read` asks for the sessions of the tenant it runs for. The
+/// envelope's routing tag names that tenant (`scope: "tenant"`, `tenant`); a
+/// shared-tier envelope is refused. The core answers with one
+/// [`SessionsResultParams`] echoing `requestId`. Read-only: there is no write
+/// method, and no session content (prompt, events, logs) is ever returned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsQueryParams {
+    /// Chosen by the host, unique among its pending queries; echoed back.
+    pub request_id: String,
+    /// The plugin asking (its manifest `id`).
+    pub plugin: String,
+    /// Only the sessions in this status (`running`, `completed`, ...: the
+    /// status word `GET /api/v1/sessions?status=` takes); absent means every
+    /// status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One session as `sessions.read` shows it to a plugin (protocol 1.3): what
+/// identifies it and whether it needs someone, nothing of its content.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSession {
+    /// The full session id.
+    pub id: String,
+    /// The one-line label the operator gave the launch (`--description`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The session's status word (`running`, `completed`, ...).
+    pub status: String,
+    /// Whether the session waits for input.
+    pub awaiting_input: bool,
+    /// When the session record last changed (RFC 3339, UTC).
+    pub updated_at: String,
+    /// The host its workspace runs on, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Why a `sessions/query` was refused or failed (protocol 1.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsQueryError {
+    /// One of `not-granted`, `shared-tier`, `invalid`, `unavailable`,
+    /// `failed` ([`SESSIONS_ERROR_NOT_GRANTED`] and the others); a newer
+    /// minor may add codes, which a reader treats as `failed`.
+    pub code: String,
+    /// A sentence for a person, naming the plugin and the reason.
+    pub message: String,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `sessions/result` — Core→Host (protocol 1.3): the answer to one
+/// [`SessionsQueryParams`]. Exactly one of `sessions` and `error` is set.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsResultParams {
+    /// The query's `requestId`.
+    pub request_id: String,
+    /// The query's `plugin`.
+    pub plugin: String,
+    /// The tenant's sessions matching the query, most recently updated first,
+    /// at most [`SESSIONS_QUERY_MAX`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<Vec<PluginSession>>,
+    /// Whether more sessions matched than `sessions` carries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Why the query was refused or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<SessionsQueryError>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl SessionsResultParams {
+    /// A successful answer.
+    pub fn answered(
+        query: &SessionsQueryParams,
+        sessions: Vec<PluginSession>,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            request_id: query.request_id.clone(),
+            plugin: query.plugin.clone(),
+            sessions: Some(sessions),
+            truncated,
+            error: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// A refusal or failure with `code` and a message for a person.
+    pub fn refused(request_id: &str, plugin: &str, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            plugin: plugin.to_string(),
+            sessions: None,
+            truncated: false,
+            error: Some(SessionsQueryError {
+                code: code.to_string(),
+                message: message.into(),
+                extra: Map::new(),
+            }),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// Whether `status` can be a session status word: 1 to 32 ASCII lowercase
+/// letters, digits, `_` or `-`. A query naming anything else is refused as
+/// [`SESSIONS_ERROR_INVALID`] before any store is read.
+pub fn is_status_word(status: &str) -> bool {
+    !status.is_empty()
+        && status.len() <= 32
+        && status
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+// ---------------------------------------------------------------------------
+// Protocol 1.5 — a plugin's intent request (`specs/Intents.md` § Capabilities,
+// "Using", D5).
+// ---------------------------------------------------------------------------
+
+/// The Host→Core request method a plugin's `ctx.intents.run(url)` becomes
+/// (protocol 1.5, `specs/Intents.md` § Capabilities, D5).
+pub const INTENT_RUN_METHOD: &str = "intent/run";
+/// The Core→Host reply to an [`INTENT_RUN_METHOD`] request (protocol 1.5).
+pub const INTENT_RESULT_METHOD: &str = "intent/result";
+
+/// [`IntentRunError::code`]: the Extension holds no grant covering the
+/// intent, or the form is not offered to Extensions, or the request came from
+/// a shared-tier execution (which holds no tenant's grants).
+pub const INTENT_ERROR_NOT_GRANTED: &str = "not-granted";
+/// [`IntentRunError::code`]: not a known intent form, or malformed.
+pub const INTENT_ERROR_INVALID: &str = "invalid";
+/// [`IntentRunError::code`]: the target surface or session is not there, or
+/// the core does not answer intents (a core of an older minor drops the
+/// method, and the host answers this itself).
+pub const INTENT_ERROR_UNAVAILABLE: &str = "unavailable";
+/// [`IntentRunError::code`]: the target refused it (for example a pinned
+/// session's account switch).
+pub const INTENT_ERROR_REFUSED: &str = "refused";
+
+/// The longest intent URL a plugin may send, in bytes
+/// (`specs/Intents.md` § A status row widget's `intent` action).
+pub const INTENT_URL_MAX_BYTES: usize = 2048;
+
+/// `intent/run` — Host→Core (protocol 1.5): a plugin asks the intents layer
+/// to run `url`, with its Extension as the origin. The envelope's routing tag
+/// names the tenant (`scope: "tenant"`, `tenant`); a shared-tier envelope is
+/// refused. The core resolves the Extension from its installed record,
+/// checks the grant for the URL's form and answers with one
+/// [`IntentResultParams`] echoing `requestId`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRunParams {
+    /// Chosen by the host, unique among its pending requests; echoed back.
+    pub request_id: String,
+    /// The plugin asking (its manifest `id`).
+    pub plugin: String,
+    /// The `agent-harbor://` URL, at most [`INTENT_URL_MAX_BYTES`].
+    pub url: String,
+    /// The viewer the plugin acts for, when it acts for one it was told of in
+    /// `contribution/open`: a `sessions: "viewed"` grant covers only the
+    /// session that viewer shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Why an `intent/run` was refused or failed (protocol 1.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentRunError {
+    /// One of `not-granted`, `invalid`, `unavailable`, `refused`
+    /// ([`INTENT_ERROR_NOT_GRANTED`] and the others); a newer minor may add
+    /// codes, which a reader treats as `refused`.
+    pub code: String,
+    /// A sentence for a person, naming the plugin and the reason.
+    pub message: String,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `intent/result` — Core→Host (protocol 1.5): the answer to one
+/// [`IntentRunParams`]. `ok` is true exactly when `error` is absent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IntentResultParams {
+    /// The request's `requestId`.
+    pub request_id: String,
+    /// The request's `plugin`.
+    pub plugin: String,
+    /// Whether the intent ran.
+    pub ok: bool,
+    /// Why it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<IntentRunError>,
+    /// Unknown, forward-compatible fields, preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl IntentResultParams {
+    /// The intent ran.
+    pub fn ran(request: &IntentRunParams) -> Self {
+        Self {
+            request_id: request.request_id.clone(),
+            plugin: request.plugin.clone(),
+            ok: true,
+            error: None,
+            extra: Map::new(),
+        }
+    }
+
+    /// A refusal or failure with `code` and a message for a person.
+    pub fn refused(request_id: &str, plugin: &str, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            plugin: plugin.to_string(),
+            ok: false,
+            error: Some(IntentRunError {
+                code: code.to_string(),
+                message: message.into(),
+                extra: Map::new(),
+            }),
+            extra: Map::new(),
+        }
+    }
+}
+
 impl Message {
     /// Build a Core→Host notification message from typed params.
     pub fn notification<T: Serialize>(method: &str, params: &T) -> Self {
@@ -563,14 +864,28 @@ impl Message {
 
 /// The protocol version this build of the contract implements.
 pub const PROTOCOL_MAJOR: u32 = 1;
-/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 2. Minor 1
+/// The highest minor of [`PROTOCOL_MAJOR`] this build understands: 6. Minor 1
 /// is the `slot/upsert` method and the manifest's slot `location`
 /// (`specs/Plugin-Framework.md` § Extension Points, `slot`); minor 2 is the
 /// 2026-11-11 additions (§ Plugin Protocol): the optional `span` on `panels[]`
 /// and `panel/web/frame`, the optional `options` in the manifest and in the
 /// enablement projection, and the `plugin/options` notification
-/// ([`PluginOptionsParams`]).
-pub const PROTOCOL_MINOR: u32 = 2;
+/// ([`PluginOptionsParams`]); minor 3 is the 2026-11-22 `sessions.read`
+/// capability: the manifest's `capabilities.sessions` and the
+/// `sessions/query` / `sessions/result` pair ([`SessionsQueryParams`],
+/// [`SessionsResultParams`]); minor 4 is the 2026-11-23 per-viewer status row
+/// content: `session` and `view` on [`ContributionOpenParams`] and `viewer`
+/// on [`ContributionCloseParams`]; minor 5 is the 2026-11-25 intents layer
+/// (`specs/Intents.md`): the `intent/run` / `intent/result` pair
+/// ([`IntentRunParams`], [`IntentResultParams`]) and the `intent` kind of a
+/// widget's [`SlotAction`] (`url`); minor 6 is the 2026-11-22 core providers: a
+/// `service/invoke` whose provider is the core (`core:github`, the server's
+/// own `forge.provider@1.1` for GitHub) travels Host→Core tagged with the
+/// consumer's tenant and carries the calling `plugin` and the `provider`, and
+/// the core answers with one `service/result` that echoes the `plugin` and
+/// names a failure's `code` ([`crate::services::ServiceInvokeParams`],
+/// [`crate::services::ServiceResultParams`]).
+pub const PROTOCOL_MINOR: u32 = 6;
 
 /// Parse a `major[.minor]` protocol string into `(major, minor)`.
 fn parse_version(v: &str) -> Option<(u32, u32)> {

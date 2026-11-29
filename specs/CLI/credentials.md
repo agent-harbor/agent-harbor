@@ -32,6 +32,35 @@ GLOBAL OPTIONS
   --compact                     Use dense human output (affects list/encrypt-status).
 ```
 
+### Secret prompts
+
+Serves: CRED-AREQ11
+([Credential-Automation.md § Secret prompts](../Credential-Automation.md#secret-prompts)).
+
+Every `ah` prompt that reads a passphrase, password, key, token or other secret (the vault
+passphrase of the [VAULT UNLOCK ORDER](#ah-credentials-unlock--lock), the passphrases of
+[`passphrase change`](#ah-credentials-passphrase-change), `--passphrase` of an encrypted account,
+`add --service`'s secret, `add amp`'s API key, `2fa add-totp`'s seed, a secret that
+`login --password-stdin` or `enroll --totp-key-stdin` reads when stdin is a terminal, and any
+other) behaves the same way:
+
+- **stdin is a terminal:** the prompt is written to stderr, echo is off while the answer is typed,
+  and the terminal's previous echo setting is restored when the read ends, whether by Enter,
+  end-of-input, an error or Ctrl-C. The answer is never written to stdout or stderr; a newline is
+  written to stderr after it so the next output starts on its own line.
+- **stdin is not a terminal:** one line is read from stdin and its line terminator (`\n` or
+  `\r\n`) removed, with nothing else trimmed; nothing is turned off. Piped and scripted input
+  keeps working.
+
+A secret that is a document rather than a line, the provider credential JSON that
+`mint --provider codex|gemini --from-stdin` reads, is read the same way up to end-of-input instead
+of to the end of a line: on a terminal without echo, ended by Ctrl-D at the start of a line
+(Ctrl-Z then Enter on Windows), the prompt naming that key; from a pipe, the whole input, with
+nothing removed.
+
+An empty answer is an error of the command that asked ("no vault passphrase provided" for the
+vault passphrase). Prompts that do not read a secret (a yes/no confirmation) keep their echo.
+
 ### ah credentials mint
 
 ```text
@@ -55,9 +84,12 @@ DESCRIPTION
 OPTIONS
   --provider <PROVIDER>         Provider to mint for: `claude`, `codex`, or `gemini` (default: claude).
   --account <NAME>              Account name/label to store the credential under (default: default).
-  --vault-passphrase <P>        Vault passphrase (flag -> AH_VAULT_PASSPHRASE -> prompt on a terminal).
+  --vault-passphrase <P>        Vault passphrase (the VAULT UNLOCK ORDER of `unlock`; the prompt, without
+                                echo, only on a terminal).
   --claude-bin <PATH>           Path to the Claude Code binary (default: claude).
-  --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login.
+  --from-stdin, --token-stdin   Read an already-minted credential from stdin instead of running login
+                                (claude: the token, one line; codex, gemini: the credential JSON, to
+                                end-of-input). On a terminal it is read without echo (Secret prompts).
   --from-file <PATH>            Read an already-minted credential from a file or agent home directory.
   --encrypted                   Refused for `mint`: the encrypted copy of a minted credential is the `ah-vault`
                                 object (committing XChaCha20-Poly1305, UMK + 2SKD), never the legacy
@@ -105,6 +137,102 @@ CDP-ATTACHED CONSENT MINT (claude; M20 CM3)
   malformed, or the probe fails, nothing is stored; the error says why and ends with the manual
   fallback (`ah credentials mint --provider claude --token-stdin`). See
   [Credential-Minting-and-Sync.md § CDP-Attached Consent Mint](../Credential-Minting-and-Sync.md#cdp-attached-consent-mint-cm3).
+
+FULL-LOGIN CONSENT MINT (claude; Cloud Sessions CLD-M1)
+  ah credentials mint --provider claude --full-login --browser-profile <NAME> [--account <NAME>]
+                      [--expect-account-fingerprint <HEX>] [--browser-bin <PATH>] [--headless]
+
+  --full-login                  Mint Claude Code's full claude.ai login (`claudeAiOauth` with
+                                `user:profile` and `user:sessions:claude_code`, which cloud sessions,
+                                `--teleport` and the cloud-session API need) instead of a setup token.
+                                Agent Harbor runs Claude Code's own OAuth authorization-code grant
+                                with PKCE: a loopback listener on 127.0.0.1, the authorize page
+                                approved over CDP in the signed-in --browser-profile / --profile-dir
+                                (same launch, lock and trusted-click rules as above; --consent-url and
+                                --probe-url are not used), the code exchanged over the back channel,
+                                the profile read. The login is held on this vault device (a
+                                `rotating-token` entry with a holder record, never synced) and
+                                recorded in the vault; it is refused before a browser starts when
+                                this host is not an enrolled vault device (`ah credentials init`).
+                                Into an existing account held here it is a re-authentication: the
+                                login is replaced under the credential-file lock, the refresh journal
+                                removed and the recorded refresh failure cleared.
+  --expect-account-fingerprint <HEX>
+                                The Claude account the login must belong to: 12 to 64 hex characters
+                                of the SHA-256 of its account uuid (the 12-character form is what
+                                the mint reports). A profile signed in to another account stores
+                                nothing (`wrong-account`). Minting into an existing account always
+                                compares with the account it records; one that records none (a
+                                login imported before this design) needs this flag.
+  --authorize-url <URL>         The authorize page (env: AH_CLAUDE_OAUTH_AUTHORIZE_URL; default
+                                https://claude.com/cai/oauth/authorize).
+  --token-url <URL>             The token endpoint (env: AH_CLAUDE_OAUTH_TOKEN_URL; default
+                                https://platform.claude.com/v1/oauth/token). The held refresh uses
+                                the same host, so an override must end with /v1/oauth/token.
+  --profile-url <URL>           The profile endpoint (env: AH_CLAUDE_OAUTH_PROFILE_URL; default
+                                https://api.anthropic.com/api/oauth/profile).
+                                An override of any of the three must be on a loopback address
+                                (http or https): the token host receives the held refresh token.
+                                Redirects are never followed. They are test and diagnostic knobs.
+
+  Failures store nothing and name a code in brackets: `not-signed-in` (the profile is signed
+  out; the re-login answers it), `unexpected-page`, `consent-refused`, `unexpected-redirect`
+  (the loopback listener received anything but one `/callback` with this request's `state`),
+  `no-callback`, `exchange-failed`, `malformed-answer`, `insufficient-scope` (the grant lacks
+  `user:profile` or `user:sessions:claude_code`), `profile-failed`, `wrong-account`,
+  `no-vault-device`. stdout reports the account (its 12-character fingerprint, never the uuid),
+  the plan and the scopes; no token, code or uuid is ever printed. See
+  [Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1).
+
+FULL-LOGIN RE-LOGIN AND LAUNCH MATERIALIZATION (claude; Cloud Sessions CLD-M1)
+  ah credentials relogin <ACCOUNT> [--browser-profile <NAME>] [--account-email <ADDR>]
+                      [--channel auto|login-mailbox|imap-read] [--window-seconds <N>] [--attempts <N>]
+                      [--step-up-timeout-seconds <N>] [--expect-account-fingerprint <HEX>]
+                      [--browser-bin <PATH>] [--headless] [--page-timeout <SECS>]
+                      [--reset-backoff] [--json]
+  ah credentials materialize <ACCOUNT> --claude-config-dir <DIR> [--margin-minutes <N>]
+                      [--relogin [relogin options]] [--json]
+
+  relogin                       Replace the held Claude full login of <ACCOUNT> on its holder: run
+                                the full-login consent mint in the account's managed browser
+                                profile (--browser-profile, else the one the mint recorded); when
+                                the profile is signed out of claude.ai, sign it in through the email
+                                magic-link channel first (the email-login driver of `ah credentials
+                                email-forwarding login`, with the same --account-email, --channel,
+                                --window-seconds, --attempts and --step-up-timeout-seconds) and mint
+                                once more. The minted login must belong to the Claude account the
+                                stored login records (--expect-account-fingerprint only when it
+                                records none). The result is stored as a re-authentication. No
+                                TOTP seed or password is used; a human check pauses for the
+                                operator in the window. One re-login of an account runs at a time;
+                                after a failed one the next waits 15 minutes, doubling to 24 hours
+                                (`relogin-backoff`), and at most 3 login mails are requested per
+                                account in any 24 hours (`relogin-mail-cap`).
+  --reset-backoff               (relogin only) Clear the wait after failed re-logins first; the
+                                mail cap still applies.
+  materialize                   Write the held login for one launch into the account's own Claude
+                                Code configuration directory: `<DIR>/.credentials.json` (0600,
+                                directory 0700) with the current access token and the placeholder
+                                refresh token `ah-vault-managed`, refreshing first under the held
+                                lock when the access token expires within --margin-minutes
+                                (default 30, at least 10). The default `~/.claude` (and HOME
+                                itself) is refused, and so is a directory whose .credentials.json
+                                holds a real refresh token (`foreign-login`; nothing is
+                                overwritten).
+                                stdout names the variables the launcher removes from the child
+                                environment; no token is printed.
+  --relogin                     When the held login is dead (`needs_login` or reuse detected),
+                                run `relogin` first, then materialize. Without it the command fails
+                                with the refresh failure's code and opens no browser.
+
+  Failures name a code in brackets: the full-login mint's codes above, `refresh` (the held
+  refresh failed; `ah credentials relogin` repairs a dead login), `not-held`, `sign-in-<code>`
+  (the email driver's code: `sign-in-no-login-mail`, `sign-in-human-check-timeout`, ...) and
+  `still-signed-out` (the email driver found the profile signed in but the authorize page still
+  shows it signed out; nothing is retried or stored), `relogin-backoff`, `relogin-mail-cap`,
+  `foreign-login` and `trusted-device-required` (the host is refused as an untrusted device: not
+  an expired login, and no re-login is attempted).
+  See [Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1).
 ```
 
 ### ah credentials login
@@ -1051,6 +1179,37 @@ OUTPUT
   denied, unavailable), its method, its time and its detail, or "not
   checked yet".
 
+  On a host that runs the remote LLM proxy, an account the proxy's admission
+  gate decided on (MAS-AREQ9, Credentials-Management.md § Weekly-window
+  admission, Observation) has the gate's latest decision on it, from the
+  proxy's file in this store (account-admissions.json): the window that
+  gated it, the outcome (admitted, refused with its reason, or unavailable
+  with why), when, the live sessions the gate counted, and the headroom it
+  used against the projected consumption, in the gated window's units
+  (points of 100 for a percent-only window). The weekly gate's headroom is
+  the remaining weekly quota less the reserve; the 5-hour gate's is
+  (1 - margin) times the binding window's effective remainder. Every number
+  is the gate's own: the proxy copies the decision the gate returned, and
+  the command evaluates nothing again. Invented examples, weekly and 5-hour:
+
+      Gating window      weekly
+      Admission          refused (over_budget) 5m ago by the weekly gate, 3 live sessions
+        headroom         28.0 (remaining 33.0 less reserve 5.0)
+        projected        29.0 up to the weekly reset in 1d (load 1.036)
+
+      Gating window      5-hour
+      Admission          admitted 2m ago by the 5-hour gate, 2 live sessions
+        headroom         51000.0
+        projected        41000.0 (load 0.804)
+
+  A refusal's reason is over_budget (the projected consumption exceeds the
+  headroom), no_budget (the headroom is not positive: the weekly reserve
+  takes all that is left, or the 5-hour window has nothing left) or closed
+  (the 5-hour gate only: the consumption fits the headroom but not the
+  lowered threshold of an account it closed). An unavailable gate names
+  why (no_reading, stale_reading, no_capacity, no_estimate, invalid_config,
+  unusable_input) and has no headroom line: the shipped cap applies.
+
   The agent credential's expiries are the newest device's ("refresh token
   not stated" for OAuth with no stated refresh expiry); the soft session is
   the newest device's that holds one; the hard credentials are every factor
@@ -1077,9 +1236,16 @@ OUTPUT
   inconclusive), last_recheck_detail?}) with state as of now and why, the
   human view's explanation. An account the operator noted (ah credentials
   note; RLP-AREQ7) also carries note and note_at_ms, on the account itself, with
-  or without a health record. Both are added by the command from this host's
-  store (the proxy's health file and the registry), not served by the daemon;
-  --watch --json does not carry them yet.
+  or without a health record. An account the proxy's admission gate decided
+  on (MAS-AREQ9) also carries admission: the record as the proxy stored it
+  ({at_ms, window (five_hour | weekly), five_hour_limit (present | absent |
+  unknown), outcome (admitted | denied | unavailable), reason?,
+  live_sessions, load?, threshold, budget?, projected?, weekly? {capacity,
+  remaining, reserve, time_left_ms, projected}}); budget is the headroom the
+  gate used, and load is left out when it is not finite. All three are
+  added by the command from this host's store (the proxy's health and
+  admissions files and the registry), not served by the daemon; --watch
+  --json does not carry them yet.
 
   --history prints one line per stored reading of the window, oldest first.
   Invented example:
@@ -1447,23 +1613,170 @@ VAULT UNLOCK ORDER
   `mint`/`add`/`import`, launching agents with vault-backed Extras, and the
   daemon's background sync) unlocks it the same way:
 
-  1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE.
-     A wrong passphrase is an error; the keystore is not tried instead.
-  2. The OS keystore, when `os-keychain` is enrolled and the preferred method is
+  1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE,
+     else the file AH_VAULT_PASSPHRASE_FILE names (its trailing line terminators
+     removed; a missing, unreadable or empty file supplies nothing and the order
+     goes on). A passphrase from this step that does not open the vault is an
+     error; no later step is tried.
+  2. The systemd credential `agent-harbor.vault-passphrase` in
+     $CREDENTIALS_DIRECTORY, when that variable is set (Vault-Account-Registry.md,
+     Q75). One that is a symlink, readable by group or others, another user's,
+     empty or wrong is an error.
+  3. The default passphrase file `~/.local/share/agent-harbor/vault-passphrase`,
+     only when AH_HOME is unset (CRED-AREQ13: it belongs to the store at the
+     default location). One that does not open the vault is skipped silently.
+  4. The OS keystore, when `os-keychain` is enrolled and the preferred method is
      not `password` (`unlock-method set password` keeps the enrollment but turns
      this step off). No prompt.
-  3. An interactive passphrase prompt. Without a passphrase on stdin the command
-     fails with "no vault passphrase provided". Commands that can proceed
+  5. An interactive passphrase prompt, without echo on a terminal
+     ([Secret prompts](#secret-prompts)). Without a passphrase on stdin the
+     command fails with "no vault passphrase provided". Commands that can proceed
      with a locked vault (push-only sync, sealing after a store) prompt only on
-     a terminal, and the daemon never prompts.
+     a terminal; `--dry-run` and `--status` of `sync`/`push`/`pull` and the
+     daemon never prompt.
 
   If the keystore step fails (entry missing, access denied), the command falls
-  back to step 3 and, when that fails too, reports both causes.
+  back to step 5 and, when that fails too, reports both causes.
 
   Commands that create a new way to decrypt the vault or re-wrap the UMK (`init`,
   `unlock-method set|rotate`, `recovery export|rotate|org-escrow-enable`,
   `device revoke`) and the passphrase-encrypted 2FA factor store (`2fa add-*`)
-  always require the passphrase.
+  always require the passphrase itself: `--passphrase`, AH_VAULT_PASSPHRASE,
+  the AH_VAULT_PASSPHRASE_FILE file, else the prompt (steps 2-4 are not used).
+  `passphrase change` takes the current passphrase by steps 1-3 and 5
+  ([below](#ah-credentials-passphrase-change)).
+```
+
+### ah credentials passphrase change
+
+Serves: CRED-AREQ12, CRED-AREQ11
+([Credential-Automation.md § Changing the passphrase](../Credential-Automation.md#changing-the-passphrase)).
+
+```text
+ah credentials passphrase change [--passphrase <CURRENT>]
+                                 [--new-passphrase-file <PATH> | --new-passphrase-stdin] [--json]
+
+DESCRIPTION
+  Change the passphrase that protects this device's copy of the vault, on the credential
+  store `ah` resolves (`credentials.storage-path`, AH_HOME/credentials, or the default
+  location). Everything on the store the current passphrase protects is re-wrapped under the
+  new one: the vault key (`vault/umk.json`), this device's keys (`vault/this-device.json`),
+  the 2FA factors (`keys/<account>/two-factor/*.enc`) and the registry credentials encrypted
+  at rest under the current passphrase (`keys/**/*.enc`: regular files; a symbolic link is
+  neither followed nor rewritten). Each `.enc` file keeps its Argon2id cost with a fresh
+  salt. The vault key itself, the sealed objects, the vault's identity, the other unlock
+  methods (os-keychain, tpm, passkey), the recovery kit and the server are not changed, and
+  nothing is uploaded.
+
+  The change is this device's only. Every other device of the vault, and any copy of this
+  store's `vault/umk.json` on another host, keeps its own passphrase and keeps working with
+  it; run the command on each device whose passphrase should change. A passphrase file that
+  several devices read (AH_VAULT_PASSPHRASE_FILE, the default file) opens only the devices
+  whose passphrase it holds, so replace it together with the devices that use it.
+
+  The command never writes a passphrase source. When the current passphrase came from
+  AH_VAULT_PASSPHRASE, the AH_VAULT_PASSPHRASE_FILE file, the systemd credential or the
+  default file, it warns that this source still holds the old passphrase, which no longer
+  opens the store (`stale_source` in the JSON).
+
+THE CURRENT PASSPHRASE
+  Steps 1, 2, 3 and 5 of the VAULT UNLOCK ORDER (`--passphrase`, AH_VAULT_PASSPHRASE, the
+  AH_VAULT_PASSPHRASE_FILE file, the systemd credential, the default file when AH_HOME is
+  unset, then the prompt `Vault passphrase: `). The OS keystore is not used: it supplies no
+  passphrase. As in the order, a passphrase from steps 1-2 that does not open the store is
+  an error (`wrong_current_passphrase`), not a reason to prompt; to type the current
+  passphrase while the environment names a file that holds another (for example the new
+  one), run the command with that variable unset. The current passphrase is checked before
+  the new one is asked for.
+
+THE NEW PASSPHRASE
+  Never a command-line argument and never an environment variable.
+  - Default, stdin a terminal: the prompt `New vault passphrase: ` and then
+    `Repeat the new vault passphrase: `, both without echo (Secret prompts). The two answers
+    must be equal.
+  - `--new-passphrase-file <PATH>`: the file's contents with the trailing line terminators
+    removed, as AH_VAULT_PASSPHRASE_FILE is read. For unattended use (a deployment's secret).
+  - `--new-passphrase-stdin`: the first line of stdin, its line terminator removed. Refused
+    when stdin is a terminal (use the prompt), and when the current passphrase would also come
+    from stdin (supply it by step 1-3).
+  The new passphrase must be non-empty valid UTF-8; nothing else is trimmed or required. One
+  equal to the current passphrase changes nothing (`unchanged`, exit 0).
+
+ATOMICITY
+  The change takes effect entirely or not at all (Credential-Automation.md § Changing the
+  passphrase). Every refusal below happens before anything is written. A failure before the
+  change commits is rolled back before the command exits (`passphrase_change_failed`); one
+  after it, while the old wrappings are removed, is a warning, the status is `changed`, and the
+  next `ah` command that reads the store removes them. An interruption (the process killed, the
+  host losing power) before the change commits leaves the store opening with the current
+  passphrase only, and one after it with the new passphrase only: the next `ah` command that
+  reads the store finishes the recovery. A concurrent `passphrase change` on the same store is
+  refused (`passphrase_change_in_progress`). Restart a running daemon after the change: it
+  still holds the old passphrase.
+
+OPTIONS
+  --passphrase <CURRENT>        The current passphrase (step 1 of the VAULT UNLOCK ORDER).
+  --new-passphrase-file <PATH>  Read the new passphrase from this file.
+  --new-passphrase-stdin        Read the new passphrase from the first line of stdin.
+  --json                        Print the report as JSON (also accepted before the subcommand).
+
+OUTPUT
+  Text: one line saying the passphrase was changed (or is unchanged), the counts of what was
+  re-wrapped, each item left under another passphrase, the stale source if any, and the
+  number of other devices of the vault, which keep their passphrases. Prompts and warnings go
+  to stderr. No passphrase, key or file content is ever printed.
+
+  --json (stdout):
+    {
+      "status": "changed" | "unchanged",
+      "store": "<credentials directory>",
+      "current_source": "flag" | "AH_VAULT_PASSPHRASE" | "AH_VAULT_PASSPHRASE_FILE"
+                        | "systemd-credential" | "default-file" | "prompt" | "stdin",
+      "new_source": "prompt" | "file" | "stdin",
+      "rewrapped": { "vault_key": true, "device_keys": <bool>, "factors": <n>,
+                     "encrypted_credentials": <n> },
+      "left_unchanged": [ { "path": "<path relative to the store>",
+                            "reason": "other_passphrase" } ],
+      "stale_source": null | "AH_VAULT_PASSPHRASE" | "AH_VAULT_PASSPHRASE_FILE"
+                      | "systemd-credential" | "default-file",
+      "other_devices": <n>
+    }
+  `unchanged` reports zero counts. `device_keys` is false on a host that holds only a copy of
+  a vault (no `vault/this-device.json`). `left_unchanged` lists the `.enc` files the current
+  passphrase does not open; they stay as they were.
+
+ERRORS (exit 1; the message starts with the code; nothing was changed)
+  vault_not_initialized            No `vault/umk.json` on this store.
+  enrollment_pending               A device enrollment is posted and unanswered
+                                   (`vault/pending-enrollment.json`); finish the
+                                   enrollment (`device enroll`) first.
+  passphrase_change_in_progress    Another `passphrase change` holds the store's lock.
+  vault_passphrase_source_refused  The systemd credential agent-harbor.vault-passphrase is
+                                   refused (a symlink, readable by group or others, another
+                                   user's) or empty (step 2 of the VAULT UNLOCK ORDER).
+  no_vault_passphrase_provided     No current passphrase: no source supplied one and stdin
+                                   gave an empty line or end-of-input.
+  wrong_current_passphrase         The current passphrase does not open the store.
+  new_passphrase_required          No terminal, and neither --new-passphrase-file nor
+                                   --new-passphrase-stdin.
+  new_passphrase_mismatch          The two answers at the prompt differ.
+  empty_new_passphrase             The new passphrase is empty (an empty file, an empty line,
+                                   end-of-input, an empty answer at the prompt).
+  new_passphrase_unreadable        The --new-passphrase-file file cannot be read, or is not
+                                   UTF-8; the message names the path and the error kind,
+                                   never the contents.
+  new_passphrase_stdin_is_terminal --new-passphrase-stdin with a terminal on stdin.
+  stdin_needed_twice               --new-passphrase-stdin while the current passphrase would
+                                   also be read from stdin.
+  passphrase_change_failed         Reading the store or writing failed (the message names
+                                   the file and the error); nothing was written, or the
+                                   change was rolled back, and the current passphrase still
+                                   opens the store.
+
+EXIT STATUS
+  0  changed, or unchanged
+  1  one of the errors above; the store opens with the current passphrase only
+  2  usage error (an unknown option, both --new-passphrase-file and --new-passphrase-stdin)
 ```
 
 ### ah credentials recovery
@@ -1556,7 +1869,10 @@ DESCRIPTION
   `import` on the proxy's store take custody of a holdable one. A copy sealed for every device
   before Q59 is never uploaded again (it is listed under `withheld` in the JSON report; with
   a locked vault every object that may be an agent login is withheld, since its kind is known
-  only once opened, while browser profiles and factors still travel)
+  only once opened, while browser profiles and factors still travel; the report then says
+  so -- `withheld_locked: true` in the JSON report (`false` when the vault was open), and a
+  text report that names the locked vault and does not call the withheld objects rotating
+  logins -- in `--dry-run` and `--status` as in a real push)
   and never materialized by `pull` (`refused`, `single_holder_login_not_distributed`, Q60);
   a plain `push` hands it over to the LLM proxy host when there is one. `--include-rotating` never seals
   one for every device: it hands it over to the LLM proxy host (below), and where there is
@@ -1632,7 +1948,8 @@ DESCRIPTION
   handed over or adopted, only their objects (and their handover objects) are uploaded, and
   browser profiles and factors are left alone. A value that names no account fails the command
   before anything changes. `--dry-run` and `--status` apply the same limit to what they show
-  as pushed or withheld (they do not preview adoption); the pull direction is unchanged.
+  in the push direction, as pushed, withheld, in conflict or unchanged (they do not preview
+  adoption); what the pull direction would pull is shown as without `--account`.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -1640,7 +1957,7 @@ OPTIONS
   --pull                       Pull remote changes to local (`sync` only)
   --status                     Show local vs remote object versions without transferring (`sync` only)
   --dry-run                    Preview sync/push/pull actions without mutating state
-  --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
+  --passphrase <P>             Passphrase for vault unlock (the VAULT UNLOCK ORDER of `unlock`)
   --include-rotating           Hand rotating OAuth logins over to the LLM proxy host; refused (never sealed for every device) without one; on the proxy's own store, adopt them in place (`sync`, `push`)
   --account <ACCOUNT>          Limit the push direction to this account (`<agent>:<name>` or `<name>`); repeatable (`sync`, `push`)
 ```
@@ -1933,12 +2250,20 @@ DESCRIPTION
 
 ### Operational Notes
 
-- Passphrases may be supplied via `--passphrase` or will be prompted from stdin.
+- Passphrases may be supplied via `--passphrase` or will be prompted from stdin, without echo on a terminal ([Secret prompts](#secret-prompts)).
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
 
 ## Planned Changes
 
+- ✓ **Vault passphrase change (CRED-AREQ12):**
+  [ah credentials passphrase change](#ah-credentials-passphrase-change) is implemented
+  ([`passphrase_change.rs`](../../crates/ah-cli/src/credentials/passphrase_change.rs); the staged
+  change, recorded in a journal, and its recovery in
+  [`ah-vault`](../../crates/ah-vault/src/passphrase_change.rs);
+  [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
+  VP2). The no-echo [Secret prompts](#secret-prompts) (CRED-AREQ11) are implemented (VP1,
+  [`ah-secret-prompt`](../../crates/ah-secret-prompt/src/lib.rs)).
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full
   Disk Access) so Safari profiles appear in the scan; implemented today: Chromium family and
   Firefox family ([ah credentials scan](#ah-credentials-scan)).

@@ -145,9 +145,11 @@ with no follow-up command
   settlement (which reads the file back) call it:
   `$AH_SESSION_ARTIFACTS_DIR` is `<recordings_root>/<session_id>/artifacts` and
   `$AH_SESSION_REPORT_FILE` is `report.md` inside it, where `<recordings_root>`
-  is `AH_RECORDINGS_DIR`, else `AH_HOME/recordings`, else the platform data
-  directory's `agent-harbor/recordings` (with the shared dev-mode worktree
-  suffix when applicable) — the session directory the recorder
+  is `AH_RECORDINGS_DIR`, else `AH_HOME/recordings`, else `recordings/`
+  beside the daemon database a pinned `AH_DAEMON_DB_PATH` names, else the
+  platform data directory's `agent-harbor/recordings` (with the shared
+  dev-mode worktree suffix when applicable; in that default layout the
+  daemon database sits in the same directory) — the session directory the recorder
   already owns for `recording.ahr`, keyed by the id `session.finished` names,
   and outside the working copy, so the report is never itself an uncommitted
   change. Reporting setup is best-effort: database or artifact errors warn and

@@ -5,9 +5,10 @@
 //
 // Purpose
 // -------
-// Brings the MSI installer to parity with the NSIS installer's WinFsp
-// prerequisite check (see build-resources/installer.nsh). AgentHarborFS on Windows
-// is hosted by WinFsp (specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
+// The MSI is Agent Harbor's only Windows installer (MSI1 (b), Approved by
+// Zahary Karadjov, 2026-11-25; specs/Packaging.md, Windows Packaging). This
+// hook gives it the WinFsp prerequisite check and puts the CLI on Path.
+// AgentHarborFS on Windows is hosted by WinFsp (specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md and
 // specs/Sandboxing/Local-Sandboxing-on-Windows.md §3). Without WinFsp,
 // AgentHarborFS mounts and the sandbox's hidden fallback mounts silently fail.
 //
@@ -27,16 +28,41 @@
 // ----------------
 //   1. A <Property> + two <RegistrySearch> entries that probe
 //      HKLM\SOFTWARE\WinFsp\InstallDir in both the 64-bit and 32-bit
-//      registry views (older WinFsp installers wrote into the 32-bit view) —
-//      mirroring the SetRegView 64 / SetRegView 32 logic in installer.nsh.
+//      registry views (older WinFsp installers wrote into the 32-bit view).
 //      The property WINFSPINSTALLED is set iff WinFsp is present.
 //   2. A non-fatal JScript <CustomAction> that, when WinFsp is absent and the
 //      install is running with a UI (UILevel >= 4 — full UI), shows a warning
 //      dialog with the official download URL https://winfsp.dev/. It is
 //      scheduled in the InstallUISequence with Return="ignore" so it can NEVER
-//      abort the install (matching the NSIS "warn, don't hard-block"
-//      behavior). Under silent MDM/Intune installs (/qn) the dialog is
-//      suppressed by the UILevel guard so the deployment never hangs.
+//      abort the install ("warn, don't hard-block"). Under silent MDM/Intune
+//      installs (/qn) the dialog is suppressed by the UILevel guard so the
+//      deployment never hangs.
+//   3. The CLI on Path (IS-M11, WQ8, Approved by Zahary Karadjov,
+//      2026-11-21: "fix it in the MSI"; the per-machine half by MSI1 (b),
+//      2026-11-25: "Fix the per-machine Path component"). Two components in
+//      APPLICATIONFOLDER whose <Environment> appends
+//      [APPLICATIONFOLDER]resources\cli — where electron-builder.yml installs
+//      ah.exe and oq.exe — to PATH and removes it on uninstall
+//      (Permanent="no"). Windows Installer broadcasts WM_SETTINGCHANGE, so a
+//      new terminal finds `ah`.
+//        - Per user: the user's PATH (HKCU\Environment; System="no"), with an
+//          HKCU key path, as a per-user component needs (ICE38).
+//        - Per machine: the machine's PATH (System="yes"), with an HKLM key
+//          path. Before 2026-11-25 a per-machine install wrote the
+//          installing user's PATH instead, so other users had no `ah`.
+//      The MSI is dual-purpose (ALLUSERS=2, MSIINSTALLPERUSER=1), so which
+//      one a given install needs is known only at install time: each
+//      component carries a <Condition> on the resolved scope (PER_MACHINE
+//      below), and exactly one of them is installed. A component's condition
+//      is evaluated when it is first installed; an installation keeps its
+//      scope for repairs, upgrades and removal, so it keeps its component.
+//      Both GUIDs are fixed so a major upgrade and uninstall find the same
+//      components. <ComponentRef>s in ProductFeature, the template's only
+//      feature, install them.
+//      https://wixtoolset.org/docs/v3/xsd/wix/environment/
+//      https://learn.microsoft.com/en-us/windows/win32/msi/environment-table
+//      https://learn.microsoft.com/en-us/windows/win32/msi/single-package-authoring
+//      https://learn.microsoft.com/en-us/windows/win32/msi/conditional-statement-syntax
 //
 // The `.cjs` extension is required: electron-app/package.json declares
 // `type: module`, so a `.js` hook would be parsed as ESM and electron-builder
@@ -115,7 +141,78 @@ function fragment() {
         <![CDATA[NOT Installed AND NOT WINFSPINSTALLED AND UILevel >= 4]]>
       </Custom>
     </InstallUISequence>
+    <!-- agent-harbor: the CLI directory on the Path of the install scope (WQ8) -->
+    <DirectoryRef Id="APPLICATIONFOLDER">
+      <Component Id="${CLI_PATH_COMPONENT}" Guid="${CLI_PATH_COMPONENT_GUID}">
+        <Condition><![CDATA[NOT (${PER_MACHINE})]]></Condition>
+        <RegistryValue Root="HKCU"
+                       Key="Software\\Agent Harbor\\Installer"
+                       Name="CliOnUserPath"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes"/>
+        <Environment Id="AgentHarborCliUserPathEntry"
+                     Name="PATH"
+                     Value="[APPLICATIONFOLDER]resources\\cli"
+                     Action="set"
+                     Part="last"
+                     System="no"
+                     Permanent="no"/>
+      </Component>
+      <Component Id="${CLI_MACHINE_PATH_COMPONENT}" Guid="${CLI_MACHINE_PATH_COMPONENT_GUID}">
+        <Condition><![CDATA[${PER_MACHINE}]]></Condition>
+        <RegistryValue Root="HKLM"
+                       Key="Software\\Agent Harbor\\Installer"
+                       Name="CliOnMachinePath"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes"/>
+        <Environment Id="AgentHarborCliMachinePathEntry"
+                     Name="PATH"
+                     Value="[APPLICATIONFOLDER]resources\\cli"
+                     Action="set"
+                     Part="last"
+                     System="yes"
+                     Permanent="no"/>
+      </Component>
+    </DirectoryRef>
 `;
+}
+
+// The Path components, and the references that install them.
+const CLI_PATH_COMPONENT = 'AgentHarborCliUserPath';
+const CLI_MACHINE_PATH_COMPONENT = 'AgentHarborCliMachinePath';
+// Fixed for the life of the product: Windows Installer identifies a
+// component by its GUID across upgrades and at uninstall.
+const CLI_PATH_COMPONENT_GUID = '{3FB400B3-D15C-4801-B618-F4A422B28202}';
+const CLI_MACHINE_PATH_COMPONENT_GUID = '{FB0F048B-BB6D-440F-9FAD-8B4F2ACCBE78}';
+
+// True exactly when the install is per machine, for every way its scope is
+// set: the scope dialog publishes ALLUSERS "" (just for you) or 1 (everyone);
+// on the command line, ALLUSERS=1, or ALLUSERS=2 with MSIINSTALLPERUSER=""
+// (the package's defaults, ALLUSERS=2 and MSIINSTALLPERUSER=1, are per
+// user). A property that is unset compares as "", which equals no integer.
+// tests/msi_user_path_hook_test.py evaluates it for each of these cases.
+const PER_MACHINE = 'ALLUSERS = 1 OR (ALLUSERS = 2 AND NOT (MSIINSTALLPERUSER = 1))';
+
+// Adds a <ComponentRef/> for each Path component to
+// <Feature Id="ProductFeature">. Throws when the template has no such
+// feature, rather than build an MSI whose Path components nothing installs.
+function addComponentToProductFeature(wxs) {
+  const feature = /<Feature\s+Id="ProductFeature"[^>]*>/.exec(wxs);
+  if (!feature) {
+    throw new Error(
+      'msiWinFsp: could not find <Feature Id="ProductFeature"> in generated project.wxs — ' +
+        'electron-builder MSI template layout changed; update this hook.',
+    );
+  }
+  const at = feature.index + feature[0].length;
+  return (
+    wxs.slice(0, at) +
+    `\n      <ComponentRef Id="${CLI_PATH_COMPONENT}"/>` +
+    `\n      <ComponentRef Id="${CLI_MACHINE_PATH_COMPONENT}"/>` +
+    wxs.slice(at)
+  );
 }
 
 exports.default = async function (projectWxsPath) {
@@ -136,7 +233,11 @@ exports.default = async function (projectWxsPath) {
     );
   }
 
-  wxs = wxs.slice(0, idx) + fragment() + '  ' + wxs.slice(idx);
+  // Both edits are computed before anything is written, so a layout the hook
+  // does not recognise leaves project.wxs untouched.
+  wxs = addComponentToProductFeature(wxs.slice(0, idx)) + fragment() + '  ' + wxs.slice(idx);
   fs.writeFileSync(projectWxsPath, wxs);
-  console.log('msiWinFsp: injected WinFsp prerequisite check into project.wxs');
+  console.log(
+    'msiWinFsp: injected the WinFsp prerequisite check and the per-user and per-machine Path entries into project.wxs',
+  );
 };

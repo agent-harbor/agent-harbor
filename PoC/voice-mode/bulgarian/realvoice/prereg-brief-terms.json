@@ -1,0 +1,1164 @@
+{
+ "title": "Bulgarian STT prompt from the call brief's own terms",
+ "status": "approved 2026-11-28 by Zahary Karadjov (relayed by voice-mgr; vuc-bg-stt-brief-terms-bars-2026-11-28.md, approved as written)",
+ "owner": "voice-campaign (VUC)",
+ "question": "Does an STT prompt built from the call brief's own terms recognise the operator's terms better than the adopted glossary prompt, and what does it cost when he says a term the brief does not have?",
+ "follows": "prereg.json (the real-voice comparison; its winner, the glossary prompt, adopted 2026-11-28)",
+ "data": "the same 30 takes as prereg.json (takes_sha256 identical), sentences.tsv and terms.json",
+ "takes_sha256": {
+  "s01": "80a9093c240d3c8e32fc76e9b7178ec0a613137a26064c0a03250fbd16ecbabf",
+  "s02": "49bef7191fbb1a7b69d1a9459becb88cdd9ec28853078080dce98d4455fe0cd7",
+  "s03": "a9787dfd1d1954d8d1c2f0323344eec16f3b8a2ff2b422034b1225557ec76240",
+  "s04": "958dc48e9973b4d530b675214dbd4b6ea95481e2a6c0c30a9273ca1960826020",
+  "s05": "36ec719e8e57a2833ead38dd1cc6e31602e3d86e74ed929a4bf8ade97d6974ca",
+  "s06": "84d8a523c4858d8b837d52caef423bb00fb7b47dd2828b6531dfbb93eef42f38",
+  "s07": "0e76a9ba90adf7bdf600628bc37f1ef12158aff3eeef686d1dce852e58343225",
+  "s08": "70a5d64b739ac33f6b10ee51b8d5218173d6114199d7f19561950bbbe5245049",
+  "s09": "5440499c5fd5cd0a3c0592d9c8223513d95c5ae5453d7dfdfde1553d846bcfed",
+  "s10": "333b1eed64c6aa71c074adc1549509b2f4384ac5a4dd4dea23cd8db4c5d22cde",
+  "s11": "5add69238fa74b465d8996621dc70842df725de682fa943aff4c7b8b59974c49",
+  "s12": "eb57bb585a6129f915f357e2f0f422222afa7af73c637da6e0aac4bca81ba80d",
+  "s13": "3c26f93cf9283a08a4bb06a2c8b8fec15afb8dc4282d69551598769e1c3335c4",
+  "s14": "0f1a3aa7806bb40d3e3e96752a192c9a6e9a8913f530b4b1c5b82736a5933d9f",
+  "s15": "71a05a9419f12ad26ecfee1b07ddcc5f50e47490ff428e3b970fe77f8431802e",
+  "s16": "48c4d0f1fd9539aea407644e7fdb897e2ba219439892d7ac1d3fefdd22ab51b8",
+  "s17": "90dc3f6c6b2a4ea24f944e24864f706331efe5108216b40ce2e22418053c4012",
+  "s18": "f9357f16ae640dcba07c37f898beaf91ed522681bb0a1e70f2fc099e83b6f565",
+  "s19": "74059a6948755290cf62512ba4e96847ced885c7565623c691430e5feed2d8c4",
+  "s20": "1fdea1d5d2a16ab8b3b26923cb00dd44ea63fef58db02d30921fa074fb713ab4",
+  "s21": "7bc9f8c025a09a53fc042e13142f2d923f0dbc889c703aecf8807cde78a79127",
+  "s22": "3c440fb048b88a84f2b31802be77f92b7b6aabf45a250d8f5b269da8a56c9601",
+  "s23": "e71b9c1b7ccef4275f8cc3c43ba7d7f96f08fab3857e490c073ad361e4a0654c",
+  "s24": "d50529e43f2db5418e404ae46a6f5e16a2682135539cb509464436e6b3c207ab",
+  "s25": "3b96d85d3e8dddea4c79045e11d099fafbdd9344f082cb4894c2f6902b5db6df",
+  "s26": "e4407fc51350226d149beada1193b389306471947791c07a8832d499e4ca6695",
+  "s27": "9f78fb706eb8640f3540b7f104c2c71e14ca31a638f2f2662329b72bdfd94e91",
+  "s28": "77f04c81b253b9e77c93f6caa68ac55467cfe12cc512cda8babd364a299d81de",
+  "s29": "45a6d7c86a5544540f01ef561f3c33986a89d562280fbbf254790ab7144a642c",
+  "s30": "3b7c8bd8b3dd130df979bcc90e1fd5576350fd5553a5ef9a7e4dd2cef10ad5ea"
+ },
+ "server": "http://gpu-server-002.home.arpa:8771",
+ "model": "Systran/faster-whisper-large-v3",
+ "language": "bg",
+ "seed": 20261128,
+ "glossary_prompt": "Говорим на български, а имената от кода пишем на латиница. Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base, Memory Consolidation, Workspace Index, Manager Journal, Communication Channel, Voice Channel, Call Brief, Urgent Call",
+ "brief_rule": "briefterms.briefs(names, takes, seed=20261128, size=12): per take, Random(f'{seed}:{take}'); 'on' = the sentence's own terms (terms.json, deduplicated) plus distractors sampled from the glossary names (realvoice.glossary_terms of specs/Glossary.md at this branch's agents base) that are not the sentence's, shuffled; 'off' = 12 names sampled from the same pool. The brief's terms stand in for the list the brief writer supplies (call-demo's brief/glossary.py).",
+ "briefs": {
+  "s01": {
+   "on": [
+    "AcpScenarioPlaybackAgent",
+    "LlmMockServer",
+    "Operator Capacity",
+    "Persistent Agent",
+    "Sandbox Kind",
+    "Active Team",
+    "Auditor",
+    "Sandbox Spec",
+    "Output Chunk",
+    "Fleet Manager",
+    "Freeze Set",
+    "Developer"
+   ],
+   "off": [
+    "Execution Strategy",
+    "Dreaming Session",
+    "Low-Backlog Alert",
+    "Rough Note",
+    "Active branch",
+    "Release Ref",
+    "Executor Endorsement",
+    "AcpScenarioPlaybackAgent",
+    "Session Subset",
+    "Unrecognized Store",
+    "Workspace Branch",
+    "Domain Error Correction"
+   ]
+  },
+  "s02": {
+   "on": [
+    "Named Starting Point",
+    "Contraction",
+    "Heartbeat",
+    "Active branch",
+    "Call Brief",
+    "Enabled Practice",
+    "Team",
+    "GUI, TUI and LLM views",
+    "Provisional Issue",
+    "Fixture Set",
+    "Hub Trust Level",
+    "Checkout Id"
+   ],
+   "off": [
+    "Finished",
+    "Cache Algebra",
+    "Contraction",
+    "Provisional Issue",
+    "Verification Criteria",
+    "Milestone File",
+    "Auditor",
+    "TuiScenarioPlayer",
+    "Team",
+    "Build Channel",
+    "Communication Channel",
+    "Command Trace Event"
+   ]
+  },
+  "s03": {
+   "on": [
+    "Build Channel",
+    "AcpScenarioPlaybackAgent",
+    "Cost per Session-Hour",
+    "TuiScenarioPlayer",
+    "Tenant",
+    "Urgent Call",
+    "Workspace Knowledge Base",
+    "Launcher",
+    "Initiative",
+    "Server",
+    "Activity Card",
+    "Session Subset"
+   ],
+   "off": [
+    "Active branch",
+    "Agent Memory",
+    "Tool Invocation",
+    "Hub Trust Level",
+    "Command Trace Event",
+    "Developer",
+    "Spec Index Agent",
+    "Perishable Surplus",
+    "Cache Backend",
+    "Freeze Set",
+    "Terminal Status",
+    "Communication Channel"
+   ]
+  },
+  "s04": {
+   "on": [
+    "Notification Preference",
+    "Agent Memory",
+    "Voice Memo",
+    "Spec Index Agent",
+    "Workspace Branch",
+    "Enabled Practice",
+    "Read-Back",
+    "Genesis Migration",
+    "Session Status",
+    "Activity Card",
+    "Communication Channel",
+    "Manager Agent"
+   ],
+   "off": [
+    "LlmApiProxy",
+    "Launcher",
+    "tenant",
+    "Session Subset",
+    "Workspace Index",
+    "Supervisor",
+    "Remedy",
+    "AcpScenarioPlaybackAgent",
+    "Urgent Call",
+    "Provisional Issue",
+    "Named Starting Point",
+    "Manager Journal"
+   ]
+  },
+  "s05": {
+   "on": [
+    "Workspace",
+    "AgentHarborFS",
+    "Auditor",
+    "Cost per Session-Hour",
+    "Persistent Agent",
+    "Workspace Branch",
+    "Start-Up Agent",
+    "Authoritative Requirements",
+    "Execution ID",
+    "Cache Backend",
+    "Short-Lived Fork",
+    "Dreaming Session"
+   ],
+   "off": [
+    "Provisional Issue",
+    "GUI, TUI and LLM views",
+    "Launcher",
+    "Tool Invocation",
+    "Deficit",
+    "Authoritative Requirements",
+    "Input Command",
+    "Away-Hours Policy",
+    "Initiative",
+    "Managed Executor",
+    "Sandbox Spec",
+    "TuiScenarioPlayer"
+   ]
+  },
+  "s06": {
+   "on": [
+    "Copy-on-Write",
+    "Dreaming Session",
+    "Loop Mode",
+    "Deficit",
+    "Memory Consolidation",
+    "Operator Capacity",
+    "Persistent Agent",
+    "Retired Lineage",
+    "Fixture Set",
+    "Heartbeat",
+    "GUI, TUI and LLM views",
+    "Hero Card"
+   ],
+   "off": [
+    "Provisional Issue",
+    "Semantic Index",
+    "Anti-Halting",
+    "Loop Mode",
+    "Domain Error Correction",
+    "Verification Criteria",
+    "Away-Hours Policy",
+    "Active branch",
+    "Managed Executor",
+    "Perishable Surplus",
+    "Manager Journal",
+    "Workspace Branch"
+   ]
+  },
+  "s07": {
+   "on": [
+    "Purchase Request",
+    "Spec Index Agent",
+    "Cost per Session-Hour",
+    "Auditor",
+    "Log Event",
+    "Memory Consolidation",
+    "Organization",
+    "Perishable Surplus",
+    "Voice Memo",
+    "AcpScenarioPlaybackAgent",
+    "Implementation Agent",
+    "Coordinator"
+   ],
+   "off": [
+    "Confinement Profile",
+    "Away-Hours Policy",
+    "Cache Algebra",
+    "Developer",
+    "Execution ID",
+    "Session Handle",
+    "Execution Strategy",
+    "Adversarial Test",
+    "Process Execution",
+    "Shell Execution",
+    "Pipeline Segment",
+    "Fixture Set"
+   ]
+  },
+  "s08": {
+   "on": [
+    "Issue-Hunting Trigger",
+    "Cache Backend",
+    "Supervisor",
+    "Workspace Index",
+    "Reclaimed",
+    "Execution ID",
+    "Heartbeat",
+    "Session Subset",
+    "Issue-Hunting Campaign",
+    "Anti-Halting",
+    "Finished",
+    "Unrecognized Store"
+   ],
+   "off": [
+    "Hub Trust Level",
+    "Copy-on-Write",
+    "Loop Driver",
+    "Execution Strategy",
+    "LlmApiProxy",
+    "Auditor",
+    "Input Command",
+    "Question",
+    "Read-Back",
+    "Daemon",
+    "Flatten",
+    "Away Window"
+   ]
+  },
+  "s09": {
+   "on": [
+    "Executor Endorsement",
+    "event",
+    "Manager Agent",
+    "Shell Execution",
+    "Activity Row",
+    "Fixture Set",
+    "Milestone File",
+    "FS Snapshot",
+    "Compute Acquisition Document",
+    "Voice Channel",
+    "Call Brief",
+    "AcpScenarioPlaybackAgent"
+   ],
+   "off": [
+    "Campaign Manager",
+    "Session Status",
+    "Verification Criteria",
+    "Heartbeat",
+    "Cache Backend",
+    "Freeze Set",
+    "Provisional Issue",
+    "Execution Profile",
+    "Flatten",
+    "Executor Endorsement",
+    "Rough Note",
+    "Attention Signals"
+   ]
+  },
+  "s10": {
+   "on": [
+    "LlmMockServer",
+    "Persistent Agent",
+    "Pipeline Segment",
+    "Loop Mode",
+    "Genesis Migration",
+    "Activity Card",
+    "Workspace Index",
+    "Communication Channel",
+    "Campaign Manager",
+    "Shell Execution",
+    "Reviewer",
+    "Adversarial Test"
+   ],
+   "off": [
+    "Confinement Profile",
+    "Process Execution",
+    "DEK",
+    "Persistent Agent",
+    "Away Window",
+    "Fleet Manager",
+    "Memory Consolidation",
+    "Flatten",
+    "TuiScenarioPlayer",
+    "Sandbox Spec",
+    "Workspace Branch",
+    "Milestone File"
+   ]
+  },
+  "s11": {
+   "on": [
+    "Milestone File",
+    "Execution Profile",
+    "Executor",
+    "Session Handle",
+    "Attention Signals",
+    "Task",
+    "Activity Card",
+    "Rough Note",
+    "AcpScenarioPlaybackAgent",
+    "milestone",
+    "Process Execution",
+    "Reviewer"
+   ],
+   "off": [
+    "Managed Executor",
+    "Adversarial Test",
+    "Issue-Hunting Trigger",
+    "Read-Back",
+    "Server",
+    "Reclaimed",
+    "Executor Endorsement",
+    "Start-Up Agent",
+    "Operator Capacity",
+    "Output Chunk",
+    "Execution ID",
+    "Communication Channel"
+   ]
+  },
+  "s12": {
+   "on": [
+    "GUI, TUI and LLM views",
+    "Landing queue",
+    "LlmApiProxy",
+    "Cost per Session-Hour",
+    "Persistent Agent",
+    "Pipeline Segment",
+    "Session",
+    "Terminal Outcome",
+    "agents",
+    "Sustainable Sessions",
+    "Coordinator",
+    "Operator Interview"
+   ],
+   "off": [
+    "Developer",
+    "Workspace Feed",
+    "Session",
+    "Hero Card",
+    "Session Status",
+    "event",
+    "FS Snapshot",
+    "Adversarial Test",
+    "Deficit",
+    "Session Subset",
+    "Tenant",
+    "Urgent Call"
+   ]
+  },
+  "s13": {
+   "on": [
+    "Authoritative Requirements",
+    "Cache Backend",
+    "Pipeline",
+    "GUI, TUI and LLM views",
+    "branch",
+    "merge",
+    "Copy-on-Write",
+    "rebase",
+    "Hub Trust Level",
+    "agents",
+    "Read-Back",
+    "Enabled Practice"
+   ],
+   "off": [
+    "Start-Up Agent",
+    "Workspace Feed",
+    "Sandbox Spec",
+    "Release Ref",
+    "Operator Interview",
+    "Call Brief",
+    "Pipeline Segment",
+    "Purchase Request",
+    "Communication Channel",
+    "AgentHarborFS",
+    "Execution Profile",
+    "Tool Invocation"
+   ]
+  },
+  "s14": {
+   "on": [
+    "Tenant",
+    "Workspace",
+    "Shell Execution",
+    "eval-matrix",
+    "pull request",
+    "Deliverable",
+    "Log Event",
+    "CI",
+    "Input Command",
+    "Launcher",
+    "Sandbox Profile",
+    "Call Brief"
+   ],
+   "off": [
+    "Release Ref",
+    "Activity Row",
+    "Transcription",
+    "Low-Backlog Alert",
+    "Start-Up Agent",
+    "Workspace Index",
+    "LlmMockServer",
+    "Shell Execution",
+    "Execution Profile",
+    "Session",
+    "Tool Invocation",
+    "Auditor"
+   ]
+  },
+  "s15": {
+   "on": [
+    "Purchase Request",
+    "Semantic Index",
+    "Tenant",
+    "Active Team",
+    "Hub Trust Level",
+    "LlmApiProxy",
+    "Memory Consolidation",
+    "Supervisor",
+    "Read-Back",
+    "Operator Interview",
+    "Command Trace Event",
+    "Genesis Migration"
+   ],
+   "off": [
+    "Fleet Manager",
+    "Fixture Set",
+    "Session",
+    "Cache Backend",
+    "Session Subset",
+    "Named Starting Point",
+    "Milestone File",
+    "Deliverable",
+    "Workspace Index",
+    "Operator Capacity",
+    "Balance Square",
+    "Flatten"
+   ]
+  },
+  "s16": {
+   "on": [
+    "Build Channel",
+    "TuiScenarioPlayer",
+    "Tool Invocation",
+    "Output Chunk",
+    "Workspace Branch",
+    "Sandbox Kind",
+    "Log Event",
+    "Issue-Hunting Trigger",
+    "Deliverable",
+    "Urgent Call",
+    "Execution ID",
+    "Voice Channel"
+   ],
+   "off": [
+    "Short-Lived Fork",
+    "Reclaimed",
+    "Agent Memory",
+    "Activity Row",
+    "Implementation Agent",
+    "Cost per Session-Hour",
+    "Background Process",
+    "Freeze Set",
+    "Persistent Agent",
+    "Log Event",
+    "Named Starting Point",
+    "Communication Channel"
+   ]
+  },
+  "s17": {
+   "on": [
+    "Call Brief",
+    "Sandbox Spec",
+    "AgentHarborFS",
+    "Server",
+    "Transcription",
+    "Tenant",
+    "Output Chunk",
+    "AcpScenarioPlaybackAgent",
+    "Managed Executor",
+    "Hero Card",
+    "Voice Memo",
+    "Workspace Index"
+   ],
+   "off": [
+    "DEK",
+    "Developer",
+    "Auditor",
+    "Campaign Manager",
+    "Unrecognized Store",
+    "Low-Backlog Alert",
+    "Session Status",
+    "Output Chunk",
+    "Active Team",
+    "Cost per Session-Hour",
+    "Executor Endorsement",
+    "Implementation Agent"
+   ]
+  },
+  "s18": {
+   "on": [
+    "Session Status",
+    "Low-Backlog Alert",
+    "Heartbeat",
+    "Dreaming Session",
+    "Workspace Index",
+    "Short-Lived Fork",
+    "Execution Strategy",
+    "Perishable Surplus",
+    "Manager Agent",
+    "Sandbox Profile",
+    "Domain Error Correction",
+    "Managed Executor"
+   ],
+   "off": [
+    "Session Subset",
+    "Supervisor",
+    "TuiScenarioPlayer",
+    "Named Starting Point",
+    "Verification Criteria",
+    "Binding Resource",
+    "Remedy",
+    "Organization",
+    "Semantic Index",
+    "Executor",
+    "Contraction",
+    "Away-Hours Policy"
+   ]
+  },
+  "s19": {
+   "on": [
+    "Deficit",
+    "Hub Trust Level",
+    "Fixture Set",
+    "Capacity Pool",
+    "Agent Memory",
+    "Auditor",
+    "Manager Agent",
+    "Dreaming Session",
+    "Session Subset",
+    "Sandbox Kind",
+    "Freeze Set",
+    "Semantic Index"
+   ],
+   "off": [
+    "Manager Agent",
+    "Memory Category",
+    "Execution Profile",
+    "Verification Criteria",
+    "Command Trace Event",
+    "Retired Lineage",
+    "Task",
+    "Managed Executor",
+    "Loop Mode",
+    "Genesis Migration",
+    "Tenant",
+    "event"
+   ]
+  },
+  "s20": {
+   "on": [
+    "Campaign Manager",
+    "TuiScenarioPlayer",
+    "Log Event",
+    "Manager Journal",
+    "Implementation Agent",
+    "Session Subset",
+    "Rough Note",
+    "LlmApiProxy",
+    "Sustainable Sessions",
+    "Process Execution",
+    "Notification Preference",
+    "Binding Resource"
+   ],
+   "off": [
+    "Contraction",
+    "Finished",
+    "Loop Mode",
+    "Terminal Status",
+    "Deficit",
+    "Away Window",
+    "Execution ID",
+    "Manager Agent",
+    "Terminal Outcome",
+    "Away-Hours Policy",
+    "Read-Back",
+    "GUI, TUI and LLM views"
+   ]
+  },
+  "s21": {
+   "on": [
+    "Manager Agent",
+    "Input Command",
+    "Implementation Agent",
+    "Workspace",
+    "Task",
+    "Domain Error Correction",
+    "Log Event",
+    "Command Trace Event",
+    "Supervisor",
+    "Balance Square",
+    "Campaign Manager",
+    "milestone"
+   ],
+   "off": [
+    "Provisional Issue",
+    "Rough Note",
+    "Tenant",
+    "Spec Index Agent",
+    "Active branch",
+    "Output Chunk",
+    "Cache Backend",
+    "Cost per Session-Hour",
+    "Campaign Manager",
+    "Loop Mode",
+    "Managed Executor",
+    "Milestone File"
+   ]
+  },
+  "s22": {
+   "on": [
+    "Hero Card",
+    "Cost per Session-Hour",
+    "Talker",
+    "Anti-Halting",
+    "Copy-on-Write",
+    "Voice Channel",
+    "Developer",
+    "Sandbox Kind",
+    "Milestone File",
+    "GPU",
+    "Communication Channel",
+    "Session Status"
+   ],
+   "off": [
+    "Transcription",
+    "Implementation Agent",
+    "Execution Profile",
+    "Milestone",
+    "Provisional Issue",
+    "Spec Index Agent",
+    "Sandbox Kind",
+    "event",
+    "Execution Strategy",
+    "Issue-Hunting Trigger",
+    "Start-Up Agent",
+    "Active Team"
+   ]
+  },
+  "s23": {
+   "on": [
+    "Task",
+    "Session Status",
+    "Workspace Feed",
+    "Communication Channel",
+    "Log Event",
+    "Operator Capacity",
+    "Persistent Agent",
+    "AgentHarborFS",
+    "Executor Endorsement",
+    "Low-Backlog Alert",
+    "Enabled Practice",
+    "DEK"
+   ],
+   "off": [
+    "Pipeline",
+    "Sandbox Kind",
+    "Team",
+    "Command Trace Event",
+    "Finished",
+    "Build Channel",
+    "Low-Backlog Alert",
+    "Shell Execution",
+    "Executor",
+    "Activity Card",
+    "Adversarial Test",
+    "Developer"
+   ]
+  },
+  "s24": {
+   "on": [
+    "Purchase Request",
+    "Activity Card",
+    "Flatten",
+    "LlmApiProxy",
+    "GUI, TUI and LLM views",
+    "Notification Preference",
+    "Tool Invocation",
+    "Supervisor",
+    "Urgent Call",
+    "Transcription",
+    "Managed Executor",
+    "Sandbox Kind"
+   ],
+   "off": [
+    "Low-Backlog Alert",
+    "Pipeline",
+    "Issue-Hunting Trigger",
+    "Freeze Set",
+    "Cache Backend",
+    "Remedy",
+    "Loop Driver",
+    "Pipeline Segment",
+    "Loop Mode",
+    "Provisional Issue",
+    "Call Brief",
+    "Copy-on-Write"
+   ]
+  },
+  "s25": {
+   "on": [
+    "Transcription",
+    "Fleet Manager",
+    "Session Subset",
+    "Authoritative Requirements",
+    "Operator Interview",
+    "Campaign Manager",
+    "Operator Capacity",
+    "Managed Executor",
+    "Workspace Branch",
+    "Input Command",
+    "Enabled Practice",
+    "Auditor"
+   ],
+   "off": [
+    "Terminal Outcome",
+    "Semantic Index",
+    "Freeze Set",
+    "End User",
+    "Named Starting Point",
+    "Execution Strategy",
+    "Provisional Issue",
+    "Transcription",
+    "Milestone",
+    "Active branch",
+    "Managed Executor",
+    "Start-Up Agent"
+   ]
+  },
+  "s26": {
+   "on": [
+    "Task",
+    "Agent Memory",
+    "LlmMockServer",
+    "Heartbeat",
+    "Persistent Agent",
+    "Reclaimed",
+    "Pipeline Segment",
+    "Coordinator",
+    "Server",
+    "Voice Memo",
+    "Fixture Set",
+    "Active branch"
+   ],
+   "off": [
+    "Output Chunk",
+    "Workspace Index",
+    "Reclaimed",
+    "Retired Lineage",
+    "Sandbox Spec",
+    "Developer",
+    "DEK",
+    "Auditor",
+    "TuiScenarioPlayer",
+    "Fixture Set",
+    "Operator Interview",
+    "Operator Capacity"
+   ]
+  },
+  "s27": {
+   "on": [
+    "Operator Interview",
+    "Execution ID",
+    "Authoritative Requirements",
+    "Read-Back",
+    "Binding Resource",
+    "Terminal Outcome",
+    "Checkout Id",
+    "Cache Backend",
+    "Terminal",
+    "Memory Consolidation",
+    "Tool Invocation",
+    "Spec Index Agent"
+   ],
+   "off": [
+    "Operator Interview",
+    "Cache Backend",
+    "Session Status",
+    "Rough Note",
+    "Workspace Branch",
+    "Verification Criteria",
+    "Named Starting Point",
+    "Build Channel",
+    "Capacity Pool",
+    "Reviewer",
+    "Terminal Status",
+    "Executor"
+   ]
+  },
+  "s28": {
+   "on": [
+    "Dreaming Session",
+    "Output Chunk",
+    "Reclaimed",
+    "Session Handle",
+    "Question",
+    "Tool Invocation",
+    "Flatten",
+    "Deficit",
+    "Server",
+    "LlmApiProxy",
+    "Execution Profile",
+    "Hero Card"
+   ],
+   "off": [
+    "Campaign Manager",
+    "Execution Strategy",
+    "Compute Acquisition Document",
+    "Organization",
+    "Purchase Request",
+    "Balance Square",
+    "Call Brief",
+    "Loop Driver",
+    "Spec Index Agent",
+    "Implementation Agent",
+    "Workspace",
+    "Supervisor"
+   ]
+  },
+  "s29": {
+   "on": [
+    "Genesis Migration",
+    "Transcription",
+    "Anti-Halting",
+    "Daemon",
+    "Operator Interview",
+    "Session Status",
+    "Input Command",
+    "GUI, TUI and LLM views",
+    "Checkout Id",
+    "Persistent Agent",
+    "Managed Executor",
+    "Heartbeat"
+   ],
+   "off": [
+    "Launcher",
+    "Short-Lived Fork",
+    "Manager Journal",
+    "Contraction",
+    "Terminal Status",
+    "Campaign Manager",
+    "Activity Card",
+    "Read-Back",
+    "Build Channel",
+    "Remedy",
+    "Command Trace Event",
+    "Compute Acquisition Document"
+   ]
+  },
+  "s30": {
+   "on": [
+    "Start-Up Agent",
+    "Session",
+    "Agent Memory",
+    "Session Handle",
+    "Terminal Status",
+    "Perishable Surplus",
+    "Question",
+    "tenant",
+    "Task",
+    "Short-Lived Fork",
+    "Authoritative Requirements",
+    "Remedy"
+   ],
+   "off": [
+    "Retired Lineage",
+    "Milestone File",
+    "Activity Row",
+    "Remedy",
+    "Developer",
+    "Initiative",
+    "Authoritative Requirements",
+    "Input Command",
+    "Organization",
+    "Workspace",
+    "Urgent Call",
+    "Unrecognized Store"
+   ]
+  }
+ },
+ "prompt_rule": "B = briefterms.brief_prompt(hint, brief): the hint, a space, the brief's terms ', '-joined. BG = briefterms.filled_prompt: B, then glossary names not in the brief, in glossary order, while the prompt stays within 223 Whisper tokens (tokenizer of openai/whisper-large-v3, counted as faster-whisper encodes a prompt). G = glossary_prompt above.",
+ "prompts": {
+  "s01": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. AcpScenarioPlaybackAgent, LlmMockServer, Operator Capacity, Persistent Agent, Sandbox Kind, Active Team, Auditor, Sandbox Spec, Output Chunk, Fleet Manager, Freeze Set, Developer",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. AcpScenarioPlaybackAgent, LlmMockServer, Operator Capacity, Persistent Agent, Sandbox Kind, Active Team, Auditor, Sandbox Spec, Output Chunk, Fleet Manager, Freeze Set, Developer, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Supervisor, Reviewer, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Execution Strategy, Dreaming Session, Low-Backlog Alert, Rough Note, Active branch, Release Ref, Executor Endorsement, AcpScenarioPlaybackAgent, Session Subset, Unrecognized Store, Workspace Branch, Domain Error Correction",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Execution Strategy, Dreaming Session, Low-Backlog Alert, Rough Note, Active branch, Release Ref, Executor Endorsement, AcpScenarioPlaybackAgent, Session Subset, Unrecognized Store, Workspace Branch, Domain Error Correction, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork"
+  },
+  "s02": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Named Starting Point, Contraction, Heartbeat, Active branch, Call Brief, Enabled Practice, Team, GUI, TUI and LLM views, Provisional Issue, Fixture Set, Hub Trust Level, Checkout Id",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Named Starting Point, Contraction, Heartbeat, Active branch, Call Brief, Enabled Practice, Team, GUI, TUI and LLM views, Provisional Issue, Fixture Set, Hub Trust Level, Checkout Id, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Semantic Index, Agent Memory, Memory Category, Dreaming Session",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Finished, Cache Algebra, Contraction, Provisional Issue, Verification Criteria, Milestone File, Auditor, TuiScenarioPlayer, Team, Build Channel, Communication Channel, Command Trace Event",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Finished, Cache Algebra, Contraction, Provisional Issue, Verification Criteria, Milestone File, Auditor, TuiScenarioPlayer, Team, Build Channel, Communication Channel, Command Trace Event, Session Status, Terminal Status, Terminal Outcome, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory"
+  },
+  "s03": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Build Channel, AcpScenarioPlaybackAgent, Cost per Session-Hour, TuiScenarioPlayer, Tenant, Urgent Call, Workspace Knowledge Base, Launcher, Initiative, Server, Activity Card, Session Subset",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Build Channel, AcpScenarioPlaybackAgent, Cost per Session-Hour, TuiScenarioPlayer, Tenant, Urgent Call, Workspace Knowledge Base, Launcher, Initiative, Server, Activity Card, Session Subset, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Active branch, Agent Memory, Tool Invocation, Hub Trust Level, Command Trace Event, Developer, Spec Index Agent, Perishable Surplus, Cache Backend, Freeze Set, Terminal Status, Communication Channel",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Active branch, Agent Memory, Tool Invocation, Hub Trust Level, Command Trace Event, Developer, Spec Index Agent, Perishable Surplus, Cache Backend, Freeze Set, Terminal Status, Communication Channel, Session Status, Terminal Outcome, Finished, event, Reclaimed, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base"
+  },
+  "s04": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Notification Preference, Agent Memory, Voice Memo, Spec Index Agent, Workspace Branch, Enabled Practice, Read-Back, Genesis Migration, Session Status, Activity Card, Communication Channel, Manager Agent",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Notification Preference, Agent Memory, Voice Memo, Spec Index Agent, Workspace Branch, Enabled Practice, Read-Back, Genesis Migration, Session Status, Activity Card, Communication Channel, Manager Agent, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Short-Lived Fork, Session Handle, Semantic Index, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. LlmApiProxy, Launcher, tenant, Session Subset, Workspace Index, Supervisor, Remedy, AcpScenarioPlaybackAgent, Urgent Call, Provisional Issue, Named Starting Point, Manager Journal",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. LlmApiProxy, Launcher, tenant, Session Subset, Workspace Index, Supervisor, Remedy, AcpScenarioPlaybackAgent, Urgent Call, Provisional Issue, Named Starting Point, Manager Journal, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle"
+  },
+  "s05": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Workspace, AgentHarborFS, Auditor, Cost per Session-Hour, Persistent Agent, Workspace Branch, Start-Up Agent, Authoritative Requirements, Execution ID, Cache Backend, Short-Lived Fork, Dreaming Session",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Workspace, AgentHarborFS, Auditor, Cost per Session-Hour, Persistent Agent, Workspace Branch, Start-Up Agent, Authoritative Requirements, Execution ID, Cache Backend, Short-Lived Fork, Dreaming Session, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Manager Agent, Implementation Agent, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Provisional Issue, GUI, TUI and LLM views, Launcher, Tool Invocation, Deficit, Authoritative Requirements, Input Command, Away-Hours Policy, Initiative, Managed Executor, Sandbox Spec, TuiScenarioPlayer",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Provisional Issue, GUI, TUI and LLM views, Launcher, Tool Invocation, Deficit, Authoritative Requirements, Input Command, Away-Hours Policy, Initiative, Managed Executor, Sandbox Spec, TuiScenarioPlayer, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Active branch, Hero Card, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory"
+  },
+  "s06": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Copy-on-Write, Dreaming Session, Loop Mode, Deficit, Memory Consolidation, Operator Capacity, Persistent Agent, Retired Lineage, Fixture Set, Heartbeat, GUI, TUI and LLM views, Hero Card",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Copy-on-Write, Dreaming Session, Loop Mode, Deficit, Memory Consolidation, Operator Capacity, Persistent Agent, Retired Lineage, Fixture Set, Heartbeat, GUI, TUI and LLM views, Hero Card, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Provisional Issue, Semantic Index, Anti-Halting, Loop Mode, Domain Error Correction, Verification Criteria, Away-Hours Policy, Active branch, Managed Executor, Perishable Surplus, Manager Journal, Workspace Branch",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Provisional Issue, Semantic Index, Anti-Halting, Loop Mode, Domain Error Correction, Verification Criteria, Away-Hours Policy, Active branch, Managed Executor, Perishable Surplus, Manager Journal, Workspace Branch, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork"
+  },
+  "s07": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Purchase Request, Spec Index Agent, Cost per Session-Hour, Auditor, Log Event, Memory Consolidation, Organization, Perishable Surplus, Voice Memo, AcpScenarioPlaybackAgent, Implementation Agent, Coordinator",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Purchase Request, Spec Index Agent, Cost per Session-Hour, Auditor, Log Event, Memory Consolidation, Organization, Perishable Surplus, Voice Memo, AcpScenarioPlaybackAgent, Implementation Agent, Coordinator, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Confinement Profile, Away-Hours Policy, Cache Algebra, Developer, Execution ID, Session Handle, Execution Strategy, Adversarial Test, Process Execution, Shell Execution, Pipeline Segment, Fixture Set",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Confinement Profile, Away-Hours Policy, Cache Algebra, Developer, Execution ID, Session Handle, Execution Strategy, Adversarial Test, Process Execution, Shell Execution, Pipeline Segment, Fixture Set, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Pipeline, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat"
+  },
+  "s08": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Issue-Hunting Trigger, Cache Backend, Supervisor, Workspace Index, Reclaimed, Execution ID, Heartbeat, Session Subset, Issue-Hunting Campaign, Anti-Halting, Finished, Unrecognized Store",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Issue-Hunting Trigger, Cache Backend, Supervisor, Workspace Index, Reclaimed, Execution ID, Heartbeat, Session Subset, Issue-Hunting Campaign, Anti-Halting, Finished, Unrecognized Store, Session Status, Terminal Status, Terminal Outcome, event, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Hub Trust Level, Copy-on-Write, Loop Driver, Execution Strategy, LlmApiProxy, Auditor, Input Command, Question, Read-Back, Daemon, Flatten, Away Window",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Hub Trust Level, Copy-on-Write, Loop Driver, Execution Strategy, LlmApiProxy, Auditor, Input Command, Question, Read-Back, Daemon, Flatten, Away Window, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Active branch, Initiative, Hero Card, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category"
+  },
+  "s09": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Executor Endorsement, event, Manager Agent, Shell Execution, Activity Row, Fixture Set, Milestone File, FS Snapshot, Compute Acquisition Document, Voice Channel, Call Brief, AcpScenarioPlaybackAgent",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Executor Endorsement, event, Manager Agent, Shell Execution, Activity Row, Fixture Set, Milestone File, FS Snapshot, Compute Acquisition Document, Voice Channel, Call Brief, AcpScenarioPlaybackAgent, Session Status, Terminal Status, Terminal Outcome, Finished, Reclaimed, Tool Invocation, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Campaign Manager, Session Status, Verification Criteria, Heartbeat, Cache Backend, Freeze Set, Provisional Issue, Execution Profile, Flatten, Executor Endorsement, Rough Note, Attention Signals",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Campaign Manager, Session Status, Verification Criteria, Heartbeat, Cache Backend, Freeze Set, Provisional Issue, Execution Profile, Flatten, Executor Endorsement, Rough Note, Attention Signals, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index"
+  },
+  "s10": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. LlmMockServer, Persistent Agent, Pipeline Segment, Loop Mode, Genesis Migration, Activity Card, Workspace Index, Communication Channel, Campaign Manager, Shell Execution, Reviewer, Adversarial Test",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. LlmMockServer, Persistent Agent, Pipeline Segment, Loop Mode, Genesis Migration, Activity Card, Workspace Index, Communication Channel, Campaign Manager, Shell Execution, Reviewer, Adversarial Test, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Pipeline, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Fleet Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Confinement Profile, Process Execution, DEK, Persistent Agent, Away Window, Fleet Manager, Memory Consolidation, Flatten, TuiScenarioPlayer, Sandbox Spec, Workspace Branch, Milestone File",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Confinement Profile, Process Execution, DEK, Persistent Agent, Away Window, Fleet Manager, Memory Consolidation, Flatten, TuiScenarioPlayer, Sandbox Spec, Workspace Branch, Milestone File, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory"
+  },
+  "s11": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Milestone File, Execution Profile, Executor, Session Handle, Attention Signals, Task, Activity Card, Rough Note, AcpScenarioPlaybackAgent, milestone, Process Execution, Reviewer",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Milestone File, Execution Profile, Executor, Session Handle, Attention Signals, Task, Activity Card, Rough Note, AcpScenarioPlaybackAgent, milestone, Process Execution, Reviewer, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Command Trace Event, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Managed Executor, Adversarial Test, Issue-Hunting Trigger, Read-Back, Server, Reclaimed, Executor Endorsement, Start-Up Agent, Operator Capacity, Output Chunk, Execution ID, Communication Channel",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Managed Executor, Adversarial Test, Issue-Hunting Trigger, Read-Back, Server, Reclaimed, Executor Endorsement, Start-Up Agent, Operator Capacity, Output Chunk, Execution ID, Communication Channel, Session Status, Terminal Status, Terminal Outcome, Finished, event, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Manager Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category"
+  },
+  "s12": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. GUI, TUI and LLM views, Landing queue, LlmApiProxy, Cost per Session-Hour, Persistent Agent, Pipeline Segment, Session, Terminal Outcome, agents, Sustainable Sessions, Coordinator, Operator Interview",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. GUI, TUI and LLM views, Landing queue, LlmApiProxy, Cost per Session-Hour, Persistent Agent, Pipeline Segment, Session, Terminal Outcome, agents, Sustainable Sessions, Coordinator, Operator Interview, Session Status, Terminal Status, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Workspace Feed, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Developer, Workspace Feed, Session, Hero Card, Session Status, event, FS Snapshot, Adversarial Test, Deficit, Session Subset, Tenant, Urgent Call",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Developer, Workspace Feed, Session, Hero Card, Session Status, event, FS Snapshot, Adversarial Test, Deficit, Session Subset, Tenant, Urgent Call, Terminal Status, Terminal Outcome, Finished, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session"
+  },
+  "s13": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Authoritative Requirements, Cache Backend, Pipeline, GUI, TUI and LLM views, branch, merge, Copy-on-Write, rebase, Hub Trust Level, agents, Read-Back, Enabled Practice",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Authoritative Requirements, Cache Backend, Pipeline, GUI, TUI and LLM views, branch, merge, Copy-on-Write, rebase, Hub Trust Level, agents, Read-Back, Enabled Practice, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Start-Up Agent, Workspace Feed, Sandbox Spec, Release Ref, Operator Interview, Call Brief, Pipeline Segment, Purchase Request, Communication Channel, AgentHarborFS, Execution Profile, Tool Invocation",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Start-Up Agent, Workspace Feed, Sandbox Spec, Release Ref, Operator Interview, Call Brief, Pipeline Segment, Purchase Request, Communication Channel, AgentHarborFS, Execution Profile, Tool Invocation, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Shell Execution, Pipeline, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat"
+  },
+  "s14": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Tenant, Workspace, Shell Execution, eval-matrix, pull request, Deliverable, Log Event, CI, Input Command, Launcher, Sandbox Profile, Call Brief",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Tenant, Workspace, Shell Execution, eval-matrix, pull request, Deliverable, Log Event, CI, Input Command, Launcher, Sandbox Profile, Call Brief, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Activity Card, Activity Row, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Release Ref, Activity Row, Transcription, Low-Backlog Alert, Start-Up Agent, Workspace Index, LlmMockServer, Shell Execution, Execution Profile, Session, Tool Invocation, Auditor",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Release Ref, Activity Row, Transcription, Low-Backlog Alert, Start-Up Agent, Workspace Index, LlmMockServer, Shell Execution, Execution Profile, Session, Tool Invocation, Auditor, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Implementation Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session"
+  },
+  "s15": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Purchase Request, Semantic Index, Tenant, Active Team, Hub Trust Level, LlmApiProxy, Memory Consolidation, Supervisor, Read-Back, Operator Interview, Command Trace Event, Genesis Migration",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Purchase Request, Semantic Index, Tenant, Active Team, Hub Trust Level, LlmApiProxy, Memory Consolidation, Supervisor, Read-Back, Operator Interview, Command Trace Event, Genesis Migration, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Fleet Manager, Fixture Set, Session, Cache Backend, Session Subset, Named Starting Point, Milestone File, Deliverable, Workspace Index, Operator Capacity, Balance Square, Flatten",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Fleet Manager, Fixture Set, Session, Cache Backend, Session Subset, Named Starting Point, Milestone File, Deliverable, Workspace Index, Operator Capacity, Balance Square, Flatten, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index"
+  },
+  "s16": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Build Channel, TuiScenarioPlayer, Tool Invocation, Output Chunk, Workspace Branch, Sandbox Kind, Log Event, Issue-Hunting Trigger, Deliverable, Urgent Call, Execution ID, Voice Channel",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Build Channel, TuiScenarioPlayer, Tool Invocation, Output Chunk, Workspace Branch, Sandbox Kind, Log Event, Issue-Hunting Trigger, Deliverable, Urgent Call, Execution ID, Voice Channel, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Short-Lived Fork, Reclaimed, Agent Memory, Activity Row, Implementation Agent, Cost per Session-Hour, Background Process, Freeze Set, Persistent Agent, Log Event, Named Starting Point, Communication Channel",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Short-Lived Fork, Reclaimed, Agent Memory, Activity Row, Implementation Agent, Cost per Session-Hour, Background Process, Freeze Set, Persistent Agent, Log Event, Named Starting Point, Communication Channel, Session Status, Terminal Status, Terminal Outcome, Finished, event, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Activity Card, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Auditor, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Session Handle, Enabled Practice, Semantic Index, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base"
+  },
+  "s17": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Call Brief, Sandbox Spec, AgentHarborFS, Server, Transcription, Tenant, Output Chunk, AcpScenarioPlaybackAgent, Managed Executor, Hero Card, Voice Memo, Workspace Index",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Call Brief, Sandbox Spec, AgentHarborFS, Server, Transcription, Tenant, Output Chunk, AcpScenarioPlaybackAgent, Managed Executor, Hero Card, Voice Memo, Workspace Index, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. DEK, Developer, Auditor, Campaign Manager, Unrecognized Store, Low-Backlog Alert, Session Status, Output Chunk, Active Team, Cost per Session-Hour, Executor Endorsement, Implementation Agent",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. DEK, Developer, Auditor, Campaign Manager, Unrecognized Store, Low-Backlog Alert, Session Status, Output Chunk, Active Team, Cost per Session-Hour, Executor Endorsement, Implementation Agent, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat"
+  },
+  "s18": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Session Status, Low-Backlog Alert, Heartbeat, Dreaming Session, Workspace Index, Short-Lived Fork, Execution Strategy, Perishable Surplus, Manager Agent, Sandbox Profile, Domain Error Correction, Managed Executor",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Session Status, Low-Backlog Alert, Heartbeat, Dreaming Session, Workspace Index, Short-Lived Fork, Execution Strategy, Perishable Surplus, Manager Agent, Sandbox Profile, Domain Error Correction, Managed Executor, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Session Handle, Enabled Practice, Semantic Index",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Session Subset, Supervisor, TuiScenarioPlayer, Named Starting Point, Verification Criteria, Binding Resource, Remedy, Organization, Semantic Index, Executor, Contraction, Away-Hours Policy",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Session Subset, Supervisor, TuiScenarioPlayer, Named Starting Point, Verification Criteria, Binding Resource, Remedy, Organization, Semantic Index, Executor, Contraction, Away-Hours Policy, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice"
+  },
+  "s19": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Deficit, Hub Trust Level, Fixture Set, Capacity Pool, Agent Memory, Auditor, Manager Agent, Dreaming Session, Session Subset, Sandbox Kind, Freeze Set, Semantic Index",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Deficit, Hub Trust Level, Fixture Set, Capacity Pool, Agent Memory, Auditor, Manager Agent, Dreaming Session, Session Subset, Sandbox Kind, Freeze Set, Semantic Index, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Start-Up Agent, Implementation Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Manager Agent, Memory Category, Execution Profile, Verification Criteria, Command Trace Event, Retired Lineage, Task, Managed Executor, Loop Mode, Genesis Migration, Tenant, event",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Manager Agent, Memory Category, Execution Profile, Verification Criteria, Command Trace Event, Retired Lineage, Task, Managed Executor, Loop Mode, Genesis Migration, Tenant, event, Session Status, Terminal Status, Terminal Outcome, Finished, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Heartbeat"
+  },
+  "s20": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Campaign Manager, TuiScenarioPlayer, Log Event, Manager Journal, Implementation Agent, Session Subset, Rough Note, LlmApiProxy, Sustainable Sessions, Process Execution, Notification Preference, Binding Resource",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Campaign Manager, TuiScenarioPlayer, Log Event, Manager Journal, Implementation Agent, Session Subset, Rough Note, LlmApiProxy, Sustainable Sessions, Process Execution, Notification Preference, Binding Resource, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Command Trace Event, Output Chunk, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Contraction, Finished, Loop Mode, Terminal Status, Deficit, Away Window, Execution ID, Manager Agent, Terminal Outcome, Away-Hours Policy, Read-Back, GUI, TUI and LLM views",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Contraction, Finished, Loop Mode, Terminal Status, Deficit, Away Window, Execution ID, Manager Agent, Terminal Outcome, Away-Hours Policy, Read-Back, GUI, TUI and LLM views, Session Status, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base"
+  },
+  "s21": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Manager Agent, Input Command, Implementation Agent, Workspace, Task, Domain Error Correction, Log Event, Command Trace Event, Supervisor, Balance Square, Campaign Manager, milestone",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Manager Agent, Input Command, Implementation Agent, Workspace, Task, Domain Error Correction, Log Event, Command Trace Event, Supervisor, Balance Square, Campaign Manager, milestone, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Output Chunk, Activity Card, Activity Row, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Start-Up Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base, Memory Consolidation",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Provisional Issue, Rough Note, Tenant, Spec Index Agent, Active branch, Output Chunk, Cache Backend, Cost per Session-Hour, Campaign Manager, Loop Mode, Managed Executor, Milestone File",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Provisional Issue, Rough Note, Tenant, Spec Index Agent, Active branch, Output Chunk, Cache Backend, Cost per Session-Hour, Campaign Manager, Loop Mode, Managed Executor, Milestone File, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category"
+  },
+  "s22": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Hero Card, Cost per Session-Hour, Talker, Anti-Halting, Copy-on-Write, Voice Channel, Developer, Sandbox Kind, Milestone File, GPU, Communication Channel, Session Status",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Hero Card, Cost per Session-Hour, Talker, Anti-Halting, Copy-on-Write, Voice Channel, Developer, Sandbox Kind, Milestone File, GPU, Communication Channel, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Transcription, Implementation Agent, Execution Profile, Milestone, Provisional Issue, Spec Index Agent, Sandbox Kind, event, Execution Strategy, Issue-Hunting Trigger, Start-Up Agent, Active Team",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Transcription, Implementation Agent, Execution Profile, Milestone, Provisional Issue, Spec Index Agent, Sandbox Kind, event, Execution Strategy, Issue-Hunting Trigger, Start-Up Agent, Active Team, Session Status, Terminal Status, Terminal Outcome, Finished, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat"
+  },
+  "s23": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Task, Session Status, Workspace Feed, Communication Channel, Log Event, Operator Capacity, Persistent Agent, AgentHarborFS, Executor Endorsement, Low-Backlog Alert, Enabled Practice, DEK",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Task, Session Status, Workspace Feed, Communication Channel, Log Event, Operator Capacity, Persistent Agent, AgentHarborFS, Executor Endorsement, Low-Backlog Alert, Enabled Practice, DEK, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Pipeline, Sandbox Kind, Team, Command Trace Event, Finished, Build Channel, Low-Backlog Alert, Shell Execution, Executor, Activity Card, Adversarial Test, Developer",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Pipeline, Sandbox Kind, Team, Command Trace Event, Finished, Build Channel, Low-Backlog Alert, Shell Execution, Executor, Activity Card, Adversarial Test, Developer, Session Status, Terminal Status, Terminal Outcome, event, Reclaimed, Tool Invocation, Pipeline Segment, Process Execution, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base"
+  },
+  "s24": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Purchase Request, Activity Card, Flatten, LlmApiProxy, GUI, TUI and LLM views, Notification Preference, Tool Invocation, Supervisor, Urgent Call, Transcription, Managed Executor, Sandbox Kind",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Purchase Request, Activity Card, Flatten, LlmApiProxy, GUI, TUI and LLM views, Notification Preference, Tool Invocation, Supervisor, Urgent Call, Transcription, Managed Executor, Sandbox Kind, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Low-Backlog Alert, Pipeline, Issue-Hunting Trigger, Freeze Set, Cache Backend, Remedy, Loop Driver, Pipeline Segment, Loop Mode, Provisional Issue, Call Brief, Copy-on-Write",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Low-Backlog Alert, Pipeline, Issue-Hunting Trigger, Freeze Set, Cache Backend, Remedy, Loop Driver, Pipeline Segment, Loop Mode, Provisional Issue, Call Brief, Copy-on-Write, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice"
+  },
+  "s25": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Transcription, Fleet Manager, Session Subset, Authoritative Requirements, Operator Interview, Campaign Manager, Operator Capacity, Managed Executor, Workspace Branch, Input Command, Enabled Practice, Auditor",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Transcription, Fleet Manager, Session Subset, Authoritative Requirements, Operator Interview, Campaign Manager, Operator Capacity, Managed Executor, Workspace Branch, Input Command, Enabled Practice, Auditor, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Supervisor, Reviewer, Persistent Agent, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Terminal Outcome, Semantic Index, Freeze Set, End User, Named Starting Point, Execution Strategy, Provisional Issue, Transcription, Milestone, Active branch, Managed Executor, Start-Up Agent",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Terminal Outcome, Semantic Index, Freeze Set, End User, Named Starting Point, Execution Strategy, Provisional Issue, Transcription, Milestone, Active branch, Managed Executor, Start-Up Agent, Session Status, Terminal Status, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Agent Memory, Memory Category, Heartbeat"
+  },
+  "s26": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Task, Agent Memory, LlmMockServer, Heartbeat, Persistent Agent, Reclaimed, Pipeline Segment, Coordinator, Server, Voice Memo, Fixture Set, Active branch",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Task, Agent Memory, LlmMockServer, Heartbeat, Persistent Agent, Reclaimed, Pipeline Segment, Coordinator, Server, Voice Memo, Fixture Set, Active branch, Session Status, Terminal Status, Terminal Outcome, Finished, event, Tool Invocation, Shell Execution, Pipeline, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Workspace Feed, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Memory Category, Dreaming Session, Workspace Knowledge Base, Memory Consolidation",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Output Chunk, Workspace Index, Reclaimed, Retired Lineage, Sandbox Spec, Developer, DEK, Auditor, TuiScenarioPlayer, Fixture Set, Operator Interview, Operator Capacity",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Output Chunk, Workspace Index, Reclaimed, Retired Lineage, Sandbox Spec, Developer, DEK, Auditor, TuiScenarioPlayer, Fixture Set, Operator Interview, Operator Capacity, Session Status, Terminal Status, Terminal Outcome, Finished, event, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category"
+  },
+  "s27": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Operator Interview, Execution ID, Authoritative Requirements, Read-Back, Binding Resource, Terminal Outcome, Checkout Id, Cache Backend, Terminal, Memory Consolidation, Tool Invocation, Spec Index Agent",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Operator Interview, Execution ID, Authoritative Requirements, Read-Back, Binding Resource, Terminal Outcome, Checkout Id, Cache Backend, Terminal, Memory Consolidation, Tool Invocation, Spec Index Agent, Session Status, Terminal Status, Finished, event, Reclaimed, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Operator Interview, Cache Backend, Session Status, Rough Note, Workspace Branch, Verification Criteria, Named Starting Point, Build Channel, Capacity Pool, Reviewer, Terminal Status, Executor",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Operator Interview, Cache Backend, Session Status, Rough Note, Workspace Branch, Verification Criteria, Named Starting Point, Build Channel, Capacity Pool, Reviewer, Terminal Status, Executor, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category"
+  },
+  "s28": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Dreaming Session, Output Chunk, Reclaimed, Session Handle, Question, Tool Invocation, Flatten, Deficit, Server, LlmApiProxy, Execution Profile, Hero Card",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Dreaming Session, Output Chunk, Reclaimed, Session Handle, Question, Tool Invocation, Flatten, Deficit, Server, LlmApiProxy, Execution Profile, Hero Card, Session Status, Terminal Status, Terminal Outcome, Finished, event, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Workspace Knowledge Base",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Campaign Manager, Execution Strategy, Compute Acquisition Document, Organization, Purchase Request, Balance Square, Call Brief, Loop Driver, Spec Index Agent, Implementation Agent, Workspace, Supervisor",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Campaign Manager, Execution Strategy, Compute Acquisition Document, Organization, Purchase Request, Balance Square, Call Brief, Loop Driver, Spec Index Agent, Implementation Agent, Workspace, Supervisor, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Auditor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session"
+  },
+  "s29": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Genesis Migration, Transcription, Anti-Halting, Daemon, Operator Interview, Session Status, Input Command, GUI, TUI and LLM views, Checkout Id, Persistent Agent, Managed Executor, Heartbeat",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Genesis Migration, Transcription, Anti-Halting, Daemon, Operator Interview, Session Status, Input Command, GUI, TUI and LLM views, Checkout Id, Persistent Agent, Managed Executor, Heartbeat, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Active branch, Initiative, Hero Card, Question, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Dreaming Session",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Launcher, Short-Lived Fork, Manager Journal, Contraction, Terminal Status, Campaign Manager, Activity Card, Read-Back, Build Channel, Remedy, Command Trace Event, Compute Acquisition Document",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Launcher, Short-Lived Fork, Manager Journal, Contraction, Terminal Status, Campaign Manager, Activity Card, Read-Back, Build Channel, Remedy, Command Trace Event, Compute Acquisition Document, Session Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Output Chunk, Log Event, Activity Row, Input Command, Active branch, Initiative, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Workspace Feed, Coordinator, Spec Index Agent, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base"
+  },
+  "s30": {
+   "B-on": "Говорим на български, а имената от кода пишем на латиница. Start-Up Agent, Session, Agent Memory, Session Handle, Terminal Status, Perishable Surplus, Question, tenant, Task, Short-Lived Fork, Authoritative Requirements, Remedy",
+   "BG-on": "Говорим на български, а имената от кода пишем на латиница. Start-Up Agent, Session, Agent Memory, Session Handle, Terminal Status, Perishable Surplus, Question, tenant, Task, Short-Lived Fork, Authoritative Requirements, Remedy, Session Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Activity Row, Input Command, Active branch, Initiative, Hero Card, GUI, TUI and LLM views, Execution ID, Manager Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Enabled Practice, Semantic Index, Memory Category, Heartbeat, Dreaming Session, Workspace Knowledge Base",
+   "B-off": "Говорим на български, а имената от кода пишем на латиница. Retired Lineage, Milestone File, Activity Row, Remedy, Developer, Initiative, Authoritative Requirements, Input Command, Organization, Workspace, Urgent Call, Unrecognized Store",
+   "BG-off": "Говорим на български, а имената от кода пишем на латиница. Retired Lineage, Milestone File, Activity Row, Remedy, Developer, Initiative, Authoritative Requirements, Input Command, Organization, Workspace, Urgent Call, Unrecognized Store, Session Status, Terminal Status, Terminal Outcome, Finished, event, Reclaimed, Tool Invocation, Shell Execution, Pipeline, Pipeline Segment, Process Execution, Command Trace Event, Output Chunk, Log Event, Activity Card, Active branch, Hero Card, Question, GUI, TUI and LLM views, Execution ID, Manager Agent, Start-Up Agent, Implementation Agent, Auditor, Supervisor, Reviewer, Persistent Agent, Fleet Manager, Campaign Manager, Workspace Feed, Coordinator, Spec Index Agent, Short-Lived Fork, Session Handle, Enabled Practice, Semantic Index, Agent Memory, Memory Category, Heartbeat"
+  }
+ },
+ "conditions": [
+  "G",
+  "B-on",
+  "B-off",
+  "BG-on",
+  "BG-off"
+ ],
+ "baseline": "G",
+ "bars": {
+  "on_gain_min": 0.1,
+  "off_loss_max": 0.05,
+  "cer_slack": 0.02,
+  "p50_s_max": 0.8,
+  "p95_s_max": 1.5
+ },
+ "decision_rule": "B or BG replaces G only if: its on-brief term recall >= G's + 0.10 with the paired bootstrap 95 % CI (over the 24 mixed sentences) above 0; its off-brief term recall >= G's - 0.05; Bulgarian-only and mixed CER <= G's + 0.02 in both on and off; p50 <= 0.8 s and p95 <= 1.5 s in both; no runaway transcript in either. The highest on-brief recall wins, a tie going to the higher off-brief recall. If neither passes, the glossary prompt stays. Adopting a winner needs the operator's approval of the result.",
+ "metrics": "as prereg.json (realvoice.score): term recall over the 49 terms, CER on Bulgarian-only and mixed takes, client latency p50/p95 after one unmeasured warm-up, runaway",
+ "validity": [
+  "prereg-brief-terms.json committed, approved by a named person and unchanged at the run; registered files without uncommitted changes",
+  "every take's sha256 is the registered one",
+  "voice-stt lists the model",
+  "no gpu lock held at the start and the end",
+  "every planned request (30 takes x 5 conditions) answered once"
+ ],
+ "limits": "On-brief is the favourable case (he says exactly the brief's terms); real calls lie between on and off. The briefs are simulated, not written by the brief writer. 30 takes, one speaker and one microphone.",
+ "registered_files": [
+  "PoC/voice-mode/bulgarian/realvoice/briefterms.py",
+  "PoC/voice-mode/bulgarian/realvoice/realvoice.py",
+  "PoC/voice-mode/bulgarian/realvoice/sentences.tsv",
+  "PoC/voice-mode/bulgarian/realvoice/terms.json",
+  "PoC/voice-mode/bulgarian/scoring.py",
+  "PoC/voice-mode/bulgarian/bg_stt.py"
+ ]
+}

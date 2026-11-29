@@ -731,7 +731,8 @@ impl Drop for ImmediateTx {
 /// (SDS3 cutover step 2; `crate::history::fts_sessions`), so a step reads and
 /// writes them on a second connection, in a transaction of that file
 /// ([`Self::Paged`]); there a removed or relabelled session's conversation is
-/// kept in step too, and the search tokens are `chat_session_tokens`.
+/// kept in step too, and its search index is the segment tables
+/// (`crate::history::fts_segments`).
 pub(crate) enum RecordConn<'a> {
     SameAsState,
     Paged(&'a mut AnyConnection),
@@ -757,7 +758,8 @@ macro_rules! records_conn {
     };
 }
 
-/// Remove a merged-away session's search tokens.
+/// Remove a merged-away session's search index entries (its blind-index
+/// rows, or its segments).
 async fn remove_record_extras(
     records: &mut RecordConn<'_>,
     state: &mut AnyConnection,
@@ -771,10 +773,13 @@ async fn remove_record_extras(
                 .await?;
         }
         RecordConn::Paged(conn) => {
-            sqlx::query("DELETE FROM chat_session_tokens WHERE session_id = ?")
-                .bind(session_id)
-                .execute(&mut **conn)
-                .await?;
+            // Its segments, rendered from the payload still stored, before
+            // the record goes (`crate::history::fts_segments`).
+            let features = crate::history::fts_segments::stored_features(conn).await?;
+            Box::pin(crate::history::fts_segments::drop_record_segments(
+                conn, features, session_id,
+            ))
+            .await?;
         }
     }
     Ok(())

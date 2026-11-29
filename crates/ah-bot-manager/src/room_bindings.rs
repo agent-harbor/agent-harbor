@@ -175,6 +175,16 @@ impl ChatRoomBindingStore {
     ) -> Result<ChatRoomBinding, ChatRoomBindingError> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.begin_tenant_operation(org_id).await?;
+        // Write first: the lookup below is followed by an UPDATE or INSERT,
+        // and a deferred SQLite transaction that read first fails at once
+        // with SQLITE_BUSY when another connection holds the write lock
+        // (`crate::sqlite_writer`); a `/connect` picker selection then
+        // failed while the server's start-up tasks were writing.
+        crate::sqlite_writer::take_writer(
+            tx.as_mut(),
+            "UPDATE chat_room_bindings SET bound_at = bound_at WHERE 1 = 0",
+        )
+        .await?;
 
         let existing = sqlx::query(&portable_conn(
             tx.as_mut(),
@@ -777,5 +787,26 @@ mod tests {
             .expect("list ws-2");
         assert_eq!(ws2.len(), 1);
         assert_eq!(ws2[0].platform_chat_id, "-300");
+    }
+    /// specs/State-Persistence.md, "A transaction that will write must write
+    /// first": the room-binding upsert takes the SQLite writer with its first statement, so a
+    /// concurrent writer that commits while it waits delays it instead of
+    /// failing it with SQLITE_BUSY (a deferred transaction that read first
+    /// could not be promoted once that commit landed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upsert_waits_for_a_concurrent_sqlite_writer() {
+        use crate::sqlite_writer::test_support::{file_db, hold_writer, release_later};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = file_db(&dir).await;
+        let store = ChatRoomBindingStore::new(Arc::clone(&db));
+        let blocker = hold_writer(&db, "CREATE TABLE writer_first_probe (x INTEGER)").await;
+        let (bound, ()) = tokio::join!(
+            store.upsert("telegram", "-100200300", TENANT_A, "ws-1", "user-a"),
+            release_later(blocker)
+        );
+        let bound = bound.unwrap_or_else(|error| {
+            panic!("a write-first upsert must wait for the active writer: {error}")
+        });
+        assert_eq!(bound.workspace_id, "ws-1");
     }
 }

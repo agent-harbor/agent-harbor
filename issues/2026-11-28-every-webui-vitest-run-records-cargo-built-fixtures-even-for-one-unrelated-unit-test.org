@@ -1,0 +1,33 @@
+#+TITLE: Every WebUI vitest run records cargo-built fixtures, even for one unrelated unit test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor notif-routing-a10a (based on agents 2e926a3cec), high-mem-server
+  :area: webui/app/vitest.config.ts (globalSetup), webui/app/vite/ah-recording-global-setup.ts, scripts/record-webui-fixtures.sh
+  :END:
+
+* Observed
+
+  =yarn workspace ah-webui-ssr-sidecar exec vitest run src/lib/attention-reporter.test.ts=,
+  a jsdom unit test that imports no recorded fixture, started
+  =scripts/record-webui-fixtures.sh codex_all_events=, which ran
+  =cargo build -p acp-client-runs-scenario --test webui_recording-…= (C build scripts
+  included). The test itself takes about 150 ms. The run had not reached it after 25 minutes.
+
+  The cause is =vitest.config.ts= =globalSetup: ['./vite/ah-recording-global-setup.ts']=: it
+  records every scenario in =IMPORTED_SCENARIOS= that is not cached, before any worker
+  starts, whatever the selected test files import.
+
+  On a shared build host this is heavy Rust work outside the host's build lock (the
+  main-manager rule: heavy Rust work runs under =~/.promote-heavy*.lock= with a memory
+  cap), started by a command nobody expects to build Rust. I stopped my run and ran the
+  test with a config without the global setup; it passed in 148 ms.
+
+* Expected
+
+  Not specified. Proposed: the global setup records only the scenarios that the selected
+  test files import (or records lazily on first import with a longer RPC timeout), so a
+  focused unit test starts no cargo build. Failing that, an environment switch to skip the
+  recording, documented next to =webui-test-unit=.

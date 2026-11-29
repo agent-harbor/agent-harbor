@@ -540,8 +540,14 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
         },
         // Muse's limit provider (Meta) is not modelled until its credentials
         // land (Muse campaign M10).
+        // ZCode's (Z.ai) is not wired until ZCode accounts are held (ZCode
+        // campaign M18).
         AgentSoftware::Amp
         | AgentSoftware::Muse
+        | AgentSoftware::Zcode
+        // MiniMax Code's (Token Plan remains) is not wired until MiniMax Code
+        // accounts are held (MiniMax Code campaign M18).
+        | AgentSoftware::MinimaxCode
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot

@@ -362,7 +362,7 @@ describe('M2: Auth Page Tests', () => {
 
       render(() => <VerifyEmailRoute />);
 
-      expect(await screen.findByText(/verified successfully/i)).toBeTruthy();
+      expect(await screen.findByText('Your email is verified.')).toBeTruthy();
       expect(apiMock.verifyEmail).toHaveBeenCalledWith('verify-tok');
     });
 

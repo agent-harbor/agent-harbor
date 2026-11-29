@@ -192,6 +192,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }
@@ -801,9 +802,11 @@ async fn test_session_inspection_rejects_agent_forgery() -> anyhow::Result<()> {
     let diff = client.diff_session_file(session, "evidence", None).await?;
     assert!(diff.diff.contains("+cannot be hidden"));
     assert!(!diff.diff.contains("later replacement"));
-    let end_ref = format!(
-        "refs/ah/session-git/{}/end",
-        ah_local_db::session_git_state::ref_key(&std::fs::canonicalize(&workspace)?, session)
+    let end_ref = ah_local_db::session_git_state::endpoint_ref(
+        &std::fs::canonicalize(&workspace)?,
+        session,
+        std::path::Path::new(forged["repositories"][0]["path"].as_str().unwrap_or_default()),
+        "end",
     );
     let start: &str = forged["repositories"][0]["start"].as_str().unwrap();
     run_git(&workspace, &["update-ref", &end_ref, start])?;

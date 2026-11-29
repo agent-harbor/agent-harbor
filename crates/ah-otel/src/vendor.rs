@@ -519,6 +519,60 @@ pub fn resolve_preset(
     })
 }
 
+/// The presets' default credential variables: what a preset reads when the
+/// table names no variable of its own. Not `LANGFUSE_HOST`, `DD_SITE` or
+/// `GRAFANA_INSTANCE_ID`, which say where to export, not with what.
+pub const DEFAULT_CREDENTIAL_ENV_VARS: [&str; 4] = [
+    LANGFUSE_PUBLIC_KEY_ENV,
+    LANGFUSE_SECRET_KEY_ENV,
+    DD_API_KEY_ENV,
+    HONEYCOMB_API_KEY_ENV,
+];
+
+/// Every environment variable that can hold a vendor credential for `config`:
+/// the presets' defaults ([`DEFAULT_CREDENTIAL_ENV_VARS`], whatever the preset,
+/// since an operator's shell commonly holds them for another tool too) and each
+/// variable the table names (`public_key_env`, `secret_key_env`, `api_key_env`,
+/// the values of `headers_env`). Sorted, without repeats.
+///
+/// These reach the processes that export, and stop there: where `ah` starts the
+/// agent it removes them (specs/OpenTelemetry-Observability-Export.md
+/// § "Exporter Lifecycle", "Vendor credentials stop at the exporters"). The
+/// `*_file` references are paths, not values, and are not listed.
+pub fn credential_env_names(config: Option<&OtelConfig>) -> Vec<String> {
+    let mut names: Vec<String> =
+        DEFAULT_CREDENTIAL_ENV_VARS.iter().map(|name| (*name).to_string()).collect();
+    if let Some(config) = config {
+        names.extend(
+            [
+                &config.public_key_env,
+                &config.secret_key_env,
+                &config.api_key_env,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
+        names.extend(config.headers_env.values().cloned());
+    }
+    names.retain(|name| !name.trim().is_empty());
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// [`credential_env_names`] for the table this process hands to what it
+/// launches: the `AH_TELEMETRY_OTEL` that `lookup` holds
+/// ([`crate::launch::TELEMETRY_OTEL_ENV`]). A variable that is unset or does not
+/// parse still gives the presets' defaults: withholding them costs the agent
+/// nothing.
+pub fn credential_env_names_in(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let table = lookup(crate::launch::TELEMETRY_OTEL_ENV)
+        .filter(|json| !json.trim().is_empty())
+        .and_then(|json| serde_json::from_str::<OtelConfig>(&json).ok());
+    credential_env_names(table.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     //! No mocks: resolution over explicit environment maps and real
@@ -548,6 +602,39 @@ mod tests {
 
     fn header<'a>(resolved: &'a ResolvedPreset, name: &str) -> Option<&'a str> {
         resolved.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn the_credential_names_are_the_defaults_and_every_variable_the_table_names() {
+        let config = parse(
+            "[otel]\nenabled = true\npreset = \"langfuse\"\n\
+             public_key_env = \"OUR_LF_PUBLIC\"\nsecret_key_env = \"OUR_LF_SECRET\"\n\
+             api_key_env = \"OUR_API_KEY\"\n[otel.headers_env]\nx-team = \"OUR_HEADER\"",
+        );
+        let names = credential_env_names(Some(&config));
+        for name in DEFAULT_CREDENTIAL_ENV_VARS.iter().copied().chain([
+            "OUR_LF_PUBLIC",
+            "OUR_LF_SECRET",
+            "OUR_API_KEY",
+            "OUR_HEADER",
+        ]) {
+            assert!(names.iter().any(|held| held == name), "{name}: {names:?}");
+        }
+        assert!(!names.iter().any(|name| name == LANGFUSE_HOST_ENV || name == DD_SITE_ENV));
+        assert_eq!(credential_env_names(None), {
+            let mut defaults: Vec<String> =
+                DEFAULT_CREDENTIAL_ENV_VARS.iter().map(|n| n.to_string()).collect();
+            defaults.sort();
+            defaults
+        });
+        // The table a launcher hands on, read back from its variable.
+        let json = serde_json::to_string(&config).unwrap();
+        let in_env = credential_env_names_in(&|name| {
+            (name == crate::launch::TELEMETRY_OTEL_ENV).then(|| json.clone())
+        });
+        assert_eq!(in_env, names);
+        let garbled = credential_env_names_in(&|_| Some("not json".into()));
+        assert_eq!(garbled, credential_env_names(None));
     }
 
     #[test]

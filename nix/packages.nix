@@ -107,8 +107,8 @@
           hash = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
         };
         "vt100-0.16.2" = {
-          rev = "bdca3e6f0502bed2cc3cf0e520e254c1ea84034e";
-          hash = "sha256-jRwcm3tnPq0lE+s3tpwDtm9cyf1flvxF+xgYLUtxO14=";
+          rev = "7f8e9d61d4eb64f7e676505f66f99fd95751977d";
+          hash = "sha256-o4DcrnAk8XYQgdqB+Z5r8YvQax+EnFtwV36tzqwQ5sY=";
         };
         "agent-client-protocol-0.4.7" = {
           rev = "ec9818e93ec9421709c178bbb8cd0526c96d7d3c";
@@ -131,12 +131,6 @@
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
         "org-query-0.1.0" = {
-          rev = "e6c2c57710ef913763614c1070a932de73ea91ab";
-          hash = "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=";
-        };
-        # The oq CLI package, from the same repository and revision as
-        # `org-query` (crates/ah-bundled-oq), so the same source hash.
-        "org-query-cli-0.1.0" = {
           rev = "e6c2c57710ef913763614c1070a932de73ea91ab";
           hash = "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=";
         };
@@ -218,18 +212,27 @@
       # 2026-11-08, ah-lib/specs/Milestones-Files.md § "Declarative
       # Org-Document Schema & oq").
       #
-      # Both builds below are ordinary workspace Rust packages (operator
-      # decision 2026-11-19): the workspace source, the workspace lock
-      # policy (`workspaceCargoLock`) and the shared registry policy, so
+      # Both builds below take oq's own repository at the revision this
+      # workspace's Cargo.lock pins for `org-query`, the library `ah` links
+      # (operator decision OQ1, 2026-11-23, revisiting the 2026-11-19 one that
+      # built them from the workspace source). The workspace source changes on
+      # every commit, so building `oq` from it rebuilt `oq` in every dev shell
+      # and release job; from the pinned revision its output is reused until
+      # the pin moves. The CLI and the library cannot drift apart: both come
+      # from that one revision.
+      #
+      # They stay under the shared registry policy: the workspace builder
+      # (static-CDN crates.io archives) and the same lock policy module,
+      # imported for oq's own Cargo.lock (`oqCargoLock`), so
       # tests/cargo_registry_contract.py inventories them like every other
-      # consumer. `cargo build --package org-query-cli --bin oq` builds the
-      # CLI package's binary on the workspace source (without the WebUI
-      # bundle, which oq does not embed: `rustWorkspaceSourceWithoutWebui`)
-      # from this workspace's Cargo.lock, where
-      # crates/ah-bundled-oq keeps it at the revision `ah` links as
-      # `org-query`; `gitDeps` above holds the source hash of that revision,
-      # checked against the lock. A pin move is the Cargo.lock change and the
-      # two `gitDeps` revisions and hashes, nothing else.
+      # consumer; vendoring through a cargo hash stays refused. nix/oq-Cargo.lock is that
+      # lock, checked in so evaluation needs no import-from-derivation;
+      # cargoSetupHook refuses the build when it differs from the fetched
+      # source's Cargo.lock, so a pin move cannot leave it behind. A pin move
+      # is the Cargo.lock change, the `gitDeps` revision and hash, and a copy
+      # of oq's Cargo.lock at the new revision. scripts/build-oq-from-cargo-lock.py
+      # (the Windows and cargo-built payloads) builds the same revision with
+      # the same lock (`cargo install --locked`).
       #
       # Every packaged `ah` runtime ships this `oq` beside the `ah` executable
       # (operator decision 2026-11-15): `ahPostInstall` installs it into
@@ -239,40 +242,41 @@
       # it at start (crates/ah-cli/src/bundled_oq.rs), so the TypeScript
       # readers find it outside the dev shell.
       #
-      # The pin is read exactly as scripts/build-oq-from-cargo-lock.py reads it
-      # (the Windows and cargo-built payloads), and refused in the same cases:
-      # anything but one git-sourced `org-query` entry whose requested `?rev=` is
-      # the resolved full commit `#<rev>` is an evaluation error, never a guess.
-      # The CLI package must come from that same source, so the binary and the
-      # library `ah` links cannot drift apart.
-      oqLockEntries =
+      # The pin is read exactly as scripts/build-oq-from-cargo-lock.py reads it,
+      # and refused in the same cases: anything but one git-sourced
+      # `org-query` entry whose requested `?rev=` is the resolved full commit
+      # `#<rev>` is an evaluation error, never a guess.
+      oqLockEntry =
         let
-          lockPackages = (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
-          gitEntry =
-            name:
-            let
-              entries = lib.filter (
-                package: package.name == name && lib.hasPrefix "git+" (package.source or "")
-              ) lockPackages;
-            in
+          entries = lib.filter (
+            package: package.name == "org-query" && lib.hasPrefix "git+" (package.source or "")
+          ) (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package;
+          entry =
             if lib.length entries == 1 then
               lib.head entries
             else
-              throw "nix/packages.nix: Cargo.lock must have exactly one git-sourced ${name} entry, found ${toString (lib.length entries)}";
-          library = gitEntry "org-query";
-          cli = gitEntry "org-query-cli";
-          resolved = lib.last (lib.splitString "#" library.source);
-          pinned = builtins.match "git\\+[^?#]+\\?rev=([0-9a-f]{40})#([0-9a-f]{40})" library.source;
+              throw "nix/packages.nix: Cargo.lock must have exactly one git-sourced org-query entry, found ${toString (lib.length entries)}";
+          resolved = lib.last (lib.splitString "#" entry.source);
+          pinned = builtins.match "git\\+[^?#]+\\?rev=([0-9a-f]{40})#([0-9a-f]{40})" entry.source;
         in
         if
-          !(pinned != null && lib.elemAt pinned 0 == lib.elemAt pinned 1 && lib.elemAt pinned 1 == resolved)
+          pinned != null && lib.elemAt pinned 0 == lib.elemAt pinned 1 && lib.elemAt pinned 1 == resolved
         then
-          throw "nix/packages.nix: org-query is not pinned to one full commit revision: ${library.source}"
-        else if cli.source != library.source || cli.version != library.version then
-          throw "nix/packages.nix: Cargo.lock has org-query-cli ${cli.version} from ${cli.source}, not org-query's ${library.version} from ${library.source}"
+          entry
         else
-          { inherit library cli; };
-      oqLockEntry = oqLockEntries.library;
+          throw "nix/packages.nix: org-query is not pinned to one full commit revision: ${entry.source}";
+      oqSource = pkgs.fetchgit {
+        # `git+<url>?rev=<rev>#<rev>`
+        url = lib.removePrefix "git+" (lib.head (lib.splitString "?" oqLockEntry.source));
+        rev = lockGitRevs."org-query-${oqLockEntry.version}";
+        inherit (gitDeps."org-query-${oqLockEntry.version}") hash;
+      };
+      # oq's own lock, through the same policy module as the workspace lock.
+      # It has no git dependencies, so it needs no output hashes
+      # (tests/cargo_registry_contract.py refuses one that does).
+      oqCargoLock = import ./workspace-cargo-lock.nix {
+        lockFile = ./oq-Cargo.lock;
+      };
       oqBuildFlags = [
         "--package"
         "org-query-cli"
@@ -287,14 +291,14 @@
       };
       oq = workspaceRustPlatform.buildRustPackage {
         pname = "oq";
-        inherit (oqLockEntries.cli) version;
-        src = rustWorkspaceSourceWithoutWebui;
-        cargoLock = workspaceCargoLock;
+        inherit (oqLockEntry) version;
+        src = oqSource;
+        cargoLock = oqCargoLock;
         cargoBuildFlags = oqBuildFlags;
         # oq's own suite runs in its repository's CI; here it would only
         # re-test a reviewed, published revision on every dev-shell build.
         doCheck = false;
-        passthru.orgQuerySource = oqLockEntries.cli.source;
+        passthru.orgQuerySource = oqLockEntry.source;
         meta = oqMeta;
       };
       # The same pinned `oq`, linked fully statically against musl, for the
@@ -305,9 +309,9 @@
       # architecture, like `llm-api-proxy-musl`.
       oq-musl = workspaceStaticRustPlatform.buildRustPackage {
         pname = "oq-musl";
-        inherit (oqLockEntries.cli) version;
-        src = rustWorkspaceSourceWithoutWebui;
-        cargoLock = workspaceCargoLock;
+        inherit (oqLockEntry) version;
+        src = oqSource;
+        cargoLock = oqCargoLock;
         cargoBuildFlags = oqBuildFlags;
         doCheck = false;
         CARGO_BUILD_TARGET = muslRustTarget;
@@ -521,6 +525,10 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-fs-snapshots-daemon's installer embeds the LaunchDaemon plist the
+        # bundles ship and installs only a bundle copy equal to it
+        # (crates/ah-fs-snapshots-daemon/src/install.rs, DAEMON_PLIST).
+        ../electron-app/build-resources/daemons/com.agentharbor.daemon.plist
         # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
         # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
         ../packaging/cloud-launchers/common
@@ -602,9 +610,8 @@
       # but production packages still need these path dependencies when
       # compiling ah-cli via ah-rest-server.
       # The workspace source without the WebUI bundle: the platform crates
-      # overlaid as below, nothing else. `oq` builds from it (it embeds no
-      # WebUI), so it does not depend on the WebUI build; every other Rust
-      # package takes `rustWorkspaceSource`, which adds the bundle.
+      # overlaid as below, nothing else. `rustWorkspaceSource` adds the
+      # bundle to it, and every workspace Rust package takes that.
       rustWorkspaceSourceWithoutWebui = pkgs.runCommandLocal "ah-rust-workspace-src-no-webui" { } ''
               cp -a ${rustWorkspaceFilesetSource} "$out"
               chmod -R u+w "$out"
@@ -670,13 +677,13 @@
 
       # The scheduled cleanup of the shared cargo-target root (#692;
       # specs/Cargo-Target-Lifetime.md CTL-AREQ6..9): scripts/prune-cargo-target-root.sh
-      # and the two scripts and two libraries it runs, wrapped so that a
+      # and the two scripts and three libraries it runs, wrapped so that a
       # systemd user timer or a launchd agent can call `ah-cargo-target-prune`
       # with no checkout and no dev shell. The scripts need GNU coreutils,
       # findutils, grep, sed and awk (`stat -c`, `find -printf`, `mv -T`,
-      # `rm --one-file-system`, `date -d`) and util-linux's flock(1) on both
-      # systems. Holders are read from /proc on Linux; procps and lsof are
-      # there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
+      # `rm --one-file-system`, `date -d`, `timeout`) and util-linux's
+      # flock(1) on both systems. Holders are read from /proc on Linux; procps
+      # and lsof are there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
       # the lsof backend uses the system's lsof, ps and mount, which the
       # wrapper appends to PATH: they are the ones written against its
       # kernel (and the ones the backend's ps flags were chosen for).
@@ -688,6 +695,7 @@
         cp ${../scripts/prune-cargo-target-units.sh} $dir/prune-cargo-target-units.sh
         cp ${../scripts/lib/cargo-target-holders.sh} $dir/lib/cargo-target-holders.sh
         cp ${../scripts/lib/cargo-target-root.sh} $dir/lib/cargo-target-root.sh
+        cp ${../scripts/lib/cargo-target-run-bound.sh} $dir/lib/cargo-target-run-bound.sh
         chmod +x $dir/*.sh
       '';
       cargo-target-prune = pkgs.writeShellApplication {
@@ -1033,6 +1041,64 @@
           description = "Agent Harbor CLI (unwrapped)";
           license = licenses.mit;
           mainProgram = "ah";
+        };
+      };
+
+      # The mock REST server (`crates/ah-rest-server/src/bin/mock_server.rs`)
+      # as a package of its own (FES-M1 of
+      # milestones/2026-11-03-Front-End-Surfaces.milestones.org), so a
+      # front-end repository's tests run it, fleet scenarios included
+      # (specs/Scenario-Format.md § Fleet scenarios), without building Agent
+      # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
+      # The inference node and its cpu image (specs/Inference-Node.md, IN3).
+      inferenceNode = import ./inference-node.nix {
+        inherit (inputs) pyproject-nix uv2nix pyproject-build-systems;
+        inherit
+          pkgs
+          lib
+          workspaceRustPlatform
+          rustWorkspaceSource
+          workspaceCargoLock
+          agentHarborVersion
+          ;
+      };
+
+      ah-mock-server = workspaceRustPlatform.buildRustPackage {
+        pname = "agent-harbor-mock-server";
+        version = agentHarborVersion;
+        src = rustWorkspaceSource;
+        cargoLock = workspaceCargoLock;
+        # As `ah-binary-unwrapped`: the server's dependency graph is the CLI's.
+        nativeBuildInputs = [
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
+        buildInputs = [
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.onnxruntime
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        }
+        // devChannelEnv
+        // onnxruntimeDarwinRpathEnv;
+        cargoBuildFlags = [
+          "--package"
+          "ah-rest-server"
+          "--bin"
+          "mock_server"
+        ];
+        doCheck = false;
+        meta = with pkgs.lib; {
+          description = "Agent Harbor mock REST server, which plays scenario and fleet-scenario files";
+          license = licenses.agpl3Only;
+          mainProgram = "mock_server";
         };
       };
 
@@ -1896,16 +1962,32 @@
       # Portable ah CLI binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
       # The binary is fully self-contained with libseccomp statically linked.
-      ah-portable = pkgs.runCommand "ah-portable" { } ''
-        mkdir -p $out/bin
-        # Use the musl static build - fully self-contained, no external dependencies
-        cp ${ah-musl}/bin/ah $out/bin/ah
-      '';
+      #
+      # Stripped (BPP-M2p size follow-up, specs/Packaging.md § 2. Native
+      # Packages via nfpm): every package that ships this `ah` (the nFPM
+      # packages, the Electron app's resources/cli/, the portable tarball)
+      # carried its symbol table, 26 MB of v0.6.17's 251 MB, which nothing
+      # reads at run time; the release profile writes no DWARF, so the symbol
+      # table is all a strip removes. Panic backtraces then show addresses
+      # only. The unstripped binary of the same source stays buildable as
+      # `ah-musl` / `ah-musl-release`. scripts/check_nfpm_packages.py
+      # --stripped-ah refuses a release package whose `ah` has a symbol table.
+      stripPortableAh =
+        name: ah:
+        pkgs.runCommand name { } ''
+          mkdir -p $out/bin
+          cp ${ah}/bin/ah $out/bin/ah
+          chmod +w $out/bin/ah
+          ${pkgs.stdenv.cc.bintools.bintools}/bin/strip --strip-all $out/bin/ah
+          chmod -w $out/bin/ah
+        '';
 
-      ah-portable-release = pkgs.runCommand "ah-portable-release" { } ''
-        mkdir -p $out/bin
-        cp ${withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl}/bin/ah $out/bin/ah
-      '';
+      # Use the musl static build - fully self-contained, no external dependencies
+      ah-portable = stripPortableAh "ah-portable" ah-musl;
+
+      ah-portable-release = stripPortableAh "ah-portable-release" (
+        withReleaseChannel (releaseOutputName "ah-portable-release") ah-musl
+      );
 
       # Portable ah-fs-snapshots-daemon binary for non-Nix Linux systems
       # Uses the musl static build for maximum portability - no glibc version dependencies.
@@ -3446,6 +3528,10 @@
         # (aarch64-darwin) below.
         ah = ah-binary;
         inherit ah-release;
+        # FES-M1: the mock REST server, for front-end repositories' tests.
+        inherit ah-mock-server;
+        # The inference node (specs/Inference-Node.md); its images are Linux-only, below.
+        inherit (inferenceNode) ah-inference-node;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
@@ -3486,6 +3572,27 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # The inference node's cpu image (IN3; specs/Inference-Node.md).
+        inherit (inferenceNode)
+          inference-node-image-cpu
+          inference-node-image-llm
+          inference-node-image-llm-closure-check
+          ;
+        inherit (inferenceNode)
+          speaches-env
+          ah-speaches
+          kokoro-env
+          ah-kokoro-fastapi
+          talker-env
+          ah-voice-talker
+          inference-node-image-voice
+          voice-engines-check
+          voice-closure-check
+          vllm-env
+          ah-vllm
+          sglang-env
+          ah-sglang
+          ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;

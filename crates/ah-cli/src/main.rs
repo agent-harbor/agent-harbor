@@ -132,18 +132,10 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
     }
 }
 
-/// The notification store's connect hook (SDS3 decision 3c): the file this
-/// process holds the daemon key for (the daemon, or a child it handed the key
-/// to) is keyed with it; any other file is opened as before.
-fn key_notification_store_file(
-    file: &std::path::Path,
-    options: sqlx::sqlite::SqliteConnectOptions,
-) -> sqlx::sqlite::SqliteConnectOptions {
-    match ah_local_db::daemon_db_key::daemon_database_key(file) {
-        Some(key) => ah_local_db::sqlcipher::daemon_keyed_sqlite_connect_options(options, &key),
-        None => options,
-    }
-}
+/// The longest `ah` waits at exit for blocking-pool work still running once
+/// its command returned (SESSEND-AREQ1). Every step that is told to stop does
+/// so within one Git command (30 s); this leaves room for that.
+const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Drive `ah` from a thread whose stack we size ourselves.
 ///
@@ -197,21 +189,29 @@ fn main() -> Result<()> {
     // so it too precedes threads, arguments, configuration and the runtime.
     #[cfg(unix)]
     ah_agents::agent_process_group::watchdog::main_if_requested();
-    // SDS3 decision 3c: a child the daemon started may have been handed the
-    // daemon key on an inherited descriptor. It is read once here, before any
-    // thread or database open, and the descriptor is closed, so nothing this
-    // process starts inherits it. A handoff that cannot be read leaves this
-    // process without the key: its opens of the encrypted file then fail
-    // with `EncryptedWithoutKey`, which names the file.
+    // SDS3: a child the daemon started may have been handed the daemon key on
+    // an inherited descriptor. It is read once here, before any thread or
+    // database open, and the descriptor is closed, so nothing this process
+    // starts inherits it. A handoff that cannot be read leaves this process
+    // to load the key itself when it opens the encrypted file (below).
     if let Err(error) = ah_local_db::daemon_db_key::install_inherited_daemon_database_key() {
         // Before logging is set up; stderr is where `ah` reports a startup
         // failure.
         let _ =
             std::io::Write::write_all(&mut std::io::stderr(), format!("ah: {error}\n").as_bytes());
     }
+    // SDS3 decision 3c': outside an agent's sandbox, an open of the encrypted
+    // `daemon.sqlite` loads the daemon key itself, with the daemon's loader
+    // and the host's `[history] key-storage`
+    // (`ah_local_db::daemon_db_key::key_for_open`).
+    ah_local_db::daemon_db_key::install_daemon_database_key_loader(
+        ah_cli::chat_history_cmd::daemon_database_key_loader_for_opener,
+    );
     // The notification store opens `daemon.sqlite` with its own pool, outside
-    // `ah_local_db`: key it the same way, from the key this process holds.
-    ah_notification_routing::store::install_sqlite_connect_hook(key_notification_store_file);
+    // `ah_local_db`: key it the same way.
+    ah_notification_routing::store::install_sqlite_connect_hook(
+        ah_local_db::daemon_db_key::key_sqlite_connect_options_or_log,
+    );
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();
@@ -244,6 +244,10 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The front-end this launch was started from (FES-AREQ10), taken out of
+    // the environment unless it is `manager`, so a session an agent starts
+    // does not inherit `ah-lite`. Still the only thread.
+    ah_cli::origin_front_end::take_at_process_start();
     // Name the `oq` this package ships beside `ah` in `AH_OQ_BIN` for every
     // process `ah` starts (the TypeScript plan readers run it), unless the
     // operator set the variable. Still the only thread, as `set_var` requires.
@@ -257,16 +261,61 @@ fn main() -> Result<()> {
     {
         std::process::exit(code);
     }
+    // The status line and the recorder-only hooks an agent runs at every
+    // update and turn edge (`ah agent status-line`, `ah agent fs snapshot
+    // --activity/--subagent`, `ah agent turn-boundary`): dispatched here, on
+    // a current-thread runtime, before the command-line grammar, the
+    // configuration, logging and the lease sweep, none of which they use
+    // (`ah_cli::hook_fast_path`; `specs/Auto-Daemonization.md` R5). After the
+    // process-start duties above: the inherited key and launch secrets are
+    // already out of this process's reach and its children's.
+    if let Some(code) = ah_cli::hook_fast_path::run_if_requested(&arguments) {
+        std::process::exit(code);
+    }
+    // A daemon takes its secrets out of its own environment before anything can
+    // start a thread, so that no process it starts inherits one, whatever crate
+    // builds the command (`ah_proc_contain::server_secrets::take_at_server_start`;
+    // every later read goes through `server_secrets::var`). The command line is
+    // parsed first, here, so that its clap `env` attributes still see the
+    // variables; `run` uses this parse.
+    if ah_cli::preparse_command_line(&arguments) {
+        ah_proc_contain::server_secrets::take_at_server_start();
+        // The server's heap bound (`ah_rest_server::allocator`), here because
+        // it bounds only the arenas created after it: set once the runtime's
+        // workers had started, it left each of them the arena it had taken,
+        // and the daemon's peak while indexing was that of no bound (FSA13,
+        // `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+        ah_rest_server::allocator::bound_malloc_arenas();
+    }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
+        // Named workers (`ah-worker-N`) and blocking threads (`ah-blocking-N`),
+        // and a bounded blocking pool (HHP-M1, audit X4).
+        // Sized by the command (RA-M8, `ah_cli::RuntimeSize`): one worker per
+        // CPU only for the daemon; `TOKIO_WORKER_THREADS` overrides.
+        let runtime = ah_hub_metrics::runtime::multi_thread_builder(
+            ah_cli::preparsed_runtime_size().workers(),
+        )
+        .build()
+        .map_err(|error| anyhow::anyhow!("build the ah tokio runtime: {error}"))?;
         let result = runtime.block_on(async_main());
         // Join normal runtime shutdown before exposing a private workload's full
         // Windows exit status. Stable ExitCode accepts only u8; truncating a crash
-        // code would misreport the workload. No shutdown_timeout or leaked runtime.
-        drop(runtime);
+        // code would misreport the workload. No leaked runtime.
+        //
+        // The shutdown is bounded (`specs/CLI/session.md` SESSEND-AREQ1): it
+        // waits for every task still on the blocking pool, and one stuck in a
+        // child process without a deadline (a badge attribution Git read)
+        // would otherwise hold the process's exit forever. Work that stops
+        // when told stops well within the bound.
+        let started = std::time::Instant::now();
+        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+        if started.elapsed() >= RUNTIME_SHUTDOWN_BOUND {
+            tracing::warn!(
+                bound_ms = RUNTIME_SHUTDOWN_BOUND.as_millis() as u64,
+                "blocking work was still running when the runtime's shutdown bound ran out; \
+                 exiting without it"
+            );
+        }
         result
     })
     .map_err(|error| anyhow::anyhow!("spawn the ah entrypoint thread: {error}"))?;
@@ -316,6 +365,23 @@ fn main() -> Result<()> {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(ah_cli::agent_manager_cmd::ManagerOnlyRefused::EXIT_STATUS);
+        }
+        // `ah cloud` prints its error in the command's output form (JSON on
+        // stdout under `--json`) and exits with the code of the spec's table
+        // (specs/3rd-Party-Agents/Claude-Code-Web.md § Commands).
+        if let Some(failed) = error.downcast_ref::<ah_cli::cloud::commands::CloudCommandFailed>() {
+            use std::io::Write as _;
+            if failed.json {
+                // A command that already printed its answer (`land`'s report)
+                // prints no second JSON document.
+                if !failed.answered {
+                    let _ = writeln!(std::io::stdout(), "{}", failed.to_json());
+                }
+                let _ = std::io::stdout().flush();
+            } else {
+                let _ = writeln!(std::io::stderr(), "Error: {failed}");
+            }
+            std::process::exit(failed.exit_status());
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
@@ -392,7 +458,8 @@ async fn run() -> Result<()> {
     }
 
     let command = Cli::command();
-    let matches = command.clone().get_matches();
+    // `main` parsed it already when it could (`preparse_command_line`).
+    let matches = ah_cli::take_preparsed_matches().unwrap_or_else(|| command.clone().get_matches());
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // The built-in Extensions resolve through the ah-lib chain the global
@@ -415,6 +482,18 @@ async fn run() -> Result<()> {
         // that read the environment.
         unsafe {
             std::env::set_var("AH_API_BASE_URL", api_base_url);
+        }
+    }
+
+    // The per-user daemon's in-place hand-over (`ah_server::exec_handover`,
+    // `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"): before
+    // anything else, an image started by an in-place exec takes the sockets
+    // passed to it, and a restart after a new build died before it was ready
+    // runs the previous build instead (this call then does not return).
+    #[cfg(unix)]
+    if let Some(Commands::Server(args)) = &cli.command {
+        if let Some(pid_file) = args.in_place_daemon_pid_file() {
+            ah_server::exec_handover::startup(&pid_file);
         }
     }
 
@@ -594,6 +673,8 @@ async fn run() -> Result<()> {
         | Some(Commands::GooseAgent(_))
         | Some(Commands::GrokAgent(_))
         | Some(Commands::MuseAgent(_))
+        | Some(Commands::ZcodeAgent(_))
+        | Some(Commands::MinimaxCodeAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::CursorAgent(_))
@@ -653,6 +734,9 @@ async fn run() -> Result<()> {
         ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
             .map_err(anyhow::Error::msg)?;
     }
+    // A server's request, job and stall timing lines go to stderr as well as
+    // its log file, so a service manager's journal carries them (HHP-M1).
+    ah_logging::hub_perf::copy_perf_lines_to_stderr(is_access_point);
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
@@ -674,14 +758,14 @@ async fn run() -> Result<()> {
 
     // Reap what a crashed Agent Harbor left running, before this command does
     // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
-    // Guarantees" item 3). Bounded, because every `ah` invocation runs it: in
-    // the ordinary case — nothing crashed — it is one read of an empty
-    // directory, and a sweep that cannot finish in its budget leaves the rest
-    // for the next one rather than delaying the command the user typed.
+    // Guarantees" item 3) — when it is due: the daemon sweeps on its own
+    // period and stamps the lease directory, and without a daemon the host's
+    // processes sweep at most once per interval between them, so the ordinary
+    // cost is one `stat` (`specs/Auto-Daemonization.md` R5). Bounded: a sweep
+    // that cannot finish in its budget leaves the rest, and the directory
+    // due, for the next one rather than delaying the command the user typed.
     #[cfg(unix)]
-    ah_cli::live_anti_halting::reap_orphaned_processes(
-        ah_cli::live_anti_halting::CLI_STARTUP_REAP_BUDGET,
-    );
+    ah_cli::live_anti_halting::reap_orphaned_processes_if_due();
 
     // Helper function to get TUI dependencies for record/replay commands
     async fn get_record_tui_dependencies(
@@ -696,7 +780,6 @@ async fn run() -> Result<()> {
             TuiArgs::get_headless_record_dependencies(
                 cli.repo.clone(),
                 cli.experimental_features.clone(),
-                config.repositories().cloned(),
                 config.tui().clone(),
             )
             .await
@@ -755,6 +838,12 @@ async fn run() -> Result<()> {
         base: cli.ah_lib.as_ref().map(std::path::PathBuf::from),
         overlay: cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
     };
+
+    // The wrappers and the daemon watch their own memory and stop themselves
+    // cleanly before they can take the host down
+    // (specs/Process-Memory-Bounds.md, PMB-AREQ2). Started after logging is
+    // set up, so that the guard's warnings reach the log file.
+    ah_cli::memory_guard::start_for(cli.command.as_ref());
 
     match cli.command {
         None => match config_result.config.startup().ui.as_deref().unwrap_or("tui") {
@@ -1150,13 +1239,15 @@ async fn run() -> Result<()> {
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),
         },
-        Some(Commands::Bundle(args)) => args.run(&config_result.config).await,
+        Some(Commands::Bundle(args)) => args.run(&config_result.config, cli.repo.as_deref()).await,
         Some(Commands::Ask(mut args)) => {
             // Apply the global `--non-interactive` flag so a headless caller
             // never diverts into an interactive login surface.
             if cli.non_interactive {
                 args.non_interactive = true;
             }
+            // And the global `--repo`, the repository `--attach-bundle` packs from.
+            args.repo = cli.repo.clone();
             args.run(&config_result.config).await
         }
         Some(Commands::Threads(args)) => args.run(&config_result).await,
@@ -1247,6 +1338,7 @@ async fn run() -> Result<()> {
         Some(Commands::Webui(args)) => args.run().await,
         Some(Commands::Audit(args)) => args.run(cli.json).await,
         Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
+        Some(Commands::VcsActivity(args)) => args.run(cli.json).await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
         Some(Commands::ShellCompletion(_)) => {
@@ -1327,6 +1419,13 @@ async fn run() -> Result<()> {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
         }
+        Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
+            subcommand,
+            &config_result.config,
+            cli.json,
+        )
+        .await
+        .map_err(anyhow::Error::new),
         Some(Commands::Proposals { subcommand }) => {
             ah_cli::proposals_cmd::handle_proposals_command(
                 subcommand,
@@ -1340,6 +1439,7 @@ async fn run() -> Result<()> {
         Some(Commands::System { subcommand }) => subcommand.run().await,
         Some(Commands::Team(args)) => args.run(&config_result.config, cli.json).await,
         Some(Commands::Grants(args)) => args.run(&config_result.config).await,
+        Some(Commands::Capabilities(args)) => args.run(&config_result.config).await,
         Some(Commands::Profile(args)) => args.run(&config_result.config).await,
         Some(Commands::Vm(args)) => args.run(),
         Some(Commands::Voice(ref args)) => {
@@ -1507,6 +1607,8 @@ async fn run() -> Result<()> {
         Some(Commands::GooseAgent(args)) => args.run(cli.json).await,
         Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
         Some(Commands::MuseAgent(args)) => args.run(cli.json).await,
+        Some(Commands::ZcodeAgent(args)) => args.run(cli.json).await,
+        Some(Commands::MinimaxCodeAgent(args)) => args.run(cli.json).await,
         Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
         Some(Commands::Cursor(args)) => args.run(cli.json).await,
         Some(Commands::CursorAgent(args)) => args.run(cli.json).await,

@@ -6,8 +6,9 @@
  * promotion monitor raises an inbox item for each repository that needs
  * someone and resolves it when its condition clears.
  *
- * The real `activate` runs with the real GitHub reader over a replay of the
- * 2026-11-04 capture (`fixture-reader.mjs`), edited by the synthetic deltas of
+ * The real `activate` runs with the real forge reader (`forge-reader.mjs`)
+ * over the host's recorded `core:github` (`src/core-services.ts`, protocol
+ * 1.6), which answers from the 2026-11-04 capture, edited by the synthetic deltas of
  * `fixtures/promotion-monitor/derived/inbox-deltas.json` (README.md says how
  * each was built), at the capture's clock. Its `upsertInbox` / `retractInbox`
  * calls are recorded and applied to the host's own `InboxModel` (`src/inbox.ts`),
@@ -18,11 +19,15 @@
  * that opens the pull request (or the page showing the condition); a cleared
  * condition retracts that item by its id; a healthy campaign raises none; the
  * `pr-red-quiet` option decides pr-red after the head's last push and applies
- * live; a failed read keeps the items. Owning sessions: the plugin has no
- * sessions source (the Plugin Framework specifies no plugin read of the
- * server's session list; PMON-M3's blocker), so the live panel shows "—" and
- * raises neither owner-dependent condition; the join (`sessions.mjs`) is tested
- * as a pure function and through `activate`'s `readSessions` test seam.
+ * live; a failed read keeps the items. Owning sessions: the plugin reads them
+ * through the `sessions.read` capability's `ctx.sessions.list` (protocol 1.3,
+ * the operator's decision of 2026-11-22), which the recording context answers
+ * as the host would; the join (`sessions.mjs`) is tested as a pure function
+ * and through `activate`; with sessions read, a stale branch no session owns
+ * and an owning session awaiting input raise their items; a failed sessions
+ * read keeps the rows and the owner-dependent items held; a host with no
+ * session source (`unavailable`) or one that predates the capability shows
+ * owners as not read.
  */
 
 import { appendFileSync, readFileSync, statSync } from 'node:fs';
@@ -33,8 +38,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseOptionDecls, resolvePluginOptions } from '../src/plugin-options.js';
 import { InboxModel } from '../src/inbox.js';
 import { activate } from '../plugins/promotion-monitor/index.mjs';
-import { createGithubReader } from '../plugins/promotion-monitor/github-graphql.mjs';
-import { loadRecording, replayFetch } from '../plugins/promotion-monitor/fixture-reader.mjs';
+import { createForgeReader } from '../plugins/promotion-monitor/forge-reader.mjs';
+import { recordedClockMs } from '../plugins/promotion-monitor/fixture-reader.mjs';
+import { type CapturedRepo, loadCapture, recordedCoreGithub } from '../src/core-services.js';
 import { classify } from '../plugins/promotion-monitor/phases.mjs';
 import { panelState, withSessions } from '../plugins/promotion-monitor/panel-state.mjs';
 import {
@@ -43,7 +49,7 @@ import {
   inboxItems,
 } from '../plugins/promotion-monitor/inbox-items.mjs';
 import { joinSessions, sessionsByDescription } from '../plugins/promotion-monitor/sessions.mjs';
-import { referencePluginsDir } from './helpers.js';
+import { brokeredForge, referencePluginsDir } from './helpers.js';
 
 // ---- per-test log file ------------------------------------------------------
 
@@ -73,8 +79,8 @@ afterEach(() => {
 // ---- fixtures ---------------------------------------------------------------
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/promotion-monitor', import.meta.url));
-const RECORDING = loadRecording(join(FIXTURES, 'live', 'promotion-monitor.json'));
-const CLOCK = RECORDING.clockMs;
+const RECORDING = { repos: loadCapture(join(FIXTURES, 'captured-2026-11-04', 'index.json')) };
+const CLOCK = recordedClockMs({ AH_PLUGIN_HTTP_FIXTURES: join(FIXTURES, 'live') })!;
 
 type Edit = { op: 'set' | 'remove'; path: (string | number)[]; value?: unknown };
 const DELTAS = (
@@ -154,16 +160,15 @@ type Op =
 async function startMonitor(
   campaign: Record<string, string[]>,
   extraOptions: Record<string, unknown> = {},
-  seams: { readSessions?: () => Promise<unknown[]> } = {},
+  seams: { sessions?: (query: unknown) => Promise<unknown[]> } = {},
 ) {
-  const repos = new Map<string, { node: unknown; errors: unknown[] }>();
+  const repos = new Map<string, CapturedRepo>();
   const setNode = (repo: string, deltas: string[]) =>
     repos.set(`metacraft-labs/${repo}`, { node: nodeOf(repo, ...deltas), errors: [] });
   for (const [repo, deltas] of Object.entries(campaign)) setNode(repo, deltas);
-  const real = createGithubReader({
-    token: 'recorded',
-    fetch: replayFetch({ clockMs: CLOCK, repos } as never),
-  });
+  // The monitor's reader over the broker, the provider the host's recorded
+  // `core:github` over the edited nodes.
+  const real = createForgeReader(brokeredForge(recordedCoreGithub(repos)));
   let reads = 0;
   let failNext = false;
   const reader = {
@@ -183,14 +188,27 @@ async function startMonitor(
   let optionsHandler: ((o: Record<string, unknown>) => void) | undefined;
   const timers = new Map<number, () => void>();
   let nextTimer = 1;
+  // The `sessions.read` capability's API, as the host offers it to a granted
+  // worker (protocol 1.3): every query is recorded.
+  const sessionQueries: unknown[] = [];
+  const sessionsApi = seams.sessions
+    ? {
+        sessions: {
+          list: (query: unknown) => {
+            sessionQueries.push(query);
+            return seams.sessions!(query);
+          },
+        },
+      }
+    : {};
   const ctx = {
+    ...sessionsApi,
     pluginId: 'promotion-monitor',
     options: resolved({ repos: Object.keys(campaign), ...extraOptions }),
     registerPanel: (p: { id: string }) => `promotion-monitor:${p.id}`,
     pushWebFrame: (_id: string, html: string) => web.push(html),
     pushTuiFrame: () => {},
     onEvent: () => {},
-    secret: () => 'unused',
     onOptionsChanged: (h: (o: Record<string, unknown>) => void) => {
       optionsHandler = h;
     },
@@ -216,7 +234,6 @@ async function startMonitor(
     clearTimer: (id: unknown) => {
       timers.delete(id as number);
     },
-    ...(seams.readSessions ? { readSessions: seams.readSessions } : {}),
   } as never);
 
   /** Wait until the frame count passes `n` (a read ends with a frame). */
@@ -229,6 +246,7 @@ async function startMonitor(
     ops,
     web,
     model,
+    sessionQueries,
     reads: () => reads,
     failNextRead: () => {
       failNext = true;
@@ -476,7 +494,7 @@ describe('promotion-monitor inbox items', () => {
 const HOUR = 3_600_000;
 const iso = (hoursAgo: number) => new Date(CLOCK - hoursAgo * HOUR).toISOString();
 
-describe('promotion-monitor owning sessions (the join; no sessions source yet)', () => {
+describe('promotion-monitor owning sessions (sessions.read)', () => {
   it('the most recently updated running session owns a description, ties by id', () => {
     const owners = sessionsByDescription([
       { id: 'old-0000', description: 'w@m', status: 'running', updatedAt: iso(5) },
@@ -548,7 +566,7 @@ describe('promotion-monitor owning sessions (the join; no sessions source yet)',
     expect(rows[1]!.session).toBeNull();
   });
 
-  it('without a sessions source the Session column shows "—" and no owner-dependent item is raised', async () => {
+  it('on a host that predates sessions.read the Session column shows "—" and no owner-dependent item is raised', async () => {
     const m = await startMonitor(
       { GuiAssert: [], 'aztec-avm-runtime': [] },
       {
@@ -584,7 +602,7 @@ describe('promotion-monitor owning sessions (the join; no sessions source yet)',
         },
       },
       {
-        readSessions: async () => {
+        sessions: async () => {
           if (fail) throw new Error('sessions unavailable');
           return sessions;
         },
@@ -621,5 +639,108 @@ describe('promotion-monitor owning sessions (the join; no sessions source yet)',
     );
     expect(Object.keys(m.cards())).toEqual([`awaiting-input:${id}`]);
     expect(m.ops.at(-1)).toEqual({ op: 'retract', id: 'stale-stabilising:aztec-avm-runtime' });
+  });
+
+  it('reads the running sessions through ctx.sessions.list on every refresh', async () => {
+    const m = await startMonitor(
+      { GuiAssert: [] },
+      { campaigns: { 'gui@promotions': ['metacraft-labs/GuiAssert'] } },
+      { sessions: async () => [] },
+    );
+    expect(m.sessionQueries).toEqual([{ status: 'running' }]);
+    await m.poll();
+    expect(m.sessionQueries).toEqual([{ status: 'running' }, { status: 'running' }]);
+    // Known and empty: the campaign's window is named, not on the hub.
+    expect(m.lastFrame()).not.toContain('Owning sessions are not read yet');
+    expect(m.lastFrame()).toContain('(not on hub)');
+  });
+
+  it('a failed sessions read keeps the rows and the owner-dependent items it holds', async () => {
+    const id = '7c1e0b7a-0000-4000-8000-00000000cafe';
+    let answer: () => Promise<unknown[]> = async () => [
+      {
+        id,
+        description: 'gui@promotions',
+        status: 'running',
+        awaitingInput: true,
+        updatedAt: iso(2),
+      },
+    ];
+    const campaigns = {
+      'gui@promotions': ['metacraft-labs/GuiAssert'],
+      'stale@promotions': ['metacraft-labs/aztec-avm-runtime'],
+    };
+    const m = await startMonitor(
+      { GuiAssert: [], 'aztec-avm-runtime': [] },
+      { campaigns },
+      { sessions: () => answer() },
+    );
+    const held = [`awaiting-input:${id}`, 'stale-stabilising:aztec-avm-runtime'];
+    expect(Object.keys(m.cards()).sort()).toEqual(held);
+    const opsBefore = m.ops.length;
+
+    // The server refuses this time: owners are unknown, not absent.
+    answer = async () => {
+      throw Object.assign(new Error('reading the sessions failed'), { code: 'failed' });
+    };
+    await m.poll();
+    const frame = m.lastFrame();
+    log(frame);
+    expect(frame).toContain('Reading sessions failed: reading the sessions failed.');
+    expect(frame).toContain('data-repo="GuiAssert"');
+    expect(frame).toContain('data-repo="aztec-avm-runtime" data-phase="stale-stabilising"');
+    expect(frame.split('title="Owning sessions are not read yet">—</span>')).toHaveLength(3);
+    // Nothing retracted, nothing re-sent.
+    expect(m.ops).toHaveLength(opsBefore);
+    expect(Object.keys(m.cards()).sort()).toEqual(held);
+
+    // GitHub still decides what it can: the stale repository leaves the watch
+    // list (its repos entry and its campaign), so its item clears, while the
+    // awaiting session's stays.
+    await m.changeOptions(
+      { repos: ['GuiAssert'], campaigns: { 'gui@promotions': ['metacraft-labs/GuiAssert'] } },
+      true,
+    );
+    expect(m.lastFrame()).not.toContain('aztec-avm-runtime');
+    expect(m.ops.slice(opsBefore)).toEqual([
+      { op: 'retract', id: 'stale-stabilising:aztec-avm-runtime' },
+    ]);
+    expect(Object.keys(m.cards())).toEqual([`awaiting-input:${id}`]);
+
+    // Sessions read again: the session no longer awaits input, so its item clears.
+    answer = async () => [
+      {
+        id,
+        description: 'gui@promotions',
+        status: 'running',
+        awaitingInput: false,
+        updatedAt: iso(0),
+      },
+    ];
+    await m.poll();
+    expect(m.ops.at(-1)).toEqual({ op: 'retract', id: `awaiting-input:${id}` });
+    expect(m.cards()).toEqual({});
+  });
+
+  it('a host with no session source shows owners as not read, with no error', async () => {
+    const m = await startMonitor(
+      { GuiAssert: [], 'aztec-avm-runtime': [] },
+      {
+        campaigns: {
+          'w@promotions': ['metacraft-labs/GuiAssert', 'metacraft-labs/aztec-avm-runtime'],
+        },
+      },
+      {
+        sessions: async () => {
+          throw Object.assign(new Error('this plugin host has no session source'), {
+            code: 'unavailable',
+          });
+        },
+      },
+    );
+    const frame = m.lastFrame();
+    expect(frame).not.toContain('Reading sessions failed');
+    expect(frame.split('title="Owning sessions are not read yet">—</span>')).toHaveLength(3);
+    expect(m.ops).toEqual([]);
   });
 });

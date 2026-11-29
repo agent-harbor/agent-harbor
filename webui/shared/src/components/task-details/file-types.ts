@@ -48,66 +48,41 @@ export type ModifiedFile = {
 // =============================================================================
 
 /**
- * Status badge configuration for displaying file modification status.
+ * Status badge configuration for displaying file modification status: the
+ * shared `.chip` with a tone, the word, and a one-letter form for dense rows
+ * (RSB-29/31: never a coloured dot alone).
  */
 export interface StatusBadge {
-  bg: string;
-  text: string;
-  border: string;
-  icon: string;
+  /** The `.chip` tone class (`chip-success`, ...). */
+  chip: string;
+  /** One letter for dense rows: A, M, D, R. */
+  letter: string;
   label: string;
 }
+
+/** Added / removed line counts: the status tones mixed toward the primary text (>= 4.5:1 in both themes). */
+export const LINES_ADDED_CLASS =
+  'text-[color-mix(in_oklab,var(--status-success)_62%,var(--text-primary))]';
+export const LINES_REMOVED_CLASS =
+  'text-[color-mix(in_oklab,var(--status-error)_62%,var(--text-primary))]';
 
 /**
  * Returns the badge configuration for a given file status.
  *
- * Provides color, icon, and label information for rendering status
- * indicators in the file list and diff views.
- *
  * @param status - The file modification status string
- * @returns Badge configuration with CSS classes and display text
+ * @returns The chip tone, letter and label
  */
 export function getStatusBadge(status: string): StatusBadge {
   switch (status) {
     case 'added':
-      return {
-        bg: 'bg-green-900/30',
-        text: 'text-green-400',
-        border: 'border-green-500/30',
-        icon: '\u25CF',
-        label: 'Added',
-      };
+      return { chip: 'chip-success', letter: 'A', label: 'Added' };
     case 'modified':
-      return {
-        bg: 'bg-cyan-900/30',
-        text: 'text-cyan-400',
-        border: 'border-cyan-500/30',
-        icon: '\u25CB',
-        label: 'Modified',
-      };
+      return { chip: 'chip-brand', letter: 'M', label: 'Modified' };
     case 'deleted':
-      return {
-        bg: 'bg-red-900/30',
-        text: 'text-red-400',
-        border: 'border-red-500/30',
-        icon: '\u2715',
-        label: 'Deleted',
-      };
+      return { chip: 'chip-error', letter: 'D', label: 'Deleted' };
     case 'renamed':
-      return {
-        bg: 'bg-yellow-900/30',
-        text: 'text-yellow-400',
-        border: 'border-yellow-500/30',
-        icon: '\u2192',
-        label: 'Renamed',
-      };
+      return { chip: 'chip-warning', letter: 'R', label: 'Renamed' };
     default:
-      return {
-        bg: 'bg-surface-hover',
-        text: 'text-secondary',
-        border: 'border-bdr',
-        icon: '?',
-        label: 'Unknown',
-      };
+      return { chip: 'chip-neutral', letter: '?', label: 'Unknown' };
   }
 }

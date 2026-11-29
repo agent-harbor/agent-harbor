@@ -5,14 +5,12 @@
  * M13: Accessibility Hooks Tests
  *
  * Comprehensive test suite for the accessibility hooks covering:
- * - useReducedMotion: Media query detection
  * - useFocusManagement: Roving tabindex focus control
  * - useKeyboardNavigation: Keyboard event handling
  * - useScreenReaderAnnouncements: Live region updates
  * - Utility functions for ARIA label generation
  *
  * **Verification Requirements**:
- * - test_reduced_motion_detects_preference: Verifies reduced motion detection
  * - test_focus_management_navigates_items: Verifies focus navigation works
  * - test_keyboard_navigation_handles_keys: Verifies keyboard events are handled
  * - test_screen_reader_announcements_work: Verifies announcements are made
@@ -22,7 +20,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRoot, createSignal } from 'solid-js';
 
 import {
-  useReducedMotion,
   useFocusManagement,
   useKeyboardNavigation,
   useScreenReaderAnnouncements,
@@ -30,7 +27,7 @@ import {
   generateNewActivityAnnouncement,
   type FocusManagementConfig,
   type KeyboardNavigationHandlers,
-} from '../useAccessibility';
+} from '@agent-harbor/webui-shared/hooks/useAccessibility';
 
 // =============================================================================
 // Mock Setup
@@ -74,76 +71,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
-});
-
-// =============================================================================
-// useReducedMotion Tests
-// =============================================================================
-
-describe('M13: useReducedMotion Hook', () => {
-  it('test_reduced_motion_detects_preference', () => {
-    // Verifies reduced motion detection works
-    createRoot(dispose => {
-      // Set preference to reduced motion
-      mockMatchMediaValue = true;
-      // Reset mock to pick up new value
-      vi.stubGlobal(
-        'matchMedia',
-        mockMatchMedia.mockImplementation((query: string) => ({
-          matches: true,
-          media: query,
-          onchange: null,
-          addEventListener: vi.fn(),
-          removeEventListener: vi.fn(),
-          addListener: vi.fn(),
-          removeListener: vi.fn(),
-          dispatchEvent: vi.fn(),
-        })),
-      );
-
-      const { prefersReducedMotion } = useReducedMotion();
-
-      expect(prefersReducedMotion()).toBe(true);
-
-      dispose();
-    });
-  });
-
-  it('returns false when reduced motion not preferred', () => {
-    // Reset mock to return false
-    mockMatchMediaValue = false;
-    vi.stubGlobal(
-      'matchMedia',
-      mockMatchMedia.mockImplementation((query: string) => ({
-        matches: false,
-        media: query,
-        onchange: null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      })),
-    );
-
-    createRoot(dispose => {
-      const { prefersReducedMotion } = useReducedMotion();
-
-      expect(prefersReducedMotion()).toBe(false);
-
-      dispose();
-    });
-  });
-
-  it('queries correct media feature', () => {
-    createRoot(dispose => {
-      useReducedMotion();
-
-      expect(mockMatchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
-
-      dispose();
-    });
-  });
 });
 
 // =============================================================================

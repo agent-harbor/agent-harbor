@@ -1,0 +1,14 @@
+--- a/principalmapper/querying/local_policy_simulation.py
++++ b/principalmapper/querying/local_policy_simulation.py
+@@ -403,7 +403,10 @@
+         return True
+     elif 'StringNotLike' in block:
+         if policy_key not in context:
+-            return if_exists_op
++            # A negated operator matches when the key is absent, as
++            # StringNotEquals above and ArnNot* do (IAM condition operators,
++            # https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html).
++            return True
+         for value in _listify_string(policy_value):
+             for context_value in _listify_string(context[policy_key]):
+                 if _expand_str_and_compare(value, context_value):

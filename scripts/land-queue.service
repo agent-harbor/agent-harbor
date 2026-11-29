@@ -25,8 +25,21 @@ Type=notify
 NotifyAccess=all
 WorkingDirectory=%h/ah/land-queue/agent-harbor
 ExecStart=/usr/bin/env direnv exec . python3 scripts/land_queue.py run --checkout . --store ../.repro/records --state-dir %h/.local/state/agent-harbor-land-queue --metrics %h/.local/state/node-exporter-textfile/agent_harbor_landing_queue.prom
-# The dedicated gate host (nixos-ci-bare-004, 32 cores, policy §8).
-Environment=CARGO_BUILD_JOBS=32
+# The gate host (nixos-ci-bare-004, 32 cores, 31 GB, policy §8). At 32 jobs
+# a gate ran two 4.5 GB clippy-drivers beside cargo, the service reached
+# 11.7 GB with no limit, and the host ran out of memory (2026-11-27 11:44).
+# Eight jobs keep a gate inside the caps below.
+Environment=CARGO_BUILD_JOBS=8
+# The service, gate included, is killed at 20 GB, with no swap, so it cannot
+# take the host's other work down with it. A gate at eight jobs peaks at
+# 12-14 GB. There is deliberately no MemoryHigh: at 10 GB it throttled the
+# gate's reclaim until its git calls timed out (memory.pressure full ~88%,
+# 2026-11-27 to -29), which is slower than a kill and fails the same way.
+# A process the kernel kills at MemoryMax stops the whole unit (systemd's
+# default OOMPolicy=stop), and Restart= brings the queue back, which gates
+# that batch again rather than bouncing it as red.
+MemoryMax=20G
+MemorySwapMax=0
 # Bounce and landing notices go to each session by its handle, through the
 # fleet hub (`ah session prompt --server <hub>`, policy §5.1). The queue takes
 # $AH_LANDING_HUB as its --hub: the gate host's `ah` server-catalog name for
@@ -44,6 +57,12 @@ Environment=TMUX_TMPDIR=%t
 Restart=always
 RestartSec=30
 WatchdogSec=15min
+# READY=1 comes only once `direnv exec` has loaded the dev shell. After the
+# checkout moves to a new agents tip that means evaluating and fetching new
+# flake inputs, which took longer than the default 90 s on 2026-11-25: the
+# start timed out and only the automatic restart, with the evaluation cached
+# by then, brought the queue up.
+TimeoutStartSec=15min
 TimeoutStopSec=90
 KillMode=control-group
 

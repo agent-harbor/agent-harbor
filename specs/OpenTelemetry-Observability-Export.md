@@ -866,7 +866,14 @@ exists between them.
   It installs its exporter from that table
   (`ah_cli::telemetry::DaemonTelemetry`, status component `ah-server`) and flushes
   it in the `otel-flush` shutdown phase, bounded at 2 s (the shutdown watchdog of
-  [Auto-Daemonization.md](Auto-Daemonization.md)). The daemon's only span is the
+  [Auto-Daemonization.md](Auto-Daemonization.md)). Its resource also carries
+  `service.instance.id`, the host's device id (`ah_device_id`, one per host and OS
+  user, stable across restarts), so a Prometheus backend receiving OTLP keeps two
+  machines' daemons apart as two `instance`s; the daemon's own producers record
+  through its host emitter (`DaemonTelemetry::emitter`: the recorder's shield, no
+  content), the VCS activity metrics consumer under a series budget of its own
+  ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Cardinality") (amended in
+  VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr). The daemon's only span is the
   `ah.campaign` span its REST executor emits (below, "The campaign span"), and it
   does not go through this exporter.
   Its REST executor (`TaskExecutor::session_telemetry_env`) adds to every session
@@ -942,6 +949,43 @@ exists between them.
 - **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
   `llm-api-proxy`).
 - With no table, or `enabled = false`, no process starts an exporter.
+- **Vendor credentials stop at the exporters** (milestone M8). The variables
+  that can hold a vendor credential are the presets' defaults
+  (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `DD_API_KEY`,
+  `HONEYCOMB_API_KEY`, whatever the preset) and every variable the effective
+  table names (`public_key_env`, `secret_key_env`, `api_key_env` and the values
+  of `headers_env`): `ah_otel::vendor::credential_env_names`. The processes that
+  export inherit them as before: the daemon, `ah agent record`, the session's
+  `ah agent start` and the `llm-api-proxy` entry points. The agent exports
+  nothing, and each place `ah` starts it removes them, after the launching
+  process's exporter has read them:
+  - `ah agent start` takes them out of its own environment where it removes
+    its other internal variables (`agent::start::scrub_internal_env_vars`), and
+    hands them explicitly to the exporting processes it still starts, the
+    request-capture wrapper and the remote relay; its Linux sandbox arm, which
+    builds the agent's environment from an allowlist, removes them from that
+    environment last, so a command entry cannot add one back;
+  - `llm-api-proxy raw-tls-mitm-launch` and `remote-relay-launch` remove them
+    from the agent they start (`llm_api_proxy::otel::withhold_telemetry_credentials_from_the_agent`);
+  - the recorder removes them from the command it records, unless that command
+    is itself one of the exporting processes above (`ah` or `llm-api-proxy`),
+    which removes them from the agent in turn.
+
+  **A nested `ah` exports nothing directly.** An `ah` the agent starts inherits
+  the table, as before, but none of the credentials: under a preset that needs
+  one, its exporter does not start and its status names the missing variable
+  (`SettingsError::MissingEnv`), so nothing it does is exported under the
+  operator's keys. A preset that needs none (a local collector) is unaffected. The agent is code the
+  server does not trust, and an `ah` it starts is under its control: whatever
+  that `ah` could read, the agent could read too. The work a nested `ah`
+  launches through the daemon is a session of its own, which the daemon launches
+  with that session's table and exports as usual.
+
+  Rejected: a relay that hands the credentials to a nested `ah` out of band
+  (a socket or an inherited descriptor, as the launch's secrets reach a
+  server-launched `ah`). Any such channel is open to the agent, which starts the
+  nested `ah` and can impersonate it, so it would give the agent the keys again
+  with one more step.
 
 ### Configuration Validation (fail-closed)
 
@@ -999,6 +1043,18 @@ inside a trace (`TelemetryEmitter::record_metric_in`; the recorder passes its
 current turn) leaves that trace's `trace_id` and `span_id` as the OTLP `Exemplar`
 of its series' point (the latest per series) when the preset asks for exemplars
 (`grafana`).
+
+A producer with many series of its own records them under a **named series
+budget** (`TelemetryEmitter::with_series_budget`, `ExportPipeline::set_series_budget`):
+its series count against that budget's limit only and never against
+`max_queue_size`, so neither the producer nor the process's other metrics can crowd
+out the other (a measurement past a budget is dropped and counted as `queue_full`,
+like one past the shared limit). A gauge series its producer no longer reports is
+**retired** (`TelemetryEmitter::retire_metric`): it is exported once more with its
+last value and removed once that export is accepted, and while it waits it counts
+against no limit (amended in VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr; the VCS
+activity metrics consumer is the one user,
+[VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Series").
 
 ### Preset Behavior Matrix
 

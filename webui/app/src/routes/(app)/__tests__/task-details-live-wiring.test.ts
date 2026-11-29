@@ -4,7 +4,7 @@
  *
  * Task details live-data wiring tests.
  *
- * The production task details route renders the connected ActivityTimeline
+ * The production task details route renders the connected ActivityFeed
  * component, which owns the activity SSE subscription. The route should only
  * subscribe to modified-file events for its files panel. Keeping this contract
  * explicit prevents duplicate timeline subscribers in live WebUI sessions.
@@ -121,9 +121,9 @@ describe('Task details live wiring', () => {
         `declares_sessionFilesError=${source.includes('const sessionFilesError = () => sessionFilesData.error')}`,
         `declares_diffError=${source.includes('const [diffError')}`,
         `uses_describeApiError=${source.includes('describeApiError(error')}`,
-        `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
+        `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles())')}`,
         `declares_fileInspectionLoading=${source.includes('const fileInspectionLoading = createMemo')}`,
-        `passes_fileInspectionLoading=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
+        `passes_fileInspectionLoading=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles())')}`,
         `passes_emptyMessage=${source.includes('emptyMessage={modifiedFilesEmptyState().message}')}`,
         `passes_emptyTone=${source.includes('emptyTone={modifiedFilesEmptyState().tone}')}`,
       ].join('\n'),
@@ -136,7 +136,7 @@ describe('Task details live wiring', () => {
     expect(source, `log: ${logPath}`).toContain('describeApiError(error');
     expect(source, `log: ${logPath}`).toContain('const fileInspectionLoading = createMemo');
     expect(source, `log: ${logPath}`).toContain(
-      'fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())',
+      'fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles())',
     );
     // The Files view's ChangedFilesPanel says why the list is empty (an error stays an error).
     expect(source, `log: ${logPath}`).toContain('modifiedFilesEmptyState().message');
@@ -153,14 +153,14 @@ describe('Task details live wiring', () => {
       [
         `route=${routePath}`,
         `has_selector=${source.includes('data-testid="task-details-session-selector"')}`,
-        `uses_bounded_width=${source.includes('h-5 max-w-56 truncate rounded border border-bdr')}`,
+        `uses_bounded_width=${source.includes('h-6 max-w-56 truncate text-xs')}`,
         `uses_growing_selector=${source.includes('flex-[1_1_14rem]')}`,
       ].join('\n'),
     );
 
     // The selector lives in the page status bar, away from the breadcrumb, at a bounded width.
     expect(source, `log: ${logPath}`).toContain('data-testid="task-details-session-selector"');
-    expect(source, `log: ${logPath}`).toContain('h-5 max-w-56 truncate rounded border border-bdr');
+    expect(source, `log: ${logPath}`).toContain('h-6 max-w-56 truncate text-xs');
     expect(source, `log: ${logPath}`).not.toContain('flex-[1_1_14rem]');
   });
 
@@ -214,30 +214,34 @@ describe('Task details live wiring', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const routePath = resolve(testDir, '../tasks/[id].tsx');
     // Storybook renders the production page View (WTA-AREQ5), not a layout of its own.
+    // The stories render through their shared `page()` helper, which mounts the View.
     const storiesPath = resolve(testDir, '../../../stories/pages/TaskDetails.stories.tsx');
-    const appShellPath = resolve(testDir, '../../../components/task-details/TaskDetailsShell.tsx');
+    const storyPagePath = resolve(testDir, '../../../stories/pages/task-details-page.tsx');
     // The shell is rendered by the page View (WTA-AREQ8), not by the route module.
     const route = readFileSync(
       resolve(dirname(routePath), '../../../pages/task-details/TaskDetailsPageView.tsx'),
       'utf8',
     );
     const stories = readFileSync(storiesPath, 'utf8');
-    const appShell = readFileSync(appShellPath, 'utf8');
+    const storyPage = readFileSync(storyPagePath, 'utf8');
     const logPath = writeTestLog(
       'task-details-shared-production-storybook-shell',
       [
         `route=${routePath}`,
         `stories=${storiesPath}`,
-        `app_shell=${appShellPath}`,
+        `story_page=${storyPagePath}`,
         `route_uses_shell=${route.includes('<TaskDetailsShell')}`,
-        `storybook_uses_page_view=${stories.includes('<TaskDetailsPageView')}`,
-        `app_shell_reexports_shared=${appShell.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
+        `stories_use_page_helper=${stories.includes("from './task-details-page'")}`,
+        `storybook_uses_page_view=${storyPage.includes('<TaskDetailsPageView')}`,
+        `view_imports_shared_shell=${route.includes('@agent-harbor/webui-shared/components/task-details/TaskDetailsShell')}`,
       ].join('\n'),
     );
 
     expect(route, `log: ${logPath}`).toContain('<TaskDetailsShell');
-    expect(stories, `log: ${logPath}`).toContain('<TaskDetailsPageView');
-    expect(appShell, `log: ${logPath}`).toContain(
+    expect(stories, `log: ${logPath}`).toContain("import { page } from './task-details-page'");
+    expect(storyPage, `log: ${logPath}`).toContain('<TaskDetailsPageView');
+    // The one shell, webui-shared's, imported directly (no app re-export).
+    expect(route, `log: ${logPath}`).toContain(
       '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell',
     );
   });

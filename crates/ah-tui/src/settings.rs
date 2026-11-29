@@ -167,6 +167,13 @@ pub enum KeyboardOperation {
 
     // Application Actions
     DraftNewTask,
+    /// New conversation in the session viewer
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ14; operator decision Q3
+    /// of 2026-11-21: "New conversation key in the TUI is `n` only"). Default
+    /// `n`: bare in the post-record viewer when no text field has focus, after
+    /// the leader in the live recorder. `Ctrl+N` stays the dashboard's
+    /// [`Self::DraftNewTask`].
+    NewConversation,
     ShowLaunchOptions,
     LaunchAndFocus,
     LaunchInSplitView,
@@ -269,8 +276,39 @@ pub enum KeyboardOperation {
 
     /// The leader's mnemonic follower for `keys:toggle-agent-activity-ui`
     /// (LRK-AREQ3, LRK-AREQ6): it runs that command, as the leader followed
-    /// by `F4` does. Resolved after the leader only; default `t`.
+    /// by `F4` does. Resolved after the leader only; default `Tab` (the
+    /// operator's assignment of 2026-11-17, which gave `t` to the workspace
+    /// terminal, LRK-AREQ2).
     SwitchToAhTui,
+
+    /// Open a terminal in the task's workspace, or focus the one already open
+    /// for the session (`specs/TUI-PRD.md` § Task Window and Workspace Tools,
+    /// TWT-AREQ2; `workspace-tools.terminal`). A mnemonic follower of the
+    /// live recorder's leader only (LRK-AREQ2): default `t`.
+    OpenWorkspaceTerminal,
+
+    /// Open the configured VCS changes viewer on the task's branch, or focus
+    /// it (TWT-AREQ2; `workspace-tools.changes`). A follower of the leader
+    /// only: default `g`.
+    OpenWorkspaceChanges,
+
+    /// Open the configured editor on the task's workspace, or focus it
+    /// (TWT-AREQ2; `workspace-tools.editor`). A follower of the leader only:
+    /// default `e`.
+    OpenWorkspaceEditor,
+
+    /// Open another terminal in the task's workspace even when one is open
+    /// (TWT-AREQ2, the command palette's "Open another terminal"). No default
+    /// key.
+    OpenNewWorkspaceTerminal,
+
+    /// Open another changes viewer (the palette's "Open another changes
+    /// viewer"). No default key.
+    OpenNewWorkspaceChanges,
+
+    /// Open another editor (the palette's "Open another editor"). No default
+    /// key.
+    OpenNewWorkspaceEditor,
 
     /// Show the next inbox item's session, in the server's inbox order
     /// (`specs/Agent-Activity-TUI-PRD.md` → "Inbox and Progress in the Status
@@ -401,6 +439,7 @@ impl KeyboardOperation {
             KeyboardOperation::NavigateLeft => "shortcut-navigate-left",
             KeyboardOperation::NavigateRight => "shortcut-navigate-right",
             KeyboardOperation::DraftNewTask => "shortcut-draft-new-task",
+            KeyboardOperation::NewConversation => "shortcut-new-conversation",
             KeyboardOperation::ShowLaunchOptions => "shortcut-show-launch-options",
             KeyboardOperation::LaunchAndFocus => "shortcut-launch-and-focus",
             KeyboardOperation::LaunchInSplitView => "shortcut-launch-in-split-view",
@@ -430,6 +469,12 @@ impl KeyboardOperation {
             KeyboardOperation::AhLeader => "shortcut-ah-leader",
             KeyboardOperation::OpenCommandPalette => "shortcut-open-command-palette",
             KeyboardOperation::SwitchToAhTui => "shortcut-switch-to-ah-tui",
+            KeyboardOperation::OpenWorkspaceTerminal => "shortcut-open-workspace-terminal",
+            KeyboardOperation::OpenWorkspaceChanges => "shortcut-open-workspace-changes",
+            KeyboardOperation::OpenWorkspaceEditor => "shortcut-open-workspace-editor",
+            KeyboardOperation::OpenNewWorkspaceTerminal => "shortcut-open-new-workspace-terminal",
+            KeyboardOperation::OpenNewWorkspaceChanges => "shortcut-open-new-workspace-changes",
+            KeyboardOperation::OpenNewWorkspaceEditor => "shortcut-open-new-workspace-editor",
             KeyboardOperation::InboxNext => "shortcut-inbox-next",
             KeyboardOperation::InboxPrev => "shortcut-inbox-prev",
             KeyboardOperation::ShowRecordedChanges => "shortcut-show-recorded-changes",
@@ -537,6 +582,7 @@ impl KeyboardOperation {
             KeyboardOperation::NavigateLeft => "Navigate left",
             KeyboardOperation::NavigateRight => "Navigate right",
             KeyboardOperation::DraftNewTask => "New task",
+            KeyboardOperation::NewConversation => "New conversation",
             KeyboardOperation::ShowLaunchOptions => "Launch options",
             KeyboardOperation::LaunchAndFocus => "Launch task and focus",
             KeyboardOperation::LaunchInSplitView => "Launch task in split view",
@@ -566,6 +612,18 @@ impl KeyboardOperation {
             KeyboardOperation::AhLeader => "Leader for Agent Harbor commands in the live recorder",
             KeyboardOperation::OpenCommandPalette => "Show all commands",
             KeyboardOperation::SwitchToAhTui => "Switch to the AH TUI",
+            KeyboardOperation::OpenWorkspaceTerminal => {
+                "Open (or focus) a terminal in the task's workspace"
+            }
+            KeyboardOperation::OpenWorkspaceChanges => {
+                "Open (or focus) the configured VCS changes viewer on the task's branch"
+            }
+            KeyboardOperation::OpenWorkspaceEditor => {
+                "Open (or focus) the configured editor on the task's workspace"
+            }
+            KeyboardOperation::OpenNewWorkspaceTerminal => "Open another terminal",
+            KeyboardOperation::OpenNewWorkspaceChanges => "Open another changes viewer",
+            KeyboardOperation::OpenNewWorkspaceEditor => "Open another editor",
             KeyboardOperation::InboxNext => "Next in inbox",
             KeyboardOperation::InboxPrev => "Previous in inbox",
             KeyboardOperation::ShowRecordedChanges => "Open the recorded-changes management modal",
@@ -1058,6 +1116,7 @@ pub struct KeymapConfig {
     pub navigate_right: Option<Vec<KeyMatcher>>,
     // Task Operations
     pub draft_new_task: Option<Vec<KeyMatcher>>,
+    pub new_conversation: Option<Vec<KeyMatcher>>,
     pub show_launch_options: Option<Vec<KeyMatcher>>,
     pub launch_and_focus: Option<Vec<KeyMatcher>>,
     pub launch_in_split_view: Option<Vec<KeyMatcher>>,
@@ -1098,6 +1157,13 @@ pub struct KeymapConfig {
     /// The leader's palette and switch followers (§6.0.5 LRK-AREQ3).
     pub open_command_palette: Option<Vec<KeyMatcher>>,
     pub switch_to_ah_tui: Option<Vec<KeyMatcher>>,
+    // The workspace tools' followers and open-new commands (TWT-AREQ2)
+    pub open_workspace_terminal: Option<Vec<KeyMatcher>>,
+    pub open_workspace_changes: Option<Vec<KeyMatcher>>,
+    pub open_workspace_editor: Option<Vec<KeyMatcher>>,
+    pub open_new_workspace_terminal: Option<Vec<KeyMatcher>>,
+    pub open_new_workspace_changes: Option<Vec<KeyMatcher>>,
+    pub open_new_workspace_editor: Option<Vec<KeyMatcher>>,
     // Inbox navigation (`keys:inbox-next` / `keys:inbox-prev`)
     pub inbox_next: Option<Vec<KeyMatcher>>,
     pub inbox_prev: Option<Vec<KeyMatcher>>,
@@ -1478,6 +1544,10 @@ impl KeymapConfig {
                 vec!["Ctrl+N".to_string(), "Cmd+N".to_string()],
             ),
             KeyboardOperationDefinition::new(
+                KeyboardOperation::NewConversation,
+                vec!["n".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
                 KeyboardOperation::ShowLaunchOptions,
                 vec!["Ctrl+Enter".to_string()],
             ),
@@ -1545,9 +1615,10 @@ impl KeymapConfig {
             ),
             // The live recorder leader's mnemonic followers
             // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ3): `c` the context
-            // breakdown, `$` the session cost, `h` the command palette and `t`
-            // the switch to the AH TUI. They are resolved after the leader
-            // only, so a bare `c` or `$` is still the agent's or the view's.
+            // breakdown, `$` the session cost, `h` the command palette and
+            // `Tab` the switch to the AH TUI. They are resolved after the
+            // leader only, so a bare `c` or `$` is still the agent's or the
+            // view's.
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ShowContextBreakdown,
                 vec!["c".to_string()],
@@ -1572,8 +1643,26 @@ impl KeymapConfig {
             ),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::SwitchToAhTui,
+                vec!["Tab".to_string()],
+            ),
+            // `t`, `g` and `e` the workspace tools (`specs/TUI-PRD.md` § Task
+            // Window and Workspace Tools, TWT-AREQ2); their open-new variants
+            // are reached from the command palette only.
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenWorkspaceTerminal,
                 vec!["t".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenWorkspaceChanges,
+                vec!["g".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::OpenWorkspaceEditor,
+                vec!["e".to_string()],
+            ),
+            KeyboardOperationDefinition::new(KeyboardOperation::OpenNewWorkspaceTerminal, vec![]),
+            KeyboardOperationDefinition::new(KeyboardOperation::OpenNewWorkspaceChanges, vec![]),
+            KeyboardOperationDefinition::new(KeyboardOperation::OpenNewWorkspaceEditor, vec![]),
             // The cost popup's checkbox has no default key (SVSB-AREQ6 names
             // none): the popup and the command palette reach it.
             KeyboardOperationDefinition::new(KeyboardOperation::ToggleRealCost, vec![]),
@@ -1740,6 +1829,7 @@ impl KeymapConfig {
             KeyboardOperation::DismissOverlay => &self.dismiss_overlay,
             KeyboardOperation::SelectWordUnderCursor => &self.select_word_under_cursor,
             KeyboardOperation::DraftNewTask => &self.draft_new_task,
+            KeyboardOperation::NewConversation => &self.new_conversation,
             KeyboardOperation::ShowLaunchOptions => &self.show_launch_options,
             KeyboardOperation::LaunchAndFocus => &self.launch_and_focus,
             KeyboardOperation::LaunchInSplitView => &self.launch_in_split_view,
@@ -1828,6 +1918,12 @@ impl KeymapConfig {
             KeyboardOperation::AhLeader => &self.ah_leader,
             KeyboardOperation::OpenCommandPalette => &self.open_command_palette,
             KeyboardOperation::SwitchToAhTui => &self.switch_to_ah_tui,
+            KeyboardOperation::OpenWorkspaceTerminal => &self.open_workspace_terminal,
+            KeyboardOperation::OpenWorkspaceChanges => &self.open_workspace_changes,
+            KeyboardOperation::OpenWorkspaceEditor => &self.open_workspace_editor,
+            KeyboardOperation::OpenNewWorkspaceTerminal => &self.open_new_workspace_terminal,
+            KeyboardOperation::OpenNewWorkspaceChanges => &self.open_new_workspace_changes,
+            KeyboardOperation::OpenNewWorkspaceEditor => &self.open_new_workspace_editor,
             KeyboardOperation::InboxNext => &self.inbox_next,
             KeyboardOperation::InboxPrev => &self.inbox_prev,
             KeyboardOperation::ShowRecordedChanges => &self.show_recorded_changes,
@@ -1898,6 +1994,7 @@ impl KeymapConfig {
                 self.select_word_under_cursor.clone().unwrap_or_default()
             }
             KeyboardOperation::DraftNewTask => self.draft_new_task.clone().unwrap_or_default(),
+            KeyboardOperation::NewConversation => self.new_conversation.clone().unwrap_or_default(),
             KeyboardOperation::ShowLaunchOptions => {
                 self.show_launch_options.clone().unwrap_or_default()
             }
@@ -2086,6 +2183,24 @@ impl KeymapConfig {
                 self.open_command_palette.clone().unwrap_or_default()
             }
             KeyboardOperation::SwitchToAhTui => self.switch_to_ah_tui.clone().unwrap_or_default(),
+            KeyboardOperation::OpenWorkspaceTerminal => {
+                self.open_workspace_terminal.clone().unwrap_or_default()
+            }
+            KeyboardOperation::OpenWorkspaceChanges => {
+                self.open_workspace_changes.clone().unwrap_or_default()
+            }
+            KeyboardOperation::OpenWorkspaceEditor => {
+                self.open_workspace_editor.clone().unwrap_or_default()
+            }
+            KeyboardOperation::OpenNewWorkspaceTerminal => {
+                self.open_new_workspace_terminal.clone().unwrap_or_default()
+            }
+            KeyboardOperation::OpenNewWorkspaceChanges => {
+                self.open_new_workspace_changes.clone().unwrap_or_default()
+            }
+            KeyboardOperation::OpenNewWorkspaceEditor => {
+                self.open_new_workspace_editor.clone().unwrap_or_default()
+            }
             KeyboardOperation::InboxNext => self.inbox_next.clone().unwrap_or_default(),
             KeyboardOperation::InboxPrev => self.inbox_prev.clone().unwrap_or_default(),
             KeyboardOperation::ShowRecordedChanges => {
@@ -2241,6 +2356,7 @@ impl Default for KeymapConfig {
             navigate_left: None,
             navigate_right: None,
             draft_new_task: None,
+            new_conversation: None,
             show_launch_options: None,
             launch_and_focus: None,
             launch_in_split_view: None,
@@ -2268,6 +2384,12 @@ impl Default for KeymapConfig {
             ah_leader: None,
             open_command_palette: None,
             switch_to_ah_tui: None,
+            open_workspace_terminal: None,
+            open_workspace_changes: None,
+            open_workspace_editor: None,
+            open_new_workspace_terminal: None,
+            open_new_workspace_changes: None,
+            open_new_workspace_editor: None,
             inbox_next: None,
             inbox_prev: None,
             show_recorded_changes: None,
@@ -2337,6 +2459,7 @@ impl Default for KeymapConfig {
                         config.select_word_under_cursor = Some(matchers)
                     }
                     KeyboardOperation::DraftNewTask => config.draft_new_task = Some(matchers),
+                    KeyboardOperation::NewConversation => config.new_conversation = Some(matchers),
                     KeyboardOperation::ShowLaunchOptions => {
                         config.show_launch_options = Some(matchers)
                     }
@@ -2525,6 +2648,24 @@ impl Default for KeymapConfig {
                         config.open_command_palette = Some(matchers)
                     }
                     KeyboardOperation::SwitchToAhTui => config.switch_to_ah_tui = Some(matchers),
+                    KeyboardOperation::OpenWorkspaceTerminal => {
+                        config.open_workspace_terminal = Some(matchers)
+                    }
+                    KeyboardOperation::OpenWorkspaceChanges => {
+                        config.open_workspace_changes = Some(matchers)
+                    }
+                    KeyboardOperation::OpenWorkspaceEditor => {
+                        config.open_workspace_editor = Some(matchers)
+                    }
+                    KeyboardOperation::OpenNewWorkspaceTerminal => {
+                        config.open_new_workspace_terminal = Some(matchers)
+                    }
+                    KeyboardOperation::OpenNewWorkspaceChanges => {
+                        config.open_new_workspace_changes = Some(matchers)
+                    }
+                    KeyboardOperation::OpenNewWorkspaceEditor => {
+                        config.open_new_workspace_editor = Some(matchers)
+                    }
                     KeyboardOperation::InboxNext => config.inbox_next = Some(matchers),
                     KeyboardOperation::InboxPrev => config.inbox_prev = Some(matchers),
                     KeyboardOperation::ShowRecordedChanges => {

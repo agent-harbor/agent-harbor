@@ -220,6 +220,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::DesktopRequestGrant(r) => r.request_id,
                 ControlResponse::GetFleetEnrollments(r) => r.request_id,
                 ControlResponse::QueueWrite(r) => r.request_id,
+                ControlResponse::SessionWrite(r) => r.request_id,
                 ControlResponse::MintBrowserSession(r) => r.request_id,
                 ControlResponse::Dashboard(r) => r.request_id,
                 // A dashboard push goes to a registration connection, which
@@ -947,6 +948,42 @@ pub async fn queue_write_on_stream(
     }
 }
 
+/// RA-M1b S2: send `payload_json` (an `ah-cli` `SessionWriteRequest`) to the
+/// daemon on an already-connected control stream and return its JSON reply.
+///
+/// `Err` is a daemon that could not perform the write at all: none wired in, a
+/// sandboxed caller (refused by the steering gate), or one that predates the
+/// request, which closes the connection. The caller treats every `Err` as "the
+/// daemon is unavailable" and writes the registry itself; it does not time the
+/// exchange out itself, so it must wrap this in its own deadline.
+pub async fn session_write_on_stream(
+    stream: &mut BoxedIpcStream,
+    payload_json: Vec<u8>,
+) -> std::result::Result<serde_json::Value, String> {
+    use ah_core::control_plane_wire::SessionWriteWireRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::SessionWrite(SessionWriteWireRequest {
+        request_id,
+        payload_json,
+    });
+    req.write_to(stream).await.map_err(|e| format!("write SessionWrite: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read SessionWrite response: {e}"))?;
+    match resp {
+        ControlResponse::SessionWrite(r) if r.request_id == request_id => {
+            serde_json::from_slice::<std::result::Result<serde_json::Value, String>>(&r.result_json)
+                .unwrap_or_else(|e| Err(format!("decode SessionWrite result: {e}")))
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to SessionWrite: {other:?}")),
+    }
+}
+
 /// What looking for the running local daemon found
 /// ([`connect_running_daemon`]).
 pub enum RunningDaemon {
@@ -1526,6 +1563,90 @@ impl std::fmt::Debug for SessionIngestCapability {
     }
 }
 
+/// Why a capability was not minted ([`request_session_capability_typed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MintFailure {
+    /// The daemon was not reached or did not answer as one that speaks the
+    /// request (the connection broke, an older daemon closed on it, a reply of
+    /// the wrong shape): the caller may do without it, as it would with no daemon.
+    Unavailable(String),
+    /// The daemon answered and refused (its own error, or `ok: false`): the caller
+    /// must not read that as "no daemon" and write the file itself.
+    Refused(String),
+}
+
+impl std::fmt::Display for MintFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(message) | Self::Refused(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Account Limits Dashboard AL2c: ask a running daemon, on an
+/// already-connected control stream, for the limit-ingest capability of
+/// `session_id`'s capture wrapper, naming the accounts (`<agent>:<name>`)
+/// whose limit observations it may post. The daemon answers only a peer it
+/// attests as unsandboxed; a refusal (or a daemon that predates the request,
+/// which answers it as undecodable) comes back as `Err` with the reason.
+///
+/// With `bind_to_connection` the token lives only while `stream` stays open:
+/// the caller keeps the stream for as long as the wrapper records, and the
+/// daemon revokes the token when it closes. Without it the token expires a
+/// day after minting (for a launcher that `exec`s into its sandbox).
+///
+/// The failure says whether the daemon answered and refused ([`MintFailure::Refused`])
+/// or was not reached ([`MintFailure::Unavailable`]).
+pub async fn request_session_capability_typed(
+    stream: &mut BoxedIpcStream,
+    session_id: &str,
+    limit_accounts: &[String],
+    bind_to_connection: bool,
+) -> std::result::Result<SessionIngestCapability, MintFailure> {
+    use ah_core::control_plane_wire::MintSessionCapabilityRequest;
+    let request_id: u64 = 1;
+    let req = ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        limit_accounts: limit_accounts.iter().map(|account| account.as_bytes().to_vec()).collect(),
+        bind_to_connection,
+    });
+    req.write_to(stream)
+        .await
+        .map_err(|e| MintFailure::Unavailable(format!("write MintSessionCapability: {e}")))?;
+    let resp = ControlResponse::read_from(stream).await.map_err(|e| {
+        MintFailure::Unavailable(format!("read MintSessionCapability response: {e}"))
+    })?;
+    match resp {
+        ControlResponse::MintSessionCapability(r) if r.request_id == request_id => {
+            if !r.ok {
+                return Err(MintFailure::Refused(
+                    String::from_utf8_lossy(&r.error).into_owned(),
+                ));
+            }
+            let token = String::from_utf8(r.token).map_err(|_| {
+                MintFailure::Unavailable(
+                    "the daemon returned a token that is not UTF-8".to_string(),
+                )
+            })?;
+            let session_url = String::from_utf8(r.session_url).map_err(|_| {
+                MintFailure::Unavailable(
+                    "the daemon returned a session URL that is not UTF-8".to_string(),
+                )
+            })?;
+            Ok(SessionIngestCapability { token, session_url })
+        }
+        ControlResponse::Error(e) => Err(MintFailure::Refused(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        ))),
+        other => Err(MintFailure::Unavailable(format!(
+            "unexpected reply to MintSessionCapability: {other:?}"
+        ))),
+    }
+}
+
 /// Account Limits Dashboard AL2c: ask a running daemon, on an
 /// already-connected control stream, for the limit-ingest capability of
 /// `session_id`'s capture wrapper, naming the accounts (`<agent>:<name>`)
@@ -1543,40 +1664,9 @@ pub async fn request_session_capability_on_stream(
     limit_accounts: &[String],
     bind_to_connection: bool,
 ) -> std::result::Result<SessionIngestCapability, String> {
-    use ah_core::control_plane_wire::MintSessionCapabilityRequest;
-    let request_id: u64 = 1;
-    let req = ControlRequest::MintSessionCapability(MintSessionCapabilityRequest {
-        request_id,
-        session_id: session_id.as_bytes().to_vec(),
-        limit_accounts: limit_accounts.iter().map(|account| account.as_bytes().to_vec()).collect(),
-        bind_to_connection,
-    });
-    req.write_to(stream)
+    request_session_capability_typed(stream, session_id, limit_accounts, bind_to_connection)
         .await
-        .map_err(|e| format!("write MintSessionCapability: {e}"))?;
-    let resp = ControlResponse::read_from(stream)
-        .await
-        .map_err(|e| format!("read MintSessionCapability response: {e}"))?;
-    match resp {
-        ControlResponse::MintSessionCapability(r) if r.request_id == request_id => {
-            if !r.ok {
-                return Err(String::from_utf8_lossy(&r.error).into_owned());
-            }
-            let token = String::from_utf8(r.token)
-                .map_err(|_| "the daemon returned a token that is not UTF-8".to_string())?;
-            let session_url = String::from_utf8(r.session_url)
-                .map_err(|_| "the daemon returned a session URL that is not UTF-8".to_string())?;
-            Ok(SessionIngestCapability { token, session_url })
-        }
-        ControlResponse::Error(e) => Err(format!(
-            "daemon error (kind={}): {}",
-            e.kind,
-            String::from_utf8_lossy(&e.message)
-        )),
-        other => Err(format!(
-            "unexpected reply to MintSessionCapability: {other:?}"
-        )),
-    }
+        .map_err(|failure| failure.to_string())
 }
 
 /// A direct launch's browser session, as [`request_browser_session_on_stream`]

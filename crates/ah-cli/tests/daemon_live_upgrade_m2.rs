@@ -247,8 +247,55 @@ fn spawn_daemon(env: &Env, program: &Path) -> Result<Owned> {
     spawn_daemon_with(env, env.command(program))
 }
 
-/// [`spawn_daemon`] from a prepared `cmd` (the program and environment).
-fn spawn_daemon_with(env: &Env, mut cmd: Command) -> Result<Owned> {
+/// [`spawn_daemon`] from a prepared `cmd` (the program and environment), on
+/// the test's own socket paths (see [`spawn_daemon_on`]).
+fn spawn_daemon_with(env: &Env, cmd: Command) -> Result<Owned> {
+    spawn_daemon_on(env, cmd, &Sockets::of(env))
+}
+
+/// The socket paths a daemon of the test binds, and the name its stdout and
+/// stderr logs take under the test root.
+struct Sockets {
+    dir: PathBuf,
+    control: PathBuf,
+    task_manager: PathBuf,
+    log_prefix: &'static str,
+}
+
+impl Sockets {
+    /// The test's own paths, which every daemon but a displacing one binds.
+    fn of(env: &Env) -> Self {
+        Self {
+            dir: env.root.join("run"),
+            control: env.control_sock.clone(),
+            task_manager: env.task_manager_sock.clone(),
+            log_prefix: "daemon",
+        }
+    }
+
+    /// Paths of its own under `run-<name>/`, for a second daemon on the
+    /// test's PID file, with its logs as `<name>.stdout.log`.
+    fn own(env: &Env, name: &'static str) -> Result<Self> {
+        let dir = env.root.join(format!("run-{name}"));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            control: dir.join("ctl.sock"),
+            task_manager: dir.join("tm.sock"),
+            dir,
+            log_prefix: name,
+        })
+    }
+}
+
+/// [`spawn_daemon_with`] on the given `sockets`, which decide
+/// `AH_SOCKET_DIR`, `XDG_RUNTIME_DIR`, `AH_DAEMON_CONTROL_SOCK` and
+/// `AH_TASK_MANAGER_SOCKET` whatever `cmd` already sets them to.
+fn spawn_daemon_on(env: &Env, mut cmd: Command, sockets: &Sockets) -> Result<Owned> {
+    let log = |stream: &str| env.root.join(format!("{}.{stream}.log", sockets.log_prefix));
+    cmd.env("AH_SOCKET_DIR", &sockets.dir)
+        .env("XDG_RUNTIME_DIR", &sockets.dir)
+        .env("AH_DAEMON_CONTROL_SOCK", &sockets.control)
+        .env("AH_TASK_MANAGER_SOCKET", &sockets.task_manager);
     cmd.args([
         "server",
         "start",
@@ -262,13 +309,13 @@ fn spawn_daemon_with(env: &Env, mut cmd: Command) -> Result<Owned> {
     ])
     .arg(&env.pid_file)
     .arg("--control-sock")
-    .arg(&env.control_sock)
+    .arg(&sockets.control)
     .arg("--task-manager-sock")
-    .arg(&env.task_manager_sock)
+    .arg(&sockets.task_manager)
     .arg("--recordings-dir")
     .arg(env.root.join("recordings"))
-    .stdout(std::fs::File::create(env.root.join("daemon.stdout.log"))?)
-    .stderr(std::fs::File::create(env.root.join("daemon.stderr.log"))?);
+    .stdout(std::fs::File::create(log("stdout"))?)
+    .stderr(std::fs::File::create(log("stderr"))?);
     Ok(Owned(cmd.spawn().context("spawning ah server start")?))
 }
 
@@ -702,6 +749,9 @@ fn activating_the_version_the_daemon_runs_keeps_the_daemon() -> Result<()> {
 /// The activation of another installed version under the same running daemon
 /// still hands over: the check keeps only a daemon that already runs what the
 /// activation would start.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn activating_another_version_still_hands_over() -> Result<()> {
     let env = Env::new()?;
@@ -747,6 +797,7 @@ fn a_daemon_without_the_activation_environment_is_handed_over() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Run `ah server activate-installed-version` of `root` with `launcher`, and
 /// return the PID file after it.
 fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
@@ -833,14 +884,26 @@ fn a_daemon_whose_exit_handler_hangs_still_exits() -> Result<()> {
 }
 
 /// Daemon A runs; its PID file and instance-lock file are removed and daemon
-/// B starts on the same coordinates, taking a lock of its own on the new lock
-/// file and the same socket paths. That is how primaries ended up running for
-/// hours beside their successor on nixos-ci-bare-001
+/// B starts on the same PID file, taking a lock of its own on the new lock
+/// file. That is how primaries ended up running for hours beside their
+/// successor on nixos-ci-bare-001
 /// (issue `2026-11-04-replaced-primary-daemons-keep-running-for-hours`).
-/// Returns A, B's PID-file record, and B.
-fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, DaemonPidFile, Owned)> {
-    // Longer than B's start, so B has taken the coordinates over (and bound
-    // the sockets) before A first looks: A's exit must then leave them alone.
+///
+/// B binds sockets of its own. Those primaries also shared their socket
+/// paths, but they were the user's own daemons, which still reclaim their
+/// default paths; a daemon with a state root of its own, as every daemon of
+/// this test is, refuses to take over a socket another process serves
+/// (Auto-Daemonization.md § Sockets and ports; issue
+/// `2026-11-18-the-displaced-daemon-tests-fail-because-the-second-daemon-now-refuses-to-take-over-a-served-socket`).
+/// A notices the displacement by its PID file and lock alone
+/// (Live-Upgrades.md § Daemon replacement, "A displaced daemon leaves").
+/// Returns A, B's PID-file record, B, and B's sockets.
+fn displace_a_daemon(
+    env: &Env,
+    a_env: &[(&str, &str)],
+) -> Result<(Owned, DaemonPidFile, Owned, Sockets)> {
+    // Longer than B's start, so B has taken the PID file over before A first
+    // looks: A's exit must then leave it alone.
     let mut cmd = env.command(&env.ah_bin);
     cmd.env("AH_DAEMON_DISPLACEMENT_CHECK_SECS", "8");
     for (key, value) in a_env {
@@ -850,7 +913,8 @@ fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, Daemon
     let a_record = wait_for_pid_file(env, Duration::from_secs(60))?;
     std::fs::remove_file(ah_server::pidfile::instance_lock_path(&env.pid_file))?;
     std::fs::remove_file(&env.pid_file)?;
-    let b = spawn_daemon(env, &env.ah_bin)?;
+    let b_sockets = Sockets::own(env, "successor")?;
+    let b = spawn_daemon_on(env, env.command(&env.ah_bin), &b_sockets)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let b_record = loop {
         if let Ok(Some(record)) = read_pid_file_opt(&env.pid_file) {
@@ -866,7 +930,7 @@ fn displace_a_daemon(env: &Env, a_env: &[(&str, &str)]) -> Result<(Owned, Daemon
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    Ok((a, b_record, b))
+    Ok((a, b_record, b, b_sockets))
 }
 
 /// Waits up to `timeout` for the test's own child `daemon` to exit.
@@ -882,11 +946,18 @@ fn exited_within(daemon: &mut Owned, timeout: Duration) -> bool {
 }
 
 /// A displaced daemon with no children leaves within seconds, and leaves its
-/// successor's PID file and sockets alone.
+/// successor's PID file alone, and a socket file at one of its own paths that
+/// is no longer the inode it bound (Live-Upgrades.md § Daemon replacement, "A
+/// displaced daemon leaves": its shutdown releases "the socket files only
+/// while they are the inodes it bound").
 #[test]
 fn a_displaced_daemon_without_children_exits() -> Result<()> {
     let env = Env::new()?;
-    let (mut a, b_record, _b) = displace_a_daemon(&env, &[])?;
+    let (mut a, b_record, _b, b_sockets) = displace_a_daemon(&env, &[])?;
+    // Rebind A's control-socket path before A first looks (8 s), as a
+    // successor that took the path over would.
+    std::fs::remove_file(&env.control_sock)?;
+    let rebound = std::os::unix::net::UnixListener::bind(&env.control_sock)?;
     assert!(
         exited_within(&mut a, Duration::from_secs(30)),
         "the displaced daemon is still running; {}",
@@ -905,10 +976,16 @@ fn a_displaced_daemon_without_children_exits() -> Result<()> {
         env.hint()
     );
     assert!(
-        std::os::unix::net::UnixStream::connect(&env.control_sock).is_ok(),
+        std::os::unix::net::UnixStream::connect(&b_sockets.control).is_ok(),
         "the successor's control socket is gone; {}",
         env.hint()
     );
+    assert!(
+        std::os::unix::net::UnixStream::connect(&env.control_sock).is_ok(),
+        "the displaced daemon unlinked a socket file it no longer owned; {}",
+        env.hint()
+    );
+    drop(rebound);
     env.passed();
     Ok(())
 }
@@ -919,7 +996,7 @@ fn a_displaced_daemon_without_children_exits() -> Result<()> {
 #[test]
 fn a_displaced_daemon_waits_for_its_children() -> Result<()> {
     let env = Env::new()?;
-    let (mut a, b_record, _b) = displace_a_daemon(&env, &[("AH_DAEMON_TEST_CHILD_SECS", "40")])?;
+    let (mut a, b_record, _b, _) = displace_a_daemon(&env, &[("AH_DAEMON_TEST_CHILD_SECS", "40")])?;
     assert!(
         !exited_within(&mut a, Duration::from_secs(4)),
         "the displaced daemon left while its child was still running; {}",
@@ -989,6 +1066,341 @@ fn a_daemon_whose_pid_file_names_another_live_process_leaves() -> Result<()> {
         read_pid_file_opt(&env.pid_file)?.map(|pf| pf.pid),
         Some(other.0.id()),
         "the leaving daemon removed a PID file it no longer owned; {}",
+        env.hint()
+    );
+    env.passed();
+    Ok(())
+}
+
+/// Whether a daemon accepts connections on the task-manager socket at `path`
+/// now (`ah_core::task_manager_wire::task_manager_socket_answers`).
+#[cfg(not(target_os = "macos"))]
+fn task_manager_socket_answers(path: &Path) -> bool {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(ah_core::task_manager_wire::task_manager_socket_answers(
+            path,
+            Duration::from_secs(10),
+        ))
+}
+
+/// `specs/Auto-Daemonization.md` AD-AREQ10 on the Linux overlapping hand-over:
+/// the successor is handed the predecessor's `task_manager_sock`, which for a
+/// daemon that predates `$AH_HOME/run/` is `$AH_HOME/task-manager.sock`. A
+/// successor that knows `run/` serves that path (older recorders compute it
+/// and live sessions' recorders reconnect to it) and binds `run/` too, names
+/// both in its PID file, and both answer.
+///
+/// The predecessor stands for a daemon that predates `run/`: started with
+/// `AH_SOCKET_DIR` (which keeps a daemon to the one path it is given) and
+/// `--task-manager-sock $AH_HOME/task-manager.sock`, it serves that path
+/// alone and names it in `task_manager_sock`, as such a build does. The
+/// activation, whose coordinator spawns the successor, runs without
+/// `AH_SOCKET_DIR`, as an `AH_HOME` install does.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_successor_handed_the_transition_path_serves_it_and_binds_run() -> Result<()> {
+    let env = Env::new()?;
+    let ah_home = env.root.join("ah-home");
+    let legacy = ah_home.join("task-manager.sock");
+    let run = ah_home.join("run").join("task-manager").join("task-manager.sock");
+    let running = env.wrapper_in(&env.current_root())?;
+    let _daemon = spawn_daemon_on(
+        &env,
+        env.command(&running),
+        &Sockets {
+            dir: env.root.join("run"),
+            control: env.control_sock.clone(),
+            task_manager: legacy.clone(),
+            log_prefix: "daemon",
+        },
+    )?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    assert_eq!(
+        (
+            before.task_manager_sock.as_deref(),
+            before.task_manager_run_sock.as_deref()
+        ),
+        (Some(legacy.as_path()), None),
+        "precondition: the predecessor serves the transition path alone; {}",
+        env.hint()
+    );
+    assert!(
+        !run.exists(),
+        "precondition: no run/ socket; {}",
+        env.hint()
+    );
+
+    let other_root = env.root.join("other-root");
+    let other = env.wrapper_in(&other_root)?;
+    let mut activation = env.command(&other);
+    activation
+        .env_remove("AH_SOCKET_DIR")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "external-immutable",
+        ])
+        .arg("--installed-version-dir")
+        .arg(&other_root)
+        .args(["--runtime-channel", "test", "--activation-store"])
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file);
+    let output = activation.reliable_output().context("running activate-installed-version")?;
+    std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
+    let after = read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert!(
+        output.status.success(),
+        "activation failed: {}; {}",
+        String::from_utf8_lossy(&output.stderr),
+        env.hint()
+    );
+    assert_ne!(after.pid, before.pid, "handed over; {}", env.hint());
+    assert_eq!(
+        after.task_manager_sock.as_deref(),
+        Some(legacy.as_path()),
+        "the transition path stays in task_manager_sock; {}",
+        env.hint()
+    );
+    assert_eq!(
+        after.task_manager_run_sock.as_deref(),
+        Some(run.as_path()),
+        "and run/ is added; {}",
+        env.hint()
+    );
+    assert_eq!(
+        (
+            task_manager_socket_answers(&legacy),
+            task_manager_socket_answers(&run)
+        ),
+        (true, true),
+        "the successor answers on both; {}",
+        env.hint()
+    );
+    {
+        // The predecessor never created the leaf: the successor did, owner-only.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(run.parent().expect("leaf"))?.permissions().mode();
+        assert_eq!(
+            mode & 0o7777,
+            0o700,
+            "the successor created the leaf 0700; {}",
+            env.hint()
+        );
+    }
+    env.passed();
+    Ok(())
+}
+
+/// Activate another installed version for the daemon of `env`, with the
+/// activation's environment as an `AH_HOME` install has it (no
+/// `AH_SOCKET_DIR`, no `AH_TASK_MANAGER_SOCKET`), and return the PID file
+/// after it.
+#[cfg(not(target_os = "macos"))]
+fn activate_as_ah_home_install(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
+    let mut activation = env.command(launcher);
+    activation
+        .env_remove("AH_SOCKET_DIR")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .args([
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "external-immutable",
+        ])
+        .arg("--installed-version-dir")
+        .arg(root)
+        .args(["--runtime-channel", "test", "--activation-store"])
+        .arg(&env.activation_store)
+        .arg("--pid-file")
+        .arg(&env.pid_file);
+    let output = activation.reliable_output().context("running activate-installed-version")?;
+    std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
+    if !output.status.success() {
+        bail!(
+            "activation failed: {}; {}",
+            String::from_utf8_lossy(&output.stderr),
+            env.hint()
+        );
+    }
+    read_pid_file_opt(&env.pid_file)?.context("no PID file after the activation")
+}
+
+/// AD-AREQ10 and `specs/Daemon-Hot-Upgrades.md` Phase 6: a leaving daemon
+/// removes only its own socket inode, never `$AH_HOME/run/task-manager/`.
+/// An `AH_HOME` daemon that serves both task-manager sockets is handed over
+/// (Linux overlapping hand-over): the leaf survives the predecessor's exit,
+/// still owner-only, and holds the successor's socket, a new inode that
+/// answers. When the successor then stops, the leaf still survives and only
+/// its socket is gone.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_leaving_daemon_removes_its_socket_but_never_the_run_directory() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let env = Env::new()?;
+    let ah_home = env.root.join("ah-home");
+    let leaf = ah_home.join("run").join("task-manager");
+    let run = leaf.join("task-manager.sock");
+    let running = env.wrapper_in(&env.current_root())?;
+    let log = |stream: &str| env.root.join(format!("daemon.{stream}.log"));
+    let mut cmd = env.command(&running);
+    cmd.env_remove("AH_SOCKET_DIR")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .args([
+            "server",
+            "start",
+            "--no-access-point-loop",
+            "--daemon-child",
+            "--idle-timeout",
+            "600",
+            "--rest-port",
+            "0",
+            "--pid-file",
+        ])
+        .arg(&env.pid_file)
+        .arg("--control-sock")
+        .arg(&env.control_sock)
+        .arg("--recordings-dir")
+        .arg(env.root.join("recordings"))
+        .stdout(std::fs::File::create(log("stdout"))?)
+        .stderr(std::fs::File::create(log("stderr"))?);
+    let mut daemon = Owned(cmd.spawn().context("spawning ah server start")?);
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    assert_eq!(
+        before.task_manager_run_sock.as_deref(),
+        Some(run.as_path()),
+        "precondition: the predecessor serves run/task-manager/; {}",
+        env.hint()
+    );
+    let before_inode = std::fs::metadata(&run)?.ino();
+
+    let other_root = env.root.join("other-root");
+    let other = env.wrapper_in(&other_root)?;
+    let after = activate_as_ah_home_install(&env, &other, &other_root)?;
+    let successor = DaemonPid(after.pid);
+    assert_ne!(after.pid, before.pid, "handed over; {}", env.hint());
+    // The predecessor is this test's child: it has left once it can be
+    // reaped (until then `kill -0` still finds its zombie).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let exited = loop {
+        match daemon.0.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => break false,
+        }
+    };
+    assert!(exited, "the predecessor has left; {}", env.hint());
+    let mode = std::fs::metadata(&leaf)?.permissions().mode() & 0o7777;
+    let after_inode = std::fs::metadata(&run)?.ino();
+    assert_eq!(
+        mode,
+        0o700,
+        "the leaf survives the predecessor, owner-only; {}",
+        env.hint()
+    );
+    assert_ne!(
+        after_inode,
+        before_inode,
+        "the successor's own socket; {}",
+        env.hint()
+    );
+    assert!(
+        task_manager_socket_answers(&run),
+        "and it answers; {}",
+        env.hint()
+    );
+
+    stop_gracefully(successor.0);
+    assert!(
+        !pid_running(successor.0),
+        "the successor stopped; {}",
+        env.hint()
+    );
+    assert!(
+        leaf.is_dir(),
+        "the leaf survives the successor's exit too; {}",
+        env.hint()
+    );
+    assert!(!run.exists(), "only its socket is gone; {}", env.hint());
+    drop(successor);
+    env.passed();
+    Ok(())
+}
+
+/// AD-AREQ10, AQ7 (b) and the manager's ruling of 2026-11-25, in an
+/// overlapping hand-over: a successor handed the transition path by a
+/// predecessor that predates `run/`, which finds `run/task-manager/` left
+/// `0755`, binds nothing there and does not tighten it, but still takes
+/// over: it serves the transition path alone, publishes no
+/// `task_manager_run_sock`, and names the directory and why in the PID
+/// file's `task_manager_run_sock_problem`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_successor_that_finds_a_loose_run_directory_serves_the_transition_path_and_reports()
+-> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new()?;
+    let ah_home = env.root.join("ah-home");
+    let legacy = ah_home.join("task-manager.sock");
+    let leaf = ah_home.join("run").join("task-manager");
+    let running = env.wrapper_in(&env.current_root())?;
+    let _daemon = spawn_daemon_on(
+        &env,
+        env.command(&running),
+        &Sockets {
+            dir: env.root.join("run"),
+            control: env.control_sock.clone(),
+            task_manager: legacy.clone(),
+            log_prefix: "daemon",
+        },
+    )?;
+    let before = wait_for_pid_file(&env, Duration::from_secs(60))?;
+    std::fs::create_dir_all(&leaf)?;
+    std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755))?;
+
+    let other_root = env.root.join("other-root");
+    let other = env.wrapper_in(&other_root)?;
+    let after = activate_as_ah_home_install(&env, &other, &other_root)?;
+    let _cleanup = (after.pid != before.pid).then(|| DaemonPid(after.pid));
+    assert_ne!(
+        after.pid,
+        before.pid,
+        "the refusal does not fail the hand-over; {}",
+        env.hint()
+    );
+    assert_eq!(
+        after.task_manager_sock.as_deref(),
+        Some(legacy.as_path()),
+        "{}",
+        env.hint()
+    );
+    assert_eq!(
+        after.task_manager_run_sock,
+        None,
+        "no run/ socket; {}",
+        env.hint()
+    );
+    let problem = after.task_manager_run_sock_problem.clone().unwrap_or_default();
+    assert!(
+        problem.contains(&leaf.display().to_string()) && problem.contains("755"),
+        "the PID file names the directory and why: {problem:?}; {}",
+        env.hint()
+    );
+    assert!(
+        task_manager_socket_answers(&legacy),
+        "the transition path answers; {}",
+        env.hint()
+    );
+    assert_eq!(
+        std::fs::metadata(&leaf)?.permissions().mode() & 0o7777,
+        0o755,
+        "refused, not tightened; {}",
         env.hint()
     );
     env.passed();

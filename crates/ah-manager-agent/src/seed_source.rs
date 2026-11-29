@@ -70,6 +70,9 @@ pub enum SeedSourceError {
         /// The error.
         source: std::io::Error,
     },
+    /// The seed's scope could not classify the journal's entries.
+    #[error(transparent)]
+    Scope(#[from] crate::seed::SeedScopeError),
 }
 
 /// Reads the Manager context of the workspace root repository at `root`,
@@ -156,7 +159,7 @@ pub fn read_seed_source(
 }
 
 /// The file name of the standing state in the journal directory.
-const STANDING_STATE: &str = "standing-state.org";
+pub const STANDING_STATE: &str = "standing-state.org";
 
 /// The standing state (`<manager-journal-dir>/standing-state.org`) as the
 /// working tree holds it, `None` when there is none. It is rewritten in

@@ -29,6 +29,11 @@ WORKSPACE_LOCK = ROOT / "Cargo.lock"
 FLAKE_LOCK = ROOT / "flake.lock"
 JUSTFILE = ROOT / "Justfile"
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
+# oq's own Cargo.lock at the revision Cargo.lock pins for `org-query`, checked
+# in so the Nix build needs no import-from-derivation (operator decision OQ1,
+# 2026-11-23). cargoSetupHook refuses the build when it differs from the
+# Cargo.lock of the fetched source, so a pin move cannot leave it behind.
+OQ_LOCK = ROOT / "nix/oq-Cargo.lock"
 
 CRATE_NAME = "dockerfile-parser"
 CRATE_VERSION = "0.9.0"
@@ -48,7 +53,7 @@ EXPECTED_GIT_HASHES = {
     "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
     "sqlx-core-0.8.0": "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=",
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
-    "vt100-0.16.2": "sha256-jRwcm3tnPq0lE+s3tpwDtm9cyf1flvxF+xgYLUtxO14=",
+    "vt100-0.16.2": "sha256-o4DcrnAk8XYQgdqB+Z5r8YvQax+EnFtwV36tzqwQ5sY=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
     # c56b25da90 (2026-10-24) vendored a patched `openssl-src` so the package
     # builds again. Reviewed into this inventory rather than exempted from it:
@@ -63,13 +68,10 @@ EXPECTED_GIT_HASHES = {
     "tokio-1.52.3": "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=",
     # `org-query`, the Org query library `ah` links (the oq repository),
     # pinned in Cargo.toml by exact revision (`?rev=e6c2c577...#e6c2c577...`)
-    # and refused by nix/packages.nix in any other form.
+    # and refused by nix/packages.nix in any other form. The `oq` and
+    # `oq-musl` packages fetch that same revision with this hash as their
+    # source (`oqSource`, operator decision OQ1 of 2026-11-23).
     "org-query-0.1.0": "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=",
-    # `org-query-cli`, the oq CLI package, at the same revision: only
-    # crates/ah-bundled-oq depends on it, so that the `oq` and `oq-musl`
-    # packages build its binary from this lock (operator decision
-    # 2026-11-19). Same repository and revision, so the same source hash.
-    "org-query-cli-0.1.0": "sha256-L45E6qTCkkpa9xYeIinO32PYW9oawb5cGUA5RWRorC8=",
 }
 SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (
@@ -118,6 +120,7 @@ class SourceFiles:
     rust_platform: str
     justfile: str
     workflow: str
+    oq_lock: str
 
 
 def require(condition: bool, message: str) -> None:
@@ -137,6 +140,7 @@ def repository_sources() -> SourceFiles:
         rust_platform=read(RUST_PLATFORM),
         justfile=read(JUSTFILE),
         workflow=read(CI_WORKFLOW),
+        oq_lock=read(OQ_LOCK),
     )
 
 
@@ -202,14 +206,33 @@ def validate_source_contract(sources: SourceFiles) -> None:
     # Cargo.lock through `cargoHash`, outside this policy, until the operator
     # decided on 2026-11-19 to bring them under it with no exemption: each now
     # builds `--package org-query-cli --bin oq` from the workspace source and
-    # `cargoLock = workspaceCargoLock;`, which crates/ah-bundled-oq makes
+    # `cargoLock = workspaceCargoLock;`, which crates/ah-bundled-oq made
     # possible by keeping the CLI package in Cargo.lock. That brings the
     # inventory to 27.
-    require(len(native_build.findall(packages)) == 18, "native builder count changed")
+    #
+    # The operator revisited that on 2026-11-23 (OQ1 (a)): the workspace
+    # source changes on every commit, so every commit rebuilt `oq` in every
+    # dev shell (issues/2026-11-21-the-release-macos-job-rebuilds-...). Both
+    # builders now take oq's own repository at the revision Cargo.lock pins
+    # for `org-query` (`src = oqSource;`) and oq's own lock through the SAME
+    # lock policy and platform (`cargoLock = oqCargoLock;`, an import of
+    # nix/workspace-cargo-lock.nix on nix/oq-Cargo.lock), so their crates.io
+    # archives still come from the static CDN and the inventory stays at 27.
+    # `cargoHash`, which vendored that lock around the policy before
+    # 2026-11-19, stays refused.
+    #
+    # The 19th native builder is `agentharborfs-fuse-host-binary`, added by
+    # b9cb75d28a7 (2026-11-21) to ship the FUSE host beside the daemon; that
+    # commit did not update this inventory, so the contract failed on
+    # `agents` from then on. Reviewed here on the usual terms: it takes
+    # `workspaceRustPlatform.buildRustPackage` and `cargoLock =
+    # workspaceCargoLock;` and bypasses neither, so it is admitted rather
+    # than exempted, which brings the inventory to 28.
+    require(len(native_build.findall(packages)) == 19, "native builder count changed")
     require(len(static_build.findall(packages)) == 9, "static builder count changed")
     require(
-        len(build_starts) == 27,
-        "nix/packages.nix must retain exactly 27 workspace Rust packages",
+        len(build_starts) == 28,
+        "nix/packages.nix must retain exactly 28 workspace Rust packages",
     )
     require(
         "pkgs.rustPlatform.buildRustPackage" not in packages
@@ -226,22 +249,71 @@ def validate_source_contract(sources: SourceFiles) -> None:
         "a Rust package vendors its own Cargo.lock through cargoHash",
     )
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 27
-        and packages.count("cargoLock =") == 27,
-        "all 27 Rust packages must use only the shared Cargo.lock policy",
+        packages.count("cargoLock = workspaceCargoLock;") == 26
+        and packages.count("cargoLock = oqCargoLock;") == 2
+        and packages.count("cargoLock =") == 28,
+        "all 28 Rust packages must use only the shared Cargo.lock policy",
     )
+    oq_builders = 0
     for index, start in enumerate(build_starts):
         end = (
             build_starts[index + 1] if index + 1 < len(build_starts) else len(packages)
         )
+        block = packages[start:end]
         require(
-            packages[start:end].count("cargoLock = workspaceCargoLock;") == 1,
+            block.count("cargoLock = workspaceCargoLock;")
+            + block.count("cargoLock = oqCargoLock;")
+            == 1,
             f"workspace Rust package {index + 1} must use the lock policy once",
         )
+        is_oq = re.match(
+            r'[^\n]*\{\n\s*pname = "oq(?:-musl)?";\n', block
+        ) is not None
+        uses_oq_lock = "cargoLock = oqCargoLock;" in block
+        require(
+            is_oq == uses_oq_lock,
+            f"workspace Rust package {index + 1}: only oq and oq-musl may use oq's own lock",
+        )
+        if is_oq:
+            oq_builders += 1
+            require(
+                "src = oqSource;" in block,
+                "oq must build from its pinned upstream revision (oqSource)",
+            )
+    require(oq_builders == 2, "oq and oq-musl must both be workspace Rust packages")
 
     require(
-        packages.count("workspaceCargoLock = import ./workspace-cargo-lock.nix {") == 1,
-        "packages must import the workspace lock policy exactly once",
+        packages.count("workspaceCargoLock = import ./workspace-cargo-lock.nix {") == 1
+        and packages.count("oqCargoLock = import ./workspace-cargo-lock.nix {") == 1
+        and packages.count("= import ./workspace-cargo-lock.nix {") == 2,
+        "packages must import the workspace lock policy exactly once per lock",
+    )
+    require(
+        packages.count("lockFile = ./oq-Cargo.lock;") == 1,
+        "oq's lock policy must read the checked-in nix/oq-Cargo.lock",
+    )
+    # The source the oq builders compile is the fixed-output fetch of the
+    # `org-query` pin, with the hash that `gitDeps` checks against Cargo.lock.
+    require(
+        packages.count('inherit (gitDeps."org-query-${oqLockEntry.version}") hash;') == 1
+        and packages.count('rev = lockGitRevs."org-query-${oqLockEntry.version}";') == 1,
+        "oqSource must fetch the org-query revision Cargo.lock pins, with its gitDeps hash",
+    )
+    # oq's lock goes through importCargoLock with no outputHashes, so it may
+    # hold only checksummed crates.io packages besides oq's own members.
+    oq_locked = tomllib.loads(sources.oq_lock).get("package")
+    require(isinstance(oq_locked, list) and oq_locked, "nix/oq-Cargo.lock has no packages")
+    for package in oq_locked:
+        source = package.get("source")
+        if source is None:
+            continue
+        require(
+            source == f"registry+{REGISTRY_INDEX}" and "checksum" in package,
+            f"nix/oq-Cargo.lock: {package.get('name')} is not a checksummed crates.io package",
+        )
+    require(
+        any(package.get("name") == "org-query-cli" and "source" not in package for package in oq_locked),
+        "nix/oq-Cargo.lock must be oq's own workspace lock (org-query-cli as a member)",
     )
     # `releaseCodegenUnits` (ab21c834d42, 2026-11-16) lowers the release
     # profile's codegen-units on aarch64 Linux only. It changes how crates are
@@ -410,14 +482,35 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
     oq_own_lock = replace_once(
         sources.packages,
         '        pname = "oq";\n'
-        "        inherit (oqLockEntries.cli) version;\n"
-        "        src = rustWorkspaceSourceWithoutWebui;\n"
-        "        cargoLock = workspaceCargoLock;\n",
+        "        inherit (oqLockEntry) version;\n"
+        "        src = oqSource;\n"
+        "        cargoLock = oqCargoLock;\n",
         '        pname = "oq";\n'
-        "        inherit (oqLockEntries.cli) version;\n"
+        "        inherit (oqLockEntry) version;\n"
         "        src = oqSource;\n"
         '        cargoHash = "sha256-JsXkoTBZZtbwLUQp/gBBprz7mG9NCO01dndXLn5XfQw=";\n',
         "oq own-lock vendoring",
+    )
+    # The form `oq` had from 2026-11-19 to OQ1 (2026-11-23): the workspace
+    # source, which every commit changes, under the workspace lock.
+    oq_workspace_source = replace_once(
+        sources.packages,
+        '        pname = "oq";\n'
+        "        inherit (oqLockEntry) version;\n"
+        "        src = oqSource;\n"
+        "        cargoLock = oqCargoLock;\n",
+        '        pname = "oq";\n'
+        "        inherit (oqLockEntry) version;\n"
+        "        src = rustWorkspaceSourceWithoutWebui;\n"
+        "        cargoLock = oqCargoLock;\n",
+        "oq workspace source",
+    )
+    # oq's lock taking a git dependency, which importCargoLock would fetch
+    # with no reviewed hash.
+    registry_source = f'source = "registry+{REGISTRY_INDEX}"'
+    require(registry_source in sources.oq_lock, "oq lock git source mutation fixture is missing")
+    oq_lock_git = sources.oq_lock.replace(
+        registry_source, 'source = "git+https://example.invalid/fork?rev=0#0"', 1
     )
     static_fetchurl_bypass = replace_once(
         sources.packages,
@@ -508,6 +601,14 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
         (
             SourceFiles(**{**sources.__dict__, "packages": oq_own_lock}),
             "a Rust package vendors its own Cargo.lock through cargoHash",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "packages": oq_workspace_source}),
+            "oq must build from its pinned upstream revision (oqSource)",
+        ),
+        (
+            SourceFiles(**{**sources.__dict__, "oq_lock": oq_lock_git}),
+            "is not a checksummed crates.io package",
         ),
         (
             SourceFiles(**{**sources.__dict__, "packages": static_fetchurl_bypass}),
@@ -1647,7 +1748,7 @@ def main() -> None:
         build_exact_fod(crate_drv, crate_inputs)
         build_offline_package(package_drv, package_output, cargo_deps)
     print(
-        "validated 27 Cargo consumers, "
+        "validated 28 Cargo consumers, "
         f"{source_mutants + semantic_mutants + schema_mutants} hostile mutants, "
         f"{dependency_count} dependency crates, 2 platform importers, "
         "1 exact FOD, and 1 offline package"

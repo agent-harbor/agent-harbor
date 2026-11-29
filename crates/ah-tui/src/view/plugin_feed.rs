@@ -50,6 +50,19 @@ const TUI_FRAMES_PATH: &str = "/api/v1/plugin/tui-frames";
 const EVENTS_PATH: &str = "/api/v1/plugin/events";
 /// The resize POST path (the panel-resize round-trip back to the host).
 const RESIZE_PATH: &str = "/api/v1/plugin/resize";
+
+/// Where a session viewer tells the host it shows a status row widget, with
+/// the session and the view (protocol 1.4, `specs/Plugin-Framework.md`
+/// § Per-viewer slot content).
+const OPEN_PATH: &str = "/api/v1/plugin/open";
+
+/// Where a session viewer tells the host it stopped showing a widget.
+const CLOSE_PATH: &str = "/api/v1/plugin/close";
+
+/// Where a session viewer sends a contributed widget's `intent` action
+/// (protocol 1.5, `specs/Intents.md` § A status row widget's `intent`
+/// action); the reply is the layer's `intent/result`.
+const INTENT_PATH: &str = "/api/v1/plugin/intent";
 /// Scope/time-range/theme the live panel container is created with (matches the
 /// Analytics screen's global scope).
 const FEED_SCOPE: Scope = Scope::Global;
@@ -70,6 +83,13 @@ enum FeedMsg {
     /// The plugin host's state: up with its plugins' declared widgets, or
     /// down.
     HostState(HostStatePayload),
+    /// The intents layer's answer to a widget's `intent` action this viewer
+    /// sent ([`StatusWidgetFeed::post_intent`]).
+    IntentResult {
+        contribution_id: String,
+        ok: bool,
+        code: Option<String>,
+    },
     /// The frame stream (re)connected: the server answered the SSE request
     /// with `200`. Sent before the connection's first event.
     Connected,
@@ -114,9 +134,14 @@ impl PluginSurfaceFeed {
             let mut delay = RECONNECT_MIN_DELAY;
             loop {
                 let mut connected = false;
-                if let Err(err) =
-                    stream_tui_frames_once(addr, stream_tenant.as_deref(), &tx, &mut connected)
-                        .await
+                if let Err(err) = stream_tui_frames_once(
+                    addr,
+                    TUI_FRAMES_PATH,
+                    stream_tenant.as_deref(),
+                    &tx,
+                    &mut connected,
+                )
+                .await
                 {
                     tracing::debug!(target: "plugin_feed", "tui-frames stream failed: {err}");
                 } else {
@@ -182,7 +207,7 @@ impl PluginSurfaceFeed {
                 }
                 // The session viewer's status row widgets are not the
                 // dashboard's ([`StatusWidgetFeed`]).
-                FeedMsg::SlotUpsert(_) | FeedMsg::HostState(_) => {}
+                FeedMsg::SlotUpsert(_) | FeedMsg::HostState(_) | FeedMsg::IntentResult { .. } => {}
             }
         }
         changed
@@ -284,15 +309,25 @@ fn tenant_header_line(tenant: Option<&str>) -> String {
 }
 
 /// Open the SSE connection and demux `panel/tui/frame` + `slot/frame` events into
-/// `tx` until the stream ends (one connection; the session viewer's
-/// [`StatusWidgetFeed`] uses it as is).
+/// `tx` until the stream ends: one connection to the stream's plain path. The
+/// dashboard reconnects through [`stream_tui_frames_once`] and the session
+/// viewer's [`StatusWidgetFeed`] names its viewer in the path, so only the
+/// request-shape tests below use this.
+#[cfg(test)]
 async fn stream_tui_frames(
     addr: SocketAddr,
     tenant: Option<String>,
     tx: chan::Sender<FeedMsg>,
 ) -> std::io::Result<()> {
     let mut connected = false;
-    stream_tui_frames_once(addr, tenant.as_deref(), &tx, &mut connected).await
+    stream_tui_frames_once(
+        addr,
+        TUI_FRAMES_PATH,
+        tenant.as_deref(),
+        &tx,
+        &mut connected,
+    )
+    .await
 }
 
 /// One SSE connection: send the request, and once the server answers `200`
@@ -300,6 +335,7 @@ async fn stream_tui_frames(
 /// `tx` until the stream ends. A non-`200` answer ends it without either.
 async fn stream_tui_frames_once(
     addr: SocketAddr,
+    path: &str,
     tenant: Option<&str>,
     tx: &chan::Sender<FeedMsg>,
     connected: &mut bool,
@@ -307,7 +343,7 @@ async fn stream_tui_frames_once(
     let mut stream = TcpStream::connect(addr).await?;
     let tenant_line = tenant_header_line(tenant);
     let req = format!(
-        "GET {TUI_FRAMES_PATH} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{tenant_line}\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{tenant_line}\r\n"
     );
     stream.write_all(req.as_bytes()).await?;
 
@@ -419,6 +455,14 @@ pub enum StatusFeedEvent {
         contribution_id: String,
         ansi: String,
     },
+    /// The intents layer's answer to a widget's `intent` action: whether it
+    /// ran, and the code of its refusal (`not-granted`, `invalid`,
+    /// `unavailable`, `refused`) when it did not.
+    IntentResult {
+        contribution_id: String,
+        ok: bool,
+        code: Option<String>,
+    },
 }
 
 /// The session viewer's live feed of the status row widgets Extensions
@@ -428,30 +472,138 @@ pub enum StatusFeedEvent {
 /// (a widget's action may open its plugin's panel as a popup). Like the
 /// dashboard's feed it exists only behind `experimental.plugins` with a host
 /// address configured.
+///
+/// Each feed is one viewer (protocol 1.4, `specs/Plugin-Framework.md`
+/// § Per-viewer slot content): it draws a random viewer id when it connects,
+/// names it on the stream (`?viewer=<id>`), so the server sends it the
+/// content plugins address to it and no other viewer's, and tells the host
+/// which widgets it shows with which session and view ([`Self::post_open`],
+/// [`Self::post_close`]).
 pub struct StatusWidgetFeed {
     rx: chan::Receiver<FeedMsg>,
+    /// The stream's own sender, for the answers of the intents this viewer
+    /// sends, so they arrive in [`Self::drain`] with the rest.
+    tx: chan::Sender<FeedMsg>,
     addr: SocketAddr,
     tenant: Option<String>,
+    viewer: String,
     _task: tokio::task::JoinHandle<()>,
 }
 
+/// A new viewer id: `v-` and 128 random bits in hex (the protocol allows
+/// `A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`, at most 64 characters).
+fn new_viewer_id() -> String {
+    format!("v-{}", uuid::Uuid::new_v4().simple())
+}
+
 impl StatusWidgetFeed {
-    /// Subscribe to the stream on `addr` for `tenant` (omitted when `None`).
-    /// Must be called within a tokio runtime.
+    /// Subscribe to the stream on `addr` for `tenant` (omitted when `None`)
+    /// as a new viewer. Must be called within a tokio runtime.
     pub fn connect(addr: SocketAddr, tenant: Option<String>) -> Self {
         let (tx, rx) = chan::unbounded::<FeedMsg>();
         let stream_tenant = tenant.clone();
+        let viewer = new_viewer_id();
+        let path = format!("{TUI_FRAMES_PATH}?viewer={viewer}");
+        let results = tx.clone();
         let task = tokio::spawn(async move {
-            if let Err(err) = stream_tui_frames(addr, stream_tenant, tx).await {
+            let mut connected = false;
+            if let Err(err) =
+                stream_tui_frames_once(addr, &path, stream_tenant.as_deref(), &tx, &mut connected)
+                    .await
+            {
                 tracing::debug!(target: "plugin_feed", "status widget stream ended: {err}");
             }
         });
         Self {
             rx,
+            tx: results,
             addr,
             tenant,
+            viewer,
             _task: task,
         }
+    }
+
+    /// Send a contributed widget's `intent` action: `url`, with the plugin of
+    /// `contribution_id` (`<plugin-id>:<slot-id>`) as the origin and this
+    /// viewer named, so a grant scoped to the viewed session can be checked
+    /// (protocol 1.5). The layer's answer arrives in [`Self::drain`] as
+    /// [`StatusFeedEvent::IntentResult`]; no answer (the server unreachable, or
+    /// a server of an older minor) is `unavailable`.
+    pub fn post_intent(&self, contribution_id: &str, url: &str) {
+        let body = serde_json::json!({
+            "contributionId": contribution_id,
+            "viewer": self.viewer,
+            "url": url,
+        })
+        .to_string();
+        let addr = self.addr;
+        let tenant = self.tenant.clone();
+        let tx = self.tx.clone();
+        let contribution_id = contribution_id.to_string();
+        tokio::spawn(async move {
+            let reply = http_post_reading(addr, INTENT_PATH, &body, tenant.as_deref())
+                .await
+                .ok()
+                .flatten()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            let ok = reply.as_ref().and_then(|v| v["ok"].as_bool()).unwrap_or(false);
+            let code = if ok {
+                None
+            } else {
+                Some(
+                    reply
+                        .as_ref()
+                        .and_then(|v| v["error"]["code"].as_str())
+                        .unwrap_or("unavailable")
+                        .to_string(),
+                )
+            };
+            let _ = tx.send(FeedMsg::IntentResult {
+                contribution_id,
+                ok,
+                code,
+            });
+        });
+    }
+
+    /// This viewer's id, as it names itself to the server.
+    pub fn viewer(&self) -> &str {
+        &self.viewer
+    }
+
+    /// Tell the host this viewer shows the status row widget whose slot is
+    /// `contribution_id` (`<plugin-id>:<slot-id>`), viewing `session` in
+    /// `view`, on a row of `width` columns (`contribution/open`, protocol
+    /// 1.4). Fire-and-forget.
+    pub fn post_open(&self, contribution_id: &str, session: &str, view: &str, width: u16) {
+        let body = serde_json::json!({
+            "contributionId": contribution_id,
+            "viewer": self.viewer,
+            "session": session,
+            "view": view,
+            "boxW": width.max(1),
+        });
+        self.post(OPEN_PATH, body.to_string());
+    }
+
+    /// Tell the host this viewer stopped showing the widget
+    /// (`contribution/close`, protocol 1.4). Fire-and-forget.
+    pub fn post_close(&self, contribution_id: &str) {
+        let body = serde_json::json!({
+            "contributionId": contribution_id,
+            "viewer": self.viewer,
+        });
+        self.post(CLOSE_PATH, body.to_string());
+    }
+
+    /// POST `body` to `path` on a spawned task, outside the render loop.
+    fn post(&self, path: &'static str, body: String) {
+        let addr = self.addr;
+        let tenant = self.tenant.clone();
+        tokio::spawn(async move {
+            let _ = http_post(addr, path, &body, tenant.as_deref()).await;
+        });
     }
 
     /// The feed the environment configures, as the dashboard's
@@ -471,10 +623,17 @@ impl StatusWidgetFeed {
         Some(Self::connect(addr, tenant))
     }
 
-    /// Every message that arrived since the last call, in order.
+    /// Every message that arrived since the last call, in order. Content
+    /// addressed to another viewer is dropped: the server sends this viewer
+    /// none, and the viewer does not draw it if one arrives anyway.
     pub fn drain(&self) -> Vec<StatusFeedEvent> {
         let mut events = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
+            if let FeedMsg::SlotUpsert(params) = &msg {
+                if params.viewer.as_deref().is_some_and(|v| v != self.viewer) {
+                    continue;
+                }
+            }
             events.push(match msg {
                 FeedMsg::TuiFrame {
                     contribution_id,
@@ -485,6 +644,15 @@ impl StatusWidgetFeed {
                 },
                 FeedMsg::SlotUpsert(params) => StatusFeedEvent::SlotUpsert(Box::new(params)),
                 FeedMsg::HostState(state) => StatusFeedEvent::HostState(state),
+                FeedMsg::IntentResult {
+                    contribution_id,
+                    ok,
+                    code,
+                } => StatusFeedEvent::IntentResult {
+                    contribution_id,
+                    ok,
+                    code,
+                },
                 FeedMsg::Slot(_) | FeedMsg::Connected => continue,
             });
         }
@@ -501,16 +669,45 @@ impl StatusWidgetFeed {
             "boxW": width,
             "boxH": height,
         });
-        let addr = self.addr;
-        let tenant = self.tenant.clone();
-        tokio::spawn(async move {
-            let _ = http_post(addr, RESIZE_PATH, &body.to_string(), tenant.as_deref()).await;
-        });
+        self.post(RESIZE_PATH, body.to_string());
     }
 }
 
 /// Minimal best-effort HTTP/1.1 POST with a JSON body; the response is drained and
 /// discarded. Used for the key/resize round-trips back to the host.
+/// [`http_post`], keeping the response: its body when the status is `2xx`
+/// (`Ok(None)` for any other status). The reply is small and the connection
+/// is closed after it, so it is read to its end.
+async fn http_post_reading(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    tenant: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let tenant_line = tenant_header_line(tenant);
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{tenant_line}Content-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+        len = body.len(),
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let mut reply = Vec::new();
+    // A bounded read: an intent's result is a few hundred bytes.
+    let mut limited = stream.take(64 * 1024);
+    limited.read_to_end(&mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let Some((head, body)) = reply.split_once("\r\n\r\n") else {
+        return Ok(None);
+    };
+    let success = head
+        .lines()
+        .next()
+        .and_then(|status| status.split_whitespace().nth(1))
+        .is_some_and(|code| code.starts_with('2'));
+    Ok(success.then(|| body.to_string()))
+}
+
 async fn http_post(
     addr: SocketAddr,
     path: &str,

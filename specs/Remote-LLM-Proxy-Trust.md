@@ -1054,7 +1054,7 @@ the Keychain on Linux; **nothing in it has run on a Mac yet** (see
 **The report.** On a fleet Mac, after a pin bump installed `ah` at a new
 `/nix/store` path (`…-agent-harbor-cli-0.6.16/bin/.ah-wrapped`), `ah health`
 reported "the key's Keychain access list is not this installation's" for
-the device CA, and every `ai --ah-lite -p hi <agent>` failed until the
+the device CA, and every host-home `ah <agent> -- -p hi` failed until the
 operator approved access at the Mac's screen: `claude`, `grok` and
 `opencode` ran until the caller's 300-second timeout, `codex` and `agy`
 exited `1`. Every Mac would break this way at every upgrade.
@@ -1344,7 +1344,7 @@ the current build:
 7. Repeat step 1: the `partition_id` entry must now name the new `ah`'s
    cdhash (`codesign -dvvv "$(readlink -f "$(command -v ah)")"`, the
    `CDHash=` line).
-8. For the open question: run `ai --ah-lite -p hi claude` with
+8. For the open question: run a host-home `ah claude -- -p hi` with
    `AH_LOG_LEVEL=debug` right after a pin bump, before any approval, and
    keep its output, the daemon's log and whether a Keychain dialog appeared
    on the screen.
@@ -1525,8 +1525,8 @@ prints the plan without changing anything.
 
 **How a fleet Mac runs the signed `ah`.** By path, since the store output
 itself stays ad-hoc-signed: the fleet configuration puts
-`~/.local/share/agent-harbor/signed-cli/current/bin` first on `PATH` (what
-`ai --ah-lite` resolves `ah` from) and, under nix-darwin, sets
+`~/.local/share/agent-harbor/signed-cli/current/bin` first on `PATH` (where
+the fleet's launches resolve `ah` from) and, under nix-darwin, sets
 `services.agent-harbor.launchAgentAh` to `…/current/bin/ah` so the daemon
 is the signed build too, and runs `just sign-macos-cli` with the new output
 after each pin bump. That configuration lives in the operator's dotfiles,
@@ -1551,8 +1551,12 @@ Rejected alternatives:
   dispatched workflow signs and notarizes the pinned revision's app and
   standalone `ah` with the team identity, and the pin records each zip's
   hash
-  ([Packaging.md PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-r2-statusapproved)).
-  The per-pin signing run is accepted as the cost. Running
+  ([Packaging.md PKG-AREQ9](Packaging.md#pkg-areq9-a-dispatched-workflow-in-this-repository-signs-a-pinned-revisions-app-and-standalone-ah-and-publishes-them-to-the-fleet-store-statusapproved)).
+  The per-pin signing run is accepted as the cost. The zips are not fetched
+  by a fixed-output derivation: the deploy's activation step downloads them
+  from the fleet store, where they expire after seven days, and a re-sign
+  recovers an expired one (Packaging.md PKG-AREQ8 item 10, approved
+  2026-11-23). Running
   `just sign-macos-cli` on each Mac remains only for hosts that do not
   install a fleet pin.
 - _The bundled `ah` of the notarized app._ It is Developer ID-signed, but

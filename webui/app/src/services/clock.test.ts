@@ -5,7 +5,13 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { Effect } from 'effect';
-import { Clock, LiveClock, TestClock, advanceTime, resetTestTime } from './clock';
+import {
+  Clock,
+  LiveClock,
+  TestClock,
+  advanceTime,
+  resetTestTime,
+} from '@agent-harbor/webui-shared/services/clock';
 
 describe('Clock Service', () => {
   describe('test_clock_live_returns_real_time', () => {

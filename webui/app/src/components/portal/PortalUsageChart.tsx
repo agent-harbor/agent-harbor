@@ -13,24 +13,16 @@
 
 import { createSignal, Show, onMount } from 'solid-js';
 import type { PortalUsageStats, PortalQuotas } from '~/services/portal/types';
-import { portalApiClient, PortalApiError } from '~/services/portal/api';
+import { PortalApiError } from '~/services/portal/api';
+import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { usePortalApi } from '~/services/portal/context';
 
 export interface PortalUsageChartProps {
   /** Initial usage data (for SSR) */
   initialUsageData?: PortalUsageStats;
   /** Initial quotas data (for SSR) */
   initialQuotasData?: PortalQuotas;
-}
-
-/**
- * Format bytes to human-readable string.
- */
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**
@@ -52,8 +44,8 @@ function calculatePercentage(used: number, limit: number | undefined): number {
  * Get color class based on percentage.
  */
 function getProgressColor(percentage: number): string {
-  if (percentage >= 90) return 'bg-red-500';
-  if (percentage >= 70) return 'bg-yellow-500';
+  if (percentage >= 90) return 'bg-status-error';
+  if (percentage >= 70) return 'bg-status-waiting';
   return 'bg-brand';
 }
 
@@ -78,7 +70,7 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       <div class="h-3 w-full overflow-hidden rounded-full bg-surface-hover">
         <Show when={!isUnlimited()}>
           <div
-            class={`h-full rounded-full transition-all duration-300 ${colorClass()}`}
+            class={`h-full rounded-full transition-all duration-slow ${colorClass()}`}
             style={{ width: `${percentage()}%` }}
           />
         </Show>
@@ -89,7 +81,9 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       <Show when={!isUnlimited()}>
         <div class="text-xs text-muted">
           {percentage().toFixed(1)}% used
-          {percentage() >= 90 && <span class="ml-2 font-medium text-red-400">Near limit!</span>}
+          {percentage() >= 90 && (
+            <span class="ml-2 font-medium text-status-error-text">Near limit!</span>
+          )}
         </div>
       </Show>
     </div>
@@ -117,13 +111,13 @@ function StatCard(props: {
 
   const iconColors: Record<string, string> = {
     requests: 'bg-brand/20 text-brand',
-    storage: 'bg-purple-900/30 text-purple-400',
-    sessions: 'bg-green-900/30 text-green-400',
-    executors: 'bg-orange-900/30 text-orange-400',
+    storage: 'bg-status-queued-bg text-status-queued-text',
+    sessions: 'bg-status-success-bg text-status-success-text',
+    executors: 'bg-status-warning-bg text-status-warning-text',
   };
 
   return (
-    <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
+    <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6 transition-all duration-base`}>
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}
@@ -150,6 +144,7 @@ function StatCard(props: {
 }
 
 export function PortalUsageChart(props: PortalUsageChartProps) {
+  const api = usePortalApi();
   const [usage, setUsage] = createSignal<PortalUsageStats | null>(props.initialUsageData ?? null);
   const [quotas, setQuotas] = createSignal<PortalQuotas | null>(props.initialQuotasData ?? null);
   const [loading, setLoading] = createSignal(!props.initialUsageData);
@@ -163,10 +158,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
     setError(null);
 
     try {
-      const [usageData, quotasData] = await Promise.all([
-        portalApiClient.getUsageStats(),
-        portalApiClient.getQuotas(),
-      ]);
+      const [usageData, quotasData] = await Promise.all([api.getUsageStats(), api.getQuotas()]);
 
       setUsage(usageData);
       setQuotas(quotasData);
@@ -258,7 +250,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
       {/* Error Message */}
       <Show when={error()}>
         <div
-          class="rounded-lg border border-red-500/30 bg-red-900/20 p-4 text-sm text-red-400"
+          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
           {error()}
@@ -306,7 +298,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Quota Progress Bars */}
-            <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6">
+            <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
               <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
               <div class="space-y-6">
                 <ProgressBar
@@ -333,7 +325,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Historical Chart Placeholder */}
-            <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6">
+            <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
               <h3 class="mb-4 text-sm font-medium text-heading">Usage Trend (Last 7 Days)</h3>
               <div class="flex h-48 items-center justify-center rounded-lg bg-surface-hover">
                 <div class="text-center text-muted">
@@ -359,7 +351,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             </div>
 
             {/* Raw Data Table */}
-            <div class="rounded-xl border border-bdr-subtle bg-surface-overlay p-6">
+            <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
               <h3 class="mb-4 text-sm font-medium text-heading">Raw Statistics</h3>
               <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div class="rounded-lg bg-surface-hover p-4">

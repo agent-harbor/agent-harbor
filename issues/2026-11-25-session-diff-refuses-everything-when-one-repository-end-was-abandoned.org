@@ -1,0 +1,46 @@
+#+TITLE: A session's diff refuses to answer at all when one repository's end was abandoned at the end bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ 054021356b (origin/agents)
+  :area: crates/ah-rest-server/src/session_git.rs (Inspection::diff), crates/ah-rest-api-contract (SessionDiffResponse)
+  :END:
+
+* Observed
+
+  At the session's end, a repository whose capture had not finished when the
+  end bound ran out is recorded with an "abandoned" capture error, and the
+  others are recorded (specs/CLI/session.md "Bounded exit"). The terminal
+  diff (=Inspection::diff= with =terminal=true=) returns
+  =IncompleteInspection::CaptureFailed= for the first repository that has any
+  capture error. So one abandoned repository out of 286 makes the whole
+  session's diff unavailable, even though the other 285 ends are recorded
+  and pinned. The test
+  =session_git_end_capture_stops_at_the_end_bound_and_records_what_it_captured=
+  asserts this refusal.
+
+  Found while working on EXIT2, the pin 25 trial follow-up. The manager asked
+  that the end degrade per repository instead of losing the whole diff.
+  EXIT2 makes the end capture fast enough that abandonment is rare. It also
+  keeps the recorded end when attribution runs out. The diff still refuses.
+
+* Expected
+
+  The operator's EXIT2 request (2026-11-24): "degrade per repo (record the
+  rest, mark the slow one) instead of losing the whole diff". Today's spec
+  sides with the refusal ("reports the abandoned repositories as not
+  captured, as it does for any capture failure"; "never a partial diff").
+
+* Next step
+
+  Needs a contract decision.
+
+  - =SessionDiffResponse= (and the files/file responses, and the relayed
+    =SessionDiffPayload=) would gain an additive list of the repositories
+    left out, with the reason for each.
+  - =ah session diff= and the WebUI would show that list, so a partial diff
+    never reads as complete.
+  - Then amend "Bounded exit" and the security wording in "ah session
+    files/file/diff".

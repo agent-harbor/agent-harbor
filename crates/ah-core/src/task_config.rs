@@ -8,7 +8,15 @@ use serde::{Deserialize, Serialize};
 /// Task/execution configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskConfig {
-    /// Enable OS notifications on task completion
+    /// Enable OS notifications on task completion.
+    ///
+    /// `TaskConfig` is flattened into the root configuration, so this is the
+    /// root `notifications` key, which the `[notifications]` table (the agent
+    /// notification channel's settings, `specs/Configuration.md`
+    /// § "`[notifications]` Section") also names. A table there is that
+    /// section, not this toggle, and reads as unset here, so a configuration
+    /// that sets the section still loads.
+    #[serde(default, deserialize_with = "toggle_unless_table")]
     pub notifications: Option<bool>,
     /// Use VCS comment strings in editor
     #[serde(rename = "task-editor.use-vcs-comment-string")]
@@ -41,4 +49,57 @@ pub struct TaskConfig {
     /// - <path>: Use a specific Node.js executable
     #[serde(rename = "nodejs-interpreter")]
     pub nodejs_interpreter: Option<String>,
+}
+
+/// [`TaskConfig::notifications`]: a boolean, or `None` when the key is absent,
+/// null or holds the `[notifications]` table. Any other value is an error, as
+/// it was before the table shared the key.
+fn toggle_unless_table<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null | serde_json::Value::Object(_) => Ok(None),
+        serde_json::Value::Bool(enabled) => Ok(Some(enabled)),
+        other => Err(D::Error::custom(format!(
+            "invalid type: {}, expected a boolean",
+            match other {
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Number(_) => "number",
+                _ => "array",
+            }
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn notifications(value: serde_json::Value) -> Result<Option<bool>, serde_json::Error> {
+        serde_json::from_value::<TaskConfig>(json!({ "notifications": value }))
+            .map(|config| config.notifications)
+    }
+
+    /// The toggle reads as before; the `[notifications]` table that shares its
+    /// key reads as unset instead of failing the whole configuration.
+    #[test]
+    fn the_notifications_toggle_ignores_the_notifications_table() {
+        assert_eq!(notifications(json!(true)).expect("bool"), Some(true));
+        assert_eq!(notifications(json!(false)).expect("bool"), Some(false));
+        assert_eq!(notifications(json!(null)).expect("null"), None);
+        assert_eq!(
+            serde_json::from_value::<TaskConfig>(json!({})).expect("absent").notifications,
+            None
+        );
+        assert_eq!(
+            notifications(json!({"slow-threshold": "1h", "monitor-rearm-max": 3}))
+                .expect("the [notifications] table"),
+            None
+        );
+        let error = notifications(json!(3)).expect_err("a number is not a toggle");
+        assert!(error.to_string().contains("expected a boolean"), "{error}");
+    }
 }

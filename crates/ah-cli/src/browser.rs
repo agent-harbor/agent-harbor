@@ -2475,7 +2475,9 @@ impl BrowserScriptExecution {
             events: Vec::new(),
             error: Some(BrowserScriptError {
                 code: "INTERNAL".to_string(),
-                message: error.to_string(),
+                // The whole chain: the context alone ("finding Electron
+                // automation host") would hide what is missing (BPP-M2p).
+                message: format!("{error:#}"),
                 refusal: None,
             }),
         }
@@ -3853,6 +3855,8 @@ pub(crate) fn write_new_profile_layout(profile_name: &str, profile_dir: &Path) -
             metadata_path.display()
         )
     })?;
+    // A profile created after a site pack was enabled gets its rules.
+    crate::browser_site_pack::apply_enabled_pack_rules(profile_dir)?;
 
     Ok(())
 }
@@ -4279,6 +4283,9 @@ fn terminate_process(pid: u32) {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
         let mut system = System::new();
         let target = Pid::from_u32(pid);
+        // Off Linux sysinfo reads only the pid asked for, so this check keeps it
+        // (`ah_proc_contain::identity` falls back to the same call; RA-M6).
+        #[allow(clippy::disallowed_methods)]
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[target]),
             true,
@@ -4467,8 +4474,8 @@ fn bare_electron_missing_app_error(binary_path: &Path, app_entry: &Path) -> anyh
     let relative_hint = Path::new("electron-app").join("dist-electron").join("index.js");
     anyhow!(
         "Resolved bare Electron binary at {}, but no built Agent Harbor Electron app entry was \
-         found at {}. Browser automation needs either an installed Agent Harbor GUI application \
-         or a development checkout with {}. Run the Electron app build before using browser \
+         found at {}. Browser automation needs either the Agent Harbor app of the installed \
+         agent-harbor package or a development checkout with {}. Run the Electron app build before using browser \
          automation from a checkout.",
         binary_path.display(),
         app_entry.display(),

@@ -113,18 +113,18 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
         reclaimable_reportable: true,
     });
     vm.set_footer_cost(Some(CostSegment {
-        approximate: false,
+        mark: ah_llm_cost::session_cost::CostMark::None,
         total: COST.to_string(),
         rate: RATE.to_string(),
     }));
     vm.set_footer_context_percent(Some(45));
     vm.set_status_row_gutter_setting(GutterSetting::Fixed(Gutter::both(1)));
     if live {
-        // The live recorder's switch, by its post-leader key (SVSB-AREQ1).
+        // The live recorder's switch: left out of the row (SVSB-AREQ4).
         vm.show_switch_affordance = true;
-        vm.switch_affordance_label = LIVE_SWITCH.to_string();
+        vm.switch_affordance_label = "Tab Switch to AH TUI".to_string();
         vm.switch_affordance_short = SWITCH_SHORT.to_string();
-        vm.switch_after_leader = true;
+        vm.switch_hidden_in_row = true;
         vm.live_status = Some(LiveStatusRow::default());
         vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
             &ah_tui::settings::Settings::default().keymap(),
@@ -187,9 +187,7 @@ fn laid_out3(width: u16, left: &str, centre: &str, right: &str) -> String {
 /// recorder's New conversation and All shortcuts by their post-leader keys
 /// (SVSB-AREQ14).
 const HELP: &str = "? All shortcuts";
-const LIVE_SHORTCUTS: &str = "Ctrl+N New conversation \u{2022} ? All shortcuts";
-/// The live recorder's switch affordance by its post-leader key (SVSB-AREQ1).
-const LIVE_SWITCH: &str = "t Switch to AH TUI";
+const LIVE_SHORTCUTS: &str = "n New conversation \u{2022} ? All shortcuts";
 
 fn post_record_row(table: &str, width: u16) -> String {
     row(
@@ -218,12 +216,7 @@ fn the_default_templates_render_the_rows_they_always_did() {
     );
     assert_eq!(
         row(&mut live, 160).0,
-        laid_out3(
-            160,
-            LIVE_SHORTCUTS,
-            &centre,
-            &format!("{LIVE_SWITCH}  {CAPTION}")
-        )
+        laid_out3(160, LIVE_SHORTCUTS, &centre, CAPTION)
     );
 }
 
@@ -490,7 +483,7 @@ fn a_drop_order_override_at_80_and_120_columns() {
 
 const BELL: &str = "\u{1f514} 3";
 const NEXT: &str = "Alt+] Next in inbox";
-const NEW: &str = "Ctrl+N New conversation";
+const NEW: &str = "n New conversation";
 const CAPTION_SHORT: &str = "Ctrl+6 \u{2026}";
 const CHANGES_COMPACT_NO_DISK: &str = "5 changes";
 
@@ -514,9 +507,9 @@ fn cells3(width: u16, left: &[&str], centre: &[&str], right: &str) -> String {
 
 /// Each tier in its turn, the default tiers (SVSB-AREQ14): at 200 columns
 /// the three groups are whole; at 120 the labels have shortened and New
-/// conversation (tier 3) has dropped; at 80 the switch and All shortcuts
-/// (tier 2, contextual first) have dropped too, and the caption with them,
-/// the last leader command gone. The
+/// conversation (tier 3) has dropped; at 80 All shortcuts (tier 2) has
+/// dropped too, and the caption with it, the last leader command gone (the
+/// live row has no switch, SVSB-AREQ4). The
 /// tier-1 shortcuts (the bell, Next in inbox) and every indicator stay; the
 /// indicators are centred in the free room at each width.
 #[test]
@@ -525,22 +518,12 @@ fn each_tier_drops_in_its_turn_at_80_120_and_200_columns() {
     let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
     assert_eq!(
         live_row_with_inbox("", 200),
-        cells3(
-            200,
-            &[BELL, NEXT, NEW, HELP],
-            &centre_full,
-            &format!("{LIVE_SWITCH}  {CAPTION}")
-        ),
+        cells3(200, &[BELL, NEXT, NEW, HELP], &centre_full, CAPTION),
         "tiers 1, 2 and 3"
     );
     assert_eq!(
         live_row_with_inbox("", 120),
-        cells3(
-            120,
-            &[BELL, NEXT, HELP],
-            &centre_compact,
-            &format!("AH TUI  {CAPTION_SHORT}")
-        ),
+        cells3(120, &[BELL, NEXT, HELP], &centre_compact, CAPTION_SHORT),
         "tier 3 dropped"
     );
     assert_eq!(
@@ -563,7 +546,7 @@ fn a_tier_override_changes_which_shortcut_drops_first() {
             200,
             &[BELL, NEXT, NEW, HELP],
             &[COST, RATE, CONTEXT, HALTS, CHANGES],
-            &format!("{LIVE_SWITCH}  {CAPTION}")
+            CAPTION
         )
     );
     assert_eq!(

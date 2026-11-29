@@ -100,6 +100,9 @@ const ROUTE_WRAPPERS = new Set([
   'ErrorBoundary',
   'Show',
   'Navigate',
+  // The document head (the tab's title and description), not page layout.
+  'Title',
+  'Meta',
 ]);
 
 /**
@@ -212,6 +215,58 @@ export function checkPageStory(source: string): Violation[] {
   return found;
 }
 
+/** The app's frame and bars: a story gets them from a page View or the story frame, never assembles them. */
+const SHELL_COMPONENTS = new Set(['AppFrame', 'AppShell', 'Navbar', 'PageTopBar', 'PageStatusBar']);
+
+/** Landmark elements: a page's layout, not a component's. */
+const LANDMARK_TAGS = new Set(['header', 'nav', 'aside', 'main', 'footer']);
+
+/**
+ * Rule 5: no story, of any title, builds a layout of its own (the wider
+ * guard of the 2026-11-24 unification): it declares no component that draws
+ * a landmark (`header`, `nav`, `aside`, `main`, `footer`) or is named a
+ * `*Layout`, `*Shell` or `*Page`, and it does not assemble the app's frame or
+ * bars (`AppFrame`, `AppShell`, `Navbar`, `PageTopBar`, `PageStatusBar`)
+ * itself: a story frames a page with the story frame (`AppPageFrame`) or the
+ * page View, which draw those.
+ */
+export function checkStoryLayout(source: string): Violation[] {
+  const file = parse(source);
+  const found: Violation[] = [];
+  const layouts: string[] = [];
+  const consider = (name: string, node: ts.Node) => {
+    if (!/^[A-Z]/.test(name) || !containsJsx(node)) return;
+    let landmark = false;
+    walk(node, inner => {
+      if (
+        (ts.isJsxOpeningElement(inner) || ts.isJsxSelfClosingElement(inner)) &&
+        LANDMARK_TAGS.has(inner.tagName.getText(file))
+      )
+        landmark = true;
+    });
+    if (landmark || /(Layout|Shell|Page)$/.test(name)) layouts.push(name);
+  };
+  for (const statement of file.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name)
+      consider(statement.name.text, statement);
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const init = declaration.initializer;
+        if (
+          ts.isIdentifier(declaration.name) &&
+          init &&
+          (ts.isArrowFunction(init) || ts.isFunctionExpression(init))
+        )
+          consider(declaration.name.text, init);
+      }
+    }
+  }
+  if (layouts.length > 0) found.push(`declares layout components: ${layouts.sort().join(', ')}`);
+  const shell = [...jsxTagNames(file)].filter(tag => SHELL_COMPONENTS.has(tag)).sort();
+  if (shell.length > 0) found.push(`assembles the app frame or bars itself: ${shell.join(', ')}`);
+  return found;
+}
+
 /**
  * Rule 4: a page ViewModel reaches the world only through its services. It
  * imports no service module, performs no I/O and calls no router hook (the
@@ -224,5 +279,129 @@ export function checkViewModel(source: string): Violation[] {
   for (const { specifier, names } of valueImports(file)) {
     if (specifier === '@solidjs/router') found.push(`imports ${names.join(', ')} from the router`);
   }
+  return found;
+}
+
+/** A ViewModel's type name: `FleetPulseVM`, `HomePageViewModel`. */
+const VM_TYPE = /(VM|ViewModel)$/;
+
+/** A production ViewModel factory: `createFleetPulseVM`, `buildVoiceCallStateVM`. */
+const VM_FACTORY = /^(create|build)\w*(VM|ViewModel)$/;
+
+/**
+ * A stand-in services module (`webui/app/src/stand-ins/`), or the story frame
+ * (`stories/app-page-frame`), the shell's View over the stand-in shell services.
+ */
+const STAND_IN_MODULE = /(^|\/)(stand-ins(\/|$)|app-page-frame$)/;
+
+/**
+ * Components whose props are their whole interface: design-system primitives
+ * and leaf marks that no ViewModel or service feeds (an icon, a tooltip, a
+ * toast, a dot). Their stories pass props by design; rule 6 (b) does not
+ * apply to them. A component that shows product data is not one.
+ */
+export const PRESENTATIONAL_COMPONENTS = new Set([
+  'FeedbackBadge',
+  'FileIcon',
+  'Footer',
+  'Icon',
+  'PriorityChip',
+  'ProgressDot',
+  'SaveStatus',
+  'ToastContainer',
+  'Tooltip',
+  'UpgradeCTA',
+  'WarmthChip',
+]);
+
+/** Solid's control flow and Storybook's wrappers: not the component a story shows. */
+const STORY_PLUMBING = new Set(['For', 'Show', 'Index', 'Switch', 'Match', 'Story']);
+
+function typeName(node: ts.TypeNode | undefined, file: ts.SourceFile): string | undefined {
+  if (!node || !ts.isTypeReferenceNode(node)) return undefined;
+  return node.typeName.getText(file);
+}
+
+function isObjectLiteral(node: ts.Node | undefined): boolean {
+  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node)))
+    node = node.expression;
+  return !!node && ts.isObjectLiteralExpression(node);
+}
+
+function metaComponent(file: ts.SourceFile): string | undefined {
+  let component: string | undefined;
+  walk(file, node => {
+    if (
+      component === undefined &&
+      ts.isPropertyAssignment(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'component' &&
+      ts.isIdentifier(node.initializer) &&
+      ts.isObjectLiteralExpression(node.parent) &&
+      node.parent.properties.some(p => p.name?.getText(file) === 'title')
+    ) {
+      component = node.initializer.text;
+    }
+  });
+  return component;
+}
+
+/**
+ * Rule 6 (WTA-AREQ10): a component story builds the production ViewModel over
+ * the component's stand-in services. It hand-writes no ViewModel: (a) no
+ * object literal typed, cast or `satisfies` as a `*VM` / `*ViewModel`, and no
+ * `vm` argument or prop given an object literal; and (b), unless its
+ * component is presentational (`PRESENTATIONAL_COMPONENTS`), it takes its
+ * data from a stand-in module (`stand-ins/`) or a production ViewModel
+ * factory (`create…VM`, `build…VM`), not only from props it writes itself.
+ * Page stories are rule 3's.
+ */
+export function checkComponentStory(source: string): Violation[] {
+  const file = parse(source);
+  const found: Violation[] = [];
+  const literals = new Set<string>();
+  walk(file, node => {
+    if (ts.isVariableDeclaration(node) && isObjectLiteral(node.initializer)) {
+      const name = typeName(node.type, file);
+      if (name && VM_TYPE.test(name)) literals.add(name);
+    }
+    if (
+      (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) &&
+      isObjectLiteral(node.expression)
+    ) {
+      const name = typeName(node.type, file);
+      if (name && VM_TYPE.test(name)) literals.add(name);
+    }
+    if (
+      ts.isPropertyAssignment(node) &&
+      node.name.getText(file) === 'vm' &&
+      isObjectLiteral(node.initializer)
+    )
+      literals.add('vm');
+    if (
+      ts.isJsxAttribute(node) &&
+      node.name.getText(file) === 'vm' &&
+      node.initializer &&
+      ts.isJsxExpression(node.initializer) &&
+      isObjectLiteral(node.initializer.expression)
+    )
+      literals.add('vm');
+  });
+  if (literals.size > 0) found.push(`hand-writes a ViewModel: ${[...literals].sort().join(', ')}`);
+
+  // The component the story shows: the meta's, else every component it renders.
+  const component = metaComponent(file);
+  const shown = component
+    ? [component]
+    : [...jsxTagNames(file)].filter(tag => /^[A-Z]/.test(tag) && !STORY_PLUMBING.has(tag));
+  if (shown.length > 0 && shown.every(tag => PRESENTATIONAL_COMPONENTS.has(tag))) return found;
+  const standIn = valueImports(file).some(({ specifier }) => STAND_IN_MODULE.test(specifier));
+  let factory = false;
+  walk(file, node => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression))
+      factory ||= VM_FACTORY.test(node.expression.text);
+  });
+  if (!standIn && !factory)
+    found.push('renders hand-written props: no stand-in services and no production ViewModel');
   return found;
 }

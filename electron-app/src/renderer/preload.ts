@@ -12,6 +12,38 @@ contextBridge.exposeInMainWorld('agentHarborConfig', {
   isElectron: true,
   apiBaseUrl: process.env.WEBUI_URL || 'http://localhost:3001',
   platform: process.platform,
+  // Whether the window is in full screen (every OS hides its window controls
+  // there, so the WebUI drops its window-controls safe area). Returns the
+  // unsubscribe function.
+  onFullScreenChange: (listener: (fullScreen: boolean) => void) => {
+    const forward = (_event: unknown, fullScreen: unknown) => listener(fullScreen === true);
+    ipcRenderer.on('window:full-screen', forward);
+    return () => {
+      ipcRenderer.removeListener('window:full-screen', forward);
+    };
+  },
+  // The theme's top-bar colours, for the window controls overlay on Windows
+  // and Linux (main/window-controls.ts validates them).
+  setTitleBarColors: (colors: { color: string; symbolColor: string }) => {
+    ipcRenderer.send('window:title-bar-colors', colors);
+  },
+});
+
+// Notification Routing A.10a: the OS lock state and idle time for the WebUI's
+// client attention report. Read-only and narrow by design (the
+// Agent-Harbor-GUI owner's condition N3): powerMonitor itself is never
+// exposed. `onChange` returns its unsubscribe function.
+contextBridge.exposeInMainWorld('agentHarborAttention', {
+  current: (): Promise<{ locked: boolean | null; idleSecs: number | null }> =>
+    ipcRenderer.invoke('attention:current'),
+  onChange: (listener: (state: { locked: boolean | null; idleSecs: number | null }) => void) => {
+    const forward = (_event: unknown, state: { locked: boolean | null; idleSecs: number | null }) =>
+      listener({ locked: state?.locked ?? null, idleSecs: state?.idleSecs ?? null });
+    ipcRenderer.on('attention:changed', forward);
+    return () => {
+      ipcRenderer.removeListener('attention:changed', forward);
+    };
+  },
 });
 
 // Expose Electron APIs for onboarding wizard (M30)
@@ -21,6 +53,9 @@ contextBridge.exposeInMainWorld('electron', {
   wizardSignIn: (server?: string) => ipcRenderer.invoke('wizard:sign-in', server),
   wizardSignInStatus: () => ipcRenderer.invoke('wizard:sign-in-status'),
   wizardSkipSignIn: () => ipcRenderer.invoke('wizard:skip-sign-in'),
+  wizardSetTheme: (theme: string) => ipcRenderer.invoke('wizard:set-theme', theme),
+  // The WebUI's motion settings (main/ui-motion.ts).
+  uiMotion: () => ipcRenderer.invoke('ui:motion'),
   wizardSetMode: (mode: string, enabled: boolean) =>
     ipcRenderer.invoke('wizard:set-mode', mode, enabled),
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
@@ -113,6 +148,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   wizardSignIn: (server?: string) => ipcRenderer.invoke('wizard:sign-in', server),
   wizardSignInStatus: () => ipcRenderer.invoke('wizard:sign-in-status'),
   wizardSkipSignIn: () => ipcRenderer.invoke('wizard:skip-sign-in'),
+  wizardSetTheme: (theme: string) => ipcRenderer.invoke('wizard:set-theme', theme),
   wizardSetMode: (mode: string, enabled: boolean) =>
     ipcRenderer.invoke('wizard:set-mode', mode, enabled),
   wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
@@ -259,6 +295,7 @@ declare global {
     };
     electron: {
       wizardGetState: () => Promise<any>;
+      uiMotion: () => Promise<{ motion: string; motionSpeed: string }>;
       wizardNextStep: () => Promise<any>;
       wizardSignIn: (server?: string) => Promise<any>;
       wizardSignInStatus: () => Promise<any>;

@@ -11,8 +11,8 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { MilestoneTracker } from './MilestoneTracker';
-import type { Milestone } from '~/viewmodel/milestone-vm';
+import { MilestoneTracker } from '@agent-harbor/webui-shared/components/task-details/MilestoneTracker';
+import type { Milestone } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
 
 // =============================================================================
 // Meta
@@ -32,11 +32,6 @@ export default {
 
   parameters: {
     layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
   },
 
   globals: {

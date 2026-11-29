@@ -15,6 +15,13 @@ already loaded. The session is exposed as:
                               events with "stream": true; an "amends" request
                               supersedes one in flight; see Brain.submit())
 - POST /v1/brain/cancel      (stop a /v1/brain/events request; Brain.cancel())
+- POST /v1/brain/verdict     (a prepared call's final verdict as Markdown text,
+                              written by the call server into the call record;
+                              the brain writes nothing; Brain.verdict())
+- POST /v1/brain/item        (an inbox call moves to its next item: its brief,
+                              in the same session or a fresh one; Brain.item())
+- POST /v1/brain/session     (a fresh session made ahead for the next item;
+                              Brain.prepare_session())
 - GET  /v1/brain/trace       (each request's events, ACP trace and latency
                               breakdown; Brain.trace(), telemetry.py; and
                               the warm-up turn's outcome, "warmup")
@@ -80,6 +87,85 @@ THINKER_INSTRUCTIONS = (
     "Do not repeat what the talker or your earlier notes already told the user. If the user changed the "
     "subject or cancelled a request, drop the old work."
 )
+
+# A prepared call (specs/Voice-Channel.md, "The Prepared Call"): the
+# thinking assistant's first prompt carries the call brief in full (Manager
+# Thinking Assistant Contract), and it reports a decision the user confirmed
+# after its read-back (Live Responder Prompt Contract, the decision contract)
+# on a DECISION: line, apart from the note the talker speaks.
+CALL_BRIEF = (
+    "This conversation is a prepared call: the agent called the user about one situation. The talker has a "
+    "summary of the call brief below; you have all of it. Answer from the brief when it settles a question, "
+    "and look up in the workspace what it does not. The brief:\n\n{brief}\n\n"
+    "When the user decides one of the brief's questions, the talker reads the decision back and asks for an "
+    "OK. Only after the user has confirmed that read-back (OK, yes, correct), add one line to your reply: "
+    "DECISION: followed by the confirmed decision in one sentence. Never write DECISION: before the user's "
+    "OK, and never for a decision the user did not make.\n\n"
+    # The verdict of the staged call's window 2 (2026-11-26): the operator
+    # found PR numbers and the like meaningless on a voice channel.
+    "Your notes are heard, not read: phrase each NOTE in plain words, saying what a finding means for the "
+    "decision and why it matters, not the identifiers behind it. Leave out pull request and issue numbers, "
+    "commit hashes and revisions, file names and paths, task, milestone and question ids, configuration keys "
+    "and host names, unless the user asked for that identifier; then give it exactly. Use the project's own "
+    "terms freely: the terms of its glossary and the names its specs give to components, requirements and "
+    "milestones are words the user knows.\n\n"
+    # Question 5, S3 (ii) (the operator, 2026-11-26): one mind; "let me check" is kept.
+    "When the talker has told the user \"Let me check\" or \"Let me think about this\", that is a promise you "
+    "must answer: reply with a NOTE that answers the question, or, when you cannot find it, a NOTE that says "
+    "so plainly. Never answer NOTHING to a promised check."
+)
+
+# The inbox call (specs/Voice-Channel.md § The Inbox Voice Mode, approved
+# 2026-11-26): the long arm tells the one session of each next item; the
+# reset arm's fresh session per item may read the earlier items' transcripts
+# on demand, and is not primed with them.
+ITEM_SWITCH = (
+    "The call moves on to item {n}: the earlier item is finished. Its brief, which replaces the earlier one "
+    "for everything from now on:\n\n{brief}"
+)
+HISTORY_NOTE = (
+    "This call has already covered other items. Their transcripts are in the file {path}. Read it only if the "
+    "user refers back to them; do not treat their facts as this item's."
+)
+
+# The call's final verdict (the operator's addendum of 2026-11-26: "The
+# thinking agent should be asked to write down the final verdict of the
+# conversation to a file"). The brain answers it as text and writes nothing:
+# the call server keeps it as verdict.md in the call record
+# (../conductor/call_record.py), so the brain stays read-only everywhere.
+VERDICT_PROMPT = (
+    "The call has ended. Write the conversation's final verdict, from everything you know about this call, "
+    "for the user to confirm before anything is acted on. Reply with the verdict only, as Markdown, with "
+    "these sections in this order:\n\n"
+    "# Verdict\n"
+    "## Question\nthe question the call was about, in plain words.\n"
+    "## Decision\nthe decision the user reached, in plain words, then the exact option of the brief it "
+    "corresponds to (its label and text); or \"No decision\" and why.\n"
+    "## Reasoning\nthe reasons the user gave, in their words where you can.\n"
+    "## Conditions and follow-ups\nany condition the user put on it, and what must happen next and by whom.\n"
+    "## Still open\nwhat the call left undecided or unknown.\n"
+    "## Confidence\nhow sure you are that you understood the user (high, medium or low), with the turns "
+    "that support it, by turn number.\n\n"
+    "Use only what was said on the call and what the brief and the workspace hold; never invent a decision. "
+    "Do not write any files and do not run any tools for this: your reply is the verdict.\n\n"
+    "The call's transcript (from speech recognition, which can contain mistakes):\n{transcript}\n\n"
+    "Decisions the user confirmed after a read-back:\n{decisions}\n\n"
+    "Promised on the call and not answered (list each under Still open):\n{open}"
+)
+
+
+def verdict_prompt(transcript, decisions, open_items=()):
+    """VERDICT_PROMPT with the call's transcript ([{"role", "turn", "text"}]), confirmed decisions and
+    the checks promised on the call that found nothing ([{"turn", "question"}])."""
+    lines = []
+    for e in transcript:
+        who = "User" if e.get("role") == "user" else "Agent"
+        text = str(e.get("text") or "").replace('"', "'")
+        lines.append(f'{who} (turn {e.get("turn")}): "{text}"')
+    said = [f"- turn {d.get('turn')}: {d.get('text')}" for d in decisions if d.get("text")]
+    still = [f"- turn {o.get('turn')}: {o.get('question')}" for o in open_items]
+    return VERDICT_PROMPT.format(transcript="\n".join(lines) or "(nothing was said)",
+                                 decisions="\n".join(said) or "(none)", open="\n".join(still) or "(none)")
 
 # Tool kinds the agent may use without asking (ACP ToolKind values).
 SAFE_KINDS = {"read", "search", "fetch", "think"}
@@ -402,14 +488,7 @@ class AcpAgent:
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
         })
-        params = {"cwd": cwd, "mcpServers": []}
-        if self.agent == "claude" and not self.allow_all:
-            # The read-only default: the shell and the editing tools are not
-            # offered at all (claude-agent-acp passes _meta.claudeCode.options
-            # through to the Claude Agent SDK), and _answer_agent_request
-            # refuses anything but reading anyway.
-            params["_meta"] = {"claudeCode": {"options": {"disallowedTools": list(DENIED_TOOLS)}}}
-        self.session_id = self.request("session/new", params)["sessionId"]
+        self.session_id = self.new_session(cwd)
         log(f"session {self.session_id} ready in {time.time() - started:.1f}s")
         turn = self.open_turn(VOICE_INSTRUCTIONS)
         warm = "".join(turn.text_chunks()).strip()
@@ -427,6 +506,20 @@ class AcpAgent:
         elif refused:
             log(f"the provider refused the warm-up for its usage limit (resets {refused['resets']}): "
                 "every turn will be refused until then")
+
+    def new_session(self, cwd):
+        """A new ACP session in `cwd`, read-only as the first one (session/new); its id.
+
+        The inbox call's reset arm asks for one per item (Voice-Channel.md §
+        The Inbox Voice Mode): same agent process, a fresh context."""
+        params = {"cwd": cwd, "mcpServers": []}
+        if self.agent == "claude" and not self.allow_all:
+            # The read-only default: the shell and the editing tools are not
+            # offered at all (claude-agent-acp passes _meta.claudeCode.options
+            # through to the Claude Agent SDK), and _answer_agent_request
+            # refuses anything but reading anyway.
+            params["_meta"] = {"claudeCode": {"options": {"disallowedTools": list(DENIED_TOOLS)}}}
+        return self.request("session/new", params)["sessionId"]
 
     def cancel(self):
         if self.session_id:
@@ -511,6 +604,20 @@ def conversation(messages):
     while out and out[0]["role"] != "user":
         out.pop(0)
     return out
+
+
+_DECISION = re.compile(r"^\s*DECISION:[ \t]*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_decision(raw):
+    """The confirmed decision in a thinker reply ("DECISION: ..."), or None."""
+    match = _DECISION.search(raw or "")
+    return (match.group(1).strip() or None) if match else None
+
+
+def strip_decision(raw):
+    """The reply without its DECISION: line, for parse_note."""
+    return _DECISION.sub("", raw or "").strip()
 
 
 def parse_note(raw):
@@ -614,6 +721,7 @@ class Request:
         self.received = time.time()
         self.turn = None
         self.note = None
+        self.decision = None  # a confirmed decision (DECISION:), on a prepared call
         self.raw = ""
         self.stopped = None  # (partial, change): the running turn this one stopped, directly or via a queued amend
         self.superseded_by = None
@@ -704,8 +812,9 @@ def head_branch(repo):
 class Brain:
     """The agent, optionally behind a live responder."""
 
-    def __init__(self, agent, responder, name, cwd, telemetry=None, facts=False):
+    def __init__(self, agent, responder, name, cwd, telemetry=None, facts=False, brief=None):
         self.agent = agent
+        self.brief = brief  # a prepared call's brief (Markdown), for the first prompt
         self.responder = responder
         self.cwd = cwd
         self.telemetry = telemetry
@@ -714,10 +823,50 @@ class Brain:
         self.req_lock = threading.Lock()  # guards every Request's state
         self.requests = {}  # id -> Request (the most recent MAX_REQUESTS)
         self.thinker_primed = False
+        # The inbox call (item()): the current item, each item's session, a session
+        # prepared ahead for the next one, the next item's brief for the long arm's
+        # one session, and the earlier items' transcripts on file for a fresh one.
+        self.item_n = None
+        self.item_sessions = {}
+        self.spare_session = None
+        self.pending_item = None
+        self.history = None
         repos = sorted(d for d in os.listdir(cwd) if os.path.isdir(os.path.join(cwd, d)) and not d.startswith("."))
         self.system = live.system_prompt(name, cwd, repos)
 
     MAX_REQUESTS = 500
+
+    def prepare_session(self):
+        """POST /v1/brain/session: a fresh session, made now for the next item of
+        an inbox call, so switching to it does not wait for session/new."""
+        started = time.time()
+        with self.lock:  # never while a turn runs: open_turn would cancel it
+            self.spare_session = self.agent.new_session(self.cwd)
+        return {"status": "completed", "session": self.spare_session, "elapsed": round(time.time() - started, 3)}
+
+    def item(self, body):
+        """POST /v1/brain/item: the inbox call moves to item `n`, with its brief.
+
+        body: {"n", "brief", "fresh": bool, "history"?: path}. Fresh (the
+        reset arm): a new session (the one prepared ahead, if any), primed with
+        this brief and told where the earlier items' transcripts are. Not fresh
+        (the long arm, and every call's first item): the same session; from the
+        second item on, the next update tells it the call moved on."""
+        started = time.time()
+        n, brief = body.get("n"), (body.get("brief") or "").strip() or None
+        with self.lock:
+            if body.get("fresh"):
+                sid, self.spare_session = self.spare_session, None
+                self.agent.session_id = sid or self.agent.new_session(self.cwd)
+                self.thinker_primed = False
+                self.brief, self.history, self.pending_item = brief, body.get("history"), None
+            elif self.item_n is None or not self.thinker_primed:
+                self.brief = brief  # not primed yet: the first prompt carries it
+            else:
+                self.pending_item = (n, brief)
+            self.item_n = n
+            self.item_sessions[n] = self.agent.session_id
+        return {"status": "completed", "session": self.agent.session_id, "elapsed": round(time.time() - started, 3)}
 
     def think(self, events, name):
         """One conductor update in, (note or None, raw reply) out (the
@@ -810,12 +959,64 @@ class Brain:
                 self.agent.cancel_turn(req.turn)
             return {"id": rid, "state": "cancelled", "cancelled": True}
 
+    def verdict(self, body):
+        """POST /v1/brain/verdict: the call's final verdict (VERDICT_PROMPT) as text.
+
+        body: {"transcript": [{"role", "turn", "text"}], "decisions": [{"turn", "text"}], "name"?}.
+        Asked in the same session, after any running update (the lock), so
+        the agent answers with all it learned on the call; a session never
+        primed (no update reached it) gets the thinker instructions and the
+        brief first, as _prompt gives them. Returns {"status": "completed" |
+        "failed", "verdict", "elapsed", "error"?}. Nothing is written."""
+        started = time.time()
+        prompt = verdict_prompt(list(body.get("transcript") or []), list(body.get("decisions") or []),
+                                list(body.get("open") or []))
+        n = body.get("item")
+        if n is not None:
+            # An inbox call: one verdict per item, asked in that item's own session.
+            prompt = (f"This verdict is for item {n} of the call only: the question of that item's brief, "
+                      f"and what was said while it was discussed.\n\n") + prompt
+        try:
+            with self.lock:
+                current = self.agent.session_id
+                session = self.item_sessions.get(n, current)
+                if session == current and self.thinker_primed and self.pending_item is not None \
+                        and self.pending_item[0] == n:
+                    # The long arm's next item, not yet told to the session (no update
+                    # on it came, window 4b): this verdict tells it, once, as _prompt would.
+                    pn, pbrief = self.pending_item
+                    self.pending_item = None
+                    prompt = ITEM_SWITCH.format(n=pn, brief=pbrief or "(none)") + "\n\n" + prompt
+                if session == current and not self.thinker_primed:
+                    if self.brief:
+                        prompt = CALL_BRIEF.format(brief=self.brief.strip()) + "\n\n" + prompt
+                    prompt = THINKER_INSTRUCTIONS.format(name=body.get("name", "Harbor")) + "\n\n" + prompt
+                    self.thinker_primed = True
+                self.agent.session_id = session
+                try:
+                    turn = self.agent.open_turn(prompt)
+                    text = "".join(turn.text_chunks()).strip()
+                finally:
+                    self.agent.session_id = current
+        except Exception as e:  # noqa: BLE001 - reported to the caller, which records it
+            log(f"verdict failed: {e}")
+            return {"status": "failed", "verdict": "", "error": str(e), "elapsed": round(time.time() - started, 3)}
+        return {"status": "completed", "verdict": text, "elapsed": round(time.time() - started, 3)}
+
     def _prompt(self, req, name):
         lines = describe(req.events, req.stopped)
         if self.facts and any(e.get("type") == "conversation_start" for e in req.events):
             lines.insert(0, f"({workspace_facts(self.cwd)})")
         prompt = "[voice conversation update]\n" + "\n".join(lines) + "\n\nReply with NOTE: ... or NOTHING."
+        if self.pending_item is not None and self.thinker_primed:
+            n, brief = self.pending_item
+            self.pending_item = None
+            prompt = ITEM_SWITCH.format(n=n, brief=brief or "(none)") + "\n\n" + prompt
         if not self.thinker_primed:
+            if self.history:
+                prompt = HISTORY_NOTE.format(path=self.history) + "\n\n" + prompt
+            if self.brief:
+                prompt = CALL_BRIEF.format(brief=self.brief.strip()) + "\n\n" + prompt
             prompt = THINKER_INSTRUCTIONS.format(name=name) + "\n\n" + prompt
             self.thinker_primed = True
         return prompt
@@ -855,12 +1056,16 @@ class Brain:
             with self.req_lock:
                 if req.state == "running":
                     req.state = "completed"
-                    req.note = parse_note(req.raw)
+                    req.decision = parse_decision(req.raw)
+                    req.note = parse_note(strip_decision(req.raw))
                 state, note = req.state, req.note if req.state == "completed" else None
+                decision = req.decision if req.state == "completed" else None
+            if decision:
+                req.emit("decision", decision=decision)
             if note:
                 req.emit("note", note=note)
             stop = req.turn.stop_reason if req.turn is not None else None
-            req.emit("done", status=state, note=note, raw=req.raw, elapsed=round(time.time() - req.received, 3),
+            req.emit("done", status=state, note=note, decision=decision, raw=req.raw, elapsed=round(time.time() - req.received, 3),
                      stop_reason=stop, superseded_by=req.superseded_by, error=req.error)
 
     def trace(self, rid=None):
@@ -964,6 +1169,22 @@ def make_handler(brain):
             if self.path.rstrip("/").endswith("/brain/cancel"):
                 result = brain.cancel(str(body.get("id", "")))
                 log(f"cancel {result}")
+                self._json(200, result)
+                return
+            if self.path.rstrip("/").endswith("/brain/item"):
+                result = brain.item(body)
+                log(f"item {body.get('n')} ({'fresh session' if body.get('fresh') else 'same session'}) "
+                    f"in {result['elapsed']}s")
+                self._json(200, result)
+                return
+            if self.path.rstrip("/").endswith("/brain/session"):
+                result = brain.prepare_session()
+                log(f"session {result['session']} prepared in {result['elapsed']}s")
+                self._json(200, result)
+                return
+            if self.path.rstrip("/").endswith("/brain/verdict"):
+                result = brain.verdict(body)
+                log(f"verdict {result['status']} in {result['elapsed']}s")
                 self._json(200, result)
                 return
             text = last_user_text(body.get("messages", []))
@@ -1106,6 +1327,9 @@ def main():
     parser.add_argument("--prefetch-facts", action="store_true",
                         help="tell the thinker, at each conversation start, the workspace's repositories and their "
                              "branches (read from .git/HEAD), so it can answer those without a tool call")
+    parser.add_argument("--brief", metavar="PATH",
+                        help="a prepared call's brief (Markdown): the thinker's first prompt carries it in full, "
+                             "and it reports confirmed decisions (DECISION:)")
     parser.add_argument("--agent-command", help="run this ACP agent command instead of --agent's (tests: a scripted "
                                                 "agent)")
     parser.add_argument("--port-file", help="write the port actually bound here once serving (with --port 0)")
@@ -1129,7 +1353,8 @@ def main():
         warm = "".join(responder.stream("Reply with one word.", [{"role": "user", "content": "Ready?"}], max_tokens=4))
         log(f"live responder {args.responder} ({responder.model_id}) warm in {time.time() - started:.1f}s: {warm.strip()!r}")
     agent.start(args.cwd)
-    brain = Brain(agent, responder, args.name, args.cwd, telemetry=receiver, facts=args.prefetch_facts)
+    brief = open(args.brief).read() if args.brief else None
+    brain = Brain(agent, responder, args.name, args.cwd, telemetry=receiver, facts=args.prefetch_facts, brief=brief)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(brain))
     port = server.server_address[1]
     log(f"{args.agent} brain on http://127.0.0.1:{port}/v1 (cwd {args.cwd}, "

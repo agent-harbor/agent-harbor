@@ -1,0 +1,51 @@
+#+TITLE: A Manager session runs unsandboxed although specs/Manager-Agent.md says it runs sandboxed like any session
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-26
+  :resolution: by the spec amendment, decided 2026-11-26 by operator (relayed by fm-mgr): B39
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor @ manager-act f670aac3e9 (agents)
+  :area: `crates/ah-rest-server/src/manager_fresh_spawn.rs` (`manager_task_request`), `crates/ah-server/src/executor.rs` (`session_sandbox_type`, `sandbox_extra_cli_args_for_session`)
+  :END:
+
+* Observed
+
+  `specs/Manager-Agent.md` § The evaluation scheduler, "Where it runs, and what it may touch", says the Manager
+  session "runs sandboxed, like any session Agent Harbor launches". `manager_task_request` builds the Manager's
+  task without a `sandbox` field. A task whose request has no `sandbox` runs unsandboxed: `session_sandbox_type`
+  reports `unrestricted` and `sandbox_extra_cli_args_for_session` returns no arguments, so the launcher keeps its
+  `--no-sandbox` baseline. So every Manager session runs unsandboxed today. `CreateTaskRequest` has no
+  permission-mode field either; the only mechanism is `allowedTools` (Claude: `--permission-mode dontAsk` plus
+  allow rules).
+
+* Why it is not fixed here
+
+  An empty sandbox (`"sandbox": {}`) turns the launcher's ordinary sandbox on, but a sandboxed Manager may
+  break: the default network is loopback-only (the Manager's `ah` calls would not reach a REST server), the
+  journal and feed state live outside the fixed workdir (the spec says only `.ah/` files are writable), and the
+  default read-gating mode may stall a headless agent. The hub tests run no agent, so none of this is verified.
+  The change and its tests (a Manager request carries an enabled sandbox with no bypass; an ordinary request is
+  unaffected) are written and set aside, pending the choices below.
+
+* Decisions needed (operator)
+
+  1. Network: which hosts a sandboxed Manager may reach (the REST server for `ah`).
+  2. Mode: dynamic or static.
+  3. Writable paths (`rw-paths`): the journal and feed state directories.
+  4. Permission mode / tool allow-list ("edits no code"): Claude-specific `allowedTools`, e.g. Read, Bash and
+     `Edit(.ah/**)`.
+  5. Whether to flip live Managers to sandboxed before a real-agent smoke run (journal write, a conversation
+     reply, `ah session list`) shows they still work under the feed stage and the proxy.
+
+* Resolution (decided 2026-11-26 by operator, relayed by fm-mgr: B39)
+
+  Manager sessions are no different from regular sessions; sandboxed or not is the operator's policy
+  through the existing named profiles. =specs/Manager-Agent.md= no longer says "it runs sandboxed": it
+  says the Manager follows the configured sandbox profile like any session. =manager_task_request= keeps
+  building no =sandbox= field and does not hardcode =sandbox {}=. The decisions listed above (network,
+  mode, writable paths, tool allow-list, a smoke run) are therefore the profile's, not the Manager's. The
+  set-aside patch (=backup-posture/=, outside the repository) is dropped, not applied; nothing was
+  deleted. The Manager's token stays owner-wide in the tenant, narrowed to its allowlist, and the
+  configured sandbox profile is what keeps other processes from reading it.

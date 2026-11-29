@@ -258,6 +258,59 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_update_session_priority(server, session_id, priority).await
     }
 
+    async fn session_history(
+        &self,
+        server: &str,
+        session_id: &str,
+    ) -> Result<Vec<ah_rest_api_contract::SessionEvent>, FleetUpstreamError> {
+        self.fleet_session_history(server, session_id).await
+    }
+
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        self.fleet_session_history_page(server, session_id, query).await
+    }
+
+    async fn claim_item(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<ah_rest_api_contract::InboxClaimOutcome, FleetUpstreamError> {
+        self.fleet_claim_item(server, item_id, claimant).await
+    }
+
+    async fn release_item_claim(
+        &self,
+        server: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<(), FleetUpstreamError> {
+        self.fleet_release_item_claim(server, item_id, claimant).await
+    }
+
+    async fn deliver_manager_decision(
+        &self,
+        server: &str,
+        session_id: &str,
+        delivery: &ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> Result<ah_rest_api_contract::ManagerDecisionAnswer, FleetUpstreamError> {
+        self.fleet_deliver_manager_decision(server, session_id, delivery).await
+    }
+
+    async fn prompt_session(
+        &self,
+        server: &str,
+        session_id: &str,
+        request: &ah_rest_api_contract::SessionPromptRequest,
+    ) -> Result<ah_rest_api_contract::SessionPromptResponse, FleetUpstreamError> {
+        self.fleet_prompt_session(server, session_id, request).await
+    }
+
     fn session_pty(
         &self,
         server: &str,

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Responsibility bindings (`specs/Session-Handles.md` SH-AREQ9, SH-AREQ10;
-//! migration `20261123000100_session_responsibilities`).
+//! migration `20261129000100_session_responsibilities`).
 //!
 //! A **responsibility** is a label (`main-manager`) the operator binds to a
 //! full handle (`m4:main-manager`) on the hub. The binding names the handle,
@@ -99,6 +99,7 @@ impl SessionResponsibilities {
         org_id: &str,
         binding: &ResponsibilityBinding,
     ) -> crate::Result<Option<ResponsibilityBinding>> {
+        take_write_lock(conn, org_id, &binding.label).await?;
         let previous = Self::get_on(conn, org_id, &binding.label).await?;
         let now = crate::db_time::db_now_conn(conn).await?;
         let sql = portable_conn(
@@ -127,6 +128,7 @@ impl SessionResponsibilities {
         org_id: &str,
         label: &ResponsibilityLabel,
     ) -> crate::Result<Option<ResponsibilityBinding>> {
+        take_write_lock(conn, org_id, label).await?;
         let previous = Self::get_on(conn, org_id, label).await?;
         if previous.is_some() {
             let sql = portable_conn(
@@ -203,4 +205,24 @@ impl SessionResponsibilities {
             last: Some((found, ended_at)),
         })
     }
+}
+
+/// Take SQLite's write lock before the transaction's first read: in WAL mode
+/// a transaction that reads first and then writes fails immediately with
+/// SQLITE_BUSY_SNAPSHOT (extended code 517) when another connection
+/// committed in between, whatever the busy timeout (see `models.rs`,
+/// `update_task`). A write statement takes the lock even when it matches no
+/// row; on PostgreSQL it is a no-op.
+async fn take_write_lock(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    label: &ResponsibilityLabel,
+) -> crate::Result<()> {
+    let sql = portable_conn(
+        conn,
+        "UPDATE session_responsibilities SET qualifier = qualifier \
+         WHERE org_id = ? AND label = ?",
+    );
+    sqlx::query(&sql).bind(org_id).bind(label.as_str()).execute(&mut *conn).await?;
+    Ok(())
 }

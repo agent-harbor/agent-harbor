@@ -2309,6 +2309,14 @@ pub struct AccessPointArgs {
     #[arg(long = "fleet-listen")]
     pub fleet_listen: Option<String>,
 
+    /// Serve the hub's Prometheus metrics at `GET /metrics` on this address
+    /// (e.g. "127.0.0.1:39031"), on a listener of its own. Off by default.
+    /// The endpoint has no authentication and carries no credential or
+    /// per-session label: bind it to loopback or to a network only the
+    /// metrics collector reaches.
+    #[arg(long = "metrics-listen", value_name = "ADDR:PORT")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
+
     /// Fleet name for this access point (used in inventory responses).
     #[arg(long = "fleet-name")]
     pub fleet_name: Option<String>,
@@ -2412,6 +2420,21 @@ pub struct AccessPointArgs {
     #[arg(long = "rest-port")]
     pub rest_port: Option<u16>,
 
+    /// Serve the REST listener over HTTPS from `<DIR>/server-chain.crt` and
+    /// `<DIR>/server.key` (the layout `ah server tls-internal` writes).
+    /// Honors `AH_REST_TLS_DIR`. The files are re-read when their
+    /// modification time changes. Specified in `specs/CLI/server.md`
+    /// (M7, approved 2026-11-29 by operator, relayed by fm-mgr).
+    #[arg(long = "rest-tls-dir", value_name = "DIR", env = "AH_REST_TLS_DIR")]
+    pub rest_tls_dir: Option<PathBuf>,
+
+    /// Allow a non-loopback `--rest-host` without TLS on a hub serving the
+    /// bootstrap-token redemption (`AH_HUB_STATE_DIR` set); refused without
+    /// this flag because the token and the owner key would cross the wire in
+    /// the clear.
+    #[arg(long = "rest-allow-plain-http")]
+    pub rest_allow_plain_http: bool,
+
     /// Disable the REST listener. The process still binds the ACP UDS
     /// (and the fleet QUIC service when `--fleet-listen` is set). The
     /// daemon's legacy `webui.pid` shim is NOT written.
@@ -2508,6 +2531,10 @@ pub struct AccessPointArgs {
     /// Target tokens-per-second value reported in the tray feed.
     #[arg(long = "target-tokens-per-sec", hide = true)]
     pub target_tokens_per_sec: Option<f64>,
+
+    /// How long the Manager's event forks live (`[manager]` Section).
+    #[command(flatten)]
+    pub manager_forks: crate::manager_session_agent::ManagerForkFlags,
 
     /// The signer of enrolled executors' recording-upload tokens, resolved
     /// once ([`Self::recording_upload_tokens`]) and shared by this process's
@@ -2732,10 +2759,18 @@ impl AccessPointArgs {
             // No shared in-process peer needs the CA in this mode —
             // pass `None` so the REST stack keeps its existing
             // fresh-CA-per-process default.
-            let config = self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            let mut config =
+                self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
+            // The per-user daemon: every listener it owns is one an in-place
+            // exec passes, so it takes in-place hand-overs
+            // (`crate::daemon::exec_in_place`).
+            config.exec_in_place = true;
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
+        // SDS3 item 11: key `daemon.sqlite` before the fleet service below
+        // opens it (`run_daemon_mode_with_fleet` says why).
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
         #[cfg(unix)]
@@ -3104,10 +3139,13 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
+            rest_tls_dir: self.rest_tls_dir.clone().filter(|dir| !dir.as_os_str().is_empty()),
+            rest_allow_plain_http: self.rest_allow_plain_http,
             webui_pid_file: self.webui_pid_file.clone(),
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3124,6 +3162,9 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -3228,10 +3269,13 @@ impl AccessPointArgs {
             rest_host,
             rest_port_pref,
             no_rest: self.no_rest,
+            rest_tls_dir: self.rest_tls_dir.clone().filter(|dir| !dir.as_os_str().is_empty()),
+            rest_allow_plain_http: self.rest_allow_plain_http,
             webui_pid_file: self.webui_pid_file.clone(),
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
+            manager_forks: self.manager_forks.clone(),
             idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
@@ -3249,6 +3293,9 @@ impl AccessPointArgs {
             fleet_server_leaf: Default::default(),
             // Set by the caller that runs a fleet listener beside it.
             pid_file_written: None,
+            // Set by the per-user daemon mode only (no fleet listener).
+            exec_in_place: false,
+            metrics_listen: self.metrics_listen,
         })
     }
 
@@ -3261,6 +3308,11 @@ impl AccessPointArgs {
     /// executor-presence registry, and executor router between REST and
     /// fleet.
     async fn run_daemon_mode_with_fleet(&self, fleet_listen_addr: String) -> Result<()> {
+        // SDS3 item 11: key `daemon.sqlite` before anything here opens it —
+        // the fleet service's database below is `--db-path`'s file on a SQLite
+        // hub — so the unified server's start-time conversion does not find it
+        // held by this very process.
+        crate::daemon::runtime::key_daemon_database_before_opening().await?;
         info!(
             fleet_listen = %fleet_listen_addr,
             fleet_name = ?self.fleet_name,
@@ -5158,7 +5210,7 @@ pub struct ExecutorConnectionContext {
 /// if one is set. A value that does not decode is an error, never a silently
 /// absent key.
 pub fn executor_credential_key_from_env() -> Result<Option<ah_local_db::ExecutorCredentialKey>> {
-    match std::env::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
+    match ah_proc_contain::server_secrets::var(ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV) {
         Ok(raw) if !raw.trim().is_empty() => {
             ah_local_db::ExecutorCredentialKey::decode(&raw).map(Some).with_context(|| {
                 format!(
@@ -9047,6 +9099,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: None,
             db_path: None,
@@ -9073,6 +9126,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             no_access_point_loop: false,
             idle_timeout: None,
             remote_server: None,
@@ -9087,6 +9142,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };
@@ -9106,6 +9162,7 @@ mod tests {
             acp_standard_agents: true,
             account: None,
             fleet_listen: None,
+            metrics_listen: None,
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             db_path: None,
@@ -9132,6 +9189,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port: None,
             no_rest: true,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             no_access_point_loop: false,
             idle_timeout: None,
             remote_server: None,
@@ -9146,6 +9205,7 @@ mod tests {
             recordings_dir: None,
             upgrade_from: None,
             target_tokens_per_sec: None,
+            manager_forks: Default::default(),
             recording_upload_signer: RecordingUploadSignerCell::default(),
             server_llm_proxy: None,
         };

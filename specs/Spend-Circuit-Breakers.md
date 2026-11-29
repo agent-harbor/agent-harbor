@@ -8,9 +8,15 @@ last_updated: 2026-10-22
 
 # Hard Per-Department, Per-Campaign, and Per-Role Dollar & Token Spend Circuit-Breakers
 
-> **Status:** 🚧 In Progress. ✓ M1 (policy schema and layered resolution) and
+> **Status:** 🚧 In Progress. ✓ M1 (policy schema and layered resolution),
 > ✓ M2 (spend ledger, window rollups, subscription quota equivalence and the
-> pre-turn admission decision); ☐ M3–M5. Milestones M0–M5 in
+> pre-turn admission decision), ✓ M3 (the proxies' turn gate and settlement)
+> and ✓ M4 (the dispatch gate and soft warnings); ◐ M5 (graceful pause and
+> approval; the dollar figures of the Smart Inbox card wait on the WebUI-PRD
+> WUI-AREQ1 amendment, and the round G1 Spec Changes await approval); ◐ M6
+> (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
+> Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page, item 10 of that section; its
+> approval card is still to be built and its Spec Changes await approval); ☐ M8. Milestones M0–M8 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -198,6 +204,11 @@ subscription_accounting = "both"
 # Optional cap on any single subscription account's primary rate-limit window
 # utilization (0-100) before a campaign pauses or rotates accounts.
 subscription_window_max_percent = 90
+
+# Seconds a session paused by budget keeps its idle agent process before the
+# process is retired; the session stays paused and an approval resumes it on
+# a fresh process. 0 retires it at once. Default 5400 (90 minutes).
+paused_process_retire_after_secs = 5400
 
 # Policy when a request uses a model id absent from PriceTable (or exceeding
 # max_prompt_tokens) while a USD cap is active:
@@ -612,6 +623,213 @@ remainingUsd, remainingTokens }`.
    running sub-sessions and the consolidated approval item are specified below
    (§"Graceful Pause, Smart Inbox Escalation, and Resumption Flow").
 
+### Workspace-Template Circuit Breaker
+
+_Added 2026-11-23 during milestone M6, where the sections above and
+[Workspace Templates](Workspace-Templates.md#how-the-zero-human-keys-are-consumed)
+are silent. Items 1-9 were aligned with the operator's answers of 2026-11-24
+(M6-1, M6-3, M6-4, M6-6) and approved that day by the operator (relayed by
+fm-mgr; M6 Spec Changes A-D). Item 10 was added on 2026-11-24 during
+milestone M7, pending the operator's review (M7 Spec Changes)._
+
+A workspace configured by a Workspace Template has a spend circuit breaker:
+the `CircuitBreakerPolicy` its `daily_spend_cap_usd` and
+`monthly_spend_cap_usd` options and its `[org.spend]` envelope resolve to
+(Workspace Templates §"How the Zero-Human Keys Are Consumed"). That policy is a
+pure function of a spent-so-far amount. This plan supplies the amount and
+enforces the result at the dispatch gate above. It adds no ledger, rollup or
+gate of its own.
+
+1. **Which workspace.** Work runs for the catalog workspace its campaign was
+   created for (`tasks.workspace_uid`; `POST /api/v1/tasks` `workspace.id`).
+   Work of no task (a Manager turn evaluating a session of no task) runs for
+   that session's workspace. Work that runs for no workspace has no workspace
+   breaker.
+2. **Which policy.** The workspace's database configuration layers
+   (organization, the workspace's team, the workspace), resolved as
+   `GET /api/v1/workspaces/{id}/org-chart` resolves them, through
+   `OrgContext::from_workspace_config` (`OrgContext::from_config`, then
+   `with_governance_from_config`). A workspace with no ceiling is `unlimited`.
+   A workspace missing from the catalog, or a configuration that does not
+   resolve, refuses the dispatch (fail-closed) with `500`, not
+   `budget_exhausted`, and never reads as `unlimited`. A workspace deleted from
+   the catalog is missing: its tasks and sessions keep its identity
+   (`tasks.workspace_uid`), so every later dispatch into them is refused.
+3. **Which spend.** The `daily` and `monthly` rollups of the **`org`** scope in
+   `spend_window_rollups`, for the current UTC windows. The ledger has no
+   workspace scope, because the turn writers (the proxies, M3) do not know a
+   session's workspace. So a workspace's breaker counts all of its
+   organization's spend in those windows, and two workspaces of one
+   organization weigh the same spend against their own ceilings. This is the
+   rule for now (operator decision of 2026-11-24, M6-3): a workspace scope
+   is coming, in which every turn writer records the session's workspace
+   and the rollups carry the scope kind, and its specification is pending
+   (written and reviewed in a separate round before it is built). Spend is the
+   ledger's priced spend (microdollars), as for every USD cap. An unpriced turn
+   adds none.
+4. **The ceiling in force** is the configured ceiling plus the USD top-ups
+   approved for the same `org` window (`spend_budget_overrides`, M5;
+   `CircuitBreakerPolicy::with_top_ups`). An approval that raises the
+   organization's window therefore raises the breaker's ceiling for that window
+   too. A window with no configured ceiling stays uncapped.
+5. **Two independent ceilings.** The breaker's ceilings are not merged into the
+   `[spend]` caps of §"Layered Precedence and Monotonic Tightening", and those
+   caps do not populate the breaker. Work must fit both. The tighter one binds.
+6. **The gate.** Every dispatch of §"Boundary 2" (`spawnSession`, `ask`, a graph
+   node, a Manager turn) into a workspace measures the breaker before the
+   hierarchical caps are weighed (`crates/ah-rest-server/src/workspace_breaker.rs`,
+   called by `spend_dispatch::admit_dispatch`):
+   - **`tripped`** (a window's spend has reached its ceiling in force) refuses
+     every dispatch, one that reserves nothing included.
+   - **`armed`** asks `CircuitBreakerPolicy::admit_spend_proposal` whether the
+     committed spend plus the organization's in-flight USD reservations plus
+     the dispatch's own reservation stays within every ceiling, and refuses it
+     otherwise. Work whose reservation cannot be priced (an `ask`, or a session
+     on a model the price table does not price) counts as zero (operator
+     decision of 2026-11-24, M6-4 (b)): it is admitted while the committed
+     spend plus the in-flight reservations stay within every ceiling, and
+     refused otherwise. Round M6 refused it, as `unpriced_model_policy`
+     `"refuse"` refuses it under a `[spend]` USD cap; the hierarchical
+     `[spend]` caps are unchanged and still refuse it, so in a workspace that
+     has both, the `[spend]` cap's refusal stands.
+   - **`unlimited`** changes nothing.
+
+   Creating a task is not a dispatch, so the breaker never refuses it
+   (operator decision of 2026-11-24, M6-6 (a)). `POST /api/v1/tasks` and a
+   scheduled task's fire, which creates its task the same way
+   (`create_task`), succeed in a tripped workspace: creating a task spends
+   nothing, its first dispatch is refused with the `429 budget_exhausted`
+   below, a scheduled fire is not lost, and the tasks created during a trip
+   run once the breaker admits work again (item 8).
+
+   The refusal is the `429` `budget_exhausted` of §"Boundary 2" with
+   `unit: "usd"`, `scope: "org"`, `window` set to the refusing window (the most
+   used of the tripped windows), `limit` set to the ceiling in force and `spent`
+   set to the committed spend. `reserved` and `required` are as above. Its
+   `detail` names the workspace and its template. Like any org cap, the refusal
+   pauses the campaign's graph. The proxies' turn gate (§"Boundary 1") does not
+   apply the breaker, because it does not resolve workspace configuration: a
+   session admitted before the trip finishes its turns.
+
+7. **The recorded state.** Each measurement is offered to
+   `workspace_breaker_states` (§"Database Tables"), which keeps one row per
+   workspace, window and window instance (**window epoch**, keyed by
+   `window_start_ms`). Only a transition writes: the first measurement of an
+   epoch, or a measurement in a state other than the recorded one. The trip of
+   an epoch is therefore recorded once, however many dispatches observe it, and
+   the next epoch gets a row of its own. Within an epoch spend only grows, so a
+   `tripped` window returns to `armed` only when its ceiling is raised. A later
+   trip of that epoch is a new transition. The breaker is measured when work is
+   dispatched into the workspace, so a trip is recorded at the first dispatch
+   after the ledger reaches the ceiling, not when the turn that reached it
+   settles. This row is the state that the Org-Chart view (M8) and the trip
+   escalation (M7) read.
+8. **Resumption.** A tripped breaker admits work again when its window rolls
+   over (the next epoch starts at zero spend), or when a top-up of its `org`
+   window raises the ceiling in force above the spend (item 4).
+9. **Not yet frozen: branch promotion.** The freeze depends on Enabled
+   Practices EP9 (operator decision of 2026-11-24, M6-1 (a)): it is built
+   when EP9's promotion workflow lands, owned by another campaign. EP9's
+   workflow, and any manual promotion route it adds, calls the dispatch
+   gate's breaker check before it promotes:
+   `workspace_breaker::measure` for the workspace, then
+   `WorkspaceBreaker::admit` with a zero reservation (`admit(0, Some(0))`:
+   nothing in flight and no amount of its own), and a refusal is the
+   `429 budget_exhausted` of item 6.
+   So a tripped breaker freezes promotion, and an armed or unlimited one
+   lets it through. Until then no server path promotes a branch, so none
+   can answer `budget_exhausted`. The automatic `agents` → `dev`
+   promotion is the workflow of
+   [Server-Initiated Workflows](Server-Initiated-Workflows.md#agents-to-dev-promotion)
+   (Enabled Practices EP9, planned), and no manual promotion route exists in
+   the server or the CLI. The `engineering-department` template's
+   `continuous-branch-promotion` heartbeat is workspace configuration only:
+   nothing materializes it into a scheduled task (the org-chart matches a
+   scheduled task to it by name). A scheduled task's fire creates a task as
+   `POST /api/v1/tasks` does, which the dispatch gate does not weigh, and the
+   promotion that agent prepares is its own repository work, not a server
+   request. The approval route for a trip that paused no session is the
+   approval card of M7 (operator decision of 2026-11-24, M6-2 (a)).
+10. **The trip's escalation page (M7).** A window found `tripped` pages the
+    workspace's `spend.approve` escalation chain, once per recorded trip
+    (`crates/ah-rest-server/src/workspace_breaker_escalation.rs`):
+    - **To whom.** The chain is the workspace's own organization context, the
+      one its policy resolves from (item 2):
+      `OrgContext::circuit_breaker_escalation_chain` (`[org.escalation]`
+      `spend.approve`, else `default`), its roles expanded in chain order to
+      the people who hold them (`circuit_breaker_escalation_people`, each
+      person once, at their first role). Its last role is the human of last
+      resort the template names (`CircuitBreakerPolicy.escalation_target_role`).
+      The page is **one** notification, the escalation item. It names the
+      chain's people in chain order (`extras.recipients`), the roles
+      (`extras.escalationChain`) and the human of last resort
+      (`extras.humanOfLastResort`), and is delivered, as an escalation chain
+      is read ("first reachable wins",
+      [Organizational Context](Organizational-Context.md) §"[escalation]"), to
+      the first of those people bound to an account (`ah-user-ids`), through
+      the server's `NotificationRouter`. Unlike a budget pause (§"Smart Inbox
+      Escalation & Notification Routing" item 2), no envelope filters the
+      chain: a trip suggests no top-up for an envelope to cover.
+    - **What it is.** The routing contract's `QuotaExceeded`, as for a budget
+      pause, with `extras.type = "workspace_breaker_tripped"`, urgency `high`
+      and `extras` naming the workspace, its template, the window, the
+      epoch's start, the ceiling in force, the spend and the time the trip was
+      recorded (microdollars and Unix milliseconds). Its text says which work
+      the breaker refuses and when it admits work again (item 8), and quotes
+      no dollar amount
+      ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+      It carries **no action** yet: a trip pauses no session, so no approval
+      route of §"Resuming via CLI, REST, and WebUI" applies to it. The
+      operator decided on 2026-11-24 (M6 operator question 2) that the item
+      will carry an approval of the breaker's window, raised by a
+      `spend.approve` holder through M5's override store and inbox card; that
+      card is built in a later M7 round and is not in the server yet. Nor is
+      it a Smart Inbox item (`GET /api/v1/inbox`), whose items are waiting
+      sessions: the page is in the recipient's notification inbox
+      (`GET /api/v1/notifications`, the WebUI inbox sink).
+    - **Once per window epoch.** The page is keyed by the recorded transition
+      (item 7), not by any in-memory state: its idempotency key is the
+      workspace, the window, the epoch's start and the ceiling in force of the
+      recorded `tripped` row, and the notification store keeps one
+      notification per key and tenant. Every measurement that finds a window
+      `tripped` reads that row and pages only when no notification of its key
+      exists. The measurement that recorded the trip therefore pages; a retry,
+      a further dispatch, a further settled turn (the breaker is measured at
+      dispatch, so a turn pages nothing until the next dispatch measures it)
+      and a restart page nothing; two concurrent attempts, in one server or
+      two, store one page; the next epoch, and a re-trip of the same epoch at
+      a ceiling an approval raised (item 7), are new rows with new keys and
+      page again. Each window of the breaker is paged for its own trip. No
+      migration is needed: the recorded row and the notification store hold
+      all of it.
+    - **A crash between the record and the page.** The page is published on a
+      task of its own after the transition is recorded (a route's sinks must
+      not hold the organization's spend lock the dispatch holds). A server
+      that stops in between leaves a `tripped` row with no page; the next
+      measurement of the workspace in that epoch (the next dispatch into it)
+      finds no notification of the row's key and pages, once. The guarantee
+      is therefore: at most one page per recorded trip, and at least one as
+      soon as the workspace is measured again in the trip's epoch. A trip
+      whose epoch ends with no further measurement after such a crash is
+      never paged; its window has rolled over and the breaker admits work
+      again (item 8). A page that could not be stored is logged and retried
+      the same way. A page that was stored but reached no sink (no route
+      selected one, or every selected sink failed) is logged and not retried,
+      since its key exists; the publish that lost a race to a concurrent one
+      is refused by the store before any sink runs. The dispatch's answer
+      never depends on the page.
+    - **Nobody to page.** A `zero-human` workspace with no `spend.approve` or
+      `default` chain is refused when its configuration is resolved (the
+      zero-human rule of
+      [Workspace Templates](Workspace-Templates.md#how-the-zero-human-keys-are-consumed)):
+      its org-chart answers `422` and every dispatch into it `500` (item 2),
+      so it never trips with nobody to page. A workspace in another autonomy
+      mode is not held to that rule: with no chain, with nobody holding the
+      chain's roles, or with nobody of the chain bound to an account, its trip
+      pages nobody, and the measurement that recorded the trip logs it with
+      the workspace, the window and the chain. So does a server with no
+      notification store.
+
 ---
 
 ## Graceful Pause, Smart Inbox Escalation, and Resumption Flow
@@ -674,7 +892,8 @@ The recorder writes one `BudgetCircuitBreakerTripped` per ceiling (scope,
 window, unit and the limit in force) and window epoch. The agent's refused
 retries while it is paused write no further trip events. Round B keeps the
 round A behaviour (the process is kept) and wakes it as § "Authority Check
-and Audit Trail" describes.
+and Audit Trail" describes. Round G1 retires it after a grace period (the
+paused-process retirement below).
 
 **M5 status (round E).** The `timestamp` of `BudgetCircuitBreakerTripped`, of
 `BudgetOverrideApproved` and of `SpendWarning` is in milliseconds since the
@@ -728,22 +947,57 @@ the rest of the run. It stops short of the run, or takes all of it when the
 run fills the page. Such runs are ordinary, since a seconds-era approval
 shares its resume's millisecond.
 
-**Proposed (awaiting operator approval of the exact rule and default; not
-implemented).** A `paused_by_budget` session's agent process is kept idle
-for a grace period, `[spend] paused_process_retire_after_secs` (default
-3600), and then retired the way a parked rate-limit wait is: the session
-goes dormant with its pause intact, and an approval resumes it through the
-dormant continuation (`--resume`), as the § "Authority Check and Audit
-Trail" wake rule already does for a session with no live process. `0`
-retires it at once. The default matches the longest prompt-cache TTL the
-Smart Inbox countdown tracks (1 hour). An approval inside that window
-resumes the live process with no restart, and that is the window in which
-an approval is cheapest. After it the prefix is cold anyway, so a restart
-costs little more, while an idle process would keep holding an executor
-slot and memory for a pause that may last days. The key is not in the
-`[spend]` schema above until this is approved, because strict schema
-validation refuses a key the resolver does not implement. Until this is
-approved the process is kept idle (the round A and B behaviour).
+**Paused-process retirement** (approved 2026-11-24 by the operator, relayed
+by fm-mgr, with a 90-minute default; implemented in round G1). A
+`paused_by_budget` session's agent process is kept idle for a grace period,
+`[spend] paused_process_retire_after_secs` (default 5400, 90 minutes), and
+then retired the way a parked rate-limit wait is: its process is retired
+with its workspace, snapshots and history kept, the session stays
+`paused_by_budget` with its pause intact, and an approval resumes it through
+the dormant continuation (`--resume`), which launches a fresh process, as the
+§ "Authority Check and Audit Trail" wake rule already does for a session with
+no live process. `0` retires it at the first pass. An approval inside the
+grace period resumes the live process with no restart, and that is the window
+in which an approval is cheapest (the Smart Inbox countdown tracks the
+prompt-cache TTLs, the longest of them one hour). After it the prefix is cold
+anyway, so a restart costs little more, while an idle process would keep
+holding an executor slot and memory for a pause that may last days. The
+operator approved the rule and its default; the details below are round
+G1's, pending the operator's review (M5 Spec Changes).
+
+- _The grace period_ runs from the trip (`BudgetPauseState.tripped_at_ms` of
+  the pause the session's timeline holds). It is read from the session's
+  effective `[spend]` policy, the layers the dispatch gate resolves
+  (§ "Layered Precedence and Monotonic Tightening"): a pinned value is a
+  ceiling a less-trusted layer can only lower, an unpinned one is replaced by
+  the more local layer's. Only `[spend]` itself takes the key; a department's
+  or a role's budget does not.
+- _The worker._ The server looks at every `paused_by_budget` session every 30
+  seconds. A session whose grace period has run out and whose agent process
+  this server runs (`AgentProcessOwnership::DaemonManaged`) has that process
+  retired (`TaskController::retire_agent_process`); the status is not
+  written. A session with no live process, or whose process this server did
+  not launch and cannot retire (`External`, an `ah agent start` in the user's
+  terminal), is left as it is. A session is retired once: afterwards it has no
+  live process. A server that runs no agent processes retires nothing. The
+  worker is the server's `paused-process retirer` dependency task
+  (`budget_pause::start_paused_process_retirer`, started with the
+  budget-pause coordinator by `server::start_budget_pause_workers`; one pass
+  is `budget_pause::retire_paused_processes`). It keeps no timer of its own:
+  each pass measures the grace from the trip's recorded time, so a server
+  restart neither resets nor loses it.
+- _An approval is never undone by a retirement._ A pass and an approval's
+  resume of the same session are serialized by a per-session lock
+  (`budget_pause::process_retirement_lock`). The resume holds it from reading
+  who runs the session's process until it has moved the session out of
+  `paused_by_budget`; the pass holds it while it re-reads the session's
+  status and retires the process, and retires it only while the session is
+  still `paused_by_budget`. So either the process is retired first and the
+  approval resumes the session through the dormant continuation, or the
+  approval resumes it first into its live process, which the pass keeps.
+- _Resume._ The approval's wake rule sees no live process and moves the
+  session to `paused`, and the dormant continuation launches a fresh process
+  with the conversation restored (step 5 of round B).
 
 ### Smart Inbox Escalation & Notification Routing
 
@@ -796,16 +1050,40 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    A sibling session's task-details page finds the campaign's item through
    `pausedSessions`.
 
-   The card follows
-   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
-   and shows no dollar value derived from API prices. A USD ceiling is shown
-   as the percentage used, and a token ceiling as its token figures. The
+   **Money on the card (operator decision, 2026-11-25).** Asked which money
+   the card shows under the amended
+   [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), the operator chose,
+   verbatim: "Subscription-equiv. $". The spend so far and the requested
+   top-up are to be shown in subscription-equivalent dollars, with the
+   labelled API-rate equivalent and the savings in the card's details.
+
+   This later decision governs the card. The operator's answer M5-5 of
+   2026-11-24 (relayed by fm-mgr) said the card shows money "in the
+   account's currency" once WUI-AREQ1 allows it; WUI-AREQ1 is now amended,
+   and the money form is the one above.
+
+   As implemented (2026-11-25): the full card's details list the window's
+   spend as **Real cost** and **API-equivalent cost**, with the cost popup's
+   names and tooltips. The budget's spend and ceilings are API-equivalent
+   dollars (`subscription_accounting`, and `InboxBudgetApproval.spend`
+   carries no real figure), so the real cost reads "not known: the budget
+   counts its spend at API rates" and no saving is shown. The API-equivalent
+   cost is the ceiling's spent amount against the ceiling for a USD ceiling
+   (`$5.02 of the $5.00 ceiling`), and otherwise the priced turns' cost when
+   the item carries the spend, with the unpriced turns counted. The
+   subscription-equivalent spend, the top-up in subscription-equivalent
+   dollars and the saving wait for the server to price the window's turns
+   at plan cost ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost))
+   and to convert a top-up into the ceiling's unit. ☐ **Pending (server,
+   owner: the Rust/gaps agent):** price the budget window at plan cost (the
+   spend so far in subscription-equivalent dollars and the saving against API
+   rates) and convert a top-up between the two units; budgets stay measured
+   in API-equivalent dollars internally unless a spec says otherwise. The headline stays a
+   share of the ceiling, and a token ceiling shows its token figures. The
    breakdown is in tokens, and the top sessions and models are shares of the
    window in the tripped unit. The cache line is time left ("Cache warm for
-   3m 40s"), with no "$ saved". The card contents listed above quote a spent
-   amount and a saving in dollars, and they await the reconciliation that
-   WUI-AREQ1 requires, which is an operator decision. Dollars appear only as
-   the top-up the operator authorizes. A USD ceiling offers **Approve +$10 &
+   3m 40s"). The top-ups the operator authorizes are budget amounts in the
+   ceiling's unit. A USD ceiling offers **Approve +$10 &
    Resume** and **Approve +$50 & Resume**. A dollar top-up cannot raise a
    token ceiling, so a token ceiling offers its suggested top-up instead
    (for example **Approve +600k tokens & Resume**). A subscription-window
@@ -821,9 +1099,10 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    next approver (a solo workspace) shows the
    `ah session resume <id> --approve-budget <delta>` command for the
    operator's terminal. A refusal that names a next approver names its role
-   and people. A `spend_top_up_invalid` refusal of a USD top-up is explained
-   without the server's `detail`, which quotes the window's spend in dollars;
-   a token ceiling's detail is in tokens and is shown. `spend_pause_already_approved` and `not_paused_by_budget`
+   and people. A `spend_top_up_invalid` refusal shows the server's `detail`:
+   for a USD top-up it quotes the window's spend at API rates, so it is shown
+   labelled ("API-equivalent dollars: $10.04 spent leaves …"); a token
+   ceiling's detail is in tokens. `spend_pause_already_approved` and `not_paused_by_budget`
    re-read the inbox.
 
    **M5 status (round D).** An approval from the card carries per-level
@@ -845,7 +1124,7 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    addition, held to the level's minimum on the card, or a new USD ceiling
    (`$30`), sent as `{ "mode": "set" }` and checked by the server, because
    the card shows no ceiling in force or spend to check it against
-   (WUI-AREQ1). The fields include `This session` (the `branch` level) and
+   (above). The fields include `This session` (the `branch` level) and
    the tripped level when its other windows would re-trip, and the refusal's
    line says other budgets of the session are at their limit, not higher
    ones. The command shown to a solo operator writes a new ceiling without
@@ -946,18 +1225,27 @@ Grammar for `--top-up <level>=<delta>` (repeatable, only with
   of the level in that unit that would re-trip, each by that amount
   (`--top-up org=+$30` raises the organization's week and month by $30.00
   each when both would re-trip), and must cover the largest of their gaps.
-- An absolute value is read as `--approve-budget`'s is: it must be above
-  both the window's spend and the ceiling in force, and is recorded as its
-  difference from the ceiling in force. It sets the one ceiling of its
-  level that would re-trip; when several ceilings of the level in the unit
-  would re-trip, it is refused (`422 spend_top_up_invalid`) and an addition
-  is asked for instead.
+- An absolute value is the new ceiling of **each** ceiling of its level in
+  the unit that would re-trip (operator decision of 2026-11-24, M5-1 (b)):
+  `--top-up org=$150` makes $150.00 the organization's week ceiling and its
+  month ceiling when both would re-trip. Each is recorded as its own
+  difference from its ceiling in force, so the two windows may be raised by
+  different amounts. It is refused (`422 spend_top_up_invalid`, naming the
+  window and the reason; nothing is written) when it would lower any of
+  those ceilings or leave any of them as it is (it is not above that
+  window's ceiling in force), or would leave any of those windows
+  re-tripping (it is not above that window's spend, or that window's spend
+  would still stand at its hard threshold). A ceiling of the level that
+  would not re-trip is left as it is.
 
 **No ceiling is ever topped up automatically.** An approval raises the
 tripped ceiling by `<delta>`. When that would leave any other ceiling of
 the session immediately re-tripping, the CLI, the REST API and the WebUI
 refuse the approval unless each such ceiling's level has an explicit
-top-up. An approval never resumes a session that would be paused again at
+top-up. The same holds for the own ceilings of every sibling session the
+approval resumes (the other sessions paused on the same ceiling; operator
+decision of 2026-11-24, M5-2 (a)): the refusal names each such sibling and
+its gap. An approval never resumes a session that would be paused again at
 once. A ceiling is immediately re-tripping when, after the approval, the
 spend of its window still fails the enforcer's hard-threshold rule, the
 same rule the transaction's verification uses:
@@ -1041,9 +1329,10 @@ a single database transaction:
      exceeds their envelope, reject with `403 Forbidden` (`spend_approval_forbidden`
      or `spend_envelope_exceeded`) and name the next role in `[org.escalation]`.
    - When raising the tripped ceiling alone would leave any other ceiling
-     of the session immediately re-tripping (an ancestor's, a narrower
-     level's, or another window of the tripped level; see the CLI section
-     above, under `ah session resume <id> --approve-budget <delta>`), reject
+     of the session, or any own ceiling of a sibling session the approval
+     resumes, immediately re-tripping (an ancestor's, a narrower level's,
+     or another window of the tripped level; see the CLI section above,
+     under `ah session resume <id> --approve-budget <delta>`), reject
      with `409 Conflict` (`spend_ancestor_top_up_required`)
      unless the approval tops up each such level explicitly by at least its
      minimum; the refusal lists `{ level, unit, minimum }` once for each
@@ -1262,7 +1551,9 @@ fm-mgr) extend round D as follows.
    several would, it is `422 spend_top_up_invalid`, because one new ceiling
    cannot be each of theirs while one amount raises them all. The resolved
    difference then meets the transaction's minimum check like any
-   addition.
+   addition. _Superseded by round G1 (below): an absolute value is the new
+   ceiling of each re-tripping window of its level, decided in the
+   transaction._
 4. _The tripped amount's range._ The tripped ceiling's own `amount` beyond
    `9223372036854775807` is `422 spend_top_up_invalid`, as a `topUps`
    amount is (round D left it a `500` from the ledger's insert).
@@ -1270,7 +1561,55 @@ fm-mgr) extend round D as follows.
    stands for. An approval through
    `POST /api/v1/tasks/{taskId}/approve-budget` also resumes the campaign's
    other sessions paused on the same ceiling, and their own narrower
-   ceilings (each sibling's `per_branch`) are not checked.
+   ceilings (each sibling's `per_branch`) are not checked. _Superseded by
+   round G1 (below): every resumed sibling's own ceilings are checked._
+
+**M5 status (round G1).** The operator's answers of 2026-11-24 (relayed by
+fm-mgr) change round D2's items 3 and 5 as follows.
+
+1. _An absolute top-up sets each re-tripping window_ (M5-1 (b)). A `set`
+   amount in `topUps[]` is passed to the ledger transaction as it is
+   (`BudgetTopUpAmount::Set`), not resolved before it. Inside the
+   transaction, for each ceiling of the level in the unit that would
+   re-trip, by the ceiling in force and the spend read under the
+   organization's serialization: the amount must be above the window's
+   ceiling in force (else it would lower the ceiling or leave it as it is),
+   above the window's spend, and leave the spend below its hard threshold
+   (`spent * 100 < amount * hard_limit_percent`). The first window that
+   fails, in the order the policy resolves its caps, refuses the approval
+   with `422 spend_top_up_invalid`, whose detail names the level, the
+   window (`org weekly`) and the reason; nothing is written. Otherwise each
+   such window gets its own `spend_budget_overrides` row whose delta is
+   its own difference from its ceiling in force, and the response's
+   `ancestors` lists each with its `delta` and `newLimit` (the amount). A
+   level none of whose ceilings would re-trip is still
+   `422 spend_top_up_not_required`. The minimum check of round D's item 3
+   applies to additions only: an absolute top-up was checked per window.
+   The envelope is charged the approval's largest single row, so an
+   absolute top-up of two windows charges the larger of its two
+   differences.
+2. _Every resumed sibling's ceilings_ (M5-2 (a)). The siblings are the
+   other sessions of the organization paused on the same ceiling (the same
+   `pause_key`), which item 4 of round B resumes on both routes: the task
+   route, and the session route of any one of them. For each sibling the
+   server resolves its other ceilings as for the session the pause stands
+   for (round D2 item 1, with the sibling's own role, campaign, department
+   and branch) and adds those that are not already among the session's (a
+   ceiling is one window and unit) to the ceilings the transaction checks.
+   A sibling's own ceiling therefore takes the same rules: when it would
+   re-trip it needs its level's explicit top-up (`--top-up branch=+$0.05`
+   raises the `per_branch` ceiling of every resumed session that would
+   re-trip, each by that amount, or, absolute, to that amount), and a top-up
+   of a level that would not re-trip anywhere is
+   `422 spend_top_up_not_required`. The `409 spend_ancestor_top_up_required`
+   refusal keeps one `topUpGaps` entry per level and unit, with the largest
+   gap over every checked session, and its detail names each sibling whose
+   own ceiling would re-trip with its gap ("session `<id>`'s own branch
+   ceiling needs at least +$0.05"). The wire body is unchanged.
+3. _Not checked._ A session that an approval resumes because it was paused
+   on another ceiling the approval raised (round D item 6) is not a sibling
+   of the pause, and its other ceilings are not checked (an operator
+   question, M5 Outstanding Tasks).
 
 A message delivered to a `paused_by_budget` session, a Manager decision for
 one, and a plain `POST /sessions/{id}/resume` are refused with
@@ -1366,6 +1705,21 @@ The milestone that first serves them on the hosted plane designs their grants.
      `delta_microdollars BIGINT NULL`, `delta_tokens BIGINT NULL`,
      `approved_by_user_id TEXT NULL`, `approved_by_person_id TEXT NULL`,
      `reason TEXT NULL`, `created_at_ms BIGINT NOT NULL`
+4. **`workspace_breaker_states`** (the recorded state of each workspace's
+   circuit breaker, §"Workspace-Template Circuit Breaker"; migration
+   `20261123000100_workspace_breaker_states`, milestone M6):
+   - `org_id TEXT NOT NULL`, `workspace_uid TEXT NOT NULL` (the catalog
+     identity, `ws_<ULID>`), `window_kind TEXT NOT NULL` (`daily`, `monthly`),
+     `window_start_ms BIGINT NOT NULL` (the window epoch, as in
+     `spend_window_rollups`)
+   - `state TEXT NOT NULL` (`unlimited`, `armed`, `tripped`)
+   - `ceiling_microdollars BIGINT NULL` (the ceiling in force; `NULL` when
+     unlimited), `spent_microdollars BIGINT NOT NULL` and
+     `transitioned_at_ms BIGINT NOT NULL`: the reading of the last transition
+   - `PRIMARY KEY (org_id, workspace_uid, window_kind, window_start_ms)`
+   - Written only on a transition (`WorkspaceBreakerStore::record`, one guarded
+     statement per write, so of two concurrent measurements only one reports
+     it). Hosted posture as for the ledger: class U, `UNSERVED_TENANT_TABLES`.
 
 ### REST Endpoints (`crates/ah-rest-server`)
 

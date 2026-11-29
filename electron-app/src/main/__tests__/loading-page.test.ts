@@ -25,7 +25,8 @@ test.describe('loading page', () => {
   test('draws the mark, the name and the starting status on the WebUI page colour', () => {
     const html = loadingPageHtml('Agent Harbor');
     expect(html).toContain(`background: ${LOADING_PAGE_BACKGROUND}`);
-    expect(LOADING_PAGE_BACKGROUND).toBe('#05070d');
+    // Graphite's page, what `system` shows on a dark OS (Themes.md THM-5a).
+    expect(LOADING_PAGE_BACKGROUND).toBe('#181818');
     expect(html).toContain('>Agent Harbor</div>');
     expect(html).toContain(`id="${LOADING_STATUS_ELEMENT_ID}"`);
     expect(html).toContain(`>${LOADING_STATUS_STARTING}</div>`);

@@ -140,15 +140,22 @@ const NARROW_HEIGHT: u16 = 24;
 
 /// Give `vm` the live recorder's native status row as
 /// `SwitchableSession::for_live_recording` sets it up: the shortcut widgets
-/// by their post-leader keys, the switch affordance among them, and the
-/// leader caption (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5,
-/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ14).
+/// by their post-leader keys and the leader caption, with no switch
+/// affordance (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4, SVSB-AREQ14).
 fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     let keymap = ah_tui::settings::Settings::default().keymap();
     vm.show_switch_affordance = true;
-    // The switch by its post-leader key (SVSB-AREQ1).
-    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("t"));
-    vm.switch_after_leader = true;
+    // The switch is named by its post-leader key but left out of the row
+    // (SVSB-AREQ4).
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(
+        ah_tui::live_keys::command_key_label(
+            &keymap,
+            ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi,
+        )
+        .as_deref(),
+    );
+    vm.switch_hidden_in_row = true;
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
     vm.live_status = Some(LiveStatusRow::default());
     vm.status_shortcuts = ah_tui::live_keys::live_status_shortcuts(
@@ -186,8 +193,8 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "? All shortcuts 3 halts \u{2022} 5 changes AH TUI Ctrl+6 \u{2026}",
-        "All shortcuts, compact health labels, the short switch and the compact caption"
+        words, "? All shortcuts 3 halts \u{2022} 5 changes Ctrl+6 \u{2026}",
+        "All shortcuts, compact health labels and the compact caption; no switch (SVSB-AREQ4)"
     );
     assert!(
         row.ends_with("Ctrl+6 \u{2026}"),

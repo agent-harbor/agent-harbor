@@ -322,8 +322,10 @@ for line in sys.stdin:
                         agent: None,
                         workers: &[],
                         priority: Default::default(),
+                        origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
                         description: None,
                         name: None,
+                        manager: None,
                     })
                     .await;
             });
@@ -985,8 +987,10 @@ mod settlement {
                     agent: None,
                     workers: &[],
                     priority: Default::default(),
+                    origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
                     description: None,
                     name: None,
+                    manager: None,
                 })
                 .await;
             ah_cli::session_report::start_report(

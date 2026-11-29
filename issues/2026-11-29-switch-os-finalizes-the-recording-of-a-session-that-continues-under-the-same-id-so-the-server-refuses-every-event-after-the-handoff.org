@@ -1,0 +1,142 @@
+#+TITLE: switch-os finalizes the recording of a session that continues under the same id, so the server refuses every event after the handoff
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 1281895a2
+  :area: specs/Session-Leadership-Migration.md, specs/Auto-Daemonization.md, crates/ah-cli/src/agent/command.rs, crates/ah-rest-server/src/handlers/recording.rs
+  :kind: contradiction
+  :severity: high
+  :source: spec-review campaign 2026-11 round 2 (deep-think review of the durability-ha cluster, batch r2bah-b14), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Session leadership migration finalizes the session's server recording
+  before the handoff. The same session then continues on the target
+  executor, and the streaming contract says a finalized recording takes no
+  more records.
+
+  =specs/Session-Leadership-Migration.md= § "Migration Flow", step 1:
+
+  #+begin_quote
+  the command **blocks
+  until the server's `acknowledged_seq` covers all frames** (then `recording/finalize`).
+  #+end_quote
+
+  Same section, step 6: "The server resumes the session on the target
+  executor through the [`Session`](Session-Lifecycle.md) continuation path
+  (restore + regenerate session file + launch with the agent's resume
+  flag)", and "the continuation's `ah agent start` re-binds it from the
+  session row". Step 7 then records a session-leadership-migration event
+  on the session. The session keeps its row and its id.
+
+  =specs/Auto-Daemonization.md= § "AHR streaming upstream", item 3:
+
+  #+begin_quote
+  A finalized recording is
+  complete, and the server takes no more of it.
+  #+end_quote
+
+  The one way to reopen a finalized recording does not cover this case.
+  =specs/Fleet-Session-Archive.md= § "Recording generation": "Sessions whose
+  recording the server ingests from the running session
+  (`recording_generation` `NULL`: live, direct and continuation sessions)
+  are not affected".
+
+  The code does what the text says. =crates/ah-cli/src/agent/command.rs=
+  (the =switch-os= flush): "The full history is now durable on the server:
+  finalize the upstream recording at the flushed high-water-mark.",
+  followed by =uploader.finalize(session_id, acked).await?;=.
+  =crates/ah-rest-server/src/handlers/recording.rs= =refuse_finalized= /
+  =finalized_response= answers an append to a finalized recording with
+  =409= and ={"error": "session finalized", ...}=, which tells the uploader
+  to stop resending. =crates/ah-local-db/src/models.rs=
+  =RecordingsIndex::reopen=: "Only the import registration calls this; live
+  sessions keep the one-way finalize."
+
+  So every event of the migrated session after step 1 (the step-7 handoff
+  event, and every prompt, tool call and terminal frame on the target) is
+  refused by the server recording, and the uploader stops resending it.
+
+* Expected
+
+  One recording contract for a session that changes executor, stated once.
+  The step-1 guarantee ("the server holds the session's complete history
+  before any handoff") needs the flush to be acknowledged; it does not need
+  the recording to be finalized. Which rule governs is the owner's choice
+  (see * Decision needed).
+
+* Evidence
+
+  Measured by a comparison over the documents and the code at agent-harbor
+  =1281895a2= (branch =agents=; the cited specs are unchanged since the
+  review snapshot =f75b7d7ab=, =git diff --stat f75b7d7ab..1281895a2= over
+  them prints nothing):
+
+  #+begin_example
+  $ rg -n 'then .recording/finalize.|A finalized recording is|complete, and the server takes no more|one-way finalize' specs/Session-Leadership-Migration.md specs/Auto-Daemonization.md crates/ah-local-db/src/models.rs
+  specs/Session-Leadership-Migration.md:112:   until the server's `acknowledged_seq` covers all frames** (then `recording/finalize`). This
+  specs/Auto-Daemonization.md:2151:   `daemon.recordings.keepLocalCopy` is true. A finalized recording is
+  specs/Auto-Daemonization.md:2152:   complete, and the server takes no more of it. So a session that only
+  crates/ah-local-db/src/models.rs:3982:    /// sessions keep the one-way finalize. A no-op on an open recording or a
+  $ rg -n 'uploader.finalize|"session finalized"' crates/ah-cli/src/agent/command.rs crates/ah-rest-server/src/handlers/recording.rs
+  crates/ah-rest-server/src/handlers/recording.rs:676:        "error": "session finalized",
+  crates/ah-cli/src/agent/command.rs:450:        uploader.finalize(session_id, acked).await?;
+  $ rg -n 'continuation sessions\)' specs/Fleet-Session-Archive.md
+  574:    (`recording_generation` `NULL`: live, direct and continuation sessions)
+  #+end_example
+
+  The behaviour of the running system was inferred from reading the code;
+  nothing was built or run. An independent reader (a fresh sub-agent that
+  saw only the claim and the documents) upheld the claim as a
+  contradiction, high, and found the code above. It found no plan item
+  that reconciles the finalize with continuation appends, and no existing
+  record (the nearest, =2026-11-03-a-finalize-the-server-answers-404-is-retried-forever=,
+  is about a retry loop).
+
+  Searched =issues/= at =1281895a2= and its history for =recording/finalize=,
+  =finalized recording=, =switch-os=, =Leadership-Migration=: no record of
+  this defect.
+
+* Related
+
+  - [[file:../specs/Session-Leadership-Migration.md][Session-Leadership-Migration.md]] § "Migration Flow" (steps 1, 6, 7) and the reused-primitives table ("event spool → `POST /recording/append` → ack → `finalize`"), which states the same step a second time.
+  - [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § "AHR streaming upstream".
+  - [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] § "Recording generation".
+  - =crates/ah-rest-server/tests/switch_os_handoff.rs= (no append or finalize assertion today).
+
+* Confirmation
+
+  The contradiction is confirmed by the comparison under * Evidence.
+
+  The code claim needs an integration test against a real REST server,
+  next to =crates/ah-rest-server/tests/switch_os_handoff.rs=: run =ah agent switch-os= on a
+  recorded session, then append frames for the same =session_id= from the
+  continuation's uploader. Today it is expected to get =409= with
+  ="error": "session finalized"= and no new frames in the server's
+  =events.ahr=; under the proposed decision the frames are accepted and the
+  recording is finalized once, when the session ends. Linux is enough for
+  the server half; the migration itself crosses operating systems.
+
+* Decision needed
+
+  Does a migration finalize the session's server recording?
+
+  - *No (proposed).* Step 1 flushes and blocks until acknowledged, and does
+    not finalize; the recording is finalized once, when the session ends,
+    wherever it ends. Document change: step 1 and the reused-primitives
+    row of =Session-Leadership-Migration.md=. Code change: drop the
+    =finalize= call from the =switch-os= flush in
+    =crates/ah-cli/src/agent/command.rs=.
+  - *Yes, in segments.* Each executor's run of the session is its own
+    recording segment, finalized when that run ends, under a stable session
+    id with a stated order between segments. Document change: a segment
+    model in =Auto-Daemonization.md= and =Fleet-Session-Archive.md=
+    (generations today are for imports only). Code change: the recordings
+    index, the append and finalize routes and every reader of a session's
+    recording.
+
+  The order of authority does not settle it: each document is consistent
+  on its own, and neither names the other's case.

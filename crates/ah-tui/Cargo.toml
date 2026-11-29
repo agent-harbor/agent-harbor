@@ -33,6 +33,7 @@ ah-command-trace-proto = { workspace = true }
 # it to the command-trace bridge the shim asks before a destructive exec
 # (`src/session_safety.rs`).
 ah-command-trace-server = { workspace = true }
+ah-composer-complete = { workspace = true }
 # HD-AREQ5: the recorder refuses captured LLM traffic in a third-party-grant
 # session and redacts it again before writing it to the AHR file
 # (`src/record.rs`, `RecorderLlmTrafficPolicy`).
@@ -49,6 +50,7 @@ ah-fs-snapshots-traits = { workspace = true }
 # against (`specs/Halt-Mechanisms.md`), and the closed detector vocabularies
 # it is generated from.
 ah-hang-diag = { workspace = true }
+ah-intents = { workspace = true }
 # The recorder's request-capture notification sink listens on it.
 ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }
@@ -99,6 +101,9 @@ mock-agent = { workspace = true }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 once_cell = "1.0"
+# The account poll's jitter draws (`view_model::account_popup`, RA-M11),
+# seedable so a test draws the same waits every run.
+rand = { version = "0.8", features = ["std", "std_rng"] }
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
 # The model names and the activity presentation rules are regex tables shared

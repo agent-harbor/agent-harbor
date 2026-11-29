@@ -260,6 +260,10 @@ pub struct RemoteStatus {
     /// of the status document, only of the metrics exposition.
     #[serde(skip)]
     pub loss: super::loss_metrics::LossStatus,
+    /// The usage metrics (EWS12, `super::usage_metrics`); not part of the
+    /// status document, only of the metrics exposition.
+    #[serde(skip)]
+    pub usage: super::usage_metrics::UsageSnapshot,
     /// The selection and admission counters (OBS-AREQ17, milestone EWS11);
     /// only of the metrics exposition, never of the status document.
     #[serde(skip)]
@@ -664,6 +668,12 @@ impl RemoteStatus {
                     statuses.iter().map(|status| (status.agent.clone(), status.account.clone())),
                 ),
         );
+        // M6c: each served account's plan, for the `plan` label of its token
+        // counter, resolved before the counter's series are seeded.
+        accounts.usage_metrics.set_plans(accounts.source.served_plan_tiers().await);
+        // RUM-AREQ5: the rare usage series of every account served exist at 0
+        // before their first event.
+        accounts.usage_metrics.seed_accounts(served.iter().cloned());
         // The cap in force of every account served: the bound the admission
         // stage applied at its latest selection, else the configured cap.
         let settings = accounts.source.settings();
@@ -715,6 +725,7 @@ impl RemoteStatus {
             verifier: sources.verifier.clone(),
             cold_cache_loss: accounts.cold_cache.snapshot(),
             loss,
+            usage: accounts.usage_metrics.snapshot(),
             selection: SelectionSnapshot {
                 caps,
                 ..accounts.selection_counters.snapshot()
@@ -738,10 +749,9 @@ impl RemoteStatus {
 /// Labels are `agent`, `account` and `cause` only; the model enters through
 /// the price-ratio table in [`crate::cold_cache_loss`], never as a label.
 ///
-/// Writes nothing while no cold turn has been counted: a process that has no
-/// account cache ledger (today `serve-remote`) must keep its exposition
-/// byte-identical, and `tests/admin_surface.rs` pins the exact set of families
-/// it describes.
+/// Writes nothing while no cold turn has been counted (LOSS-AREQ3: the three
+/// families are absent until the first cold turn). Why no turn was cold is
+/// what [`render_cold_cache_classes`] shows from the first scrape.
 pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
     if snapshot.is_empty() {
         return;
@@ -781,6 +791,25 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
     );
 }
 
+/// `ah_llm_proxy_cold_cache_classified_turns_total{class}`
+/// (`specs/Loss-Metrics.md` LOSS-AREQ4, milestone LSM8): every completed turn
+/// the cold-cache classifier saw, by the class it fell in. All seven classes
+/// are written from the first scrape, at 0, so a fleet with no cold turn shows
+/// which rule excluded its turns. No agent, account or session label: the
+/// class set is closed and the family has exactly seven series.
+pub fn render_cold_cache_classes(text: &mut PrometheusText, snapshot: &ColdCacheLossSnapshot) {
+    text.family(
+        "cold_cache_classified_turns_total",
+        MetricKind::Counter,
+        "Completed turns the cold-cache classifier saw, by class (cold, not_served, first_turn, \
+         new_prefix, nothing_was_warm, cache_read, no_cache_write).",
+        crate::cold_cache_loss::TURN_CLASSES
+            .iter()
+            .zip(snapshot.classified)
+            .map(|(class, count)| (vec![("class", (*class).to_string())], count as f64)),
+    );
+}
+
 // --- Selection and admission counters (OBS-AREQ17 § 4.9, EWS11): kept apart
 // from the other exporters' code. ---
 
@@ -805,7 +834,7 @@ pub fn render_cold_cache_loss(text: &mut PrometheusText, snapshot: &ColdCacheLos
 /// # Cardinality (LOSS-INV3)
 ///
 /// Labels are the agent, as `account_bindings_total` writes it, and closed
-/// sets: per agent 4 reset-order, 30 admission, 9 over-cap and 9 limit-event
+/// sets: per agent 4 reset-order, 90 admission, 9 over-cap and 9 limit-event
 /// series; per account served one cap series and 3 interrupted-session series.
 /// No session id, prompt, model or path.
 #[derive(Debug, Default)]
@@ -820,12 +849,13 @@ struct SelectionCounts {
     agents: std::collections::BTreeSet<String>,
     /// New bindings by (agent, reset-order outcome).
     reset_order: std::collections::BTreeMap<(String, super::selection::ResetOrderOutcome), u64>,
-    /// Openings by (agent, decision, cause).
+    /// Openings by (agent, decision, cause, window).
     admission: std::collections::BTreeMap<
         (
             String,
             super::selection::AdmissionDecision,
             super::selection::AdmissionCause,
+            super::selection::AdmissionWindow,
         ),
         u64,
     >,
@@ -916,16 +946,21 @@ impl SelectionCounters {
     }
 
     /// Count one capture-session opening of `agent` decided as `decision`
-    /// for `cause` (`admission_decisions_total`).
+    /// for `cause`, on an account gated on `window`
+    /// (`admission_decisions_total`).
     pub fn record_admission(
         &self,
         agent: &str,
         decision: super::selection::AdmissionDecision,
         cause: super::selection::AdmissionCause,
+        window: super::selection::AdmissionWindow,
     ) {
         let mut counts = self.counts();
         counts.agents.insert(agent.to_string());
-        let count = counts.admission.entry((agent.to_string(), decision, cause)).or_insert(0);
+        let count = counts
+            .admission
+            .entry((agent.to_string(), decision, cause, window))
+            .or_insert(0);
         *count = count.saturating_add(1);
     }
 
@@ -941,7 +976,9 @@ impl SelectionCounters {
 
     /// The counters now, every known agent with its whole closed sets.
     pub fn snapshot(&self) -> SelectionSnapshot {
-        use super::selection::{AdmissionCause, AdmissionDecision, SelectionReason};
+        use super::selection::{
+            AdmissionCause, AdmissionDecision, AdmissionWindow, SelectionReason,
+        };
         let counts = self.counts();
         let reset_order = counts
             .agents
@@ -965,16 +1002,21 @@ impl SelectionCounters {
             .iter()
             .flat_map(|agent| {
                 AdmissionDecision::ALL.into_iter().flat_map(move |decision| {
-                    AdmissionCause::ALL.into_iter().map(move |cause| (agent, decision, cause))
+                    AdmissionCause::ALL.into_iter().flat_map(move |cause| {
+                        AdmissionWindow::ALL
+                            .into_iter()
+                            .map(move |window| (agent, decision, cause, window))
+                    })
                 })
             })
-            .map(|(agent, decision, cause)| AdmissionCount {
+            .map(|(agent, decision, cause, window)| AdmissionCount {
                 agent: agent.clone(),
                 decision: decision.as_str(),
                 cause: cause.as_str(),
+                window: window.as_str(),
                 count: counts
                     .admission
-                    .get(&(agent.clone(), decision, cause))
+                    .get(&(agent.clone(), decision, cause, window))
                     .copied()
                     .unwrap_or(0),
             })
@@ -1098,6 +1140,9 @@ pub struct AdmissionCount {
     /// `five_hour`, `weekly`, `max_concurrent`, `entitlement_unknown`,
     /// `other` or `none`.
     pub cause: &'static str,
+    /// `five_hour`, `weekly` or `none`: the window that gated the account
+    /// the decision is about (`MAS-AREQ9`).
+    pub window: &'static str,
     /// Openings since the start.
     pub count: u64,
 }
@@ -1143,8 +1188,10 @@ pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &Selection
         "admission_decisions_total",
         MetricKind::Counter,
         "Capture-session openings that reached the admission stage, by decision (admitted, \
-         denied, deferred, overridden, unavailable) and cause (five_hour, weekly, \
-         max_concurrent, entitlement_unknown, other, none). Named, affinity and associated \
+         denied, deferred, overridden, unavailable), cause (five_hour, weekly, \
+         max_concurrent, entitlement_unknown, other, none) and the window that gated the \
+         account the decision is about (five_hour, weekly; none for an opening refused \
+         with no account, the concurrency-cap wait and a load fallback). Named, affinity and associated \
          bindings are made without admission and not counted. No code path produces \
          entitlement_unknown yet, nor denied with max_concurrent (the load fallback binds \
          an opening whose candidates are all at the cap).",
@@ -1154,6 +1201,7 @@ pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &Selection
                     ("agent", count.agent.clone()),
                     ("decision", count.decision.to_string()),
                     ("cause", count.cause.to_string()),
+                    ("window", count.window.to_string()),
                 ],
                 count.count as f64,
             )
@@ -1323,6 +1371,8 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
     let mut text = PrometheusText::new();
     render_traffic(&mut text, &status.traffic);
     render_cold_cache_loss(&mut text, &status.cold_cache_loss);
+    render_cold_cache_classes(&mut text, &status.cold_cache_loss);
+    super::usage_metrics::render_usage(&mut text, &status.usage);
     render_selection_counters(&mut text, &status.selection);
 
     let account_labels = |account: &AccountStatus| {
@@ -1642,6 +1692,7 @@ mod tests {
             },
             generated_at_ms: 1,
             cold_cache_loss: ColdCacheLossSnapshot::default(),
+            usage: Default::default(),
             ca: CaStatus {
                 sha256: "ab".repeat(32),
                 not_after,
@@ -1975,8 +2026,8 @@ mod tests {
     }
 
     /// EWS11 T11 (the admission, cap and over-cap families): described with no
-    /// sample, then exactly their closed sets (30 admission and 9 over-cap
-    /// series per agent, one cap series per account), the account label as
+    /// sample, then exactly their closed sets (90 admission (5 decisions x 6
+    /// causes x 3 windows) and 9 over-cap series per agent, one cap series per account), the account label as
     /// the other `account_*` families write it.
     #[test]
     fn the_admission_and_cap_families_have_their_closed_sets() {
@@ -2006,7 +2057,7 @@ mod tests {
         let count = |prefix: &str| text.lines().filter(|line| line.starts_with(prefix)).count();
         assert_eq!(
             count("ah_llm_proxy_admission_decisions_total{agent=\"claude\","),
-            30,
+            90,
             "{text}"
         );
         assert_eq!(
@@ -2062,6 +2113,7 @@ mod tests {
                 ..Default::default()
             },
             usage_headers: Default::default(),
+            local_answer: false,
         };
         counters.record_exchange(&capture(200, 10));
         counters.record_exchange(&capture(429, 30));

@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The selected exchange (specs/LLM-Traffic-Visualizer.md LTV-AREQ4): a
- * header line with the facts of the call and its GUI, TUI and Copy buttons,
- * `◀ ▶` within its thread, and the tabs Turn (the default), Conversation,
- * Request, Response, Timing and Diff, keyed 1–6. The Terminal tab is gone:
- * the TUI button switches the centre view to the terminal at this moment.
+ * header line with the facts of the call and its Copy menu, `◀ ▶` within its
+ * thread, and the tabs Turn (the default), Conversation, Request, Response,
+ * Timing and Diff, keyed 1–6. The header has no GUI or TUI buttons (the
+ * operator, 2026-11-21: they duplicate the view switch); this moment in the
+ * GUI or the TUI is the row's context menu and the `g` / `T` keys.
  */
 
 import { createMemo, For, Show, Switch, Match, type JSX } from 'solid-js';
@@ -29,7 +30,7 @@ import type { CopyKind } from './traffic-copy';
 import { ConversationTab, ExchangeName, noBodyReason, TurnTab } from './ChatBlocks';
 import { DiffTab } from './DiffTab';
 import { TimingTab } from './TimingTab';
-import { laneColor, shortThread } from './TrafficTable';
+import { laneChipStyle, shortThread } from './TrafficTable';
 import { MenuItem, PopupMenu } from './TrafficToolbar';
 
 export const DETAIL_TABS = [
@@ -62,8 +63,6 @@ export interface ExchangeDetailProps {
   onTab: (tab: DetailTab) => void;
   utc: boolean;
   onOpenExchange: (id: string) => void;
-  onGui?: (() => void) | undefined;
-  onTui?: (() => void) | undefined;
   onCopy: (kind: CopyKind) => void;
   copyOpen: boolean;
   onCopyOpen: (open: boolean) => void;
@@ -74,10 +73,14 @@ export interface ExchangeDetailProps {
   onStep: (by: -1 | 1) => void;
 }
 
-const TAB_SELECTED = 'bg-brand/15 text-brand shadow-sm';
-const TAB_IDLE = 'text-secondary hover:bg-surface-hover hover:text-primary';
-const ICON_BUTTON =
-  'rounded-md px-1.5 py-0.5 text-[11px] text-secondary hover:bg-surface-hover hover:text-primary disabled:opacity-40';
+/**
+ * `◀ ▶` and maximize: a 24 px square in the toolbar toggles' bordered look
+ * (VIEW-25, WUI-HF-8), so the header's actions read as buttons at rest.
+ */
+const STEP_BUTTON = 'btn btn-secondary btn-sm w-6 flex-none px-0 text-[11px]';
+/** A text action of the header (Copy ▾, Show list): the same look, sized by its label. */
+const textButton = (on = false) =>
+  `btn btn-secondary btn-sm flex-none gap-1 ${on ? 'bg-surface-hover text-heading' : ''}`;
 
 export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
   let copyButton: HTMLButtonElement | undefined;
@@ -143,8 +146,9 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
         >
           <button
             type="button"
-            class={ICON_BUTTON}
+            class={STEP_BUTTON}
             aria-label="Previous exchange (k)"
+            disabled={props.position.index <= 0}
             onClick={() => props.onStep(-1)}
           >
             ◀
@@ -154,8 +158,9 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
           </span>
           <button
             type="button"
-            class={ICON_BUTTON}
+            class={STEP_BUTTON}
             aria-label="Next exchange (j)"
+            disabled={props.position.index >= props.position.count - 1}
             onClick={() => props.onStep(1)}
           >
             ▶
@@ -163,7 +168,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
           <span class="flex-1" />
           <button
             type="button"
-            class={ICON_BUTTON}
+            class={textButton()}
             onClick={() => props.onMaximize()}
             title="Show the list (z)"
           >
@@ -174,7 +179,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
       <Show
         when={detail()}
         fallback={
-          <div class="p-3 text-xs text-muted">
+          <div class="p-3 text-xs text-secondary">
             <Show
               when={props.error}
               fallback={props.loading ? 'Loading the exchange…' : 'Select an exchange.'}
@@ -187,15 +192,21 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
         {d => (
           <>
             <div
-              class="flex flex-none flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-bdr-subtle px-2 py-1 text-[11px]"
+              class="flex flex-none flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-bdr-subtle px-2 py-1 text-xs"
               data-testid="detail-header"
             >
-              <span class="flex items-center gap-0.5">
+              <span class="flex items-center gap-1">
                 <button
                   type="button"
-                  class={ICON_BUTTON}
+                  class={STEP_BUTTON}
                   disabled={!sameThread(-1)}
                   aria-label="Previous exchange of the thread (K)"
+                  title={
+                    sameThread(-1)
+                      ? `Previous exchange of the thread: ${nameOf(sameThread(-1)!)} (K)`
+                      : 'The first exchange of the thread'
+                  }
+                  data-testid="detail-previous"
                   onClick={() => sameThread(-1) && props.onOpenExchange(sameThread(-1)!)}
                 >
                   ◀
@@ -203,20 +214,23 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
                 <span class="font-mono font-semibold">#{d().summary.seq}</span>
                 <button
                   type="button"
-                  class={ICON_BUTTON}
+                  class={STEP_BUTTON}
                   disabled={!sameThread(1)}
                   aria-label="Next exchange of the thread (J)"
+                  title={
+                    sameThread(1)
+                      ? `Next exchange of the thread: ${nameOf(sameThread(1)!)} (J)`
+                      : 'The last exchange of the thread'
+                  }
+                  data-testid="detail-next"
                   onClick={() => sameThread(1) && props.onOpenExchange(sameThread(1)!)}
                 >
                   ▶
                 </button>
               </span>
               <span
-                class="rounded px-1 text-[10px]"
-                style={{
-                  color: laneColor(props.row?.thread?.lane ?? 0),
-                  'background-color': `${laneColor(props.row?.thread?.lane ?? 0)}1f`,
-                }}
+                class="rounded px-1 text-[11px]"
+                style={laneChipStyle(props.row?.thread?.lane ?? 0)}
               >
                 {shortThread(props.row?.thread?.label)}
               </span>
@@ -227,33 +241,11 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
               >
                 {header().join(' · ')}
               </span>
-              <span class="ml-auto flex items-center gap-0.5">
-                <Show when={props.onGui}>
-                  <button
-                    type="button"
-                    class={ICON_BUTTON}
-                    title="The feed at this moment (g)"
-                    data-testid="detail-gui"
-                    onClick={() => props.onGui?.()}
-                  >
-                    GUI
-                  </button>
-                </Show>
-                <Show when={props.onTui}>
-                  <button
-                    type="button"
-                    class={ICON_BUTTON}
-                    title="The terminal at this moment (T)"
-                    data-testid="detail-tui"
-                    onClick={() => props.onTui?.()}
-                  >
-                    TUI
-                  </button>
-                </Show>
+              <span class="ml-auto flex items-center gap-1">
                 <button
                   ref={copyButton}
                   type="button"
-                  class={ICON_BUTTON}
+                  class={textButton(props.copyOpen)}
                   aria-haspopup="menu"
                   aria-expanded={props.copyOpen}
                   title="Copy (c)"
@@ -265,7 +257,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
                 <Show when={!props.maximized}>
                   <button
                     type="button"
-                    class={ICON_BUTTON}
+                    class={STEP_BUTTON}
                     title="Maximize the detail (z)"
                     aria-label="Maximize the detail"
                     onClick={() => props.onMaximize()}
@@ -308,7 +300,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
               </PopupMenu>
             </Show>
             <div
-              class="flex flex-none items-center gap-1 border-b border-bdr-subtle px-2 py-1"
+              class="flex flex-none items-end gap-1 overflow-x-auto border-b border-bdr-subtle px-2"
               role="tablist"
               aria-label="Exchange detail tabs"
             >
@@ -319,7 +311,7 @@ export function ExchangeDetail(props: ExchangeDetailProps): JSX.Element {
                     role="tab"
                     aria-selected={props.tab === id}
                     aria-keyshortcuts={String(index() + 1)}
-                    class={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition-colors ${props.tab === id ? TAB_SELECTED : TAB_IDLE}`}
+                    class="tab -mb-px"
                     data-tab={id}
                     onClick={() => props.onTab(id)}
                   >
@@ -422,17 +414,18 @@ export function DetailError(props: {
 }): JSX.Element {
   return (
     <div
-      class="flex items-center gap-2 rounded border border-status-error/40 bg-status-error/10 px-2 py-1 text-[11px]"
+      class="flex items-center gap-2 rounded-md border border-status-error/40 bg-status-error-bg px-2 py-1 text-xs text-status-error-text"
       role="alert"
       data-testid="detail-error"
     >
+      <span aria-hidden="true">⚠</span>
       <span>
         Could not read {props.id ? <span class="font-mono">{props.id}</span> : 'the exchange'}:{' '}
         {props.message}
       </span>
       <button
         type="button"
-        class="ml-auto rounded px-2 py-0.5 text-brand hover:bg-brand/10"
+        class="btn btn-secondary btn-sm ml-auto"
         onClick={() => props.onRetry()}
       >
         Retry

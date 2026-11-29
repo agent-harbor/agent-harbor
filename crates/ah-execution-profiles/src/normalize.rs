@@ -127,6 +127,9 @@ pub struct TaskLaunchInput {
     /// (`specs/Inbox-Prioritization.md`, Session Priority): how the caller
     /// ranks the work, not how it executes.
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The front-end that creates the task (`specs/Session-Lifecycle.md`
+    /// FES-AREQ10): who asked, not how the work executes.
+    pub origin_front_end: Option<ah_domain_types::OriginFrontEnd>,
     /// The supervisor of the sub-session envelope: bound at launch.
     pub sub_session_supervisor: Option<SubSessionSupervisor>,
     /// The execution profile the launch names and its explicit overrides: the
@@ -142,6 +145,15 @@ pub struct TaskLaunchInput {
     /// rebuilt from its contract keeps it; dropping it would hand the agent
     /// every tool of its CLI while the caller believed it had bounded them.
     pub allowed_tools: Option<Vec<String>>,
+    /// The inline sandbox's read-only carve-outs (`sandbox.ro-paths`).
+    ///
+    /// Launch input rather than a profile field: below a hidden path a
+    /// read-only carve-out re-exposes what the hiding covered, so it is a
+    /// per-launch setting and deliberately not a configuration or profile key
+    /// (`ah_config_types::sandbox::SandboxConfig::ro_paths`). Left in the
+    /// anonymous profile it would fail the profile schema and refuse every
+    /// task that names one; carried here, the rebuilt request keeps it.
+    pub sandbox_ro_paths: Vec<String>,
 }
 
 /// A launch split into its anonymous profile and caller-owned input.
@@ -241,6 +253,7 @@ pub fn normalize_create_task_request(
         parent_session_id,
         execution_profile,
         priority,
+        origin_front_end,
         allowed_tools,
     } = request;
 
@@ -285,8 +298,11 @@ pub fn normalize_create_task_request(
         body.working_copy_mode = Some(mode.clone());
         sources.push(("working-copy-mode", "working_copy_mode"));
     }
+    let mut sandbox_ro_paths = Vec::new();
     if let Some(sandbox) = sandbox {
         let mut rest = sandbox.clone();
+        // Launch input, not a profile field (`TaskLaunchInput::sandbox_ro_paths`).
+        sandbox_ro_paths = std::mem::take(&mut rest.ro_paths);
         match rest.profile.take() {
             Some(name) => {
                 body.sandbox_profile = Some(name);
@@ -428,9 +444,11 @@ pub fn normalize_create_task_request(
             allow_desktop_sharing: *allow_desktop_sharing,
             parent_session_id: parent_session_id.clone(),
             priority: *priority,
+            origin_front_end: origin_front_end.clone(),
             sub_session_supervisor: supervisor,
             execution_profile: execution_profile.clone(),
             allowed_tools: allowed_tools.clone(),
+            sandbox_ro_paths,
         },
     })
 }
@@ -501,11 +519,16 @@ pub fn launch_request(
                 snapshot_preference: profile.snapshot_preference.clone().unwrap_or_default(),
             }
         });
-    let sandbox = (profile.sandbox.is_some() || profile.sandbox_profile.is_some()).then(|| {
+    let mut sandbox = (profile.sandbox.is_some() || profile.sandbox_profile.is_some()).then(|| {
         let mut sandbox = profile.sandbox.clone().unwrap_or_default();
         sandbox.profile = profile.sandbox_profile.clone();
         sandbox
     });
+    // The launch's own read-only carve-outs, never a profile's
+    // (`TaskLaunchInput::sandbox_ro_paths`).
+    if !input.sandbox_ro_paths.is_empty() {
+        sandbox.get_or_insert_with(Default::default).ro_paths = input.sandbox_ro_paths.clone();
+    }
     let agents = keep(d, agent_selection(profile)).unwrap_or_default();
     let delivery = match &profile.delivery {
         None => None,
@@ -656,6 +679,7 @@ pub fn launch_request(
         parent_session_id: input.parent_session_id.clone(),
         execution_profile: input.execution_profile.clone(),
         priority: input.priority,
+        origin_front_end: input.origin_front_end.clone(),
         allowed_tools: input.allowed_tools.clone(),
     };
     if diagnostics.is_empty() {

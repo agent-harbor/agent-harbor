@@ -61,6 +61,16 @@ variable "tls_mode" {
   default = "auto"
 }
 
+variable "database_backend" {
+  type        = string
+  default     = "sqlite"
+  description = "AH_DATABASE_BACKEND: the hub's database, sqlite or postgresql, written to /etc/ah/hub-launcher.env at first boot. PostgreSQL needs an instance with at least 8 GiB of RAM (the default settings); on a smaller instance the boot-time selection refuses PostgreSQL and the hub does not start (the refusal is on the serial console)."
+  validation {
+    condition     = contains(["sqlite", "postgresql"], var.database_backend)
+    error_message = "database_backend is sqlite or postgresql."
+  }
+}
+
 variable "tls_extra_sans" {
   type    = string
   default = ""
@@ -88,6 +98,7 @@ module "hub" {
   public_domain       = var.public_domain
   acme_email          = var.acme_email
   tls_mode            = var.tls_mode
+  database_backend    = var.database_backend
   # Resource Manager variables are strings: a comma-separated list here.
   tls_extra_sans = var.tls_extra_sans == "" ? [] : split(",", var.tls_extra_sans)
   image_ocid     = var.image_ocid

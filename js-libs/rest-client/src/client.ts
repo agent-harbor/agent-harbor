@@ -29,8 +29,9 @@
  * ```
  */
 
-import { ApiClientError } from './errors.js';
+import { ApiClientError, assertDeliveryAccepted } from './errors.js';
 import type {
+  OriginFrontEnd,
   ApproveBudgetRequest,
   ApproveBudgetResponse,
   InboxResponse,
@@ -76,6 +77,11 @@ import type {
   CreateWorkspaceRequest,
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
+  WorkspaceIndexSummary,
+  WorkspaceIssueList,
+  WorkspaceIssueDetail,
+  WorkspaceAreqList,
+  WorkspaceAreqDetail,
   WorkspaceTemplateCatalogResponse,
   ConnectorCatalogResponse,
   ExtensionCredentialStatusResponse,
@@ -112,6 +118,13 @@ import type {
   ExtrasListResponse,
   AddExtraRequest,
   ExtrasMutationResponse,
+  ExtensionInstallPlanRequest,
+  ExtensionInstallPlanResponse,
+  ExtensionInstallRequest,
+  ExtensionInstallResponse,
+  ExtensionGrantsResponse,
+  ExtensionApprovalsRequest,
+  ExtensionRevokeRequest,
   ExtraOptionsResponse,
   SetExtraOptionsRequest,
   ExtraOptionsScope,
@@ -182,6 +195,12 @@ import type {
   RepositoryItem,
   BranchInfo,
   RepositoryBranchesResponse,
+  RepositoryAutocompleteQuery,
+  RepositoryAutocompleteResponse,
+  ComposerAutocompleteQuery,
+  ComposerAutocompleteResponse,
+  PromptHistoryQuery,
+  PromptHistoryResponse,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
   RecordingAppendRequest,
@@ -201,6 +220,12 @@ import type {
   CreateLoginRequest,
   ApprovalRequest,
   ApprovalRequestListResponse,
+  CapabilityPolicy,
+  CapabilityPolicyUpdate,
+  CapabilitySummary,
+  PendingSettlements,
+  PolicyPreview,
+  PresetDescription,
   ApprovalDecisionRequest,
   PersonPasskeyAssertion,
   PersonPasskeyAssertionOptionsRequest,
@@ -1094,6 +1119,14 @@ export interface ApiClientOptions {
    * Useful for testing or for environments where global fetch is not available.
    */
   fetch?: typeof fetch;
+
+  /**
+   * The front-end this client belongs to (`webui`, an extension's front-end
+   * id, ...). `createTask` sends it as the request's `originFrontEnd` when the
+   * request names none, so every session the front-end starts records it
+   * (specs/Session-Lifecycle.md FES-AREQ10).
+   */
+  originFrontEnd?: OriginFrontEnd;
 }
 
 // =============================================================================
@@ -1119,6 +1152,8 @@ export class ApiClient {
   private readonly baseUrl: string;
   private readonly headers: Record<string, string>;
   private readonly fetchFn: typeof fetch;
+  /** See {@link ApiClientOptions.originFrontEnd}. */
+  private readonly originFrontEnd: OriginFrontEnd | undefined;
   /**
    * Browser-selected team routing hint. It is deliberately mutable because the
    * singleton WebUI client survives route navigation. The server treats the
@@ -1139,12 +1174,14 @@ export class ApiClient {
       // Use arrow function wrapper to avoid "Illegal invocation" errors
       // that occur when fetch loses its window context
       this.fetchFn = (...args: Parameters<typeof fetch>) => fetch(...args);
+      this.originFrontEnd = undefined;
     } else {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.headers = options.headers ?? {};
       // Wrap custom fetch or default fetch to preserve context
       const baseFetch = options.fetch ?? fetch;
       this.fetchFn = (...args: Parameters<typeof fetch>) => baseFetch(...args);
+      this.originFrontEnd = options.originFrontEnd;
     }
   }
 
@@ -1320,9 +1357,13 @@ export class ApiClient {
    * @throws ApiClientError if the request fails
    */
   async createTask(data: CreateTaskRequest): Promise<CreateTaskResponse> {
+    const body: CreateTaskRequest =
+      data.originFrontEnd === undefined && this.originFrontEnd !== undefined
+        ? { ...data, originFrontEnd: this.originFrontEnd }
+        : data;
     return this.request('/tasks', {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: JSON.stringify(body),
     });
   }
 
@@ -2237,6 +2278,85 @@ export class ApiClient {
       `/repositories/${encodeURIComponent(repositoryId)}/branches${query ? `?${query}` : ''}`,
     );
     return normalizeRepositoryBranchesResponse(response, repositoryId);
+  }
+
+  /**
+   * Completes a prompt token against one repository's checkout.
+   *
+   * `GET /api/v1/repositories/{id}/autocomplete`
+   * (`specs/REST-Service/API.md` §"Repository Autocomplete"): files,
+   * workflows, workspace terms, paths and shell commands, each list present
+   * when its type was asked for.
+   */
+  async repositoryAutocomplete(
+    repositoryId: string,
+    query: RepositoryAutocompleteQuery,
+    init?: { signal?: AbortSignal },
+  ): Promise<RepositoryAutocompleteResponse> {
+    const searchParams = new URLSearchParams();
+    if (query.q !== undefined) searchParams.set('q', query.q);
+    if (query.types?.length) searchParams.set('types', query.types.join(','));
+    if (query.limit !== undefined) searchParams.set('limit', String(query.limit));
+    if (query.includeHidden !== undefined)
+      searchParams.set('include_hidden', String(query.includeHidden));
+    if (query.currentPath !== undefined) searchParams.set('current_path', query.currentPath);
+    const qs = searchParams.toString();
+    return this.request<RepositoryAutocompleteResponse>(
+      `/repositories/${encodeURIComponent(repositoryId)}/autocomplete${qs ? `?${qs}` : ''}`,
+      init?.signal ? { signal: init.signal } : {},
+    );
+  }
+
+  /**
+   * Completes the composer's token where the prompt will go: a new task's
+   * repository (or workspace) or a running session's own workspace.
+   *
+   * `GET /api/v1/autocomplete` (`specs/REST-Service/API.md` §"Composer
+   * Autocomplete"): the server tokenizes (`line`/`cursor`) or takes the
+   * token (`trigger`/`needle`), ranks, and returns each candidate's
+   * replacement and the ghost text.
+   */
+  async composerAutocomplete(
+    query: ComposerAutocompleteQuery,
+    init?: { signal?: AbortSignal },
+  ): Promise<ComposerAutocompleteResponse> {
+    const searchParams = new URLSearchParams();
+    if (query.trigger !== undefined) searchParams.set('trigger', query.trigger);
+    if (query.needle !== undefined) searchParams.set('needle', query.needle);
+    if (query.line !== undefined) searchParams.set('line', query.line);
+    if (query.cursor !== undefined) searchParams.set('cursor', String(query.cursor));
+    if (query.mode !== undefined) searchParams.set('mode', query.mode);
+    if (query.repositoryId !== undefined) searchParams.set('repository_id', query.repositoryId);
+    if (query.branch !== undefined) searchParams.set('branch', query.branch);
+    if (query.sessionId !== undefined) searchParams.set('session_id', query.sessionId);
+    if (query.workspaceId !== undefined) searchParams.set('workspace_id', query.workspaceId);
+    if (query.limit !== undefined) searchParams.set('limit', String(query.limit));
+    return this.request<ComposerAutocompleteResponse>(
+      `/autocomplete?${searchParams.toString()}`,
+      init?.signal ? { signal: init.signal } : {},
+    );
+  }
+
+  /**
+   * The operator's earlier prompts where the composer sends, newest first.
+   *
+   * `GET /api/v1/prompt-history` (`specs/REST-Service/API.md` §"Prompt History").
+   */
+  async promptHistory(
+    query: PromptHistoryQuery,
+    init?: { signal?: AbortSignal },
+  ): Promise<PromptHistoryResponse> {
+    const searchParams = new URLSearchParams();
+    if (query.mode !== undefined) searchParams.set('mode', query.mode);
+    if (query.repositoryId !== undefined) searchParams.set('repository_id', query.repositoryId);
+    if (query.sessionId !== undefined) searchParams.set('session_id', query.sessionId);
+    if (query.workspaceId !== undefined) searchParams.set('workspace_id', query.workspaceId);
+    if (query.limit !== undefined) searchParams.set('limit', String(query.limit));
+    const qs = searchParams.toString();
+    return this.request<PromptHistoryResponse>(
+      `/prompt-history${qs ? `?${qs}` : ''}`,
+      init?.signal ? { signal: init.signal } : {},
+    );
   }
 
   /**
@@ -3396,16 +3516,25 @@ export class ApiClient {
    * @param sessionId - Session ID the question is parked on
    * @param requestId - The originating request id (`SessionAgentQuestionEvent.request`)
    * @param answer - The per-kind answer payload
+   * @throws AnswerNotAcceptedError when the server answers `accepted: false`
+   *   (its `message` and `reason` are on the error)
    */
   async answerQuestion(
     sessionId: string,
     requestId: string,
     answer: AgentQuestionAnswer,
   ): Promise<void> {
-    await this.request(`/sessions/${sessionId}/feedback/${requestId}/respond`, {
-      method: 'POST',
-      body: JSON.stringify({ response: answer } satisfies RespondToFeedbackRequest),
-    });
+    const body = await this.request<unknown>(
+      `/sessions/${sessionId}/feedback/${requestId}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ response: answer } satisfies RespondToFeedbackRequest),
+      },
+    );
+    // A 200 that says `accepted: false` delivered nothing (a native TUI
+    // session whose recorder could not take the answer, a question no longer
+    // held): it is a failure carrying the server's reason, never a success.
+    assertDeliveryAccepted(body);
   }
 
   /**
@@ -3494,10 +3623,16 @@ export class ApiClient {
     feedbackId: string,
     request: RespondToFeedbackRequest,
   ): Promise<RespondToFeedbackResponse> {
-    return this.request(`/tasks/${taskId}/feedback/${feedbackId}/respond`, {
-      method: 'POST',
-      body: JSON.stringify(request),
-    });
+    const body = await this.request<RespondToFeedbackResponse>(
+      `/tasks/${taskId}/feedback/${feedbackId}/respond`,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+      },
+    );
+    // `accepted: false` is a refusal with the server's reason (see answerQuestion).
+    assertDeliveryAccepted(body);
+    return body;
   }
 
   /**
@@ -3668,6 +3803,39 @@ export class ApiClient {
   }
 
   /**
+   * The workspace index's counts (`GET /api/v1/workspaces/{id}/index`,
+   * `specs/Workspace-Index.md`): live issues by status and outstanding AREQs.
+   * `409` when the server does not host the workspace's checkout.
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   */
+  async getWorkspaceIndex(id: string): Promise<WorkspaceIndexSummary> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/index`);
+  }
+
+  /** Every issue file of the workspace's checkout (`GET .../issues`). */
+  async listWorkspaceIssues(id: string): Promise<WorkspaceIssueList> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/issues`);
+  }
+
+  /** One issue with its org source (`GET .../issues/{name}`). */
+  async getWorkspaceIssue(id: string, name: string): Promise<WorkspaceIssueDetail> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/issues/${encodeURIComponent(name)}`);
+  }
+
+  /** Every AREQ card of the workspace's checkout (`GET .../areqs`). */
+  async listWorkspaceAreqs(id: string): Promise<WorkspaceAreqList> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/areqs`);
+  }
+
+  /** One AREQ with its card text and spec section (`GET .../areqs/{areqId}`). */
+  async getWorkspaceAreq(id: string, areqId: string): Promise<WorkspaceAreqDetail> {
+    return this.request(
+      `/workspaces/${encodeURIComponent(id)}/areqs/${encodeURIComponent(areqId)}`,
+    );
+  }
+
+  /**
    * Lists the installed and built-in Workspace Templates
    * (`GET /api/v1/extensions?category=workspace-template`).
    *
@@ -3700,10 +3868,13 @@ export class ApiClient {
 
   /**
    * Reads the state of each credential an Extension declares in the
-   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`):
-   * sealed, missing, ambiguous or unknown, with the OAuth expiry and the
-   * intersected egress hosts. Never carries a secret or token. A multi-tenant
-   * server, or one with no device vault, answers 404.
+   * server's device vault (`GET /api/v1/extensions/{name}/credential-status`),
+   * the session's and then the executor's, each with its `role`: sealed,
+   * missing, ambiguous or unknown, with the OAuth expiry and the intersected
+   * egress hosts. The answer is returned as sent: an older server's entries
+   * carry no `role`, which a reader takes as `session`. Never carries a
+   * secret or token. A multi-tenant server, or one with no device vault,
+   * answers 404.
    *
    * @param name - The Extension name
    * @returns The declared credentials' states
@@ -5995,6 +6166,89 @@ export class ApiClient {
   }
 
   // ===========================================================================
+  // Extension install and grants — the one install path
+  // ===========================================================================
+
+  /**
+   * What installing an Extension would request, part by part, intent forms
+   * included, without installing it.
+   *
+   * Backed by `POST /api/v1/extensions/install/plan`.
+   */
+  async planExtensionInstall(
+    request: ExtensionInstallPlanRequest,
+  ): Promise<ExtensionInstallPlanResponse> {
+    return this.request('/extensions/install/plan', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Installs an Extension for the caller's organization with the given
+   * approvals, staging its UI plugins into the plugin host.
+   *
+   * Backed by `POST /api/v1/extensions/install` (organization owner or operator).
+   */
+  async installExtension(request: ExtensionInstallRequest): Promise<ExtensionInstallResponse> {
+    return this.request('/extensions/install', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Removes an Extension from the caller's organization.
+   *
+   * Backed by `POST /api/v1/extensions/uninstall`.
+   */
+  async uninstallExtension(name: string): Promise<{ extension: string; removed: boolean }> {
+    return this.request('/extensions/uninstall', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  /**
+   * An installed Extension's parts: requests, approvals and effective grants.
+   *
+   * Backed by `GET /api/v1/extensions/{name}/grants`.
+   */
+  async getExtensionGrants(name: string): Promise<ExtensionGrantsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/grants`);
+  }
+
+  /**
+   * Approves, narrows or denies parts of an installed Extension.
+   *
+   * Backed by `PUT /api/v1/extensions/{name}/grants`.
+   */
+  async setExtensionApprovals(
+    name: string,
+    request: ExtensionApprovalsRequest,
+  ): Promise<ExtensionGrantsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/grants`, {
+      method: 'PUT',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Revokes one grant of a part of an installed Extension.
+   *
+   * Backed by `POST /api/v1/extensions/{name}/grants/revoke`.
+   */
+  async revokeExtensionGrant(
+    name: string,
+    request: ExtensionRevokeRequest,
+  ): Promise<ExtensionGrantsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/grants/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
   // Extras Management (EX5 — `/api/v1/extras`)
   // ===========================================================================
 
@@ -6433,6 +6687,116 @@ export class ApiClient {
     return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+
+  // ===========================================================================
+  // The capability policy (specs/Interactive-Login-Requests.md APR-AREQ7 to
+  // APR-AREQ11)
+  // ===========================================================================
+
+  /**
+   * The organization's policy and a workspace's (the tenant default without
+   * `workspace`). Backed by `GET /api/v1/capability-policy`.
+   */
+  async getCapabilityPolicy(workspace?: string): Promise<CapabilityPolicy[]> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy${query}`);
+  }
+
+  /**
+   * Sets the fields `update` names; the others keep their values. `revision`
+   * goes in `If-Match`, so a change based on an older revision is refused
+   * with 409. Backed by `PUT /api/v1/capability-policy/{scope}`.
+   */
+  async putCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    update: CapabilityPolicyUpdate,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<CapabilityPolicy> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}${query}`, {
+      method: 'PUT',
+      body: JSON.stringify(update),
+      headers: options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` },
+    });
+  }
+
+  /**
+   * A JSON merge patch of the policy, in which `null` removes an entry.
+   * Backed by `PATCH /api/v1/capability-policy/{scope}`.
+   */
+  async patchCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    patch: Record<string, unknown>,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<CapabilityPolicy> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}${query}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+      headers: {
+        'Content-Type': 'application/merge-patch+json',
+        ...(options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` }),
+      },
+    });
+  }
+
+  /**
+   * What a merge patch of the policy would change, without writing it: every
+   * capability whose effective effect would change, whether saving needs the
+   * person's confirmation (`os` or `passkey`), and the unattended entries with
+   * no limits. Backed by `POST /api/v1/capability-policy/{scope}/preview`.
+   */
+  async previewCapabilityPolicy(
+    scope: 'org' | 'workspace',
+    patch: Record<string, unknown>,
+    options: { workspace?: string; revision?: number } = {},
+  ): Promise<PolicyPreview> {
+    const query = options.workspace ? `?workspace=${encodeURIComponent(options.workspace)}` : '';
+    return this.request(`/capability-policy/${scope}/preview${query}`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+      headers: options.revision === undefined ? {} : { 'If-Match': `"${options.revision}"` },
+    });
+  }
+
+  /** The presets and their entries. Backed by `GET /api/v1/capability-policy/presets`. */
+  async listPolicyPresets(): Promise<PresetDescription[]> {
+    return this.request('/capability-policy/presets');
+  }
+
+  /**
+   * The capability registry; with `workspace` (`ws_<ULID>` or `default`)
+   * each capability's effects. Backed by `GET /api/v1/capabilities`.
+   */
+  async listCapabilities(workspace?: string): Promise<CapabilitySummary[]> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capabilities${query}`);
+  }
+
+  /**
+   * The pending requests the policy in force would settle. Backed by
+   * `GET /api/v1/capability-policy/workspace/pending-settlements`.
+   */
+  async listPendingSettlements(workspace?: string): Promise<PendingSettlements> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy/workspace/pending-settlements${query}`);
+  }
+
+  /**
+   * Settles the selected ones, each as the caller's own approval (with the
+   * per-request confirmation an approval by hand needs); nothing else is
+   * settled. Backed by `POST /api/v1/capability-policy/workspace/pending-settlements`.
+   */
+  async settlePendingRequests(
+    requestIds: string[],
+    workspace?: string,
+  ): Promise<PendingSettlements> {
+    const query = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+    return this.request(`/capability-policy/workspace/pending-settlements${query}`, {
+      method: 'POST',
+      body: JSON.stringify({ requestIds }),
     });
   }
 

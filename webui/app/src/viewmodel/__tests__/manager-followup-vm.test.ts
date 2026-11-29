@@ -10,7 +10,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { ManagerFollowupVM, deriveActiveAgents } from '../manager-followup-vm';
-import type { ActiveAgent } from '~/components/task-details/agent-roles';
+import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import type { TaskSessionInfo } from '@agent-harbor/rest-client';
 
 const mgr: ActiveAgent = { id: 'm', role: 'manager', label: 'Manager', status: 'running' };

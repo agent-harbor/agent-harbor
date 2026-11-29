@@ -215,6 +215,14 @@ impl RestHarness {
         ));
         let executor_router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
         let ui_auth: Arc<crate::data_auth::UiAuth> = Arc::default();
+        // The capability registry: the step capabilities and the connector
+        // capabilities, with the tiers the served connectors give them
+        // (Department-SaaS-Connectors.md § "The connector entries of the
+        // registry"). A failure stops the server rather than leaving it with
+        // the step capabilities alone.
+        let capability_registry = crate::handlers::connector_catalog::load_capability_registry()
+            .await
+            .expect("the capability registry");
 
         let db = match database {
             Some(database) => database,
@@ -247,6 +255,11 @@ impl RestHarness {
             .build();
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
+        // As production wires it (HHP-M4 F7): warmth updates reach each
+        // session's topic, which the event stream follows.
+        if let Some(topics) = observed_store.active_sessions() {
+            drop(topics.spawn_warmth_router(cache_warmth.subscribe()));
+        }
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
         let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
         // As `dependencies.rs` wires it: a single-user server whose store
@@ -287,6 +300,7 @@ impl RestHarness {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            fleet_balance: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -304,11 +318,13 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
+            checkpoint_liveness: Default::default(),
             upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -416,6 +432,8 @@ impl RestHarness {
             notification_routes: None,
             notification_sinks: ah_notification_routing::SinkRegistry::new(),
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
@@ -435,7 +453,7 @@ impl RestHarness {
             ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
-            sandbox_jobs: None,
+            sandbox_jobs: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -450,6 +468,7 @@ impl RestHarness {
             grantee_resolver: std::sync::Arc::new(
                 crate::grantee_resolver::StubGranteeResolver::owner(),
             ),
+            capability_registry: std::sync::Arc::new(capability_registry),
             suggestion_notifier: None,
             share_meter: None,
             grantee_sso_gate: None,
@@ -458,6 +477,16 @@ impl RestHarness {
             session_presence: Default::default(),
         };
         crate::recording_summaries::start(&app_state);
+        // The lifecycle records name each session's executor at publish
+        // (L9), as the server's start wires it.
+        Box::pin(crate::session_lifecycle_persist::index_executors(
+            &app_state,
+        ))
+        .await;
+        // The roster of active sessions (HHP-M3), seeded before the first
+        // request as the server's start seeds it, here awaited so a test's
+        // first list already reads it.
+        Box::pin(crate::roster::seed(&app_state)).await;
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");
@@ -565,6 +594,7 @@ impl RestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            origin_front_end: None,
             allowed_tools: None,
         }
     }

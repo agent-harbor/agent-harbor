@@ -381,6 +381,31 @@ pub async fn read_credential_metadata(
     })
 }
 
+/// The plan tier `account` is recorded with on this host, as
+/// [`derive_credential_facts`] takes it: the registry telemetry's, else the
+/// one its stored credential names (Claude's `subscriptionType`, the ChatGPT
+/// plan of a Codex id token). `Ok(None)` when neither states one, or the
+/// credential is missing, sealed or not a document this module reads: the
+/// account has no tier this host can state. `Err` only when the credential
+/// file could not be read (an I/O error): the tier is then unknown, not
+/// absent, so a caller that already knows the account's plan keeps it. The
+/// remote proxy labels its `ah_llm_proxy_account_tokens_total` series with
+/// the plan this resolves to (`specs/Remote-LLM-Proxy.md` § Metrics).
+pub async fn account_plan_tier(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<Option<String>> {
+    if let Some(tier) = account.telemetry.plan_tier.clone() {
+        return Ok(Some(tier));
+    }
+    Ok(match read_credential_metadata(config, account).await? {
+        CredentialMetadata::Readable(stored) => stored.plan_tier,
+        CredentialMetadata::Missing
+        | CredentialMetadata::Sealed
+        | CredentialMetadata::Unreadable => None,
+    })
+}
+
 /// The enrolled factors of the account named `account_name`, from the
 /// non-secret `keys/{account}/two-factor/{label}.meta.json` sidecars, sorted
 /// by label. The sealed `.enc` beside each one is never read. A sidecar that

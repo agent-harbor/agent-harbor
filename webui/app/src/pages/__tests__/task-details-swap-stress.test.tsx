@@ -28,7 +28,7 @@ import { StorybookProviders } from '../../stories/MockProviders';
 import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import { TaskDetailsServicesProvider } from '../task-details/services-context';
 
 afterEach(() => cleanup());
@@ -181,9 +181,43 @@ async function mount(
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 
+/**
+ * Waits until a swap has settled, on the condition itself rather than a fixed delay: the
+ * page on screen is `shown`'s, exactly `mounted` are kept, and every kept page has loaded its
+ * activity (the fixture's recorded run), which the page newly kept warm does in the
+ * macrotasks after the swap. Stops early if the route's boundary caught an error; the
+ * caller asserts there was none.
+ */
+async function settled(shown: string, mounted: readonly string[]) {
+  await waitFor(
+    () => {
+      if (screen.queryByTestId('boundary')) return;
+      const items = screen.getAllByTestId('warm-item');
+      const visible = items.filter(element => element.getAttribute('aria-hidden') !== 'true');
+      expect(visible.map(element => element.getAttribute('data-session-id'))).toEqual([shown]);
+      expect(items.map(element => element.getAttribute('data-session-id')).sort()).toEqual(
+        [...mounted].sort(),
+      );
+      for (const element of items)
+        expect(
+          element.querySelector('[data-testid="task-details-activity-panel"]')?.textContent,
+        ).toContain('data validation module');
+    },
+    // A swap builds a page; on a loaded machine that alone can take several seconds.
+    { timeout: SWAP_TIMEOUT_MS },
+  );
+}
+
 // The page renders a recorded run (WTA-AREQ13), heavier in jsdom than the
 // hand-written events it replaced.
 vi.setConfig({ testTimeout: 30_000 });
+
+// Next and Prev back and forth: 13 swaps, each building a page and loading its recorded run.
+// Measured: ~10-12 s alone; 10-45 s (median 21 s) over 20 runs with the full suite running
+// in parallel on the same machine (32 cores). The budget leaves ~2.7x headroom over the
+// worst loaded run; a swap took ~3.5 s on average in that run.
+const BACK_AND_FORTH_TIMEOUT_MS = 120_000;
+const SWAP_TIMEOUT_MS = 30_000;
 
 describe('task details: swapping warm pages never throws', () => {
   it('tdp_areq1_rapid_next_through_a_dozen_items_never_reaches_the_error_boundary', async () => {
@@ -201,20 +235,31 @@ describe('task details: swapping warm pages never throws', () => {
     page.done();
   });
 
-  it('tdp_areq1_next_and_prev_back_and_forth_never_reaches_the_error_boundary', async () => {
-    const page = await mount(`/tasks/${ids[3]}`);
-    page.setNext(ids[4]!);
-    page.setPrev(ids[2]!);
-    for (let round = 0; round < 6; round += 1) {
-      page.pressNext(ids[4]!, ids[5]!, ids[3]!);
-      await settle();
-      page.pressPrev(ids[3]!, ids[2]!, ids[4]!);
-      await settle();
-    }
-    expect(page.errors).toEqual([]);
-    expect(screen.queryByTestId('boundary')).toBeNull();
-    page.done();
-  });
+  it(
+    'tdp_areq1_next_and_prev_back_and_forth_never_reaches_the_error_boundary',
+    async () => {
+      const page = await mount(`/tasks/${ids[3]}`);
+      page.setNext(ids[4]!);
+      page.setPrev(ids[2]!);
+      await settled(ids[3]!, [ids[2]!, ids[3]!, ids[4]!]);
+      const unharmed = (step: string) => {
+        expect(page.errors, step).toEqual([]);
+        expect(screen.queryByTestId('boundary'), step).toBeNull();
+        expect(screen.queryByTestId('task-details-page-failed'), step).toBeNull();
+      };
+      unharmed('opened');
+      for (let round = 0; round < 6; round += 1) {
+        page.pressNext(ids[4]!, ids[5]!, ids[3]!);
+        await settled(ids[4]!, [ids[3]!, ids[4]!, ids[5]!]);
+        unharmed(`Next, round ${round}`);
+        page.pressPrev(ids[3]!, ids[2]!, ids[4]!);
+        await settled(ids[3]!, [ids[2]!, ids[3]!, ids[4]!]);
+        unharmed(`Prev, round ${round}`);
+      }
+      page.done();
+    },
+    BACK_AND_FORTH_TIMEOUT_MS,
+  );
 
   it('tdp_areq1_an_item_that_disappears_between_the_preload_and_the_click_is_survived', async () => {
     const page = await mount(`/tasks/${ids[0]}`);

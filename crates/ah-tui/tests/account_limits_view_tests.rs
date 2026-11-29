@@ -121,6 +121,7 @@ fn account(
         created_at_ms: None,
         vault_credentials: Vec::new(),
         view: None,
+        latest_binding: None,
     }
 }
 
@@ -979,6 +980,8 @@ fn the_joiner_window_runs_ah_session_join_from_an_argument_vector() {
             "/opt/ah/bin/ah",
             "session",
             "join",
+            "--intent-origin",
+            "os",
             "agent-harbor://shared/s-1?st=tok",
         ]
     );

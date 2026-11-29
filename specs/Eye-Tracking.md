@@ -62,8 +62,13 @@ never leaves the front-end as coordinates or camera frames.
 
 - Controlling the UI by gaze (selecting, scrolling or clicking by looking).
 - Attention analytics, or any use of gaze outside an utterance's span.
+  (☑ _Amendment approved by the operator, 2026-11-25:_ one exception,
+  the opt-in [reading estimate](#reading-estimate-statusapproved), which
+  reduces gaze records to word counts inside the front-end.)
 - Recording or transmitting camera frames or raw gaze coordinates.
-- Diagnosing or measuring the user (reading speed, fatigue, health).
+- Diagnosing or measuring the user (reading speed, fatigue, health). The
+  reading estimate uses a fixed reading cap, not a measured speed, and is
+  not a diagnosis.
 - Working around a platform's gaze privacy restrictions.
 
 ## Terms
@@ -126,12 +131,14 @@ settings.
 
 ### Source classes
 
-| Class                             | Adapter reads                                                             | Calibration                                                    | Quality basis                                       |
-| --------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- |
-| `dedicated_tracker` (Tobii-class) | the vendor SDK, through a native helper the front-end talks to            | vendor calibration                                             | the vendor's accuracy for the device, then measured |
-| `webcam`                          | a face and iris landmark model on camera frames, in the front-end process | a short click-target calibration, refined by the user's clicks | measured; expected lower                            |
-| `os_gaze`                         | a platform gaze API where one gives apps a gaze point                     | the platform's                                                 | the platform's, then measured                       |
-| `baseline` (no gaze)              | the selection, the cursor or caret, the viewport, the last scroll target  | none                                                           | fixed low values per signal, then measured          |
+| Class                             | Adapter reads                                                                                                                                       | Calibration                                                    | Quality basis                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------- |
+| `dedicated_tracker` (Tobii-class) | the vendor SDK, through a native helper the front-end talks to                                                                                      | vendor calibration                                             | the vendor's accuracy for the device, then measured |
+| `webcam`                          | a face and iris landmark model on camera frames, in the front-end process                                                                           | a short click-target calibration, refined by the user's clicks | measured; expected lower                            |
+| `os_gaze`                         | a platform gaze API where one gives apps a gaze point                                                                                               | the platform's                                                 | the platform's, then measured                       |
+| `baseline` (no gaze)              | the selection, the cursor or caret, the viewport (the last scroll target: not a record source until it has a `source` value and a measured quality) | none                                                           | fixed low values per signal, then measured          |
+
+A selection counts while the page keeps it, even when it is off screen. _Approved 2026-11-26 by Zahary Karadjov (S-1, G17, G18; relayed by voice-mgr)._
 
 ### Capture and hit-testing (front-end)
 
@@ -169,6 +176,8 @@ interface GazeRecord {
 }
 ```
 
+A `viewport` record names the object under the viewport's centre line. _Approved 2026-11-26 by Zahary Karadjov (S-1, G16; relayed by voice-mgr)._
+
 **How quality is computed.** It is the source's measured hit rate for an
 object of that size, scaled by the record's own evidence:
 
@@ -181,6 +190,10 @@ object of that size, scaled by the record's own evidence:
   - `selection` 0.7, `cursor` 0.5, `viewport` 0.2.
 - **The evidence:** the dwell, the sample confidence where the source gives
   one, and whether calibration is current.
+
+A measured figure replaces a class default as the share of the signal's records whose object is
+the right one, not as the share of all items it anchors right. The replacement is approved by name
+(VUC-F1). _Approved 2026-11-26 by Zahary Karadjov (S-1, G20; relayed by voice-mgr)._
 
 Agent Harbor refuses a record that carries coordinates or an image, or a
 `ref` it cannot resolve for the session or page in question. A request that
@@ -203,6 +216,9 @@ each of these can be matched to the record of its moment:
 - a deictic word ("this", "here", "that line");
 - an item boundary ("next", "also", "and on the test").
 
+A feedback item's moment is from its first word's start minus the lead to its last word's end.
+_Approved 2026-11-26 by Zahary Karadjov (S-1, G15; relayed by voice-mgr)._
+
 ## Consumers
 
 Each consumer weights a record by its `quality`, so the same code serves a
@@ -217,10 +233,37 @@ tracker, a webcam and the baseline.
 3. **Anchoring.** Each feedback item is anchored to the best-scoring object
    of its moment ([Voice Dictation Intents → Anchoring Feedback](Voice-Dictation-Intents.md#anchoring-feedback)).
    The read-back shows the anchor and its source; an anchor below
-   `min_anchor_quality` is offered as a choice instead of applied.
+   `min_anchor_quality` is offered as a choice instead of applied. An object's score is the sum,
+   over the records on it, of each record's overlap with the moment times its quality. The
+   highest score wins. An anchor from the viewport alone is offered as a choice, never applied.
+   _Approved 2026-11-26 by Zahary Karadjov (S-1, G14, G19; relayed by voice-mgr)._
 4. **Context for agents.** In a prepared call, and in what a session
    receives, gaze context is delivered with the transcript
    ([Voice Channel](Voice-Channel.md)).
+
+## Reading estimate `[status:approved]`
+
+Proposed 2026-11-24 and approved by the operator on 2026-11-25 ("Approve the amendment"), for
+[FBAL-AREQ12](Fleet-Balance/Fleet-Balance.md#fbal-areq12-operator-capacity-is-the-fourth-capacity):
+operator capacity estimates how much the operator reads, "slighly more
+accurately when gaze tracking hardware is available - there is already a
+spec for this" (the operator, verbatim). A fifth consumer, separate from the
+four above:
+
+<!-- cspell:ignore slighly -->
+
+- **What it computes.** In the front-end, for each gaze record whose object is
+  text: `min(words(object), dwell_ms / 1000 × cap_wpm / 60) × quality`,
+  summed per surface per minute
+  ([Operator-Capacity.md → S6](Fleet-Balance/Operator-Capacity.md#s6-estimated-reading)).
+  `cap_wpm` is a fixed ceiling (default 300), not the user's measured speed.
+- **What leaves the front-end.** Only the per-minute word count per surface,
+  to the user's local daemon. No `ref`, `label`, timing, dwell or quality
+  leaves it, and the records it reads are the ring buffer's, discarded as
+  they are today.
+- **Consent.** Its own opt-in (`operator_signals.reading.gaze`), on top of
+  `eye_tracking.enabled`, disclosed separately; the eye-tracking stop control
+  stops it too.
 
 ## Privacy and Consent
 

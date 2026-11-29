@@ -10,7 +10,7 @@ cspell:words scriptlet scriptlets SHLVL
 ## Scope
 
 This proof is the APK/apk package-manager rollback slice for installed-version
-activation. It builds real `agent-harbor-fs` and `agent-harbor-cli` APK
+activation. It builds real `agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` APK
 packages for versions N and N+1 with the production nFPM manifests, production
 post-install and pre-remove package lifecycle hooks, the production stable
 launcher, and real portable Nix binaries.
@@ -134,7 +134,7 @@ rolls back to a new N daemon process.
 The proof asserts both layers explicitly:
 
 - APK command exit status is nonzero.
-- APK package database records `agent-harbor-fs` and `agent-harbor-cli` at
+- APK package database records `agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` at
   N+1 after the failed scriptlet.
 - Activation-store current metadata remains on N.
 - The stale-reference mode keeps the old daemon PID and executable on N.
@@ -154,7 +154,7 @@ through APK:
 
 ```text
 apk index --output <repair-repo>/APKINDEX.tar.gz <repair-repo>/*.apk
-apk fix --allow-untrusted --repository <repair-repo> --reinstall agent-harbor-cli
+apk fix --allow-untrusted --repository <repair-repo> --reinstall agent-harbor
 ```
 
 This repair is intentionally a package-manager retry rather than a direct script
@@ -162,7 +162,7 @@ invocation. APK records the N+1 package version even when the post-upgrade
 scriptlet fails, so re-adding the same local N+1 APK files is a no-op and does
 not rerun the scriptlet. `apk fix --reinstall` is apk-tools' package repair
 operation; pointing it at a local repository containing the exact N+1 APK files
-gives apk a package source for the installed N+1 `agent-harbor-cli` package and
+gives apk a package source for the installed N+1 `agent-harbor` package and
 causes apk to reinstall that package and rerun its N+1 post-upgrade scriptlet
 after the induced fault has been cleared.
 
@@ -223,3 +223,19 @@ not claim DEB/apt, RPM/dnf, Pacman, AI-tools post-takeover rollback, AppImage
 auto-update, portable tarball rollback, Incus or VM restore behavior, macOS,
 Windows, real-adapter package-manager sessions, release-gate coverage for
 post-takeover publication failure, or full release-gate coverage.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

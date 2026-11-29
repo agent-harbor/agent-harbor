@@ -8,6 +8,7 @@
 //! ```toml
 //! [history]
 //! key-storage = "file"   # "os-store" (default) or "file"
+//! index-features = ["words", "identifier-parts", "full-trigrams"]
 //! ```
 //!
 //! - `"os-store"`: the key lives only in the OS credential store (macOS login
@@ -19,9 +20,18 @@
 //!
 //! The loader that enforces this is `ah_local_db::ChatHistoryMasterKeyLoader`;
 //! this crate only carries the value so the schema can validate it.
+//!
+//! `index-features` lists the indexing and search features the history
+//! store builds (`words`, always on; `identifier-parts`,
+//! `vocabulary-trigrams`, `full-trigrams`; `specs/Encrypted-Chat-History-Database.md`,
+//! "Index features are configurable"). Absent, the store keeps what it has
+//! (a new store builds words and full trigrams). Changing it rebuilds the
+//! affected index tables the next time a server opens the store.
 
 use serde::{Deserialize, Serialize};
 
+/// `[history] index-features`; shared with the stores that build them.
+pub use ah_domain_types::history_index_features::{HistoryIndexFeature, HistoryIndexFeatures};
 /// `[history] key-storage`; shared with the key loader that enforces it.
 pub use ah_domain_types::history_key_storage::HistoryKeyStorage;
 
@@ -31,6 +41,9 @@ pub use ah_domain_types::history_key_storage::HistoryKeyStorage;
 pub struct HistoryConfig {
     /// Where the history master key may be kept; default `"os-store"`.
     pub key_storage: Option<HistoryKeyStorage>,
+    /// The index features the history store builds; absent, the store keeps
+    /// the features it was built with.
+    pub index_features: Option<Vec<HistoryIndexFeature>>,
 }
 
 impl HistoryConfig {
@@ -52,6 +65,12 @@ impl HistoryConfig {
     pub fn key_storage(&self) -> HistoryKeyStorage {
         self.key_storage.unwrap_or_default()
     }
+
+    /// The configured index features, or `None` when the section names
+    /// none (the store then keeps its own).
+    pub fn index_features(&self) -> Option<HistoryIndexFeatures> {
+        self.index_features.as_deref().map(HistoryIndexFeatures::from_features)
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +90,32 @@ mod tests {
         let os =
             HistoryConfig::from_resolved(&json!({"history": {"key-storage": "os-store"}})).unwrap();
         assert_eq!(os.key_storage(), HistoryKeyStorage::OsStore);
+    }
+
+    #[test]
+    fn index_features_parse_and_imply_words() {
+        assert_eq!(
+            HistoryConfig::from_resolved(&json!({})).unwrap().index_features(),
+            None
+        );
+        let section = HistoryConfig::from_resolved(
+            &json!({"history": {"index-features": ["identifier-parts", "vocabulary-trigrams"]}}),
+        )
+        .unwrap();
+        let features = section.index_features().expect("configured");
+        assert!(features.identifier_parts && features.vocabulary_trigrams);
+        assert!(!features.full_trigrams);
+        let words =
+            HistoryConfig::from_resolved(&json!({"history": {"index-features": ["words"]}}))
+                .unwrap();
+        assert_eq!(
+            words.index_features(),
+            Some(HistoryIndexFeatures::WORDS_ONLY)
+        );
+        assert!(
+            HistoryConfig::from_resolved(&json!({"history": {"index-features": ["typos"]}}))
+                .is_err()
+        );
     }
 
     #[test]

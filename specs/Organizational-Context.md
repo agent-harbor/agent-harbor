@@ -243,12 +243,22 @@ third party or a regulator, so the Manager defers to a person holding `legal.app
 (typically the owner of the legal department, then the founder). Unlike `spend.approve`
 it carries no spend-envelope gate.
 
-### Capabilities and grant bundles (proposed)
+### Capabilities and grant bundles
 
-> **Status:** ☐ Proposed, approval pending (2026-11-16, at the operator's
+> **Status:** ✓ Approved 2026-11-28 by operator (relayed by fm-mgr), with
+> Department-SaaS-Connectors.md § Capabilities and Grant Bundles for
+> Connector Tool Calls (2026-11-16, at the operator's
 > direction of 2026-11-15 for Department SaaS Connectors decisions P and O,
-> relayed by fm-mgr). The model, the capability registry and the
-> rules for connector calls are specified in
+> relayed by fm-mgr; revised 2026-11-24 to APR-AREQ7 to APR-AREQ11 of
+> Interactive-Login-Requests.md, which own the policy layer; revised
+> 2026-11-27 to the operator's answers of that day, relayed by fm-mgr, which
+> add capability sets, grants to people and envelopes per capability; revised
+> 2026-11-28 to the operator's answers of that day, relayed by fm-mgr, which
+> give write capabilities connector and tool levels and let a person carry
+> an envelope of their own). The heading dropped "(proposed)" on approval.
+> The model, the
+> capability registry's connector entries and the rules for connector calls
+> are specified in
 > [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
 > This section states what it adds to the `org` configuration. Nothing here is
 > implemented.
@@ -269,6 +279,10 @@ that belong to them.
 - a request category, as today; an approval category also grants every
   capability of its bundle;
 - a single capability (`cms.draft.create`);
+- a capability set, a top-level or connector capability such as
+  `ledger.read`, `cms.publish.public` or `ledger.read.xero_accounting`, which
+  grants every capability in it
+  ([Department-SaaS-Connectors.md → Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools));
 - an organization bundle (below), which grants each capability it lists; or
 - `"*"`.
 
@@ -299,10 +313,36 @@ registered capability names, without bundles or categories, so a bundle is
 flat. Bundles are `org` configuration, so changing them is `org.change`, and
 the tenant or team layer can pin them like the rest of the section.
 
+**Grants to people** (operator, 2026-11-27, relayed by fm-mgr). A
+`[[org.people]]` entry may also take `grants`, in addition to its `roles`:
+
+```toml
+[[org.people]]
+id = "maria"
+roles = ["product-owner"]
+grants = ["contracts.draft", "ledger.read.xero_accounting"]
+```
+
+A person's `grants` may name a capability, a capability set, an organization
+bundle, or one of the approval categories `spend.approve`,
+`publication.approve` and `legal.approve`, which grants the capabilities of
+its bundle and not the request category. They may not name another request
+category or `"*"`, which stay role grants. An entry that is none of these
+makes the `org` configuration malformed. A direct grant is unscoped, as a role
+grant with no `projects` or `data_sources` key is, and it puts the person in
+no escalation chain, which lists roles. It carries no spend envelope by
+itself, but the person's entry may carry `spend` (below).
+
 **Holding a capability.** A resolved person holds capability C when a role they
-hold grants C, a bundle containing C, C's built-in bundle, or `"*"`. A solo
-workspace and the local owner hold every capability. The proposed
-`OrgContext::holds_capability(person, capability)` is the one check behind the
+hold grants C, a capability set containing C, a bundle containing C, C's
+built-in bundle, or `"*"`, or when their own `grants` name C, a capability set
+containing C, a bundle containing C or C's built-in bundle. A bundle contains
+C when it lists C or a capability set containing C. A connector call's
+capability is a tool capability, a member of its connector and top-level
+capabilities, whose built-in bundle is its top-level capability's. A solo
+workspace and the local owner hold every capability. The
+`OrgContext::holds_capability(person, capability)` check, not built yet, is
+the one check behind the
 following:
 
 - deciding a connector proposal (Department-SaaS-Connectors.md);
@@ -312,14 +352,51 @@ following:
   which today checks the category).
 
 **Escalation.** `[org.escalation]` may also be keyed by a capability. The chain
-for C is the entry keyed by C, then the one keyed by C's bundle category, then
-`default`. An organization bundle is not a key. A configuration that keys only
+for C is the entry keyed by C, then the one keyed by a capability set
+containing C (its connector capability, then its top-level capability), then the
+one keyed by C's bundle category, then `default`. An organization bundle is not a key. A configuration that keys only
 categories routes exactly as before.
 
-**Spend.** `[org.spend]` stays role-keyed. The envelope applies to every
-proposal that carries an amount, whatever its capability, and approving still
-needs the approver's own envelope to cover the amount. No envelope per
-capability is added.
+**Spend** (operator, 2026-11-27, relayed by fm-mgr). `[org.spend]` stays
+role-keyed, and each capability that takes an amount gets its own envelope
+under the role's total:
+
+```toml
+[org.spend]
+product-owner = { monthly_usd = 500, capabilities = { "payments.refund" = { monthly_usd = 200 } } }
+```
+
+A role's envelope for capability C is its `capabilities` entry for the
+innermost key among C, C's connector capability and C's top-level
+capability, capped by the role's total, or the total when it has no entry for
+any of them. A key of `capabilities` must be a capability, of any level, that
+takes an amount; another key makes the configuration malformed.
+
+A `[[org.people]]` entry may carry `spend` of the same shape (operator,
+2026-11-28, relayed by fm-mgr):
+
+```toml
+[[org.people]]
+id = "maria"
+roles = ["product-owner"]
+spend = { monthly_usd = 300, capabilities = { "payments.refund" = { monthly_usd = 100 } } }
+```
+
+The person's own envelope for C is read as a role's is. A person's envelope
+for C is the most permissive of their roles' envelopes for C and their own. A
+direct grant gives no envelope by itself: a person who holds a spend
+capability only by a direct grant, with no `spend` of their own and no role
+envelope, approves no amount of it. A malformed `spend` on a person (an
+unknown key, a negative figure) makes the configuration malformed, as a
+role's does. Approving a proposal that carries an
+amount needs the approver's own envelope for its capability to cover the
+amount. Each figure stays a per-request ceiling. A configuration with no
+`capabilities` entry and no person's `spend` decides exactly as before. This changed the approved
+sentence on `OrgContext::spend_envelope` in
+[Escalation and spend-envelope consumption](#escalation-and-spend-envelope-consumption),
+which
+[Department-SaaS-Connectors.md → Approved sentences this section changed](Department-SaaS-Connectors.md#approved-sentences-this-section-changed)
+lists.
 
 **Compatibility.** Every existing configuration keeps its authority: a role
 granting `publication.approve` holds every capability of that bundle, and a
@@ -597,10 +674,16 @@ role chain into the ordered, de-duplicated person ids who hold those
 roles.
 
 The `[spend]` block is now **consumed** for spend authority
-(Session-Sharing item A3): `OrgContext::spend_envelope(person_id)`
-resolves a person's applicable monthly envelope from the roles they hold
-(the `[spend]` table is role-keyed), taking the **most permissive**
-envelope across those roles (`unlimited` dominates any amount; among
+(Session-Sharing item A3): `OrgContext::spend_envelope(person_id, capability)`
+resolves a person's applicable envelope for a capability from the roles they
+hold and their own `spend` (a role's envelope for the capability is its
+`[spend]` entry for the innermost key among the capability, its connector
+capability and its top-level capability, capped by its total, else its
+total, and the person's own `spend` is read the same way), taking the **most
+permissive** of those envelopes _(amended 2026-11-28 by the capability model
+of Department-SaaS-Connectors.md, approved by operator (relayed by fm-mgr);
+see [Capabilities and grant bundles](#capabilities-and-grant-bundles))_
+(`unlimited` dominates any amount; among
 amounts the largest cap wins), and returning `None` when no held role
 carries one ("Absent = no authority"). That envelope rides on the
 resolved `OrgContextAuthority2` and gates the `spend.approve` request
@@ -633,9 +716,9 @@ are in the category's chain or hold its grant (`legal.approve` and
 `publication.approve` carry no envelope gate; `spend.approve`, and any rule with an
 `amount_field`, do), checked against the org context at decision time. The envelope
 remains the per-request ceiling described above: no cumulative ledger is added.
-_(Proposed, approval pending: a proposal needs one capability rather than a
-category, and is decided by a person holding it; see
-[Capabilities and grant bundles](#capabilities-and-grant-bundles-proposed).)_
+_(Approved 2026-11-28 by operator (relayed by fm-mgr): a proposal needs one
+capability rather than a category, and is decided by a person holding it;
+see [Capabilities and grant bundles](#capabilities-and-grant-bundles).)_
 
 **Follow-up (out of scope for A3):** cumulative monthly spend tracking. A
 true "within the remaining monthly balance" decision — and honoring a

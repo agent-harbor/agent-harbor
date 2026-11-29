@@ -16,9 +16,13 @@ Procedure:
 
 1. Read the conversation's identity, its summary (if any) and its last turns below. If you
    need more of its history, run `ah agent conversation history {{CONVERSATION_ID}}
---turns <N>`; for what an earlier turn's session did, `ah session transcript <SESSION>`.
+--turns <N>`; for what an earlier turn's session did, `ah agent status --session <SESSION>` (your credential
+   is refused on a session's logs).
 2. Answer the developer's new message (the last turn below). Act with your usual tools when
-   the message asks for work; say what you did or will do.
+   the message asks for work (start a worker with `ah session new --agent <AGENT> --detach
+--non-interactive --label ah.conversation={{CONVERSATION_ID}} <PROMPT>`, or `ah task create`;
+   see the shared prompt); say what you did or will do. If `AH_JWT` is unset you cannot start sessions: say so in the answer instead
+   of guessing.
 3. If the developer states a durable requirement, propose it with `ah agent areq propose ...
 --conversation {{CONVERSATION_ID}}` (see the shared prompt), and say so in your answer.
 4. If this conversation carries an independent topic, you may split it with

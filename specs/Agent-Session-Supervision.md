@@ -301,7 +301,10 @@ end an execution and not the session (operator decision NI-OD5, 2026-11-10;
   the evidence the recovery rules of §5 restore and resume from (SS-2: a
   process exit, a lost recorder connection or a host reboot is not
   completion proof). Before NI-OD5 every one of these causes wrote
-  `stopped`.
+  `stopped`. A supervised execution that exits with status 0 without a
+  completion proof is published `interrupted` too, so that its wait for the
+  manager stays open (SS-15). Recovery acts on its §5 evidence, which is a
+  wait, not on the status, so it is kept dormant and not restored.
 
 Both are in `SessionStatus::is_terminal`'s set, because no further event of
 that execution arrives, and both are `Dormant` and resumable; neither
@@ -603,8 +606,8 @@ to the execution counts:
   (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and a process that vanished
   without a status.
 - **Zero exit without proof.** An exit with status 0 and no completion proof
-  is neither completion (SS-2, §8) nor OOM or crash evidence. Its recovery
-  classification is not yet specified.
+  is neither completion (SS-2, §8) nor OOM or crash evidence. It is a wait
+  for the manager, kept dormant like a session awaiting input (SS-15).
 - **Ambiguous liveness.** The end of a recorder's stream, a lost recorder and
   a daemon restart observe nothing of the process itself.
 
@@ -720,25 +723,76 @@ never `failed`, so the wait outlives it (operator decision 2026-11-21;
 [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
 decision 2).
 
-SS-11 decides nothing about an exit with status 0 without a completion proof,
-whose classification is still open (above).
+An exit with status 0 without a completion proof is the same kind of wait
+(SS-15, operator decision 2026-11-23).
 
 **Implementation.** The record is `RecoveryInstruction` in
 `crates/ah-domain-types/src/session_supervision/recovery_instruction.rs`. The
 pure classification and selection is `decide_recovery` in
 `crates/ah-session-supervision/src/recovery_decision.rs`. The version 1 wording
-is `render_recovery_instruction` in `recovery_instruction_text.rs`. Until the
-recovery classification of a zero exit without proof is specified,
-`decide_recovery` holds such an obligation. It stays open, nothing recovers it,
-and no instruction is sent. Persistence and at-most-once delivery are
-SS-12's, and no production path calls `decide_recovery` yet (milestone M5).
-For SS-11, `decide_recovery` keeps a session whose evidence is a turn end
-dormant, with no instruction. The REST server's ACP
+is `render_recovery_instruction` in `recovery_instruction_text.rs`.
+Persistence and at-most-once delivery are SS-12's, and no production path
+calls `decide_recovery` yet (milestone M5). For SS-11, `decide_recovery` keeps
+a session whose evidence is a turn end dormant, with no instruction
+(`RecoveryEvidenceClass::waits_for_operator`). The REST server's ACP
 bridge (`crates/ah-rest-server/src/acp_bridge.rs`) parks the session on the
 turn end with the awaiting-input pair every recorder publishes for one, and
 keeps the agent running. The end of the agent's execution is then published
 by the bridge's own rules (`classify_acp_execution_end`), in which the turn
 end plays no part.
+
+### SS-15: An exit with status 0 without a completion proof is a wait for the manager
+
+A supervised session whose execution exits with status 0 without a
+completion proof waits for the main manager or the operator. AH does not
+count it as completed and does not restart it automatically. Rationale:
+operator decision, 2026-11-23. An exit is not completion proof (SS-2, §8),
+and an agent that ended by itself may have finished, given up or failed
+quietly, which only someone who examines the session can tell. So the
+session is handed to whoever decides what it needs, as a turn end is (SS-11,
+the same family of decision). Satisfaction is observed in the status and the
+wait that the exit publishes, in the obligation that stays open after it, and
+in the recovery decision, which starts nothing.
+
+- **Published awaiting input, with an inbox item.** The session parks with
+  the awaiting-input pair under the request
+  `supervision:exited-0-without-completion-proof` and the kind `turn_ended`:
+  the wait of kind (b) in
+  [Session-Activity-States.md § States](Session-Activity-States.md#states),
+  whose inbox item carries that request. The reason
+  `exited 0 without a completion proof` is recorded as the session's error,
+  which the session shows as its failure reason. Its status is
+  `interrupted`, the dormant status that nobody decided, under which that
+  wait stays open, as SS-11 publishes an unasked exit after a turn end. It is
+  never `completed`: §2.1 has `completed` claim that nothing of the session is
+  still allocated, which is false while the obligation stays open.
+- **Open, not restarted, not completed.** The obligation stays open. It is
+  evidence of a session awaiting input (the table above), so recovery keeps it
+  dormant awaiting input: nothing is fenced, restored or resumed, and no
+  recovery instruction is selected.
+- **The manager or the operator decides.** The main manager or the operator
+  then resumes the session with an instruction, or closes it as completed
+  through an authorized terminal action (SS-2 items 2 and 3). Nothing turns
+  such a close into a committed terminal action yet, as for SS-11 (Outstanding
+  Tasks of milestone M3).
+- **Supervised sessions only.** It applies to a session with a managed
+  obligation (§1). An unsupervised session's exit 0 stays `completed`
+  ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 2). A requested stop is decided by its stop record first (SS-6):
+  an execution stopped on request that exits 0 is `stopped`.
+
+**Implementation.** The evidence is
+`RecoveryEvidenceClass::ZeroExitWithoutProof`, which proves no recovery cause
+and `waits_for_operator`; `decide_recovery` keeps it dormant awaiting input.
+The request and the reason are `ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST` and
+`ZERO_EXIT_WITHOUT_PROOF_REASON` in
+`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`. The
+REST server's ACP bridge (`classify_acp_execution_end`, `waits_for_manager`)
+publishes the wait and `interrupted` for a supervised session. The recorder
+path (the recorder's terminal status, the REST executor's settlement of a
+recorder's status and of the launcher's exit, and a launch's own settlement)
+still publishes `completed` for such an exit; it is recorded in the
+Outstanding Tasks of milestone M3.
 
 ### SS-12: A recovery instruction is persisted before delivery and consumed at most once per generation
 
@@ -779,13 +833,18 @@ recovery attempt ledger and in the sends the store grants.
   only to delivered or stays ambiguous.
 - **Before the next generation.** A later generation's instruction is
   persisted only when every earlier consumed instruction of the session is
-  proven delivered. One that is consumed and not reconciled, or reconciled
-  as ambiguous, holds it back, because the table above sends no recovery
-  input while a request outcome is ambiguous. The ledger keeps the ambiguity
-  visible. Whether a generation held back this way launches without an
-  instruction or blocks (SS-3) until the ambiguity is resolved, and how an
-  operator resolves an ambiguous delivery (§14 invariant 9), are not decided
-  here (Outstanding Tasks of milestone M3).
+  proven delivered. One that is consumed and not reconciled holds it back
+  until it is reconciled, because AH reconstructs a request's outcome before
+  it sends again. One reconciled as ambiguous blocks the next generation
+  altogether (operator decision, 2026-11-23): the table above sends no
+  recovery input while a request outcome is ambiguous, and a generation that
+  launched without its instruction would continue as if the earlier one had
+  not been sent. The generation goes to `recovery_blocked` (SS-3) with the
+  reason `ambiguous_instruction_delivery`, shown to the user. It records no
+  attempt, launches nothing and sends nothing, the block is not retried
+  automatically, and the obligation stays open until someone resolves the
+  ambiguity. The ledger keeps the ambiguity visible. The action that resolves
+  it (§14 invariant 9) is milestone M8's (candidate), not this requirement's.
 - **Cancelled before sending.** A winning terminal commit, or a fence of the
   attempt's replacement, cancels an instruction that was not consumed
   (SS-14).
@@ -801,7 +860,12 @@ under `ResumeAwaitingInput`); the store only grants the one send.
 `session_recovery_attempts` ledger (migration
 `20261122000100_session_recovery_instruction_delivery`). The states are
 `RecoveryAttemptState` and `InstructionDeliveryState` in
-`crates/ah-domain-types/src/session_supervision/recovery_attempt.rs`.
+`crates/ah-domain-types/src/session_supervision/recovery_attempt.rs`. The
+block of the next generation is `ambiguous_instruction_generation` and the
+refusal of `record_recovery_attempt` in the store, `BlockReason::
+AmbiguousInstructionDelivery` in `decide_recovery`, and the blocker kind
+`BlockedRecoveryKind::AmbiguousInstructionDelivery`, which the supervisor
+records with `update_recovery_status`.
 
 ## 6. Versioned recovery capability contract
 
@@ -1101,8 +1165,12 @@ A `TargetExecutionProfile` contains:
   integration/backend, and selected `RecoveryCapability` revision;
 - exact model and provider/account references, with no silent model fallback;
 - sandbox, approval, tool, network, filesystem, secret, and resource policy;
-- target executor selector: `current`, `specific`, or `schedule`, resolved to a
-  durable executor id before the mutation commits; and
+- target executor selector: `current`, `specific`, `schedule`, or `new` (a
+  devcontainer started for this request;
+  [Devcontainer-Forking.md](Devcontainer-Forking.md)), resolved to a durable
+  executor id before the mutation commits, or, for `new`, to a committed
+  container-creation intent whose executor id is bound when the container
+  enrolls; and
 - an AHR import mode and context policy.
 
 Every agent/version advertised as a continuation target has a tested
@@ -1302,6 +1370,22 @@ is a new session linked by `continues_from`. A native session imported into
 the server is an ordinary recorded session with an AHR, so it resumes through
 this capability like any recorded one.
 
+☐ `ah session new --seed-from`
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session);
+approved 2026-11-29 by the operator, relayed by fm-mgr, FM2 Spec Changes record
+11; not built yet) is a second consumer: it imports the parent's AHR up to its
+latest completed turn into the agent `--agent` names, same agent or not, through
+this capability. Unlike the resume above, it runs the preflight first, so a
+`native` target (Claude Code, Codex, Grok Build) is admitted from any agent. A
+seed into Gemini CLI, Qwen Code, goose or opencode from a session of the same
+agent is exempt from the refusal of a lossless `structured_context` import while
+the target's context limit is undeclared; a seed into them from another agent is
+still refused, and so is a lossy `structured_context` result (this text's reading
+of the ruling's "context-limit refusal", pending fm-mgr's confirmation). The
+seeded session is linked by `forkedFrom`, not
+`continues_from`, and, like the resume, is not yet a step of the durable
+operation (§7.6).
+
 ### 7.4 AHR continuation checkpoint
 
 The handoff source is an immutable, content-addressed
@@ -1402,6 +1486,12 @@ returns the same child session and operation; it cannot create sibling forks.
 The child becomes authoritative only for its own session epoch. No child
 failure, cancellation, or cleanup changes the parent's obligation.
 
+A fork whose target executor is a devcontainer started for it is specified in
+[Devcontainer-Forking.md](Devcontainer-Forking.md). Its workspace is synced the way
+`switch-os` syncs one
+([Session-Leadership-Migration.md § Migration Flow](Session-Leadership-Migration.md#migration-flow),
+steps 1 and 5).
+
 ### 7.7 Executor-assignment obligations
 
 Assigning an open session generation to an executor creates a durable
@@ -1420,6 +1510,9 @@ Removing an executor route from the session is not proof that its assignment
 resources are absent. Unreachable source assignments remain durable cleanup
 obligations and block unsafe reuse/publication as required by §4 and
 [Task & Branch Resource Management](Task-Resource-Management.md).
+
+For a fork into a new devcontainer, the container is the child's assignment resource
+([Devcontainer-Forking.md § Lifetime and cleanup](Devcontainer-Forking.md#lifetime-and-cleanup)).
 
 ### 7.8 Durable operation, races, and observability
 
@@ -1499,6 +1592,27 @@ The selected capability revision is the one the obligation recorded. A
 revision the registry no longer holds accepts no completion proof. An
 authorized terminal action closes the obligation whatever the revision, by
 SS-2 items 2 and 3.
+
+### SS-16: An ACP session ends only by an authorized terminal action
+
+No ACP adapter capability accepts a completion proof. An ACP session ends
+only by an authorized terminal action: the operator's, or the main manager's
+after it examined a turn-ended session (SS-11). Rationale: operator decision,
+2026-11-23. The protocol has no session-terminal event: a `stopReason` ends
+one prompt turn, which is a wait for the operator (SS-11), so a protocol
+terminal proof would name an event no ACP session produces, and accepting one
+would give an ACP session a self-completion path. Satisfaction is observed in
+the completion predicate of every ACP adapter entry, which accepts only
+`authorized_terminal_decision`, and in `commit_terminal`, which refuses a
+protocol terminal proof for an obligation that recorded an ACP revision,
+whatever the acceptance claims (SS-14).
+
+**Implementation.** `acp_entry` in
+`crates/ah-recovery-capability/src/registry.rs` (revision 2 of each ACP
+key). A revision 1 that an obligation recorded is no longer in the registry,
+so it accepts no completion proof, and recovery refuses it as not migrated:
+the two revisions differ in completion evidence, so they are not a compatible
+migration (§6).
 
 ### SS-14: A terminal commit wins over attempts not yet launched and waits for launched ones
 

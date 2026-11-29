@@ -1172,6 +1172,28 @@ pub async fn resolve_session_path_reference(
         return next.run(req).await;
     };
     let tail = tail.to_string();
+    // HHP-M6: a session the roster holds under exactly this id resolves to
+    // it (an id that exists as given is never rewritten, `resolve_on`), with
+    // no read: a restart's batch of stream opens takes no connection here.
+    // It waits for the startup seed, bounded (`roster::await_seed`).
+    if let Some(topics) = state.session_store.active_sessions() {
+        crate::roster::await_seed(&topics).await;
+    }
+    if crate::handlers::sessions::roster_holds_tenant_row(
+        &state,
+        &TenantContext::default(),
+        &reference,
+    ) {
+        return next.run(req).await;
+    }
+    // A session row under exactly this id, read on the read pool (HHP-M6).
+    let default_org = TenantContext::default();
+    if let Some(Some(_)) =
+        crate::wait_state::card_row_of(&state, default_org.org_id().as_ref(), &reference, true)
+            .await
+    {
+        return next.run(req).await;
+    }
     let tenant = TenantContext::default();
     let context = ResponsibilityContext::of(&state, &tenant);
     match resolve_reference_with(&state.db, &tenant, &reference, &context).await {

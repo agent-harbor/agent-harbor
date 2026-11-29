@@ -993,6 +993,15 @@ pub enum InjectionError {
         /// Names the agent, the account and the fix.
         message: String,
     },
+    /// The provider refused this host as an untrusted device of a held
+    /// login's account. Not an expired login: a new login does not repair it.
+    #[error("{message}")]
+    HeldTrustedDeviceRequired {
+        /// The account name.
+        account: String,
+        /// Names the agent, the account and the refusal.
+        message: String,
+    },
     /// A held login cannot be refreshed now; retry later.
     #[error("{message}")]
     HeldRefreshUnavailable {
@@ -1124,6 +1133,9 @@ impl InjectionError {
         match failure {
             HeldFailure::NeedsLogin { .. } => Self::HeldNeedsLogin { account, message },
             HeldFailure::ReuseDetected => Self::HeldReuseDetected { account, message },
+            HeldFailure::TrustedDeviceRequired { .. } => {
+                Self::HeldTrustedDeviceRequired { account, message }
+            }
             HeldFailure::RefreshUnavailable { retry_after, .. } => Self::HeldRefreshUnavailable {
                 account,
                 // Rounded up: an agent that retries at once is refused again.
@@ -1203,6 +1215,7 @@ impl InjectionError {
             _ if self.is_final_policy_refusal() => 403,
             Self::HeldNeedsLogin { .. }
             | Self::HeldReuseDetected { .. }
+            | Self::HeldTrustedDeviceRequired { .. }
             | Self::GoogleNeedsLogin { .. }
             | Self::CursorKeyRejected { .. }
             | Self::CursorLoginExpired { .. }
@@ -1306,6 +1319,7 @@ impl InjectionError {
         match self {
             Self::HeldNeedsLogin { .. } => ah_credentials::held::NEEDS_LOGIN,
             Self::HeldReuseDetected { .. } => ah_credentials::held::REUSE_DETECTED,
+            Self::HeldTrustedDeviceRequired { .. } => ah_credentials::held::TRUSTED_DEVICE_REQUIRED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
             Self::GoogleRefreshUnavailable { .. } => {
@@ -1492,6 +1506,41 @@ impl LimitEntry {
     }
 }
 
+/// Record `evaluations` (the gate's decisions on one opening's candidates)
+/// as each account's latest admission in the store `dir`
+/// (`ah_credentials::account_admissions`). An account `agent_of` cannot
+/// place is skipped; a store that cannot be written is logged and never
+/// affects the opening.
+async fn record_admissions(
+    dir: Option<PathBuf>,
+    evaluations: &[ah_credentials::AccountEvaluation],
+    agent_of: impl Fn(&str) -> Option<AgentSoftware>,
+) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    let records: Vec<_> = evaluations
+        .iter()
+        .filter_map(|evaluation| {
+            let agent = agent_of(&evaluation.account_name)?;
+            Some((
+                ah_account_limits::account_id(agent, &evaluation.account_name),
+                ah_credentials::account_admissions::LatestAdmission::of(
+                    &evaluation.decision,
+                    evaluation.live_sessions,
+                    at_ms,
+                ),
+            ))
+        })
+        .collect();
+    if let Err(error) =
+        ah_credentials::account_admissions::record_account_admissions(&dir, records).await
+    {
+        tracing::warn!(%error, "the accounts' latest admissions were not recorded in the store");
+    }
+}
+
 /// What [`RegistryCredentialSource`] ranked for one selection request.
 enum Ranked {
     /// The named account, permitted by the policy.
@@ -1544,6 +1593,13 @@ pub trait UpstreamCredentialSource: Send + Sync {
     /// whatever its status: the agents and accounts the metrics export at 0
     /// before their first event (OBS-AREQ17). The default knows none.
     fn served_accounts(&self) -> BoxFuture<'_, Vec<(AgentSoftware, String)>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    /// The plan of every account this source serves, as this host records
+    /// it: the `plan` label of `account_tokens_total` (milestone M6c). The
+    /// default knows none, so every account is `unmapped`.
+    fn served_plan_tiers(&self) -> BoxFuture<'_, Vec<super::usage_metrics::AccountPlanTier>> {
         Box::pin(async { Vec::new() })
     }
 
@@ -2080,6 +2136,10 @@ impl RegistryCredentialSource {
             };
             book.store_gate_states(&admitted.gate_states, agent_of);
             book.store_bounds(&admitted.bounds, agent_of);
+            // Each tested account's latest admission, for `ah credentials
+            // status` on this host (`MAS-AREQ9` Observation): the gate's own
+            // decision, deferred openings included.
+            record_admissions(config.storage_dir().ok(), &admitted.evaluations, agent_of).await;
             bounds.extend(admitted.bounds.iter().cloned());
             if let Some(wait) = admitted.deferred {
                 return Err(InjectionError::AdmissionDeferred {
@@ -2940,6 +3000,58 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         })
     }
 
+    /// Each registry account's limit provider (from its registry metadata,
+    /// as the account-limits import names it) and its recorded plan tier
+    /// (`ah_credentials::account_limits::account_plan_tier`: the telemetry's,
+    /// else the stored credential's), read now. An account whose credential
+    /// file could not be read is left out, and so keeps the plan it was last
+    /// resolved to ([`super::usage_metrics::UsageCounters::set_plans`]): a
+    /// passing I/O error must not relabel its counter as `unmapped`, which
+    /// would start four series and drop the fit's increment over the change.
+    /// A registry or configuration that cannot be read leaves every account
+    /// out, for the same reason.
+    fn served_plan_tiers(&self) -> BoxFuture<'_, Vec<super::usage_metrics::AccountPlanTier>> {
+        Box::pin(async move {
+            let Ok(config) = self.load_config() else {
+                return Vec::new();
+            };
+            let registry = AccountRegistry::new(config.clone());
+            if registry.load().await.is_err() {
+                return Vec::new();
+            }
+            let mut plans = Vec::new();
+            for account in registry.all_accounts().await {
+                let plan_tier = match ah_credentials::account_limits::account_plan_tier(
+                    &config, &account,
+                )
+                .await
+                {
+                    Ok(plan_tier) => plan_tier,
+                    Err(error) => {
+                        tracing::debug!(
+                            account = %account.name,
+                            %error,
+                            "the account's credential could not be read; its token \
+                             counter keeps the plan it had"
+                        );
+                        continue;
+                    }
+                };
+                let limit_provider = ah_account_limits::limit_provider_for(
+                    account.agent,
+                    ah_credentials::account_limits::registry_shape(&account),
+                );
+                plans.push(super::usage_metrics::AccountPlanTier {
+                    agent: account.agent,
+                    limit_provider: limit_provider.as_str().to_string(),
+                    plan_tier,
+                    account: account.name,
+                });
+            }
+            plans
+        })
+    }
+
     fn settings(&self) -> SelectionSettings {
         self.selection_settings()
     }
@@ -3062,6 +3174,9 @@ pub(crate) struct RemoteAccounts {
     /// of every capture session is recorded in it; `serve-remote` opens it on
     /// a file in its state directory so a restart rebuilds the counters.
     pub(crate) cold_cache: Arc<crate::cold_cache_loss::ColdCacheFeed>,
+    /// The usage metrics of every upstream response relayed or replayed
+    /// (`super::usage_metrics`, EWS12).
+    pub(crate) usage_metrics: super::usage_metrics::UsageCounters,
 }
 
 impl RemoteAccounts {
@@ -3159,29 +3274,39 @@ impl RemoteAccounts {
         named: bool,
         selected: &Result<SelectedCredential, InjectionError>,
     ) {
-        use super::selection::{AdmissionCause, AdmissionDecision};
+        use super::selection::{AdmissionCause, AdmissionDecision, AdmissionWindow};
         let decision = match selected {
-            Ok(selected) => selected.decision.admission_decision(),
+            Ok(selected) => selected
+                .decision
+                .admission_decision()
+                .map(|(decision, cause)| (decision, cause, selected.decision.admission_window())),
             Err(InjectionError::AdmissionDeferred { cause, .. }) => Some((
                 AdmissionDecision::Deferred,
                 AdmissionCause::of_deferral(cause),
+                AdmissionWindow::of_deferral(cause),
             )),
             // An opening whose candidates are all at the cap is bound by the
             // load fallback, so no refusal is the cap's in today's code.
-            Err(_) if !named => Some((AdmissionDecision::Denied, AdmissionCause::Other)),
+            Err(_) if !named => Some((
+                AdmissionDecision::Denied,
+                AdmissionCause::Other,
+                AdmissionWindow::None,
+            )),
             Err(_) => None,
         };
-        if let Some((decision, cause)) = decision {
-            self.selection_counters.record_admission(agent.cli_arg(), decision, cause);
+        if let Some((decision, cause, window)) = decision {
+            self.selection_counters
+                .record_admission(agent.cli_arg(), decision, cause, window);
         }
     }
 
     /// Count a new binding of `credential`'s account (`MAS-AREQ7`) and record
     /// it as that account's latest binding in the proxy's store
     /// (`ah_credentials::account_bindings`), where `ah credentials status` on
-    /// this host reads whether the weekly reset ordering decided it. Nothing
-    /// goes on the wire; a store that cannot be written is logged and never
-    /// affects the session.
+    /// this host reads whether the weekly reset ordering decided it, and from
+    /// which the limit reporter uploads it to the hub (milestone EWS10,
+    /// `crate::account_limits::IngestBufferSink::with_binding_store`). A store
+    /// that cannot be written is logged and never affects the session.
     pub(crate) async fn record_binding(
         &self,
         credential: &UpstreamCredential,
@@ -3211,7 +3336,9 @@ impl RemoteAccounts {
             ah_credentials::account_bindings::record_account_binding(&dir, &id, binding).await
         {
             tracing::warn!(%error, "the account's latest binding was not recorded in the store");
+            return;
         }
+        self.book.report_binding_recorded();
     }
 
     /// Report this proxy's live load per account, as `schedule` decides
@@ -3698,6 +3825,38 @@ impl ConnectionInjection {
         if let Err(error) = self.accounts.cold_cache.record(exchange) {
             tracing::warn!(%error, "cannot record the exchange in the account cache ledger");
         }
+    }
+
+    /// The account an attempt is presented as: a detour's, else the
+    /// session's bound one now.
+    fn attempt_identity(&self, detour: Option<&str>) -> crate::mitm::AttemptAccount {
+        let credential = self.attempt_credential(detour);
+        crate::mitm::AttemptAccount {
+            agent: credential.agent().cli_arg().to_string(),
+            account: credential.account_name().to_string(),
+        }
+    }
+
+    /// Count one upstream response in the usage metrics (EWS12), under the
+    /// account `attempt` was sent on.
+    fn record_usage_metrics(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        response_body: &[u8],
+        attempt: &crate::mitm::AttemptAccount,
+    ) {
+        self.accounts.usage_metrics.record(&super::usage_metrics::UsageExchange {
+            agent: &attempt.agent,
+            account: &attempt.account,
+            origin_host,
+            path: path.split(['?', '#']).next().unwrap_or(""),
+            status,
+            request_body,
+            response_body,
+        });
     }
 
     fn set_credential(&self, credential: UpstreamCredential) {
@@ -4754,6 +4913,13 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.attempt_credential(detour);
         let account = credential.account_name().to_string();
+        // RUM-AREQ4: the API-key rate-limit headroom the response reports.
+        self.accounts.usage_metrics.observe_rate_limits(
+            credential.agent().cli_arg(),
+            &account,
+            headers,
+            chrono::Utc::now(),
+        );
         let now_ms = chrono::Utc::now().timestamp_millis();
         let observations = self.accounts.book.observe_headers(
             credential.agent(),
@@ -4816,6 +4982,27 @@ impl UpstreamRequestHooks for ConnectionInjection {
         Box::pin(self.decide_replay(status, headers, body, history))
     }
 
+    /// A replayed or detoured fault answer is an upstream response of the
+    /// account it was sent on (RUM-AREQ2); it carries no usage, so it counts
+    /// one `absent` exchange there and no token.
+    fn record_replayed_fault(
+        &self,
+        origin_host: &str,
+        path: &str,
+        status: u16,
+        request_body: &[u8],
+        attempt: Option<&crate::mitm::AttemptAccount>,
+    ) {
+        // The attempt's account was read before the decision; a decision that
+        // switched the session must not move the fault to the new account.
+        let attempt = attempt.cloned().unwrap_or_else(|| self.attempt_identity(None));
+        self.record_usage_metrics(origin_host, path, status, request_body, &[], &attempt);
+    }
+
+    fn attempt_account(&self, detour: Option<&str>) -> Option<crate::mitm::AttemptAccount> {
+        Some(self.attempt_identity(detour))
+    }
+
     /// The exchange is logged against the account its last attempt was
     /// presented as: a detour's account (decision Q95), not the session's.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
@@ -4835,13 +5022,23 @@ impl UpstreamRequestHooks for ConnectionInjection {
         detour: Option<&str>,
     ) {
         self.record_cold_cache(capture, request_body, response_body, detour);
+        // A proxy-made answer (a switch's local answer) is not an upstream
+        // response: the fault it replaced was counted by the replay loop.
+        if !capture.local_answer {
+            self.record_usage_metrics(
+                capture.origin_host.as_str(),
+                &capture.path,
+                capture.status,
+                request_body,
+                response_body,
+                &self.attempt_identity(detour),
+            );
+        }
         let sink = self.accounts.usage.get();
         let holder = self.accounts.context.get();
-        if sink.is_none() && holder.is_none() {
-            return;
-        }
         let record = self.session.record();
-        let account = self.attempt_credential(detour).account_name().to_string();
+        let attempt = self.attempt_identity(detour);
+        let account = attempt.account.clone();
         let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
         let event = ah_llm_usage::usage_event(
             &ah_llm_usage::CapturedUsage {
@@ -4866,6 +5063,22 @@ impl UpstreamRequestHooks for ConnectionInjection {
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );
+        // M6c: the request's tokens per account, counted here, where its one
+        // usage record is made, never where the record is posted (a re-post
+        // is the same request); a proxy-made answer served no tokens. The
+        // record is read as the plan-cost oracle reads it, so both count the
+        // same tokens.
+        if !capture.local_answer {
+            let served = ah_llm_usage::usage_record(&event);
+            self.accounts.usage_metrics.record_served(
+                &attempt.agent,
+                &account,
+                served.usage.as_ref(),
+            );
+        }
+        if sink.is_none() && holder.is_none() {
+            return;
+        }
         // LRC-AREQ4: a `main` request that completed with usage is the one a
         // context breakdown describes; its body stays in this process's memory.
         if let Some(holder) = holder {
@@ -5786,6 +5999,7 @@ mod tests {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -5934,6 +6148,13 @@ mod tests {
             (InjectionError::CredentialStoreUnavailable, 502),
             (
                 InjectionError::HeldNeedsLogin {
+                    account: account(),
+                    message: message(),
+                },
+                502,
+            ),
+            (
+                InjectionError::HeldTrustedDeviceRequired {
                     account: account(),
                     message: message(),
                 },
@@ -6204,6 +6425,7 @@ mod tests {
             usage: std::sync::OnceLock::new(),
             context: std::sync::OnceLock::new(),
             cold_cache: Default::default(),
+            usage_metrics: Default::default(),
         };
         (session, accounts)
     }
@@ -6416,5 +6638,33 @@ mod tests {
             assert_eq!(session.binding().account.as_deref(), Some("account-a"));
             assert!(accounts.coordinator.counts().switches.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod trusted_device_tests {
+    use super::*;
+
+    /// CLD-M1 (operator decision 2026-11-26): a held login refused as an
+    /// untrusted device is refused with its own code, not as a needs-login.
+    #[test]
+    fn a_trusted_device_refusal_has_its_own_code() {
+        let account = Account::new("work".to_string(), AgentSoftware::Claude);
+        let error = InjectionError::held(
+            &account,
+            &HeldFailure::TrustedDeviceRequired {
+                refusal: "untrusted_device".into(),
+            },
+        );
+        assert!(matches!(
+            error,
+            InjectionError::HeldTrustedDeviceRequired { .. }
+        ));
+        assert_eq!(error.code(), ah_credentials::held::TRUSTED_DEVICE_REQUIRED);
+        assert_ne!(error.code(), ah_credentials::held::NEEDS_LOGIN);
+        assert!(
+            error.to_string().contains("not an expired login"),
+            "{error}"
+        );
     }
 }

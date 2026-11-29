@@ -107,6 +107,7 @@ async fn spawn_export_server(
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        fleet_balance: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
@@ -124,7 +125,9 @@ async fn spawn_export_server(
         side_effects: Default::default(),
         cache_warmth: Default::default(),
         proxy_usage: Default::default(),
+        plan_worth: Default::default(),
         reconnect_window: Default::default(),
+        checkpoint_liveness: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
@@ -239,6 +242,8 @@ async fn spawn_export_server(
         notification_routes: None,
         notification_sinks: ah_notification_routing::SinkRegistry::new(),
         notification_resolver: None,
+        notification_webpush: None,
+        notification_screens: Default::default(),
         notification_awaiters: std::sync::Arc::new(
             ah_notification_routing::PendingAwaitRegistry::new(),
         ),
@@ -265,7 +270,7 @@ async fn spawn_export_server(
         scheduled_tasks_clock: std::sync::Arc::new(ah_scheduled_tasks_runtime::SystemClock::new()),
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
-        sandbox_jobs: None,
+        sandbox_jobs: Default::default(),
         ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
         ask_accounting: std::sync::Arc::new(ah_rest_server::ask_service::AskAccounting::default()),
         graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),
@@ -279,6 +284,12 @@ async fn spawn_export_server(
         domain_approvals: ah_rest_server::domain_approvals::DomainApprovalBridge::new(),
         grantee_resolver: std::sync::Arc::new(
             ah_rest_server::grantee_resolver::StubGranteeResolver::owner(),
+        ),
+        // The server's registry: the step and the connector capabilities.
+        capability_registry: std::sync::Arc::new(
+            ah_rest_server::handlers::connector_catalog::load_capability_registry()
+                .await
+                .expect("the capability registry"),
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
@@ -371,6 +382,7 @@ fn sample_task_request() -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     }
 }

@@ -1,7 +1,7 @@
 ---
 title: Prevented Halts Metric
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-11-26
 ---
 
 # Prevented Halts Metric
@@ -27,6 +27,9 @@ The count is the primary session-health indicator surfaced in the session viewer
 and the WebUI Task Details page (see [`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md)
 and [`WebUI-PRD.md`](WebUI-PRD.md)),
 and it is one of the metrics rolled up by [`Session-Analytics.md`](Session-Analytics.md).
+Both of those surfaces only _display_ it: the count is computed once, where the
+session lives, and published to them
+([PHM-AREQ1](#phm-areq1-one-computation-in-the-daemon-or-the-sessions-host-the-uis-only-display-it-statusapproved)).
 
 ## Goals
 
@@ -47,6 +50,72 @@ and it is one of the metrics rolled up by [`Session-Analytics.md`](Session-Analy
   only defines which of their events the metric counts.
 - It does not define analytics storage, rollup, or UI layout beyond the counting rule; see
   [`Session-Analytics.md`](Session-Analytics.md) and the PRDs.
+
+## Authoritative requirements
+
+Namespace `PHM`. PHM-AREQ1 records the operator's requirement of 2026-11-25
+that the count is computed once, by this spec's derivation, in the daemon or in
+the process that hosts the session, and that every UI only displays what that
+process publishes.
+
+<a id="phm-areq1"></a>
+
+### PHM-AREQ1: One computation, in the daemon or the session's host; the UIs only display it `[status:approved]`
+
+Approved by the operator, 2026-11-25.
+
+The prevented-halts count a surface shows is computed **once**, by
+`PreventedHaltsDerivation` (`crates/ah-analytics/src/prevented_halts.rs`, the
+selection + dedup rule of [Counted Events](#counted-events)), in the Agent
+Harbor daemon or in the process that hosts the session. That process publishes
+the value, and it reaches a surface **live**, over the session channel or API
+that surface already consumes — not as a number a page computes for itself from
+the events it happens to have loaded.
+
+The TUI and the WebUI are display layers for this metric: each holds the count
+it was given and renders it. Neither re-implements the selection or the dedup
+rule, and no second implementation of that rule exists in any UI language. In
+particular the WebUI's client-side `countPreventedHaltEvents` over the
+initially-loaded activity events is **removed**, not kept as a fallback, and
+the TUI likewise does not count the events it renders.
+
+_Why:_ the operator, 2026-11-25: "the UI layers must be thin. The
+prevented-halts count is computed once, by PreventedHaltsDerivation, in the
+Agent Harbor daemon or in the process that hosts the session. The TUI and the
+WebUI both only display the value it publishes, live, over the existing session
+channel or API. Remove the WebUI's client-side countPreventedHaltEvents rather
+than keeping a second rule, and don't compute it in the TUI either." A second
+rule written in another language drifts from this one, and a rule applied to
+whichever events a page loaded cannot agree with it even while the two rules
+match: the WebUI chip counted `initialActivityEvents` only, so it missed every
+qualifying event that arrived afterwards.
+
+_Observed_ (2026-11-25, `agents` at `e3549fff25`): both surfaces were wrong in
+opposite ways. The TUI's `N halts prevented` indicator was always `0` — nothing
+outside tests called either view model's `set_halts_prevented` — and the WebUI
+chip showed its own client-side count over one page of events. Recorded in
+`issues/2026-11-25-nothing-publishes-the-prevented-halts-count-so-the-tui-shows-zero-and-the-webui-counts-its-own.org`.
+
+_Consequence for the display layers_ (the manager's gloss, not the operator's
+words): a surface must not substitute a locally-derived number for one it has
+not been told. That part is binding and is what the implementation enforces —
+neither UI counts, and the WebUI's second rule was deleted rather than kept.
+
+An earlier wording of this clause also asked that a surface which has not yet
+been told the count show it "the way it shows any other not-yet-known fact".
+That stronger reading is **not implemented**, and the clause is corrected here
+rather than left to read as a satisfied requirement. Both surfaces initialise
+the count to `0` and render `0` until the first publication arrives. The window
+is short, because the publishing side folds the session's stored history into a
+single publication when the channel opens rather than waiting for the next live
+event, so a viewer attaching to an existing session is told the real count
+immediately. It is not empty, though: a surface shows `0` between opening and
+that first publication, and a session that genuinely has zero prevented halts
+is indistinguishable from one that has not reported yet.
+
+Distinguishing the two needs a third display state across both UIs, which is a
+presentation change the operator did not ask for. It is deliberately out of
+scope here; do not infer it from this clause.
 
 ## Definition
 
@@ -113,12 +182,51 @@ here — it is the `dispatcher_restart` row when applicable.)
 - **Tiers.** Project and global rollups are sums of the per-session counts, computed by the
   analytics rollup layer ([`Session-Analytics.md`](Session-Analytics.md)). This spec defines
   only the selection + dedup rule; the store and rollups are part of the analytics substrate.
+- **Where the fold runs, and how the number travels.** The per-session count is folded by
+  `SessionPreventedHalts` (`crates/ah-analytics/src/prevented_halts.rs`), which owns no rule of
+  its own and defers to `PreventedHaltsDerivation` for the selection and the dedup above. One
+  instance belongs to one session stream, in the process that hosts it
+  ([PHM-AREQ1](#phm-areq1-one-computation-in-the-daemon-or-the-sessions-host-the-uis-only-display-it-statusapproved)),
+  and it **publishes** the count as a derived level on the session channel the surfaces already
+  consume — `SessionEvent::PreventedHalts { count, timestamp }`
+  (`SessionPreventedHaltsEvent`). The publication is emphatically _not_ a counted event and not
+  a new source: it is the projection travelling, the way
+  `SessionEvent::CostLineage` carries a cost total the viewer's host resolved. Being a level
+  rather than an increment, it is idempotent under reconnects, late joiners and replay, and a
+  surface simply holds the last one it was given. A host serving a session that already has
+  history publishes the fold over that history before the live tail, so a surface that opens a
+  running — or a finished, recorded — session starts from the right number instead of from
+  zero.
 
 ## Implementation Status
 
 A codebase review (2026-06-30) confirmed there is **no** `HaltingPreventionEvent` today — and
 under this design there should not be one. The metric is built by (a) making each source
-record its objective event, and (b) a small processor that selects + dedups them. Per source:
+record its objective event, (b) a small processor that selects + dedups them, and (c) the
+publication path of PHM-AREQ1 that carries the result to the surfaces.
+
+### The publication path (PHM-AREQ1) — _implemented, 2026-11-25_
+
+One fold, two hosts, one wire shape, and display layers that only render:
+
+| Piece                         | Where                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The one computation           | `SessionPreventedHalts` (`crates/ah-analytics/src/prevented_halts.rs`), deferring to `PreventedHaltsDerivation` for selection + dedup; `publish_after` (one event) and `publish_history` (a session's stored events) are its publishers                                                                                                                                                                                                                                                                                                         |
+| The wire shape                | `SessionEvent::PreventedHalts(SessionPreventedHaltsEvent { count, timestamp })` (`crates/ah-rest-api-contract/src/types.rs`), appended last in the SSZ union, never stored and never carrying an SSE id                                                                                                                                                                                                                                                                                                                                         |
+| Host: the Agent Harbor daemon | `build_session_event_sse` (`crates/ah-rest-server/src/handlers/sessions.rs`) folds the session's stored history into one publication, then folds each live event and publishes a fresh level whenever it changes — on `GET /api/v1/sessions/{id}/events`, which both the WebUI and the TUI's REST task manager already consume                                                                                                                                                                                                                  |
+| Host: the live recorder       | `RecorderEventSinks` (`crates/ah-tui/src/record.rs`) folds every event it records and publishes to the viewer it hosts; the publication is derived state, so it goes to the live view and not into the durable timeline                                                                                                                                                                                                                                                                                                                         |
+| Host: the replay viewer       | `recording_prevented_halts` (`crates/ah-tui/src/replay.rs`), applied by `configure_replay_viewer`: `ah replay` has neither a daemon nor a recorder behind it, so the replaying process hosts the session and folds the recording's own events                                                                                                                                                                                                                                                                                                   |
+| TUI (display only)            | `session_event_from_contract` (`crates/ah-core/src/rest_task_manager.rs`) and `convert_api_session_event` (`crates/ah-core/src/local_task_manager.rs`) forward it 1:1 as `ah_domain_types::SessionEvent::PreventedHalts`; `AgentSessionViewModel::handle_session_event` adopts it for the Agent Activity footer and `SwitchableSession::feed_session_event` forwards it to the native session viewer's status bar. `ah-tui` holds no counting rule and inspects no event kinds for the number                                                   |
+| Never durable                 | The publication is refused at the ingest boundary: `is_derived_publication` + the refusals in `ingest_durably` / `ingest_durably_gated` (`crates/ah-rest-server/src/gateway_event_ingest.rs`) and in `ingest_event_frame` (`crates/ah-rest-server/src/executor.rs`), so a frame arriving from an executor or gateway is never appended to `EventAppendStore` and never advances the cumulative ack. It also cannot be recounted: `PreventedHaltsDerivation::episode_of` matches only the five source kinds and returns `None` for a publication |
+| WebUI (display only)          | `readPreventedHaltsPublication` (`webui/shared/src/viewmodel/task-health-chips-vm.ts`) reads the published count; the Task Details page holds the last one it was given and feeds it to `deriveTaskHealthChips`, which keeps only the display clamping and formatting. The former client-side `countPreventedHaltEvents` is **deleted**, not kept as a fallback                                                                                                                                                                                 |
+
+Recorded sessions take the same path on both surfaces: a session served by the hub gets the
+daemon's fold over the recording's reconstructed events when the stream opens, the TUI's
+catch-up / hydration path (`crates/ah-tui/src/view_model/hydration.rs`) feeds the same
+conversion and the same view models as a live session, and a recording opened directly with
+`ah replay` is folded by the replaying process itself.
+
+Per source:
 
 - **Credential rotation** — _closest to ready._ The proxy already constructs a
   `CredentialSwitchEvent { provider, from_account, to_account, trigger_status, … }` at the

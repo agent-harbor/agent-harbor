@@ -664,7 +664,7 @@ impl DaemonConnection {
     pub(super) async fn connect() -> std::result::Result<Self, ConnectError> {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
             .map_err(ConnectError::Unreachable)?;
-        let stream = ah_server::ensure_daemon_running(options)
+        let stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
             .context("finding or starting the local daemon")
             .map_err(ConnectError::Unreachable)?;
@@ -2531,6 +2531,10 @@ pub struct HeldCells {
     /// The proxy host's record of each account's latest binding
     /// (`account-bindings.json`, `MAS-AREQ7`), by account id.
     bindings: std::collections::BTreeMap<String, ah_account_limits::LatestBinding>,
+    /// The proxy host's record of each account's latest admission decision
+    /// (`account-admissions.json`, `MAS-AREQ9`), by account id.
+    admissions:
+        std::collections::BTreeMap<String, ah_credentials::account_admissions::LatestAdmission>,
     /// The standing record of every account of this host's registry, by
     /// account id (`specs/Account-Onboarding.md` § Shown; `MAS-AREQ8`): the
     /// default (`active`) for an account that has none.
@@ -2576,10 +2580,20 @@ impl HeldCells {
             .and_then(|dir| ah_credentials::account_bindings::read_account_bindings(&dir))
             .map(|file| file.accounts)
             .unwrap_or_default();
+        // The proxy's record of each account's latest admission decision
+        // (`MAS-AREQ9` Observation), shown as the gate made it; unreadable is
+        // simply absent.
+        let admissions = credentials
+            .storage_dir()
+            .ok()
+            .and_then(|dir| ah_credentials::account_admissions::read_account_admissions(&dir))
+            .map(|file| file.accounts)
+            .unwrap_or_default();
         let Ok(registry) = ah_credentials::storage::load_registry(credentials).await else {
             return Self {
                 health,
                 bindings,
+                admissions,
                 ..Self::default()
             };
         };
@@ -2640,6 +2654,7 @@ impl HeldCells {
             health,
             notes,
             bindings,
+            admissions,
             standings,
             last_windows: Default::default(),
         }
@@ -2696,6 +2711,15 @@ impl HeldCells {
         self.bindings.get(account_id)
     }
 
+    /// The proxy host's record of `account_id`'s latest admission decision,
+    /// if this host's store has one.
+    fn admission(
+        &self,
+        account_id: &str,
+    ) -> Option<&ah_credentials::account_admissions::LatestAdmission> {
+        self.admissions.get(account_id)
+    }
+
     /// The proxy's health record of `account_id`, if this host's store has
     /// one (decision Q95).
     fn health(&self, account_id: &str) -> Option<&AccountHealthRecord> {
@@ -2731,6 +2755,14 @@ impl HeldCells {
             // The standing (`specs/Account-Onboarding.md` § Shown), and for a
             // standing other than `active` an availability that is not one:
             // no `now`, no `at` time (`MAS-AREQ8` measure c).
+            // The gate's latest decision on the account, as the proxy stored
+            // it (`MAS-AREQ9` Observation): the gating window, the headroom
+            // the gate used and, for a refusal, the reason.
+            if let Some(record) = account_id.as_deref().and_then(|id| self.admission(id)) {
+                if let Ok(admission) = serde_json::to_value(record) {
+                    account["admission"] = admission;
+                }
+            }
             if let Some(standing) = account_id.as_deref().and_then(|id| self.standing(id)) {
                 account["standing"] = ah_credentials::standing::standing_json(standing);
                 if !standing.is_active() {
@@ -3804,6 +3836,13 @@ fn render_account_details(
     ) {
         detail_line(text, 2, key, &value);
     }
+    // `MAS-AREQ9`: the window that gated the account at the proxy's latest
+    // decision on it, the headroom the gate used and, for a refusal, why.
+    if let Some(record) = held.admission(&account.account_id) {
+        for (indent, key, value) in admission_lines(record, now_ms) {
+            detail_line(text, indent, key, &value);
+        }
+    }
     if pace {
         if let Some(phrase) = super::dense_table::pace_phrase(account, now_ms) {
             // An account with no 5-hour limit is paced on its weekly window.
@@ -4049,6 +4088,73 @@ pub(super) use ah_account_limits_hub::dense::short_duration;
 /// A duration as its largest unit only, rounded down: `355d`, `6h`, `45m`;
 /// `<1m` under a minute. The credential badges use it (operator note 1: one
 /// short cell, "355d" rather than "355d15h").
+/// The detail lines of an account's latest admission decision
+/// (`MAS-AREQ9` Observation), as (indent, key, value): the gating window,
+/// the outcome with its reason, and the headroom and projected consumption
+/// the gate tested. Every number is the record's own, which the proxy copied
+/// from the gate's decision (`ah_credentials::account_admissions`): nothing
+/// here evaluates the rule again.
+fn admission_lines(
+    record: &ah_credentials::account_admissions::LatestAdmission,
+    now_ms: i64,
+) -> Vec<(usize, &'static str, String)> {
+    let window = match record.window.as_str() {
+        "five_hour" => "5-hour",
+        "weekly" => "weekly",
+        other => other,
+    };
+    let ago = one_unit_duration(now_ms.saturating_sub(record.at_ms));
+    let verb = match record.outcome.as_str() {
+        "denied" => "refused",
+        other => other,
+    };
+    let reason = record.reason.as_deref().map_or(String::new(), |reason| format!(" ({reason})"));
+    let sessions = match record.live_sessions {
+        1 => "1 live session".to_string(),
+        n => format!("{n} live sessions"),
+    };
+    let mut lines = vec![
+        (2, "Gating window", window.to_string()),
+        (
+            2,
+            "Admission",
+            format!("{verb}{reason} {ago} ago by the {window} gate, {sessions}"),
+        ),
+    ];
+    if let Some(budget) = record.budget {
+        let headroom = match &record.weekly {
+            Some(weekly) => format!(
+                "{} (remaining {} less reserve {})",
+                amount(budget),
+                amount(weekly.remaining),
+                amount(weekly.reserve)
+            ),
+            None => amount(budget),
+        };
+        lines.push((4, "headroom", headroom));
+    }
+    if let Some(projected) = record.projected {
+        let mut text = amount(projected);
+        if let Some(weekly) = &record.weekly {
+            text.push_str(&format!(
+                " up to the weekly reset in {}",
+                one_unit_duration(weekly.time_left_ms)
+            ));
+        }
+        if let Some(load) = record.load {
+            text.push_str(&format!(" (load {load:.3})"));
+        }
+        lines.push((4, "projected", text));
+    }
+    lines
+}
+
+/// A quantity of an admission decision: one decimal, as the gate's units
+/// (points of 100 for a percent-only window) are read.
+fn amount(value: f64) -> String {
+    format!("{value:.1}")
+}
+
 fn one_unit_duration(ms: i64) -> String {
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
@@ -4165,6 +4271,7 @@ mod tests {
             created_at_ms: None,
             vault_credentials: Vec::new(),
             view: None,
+            latest_binding: None,
         }
     }
 

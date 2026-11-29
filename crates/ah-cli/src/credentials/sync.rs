@@ -137,10 +137,13 @@ async fn run_sync(
         let mut report = client.dry_run(&vault, SyncDirection::Both).await?;
         let withheld = preview_withheld(
             &mut vault,
+            credentials_config,
             args.passphrase.clone(),
             &mut report,
+            true,
             upload_only.as_ref(),
-        );
+        )
+        .await?;
         print_report(&report, None, &[], &withheld, &server, args.json, "status")?;
         return Ok(custodian_sync::SyncRunOutcome::default());
     }
@@ -150,10 +153,13 @@ async fn run_sync(
         let mut report = client.dry_run(&vault, args.direction()).await?;
         let withheld = preview_withheld(
             &mut vault,
+            credentials_config,
             args.passphrase.clone(),
             &mut report,
+            matches!(args.direction(), SyncDirection::Push | SyncDirection::Both),
             upload_only.as_ref(),
-        );
+        )
+        .await?;
         print_report(&report, None, &[], &withheld, &server, args.json, "dry-run")?;
         return Ok(custodian_sync::SyncRunOutcome::default());
     }
@@ -350,7 +356,6 @@ async fn run_sync(
                 .to_string(),
         );
     }
-    let withheld = withheld.ids;
     // Each login adopted by this push is refreshed once, after the upload
     // replaced its sealed copy on the relay (decision Q80).
     let verification = if vault.is_unlocked() {
@@ -669,12 +674,16 @@ async fn hand_over_held_logins(
     Ok((skip, handed_over, uploaded))
 }
 
-/// The local objects a [`sync_pass`] did not upload
+/// The local objects a [`sync_pass`] did not upload, or a `--dry-run` /
+/// `--status` preview would not
 /// ([`vault_bridge::withheld_from_upload`]).
+#[derive(Default)]
 pub struct Withheld {
     /// Their ids.
     pub ids: Vec<String>,
-    /// Whether the vault was locked, so every agent login was withheld.
+    /// Whether the vault was locked, so every object that may be an agent
+    /// login was withheld without its kind being read: the report then says
+    /// so instead of calling them rotating logins.
     pub locked: bool,
 }
 
@@ -696,10 +705,7 @@ pub async fn sync_pass(
     already_uploaded: &BTreeMap<String, u64>,
 ) -> Result<(SyncReport, Withheld)> {
     let mut report = SyncReport::default();
-    let mut withheld = Withheld {
-        ids: Vec::new(),
-        locked: false,
-    };
+    let mut withheld = Withheld::default();
     if matches!(direction, SyncDirection::Push | SyncDirection::Both) {
         let (ids, locked) = vault_bridge::withheld_from_upload(vault)?;
         let to_push: Vec<String> = vault
@@ -776,27 +782,109 @@ pub(crate) async fn without_stored_handovers(
 /// Remove from a `--dry-run` / `--status` preview the objects a real push
 /// would not upload, and return them. The vault is unlocked for it only
 /// without a prompt (an explicit passphrase, `AH_VAULT_PASSPHRASE`, the
-/// passphrase file or the OS keystore); a locked vault withholds every agent
-/// login, as the real push does. `only` (`--account`) limits the upload as
-/// [`sync_pass`] does: objects of other accounts are not shown as pushed or
-/// withheld; what would be pulled is shown unchanged.
-fn preview_withheld(
+/// passphrase file or the OS keystore); a locked vault withholds every object
+/// that may be an agent login, as the real push does, and the result says
+/// it was locked ([`Withheld::locked`]): their kinds were never read.
+/// With the vault unlocked, an object whose current copy is a single-holder
+/// login is not withheld when the real push seals the registry's shareable
+/// login over it before uploading
+/// ([`vault_bridge::push_seals_as_shareable`]): it is shown as pushed when
+/// the preview covers the push direction (`pushes`).
+/// `only` (`--account`) limits the upload as [`sync_pass`] does: objects of
+/// other accounts are not shown as pushed, withheld, in conflict or
+/// unchanged ([`VaultSyncClient::dry_run`] fills those lists from the push
+/// direction only); what would be pulled is shown as without `--account`.
+async fn preview_withheld(
     vault: &mut Vault,
+    credentials_config: &CredentialsConfig,
     passphrase: Option<String>,
     report: &mut SyncReport,
+    pushes: bool,
     only: Option<&BTreeSet<String>>,
-) -> Vec<String> {
-    let _ = vault_unlock::try_unlock_vault(vault, passphrase, vault_unlock::PromptPolicy::Never);
-    let withheld = vault_bridge::withheld_from_upload(vault)
-        .map(|(ids, _)| ids)
-        .unwrap_or_default();
+) -> Result<Withheld> {
+    let unlocked =
+        vault_unlock::try_unlock_vault(vault, passphrase, vault_unlock::PromptPolicy::Never)
+            .ok()
+            .flatten();
+    // Whether the kinds below are read or only guessed from the ids; taken
+    // before the vault is locked again.
+    let locked = !vault.is_unlocked();
+    let preview = previewed_withheld(
+        vault,
+        credentials_config,
+        unlocked.as_ref().and_then(vault_unlock::UnlockedHow::passphrase),
+    )
+    .await;
     vault.lock();
+    let (ids, resealed) = preview?;
     let selected =
         |id: &String| only.is_none_or(|only| adoption::AccountSelection::selects_object(only, id));
-    report.pushed.retain(|id| !withheld.contains(id) && selected(id));
-    report.unchanged.retain(|id| !withheld.contains(id));
-    report.conflicts.retain(|id| !withheld.contains(id));
-    withheld.into_iter().filter(selected).collect()
+    // A resealed object gets a new version, so the push uploads it even when
+    // the relay already has its current copy.
+    let shown_pushed = |id: &String| pushes && resealed.contains(id);
+    report.unchanged.retain(|id| !(ids.contains(id) || shown_pushed(id)));
+    if pushes {
+        for id in &resealed {
+            if !report.pushed.contains(id) && !report.conflicts.contains(id) {
+                report.pushed.push(id.clone());
+            }
+        }
+    }
+    // Every list the push direction fills is limited by `--account`: a
+    // conflict is an object the push would upload and resolve, and an
+    // unchanged one an object it compared. `pulled` is left as it is (the
+    // pull direction is not limited).
+    report.pushed.retain(|id| !ids.contains(id) && selected(id));
+    report.conflicts.retain(|id| !ids.contains(id) && selected(id));
+    report.unchanged.retain(selected);
+    Ok(Withheld {
+        ids: ids.into_iter().filter(selected).collect(),
+        locked,
+    })
+}
+
+/// The objects [`vault_bridge::withheld_from_upload`] withholds as the vault
+/// holds them now, without those a real push reseals with a shareable login
+/// first, and the ids of the latter. With the vault locked nothing is
+/// resealed (the real push does not reconcile then).
+async fn previewed_withheld(
+    vault: &mut Vault,
+    credentials_config: &CredentialsConfig,
+    passphrase: Option<&str>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let (ids, locked) = vault_bridge::withheld_from_upload(vault)?;
+    if locked || ids.is_empty() {
+        return Ok((ids, Vec::new()));
+    }
+    let registry = ah_credentials::storage::load_registry(credentials_config)
+        .await
+        .context("load the credential registry")?;
+    let mut withheld = Vec::new();
+    let mut resealed = Vec::new();
+    for id in ids {
+        let account = registry
+            .accounts
+            .iter()
+            .find(|account| vault_bridge::registry_object_id(&account.name, &account.agent) == id);
+        let reseals = match account {
+            Some(account) => {
+                vault_bridge::push_seals_as_shareable(
+                    vault,
+                    credentials_config,
+                    account,
+                    passphrase,
+                )
+                .await?
+            }
+            None => false,
+        };
+        if reseals {
+            resealed.push(id);
+        } else {
+            withheld.push(id);
+        }
+    }
+    Ok((withheld, resealed))
 }
 
 /// What the pull side of custody did.
@@ -1140,7 +1228,23 @@ pub(crate) fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
-    let catalog = crate::server_catalog::load_user_catalog(&config.paths.user).unwrap_or_default();
+    resolve_sync_target_with(
+        server_arg,
+        config,
+        crate::server_catalog::CatalogRead::MigrateInlineKeys,
+    )
+}
+
+/// [`resolve_sync_target`], reading the catalog as `read` says. The daemon
+/// resolves the same target with [`crate::server_catalog::CatalogRead::ReadOnly`]:
+/// it never migrates an inline key or writes the user configuration.
+pub(crate) fn resolve_sync_target_with(
+    server_arg: Option<&str>,
+    config: &ConfigResult,
+    read: crate::server_catalog::CatalogRead,
+) -> Result<(String, Option<String>)> {
+    let catalog =
+        crate::server_catalog::load_user_catalog_with(&config.paths.user, read).unwrap_or_default();
     if let Some(name) = server_arg {
         if let Some(entry) = catalog.get(name) {
             // `api_key_file` (preferred) then inline `api_key`; other modes
@@ -1160,7 +1264,14 @@ pub(crate) fn resolve_sync_target(
             return Ok((entry.url.clone(), api_key));
         }
     }
-    let url = crate::login::resolve_server(server_arg, config)?;
+    let url = match read {
+        crate::server_catalog::CatalogRead::MigrateInlineKeys => {
+            crate::login::resolve_server(server_arg, config)?
+        }
+        crate::server_catalog::CatalogRead::ReadOnly => {
+            crate::login::resolve_server_read_only(server_arg, config)?
+        }
+    };
     if let Some((catalog_name, entry)) = catalog
         .iter()
         .find(|(_, entry)| entry.url.trim_end_matches('/') == url.trim_end_matches('/'))
@@ -1175,12 +1286,15 @@ pub(crate) fn resolve_sync_target(
 
 /// Print a [`SyncReport`] (plus the registry-bridge summary, when a real sync
 /// ran) as human text or JSON. `withheld` lists the local objects the push
-/// did not upload (single-holder logins, decision Q59).
+/// did not upload (single-holder logins, decision Q59), and whether the vault
+/// was locked, so that they are only objects that may be agent logins: the
+/// JSON report carries that as `withheld_locked`, and the text names the
+/// locked vault rather than calling them rotating logins.
 fn print_report(
     report: &SyncReport,
     bridge: Option<&vault_bridge::BridgeReport>,
     adoption: &[adoption::AdoptionOutcome],
-    withheld: &[String],
+    withheld: &Withheld,
     server: &str,
     json: bool,
     action: &str,
@@ -1193,7 +1307,8 @@ fn print_report(
             "pulled": report.pulled,
             "conflicts": report.conflicts,
             "unchanged": report.unchanged,
-            "withheld": withheld,
+            "withheld": withheld.ids,
+            "withheld_locked": withheld.locked,
         });
         if let Some(bridge) = bridge {
             value["registry"] = serde_json::to_value(bridge)?;
@@ -1217,10 +1332,17 @@ fn print_report(
                 report.conflicts.join(", ")
             );
         }
-        if !withheld.is_empty() {
+        if withheld.locked && !withheld.ids.is_empty() {
+            println!(
+                "  not uploaded (the vault is locked, so whether each is a rotating login, which \
+                 is never uploaded for every device, is not known; pass --passphrase, or set \
+                 AH_VAULT_PASSPHRASE or AH_VAULT_PASSPHRASE_FILE, to read their kinds): {}",
+                withheld.ids.join(", ")
+            );
+        } else if !withheld.ids.is_empty() {
             println!(
                 "  not uploaded (rotating logins are never uploaded for every device): {}",
-                withheld.join(", ")
+                withheld.ids.join(", ")
             );
         }
         if !adoption.is_empty() {

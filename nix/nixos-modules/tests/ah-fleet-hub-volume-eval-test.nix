@@ -33,7 +33,20 @@
 #      untouched; on, the selection oneshot exists, is ordered after the
 #      volume mount and cloud-init's config stage, and every unit that depends
 #      on the choice requires it, is ordered after it and is gated on its
-#      tmpfs marker, so a refused selection stops them.
+#      tmpfs marker, so a refused selection stops them. Stage 3 adds the
+#      runtime load balancer mode and `ah-hub-tls-slot.service` (the stable
+#      place nginx reads its certificate from whatever mode was selected):
+#      nginx, the token unit and the hub follow the selection but are not
+#      gated on a TLS marker, the internal CA's directory and `acme/` are not
+#      created by the boot-time rules (the operator's certificate creates
+#      neither), and no ACME unit exists (stage 5 adds them, gated on `tls-acme`). Stage 4a makes PostgreSQL a runtime
+#      choice: with selection on, the PostgreSQL units (data directory unit,
+#      the service and its setup unit) exist whatever the build-time
+#      `database.backend` says and are gated on `db-postgresql`, the SQLite
+#      snapshot units on `db-sqlite`, the hub follows both databases (it is
+#      gated on neither marker) and requires the PostgreSQL units, takes
+#      `AH_HUB_POSTGRES_URL` from the selector's `hub.env` only, and the
+#      boot-time rules create no `postgresql/` directory.
 #
 # Stub justification: `package` is a shell script named `ah`; nothing is built
 # or run. What is under test is the module's rendering. The binary's own
@@ -115,6 +128,15 @@ let
   selectionConfig = evaluate (set {
     dataVolume.enable = true;
     tls.enable = true;
+    runtimeSelection.enable = true;
+  });
+
+  # Runtime selection next to a build-time PostgreSQL backend: the document
+  # chooses, so the option is ignored and must not be refused (stage 4a).
+  selectionPostgresBackendConfig = evaluate (set {
+    dataVolume.enable = true;
+    tls.enable = true;
+    database.backend = "postgresql";
     runtimeSelection.enable = true;
   });
 
@@ -208,6 +230,17 @@ let
       in
       sc.Type == "oneshot" && sc.User == "ah"
     )
+    ++
+      check
+        "sqlite: the snapshot job does not see the hub's database and home (the daemon key's loader reads them)"
+        (
+          let
+            env = sqliteConfig.systemd.services.ah-hub-sqlite-backup.environment;
+          in
+          env.AH_DAEMON_DB_PATH == "/var/lib/ah/db/daemon.sqlite"
+          && env.AH_HOME == (hub sqliteConfig).environment.AH_HOME
+          && env.HOME == (hub sqliteConfig).environment.HOME
+        )
     ++ check "sqlite: the snapshot job may write outside db/backups" (
       sqliteConfig.systemd.services.ah-hub-sqlite-backup.serviceConfig.ReadWritePaths == [
         "/var/lib/ah/db/backups"
@@ -380,6 +413,7 @@ let
     name: unit: markers:
     check "selection: ${name} is not gated on ${toString markers}" (gatedOn markers unit);
   selection = (services selectionConfig).ah-hub-selection or { };
+  slot = (services selectionConfig).ah-hub-tls-slot or { };
   selectionExec = selection.serviceConfig.ExecStart or "";
 
   selectionProblems =
@@ -482,14 +516,92 @@ let
     ++ withSelection "the SQLite snapshot timer" selectionConfig.systemd.timers.ah-hub-sqlite-backup [
       "db-sqlite"
     ]
-    ++ withSelection "nginx" (services selectionConfig).nginx [ "tls-internal-ca" ]
-    ++ withSelection "the first-boot token" (services selectionConfig).ah-hub-first-boot [
-      "tls-internal-ca"
-    ]
-    ++ withSelection "the hub" (hub selectionConfig) [
-      "tls-internal-ca"
-      "db-sqlite"
-    ]
+    # Stage 3: nginx and the first-boot token serve and follow EVERY realised
+    # TLS mode (internal CA and operator certificate), so neither is gated on
+    # a TLS marker; the hub is gated on the database it runs on only.
+    ++ withSelection "nginx" (services selectionConfig).nginx [ ]
+    ++ withSelection "the first-boot token" (services selectionConfig).ah-hub-first-boot [ ]
+    # Stage 4a: the hub runs on either database, so it follows the selection
+    # and is gated on no database marker (a ConditionPathExists list is a
+    # conjunction, there is no "either"); the selection unit's post-check
+    # guarantees that one of the two exists.
+    ++ withSelection "the hub" (hub selectionConfig) [ ]
+    ++ check "selection: the hub is still gated on a database marker" (
+      !(lib.any (lib.hasPrefix "${selectionDir}/db-") (conditions (hub selectionConfig)))
+    )
+    ++
+      withSelection "the PostgreSQL data directory unit" (services selectionConfig).ah-hub-postgres-dir
+        [ "db-postgresql" ]
+    ++ withSelection "postgresql" (services selectionConfig).postgresql [ "db-postgresql" ]
+    ++ withSelection "postgresql-setup" (services selectionConfig).postgresql-setup [ "db-postgresql" ]
+    ++ check "postgresql: services.agent-harbor.postgresql is not provisioned by runtime selection" (
+      selectionConfig.services.agent-harbor.postgresql.enable
+      && selectionConfig.services.postgresql.dataDir == "/run/ah-postgresql/16"
+      && lib.elem "/var/lib/ah/postgresql:/run/ah-postgresql" (services selectionConfig)
+      .postgresql.serviceConfig.BindPaths
+    )
+    ++ check "postgresql: the database and the hub's role are not set up for the choice" (
+      selectionConfig.services.postgresql.ensureDatabases == [ "ah" ]
+      && (lib.head selectionConfig.services.postgresql.ensureUsers).name == "ah"
+      && (lib.head selectionConfig.services.postgresql.ensureUsers).ensureDBOwnership
+    )
+    ++ check "postgresql: the data directory unit does not run before PostgreSQL after the mount" (
+      lib.elem "postgresql.service" (services selectionConfig).ah-hub-postgres-dir.before
+      && lib.elem "/var/lib/ah" (mountsFor (services selectionConfig).ah-hub-postgres-dir)
+      && lib.elem "ah-hub-postgres-dir.service" (services selectionConfig).postgresql.requires
+    )
+    ++ check "postgresql: the hub does not require and follow PostgreSQL and its setup" (
+      lib.all (u: lib.elem u (hub selectionConfig).requires && lib.elem u (hub selectionConfig).after) [
+        "postgresql.service"
+        "postgresql-setup.service"
+      ]
+    )
+    ++ check "postgresql: AH_HUB_POSTGRES_URL is in the hub's unit (only hub.env may carry it)" (
+      !((hub selectionConfig).environment ? AH_HUB_POSTGRES_URL)
+    )
+    ++ check "postgresql: a boot-time rule creates postgresql/ (sqlite must leave it absent)" (
+      !(hasAny selectionConfig "d /var/lib/ah/postgresql")
+    )
+    ++ check "postgresql: the build-time backend is not ignored (the sqlite snapshot is gone)" (
+      (services selectionPostgresBackendConfig) ? ah-hub-sqlite-backup
+      &&
+        (services selectionPostgresBackendConfig).postgresql.unitConfig.ConditionPathExists or ""
+        == "${selectionDir}/db-postgresql"
+    )
+    ++ check "postgresql (off): a unit became conditional on a database marker" (
+      !(lib.any (lib.hasPrefix "${selectionDir}/db-") (
+        conditions (services postgresConfig).postgresql
+        ++ conditions (services postgresConfig).ah-hub-postgres-dir
+        ++ conditions (hub postgresConfig)
+      ))
+      && !(followsSelection (services postgresConfig).postgresql)
+    )
+    ++
+      lib.concatMap
+        (
+          pair:
+          check "selection: ${pair.name} is still gated on a TLS marker (it must run in every mode)" (
+            !(lib.any (lib.hasPrefix "${selectionDir}/tls-") (conditions pair.unit))
+          )
+        )
+        [
+          {
+            name = "nginx";
+            unit = (services selectionConfig).nginx;
+          }
+          {
+            name = "the first-boot token";
+            unit = (services selectionConfig).ah-hub-first-boot;
+          }
+          {
+            name = "the hub";
+            unit = hub selectionConfig;
+          }
+          {
+            name = "the TLS slot";
+            unit = (services selectionConfig).ah-hub-tls-slot or { };
+          }
+        ]
     ++ check "selection: the SQLite snapshot no longer waits for the database file" (
       lib.elem "/var/lib/ah/db/daemon.sqlite" (conditions (services selectionConfig).ah-hub-sqlite-backup)
     )
@@ -505,8 +617,89 @@ let
     ++ check "selection: the hub does not read the selection's environment file" (
       lib.elem "-${selectionDir}/hub.env" (hub selectionConfig).serviceConfig.EnvironmentFile
     )
-    # The stage-2 image realises only what the module builds: the other
-    # choices are refused at evaluation until later stages lift these.
+    # -- Stage 3: the TLS slot, the runtime load balancer, custom mode --------
+    ++ check "slot: the TLS slot unit does not exist" ((services selectionConfig) ? ah-hub-tls-slot)
+    ++ check "slot (off): the TLS slot unit exists without runtime selection" (
+      !((services tlsBuildConfig) ? ah-hub-tls-slot)
+    )
+    ++ check "slot: not a root oneshot that stays active" (
+      slot.serviceConfig.Type == "oneshot"
+      && slot.serviceConfig.RemainAfterExit
+      && !(slot.serviceConfig ? User)
+    )
+    ++ check "slot: does not require and follow the selection" (followsSelection slot)
+    ++ check "slot: does not follow the internal CA unit (the certificate must exist first)" (
+      lib.elem "ah-hub-tls-internal.service" slot.after
+      && lib.elem "ah-hub-tls-internal.service" slot.requires
+    )
+    ++
+      check "slot: nginx does not require and follow the slot, so it never starts without a certificate"
+        (
+          lib.elem "ah-hub-tls-slot.service" (services selectionConfig).nginx.requires
+          && lib.elem "ah-hub-tls-slot.service" (services selectionConfig).nginx.after
+        )
+    ++ check "slot: not ordered before nginx" (lib.elem "nginx.service" slot.before)
+    ++ check "slot: does not read the selection's environment file" (
+      lib.elem "${selectionDir}/selection.env" (lib.toList (slot.serviceConfig.EnvironmentFile or [ ]))
+    )
+    ++ check "slot: may write outside /run/ah-hub" (
+      slot.serviceConfig.ProtectSystem == "strict"
+      && slot.serviceConfig.ReadWritePaths == [ "/run/ah-hub" ]
+    )
+    ++ check "slot: does not require the /var/lib/ah mount" (lib.elem "/var/lib/ah" (mountsFor slot))
+    ++ check "lb: the load balancer is not in the runtime mode" (
+      selectionConfig.services.agent-harbor.load-balancer.tls.mode == "runtime"
+      &&
+        selectionConfig.services.agent-harbor.load-balancer.tls.runtime.provisionUnit
+        == "ah-hub-tls-slot.service"
+    )
+    ++ check "lb (off): the build-time front end changed mode" (
+      tlsBuildConfig.services.agent-harbor.load-balancer.tls.mode == "internal-ca"
+    )
+    # Custom creates neither the internal CA's directory nor `acme/`
+    # (spec section 2): the boot-time rules and the unit that runs per start
+    # create them for a build-time configuration only. The internal CA's own
+    # unit creates its directory when it is selected.
+    ++ check "directories: a boot-time rule creates identity/tls-internal under runtime selection" (
+      !(hasAny selectionConfig "d /var/lib/ah/identity/tls-internal")
+    )
+    ++ check "directories: a boot-time rule creates acme/ under runtime selection" (
+      !(hasAny selectionConfig "d /var/lib/ah/acme")
+    )
+    ++ check "directories (off): the build-time hierarchy lost identity/tls-internal or acme" (
+      hasAny tlsBuildConfig "d /var/lib/ah/identity/tls-internal"
+      && hasAny tlsBuildConfig "d /var/lib/ah/acme"
+    )
+    ++ check "directories: identity/ itself was dropped" (
+      hasAny selectionConfig "d /var/lib/ah/identity 0700"
+    )
+    # NixOS's `security.acme` is not used on the image: its certificates are
+    # fixed at evaluation time. The appliance's ACME client is the hub
+    # module's own pair of units (stage 5), gated on the `tls-acme` marker, and
+    # only a runtime-selection configuration has them.
+    ++ check "acme: a certificate is requested from NixOS's ACME module" (
+      selectionConfig.security.acme.certs == { }
+    )
+    ++ check "acme: a NixOS security.acme unit exists" (
+      lib.all (name: !(lib.hasPrefix "acme-" name)) (lib.attrNames (services selectionConfig))
+      && lib.all (name: !(lib.hasPrefix "acme-" name)) (lib.attrNames selectionConfig.systemd.timers)
+    )
+    ++ check "acme: the ACME service and timer are missing under runtime selection" (
+      (services selectionConfig) ? ah-hub-acme && selectionConfig.systemd.timers ? ah-hub-acme
+    )
+    ++ check "acme: the ACME units are not gated on the tls-acme marker" (
+      (services selectionConfig).ah-hub-acme.unitConfig.ConditionPathExists
+      == "/run/ah-hub/selection/tls-acme"
+      &&
+        selectionConfig.systemd.timers.ah-hub-acme.unitConfig.ConditionPathExists
+        == "/run/ah-hub/selection/tls-acme"
+    )
+    ++ check "acme (off): a build-time configuration grew the runtime ACME units" (
+      !((services tlsBuildConfig) ? ah-hub-acme) && !(tlsBuildConfig.systemd.timers ? ah-hub-acme)
+    )
+    # The image realises the internal CA, the operator's certificate and SQLite;
+    # a build-time choice next to runtime selection, or another database, is
+    # refused at evaluation (stage 4a lifted the database one, stage 5 the ACME one).
     ++ expectFailure "runtime selection without the data volume" (set {
       runtimeSelection.enable = true;
     }) "runtimeSelection"
@@ -514,12 +707,10 @@ let
       dataVolume.enable = true;
       runtimeSelection.enable = true;
     }) "runtimeSelection"
-    ++ expectFailure "runtime selection with a build-time PostgreSQL profile" (set {
-      dataVolume.enable = true;
-      tls.enable = true;
-      database.backend = "postgresql";
-      runtimeSelection.enable = true;
-    }) "runtimeSelection"
+    ++
+      check
+        "refusal: runtime selection beside a build-time PostgreSQL backend is refused (the document chooses; it must be accepted)"
+        (failedAssertions selectionPostgresBackendConfig == [ ])
     ++ expectFailure "runtime selection with a build-time public domain" (set {
       dataVolume.enable = true;
       tls.enable = true;

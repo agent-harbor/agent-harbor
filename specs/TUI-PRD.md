@@ -13,7 +13,7 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
-The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only. The one exception is the session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10), which the WebUI shows too ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), the exception approved by the operator on 2026-11-12).
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows money as the WebUI does ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1), operator's decision of 2026-10-13, amended 2026-11-25): where a cost matters, in subscription-equivalent dollars, with API-rate equivalents only in detail popups and labelled as such. The session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10) are where the TUI shows it; the WebUI shows them too. Other TUI surfaces, such as the inbox, keep time-based signals.
 
 Backends:
 
@@ -89,7 +89,9 @@ The session viewer's status row shows one clickable chip per configured tool, wi
 from the live keymap ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md),
 widget `tools`). _Why_: with no second pane in the window, the status row is where the
 tools are discovered. _Observed_: with only `terminal` and `editor` configured the row
-shows `Ctrl+6: t Shell  e Editor`, and a click on a chip does what its key does.
+shows `t Shell  e Editor` among its contextual shortcuts, the leader named once by the caption
+at the row's right end (SVSB-AREQ14), and a click on a chip does what its key does, without the
+leader.
 
 The tools:
 
@@ -109,7 +111,9 @@ or VM, on the same remote executor. It runs with the user's own rights, not unde
 agent's sandbox policy: it is the user's tool, opened next to the agent's work. Every
 tool runs through one entry, `ah session run <SESSION_ID> -- <command>`
 ([CLI/session.md → ah session run](CLI/session.md#ah-session-run)), which knows the
-session's runtime: a local session runs the command in its workspace directly, a
+session's runtime: a local session runs the command in its workspace directly (a snapshot
+session — its workspace a clone bound over the source path — in a path-preserving view of
+that workspace, where `sudo` is unavailable), a
 devcontainer or VM session inside the container or VM, and a remote session on its
 executor over the session's existing terminal channel (the attach WebSocket of
 [Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)),
@@ -206,12 +210,34 @@ section says only where the TUI differs.
   ([TUI-Keyboard-Shortcuts.md](TUI-Keyboard-Shortcuts.md), the **Conversations
   and AREQs** group, which owns the key assignments). Editing is inline: the
   AREQ's text opens in the Task Entry text area, and the configured editor on
-  `Ctrl+X Ctrl+E` (☐ Open: whether the TUI keeps a separate reword step).
+  `Ctrl+X Ctrl+E`. There is no separate reword step (operator decision,
+  2026-11-21, Q6: "AREQ editing in the TUI is inline, like the WebUI
+  (RS-AREQ11): no Reword dialog/key"; see
+  [Task-Details-Review-Sidebar.md → RS-AREQ11](Task-Details-Review-Sidebar.md#rs-areq11-edit-in-place-approve-with-one-click-comment-to-the-manager)).
 - **Same names.** The changes pane's tabs are Requirements, Specs,
   Implementation Details, Tests and Code (RS-AREQ9); feedback requests are
   Questions in the conversation, not in the pane (RS-AREQ12).
 - **No terminal emulator inside a pane.** A session's live TUI opens in its own
   multiplexer window, as today; the centre pane shows the Activity view only.
+
+#### Operator decisions of 2026-11-21 (session viewer status row)
+
+The session viewer's status row
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), which owns
+the details) follows three operator decisions of 2026-11-21:
+
+- **Q1.** "TUI inbox bell opens an inbox list. Today the bell in the TUI
+  status row jumps to the next item. Make it open a list of the inbox items
+  (what needs the operator: questions, approvals, feedback requests), as the
+  WebUI bell popup does: navigate with arrows, Enter goes to the item, Esc
+  closes. Prev/Next (`⌥[` / `⌥]` equivalents) keep jumping item by item."
+- **Q2.** "\"Switch to AH TUI\" is hidden in the native live recorder
+  (SVSB-AREQ4 stands). Remove the affordance from the recorder's status row
+  only; the Agent Activity view and the post-record viewer keep it. It stays
+  reachable through the leader key and the command palette."
+- **Q3.** "New conversation key in the TUI is `n` only. Replace `Ctrl+N` with
+  `n` where the spec says `n` (no text field focused)." `Ctrl+N` (and
+  `Cmd+N`) remain the dashboard's Create New Draft Task.
 
 ### Simplified Task-Centric Layout
 
@@ -496,6 +522,11 @@ The settings dialog provides comprehensive configuration management through a ta
 #### Tabbed Interface Structure
 
 The settings dialog uses tabs to organize configuration options:
+
+☐ Amended (operator, 2026-11-23): the dialog gains a **GUI styles** tab,
+always at user scope: the default GUI style, the Executive trigger and
+budget, the GUI style rules, and each style's collapsing behaviour with
+Reset ([Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](Executive-Turn-Summary.md#ets-areq15-the-gui-style-settings-are-personal-configuration)).
 
 ##### 1. General Options Tab
 
@@ -1150,6 +1181,10 @@ The Task Information modal displays read-only execution metadata for active and 
 - Icon + label format for each field
 - Proper spacing between field groups (blank lines)
 - Fixed "Esc close" hint at bottom (left-aligned, with "Esc" in primary bold)
+
+#### Session contraction record
+
+A session started from a named starting point shows its **contraction record**, read from its admitted execution contract (`GET /api/v1/sessions/{id}/execution-contract`, `contract.contraction`; [Named Starting Points](Named-Starting-Points.md) § "A contracted session (NSP4)"): the starting point, its cache mode and artifact, each removed repository with why it was removed (admission's per-repository `removalReasons`, else the record's `reason`), the remaining repositories, and the removed or rebuilt artifacts; a session over the full selection reads "full selection: nothing removed". The text is the contract type's canonical `ContractContraction::display_lines`, which the CLI prints too. `ah_tui::view_model::session_contraction` holds the state and the read (a session without an admitted contract, `404`, shows that it has none), and `ah_tui::view::session_contraction_view::render_session_contraction` draws the **Contraction** panel. No live viewer hosts the panel yet; the Task Information modal is its intended host.
 
 ### Real-Time Behavior
 

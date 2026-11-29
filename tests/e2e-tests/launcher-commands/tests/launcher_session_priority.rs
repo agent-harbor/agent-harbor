@@ -2502,6 +2502,15 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
+            // No managed layer from the host (`/etc/agent-harbor/users/…`),
+            // so a host whose file declares a fleet server does not have this
+            // fixture's daemon sign in to it with the host's declared API key
+            // (`private_daemon::no_managed_config` says why the file must not
+            // exist).
+            .env(
+                private_daemon::MANAGED_CONFIG_ENV,
+                private_daemon::absent_managed_config(&self.ah_home),
+            )
             // This fixture's daemon, not whichever one already listens at the
             // default location (see `launcher_empty_start.rs`).
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
@@ -3226,15 +3235,17 @@ impl Fixture {
             PROMPT,
         ];
         argv.extend_from_slice(extra);
-        // A local task window runs with the user's *real* home, which the
-        // task manager resolves past `HOME` (`resolve_real_user_home`,
-        // `GenericLocalTaskManager::build_pane_env_vars`). Without this the
-        // window's recorder, its ACP client and everything they start ran with
-        // the developer's home: logs, dev-namespace state and, through a
-        // daemon the ACP client started, the developer's own configuration and
-        // sync servers. The test hook names the fixture's home as the real
-        // one, for `ah task create` only: the other launches here take `HOME`
-        // as given and do not need it.
+        // Under the test harness a local task window gets the task manager's
+        // own `HOME` (`GenericLocalTaskManager::build_pane_env_vars`); outside
+        // it, the user's *real* home, resolved past `HOME`
+        // (`resolve_real_user_home`). Before that rule the window's recorder,
+        // its ACP client and everything they start ran with the developer's
+        // home: logs, dev-namespace state and, through a daemon the ACP client
+        // started, the developer's own configuration and sync servers. The
+        // test hook still names the fixture's home as the real one, so the
+        // window's other real-home lookups (and a launch that loses the
+        // harness markers) stay in the fixture, for `ah task create` only: the
+        // other launches here take `HOME` as given and do not need it.
         let home = self.home.to_string_lossy().into_owned();
         let mut env = env.to_vec();
         env.push((ah_core::user_home::AH_TEST_HOME_ENV, home.as_str()));

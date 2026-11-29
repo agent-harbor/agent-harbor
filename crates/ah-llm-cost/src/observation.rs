@@ -309,9 +309,74 @@ pub struct AccountCacheTracker {
     current: HashMap<String, SessionAccount>,
 }
 
+/// A serializable copy of an [`AccountCacheTracker`], for a process that
+/// keeps it across restarts in a checkpoint instead of replaying every turn
+/// it ever recorded (the remote proxy's cold-cache ledger,
+/// `specs/Loss-Metrics.md` LOSS-AREQ4). Sorted, so equal trackers give equal
+/// states.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCacheTrackerState {
+    /// `(key, tokens)`: the prefix each `(session, partition)` key left warm.
+    pub warm: Vec<(AccountCacheKey, u64)>,
+    /// `(session_id, account_id, upstream_account_fingerprint)`: the account
+    /// each session last ran on.
+    pub current: Vec<(String, String, String)>,
+}
+
 impl AccountCacheTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The tracker's state, for a checkpoint.
+    pub fn state(&self) -> AccountCacheTrackerState {
+        let mut warm: Vec<(AccountCacheKey, u64)> =
+            self.warm.iter().map(|(key, warm)| (key.clone(), warm.tokens)).collect();
+        warm.sort();
+        let mut current: Vec<(String, String, String)> = self
+            .current
+            .iter()
+            .map(|(session, account)| {
+                (
+                    session.clone(),
+                    account.account_id.clone(),
+                    account.upstream_account_fingerprint.clone(),
+                )
+            })
+            .collect();
+        current.sort();
+        AccountCacheTrackerState { warm, current }
+    }
+
+    /// A tracker holding `state` (the inverse of [`Self::state`]).
+    pub fn from_state(state: AccountCacheTrackerState) -> Self {
+        Self {
+            warm: state
+                .warm
+                .into_iter()
+                .map(|(key, tokens)| (key, WarmPrefix { tokens }))
+                .collect(),
+            current: state
+                .current
+                .into_iter()
+                .map(|(session, account_id, upstream_account_fingerprint)| {
+                    (
+                        session,
+                        SessionAccount {
+                            account_id,
+                            upstream_account_fingerprint,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Forget every session `keep` rejects: its warm prefixes and its account.
+    /// A later turn of a forgotten session is attributed as its first.
+    pub fn retain_sessions(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.warm.retain(|key, _| keep(&key.session_id));
+        self.current.retain(|session, _| keep(session));
     }
 
     /// The attribution a turn served by `account_id` / `fingerprint` would

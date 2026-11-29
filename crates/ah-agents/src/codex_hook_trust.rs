@@ -30,15 +30,29 @@
 //! throwaway path — through the link, into the user's real `config.toml`.
 //!
 //! This module re-keys the user's own trust state onto the relocated home and
-//! hands it to Codex in the session-flags layer (`-c hooks={state={…}}`),
-//! which is per process and writes nothing. Only the **key** moves: the
+//! hands it to Codex in the session-flags layer, which is per process and
+//! writes nothing: as `-c hooks={state={…}}` on Codex's own command line, or,
+//! for Codex bridged through `codex-acp` (decision Q127 of
+//! `specs/Remote-LLM-Proxy-Placeholder-Logins.md`), in the bridge's
+//! [`CODEX_ACP_CONFIG_ENV`] object, which the bridge sends with every thread
+//! it opens and Codex applies in that same layer. Only the **key** moves: the
 //! recorded `trusted_hash` is carried unchanged, so a hook runs only when its
 //! identity is exactly the one the user trusted. A hook the user never
 //! trusted, or one changed since, still needs review; hooks a repository
 //! ships (project layer) are keyed by their own path and never re-keyed.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// The environment variable from which the `codex-acp` bridge
+/// (`@agentclientprotocol/codex-acp` 1.0 and later) reads a JSON object of
+/// Codex configuration. The bridge ignores its own command-line arguments
+/// (beyond `--version`, `login` and `cli`), starts Codex as `codex
+/// app-server` (the binary named by `CODEX_PATH`), and sends this object as
+/// the `config` of every `thread/start` it makes; Codex applies those values
+/// in its session-flags layer, the one a `-c` override writes to
+/// (`codex-rs/app-server-protocol`, `ThreadStartParams::config`).
+pub const CODEX_ACP_CONFIG_ENV: &str = "CODEX_CONFIG";
 
 /// The user-layer files whose hooks Codex keys by path
 /// (`codex-rs/hooks/src/engine/discovery.rs`).
@@ -206,6 +220,79 @@ fn merge_into_hooks_override(arg: &str, states: &toml::Table) -> Option<String> 
         state.entry(key.clone()).or_insert_with(|| value.clone());
     }
     Some(format!("hooks={}", toml::Value::Table(hooks.clone())))
+}
+
+/// The value of [`CODEX_ACP_CONFIG_ENV`] for a `codex-acp` bridge whose Codex
+/// should also get `states`, given the value the launch would otherwise pass
+/// (`existing`, `None` when the variable is unset), or `None` to leave the
+/// variable as it is.
+///
+/// `states` go into the object's `hooks.state` table, which Codex reads from
+/// its session-flags layer as it reads a `-c hooks={state={…}}` override.
+/// An object the caller exported is kept: every key in it stays, and an
+/// entry it already has under `hooks.state` wins over a carried one. A value
+/// that is not a JSON object, or whose `hooks` or `hooks.state` is not an
+/// object, or that also names a dotted `hooks.…` key (which Codex would
+/// apply as an override of its own, replacing the table or being replaced
+/// by it in an order nobody controls), is left alone and nothing is carried,
+/// rather than changing what the bridge was given: the hooks then stay
+/// untrusted, which is Codex's own safe default.
+pub fn merge_hook_states_into_codex_acp_config(
+    existing: Option<&OsStr>,
+    states: &toml::Table,
+) -> Option<OsString> {
+    if states.is_empty() {
+        return None;
+    }
+    let carried = match serde_json::to_value(states) {
+        Ok(serde_json::Value::Object(carried)) => carried,
+        _ => return None,
+    };
+    let mut config = match existing.filter(|value| !value.is_empty()) {
+        None => serde_json::Map::new(),
+        Some(value) => match value.to_str().map(serde_json::from_str::<serde_json::Value>) {
+            Some(Ok(serde_json::Value::Object(config))) => config,
+            _ => {
+                tracing::warn!(
+                    "{CODEX_ACP_CONFIG_ENV} is not a JSON object; the user's hook trust is not \
+                     carried to the bridged Codex"
+                );
+                return None;
+            }
+        },
+    };
+    if config.keys().any(|key| key.starts_with("hooks.")) {
+        tracing::warn!(
+            "{CODEX_ACP_CONFIG_ENV} sets a dotted hooks key; the user's hook trust is not \
+             carried to the bridged Codex"
+        );
+        return None;
+    }
+    let hooks = config
+        .entry("hooks")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(state) = hooks.as_object_mut().map(|hooks| {
+        hooks
+            .entry("state")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+    }) else {
+        tracing::warn!(
+            "{CODEX_ACP_CONFIG_ENV} has a hooks value that is not an object; the user's hook \
+             trust is not carried to the bridged Codex"
+        );
+        return None;
+    };
+    let Some(state) = state.as_object_mut() else {
+        tracing::warn!(
+            "{CODEX_ACP_CONFIG_ENV} has a hooks.state value that is not an object; the user's \
+             hook trust is not carried to the bridged Codex"
+        );
+        return None;
+    };
+    for (key, value) in carried {
+        state.entry(key).or_insert(value);
+    }
+    Some(serde_json::Value::Object(config).to_string().into())
 }
 
 #[cfg(test)]
@@ -405,5 +492,120 @@ mod tests {
         );
         let broken = os(&["-c", "hooks={"]);
         assert_eq!(merge_hook_states_into_args(broken.clone(), &states), broken);
+    }
+
+    fn acp_config(value: Option<OsString>) -> serde_json::Value {
+        serde_json::from_str(value.expect("a value to set").to_str().unwrap()).unwrap()
+    }
+
+    /// With no `CODEX_CONFIG` (or an empty one), the bridge is given an
+    /// object holding only the carried state, which round-trips the key with
+    /// its dots and colons intact; nothing to carry leaves the variable alone.
+    #[test]
+    fn codex_acp_config_holds_the_carried_state() {
+        let states = carried(
+            "/s/held-login-1/hooks.json:user_prompt_submit:0:0",
+            "sha256:user",
+        );
+        for existing in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                acp_config(merge_hook_states_into_codex_acp_config(existing, &states)),
+                serde_json::json!({"hooks": {"state": {
+                    "/s/held-login-1/hooks.json:user_prompt_submit:0:0":
+                        {"trusted_hash": "sha256:user"}
+                }}}),
+                "{existing:?}"
+            );
+        }
+        assert_eq!(
+            merge_hook_states_into_codex_acp_config(None, &toml::Table::new()),
+            None
+        );
+        assert_eq!(
+            merge_hook_states_into_codex_acp_config(
+                Some(OsStr::new(r#"{"model":"m"}"#)),
+                &toml::Table::new()
+            ),
+            None,
+            "nothing to carry leaves an exported value alone"
+        );
+    }
+
+    /// A `CODEX_CONFIG` the caller exported is kept: its other keys, its own
+    /// hooks and its own trust entries stay, and an entry it already has for
+    /// a carried key wins.
+    #[test]
+    fn codex_acp_config_keeps_the_callers_entries() {
+        let mut states = carried("/s/.codex/config.toml:stop:0:0", "sha256:carried");
+        states.extend(carried("/s/.codex/hooks.json:stop:0:0", "sha256:user"));
+        let exported = serde_json::json!({
+            "model": "gpt-x",
+            "features": {"web_search": true},
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "c"}]}],
+                "state": {
+                    "/s/.codex/config.toml:stop:0:0": {"trusted_hash": "sha256:callers"},
+                    "/elsewhere/hooks.json:stop:0:0": {"trusted_hash": "sha256:other"},
+                },
+            },
+        });
+        let merged = acp_config(merge_hook_states_into_codex_acp_config(
+            Some(OsStr::new(&exported.to_string())),
+            &states,
+        ));
+        let mut expected = exported.clone();
+        expected["hooks"]["state"]["/s/.codex/hooks.json:stop:0:0"] =
+            serde_json::json!({"trusted_hash": "sha256:user"});
+        assert_eq!(merged, expected);
+
+        // An object without hooks, or with hooks but no state, gains them.
+        let merged = acp_config(merge_hook_states_into_codex_acp_config(
+            Some(OsStr::new(r#"{"model":"m","hooks":{"Stop":[]}}"#)),
+            &carried("/s/.codex/hooks.json:stop:0:0", "sha256:user"),
+        ));
+        assert_eq!(
+            merged,
+            serde_json::json!({"model": "m", "hooks": {"Stop": [], "state": {
+                "/s/.codex/hooks.json:stop:0:0": {"trusted_hash": "sha256:user"}
+            }}})
+        );
+    }
+
+    /// A value that is not a JSON object, a `hooks` or `hooks.state` that is
+    /// not an object, and a dotted `hooks.…` key are left alone.
+    #[test]
+    fn codex_acp_config_leaves_a_value_it_cannot_merge_into_alone() {
+        let states = carried("/s/.codex/hooks.json:stop:0:0", "sha256:user");
+        for exported in [
+            "not json",
+            "{",
+            "[1, 2]",
+            "\"hooks\"",
+            "42",
+            "null",
+            r#"{"hooks": 1}"#,
+            r#"{"hooks": [1]}"#,
+            r#"{"hooks": {"state": "x"}}"#,
+            r#"{"hooks.state": {}}"#,
+            r#"{"hooks.state./a:b:0:0": {"trusted_hash": "x"}}"#,
+        ] {
+            assert_eq!(
+                merge_hook_states_into_codex_acp_config(Some(OsStr::new(exported)), &states),
+                None,
+                "{exported:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            assert_eq!(
+                merge_hook_states_into_codex_acp_config(
+                    Some(OsStr::from_bytes(b"{\"m\":\"\xff\"}")),
+                    &states
+                ),
+                None,
+                "a value that is not UTF-8"
+            );
+        }
     }
 }

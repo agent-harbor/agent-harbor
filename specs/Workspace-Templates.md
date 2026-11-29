@@ -497,6 +497,13 @@ policy schema and the proxy and dispatch gates belong to
 ceilings land they populate this policy rather than introduce a second ceiling
 type.
 
+_Amended 2026-11-23 by Spend Circuit-Breakers M6, pending the operator's
+review:_ the two stay apart. The template's ceilings remain this policy, and
+that plan's `[spend]` caps remain its own, so work must fit both. That plan
+measures this policy over its ledger's organization windows at the dispatch
+gate and records the breaker's state per window
+([Spend Circuit-Breakers § Workspace-Template Circuit Breaker](Spend-Circuit-Breakers.md#workspace-template-circuit-breaker)).
+
 The breaker reports one of three states: `unlimited` (no ceiling configured),
 `armed` (a ceiling is configured and no window has reached it) and `tripped`.
 A window trips when its spend **reaches** its ceiling (`spent >= ceiling`; a
@@ -505,6 +512,15 @@ negative or not finite trip the breaker rather than reading as armed. While
 tripped, no autonomous spend proposal is admitted; while armed, a proposal is
 admitted only if it keeps every window at or below its ceiling. The alert goes to
 `OrgContext::escalation_chain("spend.approve")`, in chain order.
+
+_Amended 2026-11-24 by Spend Circuit-Breakers M7, pending the operator's
+review:_ the alert is one notification per recorded trip of a window epoch. It
+names the chain's people in chain order and is delivered to the first of them
+bound to an account ("first reachable wins"). It carries no approval yet,
+because a trip pauses no session; the operator decided on 2026-11-24 that it
+will carry an approval of the breaker's window, built in a later round
+([Spend Circuit-Breakers § Workspace-Template Circuit Breaker](Spend-Circuit-Breakers.md#workspace-template-circuit-breaker),
+item 10).
 
 Loading is fail-closed: an unknown autonomy or question-automation mode, a
 negative or non-numeric ceiling, a `min_review_vendors` below `1`, a `zero-human`

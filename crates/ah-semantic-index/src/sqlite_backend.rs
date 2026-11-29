@@ -2,17 +2,45 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! SQLite + FTS5 backend for the Semantic Index.
+//!
+//! A document is stored whole in `documents` (its hash decides whether it
+//! changed, and its terms feed the vocabulary) and as heading-aware chunks in
+//! `chunks`, which are what keyword and vector search rank
+//! ([`crate::chunking`], SI-AREQ3). `chunks_fts` is an FTS5 table whose rowid
+//! is the chunk's rowid. The schema version is SQLite's `user_version`
+//! ([`SCHEMA_VERSION`]); an index written before chunking is chunked again
+//! from the content it stores when it is opened.
 
+use crate::chunking::{ChunkConfig, Markup, Section, chunk_document};
 use crate::{
     DocType, DocumentMeta, MatchType, QueryOptions, RankedResult, Result, SearchMode,
     SemanticIndex, SemanticIndexError, embedding::EmbeddingProvider,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tracing::debug;
+
+/// The schema this code reads and writes (`PRAGMA user_version`).
+/// 0 and 1: whole documents in `docs_fts`. 2: chunks.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// How many chunks each search leg asks for per requested result. Several
+/// windows of one long section, or several leg hits on one section, collapse
+/// into one result, so a leg that returned only `limit` chunks could leave
+/// fewer than `limit` distinct sections.
+const CANDIDATES_PER_RESULT: usize = 4;
+
+/// BM25 weights of the `chunks_fts` columns (title, headings, content, tags),
+/// for `bm25()` (https://www.sqlite.org/fts5.html#the_bm25_function). A
+/// section whose heading names the query terms is where they are defined:
+/// without the extra weight on the heading path, a short section that only
+/// cites an identifier such as `FM-AREQ22` outranks the long one that defines
+/// it, because BM25 normalizes by length. Measured on the evaluation set of
+/// SI-AREQ5 (`specs/Semantic-Index.md`, Query Flow).
+const BM25_COLUMN_WEIGHTS: &str = "1.0, 4.0, 1.0, 1.0";
 
 /// Compute cosine similarity between two f32 slices.
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -28,20 +56,22 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 /// Reciprocal Rank Fusion: merge two ranked result lists into a single fused list.
 ///
-/// `k` is the RRF constant (typically 60). Higher values dampen rank differences.
-fn reciprocal_rank_fusion(
-    bm25_results: &[(String, f64)],
-    vec_results: &[(String, f64)],
+/// `k` is the RRF constant (typically 60). Higher values dampen rank
+/// differences. Equal fused scores are ordered by key, so a fusion is
+/// reproducible.
+fn reciprocal_rank_fusion<K: Clone + Ord>(
+    bm25_results: &[(K, f64)],
+    vec_results: &[(K, f64)],
     k: u32,
-) -> Vec<(String, f64)> {
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    for (rank, (id, _)) in bm25_results.iter().enumerate() {
-        *scores.entry(id.clone()).or_default() += 1.0 / (k as f64 + rank as f64 + 1.0);
-    }
-    for (rank, (id, _)) in vec_results.iter().enumerate() {
-        *scores.entry(id.clone()).or_default() += 1.0 / (k as f64 + rank as f64 + 1.0);
+) -> Vec<(K, f64)> {
+    let mut scores: BTreeMap<K, f64> = BTreeMap::new();
+    for list in [bm25_results, vec_results] {
+        for (rank, (id, _)) in list.iter().enumerate() {
+            *scores.entry(id.clone()).or_default() += 1.0 / (k as f64 + rank as f64 + 1.0);
+        }
     }
     let mut results: Vec<_> = scores.into_iter().collect();
+    // Stable: ties keep key order.
     results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     results
 }
@@ -58,19 +88,63 @@ fn blob_to_embedding(blob: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// The largest character boundary of `s` that is at most `index` (clamped to
+/// the length of `s`). `str::floor_char_boundary` is not stable on the
+/// toolchain this crate supports.
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The smallest character boundary of `s` that is at least `index` (clamped
+/// to the length of `s`).
+fn ceil_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// The `doc_type IN (...)` filter of `options`, for a query whose documents
+/// table is aliased `d`; empty when there is none. The values are the fixed
+/// names of [`DocType`], never caller text.
+fn doc_type_filter(options: &QueryOptions) -> String {
+    match &options.doc_types {
+        Some(types) => {
+            let names: Vec<String> = types
+                .iter()
+                .map(|dt| format!("'{}'", SqliteSemanticIndex::doc_type_to_str(*dt)))
+                .collect();
+            format!(" AND d.doc_type IN ({})", names.join(","))
+        }
+        None => String::new(),
+    }
+}
+
 /// SQLite-backed semantic index using FTS5 for keyword search.
 pub struct SqliteSemanticIndex {
     conn: Mutex<Connection>,
     #[allow(dead_code)] // Used for future DB path references
     db_path: PathBuf,
     embedding_provider: Option<Box<dyn EmbeddingProvider>>,
+    chunking: ChunkConfig,
 }
 
 impl SqliteSemanticIndex {
     /// Open or create a semantic index database at the given path.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be opened, or it was written by a newer schema
+    /// than [`SCHEMA_VERSION`].
     pub async fn open(db_path: &Path) -> Result<Self> {
         let db_path = db_path.to_path_buf();
         let path = db_path.clone();
+        let chunking = ChunkConfig::default();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
             let conn = Connection::open(&path)?;
             // journal_mode pragma always returns a result row; scope the statement
@@ -79,7 +153,7 @@ impl SqliteSemanticIndex {
                 let mut stmt = conn.prepare("PRAGMA journal_mode=WAL")?;
                 let _ = stmt.query_row([], |_row| Ok(()));
             }
-            Self::init_schema(&conn)?;
+            Self::init_schema(&conn, &chunking)?;
             Ok(conn)
         })
         .await
@@ -89,6 +163,7 @@ impl SqliteSemanticIndex {
             conn: Mutex::new(conn),
             db_path,
             embedding_provider: None,
+            chunking,
         })
     }
 
@@ -98,7 +173,26 @@ impl SqliteSemanticIndex {
         self
     }
 
-    fn init_schema(conn: &Connection) -> Result<()> {
+    /// Chunk documents indexed from now on with `config`.
+    ///
+    /// # Errors
+    ///
+    /// `config` is invalid ([`ChunkConfig::validate`]).
+    pub fn with_chunking(mut self, config: ChunkConfig) -> Result<Self> {
+        config.validate()?;
+        self.chunking = config;
+        Ok(self)
+    }
+
+    fn init_schema(conn: &Connection, chunking: &ChunkConfig) -> Result<()> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(SemanticIndexError::Other(format!(
+                "the index was written by a newer Agent Harbor (schema {version}, this one \
+                 reads {SCHEMA_VERSION}); rebuild it with `ah search reindex`"
+            )));
+        }
+
         // Use execute_batch for DDL statements — conn.execute() raises
         // ExecuteReturnedResults for virtual table creation in rusqlite 0.31.
         conn.execute_batch(
@@ -113,39 +207,139 @@ impl SqliteSemanticIndex {
                 last_modified TEXT NOT NULL,
                 tags         TEXT,
                 indexed_at   TEXT NOT NULL DEFAULT (datetime('now'))
-            );",
-        )?;
-
-        // Idempotent migration: add embedding BLOB column if it doesn't exist.
-        // PRAGMA table_info returns column metadata; check if 'embedding' is present.
-        let has_embedding_col: bool = {
-            let mut stmt = conn.prepare("PRAGMA table_info(documents)")?;
-            let cols: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            cols.contains(&"embedding".to_string())
-        };
-        if !has_embedding_col {
-            conn.execute_batch("ALTER TABLE documents ADD COLUMN embedding BLOB;")?;
-        }
-
-        // Standalone FTS5 table (not content-synced) for maximum compatibility.
-        // We manage sync manually in index_document/remove.
-        conn.execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-                id, title, content, tags,
+            );
+            CREATE TABLE IF NOT EXISTS chunks (
+                rowid        INTEGER PRIMARY KEY,
+                doc_id       TEXT NOT NULL,
+                ordinal      INTEGER NOT NULL,
+                heading      TEXT,
+                anchor       TEXT,
+                heading_path TEXT,
+                content      TEXT NOT NULL,
+                embedding    BLOB,
+                UNIQUE (doc_id, ordinal)
+            );
+            CREATE INDEX IF NOT EXISTS chunks_by_doc ON chunks (doc_id);
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                title, headings, content, tags,
                 tokenize='porter unicode61'
-            );",
-        )?;
-
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS vocabulary (
+            );
+            CREATE TABLE IF NOT EXISTS vocabulary (
                 term      TEXT PRIMARY KEY,
                 frequency INTEGER NOT NULL DEFAULT 1,
                 doc_count INTEGER NOT NULL DEFAULT 1
             );",
         )?;
+
+        if version < SCHEMA_VERSION {
+            Self::migrate_to_chunks(conn, chunking)?;
+        }
+        Ok(())
+    }
+
+    /// Chunk every stored document that has no chunks yet (an index of schema
+    /// 0 or 1, which stored whole documents), drop the old whole-document FTS
+    /// table and record the schema version, in one transaction. Without
+    /// this, an index built by an earlier version would open with no chunks
+    /// and answer every query with nothing, silently. Vectors are not
+    /// carried over: they were of whole documents.
+    fn migrate_to_chunks(conn: &Connection, chunking: &ChunkConfig) -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        let pending: Vec<(String, String, String, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, source_path, title, content, tags FROM documents d
+                 WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.doc_id = d.id)",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            rows
+        };
+        for (id, source_path, title, content, tags) in &pending {
+            Self::insert_chunks(
+                &tx,
+                None,
+                chunking,
+                id,
+                source_path,
+                title,
+                content,
+                tags.as_deref().unwrap_or("[]"),
+            )?;
+        }
+        tx.execute_batch(&format!(
+            "DROP TABLE IF EXISTS docs_fts; PRAGMA user_version = {SCHEMA_VERSION};"
+        ))?;
+        tx.commit()?;
+        if !pending.is_empty() {
+            debug!(
+                documents = pending.len(),
+                "Chunked the documents of an older index"
+            );
+        }
+        Ok(())
+    }
+
+    /// Chunk `content` and store the chunks of document `doc_id`, with a
+    /// vector each when `provider` is given. The caller holds a transaction
+    /// and has removed the document's previous chunks.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_chunks(
+        conn: &Connection,
+        provider: Option<&dyn EmbeddingProvider>,
+        chunking: &ChunkConfig,
+        doc_id: &str,
+        source_path: &str,
+        title: &str,
+        content: &str,
+        tags_json: &str,
+    ) -> Result<()> {
+        let chunks = chunk_document(Markup::of_path(source_path), content, chunking)?;
+        let mut insert_chunk = conn.prepare(
+            "INSERT INTO chunks (doc_id, ordinal, heading, anchor, heading_path, content, embedding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        let mut insert_fts = conn.prepare(
+            "INSERT INTO chunks_fts (rowid, title, headings, content, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (ordinal, chunk) in chunks.iter().enumerate() {
+            let embedding = provider.and_then(|p| match p.embed(&chunk.text) {
+                Ok(vec) => Some(embedding_to_blob(&vec)),
+                Err(e) => {
+                    tracing::warn!(id = %doc_id, ordinal, error = %e, "Failed to compute embedding, skipping");
+                    None
+                }
+            });
+            let section = chunk.section.as_ref();
+            let heading_path =
+                section.map(|s| serde_json::to_string(&s.heading_path)).transpose()?;
+            insert_chunk.execute(params![
+                doc_id,
+                ordinal as i64,
+                section.map(|s| s.heading.as_str()),
+                section.map(|s| s.anchor.as_str()),
+                heading_path,
+                chunk.text,
+                embedding,
+            ])?;
+            let rowid = conn.last_insert_rowid();
+            // The heading path is searchable on every window of a section,
+            // not only the first, which starts with the heading line.
+            let headings = section.map(|s| s.heading_path.join(" / ")).unwrap_or_default();
+            insert_fts.execute(params![rowid, title, headings, chunk.text, tags_json])?;
+        }
+        Ok(())
+    }
+
+    /// Remove the chunks of document `doc_id` and their FTS rows.
+    fn delete_chunks(conn: &Connection, doc_id: &str) -> Result<()> {
+        conn.execute(
+            "DELETE FROM chunks_fts WHERE rowid IN (SELECT rowid FROM chunks WHERE doc_id = ?1)",
+            params![doc_id],
+        )?;
+        conn.execute("DELETE FROM chunks WHERE doc_id = ?1", params![doc_id])?;
         Ok(())
     }
 
@@ -155,15 +349,22 @@ impl SqliteSemanticIndex {
         format!("{:x}", hasher.finalize())
     }
 
+    /// The excerpt of `content` around the first query word it contains.
+    ///
+    /// Matching is case-insensitive for ASCII only: `to_ascii_lowercase`
+    /// keeps every byte offset of `content`, which Unicode lowercasing does
+    /// not (it can change a character's length). Every cut is moved to a
+    /// character boundary, because the window is counted in bytes and specs
+    /// hold multi-byte characters such as `✓` and `—`.
     fn extract_snippet(content: &str, query: &str, window: usize) -> String {
         // Find the first occurrence of any query word in the content
         let query_words: Vec<&str> = query.split_whitespace().collect();
-        let content_lower = content.to_lowercase();
+        let content_lower = content.to_ascii_lowercase();
 
         for word in &query_words {
-            if let Some(pos) = content_lower.find(&word.to_lowercase()) {
-                let start = pos.saturating_sub(window);
-                let end = (pos + word.len() + window).min(content.len());
+            if let Some(pos) = content_lower.find(&word.to_ascii_lowercase()) {
+                let start = floor_char_boundary(content, pos.saturating_sub(window));
+                let end = ceil_char_boundary(content, pos + word.len() + window);
                 // Find clean boundaries (newlines or start/end)
                 let snippet_start =
                     content[start..pos].rfind('\n').map(|p| start + p + 1).unwrap_or(start);
@@ -180,7 +381,7 @@ impl SqliteSemanticIndex {
         }
 
         // Fallback: first N characters
-        let end = content.len().min(window * 2);
+        let end = floor_char_boundary(content, window * 2);
         let snippet = content[..end].trim().to_string();
         if end < content.len() {
             format!("{snippet}...")
@@ -210,141 +411,178 @@ impl SqliteSemanticIndex {
         }
     }
 
-    /// Run BM25 keyword search via FTS5. Returns (id, score) pairs.
+    /// Run BM25 keyword search via FTS5 over chunks. Returns (chunk rowid,
+    /// score) pairs, best first; equal scores in rowid order.
     fn bm25_search(
         conn: &Connection,
         text: &str,
         options: &QueryOptions,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>> {
-        let mut query_sql = String::from(
-            "SELECT d.id, bm25(docs_fts) as score
-             FROM docs_fts f
-             JOIN documents d ON d.id = f.id
-             WHERE docs_fts MATCH ?1",
-        );
-
-        if let Some(ref doc_types) = options.doc_types {
-            let types: Vec<String> =
-                doc_types.iter().map(|dt| format!("'{}'", Self::doc_type_to_str(*dt))).collect();
-            query_sql.push_str(&format!(" AND d.doc_type IN ({})", types.join(",")));
-        }
-
-        query_sql.push_str(&format!(" ORDER BY score LIMIT {}", limit));
-
+    ) -> Result<Vec<(i64, f64)>> {
+        // Each word is quoted, so FTS5 query syntax in the text is literal
+        // (https://www.sqlite.org/fts5.html#full_text_query_syntax), and the
+        // words are alternatives (OR), ranked by BM25. Requiring every word
+        // (FTS5's implicit AND) worked on whole documents, which contain
+        // most words of a question; a single section rarely contains "where",
+        // "can" and "I" as well as the words that matter, so it found no
+        // section for most questions. BM25's inverse document frequency
+        // gives such common words little weight.
         let fts_query: String = text
             .split_whitespace()
-            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .map(|w| w.replace('"', ""))
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{w}\""))
             .collect::<Vec<_>>()
-            .join(" ");
-
-        let mut stmt = conn.prepare(&query_sql)?;
-        let results: Vec<(String, f64)> = stmt
-            .query_map(params![fts_query], |row| {
-                let id: String = row.get(0)?;
-                let score: f64 = row.get(1)?;
-                Ok((id, -score)) // Negate: FTS5 BM25 returns negative scores
+            .join(" OR ");
+        if fts_query.is_empty() {
+            return Ok(vec![]);
+        }
+        let sql = format!(
+            "SELECT c.rowid, bm25(chunks_fts, {BM25_COLUMN_WEIGHTS}) AS score
+             FROM chunks_fts
+             JOIN chunks c ON c.rowid = chunks_fts.rowid
+             JOIN documents d ON d.id = c.doc_id
+             WHERE chunks_fts MATCH ?1{}
+             ORDER BY score, c.rowid LIMIT ?2",
+            doc_type_filter(options),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let results = stmt
+            .query_map(params![fts_query, limit as i64], |row| {
+                // Negate: FTS5 BM25 returns negative scores
+                Ok((row.get::<_, i64>(0)?, -row.get::<_, f64>(1)?))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
-
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(results)
     }
 
-    /// Run vector similarity search. Returns (id, score) pairs sorted by cosine similarity.
+    /// Run vector similarity search over chunks. Returns (chunk rowid, score)
+    /// pairs sorted by cosine similarity.
     fn vector_search(
         conn: &Connection,
         query_embedding: &[f32],
         options: &QueryOptions,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>> {
-        let mut query_sql = String::from(
-            "SELECT id, doc_type, embedding FROM documents WHERE embedding IS NOT NULL",
+    ) -> Result<Vec<(i64, f64)>> {
+        let sql = format!(
+            "SELECT c.rowid, c.embedding FROM chunks c JOIN documents d ON d.id = c.doc_id
+             WHERE c.embedding IS NOT NULL{}",
+            doc_type_filter(options)
         );
-
-        if let Some(ref doc_types) = options.doc_types {
-            let types: Vec<String> =
-                doc_types.iter().map(|dt| format!("'{}'", Self::doc_type_to_str(*dt))).collect();
-            query_sql.push_str(&format!(" AND doc_type IN ({})", types.join(",")));
-        }
-
-        let mut stmt = conn.prepare(&query_sql)?;
-        let mut scored: Vec<(String, f64)> = stmt
+        let mut stmt = conn.prepare(&sql)?;
+        let mut scored: Vec<(i64, f64)> = stmt
             .query_map([], |row| {
-                let id: String = row.get(0)?;
-                let blob: Vec<u8> = row.get(2)?;
-                Ok((id, blob))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
             })?
             .filter_map(|r| r.ok())
             .map(|(id, blob)| {
-                let doc_embedding = blob_to_embedding(&blob);
-                let sim = cosine_similarity(query_embedding, &doc_embedding) as f64;
+                let sim = cosine_similarity(query_embedding, &blob_to_embedding(&blob)) as f64;
                 (id, sim)
             })
             .collect();
 
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
+        });
         scored.truncate(limit);
         Ok(scored)
     }
 
-    /// Build full `RankedResult` objects from a list of (id, score) pairs.
+    /// Build `RankedResult`s from ranked (chunk rowid, score) pairs: one per
+    /// section, at the rank of its best chunk, at most `limit`.
     fn build_ranked_results(
         conn: &Connection,
-        id_scores: &[(String, f64)],
+        id_scores: &[(i64, f64)],
         query_text: &str,
         match_type: MatchType,
+        limit: usize,
     ) -> Result<Vec<RankedResult>> {
-        if id_scores.is_empty() {
-            return Ok(vec![]);
-        }
-
         // Normalize scores to 0.0-1.0
         let max_score = id_scores.iter().map(|(_, s)| *s).reduce(f64::max).unwrap_or(1.0);
-
-        let mut results = Vec::with_capacity(id_scores.len());
-        for (id, score) in id_scores {
-            let normalized = if max_score > 0.0 {
-                score / max_score
-            } else {
-                *score
-            };
-
-            let row = conn.query_row(
-                "SELECT source_path, doc_type, title, content, last_modified, tags FROM documents WHERE id = ?1",
-                params![id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                    ))
-                },
-            );
-
-            if let Ok((source_path, doc_type_str, title, content, last_modified, tags_json)) = row {
-                let tags: Vec<String> =
-                    tags_json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-
-                results.push(RankedResult {
-                    document: DocumentMeta {
-                        id: id.clone(),
-                        source_path,
-                        doc_type: Self::str_to_doc_type(&doc_type_str),
-                        title,
-                        last_modified,
-                        tags,
-                    },
-                    score: normalized,
-                    snippet: Self::extract_snippet(&content, query_text, 150),
-                    match_type,
-                });
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.source_path, d.doc_type, d.title, d.last_modified, d.tags,
+                    c.heading, c.anchor, c.heading_path, c.content
+             FROM chunks c JOIN documents d ON d.id = c.doc_id WHERE c.rowid = ?1",
+        )?;
+        let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+        let mut results = Vec::with_capacity(limit);
+        for (rowid, score) in id_scores {
+            if results.len() == limit {
+                break;
             }
+            type Row = (
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+            );
+            let row: Option<Row> = stmt
+                .query_row(params![rowid], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })
+                .optional()?;
+            let Some((
+                id,
+                source_path,
+                doc_type,
+                title,
+                last_modified,
+                tags,
+                heading,
+                anchor,
+                path,
+                content,
+            )) = row
+            else {
+                continue;
+            };
+            if !seen.insert((id.clone(), anchor.clone())) {
+                continue; // another window of a section already listed
+            }
+            let section = match (heading, anchor, path) {
+                (Some(heading), Some(anchor), Some(path)) => Some(Section {
+                    heading,
+                    anchor,
+                    heading_path: serde_json::from_str(&path)?,
+                }),
+                _ => None,
+            };
+            results.push(RankedResult {
+                document: DocumentMeta {
+                    id,
+                    source_path,
+                    doc_type: Self::str_to_doc_type(&doc_type),
+                    title,
+                    last_modified,
+                    tags: tags.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+                },
+                score: if max_score > 0.0 {
+                    score / max_score
+                } else {
+                    *score
+                },
+                snippet: Self::extract_snippet(&content, query_text, 150),
+                match_type,
+                section,
+            });
         }
-
         Ok(results)
     }
 
@@ -376,31 +614,23 @@ impl SqliteSemanticIndex {
 
 impl SemanticIndex for SqliteSemanticIndex {
     async fn index_document(&self, meta: &DocumentMeta, content: &str) -> Result<()> {
-        let meta = meta.clone();
-        let content = content.to_string();
         let conn = self.conn.lock().unwrap();
-
-        let hash = Self::content_hash(&content);
+        let hash = Self::content_hash(content);
         let doc_type = Self::doc_type_to_str(meta.doc_type);
         let tags_json = serde_json::to_string(&meta.tags)?;
 
-        // Remove existing FTS entry if updating
-        conn.execute("DELETE FROM docs_fts WHERE id = ?1", params![meta.id])?;
-
-        // Compute embedding if provider is available
-        let embedding_blob: Option<Vec<u8>> = self.embedding_provider.as_ref().and_then(|p| {
-            match p.embed(&content) {
-                Ok(vec) => Some(embedding_to_blob(&vec)),
-                Err(e) => {
-                    tracing::warn!(id = %meta.id, error = %e, "Failed to compute embedding, skipping");
-                    None
-                }
-            }
-        });
-
-        conn.execute(
-            "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags, embedding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        // One transaction per document. Without it every statement commits on
+        // its own, and each of the document's vocabulary upserts (thousands
+        // for a long spec) costs a WAL sync: indexing this repository's specs
+        // wrote 41 GB for a 48 MB index and ran for over half an hour. It
+        // also makes the document land completely or not at all: a failure
+        // part-way leaves no stored document without its chunks or
+        // vocabulary rows.
+        let tx = conn.unchecked_transaction()?;
+        Self::delete_chunks(&tx, &meta.id)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 meta.id,
                 meta.source_path,
@@ -410,32 +640,32 @@ impl SemanticIndex for SqliteSemanticIndex {
                 hash,
                 meta.last_modified,
                 tags_json,
-                embedding_blob,
             ],
         )?;
-
-        // Sync to FTS5
-        conn.execute(
-            "INSERT INTO docs_fts (id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
-            params![meta.id, meta.title, content, tags_json],
+        Self::insert_chunks(
+            &tx,
+            self.embedding_provider.as_deref(),
+            &self.chunking,
+            &meta.id,
+            &meta.source_path,
+            &meta.title,
+            content,
+            &tags_json,
         )?;
-
-        Self::update_vocabulary(&conn, &content)?;
+        Self::update_vocabulary(&tx, content)?;
+        tx.commit()?;
 
         debug!(id = %meta.id, "Indexed document");
         Ok(())
     }
 
     async fn query(&self, text: &str, options: &QueryOptions) -> Result<Vec<RankedResult>> {
-        let text = text.to_string();
-        let options = options.clone();
         let conn = self.conn.lock().unwrap();
-
         let limit = options.limit.unwrap_or(10);
-        let mode = options.mode;
+        let candidates = limit.saturating_mul(CANDIDATES_PER_RESULT);
 
         // Determine effective mode: fall back to Keyword if no embedding provider
-        let effective_mode = match mode {
+        let effective_mode = match options.mode {
             SearchMode::Hybrid | SearchMode::Semantic if self.embedding_provider.is_none() => {
                 debug!("No embedding provider configured, falling back to keyword search");
                 SearchMode::Keyword
@@ -444,52 +674,47 @@ impl SemanticIndex for SqliteSemanticIndex {
         };
 
         // --- BM25 keyword search ---
-        let bm25_results =
-            if effective_mode == SearchMode::Keyword || effective_mode == SearchMode::Hybrid {
-                Self::bm25_search(&conn, &text, &options, limit)?
-            } else {
-                vec![]
-            };
+        let bm25_results = if matches!(effective_mode, SearchMode::Keyword | SearchMode::Hybrid) {
+            Self::bm25_search(&conn, text, options, candidates)?
+        } else {
+            vec![]
+        };
 
         // --- Vector search ---
-        let vec_results =
-            if effective_mode == SearchMode::Semantic || effective_mode == SearchMode::Hybrid {
-                let provider = self.embedding_provider.as_ref().unwrap();
-                match provider.embed(&text) {
+        let vec_results = match (&self.embedding_provider, effective_mode) {
+            (Some(provider), SearchMode::Semantic | SearchMode::Hybrid) => {
+                match provider.embed(text) {
                     Ok(query_embedding) => {
-                        Self::vector_search(&conn, &query_embedding, &options, limit)?
+                        Self::vector_search(&conn, &query_embedding, options, candidates)?
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "Query embedding failed, using BM25 only");
                         vec![]
                     }
                 }
-            } else {
-                vec![]
-            };
+            }
+            _ => vec![],
+        };
 
         // --- Combine results based on mode ---
-        let ranked = match effective_mode {
+        let mut ranked = match effective_mode {
             SearchMode::Keyword => {
-                Self::build_ranked_results(&conn, &bm25_results, &text, MatchType::Keyword)?
+                Self::build_ranked_results(&conn, &bm25_results, text, MatchType::Keyword, limit)?
             }
             SearchMode::Semantic => {
-                Self::build_ranked_results(&conn, &vec_results, &text, MatchType::Semantic)?
+                Self::build_ranked_results(&conn, &vec_results, text, MatchType::Semantic, limit)?
+            }
+            SearchMode::Hybrid if vec_results.is_empty() => {
+                // Fallback: vector search returned nothing, use BM25 only
+                Self::build_ranked_results(&conn, &bm25_results, text, MatchType::Keyword, limit)?
             }
             SearchMode::Hybrid => {
-                if vec_results.is_empty() {
-                    // Fallback: vector search returned nothing, use BM25 only
-                    Self::build_ranked_results(&conn, &bm25_results, &text, MatchType::Keyword)?
-                } else {
-                    let fused = reciprocal_rank_fusion(&bm25_results, &vec_results, 60);
-                    let fused_limited: Vec<(String, f64)> = fused.into_iter().take(limit).collect();
-                    Self::build_ranked_results(&conn, &fused_limited, &text, MatchType::Hybrid)?
-                }
+                let fused = reciprocal_rank_fusion(&bm25_results, &vec_results, 60);
+                Self::build_ranked_results(&conn, &fused, text, MatchType::Hybrid, limit)?
             }
         };
 
         // Apply min_score filter
-        let mut ranked = ranked;
         if let Some(min_score) = options.min_score {
             ranked.retain(|r| r.score >= min_score);
         }
@@ -498,11 +723,11 @@ impl SemanticIndex for SqliteSemanticIndex {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
-        let id = id.to_string();
         let conn = self.conn.lock().unwrap();
-
-        conn.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
-        conn.execute("DELETE FROM docs_fts WHERE id = ?1", params![id])?;
+        let tx = conn.unchecked_transaction()?;
+        Self::delete_chunks(&tx, id)?;
+        tx.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
+        tx.commit()?;
         debug!(id = %id, "Removed document");
         Ok(())
     }
@@ -955,5 +1180,68 @@ mod tests {
             "Vector search should rank AgentHarborFS highest for filesystem query"
         );
         assert_eq!(results[0].match_type, MatchType::Semantic);
+    }
+
+    /// Regression test for the per-statement commits of `index_document`: a
+    /// document must land completely or not at all. The vocabulary step is
+    /// made to fail by a trigger created through a second connection to the
+    /// same database file (real SQLite, nothing mocked).
+    #[tokio::test]
+    async fn a_failure_while_indexing_leaves_no_partial_document() {
+        let (idx, tmp) = create_test_index().await;
+        let other = Connection::open(tmp.path()).unwrap();
+        other
+            .execute_batch(
+                "CREATE TRIGGER refuse_terms BEFORE INSERT ON vocabulary
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+
+        let meta = sample_meta("partial.md", "Partial", DocType::Spec);
+        let err = idx.index_document(&meta, "alpha beta gamma delta").await;
+        assert!(
+            err.is_err(),
+            "the trigger must make the vocabulary step fail"
+        );
+        assert_eq!(
+            idx.document_count().await.unwrap(),
+            0,
+            "no stored document without its terms"
+        );
+        let fts: i64 =
+            other.query_row("SELECT COUNT(*) FROM chunks_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts, 0, "no FTS row without its document");
+
+        // Negative control: with the trigger gone the same call succeeds, so
+        // the failure above was the trigger and not the document.
+        other.execute_batch("DROP TRIGGER refuse_terms;").unwrap();
+        idx.index_document(&meta, "alpha beta gamma delta").await.unwrap();
+        assert_eq!(idx.document_count().await.unwrap(), 1);
+    }
+
+    /// Regression test: the snippet window is counted in bytes and used to
+    /// slice the document, which panicked inside a multi-byte character
+    /// (`ah search` over a spec that has `✓` near a hit).
+    #[test]
+    fn snippets_cut_on_character_boundaries() {
+        // Put a 3-byte character on both sides of the hit so that, whatever
+        // the window, some window size cuts through one of them.
+        let content = format!("{}{} needle {}{}", "✓".repeat(40), "a", "b", "✓".repeat(40));
+        for window in 0..60 {
+            let snippet = SqliteSemanticIndex::extract_snippet(&content, "needle", window);
+            assert!(snippet.contains("needle"), "window {window}: {snippet}");
+            // The fallback (no query word present) cuts at `window * 2` bytes.
+            let fallback = SqliteSemanticIndex::extract_snippet(&content, "absent", window);
+            assert!(!fallback.is_empty() || window == 0, "window {window}");
+        }
+    }
+
+    #[test]
+    fn snippet_offsets_survive_a_character_whose_lowercase_is_longer() {
+        // 'İ' (2 bytes) lowercases to 'i̇' (3 bytes): offsets found in a
+        // Unicode-lowercased copy would point past the hit in the original.
+        let content = format!("{} needle here", "İ".repeat(30));
+        let snippet = SqliteSemanticIndex::extract_snippet(&content, "NEEDLE", 8);
+        assert!(snippet.contains("needle"), "{snippet}");
     }
 }

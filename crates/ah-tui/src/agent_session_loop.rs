@@ -179,6 +179,7 @@ fn apply_agent_grid_resizes(
         match update {
             FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
             FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+            FollowerUpdate::Intent(intent) => apply_viewer_intent(session, intent),
         }
     }
     for (cols, rows) in sequencer.due() {
@@ -190,6 +191,28 @@ fn apply_agent_grid_resizes(
         session.resize_native_grid(cols, rows);
     }
     indexes
+}
+
+/// Apply an intent the daemon delivered to this viewer (M9e, `specs/Intents.md`
+/// § "Open a session popup"): open the popup it names, or the Switch Account
+/// confirmation with its account preselected.
+fn apply_viewer_intent(
+    session: &mut crate::switchable::SwitchableSession,
+    intent: ah_core::dashboard_wire::ViewerIntent,
+) {
+    use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+    match intent {
+        ViewerIntent::Popup { popup } => match popup {
+            ViewerPopup::Cost => session.open_cost_popup(),
+            ViewerPopup::Context => session.open_context_popup(),
+            ViewerPopup::Account => session.open_account_popup(),
+            ViewerPopup::Version => session.open_version_popup(),
+        },
+        ViewerIntent::SwitchAccount { to } => {
+            session.open_account_popup();
+            session.open_account_switch_to(to.as_deref());
+        }
+    }
 }
 
 /// Build the switchable session the viewer loop drives: the native
@@ -264,6 +287,9 @@ fn build_viewer_session(
         has_native_view,
     );
     session.set_follower_split_mode(follower_split_mode);
+    // A contributed status row widget's plugin is told the session this
+    // viewer shows (`specs/Plugin-Framework.md` § Per-viewer slot content).
+    session.set_viewed_session(session_id.clone());
     // Session-Sharing M12: when attached to a live in-process follower, wire the
     // keystroke sink so keys typed on the native PTY-passthrough view are encoded
     // and forwarded to the remote agent's PTY (interactive shared session).
@@ -1532,6 +1558,10 @@ fn run_agent_activity_loop_sync(
                             &mut agent_grid_resizes,
                             &chan::never(),
                         );
+                        needs_redraw = true;
+                    }
+                    Ok(crate::follower_updates::FollowerUpdate::Intent(intent)) => {
+                        apply_viewer_intent(&mut session, intent);
                         needs_redraw = true;
                     }
                     Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {

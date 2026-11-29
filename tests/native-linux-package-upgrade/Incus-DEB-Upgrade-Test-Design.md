@@ -14,7 +14,7 @@ installed-version activation campaign. It is scoped to the core DEB/apt
 upgrade path only.
 
 The proof uses real version N and N+1 `.deb` packages for
-`agent-harbor-fs` and `agent-harbor-cli` built from the production nFPM
+`agent-harbor-fs`, `agent-harbor-ai-tools` and `agent-harbor` built from the production nFPM
 manifests. The Incus guest installs and upgrades those packages with real
 `apt`, runs the real daemon handoff path, and uses the same `ah agent record`
 live-runner assertions as the Docker DEB upgrade proof. No LLM server is
@@ -115,3 +115,19 @@ mocked LLM server flows, VM package workloads, macOS package workloads,
 Windows package workloads, Linux package release-gate integration,
 AppImage auto-update, non-Docker portable/AppImage platform coverage, or full
 M6/M7 completion.
+
+## The Package Set
+
+Since BPP-M2p (`specs/Packaging.md` § Package Hierarchy, PKG-AREQ10) the
+package that carries `ah` and its activation is `agent-harbor`, which depends
+on `agent-harbor-fs` and `agent-harbor-ai-tools` of its own version; the
+retired CLI-only package this proof installed before is no longer built. The
+runner expands each production nFPM config with `nfpm-package-set.py`. The
+`ah`, snapshot daemon, AgentHarborFS and proxy binaries are the real portable
+builds. Every other payload is a stand-in: Appium, `oq`, the AI tools (unless
+this proof stages its own versioned AI-tools payloads), and a stub Electron app
+that nothing in the guest starts. Every dependency on a distribution package
+except `tmux` and `fuse3` is left out, so the guest needs nothing the prepared
+base images do not carry. The Electron libraries and the desktop stack are
+checked by `tests/nfpm_package_relations_test.py` and the release's repository
+installs, not here.

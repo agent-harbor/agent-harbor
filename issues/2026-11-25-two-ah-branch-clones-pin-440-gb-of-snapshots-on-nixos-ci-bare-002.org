@@ -1,0 +1,80 @@
+#+TITLE: Two ah branch clones pin 440 GB of ZFS snapshots on nixos-ci-bare-002 and the host fell to 99 GB free
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: nixos-ci-bare-002, zfs_root/root/home, =ah branch= with =cow-overlay=
+  :area: ah branch (AgentHarborFS/ZFS provider), fleet disk space
+  :severity: high (the host stops at its alert floor of 60 GB and below the 100 GB push floor no session can push)
+  :END:
+
+* Observed
+
+  At 10:45 EET on 2026-11-25 =/home= on nixos-ci-bare-002 had 99 GB free (94% used),
+  down from 548 GB at 20:30 the evening before. =zfs list -o name,used,avail,usedbysnapshots=
+  shows =zfs_root/root/home= at 2.70 TB used, 1.42 TB of it in snapshots, with 1.28 TB
+  of live data. The two largest holders are snapshots =ah_snapshot_branch-<id>= of the
+  home dataset:
+
+  | branch | created | snapshot space (unique) | state |
+  | 69485332-f6a0-4cc4-9a3f-fc105a81076f | 2026-11-23 17:11 | 330 GB | a live session uses the branch's workspace (=ah branch rm= refused on 2026-11-24); a cow-overlay of =~/m= |
+  | 090e2d22-15c1-47f8-bc40-60d5101009a1 | 2026-11-23 05:20 | 111 GB | no process had its working directory inside it on 2026-11-24 |
+
+  Eighteen branch clones and eighteen branch snapshots exist; the next three are 20 to 31 GB
+  each (a3aa1939, 4ed83643, be244c93). A snapshot grows with everything the live home
+  dataset changes after it was taken, so the longer a branch lives, the more it pins
+  (a cargo target rewritten daily is enough). Deleting cargo targets frees nothing while
+  these snapshots exist (see =docs/fleet-disk-space.md= in dotfiles).
+
+  The same defect was recorded on 2026-11-24 ("a cow-overlay of a directory that is not
+  its own dataset clones the whole parent dataset"). This entry is the cost: 440 GB for
+  two branches in two days.
+
+* Update (2026-11-26 10:30 EET): it happened again, with different branches
+
+  =/home= on nixos-ci-bare-002 fell to 81 GB free (97%) at 10:25 EET. Snapshots held
+  437 GB of the home dataset. Largest (created, unique snapshot space):
+
+  | branch | created | space | state |
+  | 531adffe-46a4-4488-9f38-f382f7800f35 | 2026-11-26 02:50 | 174 GB (4 GB at 03:53: it grew 170 GB in 7 hours) | no process has its working directory in it; owner unknown |
+  | d9eaf923-19d2-45a4-aafa-dfecc8755238 | 2026-11-24 03:29 | 153 GB | held by the live session =guiassert-wav2lip-comp@m-dev-manager= (tmux =ai:39=); =ah branch rm= refused it |
+  | 9f8ea208-eb01-4624-bd2d-bd6ce1faa85f | 2026-11-25 12:10 | 19 GB | owner unknown |
+  | f8d65816-9908-43c4-bae1-cd5c7121e80c | 2026-11-25 13:51 | 14 GB | owner unknown |
+
+  The earlier pair (69485332, 090e2d22) was removed by someone in between. A branch's
+  snapshot pins every block the live dataset rewrites or deletes afterwards, so a branch
+  held by a session that builds and tests all day grows by tens of GB an hour. The
+  operator's decision on 2026-11-26: ask the m-dev-manager (owner of
+  =guiassert-wav2lip-comp=) first; nothing was removed by the supervision campaign.
+
+  What the fix needs, in addition to the suggestions above: a per-branch size limit or
+  warning in =ah branch list=, and a rule that a branch held by a live session for more
+  than a day is re-cut (a fresh snapshot, the old one released) instead of growing.
+
+* Expected
+
+  A branch's disk cost is bounded and visible: =ah branch list= shows the space each
+  branch pins, a branch reports who owns it (session, host, manager), and an idle
+  branch is reclaimed without an operator removing it by hand. A cow-overlay of
+  =~/m= should not pin a snapshot of the whole home dataset.
+
+* Evidence
+
+  - Operator decision of 2026-11-25: do not remove either branch yet; ask their owners
+    first (the owners are not recorded on the host; =ah branch show= prints
+    "no owned resources").
+  - 2026-11-24: three branches (b0d737d3, 6cb73bd1, 68cf513e, 22 Nov) removed with the
+    operator's approval freed 24 GB; 091807c2 about 100 GB.
+
+* Suggested direction
+
+  Record the owner (session id, host, manager) in the branch's metadata at creation;
+  show pinned snapshot space in =ah branch list=; reclaim abandoned branches under the
+  existing =ah branch resources= ABANDONED rule, which already flags dozens of 24-day-old
+  retained snapshots; and give a cow-overlay of a subdirectory its own dataset.
+
+* Related
+
+  =issues/2026-11-24-*= (cow-overlay clones the whole parent dataset), the wrapper
+  memory issue =2026-11-19-the-ah-claude-wrapper-...=, dotfiles =docs/fleet-disk-space.md=.

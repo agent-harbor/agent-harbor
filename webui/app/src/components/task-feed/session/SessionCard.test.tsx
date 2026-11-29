@@ -479,7 +479,7 @@ describe('M7: Session Card Component Tests', () => {
       // literal height assertion is impossible. What IS checkable, and what actually
       // determines the height in a real browser, is that every row — blank padding row
       // or populated row — carries the SAME class set, and that the set contains the
-      // two classes that fix the box: `min-h-4` (16px floor) and `leading-4` (16px line
+      // two classes that fix the box: `min-h-5` (20px floor) and `leading-5` (20px line
       // box, overriding the card root's `leading-relaxed`). A regression that gives
       // populated rows different geometry than blank ones — the shape of the original
       // dancing-rows bug — changes one of these sets and fails here.
@@ -544,8 +544,8 @@ describe('M7: Session Card Component Tests', () => {
       // And the class set genuinely fixes the box. Without these two the rows are only
       // *consistently* unconstrained, which is not what the PRD asks for.
       for (const rowClasses of none.rows) {
-        expect(rowClasses.split(' ')).toContain('min-h-4');
-        expect(rowClasses.split(' ')).toContain('leading-4');
+        expect(rowClasses.split(' ')).toContain('min-h-5');
+        expect(rowClasses.split(' ')).toContain('leading-5');
       }
     });
 
@@ -577,63 +577,48 @@ describe('M7: Session Card Component Tests', () => {
   });
 
   describe('Status Icons', () => {
-    it('test_session_card_status_icon_completed', () => {
-      // Verifies completed status shows ✓ icon
-      const session = createSession({ status: 'completed' });
+    // The status mark is the shared status ring (ProgressDot): its tone is the
+    // state, it pulses while the session runs, and it is named "Status: <state>".
+    const statusDot = (status: Session['status']) => {
+      const session = createSession({ status });
       setupMocks({ sessions: [session] });
-
       render(() => <SessionCard session={session} />);
+      const dot = screen.getByTestId('task-card').querySelector('[aria-label*="Status"]');
+      expect(dot).toBeTruthy();
+      expect(dot!.getAttribute('data-testid')).toBe('session-status-dot');
+      return dot!;
+    };
 
-      const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('✓');
-
-      // Check ARIA label
-      const statusLabel = card.querySelector('[aria-label*="Status"]');
-      expect(statusLabel?.textContent).toContain('✓');
+    it('test_session_card_status_icon_completed', () => {
+      const dot = statusDot('completed');
+      expect(dot.getAttribute('data-tone')).toBe('done');
+      expect(dot.getAttribute('aria-label')).toBe('Status: completed');
     });
 
     it('test_session_card_status_icon_active', () => {
-      // Verifies active/running status shows a pulsing indicator dot (the TaskCard look)
-      const session = createSession({ status: 'running' });
-      setupMocks({ sessions: [session] });
-
-      render(() => <SessionCard session={session} />);
-
-      const card = screen.getByTestId('task-card');
-
-      // Running sessions use a pulsing dot element instead of a text ● character
-      const statusIndicator = card.querySelector('[aria-label*="Status"]');
-      expect(statusIndicator).toBeTruthy();
-      expect(statusIndicator!.classList.contains('animate-pulse')).toBe(true);
-      expect(statusIndicator!.classList.contains('bg-emerald-400')).toBe(true);
+      const dot = statusDot('running');
+      expect(dot.getAttribute('data-tone')).toBe('running');
+      // A running ring pulses its centre, never the ring itself (the ring keeps
+      // its full colour, >= 3:1).
+      expect(dot.classList.contains('animate-pulse')).toBe(false);
+      const pulse = dot.querySelector('[data-testid="progress-dot-pulse"]');
+      expect(pulse?.classList.contains('animate-pulse')).toBe(true);
     });
 
     it('test_session_card_status_icon_paused', () => {
-      // Verifies paused status shows ⏸ icon
-      const session = createSession({ status: 'paused' });
-      setupMocks({ sessions: [session] });
-
-      render(() => <SessionCard session={session} />);
-
-      const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('⏸');
+      const dot = statusDot('paused');
+      expect(dot.getAttribute('data-tone')).toBe('paused');
+      expect(dot.classList.contains('animate-pulse')).toBe(false);
     });
 
     it('test_session_card_status_icon_failed', () => {
-      // Verifies failed status shows ✗ icon
-      const session = createSession({ status: 'failed' });
-      setupMocks({ sessions: [session] });
-
-      render(() => <SessionCard session={session} />);
-
-      const card = screen.getByTestId('task-card');
-      expect(card.textContent).toContain('✗');
+      expect(statusDot('failed').getAttribute('data-tone')).toBe('failed');
     });
 
     it('test_session_card_status_icon_merged', () => {
       // Verifies merged status shows 🔀 icon
       // NOTE: 'merged' status not yet in API - this test prepares for future support
-      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-purple-600', bg: 'bg-purple-50' }
+      // When implemented, getStatusIcon() should return { icon: '🔀', color: 'text-status-queued-text', bg: 'bg-status-queued-bg' }
       // For now, we verify the test structure is in place
       const session = createSession({ status: 'completed' });
       setupMocks({ sessions: [session] });
@@ -766,8 +751,8 @@ describe('M7: Session Card Component Tests', () => {
   });
 
   describe('Keyboard Selection Styling', () => {
-    it('test_session_card_keyboard_selected_cyan_border', () => {
-      // Verifies cyan border and ring when keyboard-selected (dark theme)
+    it('test_session_card_keyboard_selected_brand_border', () => {
+      // Verifies the selected frame: a brand border and left bar, no ring or glow (DASH-24)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -778,13 +763,19 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      expect(card.classList.contains('ring-2')).toBe(true);
-      expect(card.classList.contains('ring-cyan-400/50')).toBe(true);
-      expect(card.classList.contains('border-cyan-400/50')).toBe(true);
+      expect(card.getAttribute('aria-selected')).toBe('true');
+      expect(card.classList.contains('border-brand')).toBe(true);
+      // The selected sidebar row's cue: the brand tint, no left-edge bar and
+      // no ring (a ring is keyboard focus).
+      expect(card.classList.contains('bg-brand/[0.06]')).toBe(true);
+      expect(card.className).not.toMatch(/shadow-\[inset_[1-9]/);
+      expect(card.classList.contains('ring-1')).toBe(false);
+      // Not the resting frame.
+      expect(card.classList.contains('border-bdr')).toBe(false);
     });
 
-    it('test_session_card_keyboard_selected_cyan_background', () => {
-      // Verifies subtle cyan background when keyboard-selected (dark theme)
+    it('test_session_card_keyboard_selected_brand_background', () => {
+      // Verifies the subtle brand tint when keyboard-selected (both themes)
       const session = createSession();
       setupMocks({
         sessions: [session],
@@ -795,7 +786,8 @@ describe('M7: Session Card Component Tests', () => {
       render(() => <SessionCard session={session} />);
 
       const card = screen.getByTestId('task-card');
-      expect(card.classList.contains('bg-cyan-500/5')).toBe(true);
+      expect(card.classList.contains('bg-brand/[0.06]')).toBe(true);
+      expect(card.classList.contains('bg-surface-elevated')).toBe(false);
     });
   });
 

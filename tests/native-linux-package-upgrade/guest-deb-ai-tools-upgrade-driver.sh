@@ -241,7 +241,7 @@ apt_install_version() {
     AH_NFPM_DAEMON_CONTROL_SOCK="$CONTROL_SOCK" \
     apt-get install -y --no-install-recommends \
     "$PACKAGES_DIR/$version"/agent-harbor-fs_*.deb \
-    "$PACKAGES_DIR/$version"/agent-harbor-cli_*.deb \
+    "$PACKAGES_DIR/$version"/agent-harbor_*.deb \
     "$PACKAGES_DIR/$version"/agent-harbor-ai-tools_*.deb
 }
 

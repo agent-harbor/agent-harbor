@@ -283,6 +283,13 @@ client in the agent's place:
   session-scoped directory under the session home (`CODEX_HOME`,
   `GROK_HOME`, Claude Code's secure-storage directory) or OpenCode's
   `OPENCODE_AUTH_CONTENT`;
+- for Codex behind `codex-acp`, the user's hook trust re-keyed onto that
+  session-scoped `CODEX_HOME` (decision Q101), which native Codex gets as
+  `-c` arguments the bridge does not pass on; the relay's environment
+  carries it instead in the bridge's own `CODEX_CONFIG` object, merged into
+  any the launch already passes, and the bridge sends it to Codex with every
+  thread (decision Q127 of
+  [Placeholder logins](Remote-LLM-Proxy-Placeholder-Logins.md#decisions));
 - the default Linux namespace sandbox runs the relay and the client inside
   it, with the egress allowlist of Q93; the macOS Seatbelt refusal (G16) and
   the Windows rules of Q97 apply unchanged;
@@ -333,7 +340,10 @@ run it without the proxy (`acp` in `direct-agents`):
   the launch itself and is not given the bridged agent's placeholders
   (RLP-AREQ5).
 
-**Known limits.** Behind `claude-code-acp` the Claude Code that runs is the
+**Known limits.** Behind the deprecated `@zed-industries/codex-acp` the
+user's hook trust is not carried (decision Q127): 0.13.0 checks no hook
+trust, and 0.14 to 0.16 take Codex configuration only from `-c` arguments
+on the client's command line. Behind `claude-code-acp` the Claude Code that runs is the
 one the adapter bundles. A held claude.ai login reaches it only when that
 Claude Code honours `CLAUDE_SECURESTORAGE_CONFIG_DIR` (2.1.146 and later,
 Q40); an older one finds no login and fails, never reaching the provider
@@ -359,7 +369,11 @@ in its ACP mode (`grok agent stdio`) behind the ACP client on the proxy
 host's held SuperGrok login: its turn completes on the simulated xAI API
 with the proxy's current access token, it never contacts `auth.x.ai`, and
 no token the provider issued reaches the device
-(`AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing grok into a failure). Unit tests of the resolution:
+(`AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing grok into a failure).
+`e2e_bridged_codex_on_a_held_login_keeps_the_users_hook_trust` runs the real
+Codex behind the real `codex-acp` (2.1.1) behind the ACP client on a held
+ChatGPT login: the user's trusted hook runs in `held-login-<id>/` and the
+user's Codex files are byte-identical afterwards (Q127). Unit tests of the resolution:
 `acp_bridge::tests` and
 `the_acp_client_is_served_as_its_bridged_agent`,
 `the_acp_client_without_a_served_bridge_is_refused`,
@@ -511,7 +525,7 @@ refusals itself, logged them only on its stderr, which in an interactive
 session is the agent's terminal and is drawn over by the agent's screen, and
 it did not log the most frequent ones at all (a target it could not dial from
 the device, a proxy it could not reach). The fleet report behind Q104 (an
-interactive `ai --ah-lite --no-tmux claude` that never got a reply, with no
+interactive host-home `ah claude` outside tmux that never got a reply, with no
 `/v1/messages` in the proxy host's log) could therefore not say which tunnel
 was refused.
 
@@ -573,9 +587,9 @@ without a line before: a target outside its routes
 (`remote_proxy_capture_session_required`).
 
 **What the fleet reports show, read with this rule.** 🚧 The cause is not
-established. Two reports, both Claude Code 2.1.312 under `ai --ah-lite`:
+established. Two reports, both Claude Code 2.1.312 under a host-home `ah claude`:
 
-- Linux, interactive (`--no-tmux`): `ERR_PROXY_TUNNEL`, retried; the proxy
+- Linux, interactive (outside tmux): `ERR_PROXY_TUNNEL`, retried; the proxy
   host logged the capture session issued, the two path refusals above
   (answered `403` inside an open tunnel, not tunnel refusals) and no
   `/v1/messages`. One-shot `-p` on Linux answers.
@@ -650,10 +664,10 @@ agent's. Devcontainer and VM guests get the same variable (Q65's payload is
 built from the same overrides).
 
 _Which launches._ Only a launch of Claude Code in remote mode: `[llm-proxy]
-url` is set and `claude` is not in `direct-agents` (Q5, Q31). `ai --ah-lite`
-runs `ah claude …`, so on a device in remote mode it is covered; the device
+url` is set and `claude` is not in `direct-agents` (Q5, Q31). The fleet's
+launches run `ah claude …`, so on a device in remote mode they are covered; the device
 of the fleet report was (the proxy host issued its capture session). A local
-launch, `ai --ah-lite` on a device without a remote proxy among them, does
+launch, `ah claude …` on a device without a remote proxy among them, does
 not set the variable, and Claude Code may update itself there as before. 🚧
 Open: whether local launches should set it too is the operator's decision
 (nothing in a local launch rests on a measured Claude Code version the way
@@ -669,7 +683,7 @@ environment given to `ah` does not set it.
 **The real Claude Code.** `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
 `e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal`
 runs the real Claude Code TUI through `ah claude --no-sandbox --working-copy
-in-place --fs-snapshots disable --home-isolation host` (the `ai --ah-lite`
+in-place --fs-snapshots disable --home-isolation host` (the fleet's
 composition) in a private tmux pane, without the switches that turn its
 non-essential traffic, telemetry and auto-updater off, on the proxy host's
 held claude.ai login and on its setup token: each turn is answered through
@@ -1382,7 +1396,7 @@ ah-guest:<key>`, required on every request (`407`
   object) would need a handle list of its own.
 
 - **A refused tunnel nobody could name; connector paths; a self-updating
-  Claude Code.** An interactive `ai --ah-lite --no-tmux claude` on a fleet
+  Claude Code.** An interactive host-home `ah claude` outside tmux on a fleet
   device never got a reply: Claude Code 2.1.312 (updated by itself from the
   pinned 2.1.300) retried `ERR_PROXY_TUNNEL` while the proxy host's log held
   only the refusals of `POST api.anthropic.com/api/artifacts/mcp` and `GET

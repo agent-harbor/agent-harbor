@@ -16,7 +16,9 @@ pub mod account_switch_asks;
 pub mod acp;
 pub mod acp_bridge;
 pub mod acp_bridge_terminals;
+pub mod active_session;
 pub mod admission;
+pub mod allocator;
 mod spawn_audit;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
@@ -25,12 +27,15 @@ pub mod acp_bridge_running_agent;
 pub mod acp_client;
 pub mod agentharborfs_snapshots;
 pub mod ahr_events;
+pub mod append_timing;
 pub mod approval_surface_hosts;
 pub mod areq_ledger;
 pub mod ask_service;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod background_pace;
 pub mod badge_forge_webhook;
+pub mod badge_periodic_merge;
 pub mod binding_ledger;
 pub mod blocking_question_bridge;
 pub mod bootstrap_token;
@@ -53,6 +58,7 @@ pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
+pub(crate) mod coalesce;
 pub mod coding_history;
 pub mod compute_orders;
 pub mod config;
@@ -68,6 +74,7 @@ pub mod daemon_channel;
 /// SDS5: daemon authentication for data endpoints and session capability tokens.
 pub mod data_access;
 pub mod data_auth;
+pub mod deferred_capability;
 pub mod dependencies;
 pub mod devcontainer_image_launcher;
 pub mod direct_sessions;
@@ -90,7 +97,9 @@ pub mod extras_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
+pub mod fleet_balance;
 pub mod fleet_feed;
+pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
@@ -110,6 +119,8 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod inbox_upkeep;
+pub mod ingest_facts;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;
@@ -119,8 +130,11 @@ pub mod manager_acp_host;
 pub mod manager_acp_launch;
 pub mod manager_acp_recorder;
 pub mod manager_channel_handler;
+pub mod manager_consent;
 pub mod manager_conversation_reply;
+pub mod manager_conversation_summary;
 pub mod manager_conversations;
+pub mod manager_event_forks;
 pub mod manager_fresh_spawn;
 pub mod manager_proxy_fed;
 pub mod manager_session;
@@ -131,26 +145,40 @@ pub mod mock_account_limits;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;
+pub mod mock_fleet;
 pub mod mock_spend_ledger;
 pub mod models;
 pub mod named_starting_point_maintenance;
+pub mod named_starting_point_sessions;
+pub mod notification_reach;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+/// WA3b — the operations a session subset is composed of, through `ah`.
+pub mod subset_operations;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
+/// RA-M1a (Auto-Daemonization R1): when each session's runner last repeated
+/// its unchanged safe-checkpoint report, held in memory instead of recorded.
+pub mod checkpoint_liveness;
+pub mod extension_install;
 pub mod output_schema;
 pub mod payment_methods;
+pub mod perf;
 pub mod person_credential;
 pub mod person_passkey;
 pub mod placement;
+pub mod plugin_core_services;
+pub mod plugin_forge_github;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;
-pub mod plugin_install;
+pub mod plugin_intent_grants;
+pub mod plugin_intents;
+pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
 pub mod practice_resources;
@@ -169,6 +197,7 @@ pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
 pub mod review_record;
+pub mod roster;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
@@ -188,9 +217,13 @@ pub mod session_git;
 pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
+pub mod session_lifecycle_persist;
+pub mod session_list_cursor;
 pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
+pub mod session_queue;
+pub mod session_snapshot_intents;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
@@ -238,15 +271,18 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tls_internal;
+pub mod tls_serve;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
+pub mod vcs_activity_consumer;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;
 pub mod webui_assets;
@@ -263,10 +299,17 @@ pub mod whatsapp_inbound;
 /// compiler, contract and limits.
 pub mod workflow_graph;
 pub mod workflow_run;
+/// The Workspace-Template spend circuit breaker measured at dispatch
+/// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
+pub(crate) mod workspace_breaker;
+/// The escalation page of a tripped workspace circuit breaker (Spend
+/// Circuit-Breakers M7).
+pub mod workspace_breaker_escalation;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;
 pub mod workspace_feed_sweep;
+pub mod workspace_index;
 pub mod workspace_materializers;
 pub mod zulip_inbound;
 

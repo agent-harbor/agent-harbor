@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The ledger computation: a pure function from what the workspace holds
-//! (spec cards and milestones at each repository's role branches and newest
-//! release tag, and the AREQ records) to every AREQ and its stage
-//! (`specs/Manager-Agent.md` `FM-AREQ40`..`FM-AREQ44`).
+//! (spec cards and milestones at each repository's role branches, active
+//! branches and newest release tag, and the AREQ writes prepared on
+//! `areq/<kind>-<id>` branches) to every AREQ and its stage
+//! (`specs/Manager-Agent.md` `FM-AREQ40`..`FM-AREQ44`). There is no AREQ
+//! record store (`FM-AREQ41`): a card's text is its state, and a write not
+//! yet landed is a branch.
 //!
 //! It is level-triggered: nothing here remembers an event. The only state
 //! carried between computations is [`StageClock`], which notes when an
@@ -13,8 +16,10 @@
 //!
 //! How each stage is read (`FM-AREQ42`):
 //!
-//! - `proposed`, `approved`, `rejected`, `withdrawn`: a proposal record's
-//!   state, or the heading's status tag. An untagged committed heading is
+//! - `proposed`, `approved`, `rejected`, `withdrawn`: the card heading's
+//!   status tag, as the newest write prepared on the card leaves it (so an
+//!   approval shows at once, with `approval.landing` saying how far its
+//!   edit has travelled). An untagged card is
 //!   [`LedgerPolicy::untagged_stage`].
 //! - `superseded`: `[status:superseded by <ID>]`.
 //! - `planned`: a milestone cites the id (`crate::milestones`), read at the
@@ -27,22 +32,27 @@
 //!   naming the commits. A repository with no unstable branch skips
 //!   `merged_into_agents`; with no release tag, it ends at
 //!   `landed_on_mainline`.
-//! - `reviewed` is not derived yet: no review records exist on disk.
+//! - `reviewed`: every citing milestone is completed and carries
+//!   `:review: passed <date> by <who>` (operator, 2026-11-24), where its
+//!   work has not yet reached a branch the later stages read.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ah_rest_api_contract::areq_ledger::{
-    AreqApproval, AreqEntry, AreqLanding, AreqLandingState, AreqLandingVia, AreqLedgerError,
-    AreqListResponse, AreqMilestoneRef, AreqRejection, AreqStage,
+    AreqApproval, AreqApprover, AreqEntry, AreqLanding, AreqLandingState, AreqLandingVia,
+    AreqLedgerError, AreqListResponse, AreqMilestoneRef, AreqOverride, AreqPerson, AreqProvenance,
+    AreqRejection, AreqStage,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::card::{Card, StatusTag};
+use crate::active_branches::plans_of;
+use crate::card::{Approver, Card, Override, Person, Provenance, StatusTag};
+use crate::journal::Tracking;
 use crate::milestones::Milestone;
-use crate::record::{AreqRecord, RecordKey, RecordLanding, RecordState};
 use crate::source::{RepoRoles, TreeSnapshot};
+use crate::spec_edit::EditKind;
 
 /// Which repositories' proposed AREQs are global, shown from every session
 /// (`FM-AREQ41`, the operator's open question Q7).
@@ -96,16 +106,59 @@ pub struct RepoInput {
     pub unstable: Option<RefTree>,
     pub mainline: Option<RefTree>,
     pub release: Option<RefTree>,
+    /// The active branches this repository has (`FM-AREQ41` item 2), in
+    /// name order, the agentic mainline and mainline excluded.
+    pub active: Vec<RefTree>,
+    /// The AREQ writes prepared in this repository (`areq/<kind>-<id>`
+    /// branches, `crate::spec_edit`), local or pushed, in branch order.
+    pub edits: Vec<PendingEdit>,
+}
+
+/// One prepared AREQ write: a branch `areq/<kind>-<id>` whose tip commit
+/// edits one card, on top of the branch that holds it (its target).
+#[derive(Debug, Clone)]
+pub struct PendingEdit {
+    pub kind: EditKind,
+    pub branch: String,
+    pub commit: String,
+    /// The tip commit's committer date: when the write was decided.
+    pub at: DateTime<Utc>,
+    /// The tip commit's parent: the commit the write was made on top of,
+    /// another write's when it stacks on one.
+    pub parent: Option<String>,
+    /// The branch the write lands on (its `Areq-Target:` trailer).
+    pub target: Option<String>,
+    /// Who made the write (its `Areq-By:` trailer).
+    pub by: Option<String>,
+    /// The branch exists in this repository (not only on the remote).
+    pub local: bool,
+    /// The remote has the branch at the same commit.
+    pub pushed: bool,
+    pub tree: TreeSnapshot,
 }
 
 impl RepoInput {
-    /// Where work integrates: the unstable branch, or the mainline.
-    fn working(&self) -> Option<&RefTree> {
+    /// Where work integrates, its agentic mainline: the unstable branch, or
+    /// the mainline.
+    pub fn working(&self) -> Option<&RefTree> {
         self.unstable.as_ref().or(self.mainline.as_ref())
     }
 
+    /// Every tree whose cards the ledger reads: the agentic mainline, the
+    /// mainline, then the active branches.
     fn trees(&self) -> impl Iterator<Item = &RefTree> {
-        [self.unstable.as_ref(), self.mainline.as_ref()].into_iter().flatten()
+        [self.unstable.as_ref(), self.mainline.as_ref()]
+            .into_iter()
+            .flatten()
+            .chain(self.active.iter())
+    }
+
+    /// Whether `branch` is one of this repository's role branches.
+    fn is_role_branch(&self, branch: &str) -> bool {
+        [self.unstable.as_ref(), self.mainline.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|t| t.branch == branch)
     }
 }
 
@@ -113,13 +166,17 @@ impl RepoInput {
 #[derive(Debug, Clone, Default)]
 pub struct LedgerInput {
     pub repos: Vec<RepoInput>,
-    pub records: Vec<AreqRecord>,
+    /// The latest `ah agent areq track` journal entry of each AREQ, by
+    /// key (`crate::journal`).
+    pub tracking: BTreeMap<String, Tracking>,
     /// What failed to read; the ledger is then incomplete, and no approval
     /// is numbered from it.
     pub errors: Vec<AreqLedgerError>,
     /// Declared repositories not checked out here; the ledger is incomplete
     /// but approvals proceed (their AREQs are not in it).
     pub missing: Vec<AreqLedgerError>,
+    /// Branches live sessions work on: active whatever the plans say.
+    pub session_branches: Vec<String>,
 }
 
 /// When each AREQ was first seen in its current stage.
@@ -130,7 +187,8 @@ pub struct StageClock {
 
 impl StageClock {
     /// The time `key` entered `stage`: kept when the stage is unchanged,
-    /// else `known` (a time a record states) or `now`.
+    /// else `known` (the time the write that put it there was decided) or
+    /// `now`.
     fn observe(
         &mut self,
         key: &str,
@@ -154,6 +212,8 @@ struct Citation<'a> {
     repo: &'a RepoInput,
     file: &'a str,
     milestone: &'a Milestone,
+    /// Its plan's landing branch.
+    landing: String,
 }
 
 /// Compute the ledger. `clock` is updated; everything else is read only.
@@ -163,45 +223,31 @@ pub fn compute(
     clock: &mut StageClock,
     now: DateTime<Utc>,
 ) -> AreqListResponse {
-    // Every milestone of every repository at its working ref, by cited id.
+    // Every milestone of every plan, read on the plan's own branch
+    // (`crate::active_branches::plans_of`), by cited id.
     let mut citations: HashMap<&str, Vec<Citation<'_>>> = HashMap::new();
     for repo in &input.repos {
-        let Some(working) = repo.working() else {
-            continue;
-        };
-        for (file, milestone) in &working.tree.milestones {
-            for id in &milestone.cites {
-                citations.entry(id.as_str()).or_default().push(Citation {
-                    repo,
-                    file,
-                    milestone,
-                });
+        for plan in plans_of(repo) {
+            for (file, milestone) in &plan.tree.tree.milestones {
+                if file != plan.path {
+                    continue;
+                }
+                for id in &milestone.cites {
+                    citations.entry(id.as_str()).or_default().push(Citation {
+                        repo,
+                        file,
+                        milestone,
+                        landing: plan.landing.clone(),
+                    });
+                }
             }
         }
     }
 
-    let tracking: HashMap<(String, String), &AreqRecord> = input
-        .records
-        .iter()
-        .filter_map(|r| match &r.key {
-            RecordKey::Tracking { repo, id } => Some(((repo.clone(), id.clone()), r)),
-            RecordKey::Proposal { .. } => None,
-        })
-        .collect();
-    // Approved proposals whose assigned id names a heading: they merge into it.
-    let approved_proposals: HashMap<(String, String), &AreqRecord> = input
-        .records
-        .iter()
-        .filter(|r| matches!(r.key, RecordKey::Proposal { .. }))
-        .filter_map(|r| r.assigned_id.clone().map(|id| ((r.repo.clone(), id), r)))
-        .collect();
-
     let mut items = Vec::new();
-    let mut committed: BTreeSet<(String, String)> = BTreeSet::new();
-
     for repo in &input.repos {
-        // The union of the cards on the unstable branch and the mainline,
-        // the working ref's version first.
+        // The union of the cards on the branches the ledger reads, the
+        // agentic mainline's version first.
         let mut cards: Vec<(&str, &Card, Vec<String>)> = Vec::new();
         let mut index: HashMap<&str, usize> = HashMap::new();
         for tree in repo.trees() {
@@ -219,27 +265,55 @@ pub fn compute(
                 }
             }
         }
+        // A proposal still only on its `areq/propose-<id>` branch: its card
+        // is on no branch read yet, but it is in the ledger already
+        // (FM-AREQ41: "before the proposing turn ends").
+        for edit in repo.edits.iter().filter(|e| e.kind == EditKind::Propose) {
+            for (path, card) in &edit.tree.cards {
+                if edit_names(edit, &card.id) && !index.contains_key(card.id.as_str()) {
+                    index.insert(card.id.as_str(), cards.len());
+                    cards.push((path.as_str(), card, Vec::new()));
+                }
+            }
+        }
 
-        for (path, card, branches) in cards {
+        for (path, base, branches) in cards {
             let name = repo.roles.name.clone();
-            committed.insert((name.clone(), card.id.clone()));
-            let record = tracking.get(&(name.clone(), card.id.clone())).copied();
-            let proposal = approved_proposals.get(&(name.clone(), card.id.clone())).copied();
+
+            let pending = newest_edit(repo, base);
+            // The card as its newest write leaves it.
+            let card = pending.map_or(base, |p| p.card);
             let cited = citations.get(card.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
 
             let (stage, superseded_by) = committed_stage(card, cited, policy);
-            let key = format!("{name}:{}", card.id);
-            let known_since = match stage {
-                AreqStage::Approved => proposal.and_then(|p| p.approved_at),
-                _ => None,
+            // On no role branch: an active branch's card, keyed by it; a
+            // proposal not yet landed is keyed by the branch it targets.
+            let only_on = if branches.is_empty() {
+                pending
+                    .and_then(|p| p.edit.target.clone())
+                    .filter(|target| !repo.is_role_branch(target))
+            } else {
+                branches.iter().all(|b| !repo.is_role_branch(b)).then(|| branches[0].clone())
             };
+            let key = match &only_on {
+                Some(branch) => format!("{name}:{}@{branch}", card.id),
+                None => format!("{name}:{}", card.id),
+            };
+            let active_branch = cited
+                .iter()
+                .map(|c| c.landing.as_str())
+                .find(|landing| !repo.is_role_branch(landing))
+                .map(str::to_string)
+                .or(only_on);
+            let known_since = pending.filter(|p| !p.landed).map(|p| p.edit.at);
             let since = clock.observe(&key, stage, known_since, now);
-            let meta = record.or(proposal);
+            let proposal = pending.filter(|p| p.edit.kind == EditKind::Propose);
+            let sessions = tracked_sessions(input, &key, cited);
             items.push(AreqEntry {
                 key,
                 id: Some(card.id.clone()),
                 namespace: Some(card.namespace.clone()),
-                repo: name,
+                repo: name.clone(),
                 spec_path: Some(path.to_string()),
                 title: card.title.clone(),
                 text: card.body.clone(),
@@ -250,86 +324,37 @@ pub fn compute(
                 global: is_global(stage, &repo.roles, policy),
                 branches,
                 milestones: milestone_refs(cited),
-                sessions: meta.map(|r| r.sessions.clone()).unwrap_or_default(),
-                initiative: meta.and_then(|r| r.initiative.clone()),
-                conversation_id: meta.and_then(|r| r.conversation.clone()),
-                origin: meta.and_then(|r| r.origin.clone()),
-                proposed_by: proposal.and_then(|p| p.proposed_by.clone()),
-                proposed_at: proposal.and_then(|p| p.proposed_at),
-                // The card is on a branch the ledger reads: the edit has landed.
-                approval: proposal.and_then(approval_of).map(|mut approval| {
-                    if let Some(landing) = approval.landing.as_mut() {
-                        landing.state = AreqLandingState::Landed;
-                    }
-                    approval
-                }),
-                rejection: (stage == AreqStage::Rejected).then_some(AreqRejection {
-                    at: None,
-                    reason: None,
+                sessions,
+                active_branch,
+                conversation_id: card.marks.conversation.clone(),
+                origin: card.marks.origin.clone(),
+                provenance: card.marks.provenance.map(provenance_wire),
+                approved_by: card.marks.approved_by.as_ref().map(approver_wire),
+                overrides: card.marks.overrides.iter().map(override_wire).collect(),
+                proposed_by: (stage == AreqStage::Proposed)
+                    .then(|| proposal.and_then(|p| p.edit.by.clone()))
+                    .flatten(),
+                proposed_at: (stage == AreqStage::Proposed)
+                    .then(|| proposal.map(|p| p.edit.at))
+                    .flatten(),
+                approval: pending
+                    .filter(|p| p.edit.kind == EditKind::Approve && stage != AreqStage::Proposed)
+                    .map(|p| approval_of(repo, p)),
+                rejection: (stage == AreqStage::Rejected).then(|| AreqRejection {
+                    at: pending
+                        .filter(|p| p.edit.kind == EditKind::Reject)
+                        .map(|p| p.edit.at)
+                        .or_else(|| {
+                            card.marks
+                                .rejected
+                                .as_ref()
+                                .and_then(|r| r.date.as_deref())
+                                .and_then(day_start)
+                        }),
+                    reason: card.marks.rejected.as_ref().and_then(|r| r.reason.clone()),
                 }),
             });
         }
-    }
-
-    for record in &input.records {
-        let RecordKey::Proposal { slug } = &record.key else {
-            continue;
-        };
-        let landed = record
-            .assigned_id
-            .as_ref()
-            .is_some_and(|id| committed.contains(&(record.repo.clone(), id.clone())));
-        if landed {
-            continue;
-        }
-        let stage = match record.state {
-            RecordState::Proposed | RecordState::Tracking => AreqStage::Proposed,
-            RecordState::Approved => AreqStage::Approved,
-            RecordState::Rejected => AreqStage::Rejected,
-            RecordState::Withdrawn => AreqStage::Withdrawn,
-        };
-        let key = format!("proposal:{slug}");
-        let known = match stage {
-            AreqStage::Proposed => record.proposed_at,
-            AreqStage::Approved => record.approved_at,
-            AreqStage::Rejected => record.rejected_at,
-            _ => record.withdrawn_at,
-        };
-        let since = clock.observe(&key, stage, known, now);
-        let roles = input.repos.iter().find(|r| r.roles.name == record.repo).map(|r| &r.roles);
-        let cited = record
-            .assigned_id
-            .as_deref()
-            .and_then(|id| citations.get(id))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        items.push(AreqEntry {
-            key,
-            id: record.assigned_id.clone(),
-            namespace: record.namespace.clone(),
-            repo: record.repo.clone(),
-            spec_path: record.spec.clone(),
-            title: record.title.clone(),
-            text: record.text.clone(),
-            stage,
-            stage_since: Some(since),
-            stuck: is_stuck(stage, since, policy, now),
-            superseded_by: None,
-            global: roles.is_none_or(|roles| is_global(stage, roles, policy)),
-            branches: Vec::new(),
-            milestones: milestone_refs(cited),
-            sessions: record.sessions.clone(),
-            initiative: record.initiative.clone(),
-            conversation_id: record.conversation.clone(),
-            origin: record.origin.clone(),
-            proposed_by: record.proposed_by.clone(),
-            proposed_at: record.proposed_at,
-            approval: approval_of(record),
-            rejection: (stage == AreqStage::Rejected).then(|| AreqRejection {
-                at: record.rejected_at,
-                reason: record.reject_reason.clone(),
-            }),
-        });
     }
 
     sort_entries(&mut items);
@@ -392,6 +417,17 @@ fn delivery_stage(cited: &[Citation<'_>]) -> AreqStage {
     cited.iter().map(reached).min().unwrap_or(AreqStage::Implemented)
 }
 
+/// Where a completed milestone stands before its work reaches a branch
+/// the later stages read: `reviewed` once its review passed (the
+/// `:review: passed` property), else `implemented`.
+fn completed_floor(milestone: &Milestone) -> AreqStage {
+    if milestone.review_passed {
+        AreqStage::Reviewed
+    } else {
+        AreqStage::Implemented
+    }
+}
+
 /// How far one completed citing milestone has travelled.
 fn reached(citation: &Citation<'_>) -> AreqStage {
     let completed_at = |tree: Option<&RefTree>| {
@@ -409,7 +445,7 @@ fn reached(citation: &Citation<'_>) -> AreqStage {
     } else if repo.unstable.is_some() && completed_at(repo.unstable.as_ref()) {
         AreqStage::MergedIntoAgents
     } else {
-        AreqStage::Implemented
+        completed_floor(citation.milestone)
     }
 }
 
@@ -441,36 +477,123 @@ fn is_global(stage: AreqStage, roles: &RepoRoles, policy: &LedgerPolicy) -> bool
         || roles.has_latest
 }
 
-fn approval_of(record: &AreqRecord) -> Option<AreqApproval> {
-    let at = record.approved_at?;
-    Some(AreqApproval {
-        at,
-        assigned_id: record.assigned_id.clone(),
-        landing: record.landing.as_ref().map(|l| landing_of(&record.repo, l)),
+/// The newest write prepared on a card, with the card as it leaves it.
+#[derive(Clone, Copy)]
+struct Pending<'a> {
+    edit: &'a PendingEdit,
+    card: &'a Card,
+    /// The write's card is already the card on the branches read: it has
+    /// landed (or changed nothing).
+    landed: bool,
+}
+
+/// Whether `edit`'s branch is a write on the card `id`.
+pub fn edit_names(edit: &PendingEdit, id: &str) -> bool {
+    EditKind::of_branch(&edit.branch)
+        .is_some_and(|(_, branch_id)| branch_id == id.to_ascii_lowercase())
+}
+
+/// The writes prepared on the card `id`, newest first. A write made on
+/// top of another (its parent is that write's commit) is newer than it,
+/// whatever their dates say (two writes in one second tie on date); writes
+/// that do not stack are ordered by date.
+pub fn writes_on<'a>(edits: &'a [PendingEdit], id: &str) -> Vec<&'a PendingEdit> {
+    let mine: Vec<&PendingEdit> = edits.iter().filter(|e| edit_names(e, id)).collect();
+    // How many writes of the card this one stacks on.
+    let depth = |edit: &PendingEdit| {
+        let mut depth = 0;
+        let mut parent = edit.parent.clone();
+        while let Some(below) = parent.and_then(|p| mine.iter().find(|e| e.commit == p)) {
+            depth += 1;
+            if depth > mine.len() {
+                break;
+            }
+            parent = below.parent.clone();
+        }
+        depth
+    };
+    let mut ordered = mine.clone();
+    ordered.sort_by_key(|e| std::cmp::Reverse((depth(e), e.at)));
+    ordered
+}
+
+/// The newest write prepared on `base`, if any.
+fn newest_edit<'a>(repo: &'a RepoInput, base: &'a Card) -> Option<Pending<'a>> {
+    writes_on(&repo.edits, &base.id).into_iter().find_map(|edit| {
+        let card = edit.tree.cards.iter().map(|(_, c)| c).find(|c| c.id == base.id)?;
+        Some(Pending {
+            edit,
+            card,
+            landed: card == base && edit.kind != EditKind::Propose,
+        })
     })
 }
 
-fn landing_of(repo: &str, landing: &RecordLanding) -> AreqLanding {
-    let state = match landing.state.as_str() {
-        "queued" => AreqLandingState::Queued,
-        "landed" => AreqLandingState::Landed,
-        "pr_open" => AreqLandingState::PrOpen,
-        "merged" => AreqLandingState::Merged,
-        "failed" => AreqLandingState::Failed,
-        _ => AreqLandingState::Pending,
-    };
-    let via = match landing.via.as_deref() {
-        Some("pull_request") => AreqLandingVia::PullRequest,
-        _ => AreqLandingVia::LandQueue,
-    };
-    AreqLanding {
-        state,
-        repo: repo.to_string(),
-        branch: landing.branch.clone(),
-        via,
-        url: landing.url.clone(),
-        message: landing.message.clone(),
+/// How a write targeting `target` lands: through the landing queue into the
+/// repository's unstable branch, or as a pull request into any other
+/// branch (a spec repository's `latest`, or an active branch).
+pub fn route_for(roles: &RepoRoles, target: &str) -> AreqLandingVia {
+    if roles.unstable.as_deref() == Some(target) {
+        AreqLandingVia::LandQueue
+    } else {
+        AreqLandingVia::PullRequest
     }
+}
+
+/// The approval an Approve write records: when, and how far its edit has
+/// travelled (`REST-Service/API.md` `approval.landing`).
+fn approval_of(repo: &RepoInput, pending: Pending<'_>) -> AreqApproval {
+    let edit = pending.edit;
+    let target = edit.target.clone().unwrap_or_else(|| {
+        repo.working().map_or_else(|| repo.roles.mainline.clone(), |w| w.branch.clone())
+    });
+    let via = route_for(&repo.roles, &target);
+    let state = if pending.landed {
+        AreqLandingState::Landed
+    } else if !edit.pushed {
+        AreqLandingState::Pending
+    } else if via == AreqLandingVia::PullRequest {
+        AreqLandingState::PrOpen
+    } else {
+        AreqLandingState::Queued
+    };
+    let message = match state {
+        AreqLandingState::Pending => Some(format!(
+            "prepared {} at {}; `ah agent areq land` pushes it into {target}",
+            edit.branch,
+            &edit.commit[..edit.commit.len().min(10)]
+        )),
+        _ => None,
+    };
+    AreqApproval {
+        at: edit.at,
+        assigned_id: None,
+        landing: Some(AreqLanding {
+            state,
+            repo: repo.roles.name.clone(),
+            branch: Some(edit.branch.clone()),
+            via,
+            url: None,
+            message,
+        }),
+    }
+}
+
+/// The sessions the latest `ah agent areq track` entry names for `key`,
+/// read "until a milestones file cites the AREQ" (`FM-AREQ43`).
+fn tracked_sessions(input: &LedgerInput, key: &str, cited: &[Citation<'_>]) -> Vec<String> {
+    if !cited.is_empty() {
+        return Vec::new();
+    }
+    input.tracking.get(key).map(|t| t.sessions.clone()).unwrap_or_default()
+}
+
+/// Midnight UTC of a `YYYY-MM-DD` date.
+fn day_start(date: &str) -> Option<DateTime<Utc>> {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|d| d.and_utc())
 }
 
 /// Proposed first, newest proposal first; then by repository, namespace and
@@ -496,6 +619,41 @@ fn number_of(entry: &AreqEntry) -> u64 {
         .map_or(u64::MAX, |(_, n)| n)
 }
 
+fn provenance_wire(provenance: Provenance) -> AreqProvenance {
+    match provenance {
+        Provenance::Developer => AreqProvenance::Developer,
+        Provenance::Agent => AreqProvenance::Agent,
+    }
+}
+
+fn person_wire(person: &Person) -> AreqPerson {
+    AreqPerson {
+        person: person.person.clone(),
+        role: person.role.clone(),
+    }
+}
+
+fn approver_wire(approver: &Approver) -> AreqApprover {
+    match approver {
+        Approver::Person { person, role } => AreqApprover::Person(AreqPerson {
+            person: person.clone(),
+            role: role.clone(),
+        }),
+        Approver::Policy(policy) => AreqApprover::Policy {
+            policy: policy.clone(),
+        },
+    }
+}
+
+fn override_wire(o: &Override) -> AreqOverride {
+    AreqOverride {
+        by: o.by.as_ref().map(person_wire),
+        over: o.over.as_ref().map(person_wire),
+        at: o.at.clone(),
+        message: o.message.clone(),
+    }
+}
+
 /// A digest of everything a client shows, so an unchanged ledger keeps its
 /// revision across recomputations. The computation time and `stageSince`
 /// are left out: a rebuild from scratch loses ages (the [`StageClock`]) but
@@ -517,24 +675,24 @@ fn revision_of(items: &[AreqEntry], errors: &[AreqLedgerError]) -> String {
 }
 
 /// The next free number in `namespace`: one above every number used by any
-/// card on any ref of any repository, or assigned to any proposal.
+/// card on any branch read in any repository, the prepared `areq/*` writes
+/// included.
 pub fn next_number(input: &LedgerInput, namespace: &str) -> u64 {
     let from_cards = input
         .repos
         .iter()
-        .flat_map(|r| [r.unstable.as_ref(), r.mainline.as_ref(), r.release.as_ref()])
-        .flatten()
-        .flat_map(|t| t.tree.cards.iter())
+        .flat_map(|r| {
+            [r.unstable.as_ref(), r.mainline.as_ref(), r.release.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|t| &t.tree)
+                .chain(r.active.iter().map(|t| &t.tree))
+                .chain(r.edits.iter().map(|e| &e.tree))
+        })
+        .flat_map(|t| t.cards.iter())
         .filter(|(_, c)| c.namespace == namespace)
         .map(|(_, c)| c.number);
-    let from_records = input
-        .records
-        .iter()
-        .filter_map(|r| r.assigned_id.as_deref())
-        .filter_map(crate::card::split_areq_id)
-        .filter(|(ns, _)| *ns == namespace)
-        .map(|(_, n)| n);
-    from_cards.chain(from_records).max().unwrap_or(0) + 1
+    from_cards.max().unwrap_or(0) + 1
 }
 
 /// The `GET /api/v1/areqs` filters.
@@ -544,9 +702,25 @@ pub struct AreqFilter {
     pub repo: Option<String>,
     pub conversation: Option<String>,
     pub undelivered: bool,
+    /// Agent-added AREQs awaiting the operator's post-hoc review
+    /// (`FM-AREQ50`, "Review stays possible").
+    pub approved_by_policy: bool,
+    /// AREQs whose card is on this branch.
+    pub branch: Option<String>,
     pub stuck: bool,
     pub global: bool,
     pub query: Option<String>,
+}
+
+/// An agent-added AREQ the operator has not yet confirmed, edited into an
+/// operator-stated one, or rejected: confirming rewrites it
+/// `[origin:developer]`.
+fn awaits_post_hoc_review(entry: &AreqEntry) -> bool {
+    entry.provenance == Some(AreqProvenance::Agent)
+        && !matches!(
+            entry.stage,
+            AreqStage::Rejected | AreqStage::Withdrawn | AreqStage::Superseded
+        )
 }
 
 impl AreqFilter {
@@ -558,6 +732,8 @@ impl AreqFilter {
                 .as_ref()
                 .is_none_or(|c| entry.conversation_id.as_ref() == Some(c))
             && (!self.undelivered || entry.stage.is_undelivered())
+            && (!self.approved_by_policy || awaits_post_hoc_review(entry))
+            && self.branch.as_ref().is_none_or(|b| entry.branches.contains(b))
             && (!self.stuck || entry.stuck)
             && (!self.global || entry.global)
             && self.query.as_ref().is_none_or(|q| {

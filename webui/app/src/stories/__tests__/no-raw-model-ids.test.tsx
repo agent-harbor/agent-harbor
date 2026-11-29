@@ -5,7 +5,7 @@
  * Every surface that names a model shows its user-facing name (the one
  * mapping, assets/model-names.json): no story of the task page, and none of
  * the components that name a model, renders a raw `claude-*` / `gpt-*` id as
- * text. A raw id may appear only in a tooltip (an attribute), in the RAW LLM
+ * text. A raw id may appear only in a tooltip (an attribute), in the LLM
  * view's raw tabs and on the model dialog's id line; the TUI view is the
  * agent's own screen and is not ours to rename.
  */
@@ -17,8 +17,6 @@ import type { Component, JSX } from 'solid-js';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import * as conversationTurnStories from '../../components/task-details/ConversationTurnCard.stories';
-import * as llmRequestDetailStories from '../../components/task-details/LlmRequestDetailModal.stories';
-import * as llmRequestCardStories from '../../components/task-details/cards/LlmRequestCard.stories';
 import * as taskDetailsStories from '../pages/TaskDetails.stories';
 
 afterEach(cleanup);
@@ -38,7 +36,7 @@ beforeAll(() => {
   }
 });
 
-/** Where a raw id is allowed: the agent's terminal, the dialog's id line, the RAW LLM raw tabs. */
+/** Where a raw id is allowed: the agent's terminal, the dialog's id line, the LLM raw tabs. */
 const EXEMPT = [
   '.xterm',
   '[data-testid="model-switch-model-id"]',
@@ -91,14 +89,14 @@ describe('no story renders a raw model id outside a tooltip', () => {
   );
 
   for (const [name, story] of pageStories) {
-    it(`TaskDetails/${name}: the feed, the status row and RAW LLM name models`, async () => {
+    it(`TaskDetails/${name}: the feed, the status row and LLM name models`, async () => {
       renderPageStory(story);
       fireEvent.click(await screen.findByTestId('center-view-tab-activity', {}, TIMEOUT));
       await waitFor(
         () =>
-          expect(document.querySelectorAll('[data-testid="activity-card"]').length).toBeGreaterThan(
-            0,
-          ),
+          expect(
+            document.querySelectorAll('[data-activity-feed] [data-feed-row]').length,
+          ).toBeGreaterThan(0),
         TIMEOUT,
       );
       expect(rawIdsShown()).toEqual([]);
@@ -112,8 +110,6 @@ describe('no story renders a raw model id outside a tooltip', () => {
   }
 
   const componentStories: [string, Record<string, unknown>][] = [
-    ['LlmRequestCard', llmRequestCardStories],
-    ['LlmRequestDetailModal', llmRequestDetailStories],
     ['ConversationTurnCard', conversationTurnStories],
   ];
   for (const [title, module] of componentStories) {

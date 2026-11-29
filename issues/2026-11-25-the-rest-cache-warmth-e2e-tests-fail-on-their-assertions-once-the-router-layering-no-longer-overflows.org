@@ -1,0 +1,32 @@
+#+TITLE: The rest_cache_warmth e2e tests fail on their assertions once the router layering no longer overflows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor branch router-stack-fix (origin/agents c149dac3ab plus the router layering fix), debug build, Linux x86_64 (home-pc), default test-thread stack, RUST_MIN_STACK unset
+  :area: tests/e2e-tests/acp-client-runs-scenario/tests/rest_cache_warmth.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package acp-client-runs-scenario --test rest_cache_warmth=:
+  both tests fail, neither overflows.
+
+  - =e2e_rest_cache_warmth_activity_only_fallback= (18 s):
+    "the detail carries cacheWarmth" (the session detail printed has no
+    =cacheWarmth=).
+  - =e2e_rest_cache_warmth_follows_captured_turns= (48 s):
+    "no frame after the deadline: deadline has elapsed".
+
+  Before the router layering fix these two aborted with "has overflowed its
+  stack" (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org),
+  so the assertions never ran. The hand-off author (acq-approval) reported the
+  same two failures with the old layering and RUST_MIN_STACK=16777216, so they
+  predate the layering change.
+
+* Not known
+
+  Whether the server stopped computing cacheWarmth, whether the capture
+  proxy's frames stopped arriving, or whether the test's expectations are
+  stale. Not investigated here.

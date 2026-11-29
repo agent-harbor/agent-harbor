@@ -471,6 +471,15 @@ impl DisplaySession {
 
         debug!("No display server found, launching nested Wayland compositor");
 
+        // A host without a display needs a compositor, and the agent-harbor
+        // package only recommends sway (specs/Packaging.md § System
+        // Dependencies): say so by name before trying to launch one
+        // (BPP-M2p; `ah health`'s automation-host check reads the same
+        // function).
+        if let Some(problem) = ah_core::automation_host::display_problem() {
+            anyhow::bail!("{problem}");
+        }
+
         // Ensure XDG_RUNTIME_DIR exists (required for Wayland socket creation)
         let runtime_dir = Self::ensure_xdg_runtime_dir()?;
 

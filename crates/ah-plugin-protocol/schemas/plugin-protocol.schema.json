@@ -91,6 +91,22 @@
       "then": { "properties": { "params": { "$ref": "#/$defs/PluginOptionsParams" } } }
     },
     {
+      "if": { "properties": { "method": { "const": "sessions/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SessionsQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "sessions/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SessionsResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "intent/run" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/IntentRunParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "intent/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/IntentResultParams" } } }
+    },
+    {
       "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
     },
@@ -209,7 +225,7 @@
     },
     "ContributionOpenParams": {
       "type": "object",
-      "description": "Core -> Host: open a contribution into a host-allocated box.",
+      "description": "Core -> Host: open a contribution into a host-allocated box. Protocol 1.4: a session viewer that shows a status row widget (a session-viewer.status-bar slot) opens it with its viewer id, the viewed session's id (session) and the view (view), when it starts showing the widget and again whenever either changes; the host delivers it to the plugin's tenant-tier worker as a contribution event of type open.",
       "required": ["contributionId", "surface", "box"],
       "properties": {
         "contributionId": { "type": "string" },
@@ -218,7 +234,9 @@
         "box": { "$ref": "#/$defs/Size" },
         "scope": { "type": "string" },
         "timeRange": { "type": "string" },
-        "theme": { "type": "string" }
+        "theme": { "type": "string" },
+        "session": { "type": "string" },
+        "view": { "type": "string", "enum": ["native-live", "post-record", "activity"] }
       },
       "additionalProperties": true
     },
@@ -259,10 +277,11 @@
     },
     "ContributionCloseParams": {
       "type": "object",
-      "description": "Core -> Host: the contribution box was removed.",
+      "description": "Core -> Host: the contribution box was removed. Protocol 1.4: with viewer, that session viewer stopped showing the status row widget; the plugin no longer addresses content to it.",
       "required": ["contributionId"],
       "properties": {
-        "contributionId": { "type": "string" }
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" }
       },
       "additionalProperties": true
     },
@@ -479,13 +498,48 @@
     },
     "SlotAction": {
       "type": "object",
-      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`.",
+      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`. From protocol 1.5, intent sends the agent-harbor:// intent `url` (at most 2048 bytes) with the plugin's Extension as its origin (specs/Intents.md).",
       "required": ["kind"],
       "properties": {
-        "kind": { "type": "string", "enum": ["panel", "command", "link"] },
+        "kind": { "type": "string", "enum": ["panel", "command", "link", "intent"] },
         "panel": { "type": "string" },
         "command": { "type": "string" },
-        "href": { "type": "string" }
+        "href": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 }
+      },
+      "additionalProperties": true
+    },
+    "IntentRunParams": {
+      "type": "object",
+      "description": "Protocol 1.5, Host -> Core: a plugin's ctx.intents.run(url) asks the intents layer (specs/Intents.md) to run the agent-harbor:// intent url, with the plugin's Extension as its origin. The envelope's routing tag names the tenant; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the intent/result reply. viewer, when present, names the session viewer the plugin acts for (one it was told of in contribution/open), so a grant scoped to the viewed session can be checked. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "viewer": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "IntentRunError": {
+      "type": "object",
+      "description": "Protocol 1.5: why an intent/run was refused or failed. code is not-granted, invalid, unavailable or refused; a later minor may add codes, which a reader treats as refused, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "IntentResultParams": {
+      "type": "object",
+      "description": "Protocol 1.5, Core -> Host: the answer to one intent/run, echoing its requestId and plugin. ok is true when the intent ran; otherwise error says why.",
+      "required": ["requestId", "plugin", "ok"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/IntentRunError" }
       },
       "additionalProperties": true
     },
@@ -528,15 +582,71 @@
       },
       "additionalProperties": true
     },
+    "SessionsQueryParams": {
+      "type": "object",
+      "description": "Protocol 1.3, Host -> Core: a plugin granted the sessions.read capability (its manifest's capabilities.sessions contains \"read\") asks for the sessions of the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the sessions/result reply. status, when present, keeps only the sessions in that status (a session status word). Read-only: no write method exists and no session content is returned. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "PluginSession": {
+      "type": "object",
+      "description": "Protocol 1.3: one session as sessions.read shows it: its full id, the operator's one-line description, its status word, whether it awaits input, when its record last changed (RFC 3339) and the host its workspace runs on. Never its prompt, events, logs or other content.",
+      "required": ["id", "status", "awaitingInput", "updatedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string" },
+        "awaitingInput": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "host": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsQueryError": {
+      "type": "object",
+      "description": "Protocol 1.3: why a sessions/query was refused or failed. code is not-granted, shared-tier, invalid, unavailable or failed; a later minor may add codes, which a reader treats as failed, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsResultParams": {
+      "type": "object",
+      "description": "Protocol 1.3, Core -> Host: the answer to one sessions/query, echoing its requestId and plugin. Exactly one of sessions (the tenant's matching sessions, most recently updated first, at most 1000, truncated set when more matched) and error is set.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "sessions": { "type": "array", "items": { "$ref": "#/$defs/PluginSession" } },
+        "truncated": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/SessionsQueryError" }
+      },
+      "additionalProperties": true
+    },
     "ServiceInvokeParams": {
       "type": "object",
-      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
+      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. Since 1.6 it also travels Host -> Core, tagged with the consumer tenant, when the provider is a core provider. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
       "required": ["requestId", "interface", "method", "args"],
       "properties": {
         "requestId": { "type": "string" },
         "interface": { "type": "string" },
         "method": { "type": "string" },
-        "args": {}
+        "args": {},
+        "plugin": {
+          "type": "string",
+          "description": "Protocol 1.6: the calling consumer plugin, set when the host sends the call to the core (the provider is a core provider)."
+        },
+        "provider": {
+          "type": "string",
+          "description": "Protocol 1.6: the provider called, set when the host sends the call to the core (a core provider id such as core:github)."
+        }
       },
       "additionalProperties": true
     },
@@ -547,7 +657,15 @@
       "properties": {
         "requestId": { "type": "string" },
         "value": {},
-        "error": { "type": "string" }
+        "error": { "type": "string" },
+        "plugin": {
+          "type": "string",
+          "description": "Protocol 1.6: the calling plugin, echoed by the core."
+        },
+        "code": {
+          "type": "string",
+          "description": "Protocol 1.6: why the call failed, beside error (not-granted, shared-tier, no-provider, invalid, unsupported, not-found, rate-limited, unauthorized, unavailable, failed). Not enumerated: a later minor may add codes, which a reader treats as failed."
+        }
       },
       "additionalProperties": true
     }

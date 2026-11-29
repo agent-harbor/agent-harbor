@@ -1,0 +1,50 @@
+#+TITLE: The cache-warmth tracker reads a session's whole history on its first live event
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: ah-rest-server tests/watch_stream.rs a_card_follows_its_session_without_loading_history (hub-perf-fanout, HHP-M4 F8, on arch). Its control session, which has no card or other reader open, counts one history load (handlers::sessions::history_loads) after its first uploaded event. A backtrace at the load, 2026-11-27, gave cache_warmth::Worker::spawn_known_hydration -> StoreHistory::history -> load_session_history -> load_session_events_from.
+  :area: crates/ah-rest-server/src/cache_warmth.rs (CacheWarmthTracker::live_event, Worker::spawn_known_hydration)
+  :END:
+
+* Observed
+
+  The first live event the cache-warmth tracker sees for a session it has
+  not hydrated (=CacheWarmthTracker::live_event=, =tracked.hydrated= false)
+  starts a hydration. The hydration reads the session's whole history
+  (=load_session_events_with_ahr=: SQL plus the recording's decode) to
+  rebuild the warmth estimate's inputs: the captured =LlmRequest= events,
+  the last agent activity, and the configured agent and model. Later
+  events are applied live.
+
+  This was first recorded as "an agent question makes the hub read the
+  session's history". The question was only the control session's first
+  event: a usage record or any other live event first in a session costs
+  the same load.
+
+* Why it matters
+
+  The cost is one full-history read per session per process lifetime. That
+  is small for a new session. After a restart, though, every active
+  session's first event pays it, and so does any session a list queues for
+  hydration, on the hub whose histories HHP measures in GB (macbook-2012).
+  HHP's goal is that no hot path reads a session's whole history.
+
+* The test that counts it
+
+  =a_card_follows_its_session_without_loading_history= measures it on a
+  control session (=question_loads=, logged as "a question alone loads N";
+  the question is the session's first event) and asserts that a card adds
+  no load beyond it. Today N = 1. When this is fixed, N becomes 0, and the
+  test then asserts that a card loads nothing at all.
+
+* Proposed fix
+
+  Hydrate from what the hub already keeps:
+  - the recording-summary fold gives the last activity and the agent and
+    model;
+  - only the =LlmRequest= events are needed besides, which HHP-M6's indexed
+    read by kind gives without decoding the rest.
+
+  hub-perf-fanout proposed folding this into HHP-M6 (hub-perf-lead decides).

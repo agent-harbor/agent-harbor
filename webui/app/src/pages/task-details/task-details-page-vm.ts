@@ -35,6 +35,7 @@ import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusChipsVM } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 import { ContextBreakdownVM } from '@agent-harbor/webui-shared/viewmodel/context-breakdown-vm';
 import {
   ACCOUNT_REFRESH_INTERVAL_MS,
@@ -48,9 +49,10 @@ import {
 import { ApiClientError, isLinkSpansEvent } from '@agent-harbor/rest-client';
 import type {
   BranchMaintenanceStatusResponse,
+  ExecutionContractRecord,
   StartingPointImageGcStatusResponse,
 } from '@agent-harbor/rest-client';
-import type { ModifiedFile } from '../../components/task-details/file-types';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 import { createFileLinkOpener, type OpenedReadonlyFile } from '../../lib/file-link-opener';
 import { terminalLinkLookups } from '../../lib/terminal-link-rest';
 import { TerminalLinkResolver } from '../../lib/terminal-smart-links';
@@ -65,14 +67,13 @@ import {
   type SidebarStateStore,
   type SidebarStateStorage,
 } from '../../lib/sidebar-state';
-import { type FilePreviewState } from '../../components/task-details/FileDiff';
-import { sharingPolicyFromCapabilities } from '../../components/task-details/ShareControl';
+import { type FilePreviewState } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import { sharingPolicyFromCapabilities } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import {
-  countPreventedHaltEvents,
   deriveTaskHealthChips,
+  readPreventedHaltsPublication,
   type HealthChipNavIntent,
-  type PreventedHaltSourceEvent,
-} from '../../viewmodel/task-health-chips-vm';
+} from '@agent-harbor/webui-shared/viewmodel/task-health-chips-vm';
 import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
@@ -90,26 +91,37 @@ import {
 } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import {
   readScrubSetting,
+  readSidebarSetting,
   saveScrubSetting,
+  saveSidebarSetting,
   type ScrubMode,
 } from '@agent-harbor/webui-shared/lib/ui-settings';
+import {
+  createShownSidebars,
+  createSidebarPreference,
+} from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
 import { useApprovalRequests } from '../../hooks/useApprovalRequests';
 import { useLoginRequests } from '../../hooks/useLoginRequests';
-import type { StatusFilter } from '../../viewmodel/modified-files-vm';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
+import type { StatusFilter } from '@agent-harbor/webui-shared/viewmodel/modified-files-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
 import {
   createLlmTrafficPageVM,
   type TrafficStateStore,
 } from '../../viewmodel/llm-traffic-page-vm';
-import type { DiffSummaryStats } from '../../viewmodel/task-diff-summary-vm';
-import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
-import type { Milestone } from '../../viewmodel/milestone-vm';
-import type { SessionTimeline as ScrubberTimeline } from '../../viewmodel/timeline-vm';
+import type { DiffSummaryStats } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
+import { MilestoneProgressVM } from '@agent-harbor/webui-shared/viewmodel/milestone-progress-vm';
+import {
+  progressFraction,
+  progressText,
+  type Milestone,
+} from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import type { SessionTimeline as ScrubberTimeline } from '@agent-harbor/webui-shared/viewmodel/timeline-vm';
 import type {
   FeedbackResponseItem,
   ConversationExportDownloadFormat,
@@ -127,23 +139,28 @@ import type {
   SessionStatus,
   TaskSessionsResponse,
 } from '../../lib/api';
-import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm';
-import { buildSessionGraph } from '../../viewmodel/session-breadcrumbs-vm';
+import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
+import { buildSessionGraph } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
+import { forkName } from '../../viewmodel/fork-title';
 import {
   buildStandaloneSessionDagFromSessionList,
   resolveSelectedLeafSessionId,
-} from '../../viewmodel/task-details-session-resolution-vm';
-import { buildTaskDetailsContextReconstructionHint } from '../../viewmodel/task-details-context-reconstruction-vm';
-import { buildTaskDetailsStartingPointSummary } from '../../viewmodel/task-details-starting-point-summary-vm';
-import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../viewmodel/task-details-starting-point-maintenance-vm';
-import { buildTaskDetailsStartingPointImageGcStatus } from '../../viewmodel/task-details-starting-point-image-gc-vm';
-import { buildStartingPointEvent } from '../../viewmodel/task-details-starting-point-event-vm';
-import { sessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm';
+} from '@agent-harbor/webui-shared/viewmodel/task-details-session-resolution-vm';
+import { buildTaskDetailsContextReconstructionHint } from '@agent-harbor/webui-shared/viewmodel/task-details-context-reconstruction-vm';
+import { buildTaskDetailsStartingPointSummary } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-summary-vm';
+import { buildTaskDetailsStartingPointMaintenanceStatus } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-maintenance-vm';
+import { buildTaskDetailsStartingPointImageGcStatus } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-image-gc-vm';
+import { buildStartingPointEvent } from '@agent-harbor/webui-shared/viewmodel/task-details-starting-point-event-vm';
+import { buildContractionPanel } from '@agent-harbor/webui-shared/viewmodel/task-details-contraction-vm';
+import { sessionUpgradeState } from '@agent-harbor/webui-shared/viewmodel/session-upgrade-state-vm';
 import {
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
 } from '../../viewmodel/task-details-task-scope-vm';
-import { getRepoName, promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import {
+  getRepoName,
+  promptDisplayTitle,
+} from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 
 type SnapshotBackedDiffResponse =
   | SnapshotDiffResponse
@@ -298,7 +315,10 @@ function decodeRouteSegment(segment: string): string {
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { scrollToAnchor } from '../../lib/scroll-to-anchor';
 import { buildActivityStripInput, momentMs } from '../../lib/activity-strip-input';
-import type { ActivityEvent, ActivityLink } from '../../viewmodel/activity-strip-vm';
+import type {
+  ActivityEvent,
+  ActivityLink,
+} from '@agent-harbor/webui-shared/viewmodel/activity-strip-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import type { TaskDetailsServices } from './services';
@@ -323,12 +343,13 @@ export interface TaskDetailsViewerState {
  */
 export function createTaskDetailsViewerState(
   services: Pick<TaskDetailsServices, 'preferences'>,
-  taskListVisible = true,
+  taskListVisible?: boolean,
   storage?: SidebarStateStorage | undefined,
 ): TaskDetailsViewerState {
   return {
     centerViewChoice: createSignal<CenterView | null>(services.preferences.readCenterView()),
-    taskListVisible: createSignal(taskListVisible),
+    // As the user keeps it on every page (TOP-66, `ui.sidebar.left`).
+    taskListVisible: createSidebarPreference('left', taskListVisible),
     sidebars: createSidebarStateStore(storage),
   };
 }
@@ -428,8 +449,8 @@ export function createTaskDetailsPageVM(
    * for the money spend").
    */
   const [composerModels, setComposerModels] = createSignal<ModelEntry[]>([]);
-  const [isTaskListVisible, setTaskListVisible] =
-    options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
+  const [wantTaskList, setWantTaskList] =
+    options.viewer?.taskListVisible ?? createSidebarPreference('left', options.taskListVisible);
   // The files sidebar is per session and lives in the store the viewer owns, above
   // the page (PLB-AREQ8): a remount or a task switch keeps it. The page option is
   // only the answer for a session the store has never seen.
@@ -438,16 +459,37 @@ export function createTaskDetailsPageVM(
   // Before the page knows its session (the id resolves after mount) a toggle is
   // still the viewer's: it is kept here and carried over once there is a key.
   const [unkeyedFilesVisible, setUnkeyedFilesVisible] = createSignal<boolean | undefined>();
-  const isFilesVisible = (): boolean => {
+  const filesStart = options.filesVisible;
+  const wantFiles = (): boolean => {
     const stored = sidebars.entries()[sidebarSessionKey()];
-    return stored ? stored.filesVisible : (unkeyedFilesVisible() ?? options.filesVisible ?? true);
+    // A session the store has never seen: the user's choice on every page
+    // (TOP-66, `ui.sidebar.right`).
+    return stored
+      ? stored.filesVisible
+      : (unkeyedFilesVisible() ?? filesStart ?? readSidebarSetting('right'));
   };
-  const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
+  const setWantFiles = (value: boolean): void => {
     const key = sidebarSessionKey();
-    const value = typeof next === 'function' ? next(isFilesVisible()) : next;
     if (key) sidebars.update(key, { filesVisible: value });
     else setUnkeyedFilesVisible(value);
+    saveSidebarSetting('right', value);
   };
+  // What shows: the user's choices, unless the width hid a sidebar. A window
+  // too narrow for both sidebars opens the page alone (read once: on every
+  // call it would follow the window's width behind the shell's back), and the
+  // shell's width hides change nothing the user chose; widening shows the
+  // sidebars again (shell-layout.ts, WUI-SH-12).
+  const shownSidebars = createShownSidebars(
+    [wantTaskList, setWantTaskList],
+    [wantFiles, setWantFiles],
+    options.taskListVisible === undefined &&
+      options.filesVisible === undefined &&
+      sidebarsStartHidden(),
+  );
+  const isTaskListVisible = shownSidebars.left.shown;
+  const setTaskListVisible = shownSidebars.left.set;
+  const isFilesVisible = shownSidebars.right.shown;
+  const setFilesVisible = shownSidebars.right.set;
   // The sidebar widened to the full width (the shell's resizable mode, as on the
   // home page): the Files view's diff then reflows to the page's width.
   const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(
@@ -461,9 +503,14 @@ export function createTaskDetailsPageVM(
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
   const [streamTerminalSessionId, setStreamTerminalSessionId] = createSignal<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
+  // The pending fork (TDP-AREQ7): ONE at a time. Choosing another point moves
+  // it; sending forks from it; cancelling (the feed's marker, the composer's
+  // label or Esc in the composer) drops it. `cardId` is the feed card the fork
+  // follows: the feed shows its marker after that card and dims what follows.
   const [pendingBranchPoint, setPendingBranchPoint] = createSignal<{
     position: number;
     momentId: string;
+    cardId?: string;
   } | null>(null);
   const [timelineSeek, setTimelineSeek] = createSignal<{
     momentId: string;
@@ -796,7 +843,7 @@ export function createTaskDetailsPageVM(
   const switchCenterView = (next: CenterView) => {
     setCenterViewChoice(next);
     services.preferences.writeCenterView(next);
-    // LTV-AREQ7: RAW LLM is kept in the URL (`?view=raw-llm&x=…&llmq=…`).
+    // LTV-AREQ7: LLM is kept in the URL (`?view=raw-llm&x=…&llmq=…`).
     const inUrl = services.router.searchParams()['view'];
     if ((next === 'raw-llm') !== (inUrl === 'raw-llm')) {
       services.router.setSearchParams(
@@ -805,7 +852,7 @@ export function createTaskDetailsPageVM(
       );
     }
   };
-  // A link to RAW LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
+  // A link to LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
   if (services.router.searchParams()['view'] === 'raw-llm') setCenterViewChoice('raw-llm');
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
@@ -1033,19 +1080,19 @@ export function createTaskDetailsPageVM(
     beginSwitch: () => void accountPopupVm?.beginSwitch(),
   };
 
-  // The LLM traffic: the view switch's availability check and the RAW LLM view
+  // The LLM traffic: the view switch's availability check and the LLM view
   // (TDP-AREQ24) go through the page's services like every other read, so the
   // fake services answer them and nothing reaches the network (WTA-AREQ5).
   const llmTraffic = services.llmTraffic ?? createApiLlmTrafficServices(services.api);
   const loadLlmTrafficAvailability = (sessionId: string) =>
     llmTraffic.getLlmTrafficAvailability(sessionId);
-  // Read the first time RAW LLM is shown, then kept for the focused session
+  // Read the first time LLM is shown, then kept for the focused session
   // while the viewer switches views; its filters and selection live in memory.
   const [rawLlmOpened, setRawLlmOpened] = createSignal(false);
   createEffect(() => {
     if (centerView() === 'raw-llm') setRawLlmOpened(true);
   });
-  // The RAW LLM view's query and exchange live in the page URL (LTV-AREQ7):
+  // The LLM view's query and exchange live in the page URL (LTV-AREQ7):
   // `?x=<exchange>&llmq=<query>` (`q` is the history sidebar's).
   const urlParam = (key: string): string => {
     const value = services.router.searchParams()[key];
@@ -1123,6 +1170,8 @@ export function createTaskDetailsPageVM(
   const branchOptions = createMemo<AgentHarborFsBranchInfo[]>(
     () => branchData.latest?.branches ?? [],
   );
+  /** The focused session's fork name, when it is a fork: part of its displayed title. */
+  const forkTitleName = createMemo(() => forkName(task(), branchOptions()));
 
   const [sessionTimelineData, { refetch: refetchSessionTimeline }] = createResource(
     focusedSessionId,
@@ -1206,16 +1255,16 @@ export function createTaskDetailsPageVM(
   const milestoneProgress = createMemo(() => new MilestoneProgressVM(milestoneData.latest ?? null));
 
   /**
-   * The breadcrumb's progress button ("2/5", the April design): the primary
-   * milestone file's completed and total milestones; null without a plan.
+   * The top bar's pie (TOP-12): the primary milestone file's share done (its
+   * deliverables, else its milestones) and both ratios for the tooltip
+   * ("9 of 19 deliverables · 0 of 3 milestones"); null without a plan.
    */
   const breadcrumbProgress = createMemo(() => {
-    const file = milestoneProgress().files[0];
-    if (!file || file.summary.totalMilestones <= 0) return null;
+    const progress = milestoneProgress().planProgress;
+    if (!progress || progress.milestones.total <= 0) return null;
     return {
-      completed: file.summary.completedMilestones,
-      total: file.summary.totalMilestones,
-      percent: file.summary.progressPercent,
+      fraction: progressFraction(progress),
+      text: progressText(progress),
       current: milestoneProgress().currentMilestoneLabel,
     };
   });
@@ -1302,20 +1351,20 @@ export function createTaskDetailsPageVM(
     return createKeyframeClient(fetchKeyframes);
   });
   /**
-   * RAW LLM's GUI and TUI buttons (LTV-AREQ7): the centre view switches and
+   * LLM's GUI and TUI buttons (LTV-AREQ7): the centre view switches and
    * seeks to the exchange's moment, without navigating.
    */
   const showMomentIn = (view: 'activity' | 'terminal', ms: number) => {
     switchCenterView(view);
     commitSeek(ms);
   };
-  /** The feed's LLM-request card: RAW LLM at that exchange (by id when the card has it). */
+  /** The feed's LLM-request card: LLM at that exchange (by id when the card has it). */
   const openInRawLlm = (ms: number, exchangeId?: string) => {
     switchCenterView('raw-llm');
     if (exchangeId) rawLlm.select(exchangeId);
     else rawLlm.selectAt(ms);
   };
-  // RAW LLM: a seek selects the exchange of that moment (LTV-AREQ7).
+  // LLM: a seek selects the exchange of that moment (LTV-AREQ7).
   createEffect(
     on([viewMoment, centerView] as const, ([moment, view]) => {
       if (moment !== undefined && view === 'raw-llm') rawLlm.selectAt(moment);
@@ -1443,7 +1492,8 @@ export function createTaskDetailsPageVM(
   /** The session's branch, which the status bar shows (selectable, to copy). */
   const branchName = createMemo(() => task()?.vcs?.branch ?? null);
   // The pie popup's copy-branch button (the operator, 2026-11-19), over the
-  // injected clipboard; its outcome shows for a moment.
+  // injected clipboard; "Copied" shows for a moment, a failure stays until
+  // the next try (a refusal must not vanish before it is read).
   const [branchCopy, setBranchCopy] = createSignal<'idle' | 'copied' | 'failed'>('idle');
   let branchCopyTimer: ReturnType<typeof setTimeout> | undefined;
   const copyBranchName = async () => {
@@ -1458,7 +1508,7 @@ export function createTaskDetailsPageVM(
     }
     setBranchCopy(outcome);
     if (branchCopyTimer) clearTimeout(branchCopyTimer);
-    branchCopyTimer = setTimeout(() => setBranchCopy('idle'), 1500);
+    if (outcome === 'copied') branchCopyTimer = setTimeout(() => setBranchCopy('idle'), 1500);
   };
   onCleanup(() => {
     if (branchCopyTimer) clearTimeout(branchCopyTimer);
@@ -1543,6 +1593,38 @@ export function createTaskDetailsPageVM(
     undefined,
     // A refresh of the session record that changes nothing keeps the same
     // event, so the card (and whether its details are open) stays.
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+
+  // The focused session's contraction record (specs/WebUI-Task-Details-Page.md,
+  // "The contraction record"): read once per focused session from its admitted
+  // contract (`GET /api/v1/sessions/{id}/execution-contract`,
+  // `contract.contraction`), never polled. A session without a contract (404),
+  // or a refused read, shows no panel; a session that does not start from a
+  // named starting point has no `contraction` and shows none either.
+  const contractionReadKey = createMemo(() => (clientMounted() ? focusedSessionId() : undefined));
+  // A signal, not a resource: the timeline must not wait (suspend) on it.
+  const [executionContractData, setExecutionContractData] =
+    createSignal<ExecutionContractRecord | null>(null);
+  createEffect(
+    on(contractionReadKey, sessionId => {
+      setExecutionContractData(null);
+      if (!sessionId) return;
+      let current = true;
+      onCleanup(() => (current = false));
+      // `Promise.resolve().then` so a client without the read (a partial
+      // fake) is a refused read, not a thrown effect.
+      Promise.resolve()
+        .then(() => services.api.getSessionExecutionContract(sessionId))
+        .then(
+          value => current && setExecutionContractData(value),
+          () => undefined,
+        );
+    }),
+  );
+  const contractionPanel = createMemo(
+    () => buildContractionPanel(executionContractData()),
+    undefined,
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
 
@@ -1827,8 +1909,8 @@ export function createTaskDetailsPageVM(
   //
   // - changes-recorded + disk footprint come from the fs-snapshots endpoint
   //   (a live footprint override, set after a reclaim, takes precedence);
-  // - halts-prevented is derived from the session event stream, mirroring the
-  //   analytics metric (`crates/ah-analytics/src/prevented_halts.rs`).
+  // - halts-prevented is the number the session's host published
+  //   (`preventedHaltsCount` below) — this page counts nothing.
   const recordedChanges = createMemo<SessionFsSnapshot[]>(
     () => sessionFsSnapshotsData.latest?.snapshots ?? [],
   );
@@ -1837,9 +1919,45 @@ export function createTaskDetailsPageVM(
     () => footprintOverride() ?? sessionFsSnapshotsData.latest?.footprint ?? null,
   );
 
-  const preventedHaltsCount = createMemo(() =>
-    countPreventedHaltEvents(initialActivityEvents() as unknown as PreventedHaltSourceEvent[]),
+  // The prevented-halts count the session's host published
+  // (`specs/Prevented-Halts-Metric.md` PHM-AREQ1). It is computed once, by
+  // `ah_analytics::SessionPreventedHalts` in the Agent Harbor daemon (or in the
+  // process hosting the session), and arrives on the session event stream as a
+  // `prevented_halts` publication; this page holds the last one it was given.
+  //
+  // `undefined` means "not yet told" and is shown as 0 by the chip. The
+  // publication is a level, not an increment, so a reconnect or a second
+  // publication of the same number is harmless, and the daemon publishes the
+  // count folded over the session's stored history before the live tail — so a
+  // session that already has episodes is never shown as 0 after the stream
+  // opens.
+  const [publishedPreventedHalts, setPublishedPreventedHalts] = createSignal<number | undefined>(
+    undefined,
   );
+  // A new focused session has its own count; drop the previous one so the chip
+  // never shows another session's number.
+  createEffect(() => {
+    focusedSessionId();
+    setPublishedPreventedHalts(undefined);
+  });
+  createEffect(() => {
+    if (isServer) return;
+    const sessionId = liveFocusedSessionId();
+    if (!sessionId) return;
+    // The same multiplexed subscription the activity timeline holds, so this
+    // adds no connection; replayed recent events catch a publication that
+    // arrived before this subscriber joined.
+    const unsubscribe = services.events(
+      sessionId,
+      event => {
+        const published = readPreventedHaltsPublication(event);
+        if (published !== undefined) setPublishedPreventedHalts(published);
+      },
+      { replayRecentEvents: true },
+    );
+    onCleanup(unsubscribe);
+  });
+  const preventedHaltsCount = createMemo(() => publishedPreventedHalts() ?? 0);
 
   const healthChips = createMemo(() => {
     const sessionId = focusedSessionId();
@@ -1963,9 +2081,18 @@ export function createTaskDetailsPageVM(
   const handleTimelineBranch = (position: number, momentId?: string) => {
     const sessionMomentId = toSessionMomentId(momentId);
     if (!sessionMomentId) return;
-    setPendingBranchPoint({ position, momentId: sessionMomentId });
+    setPendingBranchPoint({
+      position,
+      momentId: sessionMomentId,
+      ...(momentId ? { cardId: momentId } : {}),
+    });
     setSelectedBranchId(null);
   };
+
+  /** Drops the pending fork: the feed and the composer return to normal. */
+  const cancelPendingBranch = () => setPendingBranchPoint(null);
+  /** The feed card the pending fork follows (its marker and dimming), if any. */
+  const pendingForkCardId = () => pendingBranchPoint()?.cardId ?? null;
 
   const handleScrubberMomentClick = async (momentId: string) => {
     const sessionId = focusedSessionId();
@@ -1997,6 +2124,7 @@ export function createTaskDetailsPageVM(
       1,
       (timeline?.moments?.findIndex(moment => moment.id === momentId) ?? 0) + 1,
     );
+    // A recorded moment has no feed card to mark: the composer shows the fork.
     setPendingBranchPoint({ position, momentId });
     setSelectedBranchId(null);
   };
@@ -2146,7 +2274,7 @@ export function createTaskDetailsPageVM(
     }
   };
 
-  // SSE-driven modified-file state. The ActivityTimeline component owns the
+  // SSE-driven modified-file state. The ActivityFeed component owns the
   // activity subscription, so the route must not mount a second timeline VM.
   const modifiedFilesResult = useModifiedFiles(liveFocusedSessionId, {
     autoSubscribe: true,
@@ -2221,6 +2349,33 @@ export function createTaskDetailsPageVM(
   });
 
   const sessionGraph = createMemo(() => buildSessionGraph(sessionInfos()));
+
+  /**
+   * The composers' autocomplete (WAC-AREQ2): a running session's, completing
+   * against the focused session's own workspace (its agent's commands, no
+   * shell palette); the Manager popup's against the Manager's session.
+   */
+  const sessionAutocomplete = (sessionId: () => string | undefined) =>
+    services.autocomplete
+      ? new AutocompleteVM({
+          service: services.autocomplete,
+          context: () => {
+            const id = sessionId();
+            const repoUrl = task()?.vcs?.repo_url;
+            return {
+              mode: 'session' as const,
+              ...(id ? { sessionId: id } : {}),
+              ...(repoUrl ? { repositoryUrl: repoUrl } : {}),
+            };
+          },
+        })
+      : undefined;
+  const composerAutocomplete = sessionAutocomplete(() => focusedSessionId() ?? undefined);
+  const managerAutocomplete = sessionAutocomplete(() => managerFollowup.managerAgent()?.id);
+  onCleanup(() => {
+    composerAutocomplete?.dispose();
+    managerAutocomplete?.dispose();
+  });
   const focusedTaskSession = createMemo(() => {
     const focused = focusedSessionId();
     if (!focused) return undefined;
@@ -2370,8 +2525,10 @@ export function createTaskDetailsPageVM(
     return sessionFilesData.loading || diffData.loading;
   });
 
+  // Whether any file changed at all: an empty list is then the filters' doing.
+  const anyChangedFiles = () => hasLiveFiles() || (diffModifiedFiles()?.length ?? 0) > 0;
   const modifiedFilesEmptyState = createMemo(() =>
-    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading()),
+    fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading(), anyChangedFiles()),
   );
 
   const handleFileClick = (filePath: string) => {
@@ -2511,6 +2668,8 @@ export function createTaskDetailsPageVM(
   });
 
   return {
+    composerAutocomplete,
+    managerAutocomplete,
     answerQuestion,
     /** The left sidebar, the same as the home page's. */
     sidebar,
@@ -2521,6 +2680,7 @@ export function createTaskDetailsPageVM(
     events: services.events,
     activeChatSession,
     branchOptions,
+    forkTitleName,
     capabilities,
     centerView,
     clientMounted,
@@ -2529,6 +2689,8 @@ export function createTaskDetailsPageVM(
     contextReconstructionHint,
     /** The starting point as the activity timeline's first event; null when none. */
     startingPointEvent,
+    /** The focused session's contraction record, after the starting point; null when none. */
+    contractionPanel,
     displayedDiffSummary,
     domainApprovals,
     exportError,
@@ -2569,12 +2731,18 @@ export function createTaskDetailsPageVM(
     active,
     handleSubmitPrompt,
     handleTimelineBranch,
+    cancelPendingBranch,
+    pendingForkCardId,
     healthChips,
     historyStepUp,
     initialActivityEvents,
     initialActivityEventsOwnerSessionId,
     isFilesVisible,
     isTaskListVisible,
+    /** The shell hid a sidebar for the width; the user's choice stays. */
+    hideSidebar: shownSidebars.onSidebarHide,
+    /** The window is wide enough again: what the width hid shows again. */
+    sidebarsFit: shownSidebars.onSidebarsFit,
     approvalRequests,
     loginRequests,
     managerFollowup,
@@ -2652,7 +2820,7 @@ export function createTaskDetailsPageVM(
     setTerminalViewerSize,
     setPageRoot,
     loadLlmTrafficAvailability,
-    /** The RAW LLM view's model (the session's LLM traffic). */
+    /** The LLM view's model (the session's LLM traffic). */
     rawLlm,
     showMomentIn,
     openInRawLlm,

@@ -43,32 +43,45 @@ function dashboardShot(title: string, rows: number, alert: boolean): string {
   );
 }
 
-/** The agent's own form: a mockup, a table and a choice, answering by postMessage. */
+/**
+ * The agent's own form: a mockup, a table and a choice, answering by
+ * postMessage. Styled by the feedback kit's stylesheet (the one the server
+ * serves at /api/v1/feedback-kit.css; Storybook serves the same file), linked
+ * by absolute URL since a `data:` page has no base to resolve a path against.
+ * It speaks the protocol itself (feedback-client.js finds its feedback id in
+ * the content path, which a `data:` page has not), so it also applies the
+ * theme's tokens and adds the host's face from `init` as the client does: without it the kit's `--ah-font` fell
+ * back to the platform sans (Arial) while the template forms had Manrope.
+ */
 function rotationPolicyForm(feedbackId: string): string {
-  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
-body{font:14px system-ui,sans-serif;margin:0;padding:16px;color:#0f172a;background:#fff}
-h2{font-size:16px;margin:0 0 8px}table{border-collapse:collapse;width:100%;margin:12px 0}
-td,th{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;font-size:13px}th{background:#f1f5f9}
-label{display:block;margin:6px 0}button{margin-top:10px;background:#0891b2;color:#fff;border:0;border-radius:4px;padding:6px 14px;font-size:13px;cursor:pointer}
-.mock{border:1px solid #e2e8f0;border-radius:8px;padding:10px;background:#f8fafc}
-.bar{height:10px;border-radius:5px;background:#e2e8f0;margin:6px 0}.bar i{display:block;height:100%;border-radius:5px;background:#0891b2}
-</style></head><body>
-<h2>Refresh-token rotation policy</h2>
-<div class="mock"><b>Session list (mockup)</b><div>alice@example.com · rotated 2 min ago</div><div class="bar"><i style="width:70%"></i></div><div>bob@example.com · rotated 40 min ago</div><div class="bar"><i style="width:20%"></i></div></div>
+  const origin = typeof location === 'undefined' ? '' : location.origin;
+  const html = `<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="${origin}/api/v1/feedback-kit.css">
+<style>.bar{height:8px;border-radius:4px;background:var(--ah-border-subtle);margin:6px 0 10px}.bar i{display:block;height:100%;border-radius:4px;background:var(--ah-brand)}</style>
+</head><body>
+<form id="f" class="ah-stack">
+<p>Reuse detection revokes the whole token family; the grace window decides how a racing tab is treated.</p>
+<div class="ah-card"><b>Session list (mockup)</b><div>alice@example.com · rotated 2 min ago</div><div class="bar"><i style="width:70%"></i></div><div>bob@example.com · rotated 40 min ago</div><div class="bar"><i style="width:20%"></i></div></div>
 <table><tr><th>Policy</th><th>Grace window</th><th>Reuse detection</th><th>Cost</th></tr>
 <tr><td>Strict</td><td>0 s</td><td>Revoke the family</td><td>More sign-ins</td></tr>
 <tr><td>Lenient</td><td>30 s</td><td>Revoke the family</td><td>Races tolerated</td></tr>
 <tr><td>Legacy</td><td>none</td><td>None</td><td>Stolen tokens live on</td></tr></table>
-<form id="f"><label><input type="radio" name="p" value="strict"> Strict</label>
+<fieldset><legend>Policy</legend><div class="ah-row">
+<label><input type="radio" name="p" value="strict"> Strict</label>
 <label><input type="radio" name="p" value="lenient" checked> Lenient (30 s)</label>
-<label><input type="radio" name="p" value="legacy"> Legacy</label>
-<label>Comment <input name="c" style="width:60%"></label>
-<button type="submit">Send the policy</button></form>
+<label><input type="radio" name="p" value="legacy"> Legacy</label></div></fieldset>
+<label>Comment (optional) <input name="c"></label>
+<div class="ah-actions"><button type="submit" data-ah-submit>Send the policy</button></div></form>
 <script>
 var id=${JSON.stringify(feedbackId)};
 function send(type,payload){parent.postMessage({protocol:'ah.feedback.v1',version:'1.0.0',type:type,feedbackId:id,payload:payload},'*');}
+function resize(){var b=document.body;send('ah.feedback.resize',{height:Math.ceil(b.getBoundingClientRect().bottom+parseFloat(getComputedStyle(b).marginBottom||'0'))});}
+window.addEventListener('message',function(e){var m=e.data;if(!m||m.type!=='ah.feedback.init'||!m.payload)return;var p=m.payload;if(p.theme){document.documentElement.setAttribute('data-theme',p.theme);document.documentElement.setAttribute('data-ah-hosted','');}
+if(p.tokens){for(var k in p.tokens){if(/^--ah-[a-z0-9-]+$/.test(k))document.documentElement.style.setProperty(k,String(p.tokens[k]));}}
+if(p.font&&p.font.family&&p.font.data&&typeof FontFace==='function'&&document.fonts){try{document.fonts.add(new FontFace(p.font.family,p.font.data,{weight:p.font.weight||'normal'}));}catch(err){}}});
 send('ah.feedback.ready');
-send('ah.feedback.resize',{height:document.documentElement.scrollHeight+8});
+window.addEventListener('load',resize);
+if(typeof ResizeObserver==='function')new ResizeObserver(resize).observe(document.body);
 document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();var d=new FormData(e.target);
 send('ah.feedback.submit',{response:{policy:d.get('p'),comment:d.get('c')||''}});});
 </script></body></html>`;

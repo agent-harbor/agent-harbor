@@ -69,6 +69,11 @@ WAV_DIR = Path(os.environ.get("VUC_R3_WAVS", Path.home() / "vuc-work.noindex/r3/
 WAV_DIR_NOTE = ("stt_prompt_bench keeps its WAVs under ~/.cache/agent-harbor/voice-poc/latency/; the VUC first wave "
                 "writes only under ~/vuc-work.noindex/<track>/, so these are in ~/vuc-work.noindex/r3/wavs "
                 "(VUC_R3_WAVS moves them). Same format as the bench's (say -o, LEI16@16000).")
+# The confirm words this corpus was registered and measured with (b56ed27c442, VUC-R3).
+# The spec has since replaced "send it" by "go ahead" (approved 2026-11-24, VUC-S14), and
+# answers.py's default follows it; R3 re-scores with these words so its results stay on
+# record as measured (VUC-R7).
+CONFIRM_WORDS = ("ok", "yes", "correct", "send it")
 ROUNDS = {"confirm": 0, "replace": 1, "spell": 1, "drop_item": 1, "reanchor_item": 1, "scratch": 1,
           "ambiguous": 2, "no_match": 1, "cancel": None}
 
@@ -278,6 +283,8 @@ def manifest_problems(manifest: dict) -> list[str]:
     problems = structure_problems() + cm.text_problems(manifest, items(), SCHEMA)
     if manifest.get("readbacks") != readback_table():
         problems.append("the read-backs are not the manifest's")
+    if manifest.get("confirm_words") != list(CONFIRM_WORDS):
+        problems.append("the confirm words are not the manifest's")
     return problems
 
 
@@ -287,7 +294,7 @@ def freeze(wav_dir: Path = WAV_DIR, path: Path = MANIFEST) -> dict:
         raise SystemExit("not frozen: " + "; ".join(problems))
     manifest = cm.build_manifest(SCHEMA, items(), wav_dir, WAV_DIR_NOTE, {
         "readbacks": readback_table(), "rounds_rule": {k: v for k, v in ROUNDS.items()},
-        "confirm_words": list(A.DEFAULT_CONFIRM_WORDS),
+        "confirm_words": list(CONFIRM_WORDS),
         "threshold": "on the answers read through T1's STT: >= 90 % parsed right and a median of <= 1 round to OK "
                      "(approved 2026-11-22 by Zahary Karadjov)"})
     cm.write_manifest(manifest, path)
