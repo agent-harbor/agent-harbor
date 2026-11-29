@@ -606,10 +606,13 @@ provider that goes through the replay:
   windows of the account that answered last. A named session's `429` is the
   provider's own, unchanged.
 
-A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
-refreshed and the `401` passed on (not the organization refusal, § The
-organization refusal). Only the account-bound headers change on a
-replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
+A `401` to a login the proxy refreshes, other than the organization refusal
+(§ The organization refusal), is not a switch: the login is refreshed, and a
+held login's `401` is passed on (Q21) while a Google login's request is
+replayed once with the new token
+([Remote-LLM-Proxy-Google-Logins.md § Serving without custody](Remote-LLM-Proxy-Google-Logins.md#serving-without-custody)).
+Only the account-bound headers change on a replay; the body is the one the
+agent sent. Only a `401`, `403` or `429` is
 replayed, and only after its whole body (at most 64 KiB) has been read and
 before any byte of it is passed on; a response already streaming to the agent
 is never replayed.
@@ -717,8 +720,9 @@ Not counted, because the proxy caused them or the provider did not send them:
   `403` as on a `401` ([§ The organization refusal](#the-organization-refusal)).
 
 A `401` to a login the proxy refreshes (held, Google, an exchanged Cursor
-token) is counted too, and Q21 is unchanged: the login is refreshed and the
-`401` passed on, except the organization refusal
+token) is counted too: the login is refreshed, and the `401` is passed on
+(Q21) or, for a Google login, the request replayed once with the new token,
+except the organization refusal
 ([§ The organization refusal](#the-organization-refusal)). A refresh that
 works is followed by a success, which ends
 the episode; one that does not leaves the `401`s coming.
