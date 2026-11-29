@@ -104,6 +104,25 @@ const TALKER_ARGS: &[&str] = &["prefill", "keep-warm", "voice-ref"];
 const SPEACHES_ARGS: &[&str] = &["compute-type"];
 const KOKORO_ARGS: &[&str] = &["voice"];
 const VLLM_ARGS: &[&str] = &["context", "slots", "gpu-memory-utilization", "kv-type"];
+const SGLANG_ARGS: &[&str] = &[
+    "context",
+    "slots",
+    "mem-fraction",
+    "kv-type",
+    "host-cache-ratio",
+];
+
+/// Whether engine `engine` can serve a model the catalog lists for
+/// `model_engine`. vLLM and SGLang both load a Hugging Face safetensors
+/// directory, so a model listed for one is served by the other too (one
+/// download for both); every other engine serves only its own models.
+pub fn serves(engine: &str, model_engine: &str) -> bool {
+    engine == model_engine
+        || matches!(
+            (engine, model_engine),
+            ("sglang", "vllm") | ("vllm", "sglang")
+        )
+}
 
 /// The program each engine kind runs when the configuration does not name
 /// one: found on `PATH` (the NixOS module and the image put them there).
@@ -114,6 +133,7 @@ pub fn default_program(engine: &str) -> Option<&'static str> {
         "speaches" => Some("ah-speaches"),
         "kokoro" => Some("ah-kokoro-fastapi"),
         "vllm" => Some("ah-vllm"),
+        "sglang" => Some("ah-sglang"),
         _ => None,
     }
 }
@@ -198,6 +218,17 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
             gpu_memory_fraction(cfg)?;
             Ok(())
         }
+        "sglang" => {
+            check_args(cfg, SGLANG_ARGS)?;
+            int_arg(cfg, "context", 1)?;
+            int_arg(cfg, "slots", 1)?;
+            str_arg(cfg, "kv-type", "auto")?;
+            fraction_arg(cfg, "mem-fraction", "0.88")?;
+            if cfg.args.contains_key("host-cache-ratio") {
+                positive_number_arg(cfg, "host-cache-ratio")?;
+            }
+            Ok(())
+        }
         other => Err(LaunchError::UnknownEngine(other.into())),
     }
 }
@@ -205,13 +236,31 @@ pub fn validate(cfg: &EngineConfig) -> Result<(), LaunchError> {
 /// vLLM's `--gpu-memory-utilization`: a fraction in (0, 1], given as a
 /// string ("0.92") so the TOML stays exact. Defaults to vLLM's own 0.90.
 fn gpu_memory_fraction(cfg: &EngineConfig) -> Result<String, LaunchError> {
-    let v = str_arg(cfg, "gpu-memory-utilization", "0.90")?;
+    fraction_arg(cfg, "gpu-memory-utilization", "0.90")
+}
+
+/// A fraction in (0, 1], given as a string so the TOML stays exact.
+fn fraction_arg(cfg: &EngineConfig, key: &str, default: &str) -> Result<String, LaunchError> {
+    let v = str_arg(cfg, key, default)?;
     match v.parse::<f64>() {
         Ok(f) if f > 0.0 && f <= 1.0 => Ok(v),
         _ => Err(LaunchError::BadArg {
             engine: cfg.engine.clone(),
-            key: "gpu-memory-utilization".into(),
+            key: key.into(),
             expected: "a fraction in (0, 1], as a string such as \"0.90\"",
+        }),
+    }
+}
+
+/// A positive number, given as a string ("2.0").
+fn positive_number_arg(cfg: &EngineConfig, key: &str) -> Result<String, LaunchError> {
+    let v = str_arg(cfg, key, "1")?;
+    match v.parse::<f64>() {
+        Ok(f) if f > 0.0 => Ok(v),
+        _ => Err(LaunchError::BadArg {
+            engine: cfg.engine.clone(),
+            key: key.into(),
+            expected: "a positive number, as a string such as \"2.0\"",
         }),
     }
 }
@@ -465,6 +514,63 @@ pub fn launch_with_extras(
                     str_arg(cfg, "kv-type", "auto")?,
                     "--enable-prefix-caching".into(),
                 ],
+                env,
+                health_path: "/health".into(),
+                links: Vec::new(),
+                writes: Vec::new(),
+                warmup_post: None,
+                key_enforced: false,
+            })
+        }
+        "sglang" => {
+            // SGLang's server (https://docs.sglang.io/), on the model's
+            // safetensors directory, split tensor-parallel across the
+            // engine's GPUs. Its radix-tree prefix cache is on by default
+            // (IN-AREQ12); `host-cache-ratio` turns on its hierarchical cache,
+            // which keeps evicted prefixes in host RAM (HiCache), sized as
+            // that multiple of the GPU cache. SGLang takes a key only on its
+            // command line, where every local user could read it, so the node
+            // fronts it instead (front::engine_supports_key).
+            for (k, v) in [
+                ("HF_HUB_OFFLINE", "1"),
+                ("TRANSFORMERS_OFFLINE", "1"),
+                ("SGLANG_DISABLE_USAGE_STATS", "1"),
+                ("DO_NOT_TRACK", "1"),
+            ] {
+                env.insert(k.into(), v.into());
+            }
+            let tp = cfg.gpus.len().max(1);
+            let served = cfg.alias.clone().unwrap_or_else(|| model.id.clone());
+            let mut args = vec![
+                "--model-path".into(),
+                model_dir.display().to_string(),
+                "--served-model-name".into(),
+                served,
+                "--host".into(),
+                listen.into(),
+                "--port".into(),
+                cfg.port.to_string(),
+                "--tp-size".into(),
+                tp.to_string(),
+                "--context-length".into(),
+                int_arg(cfg, "context", 32768)?.to_string(),
+                "--max-running-requests".into(),
+                int_arg(cfg, "slots", 8)?.to_string(),
+                "--mem-fraction-static".into(),
+                fraction_arg(cfg, "mem-fraction", "0.88")?,
+                "--kv-cache-dtype".into(),
+                str_arg(cfg, "kv-type", "auto")?,
+            ];
+            if cfg.args.contains_key("host-cache-ratio") {
+                args.extend([
+                    "--enable-hierarchical-cache".into(),
+                    "--hicache-ratio".into(),
+                    positive_number_arg(cfg, "host-cache-ratio")?,
+                ]);
+            }
+            Ok(Launch {
+                program,
+                args,
                 env,
                 health_path: "/health".into(),
                 links: Vec::new(),
@@ -745,6 +851,38 @@ args = { context-per-slot = 262144, slots = 8 }"#,
             "capability = \"llm\"\nengine = \"vllm\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nport = 8080\nargs = { gpu-memory-utilization = \"1.5\" }\n",
         );
         assert!(matches!(validate(&bad), Err(LaunchError::BadArg { .. })));
+    }
+
+    /// SGLang serves the vLLM-listed safetensors directory tensor-parallel,
+    /// with HiCache when asked, and never gets the key on its command line:
+    /// the node fronts it.
+    #[test]
+    fn sglang_serves_the_same_directory_fronted_with_optional_hicache() {
+        let catalog = Catalog::builtin().unwrap();
+        let model = catalog.get("qwen3.6-35b-a3b-awq4").unwrap();
+        assert!(serves("sglang", &model.engine));
+        assert!(!serves("llama-cpp", &model.engine));
+        let cfg = engine(
+            "capability = \"llm\"\nengine = \"sglang\"\nmodel = \"qwen3.6-35b-a3b-awq4\"\nalias = \"local-default\"\nport = 8080\ngpus = [0, 1]\nargs = { context = 65536, slots = 4, mem-fraction = \"0.85\", host-cache-ratio = \"2.0\" }\n",
+        );
+        let mut l = launch(&cfg, model, Path::new("/m/awq"), "127.0.0.1", None).unwrap();
+        assert_eq!(l.program, PathBuf::from("ah-sglang"));
+        let a = l.args.join(" ");
+        for want in [
+            "--model-path /m/awq",
+            "--served-model-name local-default",
+            "--tp-size 2",
+            "--context-length 65536",
+            "--max-running-requests 4",
+            "--mem-fraction-static 0.85",
+            "--enable-hierarchical-cache --hicache-ratio 2.0",
+        ] {
+            assert!(a.contains(want), "{want} missing from {a}");
+        }
+        apply_key(&mut l, "sglang", Path::new("/run/secrets/k"), "s3cret");
+        assert!(!l.key_enforced, "SGLang is fronted, not given the key");
+        assert!(!l.args.join(" ").contains("s3cret"));
+        assert!(!crate::front::engine_supports_key("sglang"));
     }
 
     /// A Speaches engine serves its `extra-models` beside its model: each gets

@@ -322,6 +322,8 @@ cpu-weight = 8192
 nice = -20
 ```
 
+**vLLM and SGLang share models.** Both load a Hugging Face safetensors directory, so a catalog model listed for one is served by the other too, with one download for both. SGLang takes an API key only on its command line, where any local user could read it, so the node fronts it with its key check, as it does for the talker and Kokoro (IN-AREQ9); vLLM checks the key itself (`VLLM_API_KEY`).
+
 **One engine, several models.** Each engine loads one catalog model (`model`). An engine that loads a model per request may also serve `extra-models` on the same port, and today only Speaches does: clients name the Whisper model in each request, and the fleet's clients use two of them. Each extra model is pulled, verified and leased like `model`, and only `model` is warmed up.
 
 ## Packaging and build

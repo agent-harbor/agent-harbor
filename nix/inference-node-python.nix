@@ -934,9 +934,22 @@ let
     EOF
     chmod +x $out/bin/ah-vllm
   '';
+
+  # SGLang's server (`python -m sglang.launch_server …`, the launch plan in
+  # crates/ah-inference-node/src/engines.rs), as the node's `sglang` program.
+  ah-sglang = pkgs.runCommand "ah-sglang-${sglang-env.pythonSet.sglang.version}" { } ''
+    mkdir -p $out/bin
+    cat > $out/bin/ah-sglang <<EOF
+    #!${pkgs.runtimeShell}
+    set -eu
+    exec ${sglang-env}/bin/python -m sglang.launch_server "\$@"
+    EOF
+    chmod +x $out/bin/ah-sglang
+  '';
 in
 {
   inherit
+    ah-sglang
     ah-vllm
     vllm-env
     sglang-env

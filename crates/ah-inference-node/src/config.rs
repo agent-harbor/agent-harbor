@@ -239,7 +239,7 @@ impl NodeConfig {
                     engine.engine, engine.model
                 ));
             };
-            if model.engine != engine.engine {
+            if !crate::engines::serves(&engine.engine, &model.engine) {
                 return invalid(format!(
                     "model {:?} is served by engine {:?}, not {:?}",
                     engine.model, model.engine, engine.engine
@@ -264,7 +264,7 @@ impl NodeConfig {
                         "engine {name}: extra model {extra:?} is not in the catalog"
                     ));
                 };
-                if m.engine != engine.engine || extra == &engine.model {
+                if !crate::engines::serves(&engine.engine, &m.engine) || extra == &engine.model {
                     return invalid(format!(
                         "engine {name}: extra model {extra:?} must be another {:?} model",
                         engine.engine
