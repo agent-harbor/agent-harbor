@@ -2333,6 +2333,8 @@
     "PGHOST",
     "PGID",
     "PGOPTIONS",
+    "pgpassfile",
+    "PGPASSFILE",
     "PGPASSWORD",
     "PGPORT",
     "pgrep",

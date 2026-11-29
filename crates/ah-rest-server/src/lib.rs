@@ -266,6 +266,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tls_internal;
+pub mod tls_serve;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
