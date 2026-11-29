@@ -496,5 +496,6 @@ in
     sglang-env
     ah-sglang
     driver-nvml-check
+    llm-engines-check
     ;
 }
