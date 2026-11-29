@@ -101,6 +101,10 @@ pub struct HubMetrics {
     pub wait_facts_dropped_total: Family<Counter>,
     pub wait_facts_watched: Family<Gauge>,
     pub wait_facts_watch_tick_seconds: Family<Histogram>,
+    // The ended-card cache (HHP-M3, `ended_cards`).
+    pub ended_cards_lookups_total: Family<Counter>,
+    pub ended_cards_dropped_total: Family<Counter>,
+    pub ended_cards_entries: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -319,6 +323,27 @@ impl HubMetrics {
                 &[],
                 || Histogram::new(WALK_BOUNDS),
             ),
+            ended_cards_lookups_total: Family::new(
+                "ah_hub_ended_cards_lookups_total",
+                "Card-row reads asked of the ended-card cache, by result (hit: answered with no \
+                 read; miss: read from the database).",
+                &["result"],
+                Counter::default,
+            ),
+            ended_cards_dropped_total: Family::new(
+                "ah_hub_ended_cards_dropped_total",
+                "Ended cards dropped from the cache, by reason (write: an in-process write; \
+                 other_connection: the watcher saw the row change; evicted: the size bound; \
+                 watcher_failed: the watcher stopped).",
+                &["reason"],
+                Counter::default,
+            ),
+            ended_cards_entries: Family::new(
+                "ah_hub_ended_cards_entries",
+                "Ended cards the cache holds, over every database.",
+                &[],
+                Gauge::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -422,6 +447,9 @@ impl HubMetrics {
             &self.wait_facts_dropped_total,
             &self.wait_facts_watched,
             &self.wait_facts_watch_tick_seconds,
+            &self.ended_cards_lookups_total,
+            &self.ended_cards_dropped_total,
+            &self.ended_cards_entries,
             &BuildInfo,
         ]
     }
@@ -482,6 +510,14 @@ impl HubMetrics {
             self.wait_facts_dropped_total.with(&[reason]);
         }
         self.wait_facts_watched.with(&[]);
+        // HHP-M3: the ended-card cache.
+        for result in ["hit", "miss"] {
+            self.ended_cards_lookups_total.with(&[result]);
+        }
+        for reason in ["write", "other_connection", "evicted", "watcher_failed"] {
+            self.ended_cards_dropped_total.with(&[reason]);
+        }
+        self.ended_cards_entries.with(&[]);
     }
 }
 
@@ -588,6 +624,30 @@ mod tests {
                 "{series} in:\n{text}"
             );
         }
+        for (name, label, values) in [
+            (
+                "ah_hub_ended_cards_lookups_total",
+                "result",
+                &["hit", "miss"][..],
+            ),
+            (
+                "ah_hub_ended_cards_dropped_total",
+                "reason",
+                &["write", "other_connection", "evicted", "watcher_failed"][..],
+            ),
+        ] {
+            for value in values {
+                let series = format!("{name}{{{label}=\"{value}\"}} 0");
+                assert!(
+                    text.lines().any(|line| line == series),
+                    "{series} in:\n{text}"
+                );
+            }
+        }
+        assert!(
+            text.lines().any(|line| line == "ah_hub_ended_cards_entries 0"),
+            "the entries gauge at 0 in:\n{text}"
+        );
         assert!(
             text.lines().any(|line| line == "ah_hub_wait_facts_watched 0"),
             "the watched gauge at 0 in:\n{text}"

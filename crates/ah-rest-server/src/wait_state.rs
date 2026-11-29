@@ -1131,6 +1131,17 @@ pub(crate) async fn card_row_of(
     if let Some(known) = context.as_ref().and_then(|context| context.memo::<Row>(&key)) {
         return Some((*known).clone());
     }
+    // HHP-M3: an ended session's card, cached once read (`crate::ended_cards`):
+    // no read, for a later open and for every tick of its stream.
+    let db_scope = database_scope(state);
+    if let Some(card) = crate::ended_cards::lookup(db_scope, org_id, session_id) {
+        let row: Row = Some(card);
+        if let Some(context) = context {
+            context.remember(&key, std::sync::Arc::new(row.clone()));
+        }
+        return Some(row);
+    }
+    let drop_generation = crate::ended_cards::drop_generation(session_id);
     let scope = {
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1162,6 +1173,9 @@ pub(crate) async fn card_row_of(
             })
         })
         .await?;
+    if let Some(found) = &row {
+        crate::ended_cards::fill(db_scope, found, drop_generation);
+    }
     if let Some(context) = context {
         context.remember(&key, std::sync::Arc::new(row.clone()));
     }
@@ -1244,6 +1258,8 @@ static STARTUP_FACTS: std::sync::LazyLock<
 /// written in this process is no longer a startup fact.
 fn wait_row_written(record: &ah_local_db::SessionWaitStateRecord) -> u64 {
     let written = WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // An ended session's cached card is dropped too (HHP-M3).
+    crate::ended_cards::dropped(&record.session_id);
     let tracked = {
         let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for facts in facts.values_mut() {
@@ -1355,6 +1371,9 @@ pub(crate) fn install_writes(written: &[u64]) {
         let Some((record, epoch)) = pending.remove(number) else {
             continue;
         };
+        // A collected write never re-installs an ended card: it only drops
+        // it (HHP-M3).
+        crate::ended_cards::dropped(&record.session_id);
         if external_epoch(&record.session_id) != epoch {
             continue;
         }
@@ -1400,10 +1419,18 @@ pub(crate) async fn take_startup_facts_watched(
     watch: bool,
 ) {
     ah_local_db::SessionWaitStateStore::on_row_written(wait_row_written);
+    let scope = database_scope(state);
+    // Started before the read (once per database: a running watcher takes
+    // this take of the facts on its next tick), so a write by another
+    // process after it is compared too: the watcher compares every fact
+    // once the read is in. Started with no seeded session too: the
+    // ended-card cache needs it (`crate::ended_cards`).
+    if watch {
+        crate::wait_facts_watch::start(state, scope);
+    }
     if session_ids.is_empty() {
         return;
     }
-    let scope = database_scope(state);
     let generation = FACTS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let until = std::time::Instant::now() + window;
     STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
@@ -1420,11 +1447,6 @@ pub(crate) async fn take_startup_facts_watched(
             installed: Default::default(),
         },
     );
-    // Started before the read, so a write by another process after it is
-    // compared too: the watcher compares every fact once the read is in.
-    if watch {
-        crate::wait_facts_watch::start(state, scope, generation);
-    }
     let pool = state.db.read_pool();
     let waits = match SessionWaitStateStore::get_many(pool, session_ids).await {
         Ok(records) => {
@@ -1513,15 +1535,18 @@ pub(crate) fn facts_watch_failed(scope: usize, generation: u64) {
     }
 }
 
-/// The sessions take `generation` of `scope`'s facts were taken for, and
-/// whether their read finished; `None` when those facts are gone or
-/// replaced (the watcher ends).
-pub(crate) fn facts_watch_ids(scope: usize, generation: u64) -> Option<(Vec<String>, bool)> {
+/// The current take of `scope`'s facts, for its watcher: its generation,
+/// the sessions it was taken for, and whether its read finished; `None`
+/// when there are none, or they ended (their window passed, or a watcher
+/// failure ended them).
+pub(crate) fn facts_watch_current(scope: usize) -> Option<(u64, Vec<String>, bool)> {
     let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let facts = facts.get(&scope).filter(|facts| facts.generation == generation)?;
+    let facts = facts
+        .get(&scope)
+        .filter(|facts| facts.waits_trusted(std::time::Instant::now()))?;
     let mut ids = facts.seeded.iter().cloned().collect::<Vec<_>>();
     ids.sort_unstable();
-    Some((ids, facts.filled))
+    Some((facts.generation, ids, facts.filled))
 }
 
 /// Compare take `generation` of `scope`'s wait facts with the rows as
@@ -2698,7 +2723,10 @@ mod startup_facts_tests {
 
     /// HHP-M6: another process's write (plain SQL, no hook) may be served
     /// stale within the window, and is seen once the window ends, when the
-    /// cards read their rows again.
+    /// cards read their rows again. Without a watcher (as on PostgreSQL):
+    /// with one, the write is seen within one poll instead, which may come
+    /// before this test's first read (HHP-M3,
+    /// `another_connections_write_drops_the_watched_fact_within_one_poll`).
     ///
     /// @tag ah-rest-server
     /// @tag unit
@@ -2709,7 +2737,7 @@ mod startup_facts_tests {
         let state = file_state(tmp.path()).await;
         write_row_elsewhere(&state, "facts-elsewhere", true).await;
         let window = Duration::from_millis(200);
-        take_startup_facts(&state, &["facts-elsewhere".to_string()], window).await;
+        take_startup_facts_watched(&state, &["facts-elsewhere".to_string()], window, false).await;
         write_row_elsewhere(&state, "facts-elsewhere", false).await;
         assert!(
             waits(&state, "facts-elsewhere").await,
@@ -3045,25 +3073,16 @@ mod startup_facts_tests {
         )
         .await;
         assert!(fact(&state, "watch-failed").is_some(), "a fact");
-        let generation = STARTUP_FACTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&database_scope(&state))
-            .expect("the facts")
-            .generation;
         let failures =
             ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get();
         let missing = format!(
             "sqlite:{}?mode=ro",
             tmp.path().join("no-such-dir/hub.sqlite").display()
         );
-        crate::wait_facts_watch::run(
-            Arc::downgrade(&state.db),
-            missing,
-            database_scope(&state),
-            generation,
-        )
-        .await;
+        crate::wait_facts_watch::start_at(&state, database_scope(&state), missing)
+            .expect("no watcher runs for this database yet")
+            .await
+            .expect("the watcher's task");
         assert!(fact(&state, "watch-failed").is_none(), "the facts ended");
         assert!(
             ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get()

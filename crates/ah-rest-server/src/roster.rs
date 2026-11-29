@@ -373,6 +373,9 @@ pub fn session_written(
     manager: ManagerWrite<'_>,
 ) {
     topics.roster.note_write(&session.id);
+    // A cached ended card of the session is dropped (HHP-M3; a resume
+    // writes the row back to an active status).
+    crate::ended_cards::dropped(&session.id);
     let row = Arc::new(session.clone());
     let manager = match manager {
         ManagerWrite::Unknown => None,
@@ -434,6 +437,7 @@ pub fn manager_of(
 /// The store deleted the session.
 pub fn session_removed(topics: &ActiveSessions, session_id: &str) {
     topics.roster.note_write(session_id);
+    crate::ended_cards::dropped(session_id);
     topics.remove(session_id);
 }
 
@@ -445,6 +449,9 @@ pub fn recording_folded(
     session_id: &str,
     row: Option<&RecordingSummaryRecord>,
 ) {
+    // A cached ended card of the session is dropped (HHP-M3): its fold, and
+    // so its cost, changed. Whether or not the store keeps topics.
+    crate::ended_cards::dropped(session_id);
     let Some(topics) = topics else {
         return;
     };
@@ -1044,4 +1051,4 @@ fn recording_window_start_ms(now: SystemTime) -> i64 {
 
 #[cfg(test)]
 #[path = "roster_tests.rs"]
-mod tests;
+pub(crate) mod tests;
