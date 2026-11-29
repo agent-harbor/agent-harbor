@@ -1011,7 +1011,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - spec: specs/Agent-Notification-Channel.md
       sections: Keeping the monitor armed: proxy re-arm after expiry (the "Pending operator approval (FM2 slice S2b, 2026-11-29)" block); The command (the =--since= bullet); Active Proxy delivery (=proxy-inject=) ("No event twice, between the note and the monitor")
       summary: Proposed remedy for the open question of record 4, the launch's exact allow rule against a re-arm that adds =--since <id>=: the re-arm repeats the bound command exactly, with no =--since=, and the session's own monitor, started without =--since=, starts after the later of the note's position and the session's =monitor-delivered= row. The exact allow rule then admits the re-arm unchanged, with no =:*= wildcard widening what the model may run; it holds under managed settings that disable bypass mode and under =--print=, where no terminal UI can be driven to approve; and the resume position lives in the daemon, where the monitor already records it, not in argv. Considered and not chosen: admitting =--since <id>= in the permission rule (a prefix rule admits any suffix), and driving the agent's terminal UI to approve (needs an interactive UI and approves on the user's behalf). Without the database the monitor starts where it does today (the note's position, or the queue's start), so record 4's re-arm without the database may still re-deliver. Not built.
-      commits: S2b (uncommitted; the reviewer's commit)
+      commits: 719637a618
       approval: pending
 
 *** Deliverables
