@@ -32,9 +32,11 @@
 //!   they hold, and their bound chat channel.
 //!
 //! The **standing-agent** field (responsibility-labelled deployment/service
-//! agents) has no dedicated live source in M3 and is left empty; populating it
-//! from Delegated-Agent purposes / Scheduled-Task owners is a documented
-//! follow-up.
+//! agents) has no dedicated live source in M3 for Delegated-Agent purposes /
+//! Scheduled-Task owners (a documented follow-up). It does hold the
+//! **explicit directory entries**: the operator's responsibility bindings
+//! (`specs/Session-Handles.md` SH-AREQ9), each the live holder of the handle
+//! its label is bound to ([`DirectorySources::responsibility_bindings`]).
 //!
 //! The sources are injected behind [`DirectorySources`] so a test can supply
 //! fakes; [`LiveDirectorySources`] is the production wiring off [`AppState`].
@@ -79,6 +81,16 @@ pub trait DirectorySources: Send + Sync {
     async fn standing_agents(&self) -> Vec<StandingAgent> {
         Vec::new()
     }
+
+    /// The explicit directory entries: each responsibility the operator bound
+    /// to a handle (`specs/Session-Handles.md` SH-AREQ9) whose handle a live
+    /// session holds, as a standing agent of that label. A binding with no
+    /// live holder is absent. Kept apart from [`Self::standing_agents`] so a
+    /// `responsibility:<label>` reference, which reads the binding itself,
+    /// can tell the sources apart.
+    async fn responsibility_bindings(&self) -> Vec<StandingAgent> {
+        Vec::new()
+    }
 }
 
 /// Snapshot a [`Directory`] from the live sources, ready for
@@ -87,9 +99,11 @@ pub async fn populate_directory(
     sources: &dyn DirectorySources,
     task_id: Option<&str>,
 ) -> Directory {
+    let mut standing_agents = sources.standing_agents().await;
+    standing_agents.extend(sources.responsibility_bindings().await);
     Directory {
         capability_agents: sources.capability_agents().await,
-        standing_agents: sources.standing_agents().await,
+        standing_agents,
         task_peers: sources.task_peers(task_id).await,
         org_members: sources.org_members().await,
     }
@@ -170,6 +184,9 @@ pub struct LiveDirectorySources {
     org_id: String,
     allow_unscoped: bool,
     workspace_root: Option<PathBuf>,
+    /// The responsibility bindings declared in configuration, label to full
+    /// handle ([`crate::ServerConfig::responsibility_bindings`]).
+    configured_responsibilities: std::collections::BTreeMap<String, String>,
 }
 
 impl LiveDirectorySources {
@@ -187,7 +204,49 @@ impl LiveDirectorySources {
             org_id: org_id.into(),
             allow_unscoped,
             workspace_root,
+            configured_responsibilities: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Also read the responsibility bindings declared in configuration
+    /// (which win over the store's for the same label).
+    #[must_use]
+    pub fn with_configured_responsibilities(
+        mut self,
+        configured: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.configured_responsibilities = configured;
+        self
+    }
+
+    /// The bindings and their live holders, read in the organization's
+    /// transaction; only a store that claims handles keeps any.
+    async fn bound_live_holders(&self) -> ah_local_db::Result<Vec<StandingAgent>> {
+        use ah_local_db::session_responsibilities::{HandleHolder, SessionResponsibilities};
+        if !crate::session_handles::serves_handles(&self.db) {
+            return Ok(Vec::new());
+        }
+        let context = crate::session_handles::ResponsibilityContext {
+            configured: self.configured_responsibilities.clone(),
+            sources: None,
+        };
+        let mut tx = self.db.begin_tenant_tx(&self.org_id).await?;
+        let mut out = Vec::new();
+        for (binding, _) in context.bindings_on(tx.as_mut(), &self.org_id).await? {
+            if let HandleHolder::Live(live) =
+                SessionResponsibilities::holder_on(tx.as_mut(), &self.org_id, &binding).await?
+            {
+                out.push(StandingAgent {
+                    session_id: live.session_id,
+                    display_name: binding.handle_display(),
+                    responsibility: binding.label.as_str().to_string(),
+                    production: false,
+                    reachable: true,
+                });
+            }
+        }
+        tx.commit().await?;
+        Ok(out)
     }
 
     /// Resolve an advertising executor id to an actual, non-terminal **session**
@@ -370,6 +429,21 @@ impl DirectorySources for LiveDirectorySources {
         {
             Ok(Some(ctx)) => org_members_from_context(&ctx),
             _ => Vec::new(),
+        }
+    }
+
+    async fn responsibility_bindings(&self) -> Vec<StandingAgent> {
+        // Fails open like every source.
+        match self.bound_live_holders().await {
+            Ok(bound) => bound,
+            Err(error) => {
+                tracing::warn!(
+                    org_id = %self.org_id,
+                    error = %error,
+                    "cross-agent directory could not read the responsibility bindings"
+                );
+                Vec::new()
+            }
         }
     }
 }

@@ -110,6 +110,18 @@ pub enum SessionIdMatchError {
         /// Each candidate as `<id>  <handle>`, as the server listed them.
         candidates: Vec<String>,
     },
+    /// The server refused a `responsibility:<label>` reference
+    /// (`specs/Session-Handles.md` SH-AREQ9): its label is bound to nothing,
+    /// found in several sources, bound to a handle no live session holds, or
+    /// names only a person. The server's message says which, with the last
+    /// holder or every candidate.
+    #[error("{message}")]
+    Responsibility {
+        /// The argument as given.
+        reference: String,
+        /// The rendered refusal.
+        message: String,
+    },
     /// The prefix is too short to be accepted, by policy.
     #[error(
         "session id prefix `{prefix}` is too short: a session id prefix needs at least \
@@ -310,6 +322,8 @@ pub enum ServerResolution {
     Ambiguous(Vec<(String, Option<String>)>),
     /// No session the caller may address (`404`).
     NotFound,
+    /// A `responsibility:<label>` the server refused (SH-AREQ9), rendered.
+    Refused(String),
     /// The resolver could not be asked (no answer, an error status): the
     /// argument is kept and the command meets the server on its own path.
     Unknown,
@@ -356,7 +370,24 @@ where
                 candidates: rendered,
             })
         }
+        ServerResolution::Refused(message) => Err(SessionIdMatchError::Responsibility {
+            reference: arg.to_string(),
+            message,
+        }),
         ServerResolution::Unknown => Ok(arg.to_string()),
+        // A responsibility names a session through the server's binding
+        // only; no client-side candidate can stand in for it.
+        ServerResolution::NotFound
+            if matches!(
+                ah_domain_types::session_handle::SessionRef::parse(arg.trim()),
+                ah_domain_types::session_handle::SessionRef::Responsibility { .. }
+            ) =>
+        {
+            Err(SessionIdMatchError::Responsibility {
+                reference: arg.to_string(),
+                message: format!("{arg}: the server names no session for this responsibility"),
+            })
+        }
         ServerResolution::NotFound => resolve_against(arg, &candidates.await),
     }
 }
@@ -479,11 +510,42 @@ pub async fn resolve_rest_target(target: &RestTarget, reference: &str) -> Server
                 .collect(),
         ),
         Ok(SessionResolution::NotFound) => ServerResolution::NotFound,
+        Ok(SessionResolution::ResponsibilityRefused(refusal)) => {
+            ServerResolution::Refused(render_responsibility_refusal(&refusal))
+        }
         Err(error) => {
             tracing::debug!("could not ask the server to resolve session `{reference}`: {error}");
             ServerResolution::Unknown
         }
     }
+}
+
+/// A refused `responsibility:<label>` as the CLI prints it
+/// (`specs/Session-Handles.md` SH-AREQ9, SH-AREQ10): the server's message,
+/// then every candidate of a label found in several sources.
+#[must_use]
+pub fn render_responsibility_refusal(
+    refusal: &ah_rest_api_contract::ResponsibilityRefusal,
+) -> String {
+    let mut out = crate::session_report::inert_text(&refusal.message);
+    for candidate in &refusal.candidates {
+        let named = [
+            candidate.handle.as_deref(),
+            candidate.session_id.as_deref(),
+            candidate.person.as_deref(),
+            candidate.display_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ");
+        out.push_str(&format!(
+            "\n  {}: {}",
+            crate::session_report::inert_text(&candidate.source),
+            crate::session_report::inert_text(&named)
+        ));
+    }
+    out
 }
 
 /// Every session id `target` lists, bounded by [`CANDIDATE_LOOKUP_TIMEOUT`].
