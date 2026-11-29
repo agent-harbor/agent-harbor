@@ -11,10 +11,12 @@ last_updated: 2026-11-27
 > **Status:** ☐ Planned, not implemented. The model, the trigger pipeline, speaker gating, voice
 > endpoints, Extension packaging with a setup prompt, characters and child audiences were approved
 > 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
-> relayed by voice-mgr). Three parts wait for his answers to voice-apps question 3 and are marked
-> **☐ pending** where they stand: the authority levels and escalation (D10), what the ambient rule
-> does to the desktop's always-on Manager wake (D4), where a phone's endpoint mode lives (D9), and
-> nested triggers. The implementation plan is
+> relayed by voice-mgr). The authority levels (D10), nested triggers (D18) and endpoint health were
+> approved 2026-11-27 by him (voice-apps question 5 answers), and where a phone's endpoint mode lives
+> (D9) the same day (mobile-pwa question 2). The exception to [Child audiences → g](#child-audiences)
+> for nested triggers (D19) was approved 2026-11-29 by him (voice-apps question 3 answers). One part
+> is marked **☐ pending** where it stands: what the ambient rule does to the desktop's always-on
+> Manager wake (D4). The implementation plan is
 > [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 ## Summary
@@ -35,7 +37,8 @@ device is **explicit**.
 - One model for every spoken entry point: Manager names and app triggers alike.
 - A trigger may be an ordinary word spoken mid-sentence, because a verifier, not the word, decides.
 - Audio leaves an endpoint only after a spotter hit, and is discarded unless the trigger is
-  confirmed.
+  confirmed. The one exception is an endpoint too slow for a spotter, which the household puts in
+  [VAD-forward mode](#endpoints-too-slow-for-a-spotter).
 - Ambient input is always restricted; anything more needs the user's deliberate act on a trusted
   device.
 - Voice apps reuse [Execution Profiles](Execution-Profiles.md),
@@ -71,6 +74,7 @@ A voice app declares:
   TTS), each named explicitly ([Backends](#backends));
 - **a prompt:** a file reference for the session's system prompt (for a call, the brain's prompt),
   and optionally the talker's instructions;
+- **an operating mode** ([Operating modes](#operating-modes)): `session` or `journal`;
 - **language and voices:** the STT language, pinned and never auto-detected, and the TTS voice or
   the [characters](#characters);
 - **the authority level it needs:** `ambient` or `explicit` ([Authority](#authority));
@@ -95,22 +99,40 @@ hosted one; [Child audiences](#child-audiences) forbid the hosted ones.
 Each workspace's Manager name
 ([Voice Activation → Several Manager names](Voice-Activation.md#several-manager-names)) is that
 workspace's **built-in Manager voice app**: its trigger is the name, of kind `leader`; its mode is
-`dictation`; its profile and prompt are the configured Manager's. Voice Activation's naming,
-vetting, say-it check and wake stages stay authoritative for it, unchanged.
+`dictation`; its profile, prompt and operating mode are the configured Manager's. Voice Activation's naming,
+vetting, say-it check and wake stages stay authoritative for it.
 
-Further named Managers, with sandbox profiles and system prompts of their own, are voice apps whose
-mode is `dictation` and whose execution profile and prompt are their own. Whether such a session
-also holds a Manager role (a journal, the inbox) is specified by
-[Manager Agent → Manager Roles](Manager-Agent.md#manager-roles), not here.
+There is no concept of several Managers. A voice app that should work the way the Manager works
+declares the `journal` [operating mode](#operating-modes); it holds no Manager role and no Manager
+claim.
 
 No two voice apps reachable from one endpoint share a trigger. This generalises Voice Activation's
 rule that two workspaces may not share a name (MN-Q8).
+
+### Operating modes
+
+Each voice app declares how its sessions are operated. The ways the Manager is operated are
+reusable ways to operate any agent session, a context-management strategy and not a role (the
+operator's ruling of 2026-11-27, relayed by fm-mgr):
+
+- **`session`:** each trigger starts an ordinary session, as
+  [Voice Apps](#voice-apps) describes. Its context is its prompt and what happens in it.
+- **`journal`:** the app's sessions are operated with the Manager's journal and fork-on-input
+  machinery: a seeded context with a journal, and short-lived forks that process each input. That
+  machinery is specified once, in [Manager Agent](Manager-Agent.md) (the three-part context, FM-AREQ22;
+  journal scoping, FM-AREQ23; event forks, FM-AREQ25; how a session is made from the seed), and is
+  not restated here.
+
+An app in `journal` mode is still not a Manager: it gets no Manager claim, its consent comes from
+its own execution profile as any session's does, and its sandbox is its profile's. An app with a
+[child audience](#child-audiences) uses `session`, because a journal is kept beyond the session,
+which rule c forbids.
 
 ### Trigger kinds
 
 | Kind     | Where in the utterance                                 | Stages used                                                                                                                | Example                              |
 | -------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| `leader` | it opens the utterance                                 | [Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages) 1–4, with the onset rule (unchanged) | "Vega, run the tests"                |
+| `leader` | it opens the utterance                                 | [Voice Activation → Wake detection stages](Voice-Activation.md#wake-detection-stages) 1–4, with the onset rule           | "Vega, run the tests"                |
 | `phrase` | anywhere; the trigger word plus a phrase verified around it | stage 1 (the spotter), then the excerpt's transcript and the [verifier](#the-verifier); **no onset rule**              | "добре, започваме играта на пансион" |
 
 A `phrase` trigger may be an ordinary word, because the verifier decides. Voice Activation's vetting
@@ -154,7 +176,8 @@ audio in a ring buffer **in memory only**:
 - The buffer is never written to disk, swap included: it is locked memory where the platform allows
   it, and it is excluded from crash dumps.
 - It is overwritten continuously and cleared when listening is switched off.
-- Without a spotter hit, no audio leaves the endpoint.
+- Without a spotter hit, no audio leaves the endpoint (in
+  [VAD-forward mode](#endpoints-too-slow-for-a-spotter), its speech segments do).
 
 On a hit, only the **excerpt** leaves the endpoint, over its paired, encrypted link to the user's
 own hub, for transcription and verification. The excerpt starts at the trigger's VAD segment start,
@@ -170,6 +193,24 @@ needs the context), and ends at the utterance's VAD end, at most 8 s after the h
 
 A capable endpoint may run the STT and the verifier itself; nothing then leaves it until a `real`
 verdict.
+
+### Endpoints too slow for a spotter
+
+An endpoint that cannot run the keyword spotter in real time beside its other work may run only
+the VAD, in **VAD-forward mode**. Each speech segment it detects goes over the same paired,
+encrypted link to the hub. The hub runs the spotter on it, and on a hit cuts the excerpt from the
+segments it holds, exactly as the endpoint would have.
+
+- **The privacy cost:** speech in that room leaves the endpoint without any trigger. It stays in
+  the home, on the user's own hub, but this is the baseline the on-device spotter exists to avoid.
+- **The hub holds no more than the endpoint would:** the segments go into a per-endpoint ring of
+  the same 30 s, under [the rolling buffer's](#the-rolling-buffer) rules (memory only, never on
+  disk, overwritten continuously). A segment without a hit is never transcribed, stored or logged.
+- **It is chosen per endpoint by the household,** and the endpoint's registry entry shows it.
+
+_VAD-forward mode for the living-room Pi (a Raspberry Pi 2: the spotter needs 125 % of one core in
+real time and the VAD 33 %, measured 2026-11-29): chosen 2026-11-29 by Zahary Karadjov (voice-apps
+question 8)._
 
 ### The verifier
 
@@ -202,9 +243,43 @@ authority rule assumes that one room means one device or one person.
 
 ### Nested triggers and task switching
 
-☐ **Pending.** What happens when another trigger is spoken while a voice app's session runs (pause,
-duck or continue; how the user returns; each one's authority; the exception, if any, to
-[Child audiences → g](#child-audiences)) is proposed in voice-apps question 3 and not yet approved.
+While a voice app's session runs on an endpoint, the endpoint keeps listening for the other
+triggers that may run there. A second trigger heard during the session is a **nested trigger**:
+
+1. **Only a whole, verified trigger interrupts.** Ordinary speech in the room never does. The
+   session's own speech never fires a trigger: the endpoint runs acoustic echo cancellation on its
+   own playback (on Android phones the platform's echo canceller), and a spotter hit during
+   playback is dropped unless the cancelled signal shows a person spoke. An endpoint that carries a
+   call session must have working echo cancellation, checked on that device before its first
+   session (for the toy room's phone, in VA-P1); a board without one only plays short lines,
+   half duplex ([Device classes](#device-classes)).
+2. **The running session pauses at once.** Its speech stops at the end of the current word, its
+   brain stops receiving audio, so it does not hear the aside, and a short sound marks the switch.
+   Spoken output is paused, never ducked under the other voice.
+3. **The other app answers under its own rules and authority.** The paused app lends it nothing and
+   gives it nothing: no transcript and no context. While a child-audience session is paused, the
+   [child-safety output gate](#child-audiences) also applies to the other app's speech on that
+   endpoint.
+4. **A short aside returns by itself.** After the other app's last reply and 8 s without a
+   follow-up, the paused session resumes at a turn boundary, with a one-line recap in its own
+   voice.
+5. **A long aside backgrounds the session.** If the other app opened a call or asked the user
+   something, the session stays paused with its state kept by its brain. It resumes on its trigger
+   or its resume phrase, and ends normally after 10 minutes without either.
+6. **A stop phrase from an allowed speaker stops whatever is speaking,** the session or the other
+   app.
+7. **Explicit modes are separate.** A mode started on a trusted device runs on that device as its
+   own endpoint; the session pauses while it runs there.
+
+**During a child-audience session, only listed apps.** A parent's verified voice (the
+[speaker gate](#speaker-gating) matching an allowed parent) may invoke the apps the household lists
+for use during child sessions; the list is empty by default. A listed app runs under its own ambient
+authority, as in rule 3, with the [child-safety output gate](#child-audiences) on its speech on that
+endpoint. Every other trigger stays paused, as [Child audiences → g](#child-audiences) says.
+
+_Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr). The
+8 s auto-resume confirmed, echo cancellation required on call endpoints, and the child-session
+exception (D19 (a)) approved 2026-11-29 by him (voice-apps question 3 answers)._
 
 ## Authority
 
@@ -226,16 +301,28 @@ Every voice input has an **input mode**, recorded with everything it causes:
 
 ### Authority levels and escalation
 
-☐ **Pending** (D10, voice-apps question 3): the levels, what each may do, and how an ambient
-request is raised to explicit. Until they are approved, the only ambient authority this spec grants
-is that of [Child audiences → a](#child-audiences) for apps that declare a child audience; no other
-voice app may start from ambient input.
+| Level | Input | What it may do |
+| --- | --- | --- |
+| **V0** | `ambient`, any voice | start a voice app declared safe for anyone, under that app's own execution profile; nothing in the user's fleet |
+| **V1** | `ambient`, and the [speaker gate](#speaker-gating) matches the user | V0, plus apps restricted to that user's voice; it may **propose** fleet work, which does nothing until the user taps it |
+| **V2** | `explicit` | what the user could do by typing, after the read-back of [Voice Activation → Activation Modes](Voice-Activation.md#activation-modes) |
+
+**Escalation is by a tap only.** A V1 proposal is a card on a trusted device showing exactly what
+would run, where it was heard and whose voice it sounded like, with **Do it** and **Ignore**. Only
+what the card shows runs, as the user's own request. No spoken word raises a level: not "yes", and
+not a spoken PIN, because whoever can speak the trigger in the room can speak those too, and everyone
+in the room hears them. A card goes to **one trusted device at a time**, the one Notification
+Routing's [presence-aware resolution](Notification-Routing.md#presence-aware-resolution) picks, never
+to several at once.
+
+A child-audience app never goes above V0 and makes no proposals
+([Child audiences → a](#child-audiences)). _Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr)._
 
 ### The desktop's always-on Manager wake
 
 ☐ **Pending** (D4, voice-apps question 3). Until it is decided,
-[Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening) applies to it
-unchanged.
+[Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening) applies to it as
+written there.
 
 ### Audit
 
@@ -295,8 +382,69 @@ recording indicator: a device with a screen shows a persistent listening mark; a
 uses an LED where it has one; otherwise it plays a periodic soft tone. An always-on endpoint with
 none of these is not allowed.
 
-☐ **Pending** (D9, voice-apps question 3): whether a phone's endpoint mode is a separate endpoint
-app or a native shell around the phone app.
+A phone's endpoint mode is a separate endpoint app: the Android terminal app
+([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
+shell. A phone placed in a shared room holds no account, only its paired device key. How the
+terminal app meets this contract on a phone (the microphone foreground service, kiosk, starting at
+boot, charging) is Phone PWA's; this section holds what every endpoint must do, whatever the device.
+_D9 decided 2026-11-27 by Zahary Karadjov (mobile-pwa question 2, Decision 1; relayed by
+voice-mgr)._
+
+### Health
+
+_Approved 2026-11-27 by Zahary Karadjov, with the outage grouping and the deaf window added
+(voice-apps question 5 answers; relayed by voice-mgr). Worded with mobile-pwa._ An always-on
+endpoint that stops listening fails silently: nobody in the room can tell a deaf phone from a quiet
+one. The hub therefore watches every paired endpoint and says when one stops working.
+
+**The heartbeat.** Every endpoint sends a signed heartbeat every 30 s carrying: its uptime; the
+audio frames processed since the last beat and a percentile of their level; the time of the
+spotter's last hit; and, where the device has them, the Wi-Fi signal strength (RSSI), battery %,
+temperature, charging state and charge-cap state. It carries no audio and no transcript. The
+endpoint registry keeps each endpoint's last heartbeat and derives its state from them:
+
+| State | When | Raised to the operator |
+| --- | --- | --- |
+| **dead** | 3 heartbeats missed in a row | yes |
+| **deaf** | frames arrive, but their level stays flat for 5 minutes while the endpoint is listening (a muted or failed microphone) | yes |
+| **not charging** | a device meant to be on its charger reports it is not charging: usually a power cut or an unplugged charger | yes, with the battery's estimated time left |
+| **hot** | temperature above about 45 °C | yes |
+| **listening** | none of the above | no |
+
+Each raised state is a level-triggered notification in
+[Notification Routing](Notification-Routing.md#level-triggered-condition-mirrored-notifications):
+one item per endpoint and condition (`correlation_id` `endpoint:<device>:<state>`), kept current
+while the condition holds and retracted when it clears. When two or more endpoints of one home
+become dead within the same 90 s, they are raised as **one** item, "likely a power or network
+outage", listing them (`correlation_id` `endpoint-outage:<home>`), in place of one item each. The
+registry and the states are this spec's; the route to the operator is Notification Routing's.
+
+**On reconnecting,** an endpoint sends the charging states and battery levels it recorded while it
+could not reach the hub, so the registry shows how long it ran on battery and whether it drained.
+
+**Recovery.** An endpoint resumes listening after a reboot or a power loss with nobody touching it,
+and never resumes without its [indicator](#voice-endpoints). An endpoint that cannot listen says so
+in its heartbeat rather than going quiet. From a trusted device the operator can restart an
+endpoint's listener or reboot the endpoint. Phones stay on their chargers; when power returns
+before the battery drains nothing is needed, and after a full drain the operator switches the phone
+on by hand (mobile-pwa question 2, decisions 4 and 5, approved 2026-11-27 by Zahary Karadjov).
+
+### Rooms
+
+A home is described as **rooms**, and every endpoint is placed in one room (its room label). A room
+may hold several endpoints, and a home typically has several rooms with an endpoint each, for
+example the room where a game is played, the kitchen and the bedrooms. Rooms are used to:
+
+- **bind a voice app to places:** an app's triggers may be limited to the endpoints of named rooms,
+  and its output endpoint chosen per room, so that a game started in one room answers there and is
+  not started by the same words heard in another;
+- **say where something was heard** in proposals, cues and the audit, in words the user knows
+  ("heard in the kitchen").
+
+Rooms never decide authority or identity: rooms that share open air hear each other, so the
+[arbitration](#arbitration) rules and the speaker gate apply across rooms, and "the home" in
+[Child audiences → g](#child-audiences) is every endpoint of every room. _Room placement approved
+2026-11-27 by Zahary Karadjov (voice-apps question 4 answers; relayed by voice-mgr)._
 
 ### Device classes
 
@@ -305,14 +453,38 @@ app or a native shell around the phone app.
   `RECORD_AUDIO` from Android 14), started while the app is in the foreground
   ([Android foreground service types](https://developer.android.com/develop/background-work/services/fgs/service-types)).
   A web page is not an always-on endpoint: browsers stop capture when the screen turns off.
+  The endpoint app is a separate app
+  ([Phone PWA → The Terminal App](Phone-PWA.md#the-terminal-app-android)), not the phone app or its
+  shell.
 - **Small boards** (Raspberry Pi class) need a USB microphone; whether a spotter fits beside other
-  workloads is measured per device.
+  workloads is measured per device. **Without an echo canceller** such an endpoint is half duplex:
+  it does not listen while it plays sound of its own, and the room's other sources (a TV, a
+  receiver) reach its microphone unfiltered, so only the trigger and the speaker gate keep that
+  sound from acting. _No echo cancellation on the living-room Pi: accepted 2026-11-29 by Zahary
+  Karadjov (voice-apps question 7)._
+  - **Open alternative: software echo cancellation on the board** (WebRTC AEC in PipeWire's
+    echo-cancel module). Its limits: it cancels only what the board itself plays, never a cable box
+    or a TV app, whose sound the board never receives as a reference; it needs PipeWire on the board
+    and the media centre's sound routed through it; and it adds steady CPU load on a slow board.
+    Revisit it when the board plays replies through the room's speakers, when the board's own
+    playback causes missed or false triggers in use, or when the board is replaced by a faster
+    one.
 - <a id="webos-tvs"></a>**webOS TVs** are **output-only** endpoints (`screen`, `speaker`). LG
   states that webOS TV apps cannot capture audio from the built-in microphone, the Magic Remote or a
   connected microphone, and that WebRTC capture is limited to contracted partner apps
   ([LG developer forum, 2024](https://forum.webostv.developer.lge.com/t/audio-user-input/6711);
   [2025](https://forum.webostv.developer.lge.com/t/webrtc-getusermedia-webos-24/27587)). A
-  Developer-Mode web app can show a session and play the hub's audio.
+  Developer-Mode web app can show a session and play the hub's audio. Without any app on the TV, a
+  paired controller can show a short **toast** over whatever is on screen: observed over an HDMI
+  input, Netflix and YouTube on an LG OLED65C21LA (2022), 2026-11-28.
+- **Displays behind an AV receiver** (a Pi, the receiver and a TV in a chain) are brought on screen
+  by the endpoint's own HDMI-CEC Active Source, sent through the media centre that holds the CEC
+  adapter (Kodi's `CECActivateSource`): the receiver and the TV both follow it, even out of a TV
+  app. The receiver's network control (Onkyo eISCP) and the TV's input switch (webOS SSAP) are the
+  fallbacks. Returning to the previous source sets the receiver's input explicitly, because after a
+  TV input switch the receiver follows CEC and may pick the endpoint again. A takeover only selects
+  inputs; it never changes a device's settings. _D21 (a) approved 2026-11-27 by Zahary Karadjov
+  (voice-apps question 4 answers); observed in the watched session of 2026-11-28 (D23)._
 
 ## Characters
 
@@ -386,8 +558,9 @@ f. **A gate before the first session with a child.** No child-audience app runs 
    sessions, and the parent has approved the first session with the child on a trusted device.
 
 g. **The home's other listeners pause.** While a child-audience session runs, every other
-   always-on listener in the home stops acting on triggers. ☐ Whether a parent's explicit nested
-   trigger is an exception is [pending](#nested-triggers-and-task-switching).
+   always-on listener in the home stops acting on triggers, except that a parent's verified voice
+   may invoke the apps listed for child sessions
+   ([Nested triggers](#nested-triggers-and-task-switching), D19).
 
 ## Packaging as Extensions
 
@@ -417,6 +590,7 @@ fleet     = "none"
 language  = "bg"
 prompt    = "prompts/brain.md"
 talker_instructions = "prompts/talker.md"
+operating_mode = "session"
 execution_profile = "${options.profile}"     # names the brain's agent and model
 characters = "${options.characters}"
 end_phrases = ["край на часа"]

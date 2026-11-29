@@ -365,6 +365,7 @@ mod integration_tests {
             files_modified: 0,
             output_bytes: 0,
             last_action: None,
+            commands_run: 0,
             api_calls: 0,
             file_reads: 0,
             file_writes: 0,

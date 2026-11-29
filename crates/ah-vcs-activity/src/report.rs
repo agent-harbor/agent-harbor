@@ -655,7 +655,7 @@ mod tests {
         assert!(text.contains("change=\"edited\""), "{text}");
         assert!(!text.contains("window=\"30d\""), "{text}");
         assert!(
-            text.contains("ah_vcs_activity_info{counting_rules=\"2\",file_type_map=\"1\"} 1\n"),
+            text.contains("ah_vcs_activity_info{counting_rules=\"2\",file_type_map=\"2\"} 1\n"),
             "{text}"
         );
         assert!(text.contains("ah_vcs_activity_last_pass_timestamp_seconds 1700000000\n"));

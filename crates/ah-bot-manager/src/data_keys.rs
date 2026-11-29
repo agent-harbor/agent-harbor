@@ -27,6 +27,11 @@ use crate::error::{BotManagerError, BotManagerResult};
 
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 
+/// A write that changes nothing: on SQLite, the statement that takes the
+/// database's writer for a transaction that reads the DEK before it may
+/// insert one ([`TenantDataKeyManager::get_or_create_dek_in_tx`]).
+const SQLITE_DEK_WRITER_LOCK: &str = "UPDATE tenant_data_keys SET org_id = org_id WHERE 1 = 0";
+
 /// Manager for per-tenant Data Encryption Keys (DEKs).
 ///
 /// Holds an `Arc<Database>` and an `Arc<TokenCipher>` (the master KEK).
@@ -90,6 +95,13 @@ impl TenantDataKeyManager {
         conn: &mut AnyConnection,
         org_id: &str,
     ) -> BotManagerResult<Vec<u8>> {
+        // Write first: this transaction reads the DEK and may then insert
+        // one, and a deferred SQLite transaction that read first fails at
+        // once with SQLITE_BUSY when it must become a writer while another
+        // connection holds the write lock (`crate::sqlite_writer`). Observed
+        // as a 500 from `POST /api/v1/chat/matrix/install` while the
+        // server's start-up tasks were writing.
+        crate::sqlite_writer::take_writer(conn, SQLITE_DEK_WRITER_LOCK).await?;
         if let Some(dek) = self.fetch_dek_in_tx(conn, org_id).await? {
             return Ok(dek);
         }
@@ -348,6 +360,34 @@ mod tests {
         assert!(
             matches!(cross, Err(BotManagerError::AuthFailure)),
             "cross-tenant decrypt must fail with AuthFailure, got {cross:?}"
+        );
+    }
+    /// specs/State-Persistence.md, "A transaction that will write must write
+    /// first": creating a tenant's DEK takes the SQLite writer with its first statement, so a
+    /// concurrent writer that commits while it waits delays it instead of
+    /// failing it with SQLITE_BUSY (a deferred transaction that read first
+    /// could not be promoted once that commit landed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dek_creation_waits_for_a_concurrent_sqlite_writer() {
+        use crate::sqlite_writer::test_support::{file_db, hold_writer, release_later};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = file_db(&dir).await;
+        let manager = TenantDataKeyManager::new(
+            std::sync::Arc::clone(&db),
+            std::sync::Arc::new(TokenCipher::generate()),
+        );
+        let tenant_a = tenant("11111111-1111-1111-1111-111111111111");
+        let blocker = hold_writer(&db, "CREATE TABLE writer_first_probe (x INTEGER)").await;
+        let (wrapped, ()) = tokio::join!(
+            manager.encrypt_for_tenant(&tenant_a, b"token"),
+            release_later(blocker)
+        );
+        let wrapped = wrapped.unwrap_or_else(|error| {
+            panic!("a write-first DEK creation must wait for the active writer: {error}")
+        });
+        assert_eq!(
+            manager.decrypt_for_tenant(&tenant_a, &wrapped).await.expect("decrypt"),
+            b"token"
         );
     }
 }

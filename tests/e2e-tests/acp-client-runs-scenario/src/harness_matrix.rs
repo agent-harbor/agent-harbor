@@ -133,8 +133,8 @@ fn native_tui_unavailable_reason(
     agent_type: AgentType,
     launcher: &AgentLauncher,
 ) -> Option<String> {
-    if !agent_type.supports_native_tui() {
-        return Some(format!("{agent_type:?} does not support NativeTuiHarness"));
+    if let Some(reason) = agent_type.native_tui_host_unavailable_reason() {
+        return Some(reason);
     }
 
     if !launcher.is_agent_available(agent_type) {

@@ -135,8 +135,8 @@ Each entry records the answer and the pages it changed.
    publishes observed demand only, and links to the forecasting work
    ([Score contract § Demand](Review-Bench/Score-Contract.md#demand-observed-only)).
 6. **Production judgments.** **RESOLVED.** Production reviews start recording
-   judgments soon after the fleet moves to Agent Harbor, when `ai --ah-lite`
-   becomes the default launcher. The spec plans for that transition
+   judgments soon after the fleet moves to Agent Harbor, when launching
+   agents through `ah <agent>` becomes the fleet's default. The spec plans for that transition
    ([RVB-AREQ18](Review-Bench/Requirements.md#rvb-areq18-production-reviews-record-judgments-from-the-fleets-move-to-agent-harbor),
    [Data sources § The fleet transition](Review-Bench/Data-Sources.md#the-fleet-transition)).
 7. **Spec structure.** **RESOLVED.** Reviewer coordination has its own spec,

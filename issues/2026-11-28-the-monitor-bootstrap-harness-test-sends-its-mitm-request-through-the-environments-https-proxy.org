@@ -1,0 +1,90 @@
+#+TITLE: The monitor-bootstrap harness test sends its MITM request through the environment's HTTPS proxy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 1474b151da
+  :area: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+  :END:
+
+* Observed
+
+  =test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events=
+  (=crates/ah-cli/tests/monitor_bootstrap_harness.rs=) fails when the
+  environment that runs it exports =HTTPS_PROXY= (as the agent sessions on
+  nixos-ci-bare-002 do), and passes with the proxy variables unset:
+
+  #+begin_example
+  FAIL [   7.061s] (2/6) ah-cli::monitor_bootstrap_harness test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events
+  thread 'test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events' (3567174) panicked at crates/ah-cli/tests/monitor_bootstrap_harness.rs:379:14:
+  send through the MITM: reqwest::Error { kind: Request, url: "https://api.anthropic.test/v1/messages?beta=true", source: hyper_util::client::legacy::Error(Connect, TunnelUnsuccessful) }
+  #+end_example
+
+  #+begin_example
+  PASS [   4.102s] (1/1) ah-cli::monitor_bootstrap_harness test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events
+  #+end_example
+
+  Read at =1474b151da=: the test's =Proxy= fixture builds its client with
+
+  #+begin_src rust
+  let client = reqwest::Client::builder()
+      .use_rustls_tls()
+      .http1_only()
+      .tls_built_in_root_certs(false)
+      .add_root_certificate(
+          reqwest::Certificate::from_pem(ca.cert_pem.as_bytes()).expect("CA cert"),
+      )
+      .resolve(PROVIDER_HOST, addr)
+      .timeout(Duration::from_secs(60))
+      .build()
+      .expect("client");
+  #+end_src
+
+  and =Proxy::send= posts to =https://{PROVIDER_HOST}/v1/messages?beta=true=.
+  =.resolve= pins the host's address but does not stop reqwest from using the
+  system proxy, which it reads from =HTTPS_PROXY= unless the builder calls
+  =.no_proxy()= ([[https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.no_proxy][reqwest ClientBuilder::no_proxy]]).
+  =PROVIDER_HOST= is not in the session's =NO_PROXY=
+  (=localhost,127.0.0.1,::1=), so the request is sent as a =CONNECT= to the
+  environment's proxy instead of to the MITM on =addr=, and the tunnel is
+  refused. The MITM fixtures of the LLM API proxy's own tests build the same
+  client with =.no_proxy()= (=crates/llm-api-proxy/tests/monitor_bootstrap.rs:340=,
+  =crates/llm-api-proxy/tests/notification_injection.rs:440=).
+
+* Expected
+
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  principle 4, "Deterministic by default": a test replaces the network with the
+  proxy and mock infrastructure, so its result cannot depend on whether the
+  shell that runs it exports a proxy. The client should reach the MITM it was
+  pointed at whatever =HTTPS_PROXY= says.
+
+* Evidence
+
+  On nixos-ci-bare-002, in the =harness-messages= working tree (the test file is
+  unchanged from =1474b151da=):
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli -E 'binary(=monitor_bootstrap_harness) & test(test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events)'
+  env -u HTTPS_PROXY -u HTTP_PROXY -u ALL_PROXY -u https_proxy -u http_proxy -u all_proxy \
+    just test-rust-package-focused ah-cli -E 'binary(=monitor_bootstrap_harness) & test(test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events)'
+  #+end_src
+
+  The first fails as quoted under * Observed and the second passes. That the
+  missing =.no_proxy()= is the cause is read from the code above (the client
+  construction in =Proxy::start_for_host= and its use in =Proxy::send=), not
+  traced.
+
+* Suggested direction
+
+  Add =.no_proxy()= to the fixture's client builder, as the LLM API proxy's
+  tests do. Any other client in the file that talks to a local fixture by a
+  resolved host name wants the same.
+
+* Related
+
+  =issues/2026-11-17-140-ah-cli-tests-fail-on-a-clean-agents-tree-on-nixos-ci-bare-002.org=
+  and =issues/2026-11-13-ah-cli-tests-fail-on-a-clean-origin-agents-and-nothing-records-which.org=
+  list this test among clean-tree failures ("a TLS request failure"), with no
+  cause recorded.

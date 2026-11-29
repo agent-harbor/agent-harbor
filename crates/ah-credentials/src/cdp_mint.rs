@@ -169,6 +169,13 @@ pub struct BrowserLaunch {
     pub extra_args: Vec<String>,
     /// How long to wait for the DevTools endpoint.
     pub startup_timeout: Duration,
+    /// Speak DevTools over a pipe pair (`--remote-debugging-pipe`, file
+    /// descriptors 3 and 4) instead of a loopback TCP port. On by default on
+    /// Unix: a TCP DevTools port accepts any local process, of any user, that
+    /// finds it, and the browser holds a signed-in provider session. The
+    /// interactive `ah credentials login` turns it off (its operator attaches
+    /// to the window's port in tests); Windows always uses the port.
+    pub devtools_pipe: bool,
 }
 
 impl BrowserLaunch {
@@ -180,7 +187,13 @@ impl BrowserLaunch {
             headless: false,
             extra_args: Vec::new(),
             startup_timeout: Duration::from_secs(30),
+            devtools_pipe: cfg!(unix),
         }
+    }
+
+    /// Whether this launch uses the DevTools pipe.
+    fn uses_pipe(&self) -> bool {
+        cfg!(unix) && self.devtools_pipe
     }
 
     /// The browser's command line, before the start page.
@@ -199,10 +212,17 @@ impl BrowserLaunch {
     /// off the login Keychain pass the switch through `extra_args`
     /// (`AH_MINT_BROWSER_ARGS`, `specs/CLI/credentials.md`).
     pub(crate) fn args(&self) -> Vec<String> {
+        let devtools = if self.uses_pipe() {
+            // No listening socket at all: only this process holds the pipes.
+            "--remote-debugging-pipe".to_string()
+        } else {
+            // Port 0: Chromium picks a free port and binds it on loopback
+            // only (`--remote-debugging-address` is deliberately never
+            // passed).
+            "--remote-debugging-port=0".to_string()
+        };
         let mut args = vec![
-            // Port 0: Chromium picks a free port and binds it on loopback only
-            // (`--remote-debugging-address` is deliberately never passed).
-            "--remote-debugging-port=0".to_string(),
+            devtools,
             format!("--user-data-dir={}", self.user_data_dir.display()),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
@@ -281,26 +301,90 @@ fn secret_names_among(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<st
         .collect()
 }
 
+/// Where a launched browser speaks DevTools.
+enum Endpoint {
+    /// The loopback WebSocket of `--remote-debugging-port`.
+    WebSocket(String),
+    /// The pipe pair of `--remote-debugging-pipe`, until a client takes it
+    /// (a pipe has exactly one client).
+    #[cfg(unix)]
+    Pipe(std::sync::Mutex<Option<PipePair>>),
+}
+
+/// This side of the DevTools pipes: commands go to the browser's fd 3,
+/// answers come from its fd 4. Messages are NUL-terminated JSON.
+#[cfg(unix)]
+struct PipePair {
+    to_browser: tokio::net::unix::pipe::Sender,
+    from_browser: tokio::io::BufReader<tokio::net::unix::pipe::Receiver>,
+}
+
 /// A running browser with its DevTools endpoint. Dropping it kills the process.
 pub(crate) struct LaunchedBrowser {
     child: Child,
-    pub(crate) ws_url: String,
+    endpoint: Endpoint,
+}
+
+/// The two pipes of `--remote-debugging-pipe`.
+#[cfg(unix)]
+struct DevtoolsPipes {
+    /// This process writes commands here.
+    to_browser: std::os::fd::OwnedFd,
+    /// This process reads answers here.
+    from_browser: std::os::fd::OwnedFd,
+    /// The child's ends (its fd 3 and 4 after the spawn); dropped right after
+    /// it, so a dead browser reads as end of file rather than a hang.
+    child_ends: [std::os::fd::OwnedFd; 2],
+}
+
+/// Two close-on-exec pipes for `--remote-debugging-pipe`, and the `pre_exec`
+/// hook that gives the child the read end of the first as fd 3 and the write
+/// end of the second as fd 4 (as `cdp_enrollment::CdpBrowser` does).
+#[cfg(unix)]
+fn devtools_pipes(command: &mut Command) -> Result<DevtoolsPipes, CdpMintError> {
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    let error =
+        |e: std::io::Error| CdpMintError::Browser(format!("cannot create the DevTools pipes: {e}"));
+    // Both pipes are close-on-exec: only the copies `pre_exec` places on fds
+    // 3 and 4 reach the browser.
+    let (child_commands, commands) = std::io::pipe().map_err(error)?;
+    let (answers, child_answers) = std::io::pipe().map_err(error)?;
+    let (child_read, child_write) = (child_commands.as_raw_fd(), child_answers.as_raw_fd());
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // the async-signal-safe `fcntl` and `dup2`. It first moves both
+    // descriptors above 9 (close-on-exec copies), so placing one on fd 3 can
+    // never clobber the other when it already is fd 3 or 4.
+    unsafe {
+        command.pre_exec(move || {
+            let read = libc::fcntl(child_read, libc::F_DUPFD_CLOEXEC, 10);
+            let write = libc::fcntl(child_write, libc::F_DUPFD_CLOEXEC, 10);
+            if read < 0 || write < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(read, 3) < 0 || libc::dup2(write, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(DevtoolsPipes {
+        to_browser: OwnedFd::from(commands),
+        from_browser: OwnedFd::from(answers),
+        child_ends: [OwnedFd::from(child_commands), OwnedFd::from(child_answers)],
+    })
 }
 
 impl LaunchedBrowser {
     pub(crate) async fn launch(options: &BrowserLaunch) -> Result<Self, CdpMintError> {
-        let port_file = options.user_data_dir.join("DevToolsActivePort");
-        // A stale file from an earlier run would point at a dead port.
-        match std::fs::remove_file(&port_file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(CdpMintError::Browser(format!(
-                    "cannot clear {}: {e}",
-                    port_file.display()
-                )));
-            }
+        #[cfg(unix)]
+        if options.uses_pipe() {
+            return Self::launch_with_pipe(options).await;
         }
+        Self::launch_with_port(options).await
+    }
+
+    /// The command line and environment every launch shares.
+    fn command(options: &BrowserLaunch) -> Command {
         let mut command = Command::new(&options.executable);
         // The browser runs pages from a third party; none of the secrets the
         // caller was handed through its environment (a login password, the
@@ -317,6 +401,74 @@ impl LaunchedBrowser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        command
+    }
+
+    #[cfg(unix)]
+    async fn launch_with_pipe(options: &BrowserLaunch) -> Result<Self, CdpMintError> {
+        let mut command = Self::command(options);
+        let pipes = devtools_pipes(&mut command)?;
+        let spawned = command.spawn();
+        // The browser's own ends were duplicated into it: close them here.
+        drop(pipes.child_ends);
+        let (to_browser, from_browser) = (pipes.to_browser, pipes.from_browser);
+        let child = spawned.map_err(|e| {
+            CdpMintError::Browser(format!(
+                "cannot start {}: {e}",
+                options.executable.display()
+            ))
+        })?;
+        let error = |e: std::io::Error| {
+            CdpMintError::Browser(format!("cannot open the DevTools pipes: {e}"))
+        };
+        let to_browser =
+            tokio::net::unix::pipe::Sender::from_owned_fd(to_browser).map_err(error)?;
+        let from_browser =
+            tokio::net::unix::pipe::Receiver::from_owned_fd(from_browser).map_err(error)?;
+        Ok(Self {
+            child,
+            endpoint: Endpoint::Pipe(std::sync::Mutex::new(Some(PipePair {
+                to_browser,
+                from_browser: tokio::io::BufReader::new(from_browser),
+            }))),
+        })
+    }
+
+    /// A DevTools client of this browser. Over the pipe there is one.
+    pub(crate) async fn devtools(&self) -> Result<Cdp, CdpMintError> {
+        match &self.endpoint {
+            Endpoint::WebSocket(url) => Cdp::connect(url).await,
+            #[cfg(unix)]
+            Endpoint::Pipe(pair) => {
+                let pair = pair
+                    .lock()
+                    .map_err(|_| CdpMintError::Protocol("the DevTools pipe is poisoned".into()))?
+                    .take()
+                    .ok_or_else(|| {
+                        CdpMintError::Protocol("the DevTools pipe already has its client".into())
+                    })?;
+                Ok(Cdp {
+                    socket: Transport::Pipe(Box::new(pair)),
+                    next_id: 0,
+                })
+            }
+        }
+    }
+
+    async fn launch_with_port(options: &BrowserLaunch) -> Result<Self, CdpMintError> {
+        let port_file = options.user_data_dir.join("DevToolsActivePort");
+        // A stale file from an earlier run would point at a dead port.
+        match std::fs::remove_file(&port_file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CdpMintError::Browser(format!(
+                    "cannot clear {}: {e}",
+                    port_file.display()
+                )));
+            }
+        }
+        let mut command = Self::command(options);
         let mut child = command.spawn().map_err(|e| {
             CdpMintError::Browser(format!(
                 "cannot start {}: {e}",
@@ -339,7 +491,7 @@ impl LaunchedBrowser {
                 if let Some((port, path)) = parse_devtools_active_port(&contents) {
                     return Ok(Self {
                         child,
-                        ws_url: format!("ws://127.0.0.1:{port}{path}"),
+                        endpoint: Endpoint::WebSocket(format!("ws://127.0.0.1:{port}{path}")),
                     });
                 }
             }
@@ -366,9 +518,71 @@ impl LaunchedBrowser {
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// How a [`Cdp`] client reaches the browser.
+enum Transport {
+    WebSocket(Box<Socket>),
+    #[cfg(unix)]
+    Pipe(Box<PipePair>),
+}
+
+/// The longest DevTools message read from the pipe (a page's evaluated JSON
+/// stays far below it).
+#[cfg(unix)]
+const MAX_PIPE_MESSAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+impl Transport {
+    async fn send(&mut self, text: String) -> Result<(), String> {
+        match self {
+            Self::WebSocket(socket) => {
+                socket.send(Message::text(text)).await.map_err(|e| e.to_string())
+            }
+            #[cfg(unix)]
+            Self::Pipe(pair) => {
+                use tokio::io::AsyncWriteExt as _;
+                let mut bytes = text.into_bytes();
+                bytes.push(0);
+                pair.to_browser.write_all(&bytes).await.map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// The next text message; `None` once the browser closed the channel.
+    async fn next_text(&mut self) -> Option<Result<String, String>> {
+        match self {
+            Self::WebSocket(socket) => loop {
+                match socket.next().await? {
+                    Ok(Message::Text(text)) => return Some(Ok(text.as_str().to_string())),
+                    Ok(_) => continue,
+                    Err(e) => return Some(Err(e.to_string())),
+                }
+            },
+            #[cfg(unix)]
+            Self::Pipe(pair) => {
+                use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+                let mut bytes = Vec::new();
+                let mut limited = (&mut pair.from_browser).take(MAX_PIPE_MESSAGE_BYTES);
+                match limited.read_until(0, &mut bytes).await {
+                    Ok(0) => None,
+                    Ok(_) if bytes.last() != Some(&0) => {
+                        Some(Err("a DevTools message was cut off or too long".into()))
+                    }
+                    Ok(_) => {
+                        bytes.pop();
+                        Some(
+                            String::from_utf8(bytes)
+                                .map_err(|_| "a DevTools message is not UTF-8".into()),
+                        )
+                    }
+                    Err(e) => Some(Err(e.to_string())),
+                }
+            }
+        }
+    }
+}
+
 /// A minimal CDP client: request/response only, events are skipped.
 pub(crate) struct Cdp {
-    socket: Socket,
+    socket: Transport,
     next_id: u64,
 }
 
@@ -383,7 +597,10 @@ impl Cdp {
                     CdpMintError::Protocol("connecting to the DevTools endpoint timed out".into())
                 })?
                 .map_err(|e| CdpMintError::Protocol(format!("cannot connect to DevTools: {e}")))?;
-        Ok(Self { socket, next_id: 0 })
+        Ok(Self {
+            socket: Transport::WebSocket(Box::new(socket)),
+            next_id: 0,
+        })
     }
 
     /// Send one command and wait for its response, skipping events and other
@@ -401,18 +618,17 @@ impl Cdp {
             request["sessionId"] = json!(session);
         }
         self.socket
-            .send(Message::text(request.to_string()))
+            .send(request.to_string())
             .await
             .map_err(|e| CdpMintError::Protocol(format!("sending {method}: {e}")))?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let frame = tokio::time::timeout(remaining, self.socket.next())
+            let text = tokio::time::timeout(remaining, self.socket.next_text())
                 .await
                 .map_err(|_| CdpMintError::Protocol(format!("{method} timed out")))?
                 .ok_or_else(|| CdpMintError::Protocol("the DevTools connection closed".into()))?
                 .map_err(|e| CdpMintError::Protocol(format!("reading {method}: {e}")))?;
-            let Message::Text(text) = frame else { continue };
             let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
                 continue;
             };
@@ -609,7 +825,7 @@ pub async fn mint_via_cdp(
     request: &ConsentRequest,
 ) -> Result<SecretToken, CdpMintError> {
     let browser = LaunchedBrowser::launch(launch).await?;
-    let outcome = drive(&browser.ws_url, request).await;
+    let outcome = drive(&browser, request).await;
     browser.terminate().await;
     outcome
 }
@@ -651,8 +867,11 @@ pub(crate) async fn attach_first_page(cdp: &mut Cdp) -> Result<(String, String),
     Ok((target_id, session))
 }
 
-async fn drive(ws_url: &str, request: &ConsentRequest) -> Result<SecretToken, CdpMintError> {
-    let mut cdp = Cdp::connect(ws_url).await?;
+async fn drive(
+    browser: &LaunchedBrowser,
+    request: &ConsentRequest,
+) -> Result<SecretToken, CdpMintError> {
+    let mut cdp = browser.devtools().await?;
     let (target_id, session) = attach_first_page(&mut cdp).await?;
 
     let result = drive_page(&mut cdp, &session, request).await;
@@ -769,13 +988,29 @@ pub(crate) async fn click_selector(
     selector: &str,
     what: &str,
 ) -> Result<(), CdpMintError> {
+    let finder = format!(
+        "document.querySelector({})",
+        serde_json::to_string(selector).expect("string serializes")
+    );
+    click_found(cdp, session, &finder, what).await
+}
+
+/// Click the centre of the element the read-only JavaScript expression
+/// `finder` evaluates to (`null` when there is none) with real mouse events
+/// (`isTrusted` clicks). `what` names the element in the error when it is
+/// missing, invisible or disabled; the expression is never reported.
+pub(crate) async fn click_found(
+    cdp: &mut Cdp,
+    session: &str,
+    finder: &str,
+    what: &str,
+) -> Result<(), CdpMintError> {
     let script = format!(
-        "(() => {{ const e = document.querySelector({sel}); if (!e) return null; \
+        "(() => {{ const e = ({finder}); if (!e) return null; \
          e.scrollIntoView({{ block: 'center', inline: 'center' }}); \
          const r = e.getBoundingClientRect(); \
          if (r.width <= 0 || r.height <= 0 || e.disabled) return null; \
-         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()",
-        sel = serde_json::to_string(selector).expect("string serializes"),
+         return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
     );
     // Mouse input only reaches a page the browser treats as the active one.
     cdp.call("Page.bringToFront", json!({}), Some(session)).await?;
@@ -831,7 +1066,7 @@ impl std::fmt::Display for OrgFingerprint {
 pub const DEFAULT_PROBE_BASE_URL: &str = "https://api.anthropic.com";
 
 /// Whether the token may be sent to `base`: `https`, or `http` on loopback.
-fn probe_target_allowed(base: &Url) -> bool {
+pub(crate) fn probe_target_allowed(base: &Url) -> bool {
     match base.scheme() {
         "https" => true,
         "http" => match base.host() {
@@ -914,6 +1149,17 @@ mod tests {
             PathBuf::from("/tmp/profile"),
         );
         let args = launch.args();
+        // Review finding 1 of PR 713: on Unix no DevTools TCP port at all,
+        // which any local process of any user could attach to.
+        #[cfg(unix)]
+        {
+            assert!(args.contains(&"--remote-debugging-pipe".to_string()));
+            assert!(!args.iter().any(|a| a.starts_with("--remote-debugging-port")));
+            let mut port = launch.clone();
+            port.devtools_pipe = false;
+            assert!(port.args().contains(&"--remote-debugging-port=0".to_string()));
+        }
+        #[cfg(not(unix))]
         assert!(args.contains(&"--remote-debugging-port=0".to_string()));
         assert!(args.contains(&"--user-data-dir=/tmp/profile".to_string()));
         assert!(args.contains(&"--password-store=basic".to_string()));

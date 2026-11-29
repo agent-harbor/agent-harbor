@@ -114,8 +114,31 @@ mod task_names {
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
+    pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
+}
+
+/// Start the budget-pause workers (`crate::budget_pause`, Spend
+/// Circuit-Breakers M5): the coordinator, which moves a session whose recorder
+/// reports a tripped budget to `paused_by_budget` and pages its approver, and
+/// the paused-process retirer (round G1), which retires the idle agent process
+/// of such a session once its grace period runs out.
+///
+/// A separate, never-inlined function: `Server::with_state` is a very large
+/// async fn whose poll frame is laid out on the caller's stack, which in a
+/// debug build is a test thread's 2 MiB stack; each statement added to its
+/// body grows that frame (round G1 tipped `evaluation_scheduler_rest` tests
+/// over the limit with two).
+#[inline(never)]
+fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut DependencyTaskGuard) {
+    let coordinator = crate::budget_pause::start_budget_pause_coordinator(state);
+    dependency_tasks.push(
+        task_names::BUDGET_PAUSE_COORDINATOR,
+        coordinator.abort_handle(),
+    );
+    let retirer = crate::budget_pause::start_paused_process_retirer(state);
+    dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -189,6 +212,8 @@ pub struct BoundServer {
     /// SDS5: the token-only session listener, when the embedding daemon
     /// attached one ([`BoundServer::with_session_listener`]).
     session_listener: Option<TcpListener>,
+    /// HTTPS for the main listener (`--rest-tls-dir`); `None` serves plain HTTP.
+    tls: Option<std::sync::Arc<crate::tls_serve::TlsDirSource>>,
     /// The deployment's token issuer, with which the session listener's gate
     /// verifies every token it admits.
     session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
@@ -380,6 +405,13 @@ impl Server {
                 crate::handlers::sessions::allow_unscoped_sessions(&state),
             ),
         ));
+        // Protocol 1.6 core providers (PMON-M4, the operator's decision (2) of
+        // 2026-11-22): the server's own `forge.provider@1.1` for GitHub,
+        // `core:github`, reading GitHub with the server's own token when one is
+        // configured, so a plugin never holds it. Registered before the plugin
+        // host is spawned below, which is told the provider's id (never its
+        // token). Only behind `experimental.plugins`.
+        crate::plugin_core_services::register_configured_core_providers();
         // The REAL-HOSTED platform surface (the production hosted plane): when the
         // deployment is multi-tenant + platform-enabled + NOT on the readiness
         // fixtures path + backed by PostgreSQL, boot the SHARED forced-RLS hosted
@@ -566,14 +598,9 @@ impl Server {
             );
         }
 
-        // Spend Circuit-Breakers M5: a session whose recorder reports a
-        // tripped budget is moved to `paused_by_budget` and its approver is
-        // paged (`crate::budget_pause`).
-        let coordinator = crate::budget_pause::start_budget_pause_coordinator(&state);
-        dependency_tasks.push(
-            task_names::BUDGET_PAUSE_COORDINATOR,
-            coordinator.abort_handle(),
-        );
+        // Spend Circuit-Breakers M5: the budget-pause workers
+        // (`start_budget_pause_workers`).
+        start_budget_pause_workers(&state, &mut dependency_tasks);
 
         // Inbox Prioritization M6: the Manager's evaluation scheduler
         // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
@@ -994,11 +1021,12 @@ impl Server {
         let plugin_host_supervisor = crate::plugin_host_supervisor::PluginHostConfig::from_env()
             .and_then(crate::plugin_host_supervisor::PluginHostSupervisor::spawn_if_enabled)
             .map(std::sync::Arc::new);
-        // X8d: register the running host so the flag-gated plugin install / disable
-        // endpoints can activate a plugin against THIS supervised host. Registered
-        // via a `Weak`, so it never keeps the child alive past `serve()` teardown.
+        // Register the running host so installing an Extension can stage its
+        // UI plugins into THIS supervised host and reload it, and the
+        // per-tenant enablement routes can reload it. Registered via a `Weak`,
+        // so it never keeps the child alive past `serve()` teardown.
         if let Some(supervisor) = &plugin_host_supervisor {
-            crate::plugin_install::register_host_supervisor(supervisor);
+            crate::plugin_host_supervisor::register_host_supervisor(supervisor);
         }
 
         Ok(Self {
@@ -1122,6 +1150,18 @@ impl Server {
                     ])
             }
         };
+        // The three middlewares that read the server's state share one
+        // `Arc<AppState>` instead of each holding a copy of `AppState`.
+        // `from_fn_with_state` clones its state into every request's
+        // middleware future, and in an unoptimized build each nested
+        // `Layer::layer` frame and each such future holds it by value, so
+        // copies of an `AppState` of well over a hundred fields cost the
+        // caller's stack several times over, at layering and on every
+        // request: with three copies, layering the routes took about 1 MiB of
+        // a 2 MiB test thread
+        // (issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org,
+        // issues/2026-11-24-ten-account-limits-api-e2e-tests-overflow-their-test-thread-stack.org).
+        let middleware_state = std::sync::Arc::new(state.clone());
         // SDS5: data endpoints (`/api/v1/chat-history/*`) never take the
         // tenant middleware's unauthenticated tenant-zero path. This layer
         // authenticates their callers (session capability token, UI
@@ -1130,7 +1170,7 @@ impl Server {
         // refuses a session capability token on every other route. See
         // `crate::data_auth`.
         let data_endpoint_auth = axum::middleware::from_fn_with_state(
-            state.clone(),
+            std::sync::Arc::clone(&middleware_state),
             crate::data_auth::data_endpoint_auth_middleware,
         );
         // Tenant middleware resolves TenantContext/TeamContext for every
@@ -1158,7 +1198,7 @@ impl Server {
         // SDK auth middleware: when an AhSdkToken is present, validate its
         // task scope and reject any endpoint outside the SDK allowlist.
         let sdk_auth = axum::middleware::from_fn_with_state(
-            state.clone(),
+            std::sync::Arc::clone(&middleware_state),
             crate::sdk_auth::sdk_auth_middleware,
         );
         // Every genuine by-id session resource is team-owned. Run this
@@ -1166,7 +1206,7 @@ impl Server {
         // and before handlers (including SSE and WebSocket upgrades), so
         // selected-team ownership is a transport-independent invariant.
         let session_team_scope = axum::middleware::from_fn_with_state(
-            state.clone(),
+            std::sync::Arc::clone(&middleware_state),
             handlers::sessions::session_team_scope_middleware,
         );
 
@@ -1399,7 +1439,35 @@ impl Server {
                 "/extensions/:name/credential-status",
                 get(handlers::connector_credentials::extension_credential_status),
             )
-            // Extras management (EX5) — list/info/add/remove/install/publish
+            // Installing an Extension: the one install path (verified, into
+            // the organization's owner grants record, its UI plugins staged
+            // into the plugin host). See extension_install.rs.
+            .route(
+                "/extensions/install/plan",
+                post(handlers::extension_install::plan_install),
+            )
+            .route(
+                "/extensions/install",
+                post(handlers::extension_install::install),
+            )
+            .route(
+                "/extensions/uninstall",
+                post(handlers::extension_install::uninstall),
+            )
+            .route(
+                "/extensions/update",
+                post(handlers::extension_install::update),
+            )
+            .route(
+                "/extensions/:name/grants",
+                get(handlers::extension_install::get_grants)
+                    .put(handlers::extension_install::set_approvals),
+            )
+            .route(
+                "/extensions/:name/grants/revoke",
+                post(handlers::extension_install::revoke_grant),
+            )
+            // Extras management (EX5) — list/info/add/remove/publish
             .route(
                 "/extras",
                 get(handlers::extras::list_extras).post(handlers::extras::add_extra),
@@ -1408,7 +1476,6 @@ impl Server {
                 "/extras/:name",
                 get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
             )
-            .route("/extras/install", post(handlers::extras::install_extra))
             .route("/extras/publish", post(handlers::extras::publish_extra))
             // Per-scope Extras-default editors (EX17) — read/write a scope's
             // enabled Extra set + option overrides in the EX11 `extras` config
@@ -1434,14 +1501,6 @@ impl Server {
             // contribution/event round-trip). Both 404 unless
             // `experimental.plugins` is enabled. See plugin_frames.rs.
             .merge(crate::plugin_frames::routes())
-            // Plugin Framework (EXPERIMENTAL) X8d: the flag-gated production install
-            // activation endpoints — `POST /plugin/extras/install` (resolve an extra
-            // bundle, stage + activate its plugin in the RUNNING supervised host, land
-            // its agent skills) and `POST /plugin/extras/disable` (reverse it). Both
-            // 404 unless `experimental.plugins` is enabled. This is DISTINCT from the
-            // legacy env-setup `/extras/install` installer above, which is untouched.
-            // See plugin_install.rs.
-            .merge(crate::plugin_install::routes())
             // Plugin Framework (EXPERIMENTAL) X9b-2: per-tenant enablement control
             // plane — `POST /plugin/{enable,disable}` scope a plugin to a tenant on
             // the running host (rewrite the enablement file + reload), so a plugin
@@ -4245,6 +4304,7 @@ impl Server {
         Ok(BoundServer {
             listener,
             session_listener: None,
+            tls: None,
             session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
             acp_gateway: self.acp_gateway,
@@ -5433,6 +5493,14 @@ impl BoundServer {
         self
     }
 
+    /// Serve the main listener over HTTPS with the certificate directory's
+    /// files, re-read when their modification time changes
+    /// ([`crate::tls_serve`]). The session listener stays plain loopback HTTP.
+    pub fn with_tls(mut self, tls: std::sync::Arc<crate::tls_serve::TlsDirSource>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
     /// Get the actual local address the server is bound to.
     ///
     /// This is particularly useful when the server was configured to bind to port 0,
@@ -5538,6 +5606,7 @@ impl BoundServer {
         let BoundServer {
             listener,
             session_listener,
+            tls,
             session_tokens,
             app,
             acp_gateway,
@@ -5551,6 +5620,12 @@ impl BoundServer {
             product_worker_pool,
             metrics_listen,
         } = self;
+
+        // The plain listeners drop a client-supplied TLS marker; only
+        // `serve_tls` sets it (`crate::tls_serve::TLS_MARKER_HEADER`).
+        let plain_app = app.clone().layer(axum::middleware::from_fn(
+            crate::tls_serve::strip_tls_marker,
+        ));
 
         // HHP-M1: the runtime watchdog (once per process) and `GET /metrics`
         // on its own listener while this server runs. A metrics listener that
@@ -5576,7 +5651,7 @@ impl BoundServer {
             if let Ok(addr) = session_listener.local_addr() {
                 info!("Serving the token-only session listener on {addr}");
             }
-            let gated = app.clone().layer(axum::middleware::from_fn_with_state(
+            let gated = plain_app.clone().layer(axum::middleware::from_fn_with_state(
                 session_tokens,
                 crate::data_auth::session_listener_gate,
             ));
@@ -5604,12 +5679,21 @@ impl BoundServer {
         // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
         // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
         // https://www.rfc-editor.org/rfc/rfc896
-        let rest_server = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .tcp_nodelay(true)
-        .with_graceful_shutdown(shutdown);
+        let rest_server: std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+        > = match tls {
+            Some(tls) => Box::pin(crate::tls_serve::serve_tls(
+                listener, app, tls, true, shutdown,
+            )),
+            None => Box::pin(std::future::IntoFuture::into_future(
+                axum::serve(
+                    listener,
+                    plain_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .tcp_nodelay(true)
+                .with_graceful_shutdown(shutdown),
+            )),
+        };
 
         // M3: the supervisor's per-bot workers run as a detached task
         // tree owned by the BotSupervisorHandle.  We park the handle on
@@ -6173,6 +6257,7 @@ mod tests {
                 task_names::HISTORY_RETENTION,
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::PAUSED_PROCESS_RETIRER,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6336,6 +6421,7 @@ mod tests {
                 task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
                 task_names::BUDGET_PAUSE_COORDINATOR,
+                task_names::PAUSED_PROCESS_RETIRER,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
