@@ -8,12 +8,14 @@ last_updated: 2026-11-29
 
 <!-- cspell:words textconv autofetch unpushed refmap refspec refspec's injective symref taskpolicy partialclonefilter PRIO NOFOLLOW ELOOP -->
 
-> **Status:** ◐ In progress. RSF-M1 stages 1 to 4 (the fetcher crate,
-> daemon-owned mirrors, rounds and the model store; the repository set, the
-> scheduler with its server dependency task and the finalization nudge,
-> interests, retained commits and the consumer API; the Reprobuild
-> clone-cache mode; the configuration keys and `ah workspace repos`) are
-> implemented, stage 4's tests written but not yet run; RSF-M2 is not. The
+> **Status:** ◐ In progress. RSF-M1 (the fetcher crate, daemon-owned
+> mirrors, rounds and the model store; the repository set, the scheduler
+> with its server dependency task and the finalization nudge, interests,
+> retained commits and the consumer API; the Reprobuild clone-cache mode;
+> the configuration keys and `ah workspace repos`) is complete. RSF-M2 (the
+> workspace feed as a consumer, the multi-tenant `NetworkOnly` mode with
+> per-tenant credentials, the reader relations) is implemented; its
+> amendments await the operator's review. RSF-M3 is planned. The
 > design is approved
 > 2026-11-19 by operator (relayed by fm-mgr), together with the pluggable
 > mirror location (§ "Where it fetches") and the decisions on the badge merge
@@ -50,10 +52,10 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | Reprobuild clone-cache mirror location                      | ✓      | RSF-M1 (stage 3)                  |
 | `[repository-fetcher]` configuration                        | ✓      | RSF-M1 (stage 4)                  |
 | `ah workspace repos` remote state                           | ✓      | RSF-M1 (stage 4)                  |
-| Workspace feed commit producer as a consumer                | ☐      | RSF-M2                            |
-| Multi-tenant (`NetworkOnly`) mode on the fetcher            | ☐      | RSF-M2                            |
-| Per-tenant repository credentials (multi-tenant)            | ☐      | RSF-M2                            |
-| `MirrorReader` ahead/behind and containment helpers         | ☐      | RSF-M2                            |
+| Workspace feed commit producer as a consumer                | ✓      | RSF-M2                            |
+| Multi-tenant (`NetworkOnly`) mode on the fetcher            | ✓      | RSF-M2                            |
+| Per-tenant repository credentials (multi-tenant)            | ✓      | RSF-M2                            |
+| `MirrorReader` ahead/behind and containment helpers         | ✓      | RSF-M2                            |
 | Plugin capability `repositories.read` (promotion monitor)   | ☐      | RSF-M3                            |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
 | Platform SSH-agent socket discovery                         | ☐      | follow-up issue (§ "Credentials") |
@@ -294,7 +296,9 @@ dependency (unlike option B).
   the daemon does, one whose database is PostgreSQL under its project
   materializer directory, and one with an in-memory database only under a
   project materializer directory configured for it, else it runs no fetcher;
-  a multi-tenant server runs none until its `NetworkOnly` mode (RSF-M2).
+  a multi-tenant server runs it in its `NetworkOnly` mode (§ "Credentials";
+  amended in RSF-M2, approval pending operator review), with full mirrors
+  whatever `filter` says.
   Anonymous Git homes go under `repository-fetcher/.scratch`, which no
   organization id can name. An organization id that is not a run of ASCII letters, digits,
   `-` and `_` is refused rather than escaped. Every write to a mirror holds an
@@ -618,32 +622,62 @@ location (launchd's on macOS, `$XDG_RUNTIME_DIR/ssh-agent.socket` or `gcr` on
 Linux) is a filed follow-up
 ([issue](../issues/2026-11-19-the-daemon-does-not-discover-the-platforms-ssh-agent-so-ssh-remotes-stay-auth-required-when-it-was-started-without-one.org)).
 
-**On a multi-tenant server** nothing changes from today: the feed's
-`NetworkOnly` policy (anonymous environment, https/http/git only, host vetting
-and address pinning, `workspace-feed.fetch-allow`;
-[Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)) becomes the
-fetcher's multi-tenant mode, and private repositories wait for scoped
-repository credentials (Workspace-and-Execution-Profiles WA5), as they do now.
+**On a multi-tenant server** the feed's `NetworkOnly` policy (anonymous
+environment, https/http/git only, host vetting and address pinning,
+`workspace-feed.fetch-allow`;
+[Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)) is the fetcher's
+multi-tenant mode. As implemented (amended in RSF-M2, approval pending
+operator review): **every** Git process of a multi-tenant fetcher is
+anonymous, not only its probes and fetches: its local reads and writes of a
+mirror (a mirror's creation, reading tips back, `keep`, a consumer's
+`MirrorReader`) start from the same empty environment with an isolated home,
+which each operation makes fresh and removes when its last process is done,
+so no configuration file of the server account is read anywhere; a URL that
+is not an anonymous network URL (a local path, `file://`, SSH, a remote
+helper) is refused when it is registered, so it gets no model row, and again
+by every round; a multi-tenant reader never fetches lazily; its set is the
+enrolled workspaces' closures alone (the known checkouts of item 2 are the
+daemon's, and a path a tenant's task or session names is never read); and
+session finalization does not nudge it, since a hosted session's workspace
+path is an executor's, not the server's.
 
-☐ Planned (RSF-M2; decided 2026-11-26 by operator, relayed via
-promotions/main-manager/fm-mgr; this wording: approval pending). **Per-tenant
-credentials.** A multi-tenant server fetches a tenant's private repositories
-with that tenant's own credential, so private repositories work in `NetworkOnly`
-mode. It reuses the scoped repository credentials the server already keeps,
-not a second store ([Workspace-Repositories.md](Workspace-Repositories.md),
-"Scoped repository credentials"). A tenant's repository names a credential
-reference. The secret is read from the server's repository credential store
-(`credentials/<org-id>/<reference>.json`, `DirectoryCredentialSource`) only for
-that organization's remote. It is served to the round's Git by a credential
-broker scoped to the remote's fetch URLs, the same way a confined materializer
-fetch receives it. Every other `NetworkOnly` rule stays: the anonymous
-environment, the transport allow-list, host vetting and address pinning, and
-`workspace-feed.fetch-allow`. The secret is never in argv, the mirror's
-configuration, the store or a log. A remote with no reference, or a reference
-the store lacks, is fetched anonymously as today. If the fetch fails, the
-remote is reported `auth_required`, naming the reference but never the secret.
-One organization's mirror is never fetched with another's credential, because
-mirrors are already per organization.
+**Per-tenant credentials** (decided 2026-11-26 by operator, relayed via
+promotions/main-manager/fm-mgr; planned wording of 2026-11-26 approval
+pending; implemented in RSF-M2, this description amended in RSF-M2, approval
+pending operator review). A multi-tenant server fetches a tenant's private
+repositories with that tenant's own credential, so private repositories work
+in `NetworkOnly` mode. It reuses the scoped repository credentials the server
+already keeps, not a second store
+([Workspace-Repositories.md](Workspace-Repositories.md), "Scoped repository
+credentials"). A tenant's repository names a credential reference: the
+`credential` its workspace membership gives the repository, which the
+server's set source reads from the plan of the enrolled workspace's closure.
+The secret is read from the server's repository credential store
+(`<project-materializer-dir>/credentials/<org-id>/<reference>.json`,
+`DirectoryCredentialSource`, with its checks: a plain reference, a private
+file the server's user owns, no symbolic link) only for that organization's
+remote. It is served to the round's Git by the credential broker a confined
+materializer fetch uses, scoped to the round's vetted fetch URLs: the round
+passes `-c credential.helper=cache --socket <broker socket>` and
+`-c credential.useHttpPath=true` to its probe and fetch after the anonymous
+runner's reset of `credential.helper`, and the broker answers Git's stock
+`credential-cache` client for those URLs only, so the secret crosses the
+broker's socket alone. The fetcher accepts only `credential.*` settings from
+the store's side. A remote that several of one organization's workspaces name
+with different references is fetched with the first, in name order, that the
+store holds. Every other `NetworkOnly` rule stays: the anonymous environment,
+the transport allow-list, host vetting and address pinning (a refused host is
+refused before the store is read), no redirect, and
+`workspace-feed.fetch-allow`. The secret is never in argv, the environment,
+the mirror's configuration, the store or a log. A remote with no reference,
+or a reference the store does not serve, is fetched anonymously as before. If
+a round fails, its reason names the reference, never the secret: "fetched
+with credential reference `<ref>`", or the store's reason for each reference
+it could not serve followed by "fetched anonymously"; a refusal by the
+remote is `auth_required`. One organization's mirror is never fetched with
+another's credential: mirrors are per organization, and the reference is
+looked up in the remote's own organization's directory. The broker serves
+HTTP(S) Basic credentials only; SSH remotes stay refused.
 
 ## A round
 
@@ -766,8 +800,9 @@ fetching is **on by default**, every **5 minutes** for active remotes and
 **hourly** for dormant ones. On the daemon this fetches the user's private
 repositories in the background with their own credentials; each round is an
 authenticated access the forge logs (§ "Privacy"). The server keeps the feed's
-current one minute. The workspace feed's own sweep keeps its one minute until
-RSF-M2.
+current one minute. The workspace feed's commit producer, which since RSF-M2
+consumes the fetcher, records at the same interval (amended in RSF-M2,
+approval pending operator review).
 
 As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by operator, relayed by fm-mgr):
 
@@ -997,15 +1032,23 @@ source_checkout)`, `release(remote, consumer, key)`); the pin
      same way, step 2 included when that mirror could not supply the commit
      whole, and verifies the same way.
 
-- ☐ Planned (RSF-M2; answered 2026-11-26 to the promotion monitor, this
-  wording: approval pending): `MirrorReader::ahead_behind(a, b)`, the counts
+- `MirrorReader::ahead_behind(a, b)`, the counts
   `git rev-list --left-right --count a...b` prints, and
   `MirrorReader::contains(tip, commit)`, whether `commit` is reachable from
   `tip` (`merge-base --is-ancestor`). Each answers _unknown_ rather than an
   error when either commit is not in the mirror, so a consumer can tell "not
   fetched yet" from "not contained". These are the Git-visible relations that
   badges, the feed and the promotion monitor need, computed once in the
-  mirror. No consumer runs Git of its own for them.
+  mirror. No consumer runs Git of its own for them. (Answered 2026-11-26 to
+  the promotion monitor; planned wording approval pending; implemented in
+  RSF-M2.) As implemented (amended in RSF-M2, approval pending operator
+  review): both answer `Ok(None)` for unknown, `Ok(Some(..))` for an answer
+  and an error only for a revision that is not one (empty, or starting with
+  `-`) or a read that failed otherwise; a commit counts as held when the
+  mirror, or the reader's transient checkout alternate, has it; neither
+  fetches lazily, whatever the reader was asked; `contains` tells "no"
+  (`merge-base --is-ancestor` exiting 1, which `GitFailure::exit_code`
+  carries) from a failure, and a commit contains itself.
 
 Notifications are not durable. The durable state is current tips plus
 `generation`; a consumer that must not miss a change keeps its own memory (the
@@ -1152,6 +1195,37 @@ and keeps abandoned tips only while a ref holds them, the feed `keep`s every
 tip it records (the boundaries of its `rev-list --not`), replacing the
 "automatic gc off forever" rule of its own cache.
 
+As implemented (amended in RSF-M2, approval pending operator review):
+
+- **When it records.** The consumer task records every declared repository
+  from the model at once, then the repositories of a remote whose
+  `RemoteChanged` arrives (declaring again first when the last declarations
+  did not name the remote), and every repository again every `interval`
+  and when its receiver lagged. It asks for no round: the scheduler fetches.
+  A caller outside the task (`CommitProducer::sweep`, used by tests) asks the
+  fetcher for one round of each remote and then records.
+- **What it reads.** A repository's remote is the one the fetcher registers
+  for the URL its membership gives (the same identity, § "Terms"); a remote
+  the model does not have, or whose state is not `ok` (`pending` included), is
+  reported with its state and the fetcher's reason, and nothing is recorded.
+  The tips of the tracked branches come from `repository_remote_branches` and
+  are checked to be in the mirror (`rev-parse --verify`) before use. Path
+  derivation reads blobs through a reader that may fetch missing ones (a
+  blob-less mirror on a user's machine, under the mirror's lock); a
+  multi-tenant reader never does.
+- **Keeps.** The consumer name is `workspace-feed`; each tracked branch of
+  each workspace's repository has its own key (a digest of the organization,
+  workspace, repository and branch, so the fetcher's tables hold none of
+  them in the clear). A baseline keeps every tip it records; a recorded ref
+  update releases the branch's key and keeps the new tip (a deleted branch
+  only releases). A keep that fails is logged: the next update whose
+  boundary is then gone records, by identity at most once, commits a walk
+  bounded by it would have skipped.
+- **Cadence and switch.** `repository-fetcher.interval` replaces
+  `workspace_feed_sweep_interval`. A server whose fetcher is off
+  (`repository-fetcher.enabled = false`), or that runs none, starts no
+  producer.
+
 ### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
 
 ☐ Planned. Decided 2026-11-26 by operator, relayed via
@@ -1243,7 +1317,12 @@ a consumer started beside the badge detector (`ah_rest_server::vcs_activity_cons
 
 ## Implementation
 
-◐ In progress (RSF-M1 stages 1 to 4; RSF-M2 not started). Crate `crates/ah-repository-fetcher` (the
+◐ In progress (RSF-M1 complete; RSF-M2 implemented: the multi-tenant mode with
+per-tenant credentials, `credentials.rs` and the anonymous `base_runner`, the
+reader relations in `reader.rs`, the server's `server_fetcher_parts` and
+`StoreCredentials` in `ah-rest-server/src/repository_fetcher.rs`, and the
+workspace feed's producer on the fetcher in `ah-rest-server/src/workspace_feed.rs`
+and `workspace_feed_sweep.rs`; RSF-M3 planned). Crate `crates/ah-repository-fetcher` (the
 git runner, URL policies, egress vetting and pinning moved from
 `ah-rest-server/src/workspace_feed.rs`, with `HostResolver` and the outbound
 allow-list passed in; the mirror-location abstraction with the daemon-owned
