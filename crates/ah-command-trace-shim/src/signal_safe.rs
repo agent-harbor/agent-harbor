@@ -27,13 +27,40 @@
 use ah_command_trace_proto::{COMMAND_END_FRAME_LEN, CommandEnd};
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// Nanoseconds since the Unix epoch. `SystemTime::now` is `clock_gettime`,
-/// which is async-signal-safe.
+/// Nanoseconds since the Unix epoch, from a context that may be a signal
+/// handler. On Linux `SystemTime::now`, which is `clock_gettime`
+/// (async-signal-safe). On macOS the `gettimeofday` trap ([`trap`]), since
+/// `clock_gettime` is a libc symbol another library may interpose; it has
+/// microsecond resolution, and every start and end time comes from here, so
+/// they stay comparable.
 pub(crate) fn now_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
+    #[cfg(target_os = "macos")]
+    {
+        let mut tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        // SAFETY: the kernel writes one `timeval` into the local; no time
+        // zone, no absolute time.
+        match unsafe {
+            trap::call3(
+                trap::SYS_GETTIMEOFDAY,
+                &mut tv as *mut libc::timeval as usize,
+                0,
+                0,
+            )
+        } {
+            Ok(_) => (tv.tv_sec as u64).saturating_mul(1_000_000_000) + tv.tv_usec as u64 * 1_000,
+            Err(_) => 0,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    }
 }
 
 /// How many children a process can have started and not yet reaped through a
@@ -292,51 +319,66 @@ pub(crate) enum FrameWriteError {
     Torn,
 }
 
-/// `write(2)` that no hook sees, neither the shim's nor any other library's:
-/// the system call itself. Returns the byte count, or -1 with `errno` set.
+/// System calls issued as traps, which no interposer can reach (macOS).
 ///
-/// On Linux that is `syscall(SYS_write, …)`: `LD_PRELOAD` interposes symbols,
-/// and nobody interposes `syscall`.
-///
-/// On macOS `libc::write` is not enough. dyld skips an image's *own*
-/// `__interpose` tuples for that image's calls, but it applies every other
-/// image's tuples to them, so the shim's `write` enters the `write` hook of
-/// any other inserted library. From a signal handler that is a deadlock when
-/// the hook takes a lock the interrupted code holds (reprobuild's monitor
-/// shim does: issue
+/// dyld skips an image's *own* `__interpose` tuples for that image's calls,
+/// but it applies every other image's tuples to them, so a call the shim
+/// makes through a libc symbol (`write`, `getpid`, `fstat`, `clock_gettime`,
+/// and `__error` for `errno`) enters the hook of any other inserted library
+/// that interposes it. From a signal handler that is a deadlock when the hook
+/// takes a lock the interrupted code holds: reprobuild's monitor shim takes
+/// one in its `write` hook (issue
 /// `2026-11-28-on-macos-the-command-trace-shims-signal-context-write-reaches-other-libraries-write-hooks-and-deadlocks-them`).
-/// `syscall(2)` is deprecated on macOS and is itself an interposable symbol,
-/// so the trap is issued inline: no call leaves this function, and no
-/// `__interpose` tuple can reach it. The BSD convention on both
-/// architectures: the call number (`SYS_write` = 4, in the Unix class
-/// `0x2000000` on x86_64) in `x16`/`rax`, arguments in the C argument
-/// registers, and on failure the carry flag set with the errno value in
-/// `x0`/`rax`
+/// The signal path therefore makes no libc call at all: each system call is
+/// issued inline, and its error comes back as the trap's return value, never
+/// through `errno`. `syscall(2)` would not do: it is deprecated on macOS and
+/// is itself a symbol another library can interpose.
+///
+/// The BSD convention on both architectures: the call number in `x16` (arm64,
+/// `svc #0x80`) or in `rax` within the Unix class `0x2000000` (x86_64,
+/// `syscall`), arguments in the C argument registers, and on failure the
+/// carry flag set with the errno value in `x0`/`rax`
 /// (https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/syscalls.master,
 /// https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
-unsafe fn raw_write(fd: i32, buf: &[u8]) -> isize {
-    #[cfg(target_os = "linux")]
-    {
-        unsafe { libc::syscall(libc::SYS_write, fd, buf.as_ptr(), buf.len()) as isize }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        const SYS_WRITE: usize = 4;
+#[cfg(target_os = "macos")]
+mod trap {
+    /// `write(int fd, user_addr_t cbuf, user_size_t nbyte)`.
+    pub(super) const SYS_WRITE: usize = 4;
+    /// `getpid(void)`.
+    pub(super) const SYS_GETPID: usize = 20;
+    /// `gettimeofday(struct timeval *tp, struct timezone *tzp, uint64_t
+    /// *mach_absolute_time)`: the kernel fills `tp` itself
+    /// (`bsd/kern/kern_time.c`).
+    pub(super) const SYS_GETTIMEOFDAY: usize = 116;
+    /// `fstat64(int fd, user_addr_t ub)`: a `struct stat` with 64-bit inode
+    /// numbers, the layout `libc::stat` has on this platform.
+    pub(super) const SYS_FSTAT64: usize = 339;
+
+    /// Issue system call `nr` with three arguments: `Ok` with its first
+    /// return value, or `Err` with the errno value it failed with. Touches no
+    /// memory but what the call itself reads or writes, and never `errno`.
+    ///
+    /// # Safety
+    ///
+    /// The arguments must be valid for system call `nr`; a pointer argument
+    /// must point to memory the call may read or write.
+    #[inline(always)]
+    pub(super) unsafe fn call3(nr: usize, a0: usize, a1: usize, a2: usize) -> Result<usize, i32> {
         let ret: usize;
         let failed: usize;
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: the write trap with a live buffer; the kernel reads only
-        // `buf`. It returns a second value in x1, clobbered here, and sets
-        // the flags, which `cset` reads.
+        // SAFETY: the caller's contract. The kernel returns a second value in
+        // x1 and may change x16; both are clobbered here. It sets the carry
+        // flag on failure, which `cset` reads.
         unsafe {
             std::arch::asm!(
                 "svc #0x80",
                 "cset {failed}, cs",
                 failed = lateout(reg) failed,
-                inlateout("x16") SYS_WRITE => _,
-                inlateout("x0") fd as usize => ret,
-                inlateout("x1") buf.as_ptr() => _,
-                in("x2") buf.len(),
+                inlateout("x16") nr => _,
+                inlateout("x0") a0 => ret,
+                inlateout("x1") a1 => _,
+                in("x2") a2,
                 options(nostack),
             );
         }
@@ -349,33 +391,105 @@ unsafe fn raw_write(fd: i32, buf: &[u8]) -> isize {
                 "setc {failed:l}",
                 "movzx {failed:e}, {failed:l}",
                 failed = lateout(reg) failed,
-                inlateout("rax") 0x200_0000 | SYS_WRITE => ret,
-                in("rdi") fd as usize,
-                in("rsi") buf.as_ptr(),
-                inlateout("rdx") buf.len() => _,
+                inlateout("rax") 0x200_0000 | nr => ret,
+                in("rdi") a0,
+                in("rsi") a1,
+                inlateout("rdx") a2 => _,
                 lateout("rcx") _,
                 lateout("r11") _,
                 options(nostack),
             );
         }
         if failed != 0 {
-            // SAFETY: this thread's errno slot.
-            unsafe { *errno_location() = ret as libc::c_int };
-            return -1;
+            Err(ret as i32)
+        } else {
+            Ok(ret)
         }
-        ret as isize
     }
 }
 
-fn errno_location() -> *mut libc::c_int {
+/// `write(2)` that no hook sees, neither the shim's nor any other library's:
+/// the byte count, or the errno value it failed with. On macOS the trap
+/// ([`trap`]); on Linux `syscall(SYS_write, …)`, since `LD_PRELOAD`
+/// interposes symbols and nobody interposes `syscall`. The Linux call sets
+/// `errno`, which is read here and put back as it was.
+unsafe fn raw_write(fd: i32, buf: &[u8]) -> Result<usize, i32> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: a live buffer the kernel only reads.
+        unsafe {
+            trap::call3(
+                trap::SYS_WRITE,
+                fd as usize,
+                buf.as_ptr() as usize,
+                buf.len(),
+            )
+        }
+    }
     #[cfg(target_os = "linux")]
     {
-        unsafe { libc::__errno_location() }
+        let _errno = ErrnoGuard::save();
+        // SAFETY: a live buffer the kernel only reads.
+        let n = unsafe { libc::syscall(libc::SYS_write, fd, buf.as_ptr(), buf.len()) };
+        if n < 0 {
+            // SAFETY: this thread's errno slot.
+            Err(unsafe { *errno_location() })
+        } else {
+            Ok(n as usize)
+        }
     }
-    #[cfg(not(target_os = "linux"))]
+}
+
+/// This process's pid, from a context that may be a signal handler: the
+/// trap on macOS ([`trap`]), `getpid` on Linux.
+pub(crate) fn getpid() -> u32 {
+    #[cfg(target_os = "macos")]
     {
-        unsafe { libc::__error() }
+        // SAFETY: getpid takes no arguments and cannot fail.
+        unsafe { trap::call3(trap::SYS_GETPID, 0, 0, 0) }.map_or(0, |pid| pid as u32)
     }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getpid cannot fail.
+        unsafe { libc::getpid() as u32 }
+    }
+}
+
+/// `(st_dev, st_ino)` of descriptor `fd`, or `None` when it is not open: what
+/// [`ah_command_trace_client::CommandTraceClient::owns_connection_identified_by`]
+/// compares, learned from a context that may be a signal handler (the trap
+/// on macOS, [`trap`]; `fstat` on Linux, with `errno` put back).
+// `dev_t` is `i32` on macOS and `u64` on 64-bit Linux, so the casts are
+// needed on one and redundant on the other.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn descriptor_identity(fd: i32) -> Option<(u64, u64)> {
+    // SAFETY: an all-zero `stat` is a valid value of the plain C struct.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    #[cfg(target_os = "macos")]
+    // SAFETY: the kernel writes one `struct stat` (64-bit inodes) into the
+    // local buffer.
+    let ok = unsafe {
+        trap::call3(
+            trap::SYS_FSTAT64,
+            fd as usize,
+            &mut stat as *mut libc::stat as usize,
+            0,
+        )
+    }
+    .is_ok();
+    #[cfg(target_os = "linux")]
+    let ok = {
+        let _errno = ErrnoGuard::save();
+        // SAFETY: fstat writes into the local, correctly sized buffer.
+        unsafe { libc::fstat(fd, &mut stat) == 0 }
+    };
+    ok.then_some((stat.st_dev as u64, stat.st_ino as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn errno_location() -> *mut libc::c_int {
+    // SAFETY: glibc's accessor for this thread's errno slot.
+    unsafe { libc::__errno_location() }
 }
 
 /// Restores the calling thread's `errno` when dropped. A hook that may run in
@@ -383,15 +497,27 @@ fn errno_location() -> *mut libc::c_int {
 /// interrupted code that may be about to read `errno`, and a failure inside
 /// the hook (an `fstat` on a descriptor the program closed) must not show
 /// there.
-pub(crate) struct ErrnoGuard(libc::c_int);
+///
+/// On macOS it saves nothing: the signal path makes no libc call there
+/// ([`trap`]), so nothing it does changes `errno`, and reading it would mean
+/// calling `__error`, which another library may interpose.
+pub(crate) struct ErrnoGuard(#[cfg(target_os = "linux")] libc::c_int);
 
 impl ErrnoGuard {
     pub(crate) fn save() -> Self {
-        // SAFETY: this thread's errno slot.
-        Self(unsafe { *errno_location() })
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: this thread's errno slot.
+            Self(unsafe { *errno_location() })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self()
+        }
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ErrnoGuard {
     fn drop(&mut self) {
         // SAFETY: as in `save`.
@@ -404,33 +530,27 @@ impl Drop for ErrnoGuard {
 /// handler's caller may be about to read it.
 pub(crate) fn write_frame(fd: i32, end: &CommandEnd) -> Result<(), FrameWriteError> {
     let frame: [u8; COMMAND_END_FRAME_LEN] = end.encode_request_frame();
-    let errno = errno_location();
-    // SAFETY: `errno` is this thread's errno slot.
-    let saved_errno = unsafe { *errno };
     let mut written = 0usize;
-    let result = loop {
+    loop {
         if written == frame.len() {
-            break Ok(());
+            return Ok(());
         }
         // SAFETY: writes from a live stack buffer.
-        let n = unsafe { raw_write(fd, &frame[written..]) };
-        if n > 0 {
-            written += n as usize;
-            continue;
+        match unsafe { raw_write(fd, &frame[written..]) } {
+            Ok(0) => {}
+            Ok(n) => {
+                written += n;
+                continue;
+            }
+            Err(libc::EINTR) => continue,
+            Err(_) => {}
         }
-        // SAFETY: as above.
-        if n < 0 && unsafe { *errno } == libc::EINTR {
-            continue;
-        }
-        break Err(if written == 0 {
+        return Err(if written == 0 {
             FrameWriteError::NothingWritten
         } else {
             FrameWriteError::Torn
         });
-    };
-    // SAFETY: as above.
-    unsafe { *errno = saved_errno };
-    result
+    }
 }
 
 #[cfg(test)]
@@ -537,6 +657,7 @@ mod tests {
         assert!(pending.push(1, &end(999, 0)));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_errno_guard_restores_errno() {
         // SAFETY: this thread's errno slot.
@@ -579,5 +700,49 @@ mod tests {
         );
         // SAFETY: as above.
         unsafe { libc::close(fds[0]) };
+    }
+
+    /// The signal-path helpers agree with the libc calls they replace.
+    #[test]
+    fn the_signal_path_helpers_agree_with_libc() {
+        // SAFETY: getpid cannot fail.
+        assert_eq!(getpid(), unsafe { libc::getpid() } as u32);
+
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let ours = now_ns();
+        assert!(
+            ours.abs_diff(wall) < 1_000_000_000,
+            "now_ns {ours} is not within 1 s of SystemTime::now {wall}"
+        );
+
+        let file = tempfile::tempfile().expect("a temporary file");
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+        // SAFETY: fstat into a local buffer, of a descriptor this test owns.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+        #[allow(clippy::unnecessary_cast)]
+        let expected = (stat.st_dev as u64, stat.st_ino as u64);
+        assert_eq!(descriptor_identity(fd), Some(expected));
+        assert_eq!(descriptor_identity(-1), None);
+    }
+
+    /// A failed write reports its errno value and leaves `errno` as it was.
+    #[test]
+    fn a_failed_raw_write_returns_its_errno_and_leaves_errno_alone() {
+        // SAFETY: this thread's errno slot.
+        #[cfg(target_os = "macos")]
+        let errno = unsafe { libc::__error() };
+        #[cfg(target_os = "linux")]
+        let errno = errno_location();
+        // SAFETY: as above.
+        unsafe { *errno = libc::EAGAIN };
+        // SAFETY: a write to a descriptor that is not open.
+        assert_eq!(unsafe { raw_write(-1, b"x") }, Err(libc::EBADF));
+        assert_eq!(descriptor_identity(-1), None);
+        // SAFETY: as above.
+        assert_eq!(unsafe { *errno }, libc::EAGAIN);
     }
 }
