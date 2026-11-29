@@ -224,3 +224,38 @@ proc looksLikeSecureDesktopPrompt*(ppm: string): bool =
   let corner = meanLuma(ppm, w, off, w - 2 * cw, ch, w - cw, 2 * ch)
   let centre = meanLuma(ppm, w, off, w div 2 - cw, h div 2 - ch, w div 2 + cw, h div 2 + ch)
   corner >= 25.0 and corner <= 110.0 and centre >= 200.0
+
+proc credentialKeys*(lines: openArray[string],
+                     known: openArray[(string, string)]): (string, seq[seq[string]]) =
+  ## The account and the chords that answer a standard user's prompt, from
+  ## what the prompt shows. ``known`` is the administrators whose passwords
+  ## the host holds, in order of preference. The prompt preselects one
+  ## administrator (its name alone on a line, or as COMPUTER\name, its
+  ## password field focused): if it is a known one, type its password and
+  ## Enter. With a user name field instead, type the first known account's
+  ## name, Tab, its password, Enter. Anything else raises ValueError and types
+  ## nothing: a password never goes to an account it does not belong to.
+  for (user, password) in known:
+    let u = user.toLowerAscii()
+    for line in lines:
+      let n = normalized(line)
+      if n == u or n.endsWith("\\" & u):
+        return (user, chordsForText(password) & @[@["KEY_ENTER"]])
+  for line in lines:
+    let n = normalized(line)
+    if "user name" in n or n == "username":
+      let (user, password) = known[0]
+      return (user, chordsForText(user) & @[@["KEY_TAB"]] & chordsForText(password) & @[@["KEY_ENTER"]])
+  raise newException(ValueError, "the prompt preselects no administrator whose password the host holds, and shows no user name field")
+
+proc looksLikeMsiName*(programName: string): bool =
+  ## Whether the program the prompt names is a Windows Installer package:
+  ## Windows names it by its installer-cache copy, `<hex>.msi`. Its last
+  ## word must end in "msi" after at least three characters. OCR is not
+  ## trusted with the rest: it drops the dot ("94e33msi"), misreads hex
+  ## digits ("sddfamsi" for 8ddfa.msi) and reads the icon as a stray word in
+  ## front; the publisher check is the strict one.
+  let words = programName.toLowerAscii().splitWhitespace()
+  if words.len == 0: return false
+  let w = words[^1]
+  w.endsWith("msi") and w.strip(chars = {'.'}).len >= 6

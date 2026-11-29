@@ -17,6 +17,11 @@
 ## OCR. The spec text describing the check (Packaging.md, "Windows
 ## Updates") is still proposed, pending his approval.
 ##
+## Key input decided by Zahary Karadjov, 2026-11-29
+## (bpp-answers-2026-11-29-uac-4.md): keep `virsh send-key` through gosti's
+## exported `checkedVirsh` passthrough, isolated in `sendChord`, and switch
+## to gosti's own method once gosti-pm adds it (see below).
+##
 ## What it proves:
 ##   - an update started unelevated, by the logged-on user, really asks UAC:
 ##     the helper does not bypass consent;
@@ -256,20 +261,25 @@ proc ocrFacts(r: var Runner, frame: string): PromptFacts =
   ## The prompt's text, read by OCR from a saved frame.
   readPrompt(r.screen(frame, capture = false))
 
-proc pressAnswer(r: var Runner, answer: string, credentials: bool,
+proc pressAnswer(r: var Runner, answer: string, credentialLines: seq[string],
                  adminPassword: string): seq[string] =
   ## The prompt's buttons have access keys (Alt+Y, Alt+N). A standard user's
-  ## prompt has its password field focused; Enter is then its default button
-  ## (Yes).
+  ## prompt (``credentialLines`` not empty: its OCR lines) is accepted with
+  ## the credentials of the administrator it preselects, when the host holds
+  ## them (`credentialKeys`); Enter is then its default button (Yes).
   if answer == "decline":
     r.sendChord(@["KEY_LEFTALT", "KEY_N"])
     return @["KEY_LEFTALT+KEY_N"]
-  if credentials:
-    for chord in chordsForText(adminPassword):
+  if credentialLines.len > 0:
+    # The administrators whose passwords the host holds: the test's own
+    # uac-admin first, then the golden's admin (the account the host's ssh
+    # uses). Windows preselects one of them; on the test VM it was admin.
+    let (who, chords) = credentialKeys(credentialLines,
+      [("uac-admin", adminPassword), ("admin", guestPassword())])
+    for chord in chords:
       r.sendChord(chord)
       sleep(80)
-    r.sendChord(@["KEY_ENTER"])
-    return @["<password>", "KEY_ENTER"]
+    return @["<" & who & "'s password>", "KEY_ENTER"]
   r.sendChord(@["KEY_LEFTALT", "KEY_Y"])
   @["KEY_LEFTALT+KEY_Y"]
 
@@ -306,7 +316,11 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
     # the header). Activate the newest taskbar button (the UAC one) from the
     # keyboard, at most every 20 s; look again before Enter, which on the
     # prompt itself would choose its focused button (No).
-    if epochTime() - consentSince > 5 and epochTime() - activatedAt > 20:
+    # Not before 15 s: a prompt that is not held back comes up by itself
+    # within seconds of consent.exe starting, and one that comes up between
+    # the check below and Enter takes that Enter (on the test VM, a uac-user
+    # accept was cancelled that way when activation started after 5 s).
+    if epochTime() - consentSince > 15 and epochTime() - activatedAt > 20:
       r.say(step & ": consent.exe runs but the prompt is not on screen; activating the last taskbar button (Win+T, End, Enter)")
       r.sendChord(@["KEY_LEFTMETA", "KEY_T"]); sleep(1000)
       r.sendChord(@["KEY_END"]); sleep(1000)
@@ -322,11 +336,38 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
       continue
     sleep(1000)
   result.waitedSec = epochTime() - start
+  # The layout appears before the prompt has finished drawing (a uac-user
+  # frame on the test VM had no account and no buttons yet): let it settle,
+  # and read a fresh frame.
+  sleep(3000)
+  inc n
+  frame = dir / ("frame-" & align($n, 3, '0') & ".png")
+  r.backend.captureScreenshot(r.vm, frame)
   result.frame = frame
-  # Answer first. Whether the prompt asks for credentials is known before
-  # OCR: only a standard user's does.
-  let credentials = r.opts.account == "uac-user"
-  result.answeredWith = r.pressAnswer(answer, credentials, adminPassword)
+  # Answer first. A standard user's prompt is the exception: which account
+  # it offers decides what to type, so its frame is read before accepting
+  # (the password must never go to another account).
+  copyFile(frame, dir / "prompt.png")
+  var credentialLines: seq[string]
+  if r.opts.account == "uac-user" and answer == "accept":
+    result.facts = r.ocrFacts(dir / "prompt.png")
+    # Still no account on it: read one more fresh frame.
+    try: discard credentialKeys(result.facts.lines, [("uac-admin", "x"), ("admin", "x")])
+    except ValueError:
+      r.say(step & ": the prompt shows no known account yet; reading a fresh frame")
+      inc n
+      frame = dir / ("frame-" & align($n, 3, '0') & ".png")
+      r.backend.captureScreenshot(r.vm, frame)
+      result.frame = frame
+      copyFile(frame, dir / "prompt.png")
+      result.facts = r.ocrFacts(dir / "prompt.png")
+    credentialLines = result.facts.lines
+    if credentialLines.len == 0: credentialLines = @[""]
+  try:
+    result.answeredWith = r.pressAnswer(answer, credentialLines, adminPassword)
+  except ValueError as e:
+    r.say(step & ": not answered: " & e.msg)
+    result.answeredWith = @["<none: " & e.msg & ">"]
   r.say(step & ": answered " & result.answeredWith.join(" ") & " " &
         formatFloat(epochTime() - consentSince, ffDecimal, 1) & " s after consent.exe started")
   # The prompt is gone once consent.exe exits.
@@ -336,8 +377,8 @@ proc answerPrompt(r: var Runner, step, answer, adminPassword: string): PromptRec
       result.closed = true
       break
   # Then read what the prompt said, from the frame it was answered on.
-  copyFile(frame, dir / "prompt.png")
-  result.facts = r.ocrFacts(dir / "prompt.png")
+  if result.facts.lines.len == 0:
+    result.facts = r.ocrFacts(dir / "prompt.png")
   r.say(step & ": prompt: program '" & result.facts.programName & "', publisher '" &
         result.facts.publisher & "', origin '" & result.facts.fileOrigin & "'" &
         (if result.facts.credentials: ", asks for credentials" else: ""))
@@ -478,10 +519,12 @@ proc cmdRun(o: Options): int =
       if not prompt.facts.verified: problems.add("the prompt shows no verified publisher")
       if not publisherMatches(prompt.facts.publisher, publisher):
         problems.add("the prompt's publisher '" & prompt.facts.publisher & "' is not the signer's '" & publisher & "'")
-      if not prompt.facts.programName.toLowerAscii().endsWith(".msi"):
+      if not looksLikeMsiName(prompt.facts.programName):
         problems.add("the prompt's program '" & prompt.facts.programName & "' is not a Windows Installer package")
       if prompt.facts.credentials != (o.account == "uac-user"):
         problems.add("the prompt " & (if prompt.facts.credentials: "asks" else: "does not ask") & " for credentials")
+      if prompt.answeredWith.len == 0 or prompt.answeredWith[0].startsWith("<none"):
+        problems.add("the prompt was not answered: " & prompt.answeredWith.join(" "))
       if not prompt.closed: problems.add("the prompt did not close after " & prompt.answeredWith.join(" "))
       record(step & ": Windows Installer's UAC prompt for the signed package, answered " & answer,
              (if problems.len == 0: "pass" else: "FAIL"), problems.join("; "))

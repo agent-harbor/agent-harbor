@@ -203,3 +203,44 @@ suite "secure desktop layout":
   test "anything but a binary PPM is refused":
     expect ValueError: discard looksLikeSecureDesktopPrompt("\x89PNG\r\n")
     expect ValueError: discard looksLikeSecureDesktopPrompt("P6\n10 10\n255\nshort")
+
+suite "credential keys":
+  let known = @[("uac-admin", "Ab1!"), ("admin", "Cd2!")]
+  # The standard user's prompt as OCR read it on the test VM (2026-11-29):
+  # the golden's own "admin" is preselected, its password field focused.
+  let real = @["User Account Control", "Do you want to allow this app to make",
+    "changes to your device?", "B a3fa8.msi", "Verified publisher: Agent Harbor E2E Test",
+    "File origin: Hard drive on this computer", "Show more details",
+    "To continue, enter an admin usemame and password.", "admin",
+    "REPRO-N226DFJUD\\admin", "More choices"]
+  test "the preselected administrator is one we know: its password, then Enter":
+    let (who, k) = credentialKeys(real, known)
+    check who == "admin"
+    check k == chordsForText("Cd2!") & @[@["KEY_ENTER"]]
+  test "uac-admin preselected":
+    let (who, k) = credentialKeys(@["To continue, enter an admin username and password.", "uac-admin", "PC\\uac-admin", "More choices"], known)
+    check who == "uac-admin"
+    check k == chordsForText("Ab1!") & @[@["KEY_ENTER"]]
+  test "a user name field: the first known account's name, Tab, its password, Enter":
+    let (who, k) = credentialKeys(@["To continue, enter an admin username and password.", "User name", "Password"], known)
+    check who == "uac-admin"
+    check k == chordsForText("uac-admin") & @[@["KEY_TAB"]] & chordsForText("Ab1!") & @[@["KEY_ENTER"]]
+  test "an account we do not know is refused, nothing typed":
+    expect ValueError:
+      discard credentialKeys(@["To continue, enter an admin username and password.", "someone", "PC\\someone"], known)
+  test "a line that only contains a known name is not that account":
+    expect ValueError:
+      discard credentialKeys(@["To continue, enter an admin username and password.", "notadmin"], known)
+
+suite "package name":
+  test "the installer-cache names OCR read on the test VM":
+    # The prompt's icon reads as a stray "B", and OCR sometimes drops the
+    # dot (2026-11-29, uac-user runs 1 and 2).
+    check looksLikeMsiName("1b0413.msi")
+    check looksLikeMsiName("B a3fa8.msi")
+    check looksLikeMsiName("B 94e33msi")
+    check looksLikeMsiName("B | sddfamsi")  # "8ddfa.msi": 8 read as s, the dot dropped
+  test "other programs are not":
+    check not looksLikeMsiName("Windows Command Processor")
+    check not looksLikeMsiName("")
+    check not looksLikeMsiName("msi")
