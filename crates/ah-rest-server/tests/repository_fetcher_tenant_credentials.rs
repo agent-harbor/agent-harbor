@@ -212,7 +212,10 @@ async fn a_tenants_private_remote_is_fetched_with_its_own_credential_only() {
         .with_max_level(tracing::Level::DEBUG)
         .with_ansi(false)
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // Global, not per thread: the fetcher logs from the runtime's worker
+    // and blocking threads, which a thread-local default would not see. The
+    // test is alone in its binary.
+    tracing::subscriber::set_global_default(subscriber).expect("the test's subscriber");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let served = dir.path().join("served");
@@ -441,6 +444,10 @@ async fn a_tenants_private_remote_is_fetched_with_its_own_credential_only() {
         .collect();
     let log_text = String::from_utf8_lossy(&captured.0.lock().expect("log")).into_owned();
     log.record(format_args!("log:\n{log_text}"));
+    assert!(
+        log_text.contains("repository fetcher") && log_text.contains("missing-ref"),
+        "vacuity: the log captured the fetcher's own lines, from its worker threads"
+    );
     for secret in [SECRET_A, SECRET_B] {
         assert!(!contains(&mirror_bytes, secret), "a secret is in a mirror");
         assert!(!contains(&db_bytes, secret), "a secret is in the database");
