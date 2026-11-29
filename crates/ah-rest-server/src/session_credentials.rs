@@ -360,6 +360,11 @@ mod tests {
                 executor: Some("exec-a".to_string()),
                 origin_front_end: Default::default(),
                 host: None,
+                title: None,
+                description: None,
+                handle: None,
+                branch: None,
+                withheld: Vec::new(),
                 at: chrono::Utc::now(),
             }
         };

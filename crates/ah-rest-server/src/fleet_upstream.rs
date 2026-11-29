@@ -110,13 +110,23 @@ pub struct FleetSession {
     /// The machine it runs on (its `workspace.host`), when its server knows
     /// it; `server` names only the server that lists it.
     pub host: Option<String>,
+    /// What a front-end shows it as, as its server shows it (FES-AREQ9):
+    /// the prompt's first line, description, handle, branch, and what its
+    /// machine withholds.
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub handle: Option<ah_rest_api_contract::SessionHandleView>,
+    pub branch: Option<String>,
+    pub withheld: Vec<String>,
 }
 
 /// A change of the daemon's index of fleet sessions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FleetSessionChange {
-    /// A session was added or its state changed.
-    Upserted(FleetSession),
+    /// A session was added or its state changed. Boxed: a fleet session
+    /// carries its display fields (title, handle, ...), so the other
+    /// variants would otherwise each take its size.
+    Upserted(Box<FleetSession>),
     /// A session left the index (deleted on its server, or gone from it).
     Removed { server: String, session_id: String },
     /// Sessions changed in bulk (a server's sessions were rebuilt from its
@@ -252,6 +262,21 @@ pub trait FleetUpstream: Send + Sync {
         session_id: &str,
     ) -> Result<Vec<SessionEvent>, FleetUpstreamError> {
         let _ = session_id;
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s own answer to `GET /api/v1/sessions/{id}/events/history`
+    /// with the caller's `query` (`limit`, `before`, `view`, `redact`, as
+    /// sent), relayed as it is: the daemon's `/events/history` of a fleet
+    /// session, whose recordings are on its server (FES-AREQ9; the daemon
+    /// federation issue, item 7).
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (session_id, query);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

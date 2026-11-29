@@ -873,7 +873,7 @@ exists between them.
   through its host emitter (`DaemonTelemetry::emitter`: the recorder's shield, no
   content), the VCS activity metrics consumer under a series budget of its own
   ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Cardinality") (amended in
-  VAM-M2, approval pending operator review). The daemon's only span is the
+  VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr). The daemon's only span is the
   `ah.campaign` span its REST executor emits (below, "The campaign span"), and it
   does not go through this exporter.
   Its REST executor (`TaskExecutor::session_telemetry_env`) adds to every session
@@ -1052,7 +1052,7 @@ out the other (a measurement past a budget is dropped and counted as `queue_full
 like one past the shared limit). A gauge series its producer no longer reports is
 **retired** (`TelemetryEmitter::retire_metric`): it is exported once more with its
 last value and removed once that export is accepted, and while it waits it counts
-against no limit (amended in VAM-M2, approval pending operator review; the VCS
+against no limit (amended in VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr; the VCS
 activity metrics consumer is the one user,
 [VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Series").
 

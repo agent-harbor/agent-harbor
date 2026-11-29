@@ -11,6 +11,8 @@
 //!   the refusal to guess a window.
 //! - [`focus`]: the fail-soft outcome vocabulary and the throttle in front of a
 //!   raise.
+//! - [`viewer_registry`]: the per-user registry of session viewers and the
+//!   order an intent for a session is delivered in (M9e).
 //!
 //! The operating-system enumerations and the raise itself are supplied by the
 //! daemon and the platform code; they are NEEDS-LIVE and are not in this crate.
@@ -19,3 +21,4 @@
 pub mod dashboard_registry;
 pub mod focus;
 pub mod host_window;
+pub mod viewer_registry;

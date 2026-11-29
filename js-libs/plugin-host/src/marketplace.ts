@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /**
- * X6 — Extras marketplace packaging, host side. Mirrors the Rust
+ * X6 — plugin packaging, host side. Mirrors the Rust
  * `ah_plugin_protocol::marketplace` so producer (host) and consumer (core) agree
  * on the install contract.
  *
@@ -78,34 +78,6 @@ export interface InstallPlan {
   pluginId: string;
   requestedCapabilities: string[];
   grants: CapabilityGrants;
-}
-
-/** The parsed extra bundle (`ah-extra.json`). */
-export interface ExtraBundle {
-  id: string;
-  version: string;
-  plugins: string[];
-  agentSkills: string[];
-  assets: string[];
-}
-
-/** Parse an `ah-extra.json` value. */
-export function parseExtraBundle(extra: unknown): ExtraBundle | undefined {
-  if (!extra || typeof extra !== 'object') return undefined;
-  const e = extra as Record<string, unknown>;
-  if (typeof e['id'] !== 'string') return undefined;
-  const parts = (e['parts'] as Record<string, unknown> | undefined) ?? {};
-  const list = (key: string): string[] => {
-    const v = parts[key];
-    return Array.isArray(v) ? (v.filter(x => typeof x === 'string') as string[]) : [];
-  };
-  return {
-    id: e['id'],
-    version: typeof e['version'] === 'string' ? e['version'] : '0.0.0',
-    plugins: list('plugins'),
-    agentSkills: list('agentSkills'),
-    assets: list('assets'),
-  };
 }
 
 /** The requested capabilities of a manifest, as stable grant-prompt labels. */

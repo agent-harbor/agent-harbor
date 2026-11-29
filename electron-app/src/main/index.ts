@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from 'electron';
+import { type OsAttention, startOsAttention } from './attention';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -37,6 +38,15 @@ import {
 import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
 import { execFile } from 'node:child_process';
 import { deliverToDashboard, deliveryNotice, type AhRunner } from './tui-delivery';
+import { decideIntent, parseIntent } from './intent-resolver';
+import {
+  deliverSessionIntent,
+  isSessionIntent,
+  readSessionPopupPolicy,
+  taskPageRoute,
+  type SessionIntent,
+} from './session-intent';
+import { OsConfirmationGate, askOsConfirmation, type DialogAnswer } from './session-intent-confirm';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
@@ -853,6 +863,14 @@ function openFeedbackInApp(link: string): void {
 function handleDeepLink(url: string): void {
   console.log(`[main] Handling deep link: ${url}`);
 
+  // A session popup or an account switch (M9e) is parsed by the intent
+  // resolver: the URL parser below does not know the session forms.
+  const parsedIntent = parseIntent(url);
+  if (parsedIntent.ok && isSessionIntent(parsedIntent.intent)) {
+    void handleSessionLink(parsedIntent.intent);
+    return;
+  }
+
   // A link that asks for the TUI goes to the user's primary dashboard when one
   // runs (AUL-AREQ2). The parser is first asked as if a dashboard were
   // available; `ah tui open` then finds out whether one is, and when none is
@@ -877,6 +895,71 @@ function handleDeepLink(url: string): void {
     return;
   }
   openLinkInApp(url, { noticeShown: false });
+}
+
+/** The confirmations from OS links: at most one open (`session-intent-confirm.ts`). */
+const osConfirmations = new OsConfirmationGate();
+
+/**
+ * Runs a session popup or an account switch from an OS link (M9e,
+ * `specs/Intents.md` § "Open a session popup"): decided by the link policy,
+ * confirmed when it asks, delivered to the session's live viewers, and when no
+ * viewer takes it, the task page opens with the popup.
+ */
+async function handleSessionLink(intent: SessionIntent): Promise<void> {
+  const policy = await readSessionPopupPolicy(runAh);
+  const decision = decideIntent(intent, 'os', false, { sessionPopup: policy });
+  if (decision.decision === 'refuse') {
+    console.log(`[main] Session link refused: ${decision.reason}`);
+    return;
+  }
+  if (decision.decision === 'ask') {
+    const outcome = await askOsConfirmation(osConfirmations, Date.now, signal =>
+      confirmSessionIntent(intent, signal),
+    );
+    if (outcome !== 'confirmed') {
+      console.log(`[main] Session link not run (${outcome})`);
+      return;
+    }
+  }
+  const delivery = await deliverSessionIntent(intent, runAh);
+  if (delivery.kind === 'delivered') {
+    console.log(`[main] Session link delivered to a live viewer of ${intent.session}`);
+    return;
+  }
+  console.log(
+    `[main] Session link not taken by a viewer (${delivery.kind}); opening the task page`,
+  );
+  navigateToRoute(taskPageRoute(intent));
+}
+
+/**
+ * The confirmation of a session intent from an OS link: a native dialog that
+ * names the action from the validated parts only, with Cancel as the default.
+ * Its answer is classified by the timing rules in `session-intent-confirm.ts`.
+ */
+async function confirmSessionIntent(
+  intent: SessionIntent,
+  signal: AbortSignal,
+): Promise<DialogAnswer> {
+  const action =
+    intent.form === 'account.switch'
+      ? `Switch the account of session ${intent.session}${intent.to === undefined ? '' : ` to ${intent.to}`}?`
+      : `Open the ${intent.popup} popup for session ${intent.session}?`;
+  const options = {
+    type: 'question' as const,
+    message: action,
+    detail:
+      'A link from a browser or another app asked for this. Nothing changes until you confirm.',
+    buttons: ['Cancel', 'Confirm'],
+    defaultId: 0,
+    cancelId: 0,
+    signal,
+  };
+  const result = mainWindow
+    ? await dialog.showMessageBox(mainWindow, options)
+    : await dialog.showMessageBox(options);
+  return result.response === 1 ? 'confirm' : 'cancel';
 }
 
 /** Runs the bundled `ah` with an argument vector, bounded to 10 s. */
@@ -1035,6 +1118,23 @@ ipcMain.handle('get-platform', () => {
 // The WebUI's `ui.motion` / `ui.motionSpeed` for the wizard and the Health page,
 // `file://` pages that cannot read the WebUI's store (Design-System.md § Motion).
 ipcMain.handle('ui:motion', () => readWebuiMotion(mainWindow));
+
+// Notification Routing A.10a: the OS lock state and idle time the WebUI's
+// attention report carries (main/attention.ts). powerMonitor is usable only
+// once the app is ready; the renderer reads it through one narrow bridge.
+let osAttention: { current(): OsAttention; stop(): void } | null = null;
+app.whenReady().then(() => {
+  osAttention = startOsAttention(powerMonitor, process.platform, state => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('attention:changed', state);
+    }
+  });
+});
+app.on('will-quit', () => osAttention?.stop());
+ipcMain.handle(
+  'attention:current',
+  () => osAttention?.current() ?? { locked: null, idleSecs: null },
+);
 
 // The WebUI's theme bar colours (window-controls.ts): the Windows and Linux
 // overlay is repainted with them, so the controls sit on the top bar's colour

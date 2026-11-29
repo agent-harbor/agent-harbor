@@ -590,32 +590,7 @@ pub async fn reconcile_registry_into_vault_selected(
                 one.skipped.push(format!("{label}: held by the LLM proxy; never synced"));
                 break 'item;
             }
-            // The account was removed on another device and this copy predates
-            // the removal: sealing it would resurrect it. `pull` retires it. A
-            // copy created after the removal (the name was re-added) seals over
-            // the tombstone as usual.
-            let id = registry_object_id(&account.name, &account.agent);
-            if let Some(existing) = open_payload(vault, &id)? {
-                if let Some(deleted_at) = existing.deleted_at.filter(|_| existing.tombstone) {
-                    if account.created <= deleted_at {
-                        one.skipped.push(format!(
-                            "{label}: removed on another device; not sealed (run `ah credentials \
-                             pull` to retire this copy)"
-                        ));
-                        break 'item;
-                    }
-                }
-            }
-            let path =
-                credential_file_path(config, &account.name, &account.agent, account.encrypted);
-            match path {
-                Ok(path) if path.is_file() => {}
-                _ => {
-                    one.skipped.push(format!("{label}: no credential file"));
-                    break 'item;
-                }
-            }
-            let payload = match registry_payload(config, account, passphrase).await {
+            let payload = match sealable_payload(vault, config, account, passphrase).await? {
                 Ok(payload) => payload,
                 Err(reason) => {
                     one.skipped.push(format!("{label}: {reason}"));
@@ -683,6 +658,74 @@ pub async fn reconcile_registry_into_vault_selected(
         report.merge(one);
     }
     Ok(report)
+}
+
+/// The envelope [`reconcile_registry_into_vault_selected`] builds for an
+/// account it may seal (one that is not skipped, listed from the vault,
+/// retired or held), before it decides by the envelope's kind; `Ok(Err(_))`
+/// carries the reason it is skipped instead, without the account's label.
+async fn sealable_payload(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    account: &Account,
+    passphrase: Option<&str>,
+) -> Result<std::result::Result<RegistryVaultPayload, String>> {
+    // The account was removed on another device and this copy predates the
+    // removal: sealing it would resurrect it. `pull` retires it. A copy
+    // created after the removal (the name was re-added) seals over the
+    // tombstone as usual.
+    let id = registry_object_id(&account.name, &account.agent);
+    if let Some(existing) = open_payload(vault, &id)? {
+        if let Some(deleted_at) = existing.deleted_at.filter(|_| existing.tombstone) {
+            if account.created <= deleted_at {
+                return Ok(Err(
+                    "removed on another device; not sealed (run `ah credentials \
+                     pull` to retire this copy)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    match credential_file_path(config, &account.name, &account.agent, account.encrypted) {
+        Ok(path) if path.is_file() => {}
+        _ => return Ok(Err("no credential file".to_string())),
+    }
+    Ok(registry_payload(config, account, passphrase).await)
+}
+
+/// Whether a push's [`reconcile_registry_into_vault_selected`] seals
+/// `account`'s current login over its vault object as a login every device
+/// may have (not a single-holder login, not a device-bound session), so the
+/// push uploads the object whatever the vault holds for it now. A
+/// `--dry-run` / `--status` preview, which seals nothing, asks this of an
+/// object the vault's current copy would withhold: a name whose rotating
+/// login sealed before Q59 was removed while the vault was locked and then
+/// re-added with a shareable login (a setup token minted with the vault
+/// locked) is uploaded by the real push, not withheld.
+///
+/// The conditions before [`sealable_payload`] are the reconcile's own: an
+/// account listed from the vault, a retired copy and a held login are never
+/// sealed. `passphrase` reads an entry encrypted at rest, as in the push.
+pub async fn push_seals_as_shareable(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    account: &Account,
+    passphrase: Option<&str>,
+) -> Result<bool> {
+    if account.is_metadata_entry()
+        || account.status == ah_credentials::AccountStatus::Retired
+        || account.holder.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(
+        match sealable_payload(vault, config, account, passphrase).await? {
+            Ok(payload) => {
+                !payload.is_rotating() && registry_session_refusal(&payload.credential).is_empty()
+            }
+            Err(_) => false,
+        },
+    )
 }
 
 /// The tier a registry account is reported under: its recorded
@@ -1259,6 +1302,45 @@ pub async fn sync_removal(config: &CredentialsConfig, account: &Account) -> Resu
     vault.lock();
     view.context("list the vault's accounts in the registry")?;
     Ok(outcome)
+}
+
+/// Drop the pending removal of `account_name` under `agent`, if one is
+/// recorded: the operator has just stored that name again (`mint`, `add`,
+/// `import`, or a proxy store taking the login into custody). Every path that
+/// stores a re-added account calls this after the account is in the registry,
+/// with or without an unlocked vault, so no later unlocked pass can seal a
+/// tombstone over the account (`specs/Credential-Minting-and-Sync.md` §
+/// Deleting an account across devices, "A locked vault"). The
+/// `created > deleted_at` check of [`apply_pending_removals`] stays as a second
+/// guard; it alone misses a name re-minted into an entry that kept its old
+/// `created`.
+///
+/// Called after the store and not before it, so a failed store never loses a
+/// removal; an error here is returned so the operator sees that the removal is
+/// still pending although the account was stored. Returns whether an entry
+/// was dropped.
+pub fn drop_pending_removal(
+    config: &CredentialsConfig,
+    account_name: &str,
+    agent: &AgentSoftware,
+) -> Result<bool> {
+    // A ledger that cannot be read (unparseable, unreadable) or rewritten is
+    // reported, never skipped: the account is stored either way, and the
+    // message says the removal may still be sealed over it.
+    let still_pending = || {
+        format!(
+            "{} is stored, but its earlier removal is still pending in {PENDING_REMOVALS_FILE}",
+            account_label(account_name, agent)
+        )
+    };
+    let mut pending = read_pending_removals(config).with_context(still_pending)?;
+    let before = pending.len();
+    pending.retain(|p| !(p.account.name == account_name && p.account.agent == *agent));
+    if pending.len() == before {
+        return Ok(false);
+    }
+    write_pending_removals(config, &pending).with_context(still_pending)?;
+    Ok(true)
 }
 
 /// Seal the removals recorded while the vault was locked. Called with an

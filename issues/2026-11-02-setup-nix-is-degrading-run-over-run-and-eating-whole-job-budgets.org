@@ -270,3 +270,58 @@
   was changed as a workaround. Any root-cause investigation belongs with the
   existing cache investigation; this supplement does not add an operational
   milestone or claim an active FM1 blocker.
+
+* 2026-11-29: the two halves are separable after all -- this run died in the push
+
+  This record says of run 40530772341 that it "explicitly cannot distinguish
+  build from push": the step is named =Build, push to Attic, and collect
+  metadata=, it produced no log line before the job was killed, and so either
+  half could have been responsible. On PR #663 head
+  =908c5722490b87d7f24a45531df0b967b810c7c0= (checks ran 2026-11-28) the same
+  step failed with its log intact, and the answer is the *push*.
+
+  Job 141102312104, =Build package \vert x86_64-linux (NixOS, self-hosted)=, on
+  runner =gpu-server-002-agent-harbor-002=. Step 14 ran 20:51:05Z-21:49:28Z
+  (58 min) and ended:
+
+  : [INFO] Pushing to Attic (metacraft-private-infrastructure)...
+  : Error: error sending request for url (https://cache.metacraft-labs.com/_api/v1/upload-path)
+  :     3: Unknown C++ exception: error: path '//nix/store/n2bmysz4p1hprshp72si9i21i62n6isp-agent-harbor-fs' does not exist.
+  : [WARN] Attic push failed (attempt 1/3 with exit code 1), retrying in 5s...
+  : Error: Unknown C++ exception: error: path '/nix/store/v9h51z08xxyv9mawzcfa2xcmbn32z34b-agent-harbor' is not valid.
+  : [WARN] Attic push failed (attempt 2/3 with exit code 1), retrying in 10s...
+  : Error: Unknown C++ exception: error: path '/nix/store/v9h51z08xxyv9mawzcfa2xcmbn32z34b-agent-harbor' is not valid.
+  : [ERROR] Attic push failed after 3 attempts
+
+  The build reached its outputs -- the paths exist to be named -- and all three
+  failures are on the upload side. The step's own follow-on diagnostic, =Why the
+  build was killed (memory)=, *excludes* the cause its name presumes:
+
+  : MemTotal: 128574 MiB      MemAvailable: 79637 MiB      SwapFree: 87841 MiB
+  : memory.max      max
+  : memory.peak     33496977408
+  : oom 0   oom_kill 0   oom_group_kill 0
+
+  No cgroup cap, a 31.2 GiB peak against 125 GiB of RAM, and no kill of any
+  kind. So where this record's earlier entries reach for the memory and
+  =Setup Nix= degradation story, this instance is neither.
+
+  *Not specified. Proposed:* the first error is a transport failure to the cache
+  endpoint, and the two that follow report a store path that is =not valid= --
+  a path that existed when the build finished and did not minutes later. The
+  same host's runner-pool guard stopped =Deploy Docs site= 27 minutes earlier
+  for being the largest writer on a pool 0.5 GiB below its 18 GiB floor, so the
+  host was under disk pressure across exactly this window, and automatic
+  collection is what that pressure triggers. *This is a reading, not an
+  established cause:* no collector log was read. The measurement that would
+  settle it is this host's =nix-gc= journal for 20:51-21:49Z against
+  =v9h51z08xxyv9mawzcfa2xcmbn32z34b-agent-harbor=.
+
+  Worth separating from that reading: the first error names
+  =//nix/store/...= with a doubled separator while the retries name
+  =/nix/store/...=. Whether that is cosmetic in the error path or reflects a
+  differently-constructed request is unread, and it is the cheaper of the two
+  things to check.
+
+  The gate-wide context for this run is in
+  [[file:2026-11-08-every-required-dev-check-accounted-for.org]].

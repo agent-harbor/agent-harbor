@@ -45,6 +45,7 @@ use std::sync::Arc;
 
 use ah_process_output::ReliableOutput as _;
 use ah_rest_server::subset_operations::AhSubsetOperations;
+// Only the Linux crash-reclaim test reads instance phases.
 #[cfg(target_os = "linux")]
 use ah_session_subset::InstancePhase;
 use ah_session_subset::{ExecutorPlacement, PreparationPath, SessionSubsetStore, SubsetOperations};
@@ -179,7 +180,9 @@ fn store(base: &Path, ops: AhSubsetOperations) -> SessionSubsetStore {
 /// `provider`, each instance's branch is listed while it lives and gone
 /// after `end_session` plus `cleanup`, the baseline is unchanged, the
 /// parking time is recorded, and the baseline's snapshot is released.
-/// Only the Linux providers' cells use it.
+///
+/// Linux only: the copy-on-write providers it drives (ZFS, Btrfs,
+/// AgentHarborFS over FUSE) have Linux cells only.
 #[cfg(target_os = "linux")]
 fn two_subsets_through_ah(
     env: &Env,
@@ -633,7 +636,8 @@ fn e2e_wa3b_a_crash_after_branch_creation_is_reclaimed() {
 }
 
 /// The fallback materializer: `git clone` of each selected repository's
-/// upstream at its commit. Only a Linux cell uses it.
+/// upstream at its commit.
+/// Linux only, as the fallback tests that use it.
 #[cfg(target_os = "linux")]
 struct CloneMaterializer(std::collections::BTreeMap<String, PathBuf>);
 

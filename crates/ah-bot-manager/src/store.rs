@@ -30,6 +30,11 @@ use thiserror::Error;
 use crate::data_keys::TenantDataKeyManager;
 use crate::error::BotManagerError;
 
+/// A write that changes nothing: on SQLite, the statement that takes the
+/// database's writer for a `channels` transaction that reads before it
+/// writes (`crate::sqlite_writer`).
+const SQLITE_CHANNELS_WRITER_LOCK: &str = "UPDATE channels SET id = id WHERE 1 = 0";
+
 // ---------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------
@@ -694,6 +699,11 @@ impl ChannelStore for DbChannelStore {
         // Load the existing row so we can merge `config_merge` and only
         // overwrite the columns the caller mentioned.
         let mut tx = self.begin_tenant_operation(tenant).await?;
+        // Write first: the read below is followed by the UPDATE, and a
+        // deferred SQLite transaction that read first fails at once with
+        // SQLITE_BUSY when another connection holds the write lock
+        // (`crate::sqlite_writer`).
+        crate::sqlite_writer::take_writer(tx.as_mut(), SQLITE_CHANNELS_WRITER_LOCK).await?;
         let existing = self
             .fetch_masked_in_tx(tx.as_mut(), tenant, id)
             .await?
@@ -1041,6 +1051,12 @@ impl DbChannelStore {
         id: &str,
         plaintext: Option<&str>,
     ) -> Result<(), ChannelStoreError> {
+        // Write first: the existence check below is followed by the
+        // secret's writes, and a deferred SQLite transaction that read first
+        // fails at once with SQLITE_BUSY when another connection holds the
+        // write lock (`crate::sqlite_writer`). A no-op when the caller's
+        // transaction already wrote.
+        crate::sqlite_writer::take_writer(conn, SQLITE_CHANNELS_WRITER_LOCK).await?;
         // Confirm the channel exists in this tenant before touching the secret.
         let exists_sql = portable_conn(
             conn,
@@ -1518,5 +1534,53 @@ mod tests {
             "supervisor must see only the two remaining 'active' rows"
         );
         assert!(supervisor_rows.iter().all(|r| r.status == "active"));
+    }
+    /// specs/State-Persistence.md, "A transaction that will write must write
+    /// first": a channel update and a token write each takes the SQLite writer with its first statement, so a
+    /// concurrent writer that commits while it waits delays it instead of
+    /// failing it with SQLITE_BUSY (a deferred transaction that read first
+    /// could not be promoted once that commit landed).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_and_set_token_wait_for_a_concurrent_sqlite_writer() {
+        use crate::sqlite_writer::test_support::{file_db, hold_writer, release_later};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = file_db(&dir).await;
+        let dek = Arc::new(TenantDataKeyManager::new(
+            db.clone(),
+            Arc::new(TokenCipher::generate()),
+        ));
+        let store = DbChannelStore::new(db.clone(), dek);
+        let tenant_a = tenant("11111111-1111-1111-1111-111111111111");
+        let created = store
+            .create(
+                &tenant_a,
+                &telegram_create_params("123456789:secret-token-abcdef"),
+            )
+            .await
+            .expect("create");
+        let id = created.record.id.clone();
+
+        let blocker = hold_writer(&db, "CREATE TABLE writer_first_probe (x INTEGER)").await;
+        let update = ChannelUpdate {
+            status: Some("paused".to_string()),
+            ..Default::default()
+        };
+        let (updated, ()) = tokio::join!(
+            store.update(&tenant_a, &id, &update),
+            release_later(blocker)
+        );
+        let updated = updated.unwrap_or_else(|error| {
+            panic!("a write-first update must wait for the active writer: {error}")
+        });
+        assert_eq!(updated.record.status, "paused");
+
+        let blocker = hold_writer(&db, "CREATE TABLE writer_first_probe_2 (x INTEGER)").await;
+        let (set, ()) = tokio::join!(
+            store.set_token(&tenant_a, &id, Some("987654321:another-token-xyz")),
+            release_later(blocker)
+        );
+        set.unwrap_or_else(|error| {
+            panic!("a write-first token write must wait for the active writer: {error}")
+        });
     }
 }

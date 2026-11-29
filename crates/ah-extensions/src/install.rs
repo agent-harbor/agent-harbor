@@ -61,7 +61,7 @@ use serde_json::{Map, Value as J};
 use crate::capability::CapabilitySubject;
 use crate::grants::{
     GrantError, PartGrantState, RepositoryNarrowing, ResolvedPart, RuntimeSupport, TrustedGrants,
-    effective_update_policy, resolve_part, write_installed, write_part_states,
+    TrustedScope, effective_update_policy, resolve_part, write_installed, write_part_states,
 };
 use crate::market::VerifiedArtifact;
 use crate::provenance::{ExtraProvenance, InstallSource};
@@ -536,6 +536,11 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
             "publisher-key": artifact.publisher_key(),
             "version-identity": artifact.identity().to_string(),
             "payload-digest": snapshot.payload_digest(),
+            // The link of each UI plugin the plugin host runs: its manifest id
+            // to its part (`specs/Intents.md` § Capabilities, "Whose grant").
+            UI_PLUGINS_KEY: artifact.ui_plugin_ids().iter()
+                .map(|(path, id)| (id.clone(), J::String(path.clone())))
+                .collect::<Map<String, J>>(),
         }),
     );
     write_part_states(
@@ -1300,6 +1305,239 @@ pub fn installed_part_states(document: &J, extra: &str) -> BTreeMap<PartKey, Par
         }
     }
     states
+}
+
+/// A change to an installed Extension's approvals: given the approvals the
+/// owner layer holds now and the installed parts' envelopes, the approvals in
+/// force from now on.
+pub type ApprovalChange<'f> = dyn Fn(
+        &TrustedGrants,
+        &[crate::capability::CapabilityEnvelope],
+    ) -> Result<TrustedGrants, InstallError>
+    + 'f;
+
+/// Everything re-resolving an installed Extension's grants needs.
+pub struct RegrantRequest<'a> {
+    /// The Extension's name.
+    pub extra: &'a str,
+    /// The live store directory of its installed tree.
+    pub store_dir: &'a Path,
+    /// The owner layer holding its install record and approvals, committed
+    /// into.
+    pub fragment: &'a dyn FragmentStore,
+    /// How the owner layer is classified; it must approve.
+    pub owner_scope: TrustedScope,
+    /// The change: given the approvals the owner layer holds now and the
+    /// installed parts' envelopes, the approvals in force from now on. Each
+    /// must be bound to the installed revision.
+    pub change: &'a ApprovalChange<'a>,
+    /// Administrator ceiling.
+    pub admin: &'a TrustedGrants,
+    /// What each runtime declares it can confine.
+    pub runtime: &'a RuntimeSupport,
+}
+
+/// The signed request envelope of each capability-bearing part of the
+/// installed Extension, rebuilt from its installed tree at `store_dir`. The
+/// tree must be exactly the bytes the install record in `document` verified
+/// (its version identity, which names their content hash); a tree replaced
+/// since is refused rather than read.
+pub fn installed_part_envelopes(
+    document: &J,
+    extra: &str,
+    store_dir: &Path,
+) -> Result<
+    (
+        Vec<crate::capability::CapabilityEnvelope>,
+        crate::update_policy::ExtraRevision,
+    ),
+    InstallError,
+> {
+    let installed = document
+        .get("extensions")
+        .and_then(|e| e.get(extra))
+        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+        .ok_or_else(|| InstallError::Fragment(format!("'{extra}' is not installed")))?;
+    let text = |key: &str| {
+        installed.get(key).and_then(J::as_str).ok_or_else(|| {
+            InstallError::Fragment(format!("the install record of '{extra}' has no {key}"))
+        })
+    };
+    let (identity, publisher, key) = (
+        text("version-identity")?,
+        text("publisher")?,
+        text("publisher-key")?,
+    );
+    let snapshot = crate::payload::PayloadSnapshot::capture(store_dir)
+        .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+    let captured = snapshot.extra().version_identity();
+    if captured.to_string() != identity {
+        return Err(InstallError::Derivation(format!(
+            "the installed tree of '{extra}' is {captured}, not the recorded {identity}; install it \
+             again"
+        )));
+    }
+    let envelopes = crate::part_requests::derive_part_requests(snapshot.extra())
+        .map_err(|error| InstallError::Derivation(format!("{error:#}")))?
+        .into_iter()
+        .map(|part| {
+            let subject =
+                CapabilitySubject::new(extra, part.part_type, &part.part_id, publisher, key)
+                    .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+            crate::capability::CapabilityEnvelope::new(subject, part.requests)
+                .map_err(|error| InstallError::Derivation(format!("{error:#}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let revision = crate::revision::derive(
+        snapshot.extra(),
+        &captured,
+        publisher,
+        key,
+        snapshot.files(),
+        snapshot.executables(),
+    )
+    .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+    Ok((envelopes, revision))
+}
+
+/// Change an installed Extension's owner approvals with `request.change` and
+/// re-resolve every part's recorded state against them, in one
+/// compare-and-swap commit of the owner layer. This is how an approval given,
+/// narrowed or revoked after the install takes effect: the recorded rows are
+/// the upper bound the runtime broker projects from.
+pub fn regrant_installed(request: RegrantRequest<'_>) -> Result<Vec<ResolvedPart>, InstallError> {
+    let extra = request.extra;
+    let LoadedFragment {
+        generation,
+        fragment: mut next,
+    } = request.fragment.load()?;
+    let (envelopes, snapshot) = installed_part_envelopes(&next.document, extra, request.store_dir)?;
+    let revision = next
+        .document
+        .get("extensions")
+        .and_then(|e| e.get(extra))
+        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+        .and_then(|installed| installed.get("revision"))
+        .and_then(J::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut installed: BTreeMap<PartKey, CapabilitySubject> = BTreeMap::new();
+    for envelope in &envelopes {
+        let subject = envelope.subject();
+        installed.insert(
+            PartKey {
+                part_type: subject.part_type(),
+                part_id: subject.part_id().to_string(),
+            },
+            subject.clone(),
+        );
+    }
+    let current = TrustedGrants::from_document(&next.document, extra, request.owner_scope)?;
+    let owner = (request.change)(&current, &envelopes)?;
+    for grant in owner.grants().values() {
+        if grant.subject().extra() != extra {
+            return Err(InstallError::ForeignGrant {
+                extra: extra.to_string(),
+                subject_extra: grant.subject().extra().to_string(),
+            });
+        }
+    }
+    let mut parts = Vec::with_capacity(envelopes.len());
+    for envelope in &envelopes {
+        parts.push(resolve_part(
+            envelope,
+            &revision,
+            &owner,
+            request.admin,
+            &RepositoryNarrowing::unrestricted(),
+            request.runtime,
+        )?);
+    }
+    // The old approvals are replaced whole: a record the new view lacks is a
+    // revocation.
+    if let Some(entry) = next
+        .document
+        .get_mut("extensions")
+        .and_then(|e| e.get_mut(extra))
+        .and_then(J::as_object_mut)
+    {
+        entry.remove(crate::grants::GRANTS_KEY);
+    }
+    let mut pruned = owner;
+    pruned.retain_installed(&installed);
+    pruned.write_into(&mut next.document, &mut next.enforced, extra);
+    write_part_states(
+        &mut next.document,
+        &mut next.enforced,
+        extra,
+        &parts,
+        &snapshot,
+    )?;
+    request.fragment.commit(generation, &next)?;
+    Ok(parts)
+}
+
+/// Key of the installed record's map from each UI plugin's `ah-plugin.json` id
+/// to its part id (the plugin's `path`).
+pub const UI_PLUGINS_KEY: &str = "ui-plugins";
+
+/// The installed Extension a plugin the plugin host runs belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiPluginLink {
+    /// The installed Extension's name.
+    pub extension: String,
+    /// The `ui_plugin` part id (its `path` in `extension.toml`).
+    pub part_id: String,
+    /// The publisher account that signed the installed revision.
+    pub publisher: String,
+    /// The installed revision.
+    pub revision: String,
+}
+
+/// Find the installed Extension whose install record names `plugin_id` (an
+/// `ah-plugin.json` id) among its UI plugins. A plugin no installed Extension
+/// names, or one that two installed Extensions both name, has no link.
+pub fn ui_plugin_link(document: &J, plugin_id: &str) -> Option<UiPluginLink> {
+    let extensions = document.get("extensions")?.as_object()?;
+    let mut found = None;
+    for (extension, entry) in extensions {
+        let Some(installed) = entry.get(crate::grants::INSTALLED_KEY) else {
+            continue;
+        };
+        let Some(part_id) = installed
+            .get(UI_PLUGINS_KEY)
+            .and_then(|plugins| plugins.get(plugin_id))
+            .and_then(J::as_str)
+        else {
+            continue;
+        };
+        let text = |key: &str| installed.get(key).and_then(J::as_str).map(str::to_string);
+        let link = UiPluginLink {
+            extension: extension.clone(),
+            part_id: part_id.to_string(),
+            publisher: text("publisher")?,
+            revision: text("revision")?,
+        };
+        if found.replace(link).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// Remove everything `document` records for `extra` (its install record,
+/// approvals, part states and policies) together with its pins. Returns
+/// whether there was anything to remove.
+pub fn forget_installed(document: &mut J, enforced: &mut Vec<String>, extra: &str) -> bool {
+    let removed = document
+        .get_mut("extensions")
+        .and_then(J::as_object_mut)
+        .and_then(|extensions| extensions.remove(extra))
+        .is_some();
+    let prefix = format!("extensions.{extra}.");
+    let before = enforced.len();
+    enforced.retain(|pin| !pin.starts_with(&prefix) && pin != &format!("extensions.{extra}"));
+    removed || enforced.len() != before
 }
 
 /// Every capability atom the fragment records as effective for `extra`.

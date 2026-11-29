@@ -1,0 +1,82 @@
+#+TITLE: A failed session writes its terminal status event three times, so its history grows after it reads failed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: a private =ah server= 0.6.17 (fresh state directory, loopback) on home-pc; measured by ctf-live, relayed by the ctf-proto manager (Notes 615 and 616)
+  :area: crates/ah-rest-server (the session's status writers: REST updates, the recorder's published status, the teardown that writes the row), crates/ah-rest-server/src/session_lifecycle.rs
+  :spec: specs/Session-Lifecycle.md (the session lifecycle journal; =terminalStatusPersisted=)
+  :END:
+
+* Observed
+
+  One probe task: an ACP agent whose launch command is =true=, so the
+  session fails at workspace preparation or agent start. The history of
+  session =b923c0be-0737-40e7-9417-7b4bb6c6725e=
+  (=GET /api/v1/sessions/{id}/events/history?limit=50=), oldest first,
+  timestamps in ms:
+
+  | Timestamp     | Event                          |
+  |---------------+--------------------------------|
+  | 1795941154000 | =session_repo_inventory_sample= |
+  | 1795941154196 | =status= queued                |
+  | 1795941154304 | =workspace= provisioning       |
+  | 1795941154537 | =status= failed                |
+  | 1795941154538 | =workspace= error              |
+  | 1795941154541 | =status= failed                |
+  | 1795941154633 | =status= failed                |
+
+  - After the session first reports =failed=, two more =status: failed=
+    events follow, 4 ms and 96 ms later, with a =workspace error= event
+    between them.
+  - =GET /api/v1/sessions/{id}= reports =failed= from the first one on.
+  - The event-stream issue records the same tail on another probe session:
+    =issues/2026-11-27-a-sessions-event-stream-numbers-and-resumes-its-events-differently-on-the-daemon-than-on-a-fresh-server.org=,
+    "Measured on a private server".
+
+* Expected
+
+  - A session's transition into a final status writes one terminal status
+    event. It comes after the events that belong to the transition (here
+    =workspace error=), so that once a reader sees the final status, the
+    history is complete.
+  - =specs/Session-Lifecycle.md= routes every status write through one
+    point, the session lifecycle journal, whichever path writes it: a REST
+    update, the status the session's recorder publishes, the teardown. The
+    journal already drops a repeated status for the lifecycle feed. The
+    session's own event log and recording should drop it too.
+  - The spec also says =GET /api/v1/sessions/{id}= reports
+    =terminalStatusPersisted=, true once the row holds the terminal status,
+    so a client that keeps a record of the finished session takes it then,
+    not at the first terminal status it reads. It does not say that the
+    event history is complete at that point; it should, or name the signal
+    that is.
+
+* Effect on clients
+
+  A client that treats a session as ended once its status is final, reads
+  its history and stops following, misses the later events when its read
+  falls between them. CodeTracer's front-end hit this: a second window that
+  opened an ended session showed 5 lines where the first showed 6, in about
+  1 run in 5. It now waits a short settle window after a final session's
+  newest event and reads the count again.
+
+* Evidence
+
+  - Measured 2026-11-29 by ctf-live on home-pc against a private =ah
+    server= (nim-agent-harbor's =testing/real_server_cli=, fresh state
+    directory, loopback).
+  - Repro: start =ah server= with a fresh state directory; create a probe
+    task as above; poll the session report until =failed=; read
+    =/events/history= immediately and again 2 s later. The second read has
+    more events, and the newest are repeated =status: failed=.
+  - Measured on the release 0.6.17 build. Reproduce on current =agents=
+    before fixing.
+
+* Hypothesis
+
+  Three status writers each record the terminal status into the session's
+  event log: the launch failure path, the recorder's published status, and
+  the teardown that writes the row (=terminalStatusPersisted=). The journal
+  de-duplicates by status for the lifecycle feed, but the event log does not.

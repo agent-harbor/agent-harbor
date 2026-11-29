@@ -105,7 +105,7 @@ socket, never on the system-wide one a `release` build may now serve.
 
 Decisions of 2026-11-04
 ([issue](../issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org)):
-`ai --ah-lite` sessions never use a dev shell's isolated daemon, only the
+the fleet's `ah <agent>` sessions never use a dev shell's isolated daemon, only the
 user's primary daemon, which rollouts upgrade. Isolated daemons are for
 explicit dev-build tests; upgrading one that holds live sessions falls under
 the [Live-Upgrades](Live-Upgrades.md) policy.
@@ -269,6 +269,16 @@ by the operating system. It does not probe the
 about that probe removes the variable from the daemon it starts. A test
 that names a port with `--rest-port` removes it too, because `AH_REST_PORT`
 outranks the flag.
+
+The managed configuration layer is test-runner state of the same kind:
+`scripts/run-test-suite.sh` exports `AH_MANAGED_CONFIG`, when it is unset,
+naming a file in the run's temp root that nothing creates, so no test process
+loads the host's per-account managed file
+([Configuration.md § "The managed layer"](Configuration.md#the-managed-layer));
+a value the caller set is kept; one an enclosing run's default left is
+replaced, as for `AH_HOME` and the socket paths. A test of the default
+per-account derivation unsets the variable itself and points the system file
+into a temporary tree.
 
 ## State roots
 

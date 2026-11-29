@@ -210,6 +210,24 @@ pub(crate) fn unlock_with_systemd_credential(
     vault: &mut Vault,
     credential: Option<ah_proxy_ca_custody::SystemdCredential>,
 ) -> Result<Option<UnlockedHow>> {
+    let Some(passphrase) = systemd_credential_passphrase(credential)? else {
+        return Ok(None);
+    };
+    vault.unlock(&passphrase).with_context(|| {
+        format!("unlock the vault with the systemd credential {VAULT_PASSPHRASE_CREDENTIAL}")
+    })?;
+    Ok(Some(UnlockedHow::SystemdCredential(passphrase.to_string())))
+}
+
+/// The passphrase in the systemd credential [`VAULT_PASSPHRASE_CREDENTIAL`]
+/// of `credential`'s directory (decision Q75), its one trailing line
+/// terminator removed. `Ok(None)` when there is no credentials directory or
+/// it holds no such credential. A credential that is not protected as the
+/// service manager protects one (a symlink, readable by group or others,
+/// another user's), or an empty one, is an error.
+pub(crate) fn systemd_credential_passphrase(
+    credential: Option<ah_proxy_ca_custody::SystemdCredential>,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
     let Some(credential) = credential else {
         return Ok(None);
     };
@@ -234,13 +252,14 @@ pub(crate) fn unlock_with_systemd_credential(
     if passphrase.is_empty() {
         bail!("the systemd credential {VAULT_PASSPHRASE_CREDENTIAL} is empty");
     }
-    vault.unlock(&passphrase).with_context(|| {
-        format!("unlock the vault with the systemd credential {VAULT_PASSPHRASE_CREDENTIAL}")
-    })?;
-    Ok(Some(UnlockedHow::SystemdCredential(passphrase.to_string())))
+    Ok(Some(passphrase))
 }
 
-fn default_passphrase_file() -> Option<String> {
+/// The default passphrase file (`~/.local/share/agent-harbor/vault-passphrase`,
+/// step 3 of the VAULT UNLOCK ORDER), its trailing line terminators removed;
+/// `None` when `AH_HOME` is set (CRED-AREQ13: the file belongs to the store at
+/// the default location), or the file is missing, unreadable or empty.
+pub(crate) fn default_passphrase_file() -> Option<String> {
     if std::env::var_os("AH_HOME").is_some() {
         return None;
     }
