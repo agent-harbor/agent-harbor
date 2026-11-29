@@ -28,8 +28,8 @@ for f in report.md checks.json ledger-waiting.json candidates.json; do
 done
 scp -q "$host:$d/friction-notes-$slug.md" "$root/reports/friction-$slug.md" 2>/dev/null || true
 cp "$out/report.md" "$root/reports/$slug.md"
-printf '%s\t%s\t%s\t%s\t%s\n' "$slug" "$host" "$(date -r "$born" +%Y-%m-%dT%H:%M:%S)" \
-  "$(date -r "$done_at" +%Y-%m-%dT%H:%M:%S)" "$(((done_at - born) / 60))" >>"$root/confirm-durations.tsv"
+printf '%s\t%s\t%s\t%s\t%s\n' "$slug" "$host" "$(python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(sys.argv[1]))))' "$born")" \
+  "$(python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(sys.argv[1]))))' "$done_at")" "$(((done_at - born) / 60))" >>"$root/confirm-durations.tsv"
 fleet-campaign landcheck "$host" "~/$d"
 fleet-campaign close "$host" "confirm-$slug@spec-review"
 echo "collected $slug: $(((done_at - born) / 60)) minutes"
