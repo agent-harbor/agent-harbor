@@ -289,9 +289,34 @@ async fn serve(config: &std::path::Path, external_engines: bool) -> Result<()> {
         manager,
         gpu_tool,
         statuses,
-        key,
+        key: key.clone(),
         http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()?,
     };
+    // The key-checking fronts, for engines without key support (IN-AREQ9).
+    if let Some(key) = &key {
+        for cfg in node.engines.iter().filter(|e| ah_inference_node::front::needs_front(&node, e)) {
+            let Some(internal) = ah_inference_node::front::internal_port(cfg) else {
+                bail!(
+                    "engine {}: port {} leaves no room for its internal port",
+                    cfg.engine,
+                    cfg.port
+                );
+            };
+            let fut = ah_inference_node::front::run_front(
+                node.listen.clone(),
+                cfg.port,
+                internal,
+                key.clone(),
+                shutdown_rx.clone(),
+            );
+            let engine = cfg.engine.clone();
+            tokio::spawn(async move {
+                if let Err(e) = fut.await {
+                    tracing::error!(%engine, error = %e, "the key-checking front stopped");
+                }
+            });
+        }
+    }
     let addr = format!("{}:{}", node.listen, node.port);
     let listener = tokio::net::TcpListener::bind(&addr)
         .await

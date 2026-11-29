@@ -247,6 +247,25 @@ impl NodeConfig {
                 ));
             }
             crate::engines::validate(engine).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+            if crate::front::needs_front(self, engine) {
+                let Some(internal) = crate::front::internal_port(engine) else {
+                    return invalid(format!(
+                        "engine {}: port {} is too high for a fronted engine's internal port (+{})",
+                        engine.engine,
+                        engine.port,
+                        crate::front::INTERNAL_PORT_OFFSET
+                    ));
+                };
+                if let Some(other) = ports.insert(
+                    internal,
+                    format!("engine {}'s internal port", engine.engine),
+                ) {
+                    return invalid(format!(
+                        "port {internal} is used by both {other} and engine {}'s internal port",
+                        engine.engine
+                    ));
+                }
+            }
             if let Some(other) = ports.insert(
                 engine.port,
                 format!("engine {} ({})", engine.engine, engine.model),

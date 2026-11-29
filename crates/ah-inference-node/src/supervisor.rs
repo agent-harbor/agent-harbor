@@ -128,6 +128,9 @@ pub struct Prepared {
     pub lease: ModelLease,
     pub launch: Launch,
     pub settings_digest: String,
+    /// The port the engine itself listens on: its configured port, or the
+    /// internal one when the node fronts it.
+    pub engine_port: u16,
 }
 
 /// Steps 1-3 of an engine start (see the module documentation).
@@ -153,15 +156,19 @@ pub async fn prepare(
         check_engine_gpus(&cfg.gpus, budget, &gpus, &processes, own_pids)?;
     }
     let program = node.programs.get(&cfg.engine).map(PathBuf::as_path);
-    let mut launch = engines::launch(cfg, model, lease.dir(), &node.listen, program)?;
+    // A fronted engine (one with no key support of its own) binds to
+    // loopback on its internal port; the node's front owns its public port.
+    let (effective, listen) = crate::front::effective(node, cfg);
+    let mut launch = engines::launch(&effective, model, lease.dir(), &listen, program)?;
     if let Some(key_file) = &node.api_key_file {
         let key = std::fs::read_to_string(key_file)?;
         engines::apply_key(&mut launch, &cfg.engine, key_file, key.trim());
-        if !launch.key_enforced && !node.is_loopback_only() {
+        if !launch.key_enforced && !node.is_loopback_only() && !crate::front::needs_front(node, cfg)
+        {
             tracing::warn!(
                 engine = %cfg.engine,
                 port = cfg.port,
-                "this engine has no key support of its own, so its port is not authenticated (IN-AREQ9 gap)"
+                "this engine's port is not authenticated (IN-AREQ9)"
             );
         }
     }
@@ -171,6 +178,7 @@ pub async fn prepare(
         lease,
         launch,
         settings_digest,
+        engine_port: effective.port,
     })
 }
 
@@ -339,7 +347,7 @@ impl Supervisor {
                 .launch
                 .warmup_post
                 .as_ref()
-                .map(|p| format!("http://127.0.0.1:{}{p}", cfg.port));
+                .map(|p| format!("http://127.0.0.1:{}{p}", prepared.engine_port));
             let outcome =
                 self.watch(&name, &mut child, &health, warmup.as_deref(), &mut shutdown).await;
             drop(prepared.lease);
@@ -497,7 +505,8 @@ pub async fn watch_external(
         .expect("a plain HTTP client builds");
     loop {
         for cfg in &node.engines {
-            let url = format!("http://127.0.0.1:{}/health", cfg.port);
+            let (effective, _) = crate::front::effective(&node, cfg);
+            let url = format!("http://127.0.0.1:{}/health", effective.port);
             let ok = http.get(&url).send().await.is_ok_and(|r| r.status().is_success());
             let name = engine_name(cfg);
             if let Some(s) = statuses.write().await.get_mut(&name) {

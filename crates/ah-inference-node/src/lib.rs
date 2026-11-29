@@ -17,6 +17,8 @@
 //!   plan (IN-AREQ7) and CPU weights (IN-AREQ8).
 //! - [`gpu`]: the GPU inventory and the start-time GPU check (IN-AREQ7).
 //! - [`engines`]: how each engine is started (IN-AREQ1).
+//! - [`front`]: the key-checking front for engines without key support
+//!   (IN-AREQ9).
 //! - [`supervisor`]: preparing, starting, watching and restarting engines
 //!   (IN-AREQ2, IN-AREQ6 to IN-AREQ8).
 //! - [`server`]: the control API: health, manifest, load and models
@@ -27,6 +29,7 @@
 pub mod catalog;
 pub mod config;
 pub mod engines;
+pub mod front;
 pub mod gpu;
 pub mod models;
 pub mod server;
