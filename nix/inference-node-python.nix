@@ -99,7 +99,12 @@ let
     wheels:
     lib.concatMapStrings (d: ''
       for l in ${d}/${python.sitePackages}/nvidia/*/lib ${d}/${python.sitePackages}/torch/lib; do
-        if [ -d "$l" ]; then addAutoPatchelfSearchPath "$l"; fi
+        if [ -d "$l" ]; then
+          addAutoPatchelfSearchPath "$l"
+          # Also in the RUNPATH even when nothing links it: cuDNN and
+          # others dlopen libraries by name (libcudnn_graph.so.9).
+          appendRunpaths="''${appendRunpaths:-} $l"
+        fi
       done
     '') wheels;
 
@@ -126,7 +131,10 @@ let
     wheels: pkg:
     pkg.overrideAttrs (old: {
       preFixup = (old.preFixup or "") + wheelLibSearch wheels;
-      appendRunpaths = (old.appendRunpaths or [ ]) ++ driverLibDirs;
+      # $ORIGIN: a library's siblings in its own wheel, which it may dlopen
+      # by name (cuDNN's sub-libraries); autoPatchelf's rewrite drops the
+      # wheel's own $ORIGIN entries.
+      appendRunpaths = (old.appendRunpaths or [ ]) ++ [ "$ORIGIN" ] ++ driverLibDirs;
       autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcuda.so.1" ];
     });
 
@@ -370,6 +378,7 @@ let
     cp -r ${kokoroSrc}/api ${kokoroSrc}/web ${kokoroSrc}/VERSION $out/share/kokoro-fastapi/
     cat > $out/bin/ah-kokoro-fastapi <<EOF
     #!${pkgs.runtimeShell}
+    set -eu
     cd $out/share/kokoro-fastapi
     export PYTHONPATH=$out/share/kokoro-fastapi:$out/share/kokoro-fastapi/api
     export PHONEMIZER_ESPEAK_LIBRARY=${lib.getLib espeak}/lib/libespeak-ng.so
@@ -378,7 +387,8 @@ let
     # Kokoro-FastAPI keeps streamed audio in temp_file_dir, by default
     # under its (read-only) app tree.
     export TEMP_FILE_DIR=\''${TMPDIR:-/tmp}/kokoro-fastapi
-    mkdir -p "\$TEMP_FILE_DIR"
+    # The image has no coreutils on PATH.
+    ${pkgs.coreutils}/bin/mkdir -p "\$TEMP_FILE_DIR"
     exec ${kokoro-env}/bin/python -m uvicorn api.src.main:app "\$@"
     EOF
     chmod +x $out/bin/ah-kokoro-fastapi
@@ -396,6 +406,7 @@ let
     cp ${speachesSrc}/model_aliases.json $out/share/speaches/
     cat > $out/bin/ah-speaches <<EOF
     #!${pkgs.runtimeShell}
+    set -eu
     cd $out/share/speaches
     exec ${speaches-env}/bin/uvicorn --factory speaches.main:create_app "\$@"
     EOF
@@ -458,6 +469,7 @@ let
     cp ${../PoC/voice-mode/talker/minicpm.py} $out/share/voice-talker/minicpm.py
     cat > $out/bin/ah-voice-talker <<EOF
     #!${pkgs.runtimeShell}
+    set -eu
     export PATH=${lib.makeBinPath [ pkgs.ffmpeg_6-headless ]}:\$PATH
     export PYTHONUNBUFFERED=1 HF_HUB_DISABLE_TELEMETRY=1
     exec ${talker-env}/bin/python $out/share/voice-talker/server.py "\$@"
@@ -702,6 +714,23 @@ let
             ${pkgs.patchelf}/bin/patchelf --print-rpath "$cudart" | tr ':' '\n' | grep -qx "$d" \
               || { echo "$cudart: RUNPATH lacks $d" >&2; exit 1; }
           done
+        done
+
+        # cuDNN loads its sub-libraries (libcudnn_graph.so.9, ...) by name
+        # when first called; cudnnGetVersion is such a call and needs no GPU
+        # (window A of IN3's second smoke run found it failing).
+        for env in ${kokoro-env} ${talker-env} ${speaches-env}; do
+          for so in $(find -L $env/${python.sitePackages} \( -name 'libcudnn.so.9' -o -name 'libcudnn-*.so.9*' \) -type f); do
+            ${talker-env}/bin/python -c 'import ctypes, sys; v = ctypes.CDLL(sys.argv[1]).cudnnGetVersion(); assert v > 0, v; print(sys.argv[1], v)' "$so"
+          done
+        done
+
+        # The launchers run in an image with no shell utilities on PATH.
+        for launcher in ${ah-kokoro-fastapi}/bin/ah-kokoro-fastapi ${ah-speaches}/bin/ah-speaches ${ah-voice-talker}/bin/ah-voice-talker; do
+          if ! err=$(env -i HOME=$TMPDIR TMPDIR=$TMPDIR "$launcher" --help 2>&1 > /dev/null) \
+            || echo "$err" | grep -q 'command not found'; then
+            echo "$launcher fails with an empty environment: $err" >&2; exit 1
+          fi
         done
 
         (cd ${ah-speaches}/share/speaches && ENABLE_UI=false ${speaches-env}/bin/python -c '
