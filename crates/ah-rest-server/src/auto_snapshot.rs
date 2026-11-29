@@ -392,6 +392,12 @@ async fn build_diff_plan(
 /// own; the launch's own snapshot hook takes its continuous snapshots when
 /// the launch opted in (`specs/FS-Snapshots/FS-Snapshots-Overview.md`
 /// § "Continuous snapshots are opt-in").
+///
+/// A direct launch's AgentHarborFS workspace takes none for the same reason:
+/// its record names the transport the branch was made through
+/// (`agentharborfs-fuse`, `agentharborfs-interpose`), with the branch
+/// directory as `mountPath`, and those names are records, never the opt-in
+/// `agentharborfs`.
 pub fn session_snapshot_provider(session: &Session) -> Option<SnapshotProviderKind> {
     let bound_over_its_source = session.workspace.bound_clone.as_ref().is_some_and(|clone| {
         let clone_path = clone.clone_path.trim();
@@ -896,6 +902,37 @@ leaked_readonly_mounts={leaked:?}"
         assert_eq!(
             session_snapshot_provider(&session),
             Some(SnapshotProviderKind::Zfs),
+            "full log: {}",
+            log_path.display()
+        );
+    }
+
+    /// A direct AgentHarborFS launch records the transport its branch was
+    /// made through and the branch directory as `mountPath`: no automatic
+    /// snapshot may be taken for it. The bare `agentharborfs` still opts in.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_direct_agentharborfs_launch_record_takes_no_automatic_snapshots() {
+        let log_path = write_test_log(
+            "a_direct_agentharborfs_launch_record_takes_no_automatic_snapshots",
+            "REST auto-snapshot of a direct AgentHarborFS launch\n",
+        );
+        let branch_dir =
+            Path::new("/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8");
+        let mut session = test_session("afs", branch_dir, &log_path);
+        for recorded in ["agentharborfs-fuse", "agentharborfs-interpose"] {
+            session.workspace.snapshot_provider = recorded.to_string();
+            assert_eq!(
+                session_snapshot_provider(&session),
+                None,
+                "{recorded}; full log: {}",
+                log_path.display()
+            );
+        }
+        session.workspace.snapshot_provider = "agentharborfs".to_string();
+        assert_eq!(
+            session_snapshot_provider(&session),
+            Some(SnapshotProviderKind::AgentHarborFs),
             "full log: {}",
             log_path.display()
         );

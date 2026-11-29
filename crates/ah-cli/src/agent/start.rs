@@ -6988,9 +6988,17 @@ impl AgentStartArgs {
         let provider = match workspace.provider {
             ah_fs_snapshots::SnapshotProviderKind::Zfs => "zfs",
             ah_fs_snapshots::SnapshotProviderKind::Btrfs => "btrfs",
-            // AgentHarborFS presents its own branch view (and in interpose mode
-            // `exec_path` is a backstore, not a view at all); git worktrees are
-            // never bound. Both keep running where they were prepared.
+            // AgentHarborFS presents its own branch directory, host-visible
+            // (the kernel transport's mount, or in interpose mode the
+            // daemon's branch view), and the agent runs there; it is recorded
+            // so the session's workspace tools run there too.
+            ah_fs_snapshots::SnapshotProviderKind::AgentHarborFs => {
+                self.record_agentharborfs_launch_workspace(&workspace, branch_id.as_deref())
+                    .await;
+                return Ok((Some(workspace), None));
+            }
+            // Git worktrees are never bound; they keep running where they
+            // were prepared.
             _ => return Ok((Some(workspace), None)),
         };
         let view = match crate::branch_context::plan_workspace_branch_view(
@@ -7113,20 +7121,7 @@ impl AgentStartArgs {
         exec_path: &Path,
         source_path: &Path,
     ) {
-        let session_id = self
-            .adopted_session_row
-            .as_ref()
-            .map(|row| row.session_id.clone())
-            .or_else(crate::detach::detached_child_session_id)
-            .or_else(crate::session_priority::launch_registered_session_id);
-        let Some(session_id) = session_id else {
-            tracing::debug!(
-                clone = %exec_path.display(),
-                "no session row was registered for this launch; its workspace is not recorded"
-            );
-            return;
-        };
-        let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await else {
+        let Some(runs) = self.launch_registered_runs(exec_path).await else {
             return;
         };
         // Empty when the provider's cleanup token names no dataset; the
@@ -7139,8 +7134,77 @@ impl AgentStartArgs {
             source_path,
             Some((exec_path, dataset.as_str())),
             Some(workspace.working_copy.as_str()),
+            None,
         )
         .await;
+    }
+
+    /// Record the AgentHarborFS branch this launch prepared on the session
+    /// row its launcher registered for it (`specs/CLI/README.md` § "Session
+    /// Workspace Recording"), before the agent starts: the branch directory
+    /// the agent runs in (`workspace.exec_path`, the host-visible
+    /// kernel-transport or interpose branch directory; `specs/CLI/snapshot.md`
+    /// § `ah branch exec`) as the workspace path, the transport it was made
+    /// through as the provider
+    /// ([`crate::run_sessions::agentharborfs_recorded_provider`]), the
+    /// working-copy mode and the branch's `ah branch` id. `ah session run`
+    /// then runs a workspace tool in that directory, as the agent sees it,
+    /// with no namespace (`crate::session_run`).
+    ///
+    /// The row is chosen as for a bound clone
+    /// ([`Self::launch_registered_runs`]); where the agent runs is not
+    /// changed.
+    async fn record_agentharborfs_launch_workspace(
+        &self,
+        workspace: &PreparedWorkspace,
+        branch_id: Option<&str>,
+    ) {
+        let Some(provider) =
+            crate::run_sessions::agentharborfs_recorded_provider(&workspace.cleanup_token)
+        else {
+            tracing::debug!(
+                branch = %workspace.exec_path.display(),
+                "an AgentHarborFS workspace without a branch's cleanup token; not recorded"
+            );
+            return;
+        };
+        let Some(runs) = self.launch_registered_runs(&workspace.exec_path).await else {
+            return;
+        };
+        runs.record_workspace(
+            provider,
+            &workspace.exec_path,
+            None,
+            Some(workspace.working_copy.as_str()),
+            branch_id,
+        )
+        .await;
+    }
+
+    /// The session row registered for this very launch, opened for writing:
+    /// the recording launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached
+    /// launch's, or the one this launch adopted. An inherited `AH_SESSION_ID`
+    /// may name an enclosing session, whose workspace this is not. `None`
+    /// without such a row (a bare `--no-record` launch): `workspace` is then
+    /// not recorded.
+    async fn launch_registered_runs(
+        &self,
+        workspace: &Path,
+    ) -> Option<crate::run_sessions::RunSessions> {
+        let session_id = self
+            .adopted_session_row
+            .as_ref()
+            .map(|row| row.session_id.clone())
+            .or_else(crate::detach::detached_child_session_id)
+            .or_else(crate::session_priority::launch_registered_session_id);
+        let Some(session_id) = session_id else {
+            tracing::debug!(
+                workspace = %workspace.display(),
+                "no session row was registered for this launch; its workspace is not recorded"
+            );
+            return None;
+        };
+        crate::run_sessions::RunSessions::open(&session_id).await
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
@@ -18675,6 +18739,7 @@ impl AgentStartArgs {
                     &ws.exec_path,
                     bound,
                     Some(ws.working_copy.as_str()),
+                    None,
                 )
                 .await;
             }

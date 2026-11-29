@@ -15,7 +15,12 @@
 //!   process, which is the caller's, so it has the caller's rights: no sandbox
 //!   is set up for it, whatever sandbox the session's agent runs under
 //!   (`ah session run` is the user's tool, opened next to the agent's work).
-//!   Its exit status is this command's.
+//!   Its exit status is this command's. A direct launch's **AgentHarborFS**
+//!   session is one of these: its record names the host-visible branch
+//!   directory its agent works in as the workspace (the kernel transport's
+//!   mount, or the interpose daemon's branch view), so the command runs in
+//!   that directory, with no namespace (`sudo` keeps working). A directory
+//!   that no longer exists is refused, never replaced by the source checkout.
 //! - a local **snapshot** session — its workspace is a ZFS or Btrfs clone
 //!   bound over the source path inside the agent's mount namespace, which the
 //!   session record names as its bound clone — runs the command in a
@@ -120,7 +125,9 @@ impl SessionRuntime {
     ///   `specs/CLI/README.md` § "Session Workspace Recording") at a path
     ///   other than `workspace.mountPath` is a snapshot session: it runs on
     ///   this machine, in the clone presented at `mountPath`;
-    /// - anything else runs on this machine, in `workspace.mountPath`.
+    /// - anything else runs on this machine, in `workspace.mountPath` — for a
+    ///   direct AgentHarborFS launch, the branch directory its agent works in,
+    ///   which the launch records there.
     pub fn of(session: &Session) -> Self {
         let provider = session.workspace.snapshot_provider.trim();
         if session.runtime.runtime_type == RuntimeType::Devcontainer
@@ -532,6 +539,68 @@ mod tests {
                 "{clone_path:?}"
             );
         }
+    }
+
+    /// A direct AgentHarborFS launch records the branch directory its agent
+    /// works in as the workspace, with no bound clone: the command runs
+    /// there directly, whichever transport made the branch.
+    #[test]
+    fn an_agentharborfs_session_runs_in_its_branch_directory() {
+        for (provider, branch_dir) in [
+            (
+                "agentharborfs-fuse",
+                "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8",
+            ),
+            (
+                "agentharborfs-interpose",
+                "/run/user/1000/rt/backstore-1-2-0/branch-view/branches/813fb0e1360c8da7",
+            ),
+        ] {
+            let afs = session(provider, RuntimeType::Local, branch_dir);
+            let runtime = SessionRuntime::of(&afs);
+            assert_eq!(
+                runtime,
+                SessionRuntime::Local {
+                    workspace: PathBuf::from(branch_dir)
+                },
+                "{provider}"
+            );
+            assert_eq!(refusal("ses-1", &runtime), None, "{provider}");
+        }
+    }
+
+    /// A branch directory that is gone (its mount was taken down) is
+    /// refused: nothing runs, and nothing runs anywhere else instead.
+    #[test]
+    fn a_missing_branch_directory_is_refused_and_nothing_runs() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let gone = scratch.path().join("branches").join("3ca19cc1890942e8");
+        let marker = scratch.path().join("ran");
+        let command = vec![format!("touch {}", marker.display())];
+        let error = run_local(&gone, &command).expect_err("a missing directory is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("is not available on this machine"),
+            "{message}"
+        );
+        assert!(message.contains(&gone.display().to_string()), "{message}");
+        assert!(!marker.exists(), "the command must not run anywhere");
+    }
+
+    /// The command runs in the branch directory itself, and its exit status
+    /// is this command's.
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_directorys_command_runs_there_and_its_status_is_forwarded() {
+        let branch = tempfile::tempdir().expect("branch directory");
+        let status = run_local(branch.path(), &["pwd -P > seen; exit 5".to_string()])
+            .expect("the command runs");
+        assert_eq!(exit_code(status), 5);
+        let seen = std::fs::read_to_string(branch.path().join("seen")).expect("pwd written");
+        assert_eq!(
+            PathBuf::from(seen.trim()),
+            std::fs::canonicalize(branch.path()).expect("canonical")
+        );
     }
 
     #[tokio::test]

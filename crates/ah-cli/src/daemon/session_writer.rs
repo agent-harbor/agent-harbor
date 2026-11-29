@@ -413,12 +413,14 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             mount_path,
             bound_clone,
             working_copy,
+            branch_id,
         } => {
             runs.record_workspace(
                 &provider,
                 &mount_path,
                 bound_clone.as_ref().map(|(path, name)| (path.as_path(), name.as_str())),
                 working_copy.as_deref(),
+                branch_id.as_deref(),
             )
             .await;
             SessionWriteReply::Done

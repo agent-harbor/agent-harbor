@@ -6,8 +6,9 @@
 #![allow(clippy::print_stderr)]
 #![cfg(target_os = "linux")]
 
-//! A direct launch whose workspace is a ZFS clone bound over the source path
-//! (`ah claude --working-copy cow-overlay --fs-snapshots zfs`):
+//! A direct launch whose workspace is a ZFS or Btrfs clone bound over the
+//! source path (`ah claude --working-copy cow-overlay --fs-snapshots zfs`,
+//! `… btrfs`):
 //!
 //! - records its workspace on its session row before the agent starts — the
 //!   resolved provider and working-copy mode, the source path as the
@@ -19,8 +20,17 @@
 //!   (`specs/CLI/session.md` § "ah session run"; `specs/TUI-PRD.md` § Task
 //!   Window and Workspace Tools, "Where the tool runs").
 //!
+//! A direct AgentHarborFS launch (`--fs-snapshots agentharborfs`, the kernel
+//! transport, FUSE on Linux; and `--fs-snapshots agentharborfs-interpose`)
+//! runs its agent in a host-visible branch directory (the transport's mount,
+//! or the interpose daemon's branch view). It records that directory as the
+//! session's workspace path, with the transport as the provider, and
+//! `ah session run` runs the command directly in it, in the caller's own
+//! namespaces.
+//!
 //! Milestone M2 of `milestones/2026-11-17-TUI-Workspace-Tools.milestones.org`
-//! (operator's decisions of 2026-11-29).
+//! (operator's decisions of 2026-11-29; for AgentHarborFS the manager's
+//! decision of 2026-11-29, option C).
 //!
 //! ## What runs
 //!
@@ -38,6 +48,16 @@
 //! daemon the test environment names, and the test ends by checking that no
 //! branch snapshot appeared outside the test dataset. It needs the test
 //! dataset and that daemon, and fails, never skips, without them.
+//!
+//! The Btrfs case puts the repository in a fresh subvolume of the loop-device
+//! test filesystem (`ah_cli::test_config::get_btrfs_test_mount_point`), which
+//! the same snapshot daemon serves, and fails without it. The AgentHarborFS
+//! kernel-transport case asks the same daemon for its FUSE mount and has it
+//! unmount the mount that appeared for the launch at the end; the interpose
+//! case starts a test-owned `ah-fs-snapshots-daemon` on a private socket
+//! (`common/interpose_branches.rs`), whose supervisor serves the branch and
+//! reclaims its runtime directory when the test stops it. Both fail, never
+//! skip, when the daemon or the shim is missing.
 //!
 //! ## The stand-in (why it is needed)
 //!
@@ -61,6 +81,8 @@ use std::time::{Duration, Instant};
 
 #[path = "common/host_zfs_isolation.rs"]
 mod host_zfs_isolation;
+#[path = "common/interpose_branches.rs"]
+mod interpose_branches;
 
 const AH: &str = env!("CARGO_BIN_EXE_ah");
 
@@ -99,7 +121,10 @@ const AGENT_FILE_CONTENT: &str = "written-by-the-agent-41b9";
 #[test]
 #[serial_test::file_serial(zfs_snapshot_lifecycle)]
 fn e2e_session_run_in_a_snapshot_session_runs_in_its_path_preserving_view() {
-    let mut fixture = Fixture::new("e2e_session_run_in_a_snapshot_session_runs_in_its_view");
+    let mut fixture = Fixture::new(
+        "e2e_session_run_in_a_snapshot_session_runs_in_its_view",
+        Provider::Zfs,
+    );
     let session_id = fixture.launch_and_wait_for_the_agent();
     let repo = fixture.repo.clone();
 
@@ -185,7 +210,10 @@ fn e2e_session_run_in_a_snapshot_session_runs_in_its_path_preserving_view() {
 #[test]
 #[serial_test::file_serial(zfs_snapshot_lifecycle)]
 fn e2e_a_direct_snapshot_launch_records_its_workspace() {
-    let mut fixture = Fixture::new("e2e_a_direct_snapshot_launch_records_its_workspace");
+    let mut fixture = Fixture::new(
+        "e2e_a_direct_snapshot_launch_records_its_workspace",
+        Provider::Zfs,
+    );
     let session_id = fixture.launch_and_wait_for_the_agent();
     let repo = fixture.repo.clone();
 
@@ -271,12 +299,303 @@ fn e2e_a_direct_snapshot_launch_records_its_workspace() {
     fixture.release_and_wait_for_the_launch();
 }
 
+/// A direct Btrfs `cow-overlay` launch records its workspace like a ZFS one
+/// (provider `btrfs`, the source path as the workspace path, the snapshot
+/// subvolume as its bound clone), and `ah session run` runs the command in
+/// the path-preserving view: at the source path, seeing the agent's file,
+/// writing into the clone, with the command's exit status.
+///
+/// @tag tui-workspace-tools
+/// @tag e2e
+/// @tag btrfs
+/// @spec specs/CLI/session.md#ah-session-run
+/// @spec specs/CLI/README.md#session-workspace-recording
+#[test]
+#[serial_test::file_serial(btrfs_snapshot_lifecycle)]
+fn e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_path_preserving_view() {
+    let mut fixture = Fixture::new(
+        "e2e_session_run_in_a_btrfs_snapshot_session_runs_in_its_view",
+        Provider::Btrfs,
+    );
+    let session_id = fixture.launch_and_wait_for_the_agent();
+    let repo = fixture.repo.clone();
+    assert_eq!(
+        fixture.agent_pwd(),
+        repo,
+        "the agent runs at the source path (see {})",
+        fixture.log_path.display()
+    );
+    assert!(
+        !repo.join(AGENT_FILE).exists(),
+        "vacuity: the source checkout does not hold the agent's file (see {})",
+        fixture.log_path.display()
+    );
+
+    let workspace = fixture.recorded_workspace(&session_id);
+    assert_eq!(
+        workspace["snapshotProvider"],
+        "btrfs",
+        "the resolved provider is recorded (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["mountPath"].as_str().map(PathBuf::from),
+        Some(repo.clone()),
+        "the workspace path is the source path (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    let clone = fixture.recorded_clone_path(&session_id);
+    assert_ne!(clone, repo, "the clone is not the source checkout");
+    assert_eq!(
+        std::fs::read_to_string(clone.join(AGENT_FILE)).ok().as_deref().map(str::trim),
+        Some(AGENT_FILE_CONTENT),
+        "the recorded clone {} is the agent's workspace (see {})",
+        clone.display(),
+        fixture.log_path.display()
+    );
+
+    let elsewhere = fixture.root.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create the caller's directory");
+    let probe = format!("pwd; cat {AGENT_FILE}; echo from-session-run > from-session-run.txt");
+    let ran = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", &probe]);
+    let stdout = String::from_utf8_lossy(&ran.stdout).to_string();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        ran.status.success()
+            && lines.first().map(PathBuf::from) == Some(repo.clone())
+            && lines.get(1) == Some(&AGENT_FILE_CONTENT),
+        "the command runs at the source path and sees the agent's file (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    assert!(
+        !repo.join("from-session-run.txt").exists(),
+        "the command's write did not reach the source checkout (see {})",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join("from-session-run.txt")).ok().as_deref(),
+        Some("from-session-run\n"),
+        "the command's write landed in the session's clone (see {})",
+        fixture.log_path.display()
+    );
+    let failed = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", "exit 7"]);
+    assert_eq!(
+        failed.status.code(),
+        Some(7),
+        "a command that exits 7 makes `ah session run` exit 7 (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&failed)
+    );
+
+    fixture.release_and_wait_for_the_launch();
+}
+
+/// A direct AgentHarborFS kernel-transport launch (`--fs-snapshots
+/// agentharborfs`, FUSE on Linux) runs its agent in the host-visible branch
+/// directory of the transport's mount. It records that directory as the
+/// workspace path (`agentharborfs-fuse`, no bound clone, its branch id), and
+/// `ah session run` runs the command there, directly.
+///
+/// @tag tui-workspace-tools
+/// @tag e2e
+/// @tag agentharborfs
+/// @spec specs/CLI/session.md#ah-session-run
+/// @spec specs/CLI/README.md#session-workspace-recording
+/// @spec specs/TUI-PRD.md#task-window-and-workspace-tools
+#[test]
+#[serial_test::file_serial(agentharborfs_fuse_session_run)]
+fn e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory() {
+    agentharborfs_session_runs_in_its_branch_directory(
+        "e2e_session_run_in_an_agentharborfs_session_runs_in_its_branch_directory",
+        Provider::AgentHarborFs,
+        "agentharborfs-fuse",
+    );
+}
+
+/// A direct AgentHarborFS interpose launch (`--fs-snapshots
+/// agentharborfs-interpose`) runs its agent in the interpose daemon's
+/// host-visible branch view. It records that directory the same way
+/// (`agentharborfs-interpose`), and `ah session run` runs the command there.
+///
+/// @tag tui-workspace-tools
+/// @tag e2e
+/// @tag agentharborfs
+/// @spec specs/CLI/session.md#ah-session-run
+/// @spec specs/CLI/README.md#session-workspace-recording
+#[test]
+#[serial_test::file_serial(agentharborfs_interpose_session_run)]
+fn e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_directory() {
+    agentharborfs_session_runs_in_its_branch_directory(
+        "e2e_session_run_in_an_agentharborfs_interpose_session_runs_in_its_branch_dir",
+        Provider::AgentHarborFsInterpose,
+        "agentharborfs-interpose",
+    );
+}
+
+/// The AgentHarborFS cases: the record holds the agent's working directory,
+/// and `ah session run` prints it, sees the agent's file, runs in the
+/// caller's own user and mount namespaces, and forwards the exit status.
+fn agentharborfs_session_runs_in_its_branch_directory(
+    name: &str,
+    provider: Provider,
+    recorded_provider: &str,
+) {
+    let mut fixture = Fixture::new(name, provider);
+    let session_id = fixture.launch_and_wait_for_the_agent();
+    let repo = fixture.repo.clone();
+    let branch_dir = fixture.agent_pwd();
+    fixture.note_agentharborfs_mount(&branch_dir);
+    assert!(
+        branch_dir != repo && branch_dir.join(AGENT_FILE).is_file(),
+        "the agent runs in a host-visible branch directory {} holding its file, not in the \
+         source checkout {} (see {})",
+        branch_dir.display(),
+        repo.display(),
+        fixture.log_path.display()
+    );
+    assert!(
+        !repo.join(AGENT_FILE).exists(),
+        "vacuity: the source checkout does not hold the agent's file (see {})",
+        fixture.log_path.display()
+    );
+
+    let workspace = fixture.recorded_workspace(&session_id);
+    let recorded_dir = workspace["mountPath"].as_str().map(PathBuf::from);
+    assert_eq!(
+        recorded_dir.as_ref(),
+        Some(&branch_dir),
+        "the workspace path is the directory the agent works in (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["snapshotProvider"],
+        recorded_provider,
+        "the transport the branch was made through is recorded (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert_eq!(
+        workspace["workingCopy"],
+        "cow-overlay",
+        "the resolved working-copy mode is recorded (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+    assert!(
+        workspace.get("boundClone").is_none()
+            && workspace["branchId"].as_str().is_some_and(|id| !id.trim().is_empty()),
+        "no bound clone, and the branch's id (see {}): {workspace}",
+        fixture.log_path.display()
+    );
+
+    let elsewhere = fixture.root.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("create the caller's directory");
+    let probe =
+        format!("pwd; cat {AGENT_FILE}; readlink /proc/self/ns/user; readlink /proc/self/ns/mnt");
+    let ran = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", &probe]);
+    let stdout = String::from_utf8_lossy(&ran.stdout).to_string();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        ran.status.success(),
+        "`ah session run {session_id}` succeeds (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    assert_eq!(
+        lines.first().map(PathBuf::from),
+        Some(branch_dir.clone()),
+        "the command runs in the agent's branch directory (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    assert_eq!(
+        lines.get(1).copied(),
+        Some(AGENT_FILE_CONTENT),
+        "the command sees the file the agent wrote (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+    let own = |kind: &str| {
+        std::fs::read_link(format!("/proc/self/ns/{kind}"))
+            .map(|link| link.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        (lines.get(2).copied(), lines.get(3).copied()),
+        (Some(own("user").as_str()), Some(own("mnt").as_str())),
+        "the command runs in the caller's own user and mount namespaces, so `sudo` works \
+         there (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&ran)
+    );
+
+    let failed = fixture.ah_in(&elsewhere, &["session", "run", &session_id, "--", "exit 7"]);
+    assert_eq!(
+        failed.status.code(),
+        Some(7),
+        "a command that exits 7 makes `ah session run` exit 7 (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&failed)
+    );
+
+    let shown = fixture.ah_in(fixture.root.path(), &["session", "show", &session_id]);
+    let text = combined(&shown);
+    assert!(
+        shown.status.success()
+            && text.contains(&format!(
+                "{} (provider: {recorded_provider})",
+                branch_dir.display()
+            )),
+        "`ah session show` names the branch directory and the provider (see {}):\n{}",
+        fixture.log_path.display(),
+        describe(&shown)
+    );
+
+    fixture.release_and_wait_for_the_launch();
+}
+
+/// The workspace provider a fixture launches with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Provider {
+    /// A ZFS clone of the delegated test dataset.
+    Zfs,
+    /// A Btrfs snapshot of a subvolume on the loop-device test filesystem.
+    Btrfs,
+    /// AgentHarborFS through its kernel transport (FUSE), served by this
+    /// checkout's snapshot daemon.
+    AgentHarborFs,
+    /// AgentHarborFS through process interposition, served by a test-owned
+    /// snapshot daemon's supervisor.
+    AgentHarborFsInterpose,
+}
+
+impl Provider {
+    /// The `--fs-snapshots` value the launch names.
+    fn fs_snapshots(self) -> &'static str {
+        match self {
+            Self::Zfs => "zfs",
+            Self::Btrfs => "btrfs",
+            Self::AgentHarborFs => "agentharborfs",
+            Self::AgentHarborFsInterpose => "agentharborfs-interpose",
+        }
+    }
+
+    fn is_agentharborfs(self) -> bool {
+        matches!(self, Self::AgentHarborFs | Self::AgentHarborFsInterpose)
+    }
+}
+
 /// One test's launch: everything but the repository under one temporary root
-/// outside the test dataset; the repository on the test dataset.
+/// outside the test dataset; the repository where the provider serves it (the
+/// ZFS test dataset, a fresh subvolume of the Btrfs test filesystem, or, for
+/// AgentHarborFS, under the root).
 struct Fixture {
+    provider: Provider,
     root: tempfile::TempDir,
-    /// The repository's directory on the test dataset, removed on drop.
+    /// The repository's temporary directory (ZFS, AgentHarborFS), removed on
+    /// drop.
     repo_dir: Option<tempfile::TempDir>,
+    /// The repository's Btrfs subvolume, deleted on drop.
+    btrfs_subvolume: Option<PathBuf>,
     /// The canonical repository path: the source path.
     repo: PathBuf,
     ah_home: PathBuf,
@@ -284,17 +603,32 @@ struct Fixture {
     /// Where the stand-in and the test exchange files, outside the dataset.
     control: PathBuf,
     socket: String,
-    host_snapshots: host_zfs_isolation::HostBranchSnapshots,
+    /// The interpose case's test-owned snapshot daemon; stopped on drop,
+    /// after the launch, which reclaims the branch's runtime directory.
+    interpose_daemon: Option<interpose_branches::SnapshotsDaemon>,
+    /// The AgentHarborFS FUSE mounts present before the launch: the mount the
+    /// launch's branch is on is unmounted on drop only when it is not one of
+    /// them (the daemon mounted it for this launch).
+    fuse_mounts_before: Vec<PathBuf>,
+    /// The mount the launch's AgentHarborFS branch directory is on, once
+    /// known.
+    agentharborfs_mount: Option<PathBuf>,
+    host_snapshots: Option<host_zfs_isolation::HostBranchSnapshots>,
     launch: Option<Child>,
     log: std::cell::RefCell<std::fs::File>,
     log_path: PathBuf,
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
-        let socket = host_zfs_isolation::isolated_snapshots_socket();
-        let dataset_root = host_zfs_isolation::zfs_fixture_root();
-        let host_snapshots = host_zfs_isolation::HostBranchSnapshots::capture();
+    fn new(name: &str, provider: Provider) -> Self {
+        let interpose_daemon = (provider == Provider::AgentHarborFsInterpose)
+            .then(|| interpose_branches::SnapshotsDaemon::start("session-run"));
+        let socket = match &interpose_daemon {
+            Some(daemon) => daemon.socket().to_string_lossy().into_owned(),
+            None => host_zfs_isolation::isolated_snapshots_socket(),
+        };
+        let host_snapshots =
+            (provider == Provider::Zfs).then(host_zfs_isolation::HostBranchSnapshots::capture);
 
         let root = tempfile::Builder::new()
             .prefix("session-run-snapshot-")
@@ -306,11 +640,33 @@ impl Fixture {
         for dir in [&ah_home, &agent_dir, &control, &root.path().join("home")] {
             std::fs::create_dir_all(dir).expect("create a fixture directory");
         }
-        let repo_dir = tempfile::Builder::new()
-            .prefix("session-run-snapshot-")
-            .tempdir_in(&dataset_root)
-            .expect("a directory on the ZFS test dataset");
-        let repo = std::fs::canonicalize(repo_dir.path()).expect("canonical repository path");
+        let (repo_dir, btrfs_subvolume) = match provider {
+            Provider::Zfs => (
+                Some(
+                    tempfile::Builder::new()
+                        .prefix("session-run-snapshot-")
+                        .tempdir_in(host_zfs_isolation::zfs_fixture_root())
+                        .expect("a directory on the ZFS test dataset"),
+                ),
+                None,
+            ),
+            Provider::Btrfs => (None, Some(btrfs_subvolume_for(name))),
+            Provider::AgentHarborFs | Provider::AgentHarborFsInterpose => (
+                Some(
+                    tempfile::Builder::new()
+                        .prefix("repo-")
+                        .tempdir_in(root.path())
+                        .expect("a repository directory"),
+                ),
+                None,
+            ),
+        };
+        let repo_path = match (&repo_dir, &btrfs_subvolume) {
+            (Some(dir), _) => dir.path().to_path_buf(),
+            (None, Some(subvolume)) => subvolume.clone(),
+            (None, None) => unreachable!("every provider has a repository"),
+        };
+        let repo = std::fs::canonicalize(&repo_path).expect("canonical repository path");
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.email", "fixture@test.invalid"]);
         git(&repo, &["config", "user.name", "Fixture"]);
@@ -325,24 +681,57 @@ impl Fixture {
         let log_path = log_dir.join(format!("{name}-{}.log", std::process::id()));
         let log = std::fs::File::create(&log_path).expect("create the test log");
         let fixture = Self {
+            provider,
             root,
-            repo_dir: Some(repo_dir),
+            repo_dir,
+            btrfs_subvolume,
             repo,
             ah_home,
             agent_dir,
             control,
             socket,
+            interpose_daemon,
+            fuse_mounts_before: agentharborfs_fuse_mounts(),
+            agentharborfs_mount: None,
             host_snapshots,
             launch: None,
             log: std::cell::RefCell::new(log),
             log_path,
         };
         fixture.record(&format!(
-            "repository {} on the test dataset; snapshot daemon {}",
+            "provider {provider:?}: repository {}; snapshot daemon {}",
             fixture.repo.display(),
             fixture.socket
         ));
         fixture
+    }
+
+    /// Note the mount the session's AgentHarborFS branch directory `dir` is
+    /// on (its path up to `/branches/`), to unmount it on drop when the
+    /// daemon mounted it for this launch.
+    fn note_agentharborfs_mount(&mut self, dir: &Path) {
+        let text = dir.to_string_lossy();
+        if let Some((mount, _)) = text.split_once("/branches/") {
+            self.agentharborfs_mount = Some(PathBuf::from(mount));
+        }
+    }
+
+    /// The `workspace` object of the session's recorded runtime
+    /// configuration.
+    fn recorded_workspace(&self, session_id: &str) -> serde_json::Value {
+        let row = self.session_row(session_id);
+        let config: serde_json::Value = row
+            .runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| {
+                panic!(
+                    "the session row carries its runtime configuration (see {}): {row:?}",
+                    self.log_path.display()
+                )
+            });
+        self.record(&format!("runtime_config: {config:#}"));
+        config["workspace"].clone()
     }
 
     /// Write the stand-in `claude`: it notes the session id and the
@@ -377,9 +766,10 @@ impl Fixture {
         script
     }
 
-    /// Start a recorded foreground `ah claude` launch with a ZFS `cow-overlay`
-    /// workspace in the repository, wait until its agent is running in the
-    /// clone, and return the session id the launch handed it.
+    /// Start a recorded foreground `ah claude` launch with a `cow-overlay`
+    /// workspace of the fixture's provider in the repository, wait until its
+    /// agent is running in it, and return the session id the launch handed
+    /// it.
     fn launch_and_wait_for_the_agent(&mut self) -> String {
         let script = self.stand_in();
         let argv = [
@@ -390,7 +780,7 @@ impl Fixture {
             "--working-copy",
             "cow-overlay",
             "--fs-snapshots",
-            "zfs",
+            self.provider.fs_snapshots(),
             "--",
             "-p",
             PROMPT,
@@ -593,6 +983,19 @@ impl Fixture {
                 invocation.env_remove(key.as_ref());
             }
         }
+        if self.provider.is_agentharborfs() {
+            // The caller's own interpose binding must not reach `ah`, and
+            // the shim `ah` injects is this checkout's.
+            for name in interpose_branches::CLEARED_ENV {
+                invocation.env_remove(name);
+            }
+            let (name, shim) = interpose_branches::shim_env();
+            invocation.env(name, shim);
+        }
+        if let Some(daemon) = &self.interpose_daemon {
+            let (name, hint) = daemon.runtime_hint_env();
+            invocation.env(name, hint);
+        }
         invocation
     }
 
@@ -635,16 +1038,105 @@ impl Drop for Fixture {
         if let Some(pid) = ah_test_private_daemon::stop_private_daemon(&self.ah_home) {
             self.record(&format!("stopped daemon pid {pid}"));
         }
+        self.unmount_the_launchs_fuse_mount();
         drop(self.repo_dir.take());
+        if let Some(subvolume) = self.btrfs_subvolume.take() {
+            let deleted = Command::new("btrfs")
+                .args(["subvolume", "delete"])
+                .arg(&subvolume)
+                .reliable_output();
+            self.record(&format!(
+                "btrfs subvolume delete {}: {deleted:?}",
+                subvolume.display()
+            ));
+        }
         let panicking = std::thread::panicking();
         if !panicking {
-            self.host_snapshots.assert_none_new(&format!("see {}", self.log_path.display()));
+            if let Some(host_snapshots) = &self.host_snapshots {
+                host_snapshots.assert_none_new(&format!("see {}", self.log_path.display()));
+            }
         }
         if panicking {
             let size = std::fs::metadata(&self.log_path).map(|meta| meta.len()).unwrap_or(0);
             eprintln!("test log: {} ({size} bytes)", self.log_path.display());
         }
     }
+}
+
+impl Fixture {
+    /// Ask the snapshot daemon to unmount the AgentHarborFS FUSE mount the
+    /// launch's branch is on, when the daemon mounted it for this launch (it
+    /// was not mounted before the launch), as the daemon's own
+    /// `UnmountAgentHarborFsFuse` request does. A mount that stays is
+    /// recorded in the log.
+    fn unmount_the_launchs_fuse_mount(&mut self) {
+        if self.provider != Provider::AgentHarborFs {
+            return;
+        }
+        let Some(mount) = self.agentharborfs_mount.take() else {
+            return;
+        };
+        if self.fuse_mounts_before.contains(&mount) || !agentharborfs_fuse_mounts().contains(&mount)
+        {
+            return;
+        }
+        let client = ah_fs_snapshots_daemon::client::DaemonClient::with_socket_path(&self.socket);
+        let result = client.unmount_agentharborfs_fuse(mount.to_string_lossy().as_bytes());
+        let still_mounted = agentharborfs_fuse_mounts().contains(&mount);
+        self.record(&format!(
+            "unmount {}: {result:?}; still mounted: {still_mounted}",
+            mount.display()
+        ));
+    }
+}
+
+/// The mount points of the AgentHarborFS FUSE mounts in this process's mount
+/// table (`/proc/self/mountinfo`: field 5 the mount point, the field after
+/// `-` the filesystem type, the next its source; see proc_pid_mountinfo(5)).
+fn agentharborfs_fuse_mounts() -> Vec<PathBuf> {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    table
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let separator = fields.iter().position(|field| *field == "-")?;
+            let fs_type = fields.get(separator + 1)?;
+            let source = fields.get(separator + 2)?;
+            if fs_type.starts_with("fuse") && *source == "agentharborfs" {
+                Some(PathBuf::from(fields.get(4)?.replace("\\040", " ")))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// A fresh subvolume for test `name` on the Btrfs test filesystem: the Btrfs
+/// provider snapshots a subvolume, so the repository is one. Fails, never
+/// skips, without the filesystem.
+fn btrfs_subvolume_for(name: &str) -> PathBuf {
+    let mount = ah_cli::test_config::get_btrfs_test_mount_point().unwrap_or_else(|error| {
+        panic!(
+            "the Btrfs test filesystem is not available ({error:#}); run `just create-test-filesystems`"
+        )
+    });
+    let subvolume = mount.join(format!(
+        "session-run-{}-{}",
+        name.chars().take(40).collect::<String>(),
+        std::process::id()
+    ));
+    let made = Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(&subvolume)
+        .reliable_output()
+        .expect("btrfs subvolume create");
+    assert!(
+        made.status.success(),
+        "btrfs subvolume create {}: {}",
+        subvolume.display(),
+        String::from_utf8_lossy(&made.stderr)
+    );
+    subvolume
 }
 
 /// The source (for ZFS, the dataset) of the mount `path` is on, from this

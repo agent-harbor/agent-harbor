@@ -192,7 +192,7 @@ Commit step details:
 
 Before spawning the agent process (local mode), AH writes to the local state DB:
 
-- provider (zfs|btrfs|agentharborfs|git|disable)
+- provider (zfs|btrfs|agentharborfs|git|disable); for an AgentHarborFS workspace, the transport its branch was made through (`agentharborfs-fuse` for the kernel transport, `agentharborfs-interpose`), which records how the workspace was made and does not opt the session into continuous snapshots
 - working-copy (auto|cow-overlay|worktree|in-place) — resolved value
 - workspace_path (if prepared)
 - provider metadata (JSON): e.g., for Git, `shadowRepoPath` and `worktreesDir`; for AgentHarborFS, branch id; for ZFS/Btrfs, dataset/subvolume identifiers

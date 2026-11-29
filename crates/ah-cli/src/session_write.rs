@@ -199,6 +199,12 @@ pub enum SessionOp {
         /// Absent from a launcher that predates it, which records none.
         #[serde(default)]
         working_copy: Option<String>,
+        /// The `ah branch` id of an AgentHarborFS workspace (its provider
+        /// metadata, `specs/CLI/README.md` § "Session Workspace
+        /// Recording"). Absent from a launcher that predates it, and for
+        /// every other provider.
+        #[serde(default)]
+        branch_id: Option<String>,
     },
     /// `RunSessions::refuse_a_held_name_for_launch`: the early name check of a
     /// launch (SH-AREQ5).
@@ -474,6 +480,32 @@ mod tests {
             None,
             "a run's end has no wrapper-side deadline"
         );
+    }
+
+    /// A launcher that predates `working_copy` and `branch_id` sends a
+    /// `RecordWorkspace` without them; the daemon still reads it, as a
+    /// record of neither.
+    #[test]
+    fn an_older_record_workspace_without_the_newer_fields_still_decodes() {
+        let older = serde_json::json!({
+            "op": "record_workspace",
+            "provider": "zfs",
+            "mount_path": "/w/repo",
+            "bound_clone": null,
+        });
+        match serde_json::from_value::<SessionOp>(older).expect("decode an older op") {
+            SessionOp::RecordWorkspace {
+                provider,
+                working_copy,
+                branch_id,
+                ..
+            } => {
+                assert_eq!(provider, "zfs");
+                assert_eq!(working_copy, None);
+                assert_eq!(branch_id, None);
+            }
+            other => panic!("decoded as {other:?}"),
+        }
     }
 
     #[test]

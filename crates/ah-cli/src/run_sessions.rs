@@ -1427,18 +1427,26 @@ impl RunSessions {
         mount_path: &Path,
         bound_clone: Option<(&Path, &str)>,
         working_copy: Option<&str>,
+        branch_id: Option<&str>,
     ) {
         let op = SessionOp::RecordWorkspace {
             provider: provider.to_string(),
             mount_path: mount_path.to_path_buf(),
             bound_clone: bound_clone.map(|(path, name)| (path.to_path_buf(), name.to_string())),
             working_copy: working_copy.map(str::to_string),
+            branch_id: branch_id.map(str::to_string),
         };
         match self.routed(op).await {
             Some(reply) => Self::settle("record the workspace", reply),
             None => {
-                self.record_workspace_direct(provider, mount_path, bound_clone, working_copy)
-                    .await
+                self.record_workspace_direct(
+                    provider,
+                    mount_path,
+                    bound_clone,
+                    working_copy,
+                    branch_id,
+                )
+                .await
             }
         }
     }
@@ -1469,12 +1477,22 @@ impl RunSessions {
     /// (`WorkingCopyMode::as_str`: `cow-overlay`, `worktree`, `in-place`), kept
     /// as `workingCopy` (`specs/CLI/README.md` § "Session Workspace
     /// Recording"); the REST projection does not read it.
+    ///
+    /// For an AgentHarborFS workspace (a direct launch's kernel-transport or
+    /// interpose branch) `mount_path` is the host-visible branch directory
+    /// the agent works in — `specs/FS-Snapshots/FS-Snapshots-Overview.md`'s
+    /// `exec_path`, "path where agent processes should run" — which is where
+    /// `ah session run` runs a workspace tool, with no namespace. `branch_id`
+    /// is that branch's `ah branch` id, kept as `branchId` (the provider
+    /// metadata the same section names for AgentHarborFS); the REST
+    /// projection does not read it either.
     pub(crate) async fn record_workspace_direct(
         &self,
         provider: &str,
         mount_path: &Path,
         bound_clone: Option<(&Path, &str)>,
         working_copy: Option<&str>,
+        branch_id: Option<&str>,
     ) {
         if self.writes_suspended("recording the resolved workspace provider") {
             return;
@@ -1524,6 +1542,12 @@ impl RunSessions {
             workspace.insert(
                 "workingCopy".to_string(),
                 serde_json::Value::String(working_copy.to_string()),
+            );
+        }
+        if let Some(branch_id) = branch_id.map(str::trim).filter(|id| !id.is_empty()) {
+            workspace.insert(
+                "branchId".to_string(),
+                serde_json::Value::String(branch_id.to_string()),
             );
         }
         map.insert(
@@ -2146,6 +2170,31 @@ pub(crate) fn clone_dataset_from_cleanup_token(token: &str) -> Option<String> {
     None
 }
 
+/// The provider a direct launch records for an AgentHarborFS workspace,
+/// named by the transport its cleanup token says the branch was made through
+/// (`ah_fs_snapshots`' `agentharborfs:fuse:` tokens for a kernel-transport
+/// branch, `agentharborfs:interpose:` for an interpose one): the
+/// `--fs-snapshots` names of those transports, `agentharborfs-fuse` and
+/// `agentharborfs-interpose`. `None` for a token that is not an AgentHarborFS
+/// branch's.
+///
+/// The record names how the workspace was made, not a request for continuous
+/// snapshots, so it never spells the bare `agentharborfs` that a session
+/// opting into the REST server's automatic snapshots names
+/// (`ah_rest_server::auto_snapshot::session_snapshot_provider`;
+/// `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Continuous snapshots are
+/// opt-in"). Pure, so it is unit-tested directly.
+pub(crate) fn agentharborfs_recorded_provider(token: &str) -> Option<&'static str> {
+    if token.starts_with("agentharborfs:fuse:") {
+        Some("agentharborfs-fuse")
+    } else if token.starts_with("agentharborfs:interpose") {
+        // `agentharborfs:interpose:` and Windows' `agentharborfs:interpose-direct:`.
+        Some("agentharborfs-interpose")
+    } else {
+        None
+    }
+}
+
 /// Write a launch's `--name` and `--replace` into its row's runtime
 /// configuration, where `ah_local_db::session_handles::HandleRequest::
 /// from_runtime_config` reads them back when the row is inserted.
@@ -2746,6 +2795,7 @@ mod tests {
                 "zfs_root/root/home-ah_branch_branch-x",
             )),
             Some("cow-overlay"),
+            None,
         )
         .await;
         let tenant = TenantContext::default();
@@ -2768,6 +2818,67 @@ mod tests {
         assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
         // The resolved working-copy mode is kept beside them.
         assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+    }
+
+    /// A direct AgentHarborFS launch records the host-visible branch
+    /// directory its agent works in as the workspace path, the transport it
+    /// was made through as the provider, no bound clone, and the branch's id
+    /// beside the working-copy mode.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_keeps_an_agentharborfs_branch_directory_and_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-agentharborfs";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("afs test", dir.path(), AgentSoftware::Acp, &[]).await;
+        let branch_dir = "/run/user/1000/agentharborfs-d2d91b8d/branches/3ca19cc1890942e8";
+        runs.record_workspace(
+            "agentharborfs-fuse",
+            std::path::Path::new(branch_dir),
+            None,
+            Some("cow-overlay"),
+            Some("br-1"),
+        )
+        .await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db().database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg["workspace"].clone()).unwrap();
+        assert_eq!(ws.snapshot_provider, "agentharborfs-fuse");
+        assert_eq!(ws.mount_path, branch_dir);
+        assert!(ws.bound_clone.is_none(), "{cfg}");
+        assert_eq!(cfg["workspace"]["workingCopy"], "cow-overlay", "{cfg}");
+        assert_eq!(cfg["workspace"]["branchId"], "br-1", "{cfg}");
+    }
+
+    #[test]
+    fn an_agentharborfs_cleanup_token_names_the_transport_recorded() {
+        assert_eq!(
+            agentharborfs_recorded_provider(
+                "agentharborfs:fuse:53b996fc00000002:/run/user/1000/agentharborfs:development"
+            ),
+            Some("agentharborfs-fuse")
+        );
+        assert_eq!(
+            agentharborfs_recorded_provider("agentharborfs:interpose:agentharborfs-session:abc"),
+            Some("agentharborfs-interpose")
+        );
+        assert_eq!(
+            agentharborfs_recorded_provider("agentharborfs:interpose-direct:C:\\repo"),
+            Some("agentharborfs-interpose")
+        );
+        for other in [
+            "zfs:clone:pool/x",
+            "git:worktree:s:main",
+            "",
+            "agentharborfs",
+        ] {
+            assert_eq!(agentharborfs_recorded_provider(other), None, "{other:?}");
+        }
     }
 
     #[test]
