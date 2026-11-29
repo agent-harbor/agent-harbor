@@ -611,6 +611,18 @@ pub trait TaskController: Send + Sync {
         Ok(false)
     }
 
+    /// Retire the live agent process of a session paused by budget
+    /// (`specs/Spend-Circuit-Breakers.md` § "`SessionStatus::PausedByBudget`",
+    /// the paused-process retirement): as [`Self::park_task`] retires it,
+    /// keeping the session's workspace, snapshots and history, but leaving its
+    /// status as it is, so the session stays `paused_by_budget` and an
+    /// approval resumes it through the dormant continuation. Returns whether a
+    /// live process was retired. Controllers that own no processes have
+    /// nothing to retire.
+    async fn retire_agent_process(&self, _session_id: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Who runs `session_id`'s agent process (`RAR5`): the rate-limit wake-up
     /// worker delivers the reset continuation into a live
     /// [`AgentProcessOwnership::External`] process instead of launching a
@@ -956,6 +968,10 @@ impl TaskController for TaskExecutor {
 
     async fn park_task(&self, session_id: &str) -> anyhow::Result<bool> {
         self.park_task(session_id).await
+    }
+
+    async fn retire_agent_process(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.retire_agent_process(session_id).await
     }
 
     async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {

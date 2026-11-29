@@ -301,6 +301,9 @@ pub mod workflow_run;
 /// The Workspace-Template spend circuit breaker measured at dispatch
 /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
 pub(crate) mod workspace_breaker;
+/// The escalation page of a tripped workspace circuit breaker (Spend
+/// Circuit-Breakers M7).
+pub mod workspace_breaker_escalation;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

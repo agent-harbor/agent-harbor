@@ -1204,11 +1204,15 @@ DESCRIPTION
   refusal names the flag. Each --top-up <LEVEL>=<DELTA> raises the
   session's other ceilings of one level (branch, campaign, role, department
   or org) with it: every ceiling of that level in the delta's unit that
-  would trip again, each by the same amount. When raising the tripped
-  ceiling alone would leave any other ceiling tripping again (an
-  ancestor's, a narrower level's, or another window of the tripped level),
-  the approval is refused and names each level's minimum, the largest gap
-  among its ceilings; nothing is ever topped up automatically.
+  would trip again, each by the same amount when DELTA is an addition, or
+  each to the same new ceiling when it is absolute (`org=$150`; refused
+  when it would lower any of those ceilings or leave any of them tripping
+  again). When raising the tripped ceiling alone would leave any other
+  ceiling tripping again (an ancestor's, a narrower level's, another window
+  of the tripped level, or the own ceiling of a sibling session the
+  approval resumes), the approval is refused and names each level's
+  minimum, the largest gap among its ceilings, and each such sibling;
+  nothing is ever topped up automatically.
   The approver needs `spend.approve` authority within their `[org.spend]`
   monthly envelope; --reason is kept in the override's audit row.
 
