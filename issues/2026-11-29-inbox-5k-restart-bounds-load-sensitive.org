@@ -1,0 +1,75 @@
+#+TITLE: The inbox's 5k-session restart tests bound wall time at 100 ms, and miss it on a busy host with or without the change under test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor agents de33faf61d, and hub-perf-roster-seedwait on top of it (3ac6834e63 plus the watcher's logging fix), on arch while other agents' Rust builds ran
+  :area: crates/ah-rest-server/src/inbox_tests.rs (=test_restart_reads_rows_with_zero_replay_for_5k_sessions=, =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=)
+  :spec: specs/REST-Service/API.md § Hot-path performance architecture (HHP-M3: the inbox answered from the roster and the rows)
+  :END:
+
+* Observed
+
+  Both tests start the production state over a database of 5,000 sessions,
+  then time the first inbox read after the start with =Instant::now()= and
+  assert it under 100 ms:
+  - =test_restart_reads_rows_with_zero_replay_for_5k_sessions=: "the inbox
+    over 5000 sessions answered in {elapsed}" (=inbox_tests.rs:2031=);
+  - =test_restart_with_status_drift_answers_in_100ms_for_5k_sessions=:
+    "first read after a drifting restart took {first}"
+    (=inbox_tests.rs:2500=).
+
+  The bound is wall time on the test's thread, while the server's startup
+  work (the roster's seed, the startup facts, the drift catch-up, and since
+  HHP-M3 the database watcher's first compare) runs on the same runtime. On
+  a host busy with other builds, the read misses the bound with or without
+  the change under test.
+
+  Isolated runs (=--test-threads 1=, =-p ah-rest-server --lib=), arch, the
+  same hour, other agents' builds running:
+
+  | Tree                                                   | Runs | zero_replay misses     | drift misses                    |
+  |--------------------------------------------------------+------+------------------------+---------------------------------|
+  | agents de33faf61d (without hub-perf-roster-seedwait)   |    3 | 0                      | 1 (103.7 ms; its second read 144.8 ms) |
+  | seedwait + watcher logging fix (3ac6834e63 + fix)      |    6 | 1 (107.5 ms; that run's second read took 319 ms) | 2 (103.8 ms, 128.3 ms)          |
+
+  Same failure shape, at similar rates, on both trees. Most misses are a few
+  ms over the bound, with the second read (the warm one) often slower than
+  the first, which points at the host, not at the read. In parallel runs
+  (81 tests at once) the misses were 101-135 ms.
+
+  (A third test, =inbox_read_independent_of_history::inbox_read_is_independent_of_history=,
+  timed out in the same session for a different reason: the HHP-M3 watcher
+  logged its =PRAGMA data_version= poll, so the test's wait for a quiet
+  statement log never ended. That is fixed by
+  "fix(rest-server): the startup facts' watcher does not log its polls",
+  which the 2026-11-29 consolidated landing carries: 3/3 timeouts without
+  it, 6/6 passes with it.)
+
+* Impact
+
+  The consolidated landing's gate runs clippy and the pre-push hooks, not
+  the tests, so these do not block a landing. But a test run on a busy host
+  (CI, a developer's machine, a fleet host under load) fails on code that
+  is correct, and a real regression of a few ms cannot be told from noise.
+
+* Proposed fix (an HHP-M3 follow-up, after the drain)
+
+  Bound what the change controls, not the host. In order of preference:
+  1. Measure the server's read time, not the wall time around the call: the
+     inbox read's own span (the =perf= request metrics, or a timing the
+     inbox read returns in a test hook), which excludes time the runtime
+     spent on other tasks. Keep the 100 ms bound on that.
+  2. Or take a percentile over N reads (say the median of 5 reads right
+     after the start, each on a fresh state), which keeps one slow tick
+     from failing the test.
+  3. Or scale the bound with a calibration read in the same run: time one
+     trivial read on the same database first, and assert the inbox read
+     under max(100 ms, k x calibration).
+  Whichever is chosen, keep the revert check meaningful: the O(history)
+  path the tests guard against takes seconds at 5,000 sessions, far above
+  any of these bounds.
+
+  Owner: hub-perf-roster (the HHP-M3 roster and inbox tests), after the
+  2026-11-29 consolidated landing.

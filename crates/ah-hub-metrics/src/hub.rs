@@ -104,6 +104,7 @@ pub struct HubMetrics {
     // The ended-card cache (HHP-M3, `ended_cards`).
     pub ended_cards_lookups_total: Family<Counter>,
     pub ended_cards_dropped_total: Family<Counter>,
+    pub ended_cards_unchanged_writes_total: Family<Counter>,
     pub ended_cards_entries: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
@@ -332,10 +333,18 @@ impl HubMetrics {
             ),
             ended_cards_dropped_total: Family::new(
                 "ah_hub_ended_cards_dropped_total",
-                "Ended cards dropped from the cache, by reason (write: an in-process write; \
+                "Ended cards dropped from the cache, by reason (the in-process writer that \
+                 changed the card: write_wait_row, write_summary, write_session_row, delete; \
                  other_connection: the watcher saw the row change; evicted: the size bound; \
                  watcher_failed: the watcher stopped).",
                 &["reason"],
+                Counter::default,
+            ),
+            ended_cards_unchanged_writes_total: Family::new(
+                "ah_hub_ended_cards_unchanged_writes_total",
+                "In-process writes of a cached ended card's session that left the card as it \
+                 was (so it was kept), by writer (wait_row, summary, session_row).",
+                &["writer"],
                 Counter::default,
             ),
             ended_cards_entries: Family::new(
@@ -449,6 +458,7 @@ impl HubMetrics {
             &self.wait_facts_watch_tick_seconds,
             &self.ended_cards_lookups_total,
             &self.ended_cards_dropped_total,
+            &self.ended_cards_unchanged_writes_total,
             &self.ended_cards_entries,
             &BuildInfo,
         ]
@@ -479,6 +489,17 @@ impl Render for BuildInfo {
         ));
     }
 }
+
+/// The `reason` label values of `ah_hub_ended_cards_dropped_total`.
+const ENDED_CARD_DROP_REASONS: [&str; 7] = [
+    "write_wait_row",
+    "write_summary",
+    "write_session_row",
+    "delete",
+    "other_connection",
+    "evicted",
+    "watcher_failed",
+];
 
 static HUB: std::sync::LazyLock<HubMetrics> = std::sync::LazyLock::new(|| {
     let metrics = HubMetrics::new();
@@ -514,8 +535,11 @@ impl HubMetrics {
         for result in ["hit", "miss"] {
             self.ended_cards_lookups_total.with(&[result]);
         }
-        for reason in ["write", "other_connection", "evicted", "watcher_failed"] {
+        for reason in ENDED_CARD_DROP_REASONS {
             self.ended_cards_dropped_total.with(&[reason]);
+        }
+        for writer in ["wait_row", "summary", "session_row"] {
+            self.ended_cards_unchanged_writes_total.with(&[writer]);
         }
         self.ended_cards_entries.with(&[]);
     }
@@ -633,7 +657,12 @@ mod tests {
             (
                 "ah_hub_ended_cards_dropped_total",
                 "reason",
-                &["write", "other_connection", "evicted", "watcher_failed"][..],
+                &ENDED_CARD_DROP_REASONS[..],
+            ),
+            (
+                "ah_hub_ended_cards_unchanged_writes_total",
+                "writer",
+                &["wait_row", "summary", "session_row"][..],
             ),
         ] {
             for value in values {

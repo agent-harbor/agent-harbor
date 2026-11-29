@@ -288,16 +288,149 @@ async fn every_in_process_write_drops_the_entry() {
     })
     .await;
     committed.expect("committed");
-    card(&state, "ended-b-wait", false).await.flatten().expect("the card");
+    // Another connection writes the row again (no hook), and the card is
+    // read and cached from that row before the collected write's install.
+    sqlx::query("UPDATE session_wait_state SET needs_input = 1 WHERE session_id = ?")
+        .bind("ended-b-wait")
+        .execute(state.db.pool())
+        .await
+        .expect("the other write");
+    let cached_row = card(&state, "ended-b-wait", false).await.flatten().expect("the card");
+    assert!(cached_row.wait.as_ref().is_some_and(|wait| wait.needs_input));
     assert!(
         cached(&state, "ended-b-wait"),
         "cached again before the install"
     );
+    // The install's row (needs_input false) differs from the cached one: it
+    // drops the card, and never installs its own row.
     crate::wait_state::install_writes(&written);
     assert!(
         !cached(&state, "ended-b-wait"),
         "the install drops it, never installs it"
     );
+}
+
+/// An in-process write that leaves the card as it was keeps the entry,
+/// counted as unchanged by its writer: the same wait row rewritten (a
+/// backfill), the same usage fold rewritten (a startup refold), the same
+/// ended status rewritten through the roster's feed. A changed write of each
+/// drops it under its writer's reason (`write_wait_row`, `write_summary`,
+/// `write_session_row`).
+///
+/// @tag ah-rest-server
+/// @tag unit
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn an_unchanged_write_keeps_the_entry() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let state = watched_state(tmp.path()).await;
+    let topics = state.session_store.active_sessions().expect("the store keeps topics");
+    let unchanged = |writer: &str| {
+        ah_hub_metrics::hub().ended_cards_unchanged_writes_total.with(&[writer]).get()
+    };
+    let drops =
+        |reason: &str| ah_hub_metrics::hub().ended_cards_dropped_total.with(&[reason]).get();
+    ended_session(&state, "ended-same").await;
+    let first = card(&state, "ended-same", false).await.flatten().expect("the card");
+
+    // The same wait row, rewritten through upsert_in_tx (its hook).
+    let before = unchanged("wait_row");
+    let record =
+        ah_local_db::SessionWaitStateStore::get_many(state.db.pool(), &["ended-same".to_string()])
+            .await
+            .expect("read")
+            .pop()
+            .expect("the row");
+    let mut tx = state.db.pool().begin().await.expect("a transaction");
+    ah_local_db::SessionWaitStateStore::upsert_in_tx(&mut tx, &record)
+        .await
+        .expect("the write");
+    tx.commit().await.expect("commit");
+    assert!(
+        cached(&state, "ended-same"),
+        "the same wait row keeps the card"
+    );
+    assert!(unchanged("wait_row") > before, "counted as unchanged");
+
+    // The same usage fold (the card has none), and the same ended status.
+    let before = unchanged("summary");
+    summary_written("ended-same", false, first.usage_fold.as_deref());
+    assert!(cached(&state, "ended-same"), "the same fold keeps the card");
+    assert!(unchanged("summary") > before);
+    let before = unchanged("session_row");
+    crate::roster::session_written(
+        &topics,
+        &crate::roster::tests::session(
+            "ended-same",
+            ah_rest_api_contract::SessionStatus::Completed,
+        ),
+        &Some(None),
+        crate::roster::ManagerWrite::Unknown,
+    );
+    assert!(
+        cached(&state, "ended-same"),
+        "the same status keeps the card"
+    );
+    assert!(unchanged("session_row") > before);
+
+    // A changed write of each kind drops it under its writer's reason.
+    for (reason, change) in [
+        ("write_summary", 0),
+        ("write_session_row", 1),
+        ("write_wait_row", 2),
+    ] {
+        card(&state, "ended-same", false).await.flatten().expect("the card");
+        assert!(cached(&state, "ended-same"), "{reason}: cached");
+        let before = drops(reason);
+        match change {
+            0 => summary_written("ended-same", false, Some("{\"changed\":true}")),
+            1 => crate::roster::session_written(
+                &topics,
+                &crate::roster::tests::session(
+                    "ended-same",
+                    ah_rest_api_contract::SessionStatus::Failed,
+                ),
+                &Some(None),
+                crate::roster::ManagerWrite::Unknown,
+            ),
+            _ => {
+                let mut changed = record.clone();
+                changed.kind = Some("changed".to_string());
+                wait_written(&changed);
+            }
+        }
+        assert!(!cached(&state, "ended-same"), "{reason}: dropped");
+        assert!(drops(reason) > before, "{reason}: counted");
+    }
+}
+
+/// An ended card's launcher is read once and then kept with its entry: the
+/// second lookup answers with the read pool held (a launcher never changes).
+///
+/// @tag ah-rest-server
+/// @tag unit
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn an_ended_cards_launcher_is_read_once() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let state = watched_state(tmp.path()).await;
+    ended_session(&state, "ended-launcher").await;
+    card(&state, "ended-launcher", false).await.flatten().expect("the card");
+    assert!(cached(&state, "ended-launcher"));
+    let first = crate::handlers::sessions::session_launcher_in_org(&state, ORG, "ended-launcher")
+        .await
+        .expect("the launcher");
+    assert!(first.is_some(), "the session's row answers: {first:?}");
+    let _main = hold(state.db.pool()).await;
+    let _read = hold(state.db.read_pool()).await;
+    let again = tokio::time::timeout(
+        AT_ONCE,
+        crate::handlers::sessions::session_launcher_in_org(&state, ORG, "ended-launcher"),
+    )
+    .await
+    .expect("answered from the cached entry, no read")
+    .expect("the launcher");
+    assert_eq!(again, first);
 }
 
 /// (c) A raw `UPDATE sessions SET status` from another connection (the
@@ -395,7 +528,6 @@ fn the_cache_is_bounded() {
         ended_at: None,
         wait: None,
         usage_fold: None,
-        fold_mark: (None, None),
     };
     let evictions = ah_hub_metrics::hub().ended_cards_dropped_total.with(&["evicted"]).get();
     for n in 0..ENDED_CARDS_MAX + 10 {
@@ -457,7 +589,6 @@ fn a_fill_after_a_drop_is_refused() {
         ended_at: None,
         wait: None,
         usage_fold: None,
-        fold_mark: (None, None),
     };
     let generation = drop_generation("raced");
     dropped("raced");

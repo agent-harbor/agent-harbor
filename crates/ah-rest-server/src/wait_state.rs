@@ -1258,8 +1258,9 @@ static STARTUP_FACTS: std::sync::LazyLock<
 /// written in this process is no longer a startup fact.
 fn wait_row_written(record: &ah_local_db::SessionWaitStateRecord) -> u64 {
     let written = WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    // An ended session's cached card is dropped too (HHP-M3).
-    crate::ended_cards::dropped(&record.session_id);
+    // An ended session's cached card is dropped too, unless the write
+    // leaves its wait row as it was (HHP-M3).
+    crate::ended_cards::wait_written(record);
     let tracked = {
         let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for facts in facts.values_mut() {
@@ -1372,8 +1373,8 @@ pub(crate) fn install_writes(written: &[u64]) {
             continue;
         };
         // A collected write never re-installs an ended card: it only drops
-        // it (HHP-M3).
-        crate::ended_cards::dropped(&record.session_id);
+        // it, when it changed it (HHP-M3).
+        crate::ended_cards::wait_written(&record);
         if external_epoch(&record.session_id) != epoch {
             continue;
         }

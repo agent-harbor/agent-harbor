@@ -179,13 +179,24 @@ fn failed(scope: usize, id: u64, what: &str, error: &dyn std::fmt::Display) {
 }
 
 async fn run(db: Weak<Database>, url: String, scope: usize, id: u64) {
+    // Its statements are not logged: a poll every WATCH_INTERVAL would fill
+    // the statement log (and keep a server whose tests wait for a quiet log
+    // from ever being quiet).
+    let options = match <sqlx::any::AnyConnectOptions as std::str::FromStr>::from_str(&url) {
+        Ok(options) => sqlx::ConnectOptions::disable_statement_logging(options),
+        Err(error) => {
+            failed(scope, id, "parse the database URL", &error);
+            unregister(scope, id);
+            return;
+        }
+    };
     let connection = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
         .min_connections(1)
         .idle_timeout(None)
         .max_lifetime(None)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&url)
+        .connect_with(options)
         .await;
     let connection = match connection {
         Ok(connection) => connection,

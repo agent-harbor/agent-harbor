@@ -373,9 +373,15 @@ pub fn session_written(
     manager: ManagerWrite<'_>,
 ) {
     topics.roster.note_write(&session.id);
-    // A cached ended card of the session is dropped (HHP-M3; a resume
-    // writes the row back to an active status).
-    crate::ended_cards::dropped(&session.id);
+    // A cached ended card of the session is dropped when the write changes
+    // what it shows (HHP-M3; a resume writes the row back to an active
+    // status).
+    crate::ended_cards::session_row_written(
+        &session.id,
+        &session.status,
+        session.org_id.as_deref(),
+        team.as_ref().map(|team| team.as_deref()),
+    );
     let row = Arc::new(session.clone());
     let manager = match manager {
         ManagerWrite::Unknown => None,
@@ -449,9 +455,14 @@ pub fn recording_folded(
     session_id: &str,
     row: Option<&RecordingSummaryRecord>,
 ) {
-    // A cached ended card of the session is dropped (HHP-M3): its fold, and
-    // so its cost, changed. Whether or not the store keeps topics.
-    crate::ended_cards::dropped(session_id);
+    // A cached ended card of the session is dropped when its usage fold,
+    // and so its cost, changed (HHP-M3). Whether or not the store keeps
+    // topics.
+    crate::ended_cards::summary_written(
+        session_id,
+        row.is_none(),
+        row.and_then(|row| row.usage_fold.as_deref()),
+    );
     let Some(topics) = topics else {
         return;
     };

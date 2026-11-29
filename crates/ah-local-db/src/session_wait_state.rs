@@ -228,11 +228,6 @@ pub struct SessionCardRow {
     pub wait: Option<SessionWaitStateRecord>,
     /// The recording summary's stored usage fold, when it has one.
     pub usage_fold: Option<String>,
-    /// What changes with every write of the recording summary: its
-    /// `updated_at` and the stored usage fold's length (`None`: no summary,
-    /// or no fold). The ended-card cache (HHP-M3) compares it instead of the
-    /// fold's text.
-    pub fold_mark: (Option<String>, Option<i64>),
 }
 
 /// [`SessionWaitStateStore::on_row_written`]'s hook.
@@ -337,8 +332,7 @@ impl SessionWaitStateStore {
                      CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
                      CAST(s.ended_at AS TEXT) AS card_ended_at, \
                      r.usage_fold AS card_usage_fold, w.session_id AS card_wait_id, \
-                     r.updated_at AS card_summary_updated_at, \
-                     LENGTH(r.usage_fold) AS card_usage_fold_len, {wait_columns} \
+                     {wait_columns} \
                      FROM sessions s \
                      LEFT JOIN session_wait_state w ON w.session_id = s.id \
                      LEFT JOIN recording_summaries r ON r.session_id = s.id \
@@ -358,10 +352,6 @@ impl SessionWaitStateStore {
                     team_id: row.try_get("card_team_id")?,
                     ended_at: row.try_get("card_ended_at")?,
                     usage_fold: row.try_get("card_usage_fold")?,
-                    fold_mark: (
-                        row.try_get("card_summary_updated_at")?,
-                        row.try_get("card_usage_fold_len")?,
-                    ),
                     wait: if wait_id.is_some() {
                         Some(Self::map(&row)?)
                     } else {
@@ -377,10 +367,9 @@ impl SessionWaitStateStore {
     /// The card rows of `session_ids` as the ended-card cache compares them
     /// (HHP-M3, `ah-rest-server`'s `ended_cards`): on `pool` (the watcher's
     /// own read-only connection), of any organization, with the wait row
-    /// read without its fold and no usage fold text (`usage_fold` is
-    /// `None`; [`SessionCardRow::fold_mark`] says whether it changed). One
-    /// statement per [`IN_CHUNK`] ids. An id without a session row is left
-    /// out.
+    /// read without its fold (the stored usage fold is read: it is the
+    /// totals alone, about 200 bytes). One statement per [`IN_CHUNK`] ids.
+    /// An id without a session row is left out.
     pub async fn card_marks(
         pool: &AnyPool,
         session_ids: &[String],
@@ -405,8 +394,8 @@ impl SessionWaitStateStore {
                     "SELECT s.id AS card_session_id, s.status AS card_status, \
                      CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
                      CAST(s.ended_at AS TEXT) AS card_ended_at, \
-                     w.session_id AS card_wait_id, r.updated_at AS card_summary_updated_at, \
-                     LENGTH(r.usage_fold) AS card_usage_fold_len, {wait_columns} \
+                     w.session_id AS card_wait_id, r.usage_fold AS card_usage_fold, \
+                     {wait_columns} \
                      FROM sessions s \
                      LEFT JOIN session_wait_state w ON w.session_id = s.id \
                      LEFT JOIN recording_summaries r ON r.session_id = s.id \
@@ -426,11 +415,7 @@ impl SessionWaitStateStore {
                     org_id: row.try_get("card_org_id")?,
                     team_id: row.try_get("card_team_id")?,
                     ended_at: row.try_get("card_ended_at")?,
-                    usage_fold: None,
-                    fold_mark: (
-                        row.try_get("card_summary_updated_at")?,
-                        row.try_get("card_usage_fold_len")?,
-                    ),
+                    usage_fold: row.try_get("card_usage_fold")?,
                     wait: if wait_id.is_some() {
                         Some(Self::map(&row)?)
                     } else {
