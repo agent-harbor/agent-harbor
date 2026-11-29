@@ -33,6 +33,6 @@ The hold was lifted at about 20:40 (landing `be610611c7`). Landed so far:
 - agent-harbor, through the landing queue (branch registered without `--manager`, because the hub knows no
   session named after the manager): `z4ah11` landed at `9ab40f784a`; `r4ap1` at `f76c11c001`; `z3ap33` too
   (see `experiment/landing-report-land2-b003.md`).
-- Still to land: `r4ah1` (7 commits) and `y4ah8` (4 commits), session `land2-b002`.
+- `r4ah1` (7 commits, landing merge `fa2dfd3df`) and `y4ah8` (4 commits) landed through session `land2-b002`.
 
-Landing reports: `experiment/landing-report-*.md`.
+All 32 held commits are on `origin/agents`. The clones may be cleaned up.
