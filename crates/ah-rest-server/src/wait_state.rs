@@ -1175,13 +1175,26 @@ static CARD_ROWS: std::sync::LazyLock<
 
 /// How long after the roster's seed its startup facts are trusted
 /// ([`take_startup_facts`]): the restart's reconnect batch arrives within it.
+/// The wait facts outlive it while a watcher runs
+/// ([`crate::wait_facts_watch`]): the window is only for the writes of other
+/// processes, which only the watcher sees. The costs always end at it.
 pub(crate) const STARTUP_FACTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What the hub read of its seeded sessions at startup, for the restart's
 /// reconnect batch (HHP-M6): each card's first read answers from it with no
 /// read at all.
 struct StartupFacts {
-    until: std::time::Instant,
+    /// Until when the wait facts are trusted: `None` while a watcher keeps
+    /// them ([`crate::wait_facts_watch`]), with no time bound.
+    waits_until: Option<std::time::Instant>,
+    /// Until when the costs are trusted (the window: no watcher sees an
+    /// external fold).
+    costs_until: std::time::Instant,
+    /// Which take of the facts this is: a watcher keeps only its own.
+    generation: u64,
+    /// Whether the facts' read finished: the watcher compares every fact
+    /// once after it.
+    filled: bool,
     /// Each seeded session's wait row (`None`: it has none), dropped when
     /// the row is written in this process.
     waits: std::collections::HashMap<String, Option<ah_local_db::SessionWaitStateRecord>>,
@@ -1195,6 +1208,32 @@ struct StartupFacts {
     /// The number of the write last installed for each session: an older
     /// write that commits later is not installed over it.
     installed: std::collections::HashMap<String, u64>,
+}
+
+impl StartupFacts {
+    fn waits_trusted(&self, now: std::time::Instant) -> bool {
+        self.waits_until.is_none_or(|until| now < until)
+    }
+}
+
+/// The takes of the startup facts, numbered ([`StartupFacts::generation`]).
+static FACTS_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Per session, how many times the watcher saw its row written by another
+/// connection ([`facts_watch_compare`]). A pending in-process write that
+/// was made at another count is not installed: another process wrote the
+/// row after it, so the write is no longer the row's state.
+static EXTERNAL_EPOCHS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn external_epoch(session_id: &str) -> u64 {
+    EXTERNAL_EPOCHS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
 }
 
 static STARTUP_FACTS: std::sync::LazyLock<
@@ -1216,10 +1255,11 @@ fn wait_row_written(record: &ah_local_db::SessionWaitStateRecord) -> u64 {
     // A writer that collects its writes ([`collect_writes`]) hands this row
     // back once its transaction committed ([`install_writes`]).
     if tracked && COLLECTED.try_with(|collected| collected.borrow_mut().push(written)).is_ok() {
+        let epoch = external_epoch(&record.session_id);
         PENDING_WRITES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(written, record.clone());
+            .insert(written, (record.clone(), epoch));
     }
     written
 }
@@ -1229,10 +1269,12 @@ fn wait_row_written(record: &ah_local_db::SessionWaitStateRecord) -> u64 {
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The rows written by collecting writers, by write number, until their
-/// transactions commit (installed) or fail (forgotten).
-static PENDING_WRITES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<u64, ah_local_db::SessionWaitStateRecord>>,
-> = std::sync::LazyLock::new(Default::default);
+/// transactions commit (installed) or fail (forgotten), each with its
+/// session's external epoch when it was written ([`EXTERNAL_EPOCHS`]).
+type PendingWrites = std::collections::HashMap<u64, (ah_local_db::SessionWaitStateRecord, u64)>;
+
+static PENDING_WRITES: std::sync::LazyLock<std::sync::Mutex<PendingWrites>> =
+    std::sync::LazyLock::new(Default::default);
 
 tokio::task_local! {
     /// The wait-row writes of the transaction a writer is committing
@@ -1299,7 +1341,9 @@ pub(crate) fn forget_writes(written: &[u64]) {
 /// that hold their sessions, while they are trusted, each only when it is
 /// newer than the write last installed for its session: an older write
 /// that commits later does not replace a newer one (HHP-M6, keeping the
-/// facts current).
+/// facts current). A write whose session another connection wrote since
+/// (its external epoch moved, [`facts_watch_compare`]) is not installed:
+/// its fact stays dropped, and the next card reads the row.
 pub(crate) fn install_writes(written: &[u64]) {
     if written.is_empty() {
         return;
@@ -1308,11 +1352,14 @@ pub(crate) fn install_writes(written: &[u64]) {
     let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let now = std::time::Instant::now();
     for number in written {
-        let Some(record) = pending.remove(number) else {
+        let Some((record, epoch)) = pending.remove(number) else {
             continue;
         };
+        if external_epoch(&record.session_id) != epoch {
+            continue;
+        }
         for facts in facts.values_mut() {
-            if now >= facts.until || !facts.seeded.contains(&record.session_id) {
+            if !facts.waits_trusted(now) || !facts.seeded.contains(&record.session_id) {
                 continue;
             }
             let last = facts.installed.entry(record.session_id.clone()).or_insert(0);
@@ -1329,23 +1376,43 @@ pub(crate) fn install_writes(written: &[u64]) {
 /// `window` (HHP-M6, approved by hub-perf-lead: the bounded fact). A row
 /// written in this process drops its fact ([`wait_row_written`], so the
 /// next read reads it). A row written by another process (the daemon, on
-/// the same database) is seen once the window ends, when the cards' reads
-/// go to the coalesced batch read again. A cost needs no hook: after a
-/// session's first fold, its ledger answers first.
+/// the same database) is seen by the watcher within one poll
+/// ([`crate::wait_facts_watch`], HHP-M3), which keeps the wait facts with no
+/// time bound while it runs; without it (PostgreSQL, a database with no
+/// file, a watcher that failed) they end at the window, when the cards'
+/// reads go to the coalesced batch read again. A cost needs no hook: after
+/// a session's first fold, its ledger answers first; the costs always end
+/// at the window.
 pub(crate) async fn take_startup_facts(
     state: &crate::state::AppState,
     session_ids: &[String],
     window: std::time::Duration,
+) {
+    take_startup_facts_watched(state, session_ids, window, true).await;
+}
+
+/// [`take_startup_facts`], with the watcher started when `watch` (tests
+/// take the facts without it, as on a database it cannot watch).
+pub(crate) async fn take_startup_facts_watched(
+    state: &crate::state::AppState,
+    session_ids: &[String],
+    window: std::time::Duration,
+    watch: bool,
 ) {
     ah_local_db::SessionWaitStateStore::on_row_written(wait_row_written);
     if session_ids.is_empty() {
         return;
     }
     let scope = database_scope(state);
+    let generation = FACTS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let until = std::time::Instant::now() + window;
     STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
         scope,
         StartupFacts {
-            until: std::time::Instant::now() + window,
+            waits_until: Some(until),
+            costs_until: until,
+            generation,
+            filled: false,
             waits: Default::default(),
             costs: Default::default(),
             written: Default::default(),
@@ -1353,6 +1420,11 @@ pub(crate) async fn take_startup_facts(
             installed: Default::default(),
         },
     );
+    // Started before the read, so a write by another process after it is
+    // compared too: the watcher compares every fact once the read is in.
+    if watch {
+        crate::wait_facts_watch::start(state, scope, generation);
+    }
     let pool = state.db.read_pool();
     let waits = match SessionWaitStateStore::get_many(pool, session_ids).await {
         Ok(records) => {
@@ -1394,6 +1466,7 @@ pub(crate) async fn take_startup_facts(
                 }
             }
             facts.costs = costs;
+            facts.filled = true;
         }
     }
     // And their launchers, which an event stream's open checks: kept on
@@ -1405,6 +1478,119 @@ pub(crate) async fn take_startup_facts(
     .await;
 }
 
+// ---------------------------------------------------------------------------
+// The watcher's side of the facts ([`crate::wait_facts_watch`], HHP-M3)
+// ---------------------------------------------------------------------------
+
+/// The watcher of take `generation` of `scope`'s facts compared every fact
+/// once after the facts' read: the wait facts are trusted with no time
+/// bound from now on, if they still are (a fact that ended at its window is
+/// never revived). `false` when those facts are gone, replaced or ended
+/// (the watcher ends). Until this, the window bounds them.
+pub(crate) fn facts_watch_trusted(scope: usize, generation: u64) -> bool {
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match facts.get_mut(&scope) {
+        Some(facts)
+            if facts.generation == generation && facts.waits_trusted(std::time::Instant::now()) =>
+        {
+            facts.waits_until = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The watcher of take `generation` of `scope`'s facts failed: every wait
+/// fact ends now (the cards read their rows again), counted.
+pub(crate) fn facts_watch_failed(scope: usize, generation: u64) {
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(facts) = facts.get_mut(&scope) {
+        if facts.generation == generation {
+            facts.waits_until = Some(std::time::Instant::now());
+            facts.waits.clear();
+            ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).inc();
+        }
+    }
+}
+
+/// The sessions take `generation` of `scope`'s facts were taken for, and
+/// whether their read finished; `None` when those facts are gone or
+/// replaced (the watcher ends).
+pub(crate) fn facts_watch_ids(scope: usize, generation: u64) -> Option<(Vec<String>, bool)> {
+    let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = facts.get(&scope).filter(|facts| facts.generation == generation)?;
+    let mut ids = facts.seeded.iter().cloned().collect::<Vec<_>>();
+    ids.sort_unstable();
+    Some((ids, facts.filled))
+}
+
+/// Compare take `generation` of `scope`'s wait facts with the rows as
+/// `stored` (read on the watcher's own connection, without their folds) and
+/// drop every fact the table contradicts: a row written by another
+/// connection, which no in-process hook saw. Returns how many it dropped.
+///
+/// A stored row that equals a pending in-process write of its session (one
+/// whose transaction committed and whose install has not run yet) is this
+/// process's own, and drops nothing. A row that equals neither the fact nor
+/// a pending write moves the session's external epoch, so a pending write
+/// made before it is not installed over it ([`install_writes`]).
+///
+/// The race with an install is safe. If the watcher reads the row after an
+/// in-process commit and before that commit's install, it finds its own
+/// pending write and keeps the fact dropped by the write's hook; the install
+/// then puts the current row in. If another process writes the row between
+/// an in-process commit and its install, and no tick runs in between, the
+/// install puts the in-process row back, and the next tick finds the stored
+/// row differs and drops it: such a fact is stale for at most one poll
+/// ([`crate::wait_facts_watch::WATCH_INTERVAL`]). It is never kept longer.
+/// `last_seen` is the watcher's memory of each row as it last read it.
+pub(crate) fn facts_watch_compare(
+    scope: usize,
+    generation: u64,
+    stored: &[ah_local_db::SessionWaitStateRecord],
+    last_seen: &mut std::collections::HashMap<String, Option<ah_local_db::SessionWaitStateRecord>>,
+) -> usize {
+    let stored = stored
+        .iter()
+        .map(|record| (record.session_id.as_str(), record))
+        .collect::<std::collections::HashMap<_, _>>();
+    let same = |a: Option<&ah_local_db::SessionWaitStateRecord>,
+                b: Option<&ah_local_db::SessionWaitStateRecord>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_projection(b),
+        _ => false,
+    };
+    let pending = PENDING_WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(facts) = facts.get_mut(&scope).filter(|facts| facts.generation == generation) else {
+        return 0;
+    };
+    let mut epochs = EXTERNAL_EPOCHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut dropped = 0;
+    let ids = facts.seeded.iter().cloned().collect::<Vec<_>>();
+    for id in ids {
+        let now = stored.get(id.as_str()).copied();
+        let ours = pending
+            .values()
+            .any(|(record, _)| record.session_id == id && same(Some(record), now));
+        let seen_changed = last_seen.get(&id).is_some_and(|seen| !same(seen.as_ref(), now));
+        match facts.waits.get(&id) {
+            Some(fact) if !ours && !same(fact.as_ref(), now) => {
+                facts.waits.remove(&id);
+                *epochs.entry(id.clone()).or_insert(0) += 1;
+                dropped += 1;
+                ah_hub_metrics::hub().wait_facts_dropped_total.with(&["external_write"]).inc();
+            }
+            None if !ours && seen_changed => {
+                *epochs.entry(id.clone()).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+        last_seen.insert(id, now.cloned());
+    }
+    dropped
+}
+
 /// `session_id`'s wait row from the startup facts while they are trusted:
 /// `Some(None)` when it has none, `None` when they do not answer.
 pub(crate) fn startup_wait(
@@ -1413,7 +1599,9 @@ pub(crate) fn startup_wait(
 ) -> Option<Option<ah_local_db::SessionWaitStateRecord>> {
     let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let facts = facts.get(&database_scope(state))?;
-    (std::time::Instant::now() < facts.until).then(|| facts.waits.get(session_id).cloned())?
+    facts
+        .waits_trusted(std::time::Instant::now())
+        .then(|| facts.waits.get(session_id).cloned())?
 }
 
 /// `session_id`'s card cost from the startup facts while they are trusted.
@@ -1423,7 +1611,7 @@ pub(crate) fn startup_cost(
 ) -> Option<Option<ah_rest_api_contract::SessionListCost>> {
     let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let facts = facts.get(&database_scope(state))?;
-    (std::time::Instant::now() < facts.until).then(|| facts.costs.get(session_id).cloned())?
+    (std::time::Instant::now() < facts.costs_until).then(|| facts.costs.get(session_id).cloned())?
 }
 
 /// The watch cards' wait-row reads, coalesced ([`awaits_input_of`]).
@@ -2648,6 +2836,292 @@ mod startup_facts_tests {
         assert!(
             !installed.needs_input,
             "the newer write, not the older one installed later"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The startup facts' watcher (HHP-M3, `crate::wait_facts_watch`)
+    // -----------------------------------------------------------------------
+
+    use crate::wait_facts_watch::WATCH_INTERVAL;
+
+    /// Whether `state`'s wait facts are watched: compared once after their
+    /// read, with no time bound since.
+    fn watched(state: &crate::state::AppState) -> bool {
+        STARTUP_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&database_scope(state))
+            .is_some_and(|facts| facts.filled && facts.waits_until.is_none())
+    }
+
+    async fn until(what: &str, bound: Duration, condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + bound;
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} within {bound:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The facts of `ids` taken and watched.
+    async fn watched_facts(state: &crate::state::AppState, ids: &[&str]) {
+        let ids = ids.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+        take_startup_facts(state, &ids, STARTUP_FACTS_WINDOW).await;
+        until("the facts are watched", Duration::from_secs(5), || {
+            watched(state)
+        })
+        .await;
+    }
+
+    /// Another connection writes `kind` into `id`'s row, as another process
+    /// would: plain SQL, no hook.
+    async fn write_kind_elsewhere(state: &crate::state::AppState, id: &str, kind: &str) {
+        sqlx::query("UPDATE session_wait_state SET kind = ? WHERE session_id = ?")
+            .bind(kind)
+            .bind(id)
+            .execute(state.db.pool())
+            .await
+            .expect("the other connection's write");
+    }
+
+    fn fact(
+        state: &crate::state::AppState,
+        id: &str,
+    ) -> Option<Option<ah_local_db::SessionWaitStateRecord>> {
+        startup_wait(state, id)
+    }
+
+    fn external_drops() -> u64 {
+        ah_hub_metrics::hub().wait_facts_dropped_total.with(&["external_write"]).get()
+    }
+
+    /// (a) HHP-M3: a write from another connection (another process's
+    /// shape, which no hook sees) drops the watched fact within one poll,
+    /// counted, and the card then reads the row as written.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn another_connections_write_drops_the_watched_fact_within_one_poll() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-external", true).await;
+        watched_facts(&state, &["watch-external"]).await;
+        assert!(
+            fact(&state, "watch-external").flatten().is_some_and(|row| row.needs_input),
+            "the fact"
+        );
+        let drops = external_drops();
+        let written = std::time::Instant::now();
+        write_row_elsewhere(&state, "watch-external", false).await;
+        until(
+            "the fact is dropped",
+            WATCH_INTERVAL * 2 + Duration::from_millis(200),
+            || fact(&state, "watch-external").is_none(),
+        )
+        .await;
+        assert!(written.elapsed() < WATCH_INTERVAL * 2 + Duration::from_millis(200));
+        assert!(external_drops() > drops, "counted");
+        assert!(!waits(&state, "watch-external").await, "the row as written");
+    }
+
+    /// (b) HHP-M3: in-process writes keep fanout's install path: the fact
+    /// stays current with no read, and the watcher, which sees the commit
+    /// move `data_version`, does not drop it. An install delayed past
+    /// several watcher ticks ends with the current row, never the old one.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_watcher_keeps_in_process_installs_even_when_delayed() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-own", true).await;
+        watched_facts(&state, &["watch-own"]).await;
+        let (committed, written) =
+            collect_writes(write_in_process(&state, "watch-own", false)).await;
+        committed.expect("committed");
+        // Ticks run between the commit and its install: they find this
+        // process's own pending write.
+        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        install_writes(&written);
+        let installed = fact(&state, "watch-own");
+        assert!(
+            installed.is_none() || installed.clone().flatten().is_some_and(|row| !row.needs_input),
+            "the current row or none, never the old one: {installed:?}"
+        );
+        assert!(
+            installed.flatten().is_some_and(|row| !row.needs_input),
+            "the install is kept: the watcher saw this process's own write"
+        );
+        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            !tokio::time::timeout(AT_ONCE, waits(&state, "watch-own"))
+                .await
+                .expect("answered from the fact, no read"),
+            "the committed state, still a fact after the watcher's ticks"
+        );
+    }
+
+    /// (c) HHP-M3: watched facts answer after their window.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn watched_facts_outlive_their_window() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-window", true).await;
+        let window = Duration::from_secs(1);
+        take_startup_facts(&state, &["watch-window".to_string()], window).await;
+        until("the facts are watched", window, || watched(&state)).await;
+        tokio::time::sleep(window + WATCH_INTERVAL).await;
+        assert!(
+            fact(&state, "watch-window").flatten().is_some_and(|row| row.needs_input),
+            "still a fact after the window"
+        );
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "watch-window"))
+                .await
+                .expect("answered from the fact, no read"),
+            "the fact"
+        );
+    }
+
+    /// (d) HHP-M3, the revert check of (c): with no watcher the facts end
+    /// at their window, and the card reads the row (with both pools held it
+    /// waits).
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn unwatched_facts_end_at_their_window() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-none", true).await;
+        let window = Duration::from_millis(200);
+        take_startup_facts_watched(&state, &["watch-none".to_string()], window, false).await;
+        assert!(
+            fact(&state, "watch-none").is_some(),
+            "a fact within the window"
+        );
+        tokio::time::sleep(window + WATCH_INTERVAL).await;
+        assert!(fact(&state, "watch-none").is_none(), "no fact after it");
+        let _main = hold(state.db.pool()).await;
+        let _read = hold(state.db.read_pool()).await;
+        assert!(
+            tokio::time::timeout(AT_ONCE, waits(&state, "watch-none")).await.is_err(),
+            "the card reads the row"
+        );
+    }
+
+    /// (e) HHP-M3: a watcher that cannot open its connection ends every
+    /// wait fact at once, counted.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_failed_watcher_ends_the_facts_at_once() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        write_row_elsewhere(&state, "watch-failed", true).await;
+        take_startup_facts_watched(
+            &state,
+            &["watch-failed".to_string()],
+            STARTUP_FACTS_WINDOW,
+            false,
+        )
+        .await;
+        assert!(fact(&state, "watch-failed").is_some(), "a fact");
+        let generation = STARTUP_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&database_scope(&state))
+            .expect("the facts")
+            .generation;
+        let failures =
+            ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get();
+        let missing = format!(
+            "sqlite:{}?mode=ro",
+            tmp.path().join("no-such-dir/hub.sqlite").display()
+        );
+        crate::wait_facts_watch::run(
+            Arc::downgrade(&state.db),
+            missing,
+            database_scope(&state),
+            generation,
+        )
+        .await;
+        assert!(fact(&state, "watch-failed").is_none(), "the facts ended");
+        assert!(
+            ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get()
+                > failures,
+            "counted"
+        );
+    }
+
+    /// (f) HHP-M3: another connection writes the row between an in-process
+    /// commit and that commit's install. When a watcher tick runs before the
+    /// install, the install is not made; when none does, the install's row
+    /// is dropped by the next tick. The in-process row is never kept past
+    /// one poll.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_external_write_between_a_commit_and_its_install_wins() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let state = file_state(tmp.path()).await;
+        for id in ["watch-race-ticked", "watch-race-unticked"] {
+            write_row_elsewhere(&state, id, true).await;
+        }
+        watched_facts(&state, &["watch-race-ticked", "watch-race-unticked"]).await;
+        let stale = |id: &str| {
+            fact(&state, id)
+                .flatten()
+                .is_some_and(|row| row.kind.as_deref() != Some("external"))
+        };
+
+        // A tick between the external write and the install.
+        let (committed, written) =
+            collect_writes(write_in_process(&state, "watch-race-ticked", false)).await;
+        committed.expect("committed");
+        write_kind_elsewhere(&state, "watch-race-ticked", "external").await;
+        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        install_writes(&written);
+        assert!(
+            fact(&state, "watch-race-ticked").is_none(),
+            "not installed over the other connection's write"
+        );
+
+        // No tick in between: the install's row lasts at most one poll.
+        let (committed, written) =
+            collect_writes(write_in_process(&state, "watch-race-unticked", false)).await;
+        committed.expect("committed");
+        write_kind_elsewhere(&state, "watch-race-unticked", "external").await;
+        install_writes(&written);
+        until(
+            "the installed row is dropped",
+            WATCH_INTERVAL * 2 + Duration::from_millis(200),
+            || !stale("watch-race-unticked"),
+        )
+        .await;
+        assert!(
+            !waits(&state, "watch-race-unticked").await,
+            "the card answers the row as stored"
         );
     }
 }
