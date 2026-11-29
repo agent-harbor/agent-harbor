@@ -1,0 +1,35 @@
+#+TITLE: The queue-row deletion scan flags a unit test that asserts a delete is refused
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 942d34ae962 (=origin/agents=; reproduced unchanged in the HMSG4 working copy, which touches neither file)
+  :area: crates/ah-notification-routing/tests/agent_session_queue.rs (=queue_rows_are_never_deleted=); crates/llm-api-proxy/src/daemon_access.rs (=the_read_pool_reads_and_refuses_a_write=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-notification-routing= on nixos-ci-bare-002,
+  2026-11-29, fails one test on =origin/agents= =942d34ae962=, and the same on
+  the HMSG4 working copy:
+
+  #+begin_example
+  FAIL ah-notification-routing::agent_session_queue queue_rows_are_never_deleted
+  panicked at crates/ah-notification-routing/tests/agent_session_queue.rs:1369:5:
+  these sources delete queue rows, which breaks the foreign-write watch's rowid
+  attribution: [".../crates/llm-api-proxy/src/daemon_access.rs"]
+  #+end_example
+
+* Expected
+
+  The scan's own doc comment says it fails "when any non-test source (Rust or
+  SQL under =crates/=) deletes from =agent_session_events=". The match in
+  =daemon_access.rs= is test code: the =#[cfg(test)]= unit test
+  =the_read_pool_reads_and_refuses_a_write= (added in =3826af62c17=, RA-M7b
+  slice 1) runs =DELETE FROM agent_session_events= on the read-only pool to
+  assert the write is refused. No production code deletes queue rows. The scan
+  skips =tests/= directories but not in-file test modules, so it reports a
+  file that deletes nothing. Either the scan should ignore =#[cfg(test)]=
+  modules, or the unit test should prove the refusal with a statement that is
+  not a delete from this table.

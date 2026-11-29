@@ -5,10 +5,15 @@
 //! (`specs/Enabled-Practices.md` § "Prompt assembly").
 //!
 //! 1. Resolve the role: its mode, and from the mode and the agent's
-//!    capabilities the delivery channel and the tier.
+//!    capabilities the delivery channel and the tier. A launch without a role
+//!    takes the mode `prompts.system-prompt-mode` names (else `auto`).
 //! 2. Load the tier's base prompt (`prompts.base-<tier>-prompt`) and the role
 //!    prompt (`prompts.roles.<role>.<tier>-prompt`, then
 //!    `prompts.<tier>-prompt`, then the built-in), expanding include markers.
+//!    A launch without a role has no role prompt: its system text is the base
+//!    prompt and the `target = "base"` fragments that name no role
+//!    (`specs/Agent-Notification-Channel.md` ANC-AREQ4: every launch receives
+//!    the base prompt, `--role` or not).
 //! 3. Add the `[[prompt_fragments]]` of the role's resolved Extension set for
 //!    this role and tier, ordered within each target by `order`, then
 //!    Extension name, then fragment id. The system text is the base prompt,
@@ -35,7 +40,7 @@ use anyhow::Context as _;
 use crate::base::{base_prompt_key, load_base_prompt};
 use crate::extensions::AssemblyExtension;
 use crate::includes::load_reference;
-use crate::role::resolve_role;
+use crate::role::{RolePromptDelivery, SystemPromptMode, resolve_role};
 use crate::snapshot::{
     ExtensionVersion, PROMPT_SNAPSHOT_FORMAT, PromptSnapshot, RoleSelection, SnapshotExtension,
     config_sections, sha256_hex,
@@ -44,8 +49,9 @@ use crate::virtual_files::is_virtual_file;
 
 /// Everything assembly reads. Deliberately no task input.
 pub struct AssemblyRequest<'a> {
-    /// The session's role.
-    pub role: &'a str,
+    /// The session's role; `None` for a launch without one, which is
+    /// assembled from the base prompt and the fragments that name no role.
+    pub role: Option<&'a str>,
     /// The agent that runs, which decides the delivery channel and so the
     /// tier.
     pub agent: AgentSoftware,
@@ -107,11 +113,27 @@ struct Chosen<'a> {
 /// include marker; a prompt program that fails or prints an include marker; an
 /// option a fragment needs that has no value.
 pub fn assemble(request: &AssemblyRequest<'_>) -> anyhow::Result<PromptSnapshot> {
-    let selection =
-        resolve_role(request.role, request.config).map_err(|error| anyhow::anyhow!("{error}"))?;
-    let loaded_role = selection.load(request.agent, request.ah_lib)?;
-    let delivery = loaded_role.delivery;
-    let tier = selection.mode.tier(delivery);
+    let selection = request
+        .role
+        .map(|role| resolve_role(role, request.config))
+        .transpose()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let loaded_role = selection
+        .as_ref()
+        .map(|selection| selection.load(request.agent, request.ah_lib))
+        .transpose()?;
+    let mode = selection
+        .as_ref()
+        .map_or_else(|| unrolled_mode(request.config), |selection| selection.mode);
+    let delivery = loaded_role.as_ref().map_or_else(
+        || RolePromptDelivery::resolve(mode, request.agent),
+        |loaded| loaded.delivery,
+    );
+    let tier = mode.tier(delivery);
+    // The role a fragment's `roles` filter and a prompt program's input see:
+    // none for a launch without a role, so only a fragment that names no role
+    // applies to it.
+    let role = request.role.unwrap_or_default();
     let (base_reference, base_text) = load_base_prompt(request.config, tier, request.ah_lib)?;
 
     let slots = slot_providers(request.extensions);
@@ -123,7 +145,7 @@ pub fn assemble(request: &AssemblyRequest<'_>) -> anyhow::Result<PromptSnapshot>
                 .manifest
                 .prompt_fragments
                 .iter()
-                .filter(|fragment| fragment.applies_to(request.role, tier))
+                .filter(|fragment| applies(fragment, request.role, tier))
                 .map(move |fragment| Chosen {
                     target: fragment.target,
                     order: fragment.order,
@@ -156,7 +178,7 @@ pub fn assemble(request: &AssemblyRequest<'_>) -> anyhow::Result<PromptSnapshot>
             item.extension,
             item.fragment,
             &FragmentContext {
-                role: request.role,
+                role,
                 tier,
                 slots: &slots,
                 ah_lib: request.ah_lib,
@@ -180,20 +202,27 @@ pub fn assemble(request: &AssemblyRequest<'_>) -> anyhow::Result<PromptSnapshot>
 
     let mut system_parts: Vec<&str> = vec![base_text.as_str()];
     system_parts.extend(base_fragments.iter().map(String::as_str));
-    system_parts.push(loaded_role.text.as_str());
+    if let Some(loaded_role) = &loaded_role {
+        system_parts.push(loaded_role.text.as_str());
+    }
     system_parts.extend(role_fragments.iter().map(String::as_str));
     let system_text = format!("{}\n", join_parts(&system_parts));
     let task_text = join_parts(&task_fragments.iter().map(String::as_str).collect::<Vec<_>>());
 
     let mut config_origins = BTreeMap::new();
-    let role_reference = selection.reference(tier);
-    let mut keys = vec![
-        base_prompt_key(tier).to_string(),
-        format!("prompts.roles.{}.{tier}-prompt", request.role),
-        format!("prompts.{tier}-prompt"),
-        format!("prompts.roles.{}.system-prompt-mode", request.role),
-        "prompts.system-prompt-mode".to_string(),
-    ];
+    let role_reference = selection
+        .as_ref()
+        .map(|selection| selection.reference(tier))
+        .unwrap_or_default();
+    let mut keys = vec![base_prompt_key(tier).to_string()];
+    if let Some(role) = request.role {
+        keys.extend([
+            format!("prompts.roles.{role}.{tier}-prompt"),
+            format!("prompts.{tier}-prompt"),
+            format!("prompts.roles.{role}.system-prompt-mode"),
+        ]);
+    }
+    keys.push("prompts.system-prompt-mode".to_string());
     keys.extend(
         request
             .extensions
@@ -208,7 +237,7 @@ pub fn assemble(request: &AssemblyRequest<'_>) -> anyhow::Result<PromptSnapshot>
 
     Ok(PromptSnapshot {
         format: PROMPT_SNAPSHOT_FORMAT,
-        role: request.role.to_string(),
+        role: role.to_string(),
         tier: tier.to_string(),
         delivery: delivery.token().to_string(),
         system_sha256: sha256_hex(&system_text),
@@ -237,6 +266,31 @@ pub fn assemble(request: &AssemblyRequest<'_>) -> anyhow::Result<PromptSnapshot>
         virtual_files: request.virtual_files.cloned().unwrap_or_default(),
         role_selections: request.role_selections.clone(),
     })
+}
+
+/// The mode of a launch without a role: `prompts.system-prompt-mode`, else
+/// `auto`, as a role that states no mode of its own resolves it.
+fn unrolled_mode(config: &serde_json::Value) -> SystemPromptMode {
+    config
+        .get("prompts")
+        .and_then(|prompts| prompts.get("system-prompt-mode"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(SystemPromptMode::parse)
+        .unwrap_or_default()
+}
+
+/// Whether `fragment` applies to the launch's `role` at `tier`. A launch
+/// without a role has no role prompt, so a `target = "role"` fragment, which
+/// extends one, never applies to it, and nor does a fragment that names roles.
+fn applies(fragment: &PromptFragment, role: Option<&str>, tier: &str) -> bool {
+    match role {
+        Some(role) => fragment.applies_to(role, tier),
+        None => {
+            fragment.target != PromptFragmentTarget::Role
+                && fragment.roles.is_empty()
+                && fragment.applies_to("", tier)
+        }
+    }
 }
 
 /// What rendering one fragment reads besides the fragment itself.

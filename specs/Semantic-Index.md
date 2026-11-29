@@ -1,7 +1,7 @@
 ---
 title: Semantic Index
 status: Draft
-last_updated: 2026-03-17
+last_updated: 2026-11-26
 ---
 
 # Semantic Index
@@ -34,7 +34,7 @@ The index is used by agents and the Manager to find specs by concept. These requ
 
 **Why.** A query phrased as a question ("how does the manager remember past decisions") should reach the spec that answers it. Today every query is keyword-only and nothing says so.
 
-**Observed by.** Retrieval evaluation ([SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs-statusproposed)) and a test that a provider outage prints the keyword-only notice.
+**Observed by.** Retrieval evaluation ([SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs)) and a test that a provider outage prints the keyword-only notice.
 
 ### SI-AREQ2: Embeddings can come from a self-hosted endpoint on a fleet GPU host
 
@@ -68,6 +68,20 @@ The index is used by agents and the Manager to find specs by concept. These requ
 
 **Observed by.** The evaluation's report, produced by a test target and compared across models.
 
+#### Keyword-only baseline
+
+The baseline is the keyword-only configuration (`ah search --mode keyword`) over the documents `ah search reindex` indexes for this repository, each document once, run against the committed evaluation set and scored by section ([Retrieval Evaluation](#retrieval-evaluation)).
+
+| Query class      | Queries | Recall@5     | Recall@10    |
+| ---------------- | ------- | ------------ | ------------ |
+| natural_language | 21      | 9/21 (0.43)  | 10/21 (0.48) |
+| identifier       | 16      | 16/16 (1.00) | 16/16 (1.00) |
+| exact_phrase     | 13      | 13/13 (1.00) | 13/13 (1.00) |
+
+Margin (natural_language, recall@10): 0.25
+
+A vector or hybrid configuration must exceed the baseline's natural-language recall@10 by at least the margin (an absolute fraction of the queries of that class), and must not fall below the baseline in any other cell. The margin is about five of the natural-language queries, which is more than the difference one rephrased query makes. `sie1_keyword_baseline_is_recorded` fails when a fresh run differs from this table, which happens when a spec change moves a ranking: record the new run with `just eval-semantic-index`.
+
 ### SI-AREQ6: Document text goes only to endpoints a trusted configuration names
 
 **Outcome.** The embedding endpoint is set only by a trusted configuration layer, and a repository's own configuration cannot redirect its documents to another endpoint. The call is authenticated like other model access of the workspace.
@@ -75,6 +89,35 @@ The index is used by agents and the Manager to find specs by concept. These requ
 **Why.** Embedding sends repository text out of the process, which is the exposure that the repository LLM policy governs.
 
 **Observed by.** A configuration-layer test that a repository-level endpoint is refused.
+
+## Retrieval Evaluation
+
+Serves: [SI-AREQ5](#si-areq5-retrieval-quality-is-measured-against-our-own-specs).
+
+The evaluation set is `crates/ah-semantic-index/eval/queries.json`. Each query has an id, a class, the query text exactly as it is given to the search, and a target: the path of a document and the heading text of the section that answers it.
+
+| Class              | What the query is                                                              | The target section     |
+| ------------------ | ------------------------------------------------------------------------------ | ---------------------- |
+| `natural_language` | A question or description in the asker's own words, not copied from the target | answers it             |
+| `identifier`       | An identifier such as `FM-AREQ22`                                              | defines the identifier |
+| `exact_phrase`     | A phrase quoted from the target                                                | contains the phrase    |
+
+The set is drawn from this repository's specs, including sections deep inside the longest ones. A target that no longer exists would count every configuration as missing it, so the set is checked against the documents (every path and heading exists, an identifier or phrase occurs in its section, ids are unique), and a stale set fails its test.
+
+A search configuration is evaluated by asking it for the top ten places for each query. A query is answered at rank _k_ when the target is among the first _k_ distinct results. Recall@5 and recall@10 are the fractions of a class's queries answered, reported per class. A result answers a target when it is in the target's document and the target's heading is on the result's heading path ([Chunking](#chunking)): a result in a subsection is inside the section, and a result from the text before a document's first heading answers no section. The corpus is the documents `ah search reindex` indexes, each once although a mirror such as `specs/Public/` exposes it twice ([Scanning](#scanning)).
+
+Only configurations that can actually run are evaluated. Asking for hybrid or semantic mode on an index without an embedding provider is an error, never a silent keyword run ([SI-AREQ1](#si-areq1-search-ranks-by-meaning-and-never-silently-drops-to-keywords)).
+
+### Implementation
+
+- [evaluation.rs](../crates/ah-semantic-index/src/evaluation.rs): the set, the scoring, the report and the reader of the baseline above.
+- [chunking.rs](../crates/ah-semantic-index/src/chunking.rs): headings, sections and anchors, which the scoring shares with the index.
+- [evaluate.rs](../crates/ah-semantic-index/examples/evaluate.rs), run as `just eval-semantic-index [--misses] [--ranks]`: prints the report of the current checkout, and optionally the queries not found or every query's rank.
+
+### Key Integration Tests
+
+- [sie1_evaluation.rs](../crates/ah-semantic-index/tests/sie1_evaluation.rs): recall per class over a fixture repository with known answers (mirror link included), the soundness of the committed set, and the equality of the recorded baseline with a fresh keyword-only run.
+- [sie2_chunking.rs](../crates/ah-semantic-index/tests/sie2_chunking.rs): a term defined deep in a long spec finds its section, a mirrored document appears once, an index built before chunking is chunked when opened, and re-indexing replaces a document's chunks.
 
 ## Architecture
 
@@ -121,6 +164,13 @@ interface RankedResult {
   score: number; // 0.0–1.0 fused relevance
   snippet: string; // best-matching excerpt
   match_type: 'keyword' | 'semantic' | 'hybrid';
+  section?: Section; // absent before a document's first heading
+}
+
+interface Section {
+  heading: string; // heading text as written
+  anchor: string; // fragment of the heading: source_path#anchor opens it
+  heading_path: string[]; // headings from the top of the document down to this one
 }
 
 interface QueryOptions {
@@ -155,19 +205,7 @@ Agent Harbor already ships SQLite for task and session persistence. The Semantic
 ### Schema
 
 ```sql
--- Full-text search via FTS5
-CREATE VIRTUAL TABLE docs_fts USING fts5(
-  title, content, tags,
-  content='documents', content_rowid='rowid',
-  tokenize='porter unicode61'
-);
-
--- Vector embeddings via sqlite-vec
-CREATE VIRTUAL TABLE docs_vec USING vec0(
-  embedding float[384]   -- dimension matches the embedding model
-);
-
--- Metadata table
+-- Metadata table: one row per document, with its whole text
 CREATE TABLE documents (
   rowid    INTEGER PRIMARY KEY,
   id       TEXT UNIQUE NOT NULL,
@@ -181,6 +219,25 @@ CREATE TABLE documents (
   indexed_at TEXT NOT NULL
 );
 
+-- What is ranked: the heading-aware chunks of each document (see Chunking)
+CREATE TABLE chunks (
+  rowid        INTEGER PRIMARY KEY,
+  doc_id       TEXT NOT NULL,     -- documents.id
+  ordinal      INTEGER NOT NULL,  -- position in the document
+  heading      TEXT,              -- NULL before the first heading
+  anchor       TEXT,
+  heading_path TEXT,              -- JSON array
+  content      TEXT NOT NULL,
+  embedding    BLOB,              -- the chunk's vector, when a provider is attached
+  UNIQUE (doc_id, ordinal)
+);
+
+-- Full-text search via FTS5; rowid = chunks.rowid
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+  title, headings, content, tags,   -- headings: the heading path, on every window
+  tokenize='porter unicode61'
+);
+
 -- Domain vocabulary (extracted terms for ASR correction)
 CREATE TABLE vocabulary (
   term       TEXT PRIMARY KEY,
@@ -189,13 +246,15 @@ CREATE TABLE vocabulary (
 );
 ```
 
+The schema version is SQLite's `user_version` (2). An index of an earlier version, which held whole documents in `docs_fts`, is chunked from the content `documents` stores when it is opened, so it is never searched empty; an index of a later version is refused with an instruction to rebuild it.
+
 ### Query Flow
 
-1. **BM25 leg**: Execute FTS5 `MATCH` query, retrieve top-K results with `bm25()` scores.
-2. **Vector leg**: Embed the query text, execute `knn_search` on `docs_vec`, retrieve top-K results with cosine similarity scores.
+1. **BM25 leg**: Execute an FTS5 `MATCH` query over chunks and retrieve the top chunks with `bm25()` scores. The query's words are alternatives, each quoted so that FTS5 syntax in the text is literal: a section rarely contains every word of a question, and BM25's inverse document frequency gives common words little weight. The heading path is weighted four times the other columns, so the section whose heading names the terms ranks above sections that only cite them.
+2. **Vector leg**: Embed the query text and rank the chunks' vectors by cosine similarity.
 3. **Fusion**: Apply Reciprocal Rank Fusion (RRF) with k=60 to merge both ranked lists.
 4. **Snippet extraction**: For each fused result, extract the best-matching text window (±150 chars around the highest-scoring BM25 match).
-5. **Return**: Sorted `RankedResult[]` with scores, snippets, and metadata.
+5. **Return**: Sorted `RankedResult[]` with scores, snippets, metadata and the section of each, one result per section at the rank of its best chunk. Each leg retrieves four chunks per requested result, so that windows of one section collapsing into one result still leave enough distinct sections.
 
 ### Configuration
 
@@ -208,9 +267,23 @@ embedding_dim = 384
 bm25_weight = 0.4                # weight in RRF fusion
 vector_weight = 0.6
 max_results = 20
-chunk_size = 512                 # tokens per chunk for long documents
-chunk_overlap = 64
+chunk_size = 512                 # words per chunk (see Chunking)
+chunk_overlap = 64               # words repeated between windows of a section
 ```
+
+### Chunking
+
+Serves: [SI-AREQ3](#si-areq3-long-documents-are-retrievable-by-section).
+
+Every heading starts a chunk that runs to the next heading of any level, and the text before a document's first heading is a chunk of its own. Headings are Markdown ATX headings (`#` to `######`) outside code fences, and Org headlines (`*`) outside `#+BEGIN_`…`#+END_` blocks; other files are one run of text. A section longer than `chunk_size` is cut into windows of `chunk_size` words, each starting `chunk_overlap` words before the end of the previous one, and every window keeps the section. Sizes are counted in whitespace-separated words, an approximation of model tokens that needs no tokenizer.
+
+Each chunk carries its section: the heading text, the anchor and the heading path (the headings from the top of the document down to it). The anchor is the fragment GitHub gives the heading, so `source_path#anchor` opens the section: the heading's rendered text in lower case, with punctuation removed and each space a hyphen, and `-1`, `-2`, … appended to a repeated anchor ([github-slugger](https://github.com/Flet/github-slugger)). The heading path is indexed with every window, so a window deep in a long section still matches the section's name.
+
+### Scanning
+
+Serves: [SI-AREQ4](#si-areq4-a-search-covers-the-whole-workspace-once).
+
+The scanner lists each document once, under its real path. A file reached through a symbolic link into the repository, such as `specs/Public` pointing back at `specs/`, is the file the link resolves to, and a directory is read once however many links reach it, so a link to an ancestor does not recurse. A file outside the repository reached through a link keeps the path it was found at. Directories are read in name order, so the listing does not depend on the filesystem.
 
 ## Embedding Model Abstraction
 
