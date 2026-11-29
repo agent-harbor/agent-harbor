@@ -3583,6 +3583,7 @@
           ah-voice-talker
           inference-node-image-voice
           voice-engines-check
+          voice-closure-check
           ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.

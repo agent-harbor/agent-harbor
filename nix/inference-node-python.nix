@@ -103,13 +103,59 @@ let
       done
     '') wheels;
 
-  # Links a binary wheel against the libraries of other wheels and lets the
-  # driver library stay unresolved.
+  # Where a container or host provides the driver's libcuda.so.1: NixOS
+  # (/run/opengl-driver/lib, which the NVIDIA container toolkit's CDI spec
+  # also mounts into containers on NixOS hosts), the toolkit's
+  # /usr/local/nvidia/lib64, and the usual multiarch and lib64 directories
+  # of other distributions. libcuda is never bundled; the loader looks for
+  # it in the RUNPATH of the library that dlopens it (libcudart and the
+  # libraries that link it), and this nixpkgs' glibc reads no system
+  # ld.so.cache, so these directories are appended to every CUDA wheel's
+  # RUNPATH. The llm image's llama.cpp does the same (nix/inference-node.nix).
+  driverLibDirs = [
+    "/run/opengl-driver/lib"
+    "/usr/local/nvidia/lib64"
+    "/usr/lib/x86_64-linux-gnu"
+    "/usr/lib64"
+  ];
+
+  # Links a binary wheel against the libraries of other wheels, appends the
+  # driver directories to its RUNPATH and lets the driver library stay
+  # unresolved at build time.
   withWheelLibs =
     wheels: pkg:
     pkg.overrideAttrs (old: {
       preFixup = (old.preFixup or "") + wheelLibSearch wheels;
+      appendRunpaths = (old.appendRunpaths or [ ]) ++ driverLibDirs;
       autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcuda.so.1" ];
+    });
+
+  # Strips a wheel to the NVIDIA files the operator approved for
+  # redistribution on 2026-11-29 (inference-node question 9, Q24 (a);
+  # specs/Inference-Node.md § Packaging and build, "NVIDIA licences"):
+  # headers, static libraries and NVIDIA tools are removed, and so are the
+  # few CUDA libraries Attachment A of the CUDA EULA does not list
+  # (https://docs.nvidia.com/cuda/eula/index.html#attachment-a), which
+  # nothing in the engines links. `voice-closure-check` enforces the result.
+  stripToRedistributable =
+    pkg:
+    pkg.overrideAttrs (old: {
+      postInstall = (old.postInstall or "") + ''
+        sp=$out/${python.sitePackages}
+        if [ -d "$sp/nvidia" ]; then
+          find "$sp/nvidia" \( -name '*.h' -o -name '*.hpp' -o -name '*.cuh' -o -name '*.a' \) -print -delete
+          find "$sp/nvidia" \( -name 'libcusolverMg.so*' -o -name 'libnvperf_host.so*' -o -name 'libnvperf_target.so*' \
+            -o -name 'libcheckpoint.so*' -o -name 'libpcsamplingutil.so*' \) -print -delete
+          find "$sp/nvidia" -type d -empty -delete
+        fi
+        if [ -d "$sp/triton/backends/nvidia" ]; then
+          # ptxas, cuobjdump, nvdisasm; CUPTI's static libraries; CUDA's
+          # headers. Triton cannot compile kernels without them, which the
+          # operator accepted: the engines do not use torch.compile.
+          rm -rfv "$sp/triton/backends/nvidia/bin" "$sp/triton/backends/nvidia/include" \
+            "$sp/triton/backends/nvidia/lib/cupti"
+        fi
+      '';
     });
 
   # Sdists whose setup.py imports setuptools without declaring it (uv does
@@ -145,7 +191,7 @@ let
             lib.unique (lib.filter (d: lib.hasPrefix "nvidia-" d || d == "torch") (direct ++ viaTorch))
           );
         in
-        withWheelLibs deps pkg;
+        stripToRedistributable (withWheelLibs deps pkg);
     in
     # Selected by name; only the selected packages' dependency lists are
     # read, since forcing every value of the scope here would recurse.
@@ -157,7 +203,12 @@ let
         "torchvision"
         "torchaudio"
       ]
-    ) (lib.attrNames prev)) (name: fix name prev.${name});
+    ) (lib.attrNames prev)) (name: fix name prev.${name})
+    // lib.optionalAttrs (prev ? triton) {
+      triton = stripToRedistributable prev.triton;
+      # The upstream wheel as published, for the closure check's fixture.
+      nvidia-cuda-runtime-cu12-unstripped = prev.nvidia-cuda-runtime-cu12 or null;
+    };
 
   # Builds the virtual environment of one uv workspace.
   #
@@ -324,6 +375,10 @@ let
     export PHONEMIZER_ESPEAK_LIBRARY=${lib.getLib espeak}/lib/libespeak-ng.so
     export PHONEMIZER_ESPEAK_DATA=${espeak}/share/espeak-ng-data
     export ESPEAK_DATA_PATH=${espeak}/share/espeak-ng-data
+    # Kokoro-FastAPI keeps streamed audio in temp_file_dir, by default
+    # under its (read-only) app tree.
+    export TEMP_FILE_DIR=\''${TMPDIR:-/tmp}/kokoro-fastapi
+    mkdir -p "\$TEMP_FILE_DIR"
     exec ${kokoro-env}/bin/python -m uvicorn api.src.main:app "\$@"
     EOF
     chmod +x $out/bin/ah-kokoro-fastapi
@@ -410,6 +465,207 @@ let
     chmod +x $out/bin/ah-voice-talker
   '';
 
+  # The NVIDIA files the voice engines may carry (Q24 (a)): every shared
+  # library under an `nvidia/` wheel directory or Triton's NVIDIA backend
+  # must be one of these. Attachment A of the CUDA EULA lists the CUDA ones;
+  # the cuDNN and cuSPARSELt supplements make their runtime .so files
+  # distributable; NCCL (BSD-3-Clause) and NVTX (Apache-2.0) are open source.
+  voiceNvidiaAllowed = [
+    "libcudart"
+    "libcufft"
+    "libcufftw"
+    "libcublas"
+    "libcublasLt"
+    "libnvblas"
+    "libcusparse"
+    "libcusolver"
+    "libcurand"
+    "libnvrtc"
+    "libnvrtc-builtins"
+    "libnvrtc.alt"
+    "libnvrtc-builtins.alt"
+    "libnvJitLink"
+    "libcupti"
+    "libnvToolsExt"
+    "libcufile"
+    "libcufile_rdma"
+    "libnvvm"
+    "libcudnn"
+    "libcudnn_adv"
+    "libcudnn_cnn"
+    "libcudnn_engines_precompiled"
+    "libcudnn_engines_runtime_compiled"
+    "libcudnn_graph"
+    "libcudnn_heuristic"
+    "libcudnn_ops"
+    "libcusparseLt"
+    "libnccl"
+    "libnvjpeg"
+  ];
+
+  # Refuses, in every store path of a closure, an NVIDIA file outside the
+  # approved list: under an `nvidia/` wheel directory or Triton's NVIDIA
+  # backend only the allowed shared libraries, Python files, licence texts
+  # and libdevice (Attachment A) may appear; NVIDIA tools are refused
+  # anywhere, and so is nixpkgs' CUDA, which the voice engines no longer use.
+  voiceClosureCheck =
+    pkgs.writers.writePython3 "voice-nvidia-closure-check"
+      {
+        flakeIgnore = [ "E501" ];
+      }
+      ''
+        import os
+        import re
+        import sys
+
+        allowed = set(sys.argv[2].split(","))
+        tools = {"ptxas", "cuobjdump", "nvdisasm", "nvcc", "fatbinary", "nvlink", "nvprune", "cudafe++"}
+        # Python and licence files, libdevice (Attachment A) and Triton's own
+        # (MIT) driver source.
+        harmless = re.compile(r".*\.(py|pyc|pyi|typed|txt|md|json|bc|c)$|^(License|LICENSE|NOTICE)")
+        # A library auditwheel vendored into another wheel's `<pkg>.libs/`, such
+        # as ctranslate2's cuDNN or torchvision's cudart, carries a hash.
+        vendored_nvidia = re.compile(r"^lib(cu|nv|nccl)")
+        hashed = re.compile(r"[-.][0-9a-f]{8}$")
+        bad = []
+        for path in open(os.path.join(sys.argv[1], "store-paths")).read().split():
+            name = os.path.basename(path)
+            if re.search(r"-cuda\d+\.\d+-|-cuda_cccl-|-cuda_nvcc-", name):
+                bad.append(f"nixpkgs CUDA package: {path}")
+            for root, _, files in os.walk(path):
+                nvidia = "/site-packages/nvidia/" in root + "/" or "/triton/backends/nvidia" in root
+                vendor_dir = root.endswith(".libs")
+                for f in files:
+                    full = os.path.join(root, f)
+                    if f in tools:
+                        bad.append(f"NVIDIA tool: {full}")
+                    elif (nvidia and not harmless.match(f)) or (vendor_dir and vendored_nvidia.match(f)):
+                        stem = hashed.sub("", f.split(".so")[0]) if ".so" in f else None
+                        if stem not in allowed:
+                            bad.append(f"not on the approved list: {full}")
+        for line in bad:
+            print("refused", line)
+        sys.exit(1 if bad else 0)
+      '';
+
+  # Per-wheel licence texts and a CycloneDX 1.5 SBOM of the NVIDIA wheels
+  # in a closure (Q24 (a)): /usr/share/licenses/nvidia/<wheel>/ and
+  # /usr/share/licenses/nvidia/nvidia-components.cdx.json.
+  voiceNoticesScript =
+    pkgs.writers.writePython3 "voice-nvidia-notices"
+      {
+        flakeIgnore = [ "E501" ];
+      }
+      ''
+        import glob
+        import json
+        import os
+        import re
+        import shutil
+        import sys
+
+        closure, out, image = sys.argv[1], sys.argv[2], sys.argv[3]
+        base = os.path.join(out, "usr/share/licenses/nvidia")
+        os.makedirs(base)
+        components = []
+        for path in sorted(open(os.path.join(closure, "store-paths")).read().split()):
+            name = os.path.basename(path).split("-", 1)[1]
+            if not (name.startswith("nvidia-") or name.startswith("triton-")):
+                continue
+            sp = glob.glob(os.path.join(path, "lib/python*/site-packages"))
+            if not sp:
+                continue
+            meta = glob.glob(os.path.join(sp[0], "*.dist-info/METADATA"))
+            fields = {}
+            for line in open(meta[0], errors="replace") if meta else []:
+                if not line.strip():
+                    break
+                key, _, value = line.partition(":")
+                fields.setdefault(key, value.strip())
+            dest = os.path.join(base, name)
+            os.makedirs(dest)
+            texts = [f for f in glob.glob(os.path.join(sp[0], "**/*"), recursive=True)
+                     if os.path.isfile(f) and os.path.basename(f).upper().startswith(("LICENSE", "LICENCE", "NOTICE"))]
+            for f in texts:
+                shutil.copy(f, os.path.join(dest, os.path.relpath(f, sp[0]).replace("/", "__")))
+            libs = sorted({os.path.basename(f) for f in glob.glob(os.path.join(sp[0], "**/*.so*"), recursive=True)})
+            components.append({
+                "type": "library",
+                "name": fields.get("Name", name),
+                "version": fields.get("Version", ""),
+                "supplier": {"name": "NVIDIA Corporation" if name.startswith("nvidia-") else fields.get("Author", "")},
+                "licenses": [{"license": {"name": fields.get("License-Expression") or fields.get("License") or "see licence texts"}}],
+                "properties": [{"name": "agent-harbor:file", "value": lib} for lib in libs],
+            })
+        # NVIDIA libraries auditwheel vendored into other wheels.
+        vendored_licence = {"libcudnn": "cuDNN Supplement to the NVIDIA SDK License Agreement"}
+        for path in sorted(open(os.path.join(closure, "store-paths")).read().split()):
+            owner = os.path.basename(path).split("-", 1)[1]
+            for lib in sorted(glob.glob(os.path.join(path, "lib/python*/site-packages/*.libs/lib*.so*"))):
+                f = os.path.basename(lib)
+                # A virtual environment only links (file or directory) to the
+                # wheel that carries the library.
+                if not os.path.realpath(lib).startswith(path + "/") or not re.match(r"^lib(cu|nv|nccl)", f):
+                    continue
+                stem = re.sub(r"[-.][0-9a-f]{8}$", "", f.split(".so")[0])
+                components.append({
+                    "type": "library",
+                    "name": stem,
+                    "version": f.split(".so.", 1)[1] if ".so." in f else "",
+                    "supplier": {"name": "NVIDIA Corporation"},
+                    "licenses": [{"license": {"name": vendored_licence.get(stem, "NVIDIA CUDA Toolkit End User License Agreement")}}],
+                    "properties": [{"name": "agent-harbor:file", "value": f}, {"name": "agent-harbor:vendored-in", "value": owner}],
+                })
+        json.dump({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.5",
+            "version": 1,
+            "metadata": {"component": {"type": "container", "name": "ghcr.io/agent-harbor/inference-node", "version": image}},
+            "components": components,
+        }, open(os.path.join(base, "nvidia-components.cdx.json"), "w"), indent=1)
+        with open(os.path.join(base, "NOTICE"), "w") as f:
+            f.write("This image contains NVIDIA libraries from PyTorch's nvidia-* wheels and Triton,\n"
+                    "redistributed under the licence texts in the directory named after each\n"
+                    "wheel, and listed in nvidia-components.cdx.json. Only their runtime\n"
+                    "libraries are included.\n")
+      '';
+
+  voiceEngines = [
+    ah-voice-talker
+    ah-speaches
+    ah-kokoro-fastapi
+  ];
+
+  voice-nvidia-notices =
+    imageVersion:
+    pkgs.runCommand "inference-node-voice-nvidia-notices"
+      { closure = pkgs.closureInfo { rootPaths = voiceEngines; }; }
+      ''
+        ${voiceNoticesScript} "$closure" "$out" ${lib.escapeShellArg imageVersion}
+      '';
+
+  voice-closure-check =
+    pkgs.runCommand "inference-node-voice-closure-check"
+      {
+        image = pkgs.closureInfo { rootPaths = voiceEngines; };
+        # The CUDA runtime wheel as NVIDIA publishes it (with its headers),
+        # which the check must refuse, so a check that passes everything
+        # cannot pass silently.
+        fixture = pkgs.closureInfo {
+          rootPaths = [ talker-env.pythonSet.nvidia-cuda-runtime-cu12-unstripped ];
+        };
+      }
+      ''
+        allowed=${lib.concatStringsSep "," voiceNvidiaAllowed}
+        if ${voiceClosureCheck} "$fixture" "$allowed" > fixture.log; then
+          echo "the check accepted the unstripped CUDA runtime wheel" >&2
+          exit 1
+        fi
+        grep -q 'not on the approved list: .*\.h$' fixture.log
+        ${voiceClosureCheck} "$image" "$allowed"
+        echo ok > $out
+      '';
+
   # A GPU-less check of the three environments: every shared library in
   # each resolves except the driver's libcuda.so.1, and each engine's app or
   # backend imports the way its launcher runs it. A wheel whose override is
@@ -432,6 +688,22 @@ let
         done
         [ $unresolved = 0 ] || { echo "unresolved libraries above" >&2; exit 1; }
 
+        # libcudart dlopens the driver's libcuda.so.1 through its own
+        # RUNPATH, which must name the driver directories (window A of IN3's
+        # smoke run found torch on CPU without them).
+        for env in ${kokoro-env} ${talker-env} ${speaches-env}; do
+          cudart=$(find -L $env/${python.sitePackages} -name 'libcudart.so*' -type f | head -1)
+          if [ -z "$cudart" ]; then
+            # Speaches' environment links the talker's CUDA wheels; check the
+            # library that loads them.
+            cudart=$(find -L $env/${python.sitePackages}/ctranslate2.libs -name 'libctranslate2*.so*' -type f | head -1)
+          fi
+          for d in ${lib.concatStringsSep " " driverLibDirs}; do
+            ${pkgs.patchelf}/bin/patchelf --print-rpath "$cudart" | tr ':' '\n' | grep -qx "$d" \
+              || { echo "$cudart: RUNPATH lacks $d" >&2; exit 1; }
+          done
+        done
+
         (cd ${ah-speaches}/share/speaches && ENABLE_UI=false ${speaches-env}/bin/python -c '
         import ctranslate2, onnxruntime, soundfile, sounddevice
         from speaches.main import create_app
@@ -452,6 +724,8 @@ in
 {
   inherit
     voice-engines-check
+    voice-nvidia-notices
+    voice-closure-check
     speaches-env
     ah-speaches
     kokoro-env

@@ -160,10 +160,10 @@
     - [X] The NVIDIA licence check for =llm= (Attachment A per file, the stand-alone
           question, notices and SBOM), approved by the operator on 2026-11-29 (Q18 (a));
           the closure test is =inference-node-image-llm-closure-check=.
-    - [ ] The NVIDIA licence check for =voice= and =all= (the cuDNN supplement per
+    - [X] The NVIDIA licence check for =voice= and =all= (the cuDNN supplement per
           file, PyTorch's =nvidia-*= wheels, notices and SBOM), approved by the
-          operator (Q19); until then those variants are built and tested but not
-          pushed publicly.
+          operator on 2026-11-29 (Q24 (a)); the closure test is
+          =voice-closure-check=.
     - [ ] A smoke run on gpu-server-002 GPU 1 on spare ports under =gpu2-lock=,
           recording model-load time for IN4's and IN5's windows.
 

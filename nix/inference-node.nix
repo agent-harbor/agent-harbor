@@ -24,9 +24,9 @@
 #   closure that holds cuda_cccl.
 #
 # - `inference-node-image-voice`: the `voice` variant, the node plus the
-#   talker, Speaches and Kokoro-FastAPI (nix/inference-node-python.nix). It
-#   is built and tested but not pushed publicly until its own licence check
-#   (cuDNN, PyTorch's `nvidia-*` wheels; Q19) is approved.
+#   talker, Speaches and Kokoro-FastAPI (nix/inference-node-python.nix),
+#   with PyTorch's `nvidia-*` wheels stripped to the runtime the operator
+#   approved on 2026-11-29 (Q24 (a)) and `voice-closure-check` enforcing it.
 #
 # The `all` variant follows in a later change.
 #
@@ -399,10 +399,10 @@ let
   # The talker, Speaches and Kokoro-FastAPI, each from its own lock
   # (nix/inference-node-python.nix), configured as gpu-server-002 runs them
   # today: the talker alone on GPU 0, speech-to-text and text-to-speech on
-  # GPU 1. Its NVIDIA files (PyTorch's `nvidia-*` wheels and the cuDNN and
-  # cuBLAS that Speaches takes from nixpkgs) are not yet covered by an
-  # approved licence check (Q19), so it is built and tested but not pushed
-  # publicly; its notices and SBOM come with that check.
+  # GPU 1. Its NVIDIA files are PyTorch's `nvidia-*` wheels, stripped to the
+  # runtime the operator approved on 2026-11-29 (Q24 (a)), with each wheel's
+  # licence text and a CycloneDX SBOM in /usr/share/licenses/nvidia/;
+  # `voice-closure-check` enforces the list.
   voiceConfig = (pkgs.formats.toml { }).generate "inference-node-voice.toml" {
     inference-node = {
       listen = "0.0.0.0";
@@ -453,6 +453,7 @@ let
       pythonEngines.ah-voice-talker
       pythonEngines.ah-speaches
       pythonEngines.ah-kokoro-fastapi
+      (pythonEngines.voice-nvidia-notices "${agentHarborVersion}-voice")
       pkgs.cacert
       pkgs.tzdata
       stateDirs
@@ -487,5 +488,6 @@ in
     talker-env
     ah-voice-talker
     voice-engines-check
+    voice-closure-check
     ;
 }
