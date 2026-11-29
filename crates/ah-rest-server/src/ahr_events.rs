@@ -2954,6 +2954,10 @@ pub(crate) mod catch_up_fixture {
             }
         }
         registry.flush_session(&session_id);
+        assert!(
+            late.is_none(),
+            "the late mirror's upload must come after its hub event's own upload"
+        );
         let session = ProducerSession {
             db,
             dir,
