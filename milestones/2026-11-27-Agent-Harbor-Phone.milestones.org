@@ -88,7 +88,7 @@
 *** Deliverables
     - [X] =manifest.webmanifest= (name, icons 192/512 and maskable, =display: standalone=, =start_url=, =scope=, =theme_color=, Android =shortcuts= "New voice note"), served by ah-rest-server with the right MIME type
     - [ ] A service worker at the origin's root: it caches only the app shell (no task or session data); it handles push, notificationclick and the note upload queue. The shell cache is built (keyed by the bundle hash, =/api/= never cached); the push and notificationclick handlers come with PHN-M2 and the queue with PHN-M4
-    - [ ] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt
+    - [X] The install flows: Chrome's install prompt on Android; on iOS an "Add to Home Screen" guide, since Safari has no prompt (a banner on a phone's browser, Phone-PWA.md § Installing)
     - [X] =Permissions-Policy= lets the hub's own origin use the microphone (=microphone=(self)=), and camera and geolocation stay off
     - [ ] A narrow-screen layout of the shell's navigation, through WebUI-PRD's owner
 
@@ -99,6 +99,10 @@
     - test_name: phn_m1_permissions_policy
       description: The hub's responses allow the microphone for self only; a cross-origin iframe cannot obtain it
       status: passing (2026-11-29, phone-android and phone-ios profiles, against an =ah= built at 570e750db4)
+    - test_name: phn_m1_install_offer
+      file: webui/e2e-tests/phone-pwa/test_phone_pwa_installable.spec.ts
+      description: On the signed-in app, the iPhone shows the Share → Add to Home Screen guide and the Pixel the Install button once Chrome fires beforeinstallprompt (dispatched by the test: headless Chromium never fires it); Install shows Chrome's prompt once; "Not now" hides the banner across reloads. Unit tests of the decision in webui/app/src/lib/pwa/__tests__/install-offer.test.ts (12)
+      status: passing (2026-11-29, phone-android and phone-ios profiles at 3704cd9966's WebUI, 2 tests in 4.5 min)
 
 ** PHN-M2: Web Push on the phone
    :PROPERTIES:
