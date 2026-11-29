@@ -83,6 +83,13 @@ pub const FOLDS_AT_ONCE: usize = 2;
 /// How often the backfill compares every recording with its row.
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+/// How many recordings a backfill folds between two passive WAL checkpoints
+/// ([`RecordingSummaryMaintainer::backfill`]).
+pub const BACKFILL_BATCH: usize = 64;
+
+/// How often a backfill looks whether the fold it asked for has ended.
+const BACKFILL_POLL: Duration = Duration::from_millis(5);
+
 /// How many sessions' usage folds the maintainer keeps in memory (HHP-M2
 /// L1): the sessions it folded lately, the active ones among them. A fold of
 /// a session whose usage fold is not in memory restores it from the row
@@ -138,6 +145,10 @@ pub struct RecordingSummaryMaintainer {
     /// truncation: lets a test make one happen there.
     #[cfg(test)]
     after_row_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Each backfill fold, in order, with how many folds were queued or
+    /// running when it began ([`Self::backfill`]).
+    #[cfg(test)]
+    backfill_folds: Mutex<Vec<(String, usize)>>,
     /// Makes the wait-state write of every fold fail ([`Self::fail_wait_state_writes`]).
     #[cfg(test)]
     fail_wait_state: std::sync::atomic::AtomicBool,
@@ -513,6 +524,8 @@ impl RecordingSummaryMaintainer {
             truncations: Mutex::new(HashMap::new()),
             #[cfg(test)]
             after_row_write: Mutex::new(None),
+            #[cfg(test)]
+            backfill_folds: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_wait_state: std::sync::atomic::AtomicBool::new(false),
             wait_changed: Mutex::new(None),
@@ -1243,9 +1256,20 @@ impl RecordingSummaryMaintainer {
 
     /// Compare every recording with its row and fold each one that differs:
     /// no row, another file, another length or modification time, an older
-    /// [`FOLD_VERSION`], or a row whose recording is gone or deleted. The
-    /// folds run in the background like any other; [`Self::settle`] waits
-    /// for them.
+    /// [`FOLD_VERSION`], or a row whose recording is gone or deleted.
+    ///
+    /// The recordings that need a fold are folded at background priority,
+    /// in this call: one at a time, the most recently written first (the
+    /// active sessions before the history), each through the session's
+    /// ordinary fold (so it never races a live append's), with a rest after
+    /// each one ([`crate::background_pace`]: about a quarter of the time
+    /// working, and longer while the database is busy) and a passive WAL
+    /// checkpoint after every [`BACKFILL_BATCH`]. A new [`FOLD_VERSION`]
+    /// makes every recording differ: on a production copy (23,395
+    /// recordings, 25.2 staging, 2026-11-27) folding them all at once, two
+    /// decodes at a time back to back, starved the hub for minutes and its
+    /// writes outran the checkpoints. A row whose recording is gone is
+    /// removed at once (no decode). Live appends fold as before, unpaced.
     pub async fn backfill(self: &Arc<Self>) -> anyhow::Result<()> {
         let recordings_dir = self.recordings_dir.clone();
         let recordings =
@@ -1257,6 +1281,7 @@ impl RecordingSummaryMaintainer {
             .collect::<HashMap<_, _>>();
         let mut seen = HashSet::new();
         let mut differing = 0_usize;
+        let mut to_fold: Vec<(i64, String)> = Vec::new();
         for recording in recordings {
             seen.insert(recording.session_id.clone());
             let position = positions.get(&recording.session_id);
@@ -1273,7 +1298,7 @@ impl RecordingSummaryMaintainer {
             };
             if !current {
                 differing += 1;
-                self.notify(&recording.session_id);
+                to_fold.push((recording.modified_ms, recording.session_id.clone()));
             }
         }
         for session_id in positions.keys().filter(|session_id| !seen.contains(*session_id)) {
@@ -1281,7 +1306,58 @@ impl RecordingSummaryMaintainer {
             self.notify(session_id);
         }
         debug!(differing, "compared the recordings with their summaries");
+        // The most recently written first: the active sessions' rows are the
+        // ones the lists and the inbox show.
+        to_fold.sort_unstable_by(|a, b| b.cmp(a));
+        let pace = crate::background_pace::Pace::new(Some(self.pool.clone()));
+        for (folded, (_, session_id)) in to_fold.into_iter().enumerate() {
+            // The maintainer was dropped (its registry is gone): this pass,
+            // which may run for hours on a large hub, holds it no longer.
+            if Arc::strong_count(self) <= 1 {
+                return Ok(());
+            }
+            let started = std::time::Instant::now();
+            #[cfg(test)]
+            {
+                let running =
+                    self.folding.lock().unwrap_or_else(|poison| poison.into_inner()).len();
+                self.backfill_folds
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .push((session_id.clone(), running));
+            }
+            self.fold_and_wait(&session_id).await;
+            pace.rest_after(started.elapsed()).await;
+            if (folded + 1) % BACKFILL_BATCH == 0 {
+                self.checkpoint_passive().await;
+            }
+        }
         Ok(())
+    }
+
+    /// Fold `session_id` ([`Self::notify`]) and wait until no fold of it is
+    /// queued or running: a backfill's folds then run one at a time.
+    async fn fold_and_wait(self: &Arc<Self>, session_id: &str) {
+        self.notify(session_id);
+        while self
+            .folding
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(session_id)
+        {
+            tokio::time::sleep(BACKFILL_POLL).await;
+        }
+    }
+
+    /// Ask SQLite for a passive WAL checkpoint, between two batches of a
+    /// backfill, so its writes never run far ahead of the checkpoints. A
+    /// passive checkpoint waits for no reader or writer. Not SQLite (the
+    /// statement fails): nothing to do.
+    async fn checkpoint_passive(&self) {
+        if let Err(error) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&self.pool).await
+        {
+            debug!("no passive checkpoint between backfill batches: {error}");
+        }
     }
 
     /// Wait until no fold is queued or running.
@@ -2513,6 +2589,55 @@ mod tests {
         let released = get().await;
         assert!(!released.needs_input, "the input released the park");
         assert_eq!(released.recording_seq, 6);
+    }
+
+    /// 25.2 staging (2026-11-27): a new FOLD_VERSION made every recording of a
+    /// production copy differ, and the backfill folded them all at once, two
+    /// decodes at a time back to back, starving the hub. It now folds them one
+    /// at a time, the most recently written first (the active sessions before
+    /// the history), paced. Three recordings written at different times are
+    /// folded newest first, each with no other fold queued or running, and
+    /// all get their rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backfill_folds_one_recording_at_a_time_newest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = ["oldest", "middle", "newest"];
+        {
+            let registry = ahr_events::AhrEventWriterRegistry::new(
+                tmp.path().to_path_buf(),
+                ah_core::EventStoragePolicy::AhrOnly,
+            );
+            for session_id in sessions {
+                record(&registry, session_id, 2);
+            }
+        }
+        let now = std::time::SystemTime::now();
+        for (hours, session_id) in [(3_u64, "oldest"), (2, "middle"), (1, "newest")] {
+            std::fs::File::options()
+                .write(true)
+                .open(ahr_events::events_ahr_path(tmp.path(), session_id))
+                .expect("open the recording")
+                .set_modified(now - Duration::from_secs(hours * 3600))
+                .expect("set its modification time");
+        }
+        let (db, maintainer, _registry) = maintained(tmp.path()).await;
+        maintainer.backfill().await.expect("backfill");
+        let folds = maintainer.backfill_folds.lock().unwrap().clone();
+        assert_eq!(
+            folds,
+            vec![
+                ("newest".to_string(), 0),
+                ("middle".to_string(), 0),
+                ("oldest".to_string(), 0)
+            ],
+            "newest first, one at a time"
+        );
+        for session_id in sessions {
+            assert!(
+                RecordingSummaries::get(db.pool(), session_id).await.expect("read").is_some(),
+                "{session_id}'s row"
+            );
+        }
     }
 
     /// HHP-M5 I10: the rows of the folds that finished decoding while the
