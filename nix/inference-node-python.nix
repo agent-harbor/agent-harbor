@@ -1025,6 +1025,20 @@ let
         break
       fi
     done
+    # Triton finds libcuda with `/sbin/ldconfig -p` unless TRITON_LIBCUDA_PATH
+    # names its directory (triton/backends/nvidia/driver.py, libcuda_dirs),
+    # and NixOS has no /sbin/ldconfig: vLLM's workers failed with "No such
+    # file or directory: '/sbin/ldconfig'" (IN11's follow-up window on
+    # gpu-server-001, 2026-11-29). The first driver directory with
+    # libcuda.so.1 is named; Triton only reads it to build its launcher stubs.
+    if [ -z "''${TRITON_LIBCUDA_PATH:-}" ]; then
+      for ah_d in ''${AH_DRIVER_LIB_DIRS:-${lib.concatStringsSep " " driverLibDirs}}; do
+        if [ -e "$ah_d/libcuda.so.1" ]; then
+          export TRITON_LIBCUDA_PATH="$ah_d"
+          break
+        fi
+      done
+    fi
     unset ah_d ah_links
   '';
 
@@ -1139,6 +1153,11 @@ let
         fi
         out_env=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS=/nonexistent ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${LD_LIBRARY_PATH-unset}]\"")
         [ "$out_env" = "[unset]" ] || { echo "no driver, yet LD_LIBRARY_PATH is $out_env" >&2; exit 1; }
+        cp $drv/libnvidia-ml.so.1 $drv/libcuda.so.1
+        triton=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS="/nonexistent $drv" ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${TRITON_LIBCUDA_PATH-unset}]\"")
+        [ "$triton" = "[$drv]" ] || { echo "TRITON_LIBCUDA_PATH is $triton, not [$drv]" >&2; exit 1; }
+        triton=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS=/nonexistent ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${TRITON_LIBCUDA_PATH-unset}]\"")
+        [ "$triton" = "[unset]" ] || { echo "no driver, yet TRITON_LIBCUDA_PATH is $triton" >&2; exit 1; }
         echo ok > $out
       '';
 
