@@ -361,7 +361,18 @@ OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (rel
                               whose plaintext exists, is left unchanged
                               (idempotent), so on the appliance, whose
                               first-boot unit has already run the step, the
-                              hub's own run changes nothing.
+                              hub's own run changes nothing. A pending token
+                              whose plaintext is gone (a container restart
+                              empties the tmpfs) is minted again, pinned to
+                              the same root, and the old one stops working;
+                              the log says whether a token was minted or left
+                              alone, never the token. The init runs after the
+                              start's other refusals, so a refused start
+                              leaves no state behind. A directory of the
+                              internal CA that a first start was killed in the
+                              middle of is finished; a directory holding only
+                              one of an operator's two files is refused with
+                              the missing file named, never completed.
 
 OPTIONS (fleet QUIC service)
   --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
