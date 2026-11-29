@@ -114,3 +114,4 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   only relabels history and turns nothing red, so it was not used; the marker was ported with one compile
   difference for the Nim fork, and one test landed. Of the 15 testable reprobuild-pm records most belong to other
   repositories (io-mon, the shared-memory set library, nim-shm-lease, reproos); one reprobuild record waits on an owner decision.
+- **Fleet-wide hold on the reprobuild agents branch** (main-manager, 2026-11-30 00:11 to 00:56 m4 time): no session pushes to the `agents` branch of the reprobuild repository so that a macOS binding can land its fast-forward. The seven running campaign sessions were told; they commit locally and list SHAs under `pending push to reprobuild agents`. Agent Harbor and other repositories are not affected.
