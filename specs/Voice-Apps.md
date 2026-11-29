@@ -13,9 +13,10 @@ last_updated: 2026-11-27
 > 2026-11-27 by Zahary Karadjov (voice-apps question 2, decisions D1–D3, D5–D7, D11, D13–D17;
 > relayed by voice-mgr). The authority levels (D10), nested triggers (D18) and endpoint health were
 > approved 2026-11-27 by him (voice-apps question 5 answers), and where a phone's endpoint mode lives
-> (D9) the same day (mobile-pwa question 2). Two parts are marked **☐ pending** where they stand:
-> what the ambient rule does to the desktop's always-on Manager wake (D4), and the exception to
-> [Child audiences → g](#child-audiences) for nested triggers (D19). The implementation plan is
+> (D9) the same day (mobile-pwa question 2). The exception to [Child audiences → g](#child-audiences)
+> for nested triggers (D19) was approved 2026-11-29 by him (voice-apps question 3 answers). One part
+> is marked **☐ pending** where it stands: what the ambient rule does to the desktop's always-on
+> Manager wake (D4). The implementation plan is
 > [2026-11-27-Voice-Apps](../milestones/2026-11-27-Voice-Apps.milestones.org).
 
 ## Summary
@@ -248,7 +249,10 @@ triggers that may run there. A second trigger heard during the session is a **ne
 1. **Only a whole, verified trigger interrupts.** Ordinary speech in the room never does. The
    session's own speech never fires a trigger: the endpoint runs acoustic echo cancellation on its
    own playback (on Android phones the platform's echo canceller), and a spotter hit during
-   playback is dropped unless the cancelled signal shows a person spoke.
+   playback is dropped unless the cancelled signal shows a person spoke. An endpoint that carries a
+   call session must have working echo cancellation, checked on that device before its first
+   session (for the toy room's phone, in VA-P1); a board without one only plays short lines,
+   half duplex ([Device classes](#device-classes)).
 2. **The running session pauses at once.** Its speech stops at the end of the current word, its
    brain stops receiving audio, so it does not hear the aside, and a short sound marks the switch.
    Spoken output is paused, never ducked under the other voice.
@@ -267,10 +271,15 @@ triggers that may run there. A second trigger heard during the session is a **ne
 7. **Explicit modes are separate.** A mode started on a trusted device runs on that device as its
    own endpoint; the session pauses while it runs there.
 
-☐ **Pending** (D19, voice-apps question 3 § 4.3): whether a parent's verified voice may invoke a
-listed set of apps during a child-audience session. Until it is decided,
-[Child audiences → g](#child-audiences) applies, and no nested trigger is acted on during a
-child-audience session. _Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr)._
+**During a child-audience session, only listed apps.** A parent's verified voice (the
+[speaker gate](#speaker-gating) matching an allowed parent) may invoke the apps the household lists
+for use during child sessions; the list is empty by default. A listed app runs under its own ambient
+authority, as in rule 3, with the [child-safety output gate](#child-audiences) on its speech on that
+endpoint. Every other trigger stays paused, as [Child audiences → g](#child-audiences) says.
+
+_Approved 2026-11-27 by Zahary Karadjov (voice-apps question 5 answers; relayed by voice-mgr). The
+8 s auto-resume confirmed, echo cancellation required on call endpoints, and the child-session
+exception (D19 (a)) approved 2026-11-29 by him (voice-apps question 3 answers)._
 
 ## Authority
 
@@ -549,8 +558,9 @@ f. **A gate before the first session with a child.** No child-audience app runs 
    sessions, and the parent has approved the first session with the child on a trusted device.
 
 g. **The home's other listeners pause.** While a child-audience session runs, every other
-   always-on listener in the home stops acting on triggers. ☐ Whether a parent's voice may invoke
-   listed apps during the session is [pending (D19)](#nested-triggers-and-task-switching).
+   always-on listener in the home stops acting on triggers, except that a parent's verified voice
+   may invoke the apps listed for child sessions
+   ([Nested triggers](#nested-triggers-and-task-switching), D19).
 
 ## Packaging as Extensions
 
