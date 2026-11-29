@@ -1,0 +1,157 @@
+#+TITLE: The RunState comments end a scheduled run at dispatch, while Run history ends a task fire's run with its task, and an inbound fire's run has no stated end
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Scheduled-Tasks.md
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workflow-graphs-and-triggers cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Two statements in =specs/Scheduled-Tasks.md= § "Run history" at
+  =79a928ab07= say different things about when a run leaves =Running=.
+
+  The =RunState= enum, with its comments:
+
+  #+begin_quote
+  Running,        // dispatcher is processing the fire
+  Succeeded,      // the dispatch succeeded (task created / inbound accepted)
+  #+end_quote
+
+  The paragraph right after it:
+
+  #+begin_quote
+  A `task` fire's run stays `Running` while its task runs and ends with
+  the task's outcome, read from the statuses of the task's sessions once
+  every one of them is terminal (a task with no session ends with its own
+  status):
+  #+end_quote
+
+  By the comments, a =task= fire's run is =Succeeded= as soon as the task
+  is created. By the paragraph, it stays =Running= until every session of
+  the task is terminal, and it is =Succeeded= only when none of them
+  failed or was cancelled. § "Failure surfaces" points 26 and 27 and the
+  operator decisions of 2026-11-13 and 2026-11-14 follow the paragraph.
+
+  The run's state matters because § "Concurrency policy" defines in-flight
+  as ="In flight" means `state ∈ {Pending, Provisioning, Running}`=, and
+  =Forbid=, =Replace= and =POST /runs/{run_id}/cancel= ("A run that is
+  already terminal is returned unchanged") all test it. An implementer who
+  follows the enum comments ends the run at dispatch. =Forbid= then admits
+  an overlapping run while the first task is still running, and
+  =cancel-run= can no longer reach that task.
+
+  For a =delegated_agent_inbound= fire, the only statement is the
+  =Succeeded= comment ("inbound accepted"). § "Task spec (the target
+  union)" says the fire "records the session it reached
+  (`target_session_id`)". Nothing says whether that run follows the
+  session, as a =task= fire's run follows its task, or ends when the
+  inbound is accepted. So for that target it is unspecified whether
+  =Forbid=, =Replace= and =cancel-run= govern the delegated session.
+
+* Expected
+
+  One definition of a run's lifetime for each target kind, which the enum
+  comments, § "Run history", § "Concurrency policy" and the verification
+  points all state the same way. For =task= fires, § "Run history" is the
+  later and more specific text: the operator decisions of 2026-11-13 and
+  2026-11-14 rely on it, and the code follows it (the issue records
+  below describe =track_running_runs= ending =Running= task runs by
+  their outcome). The enum comments are the stale half.
+
+  For =delegated_agent_inbound= fires the spec says nothing beyond the
+  =Succeeded= comment. Proposed: state what the code does. The doc
+  comment of =Runner::dispatch_claimed_run=
+  (=crates/ah-scheduled-tasks-runtime/src/runner.rs=, point 4) reads: "A
+  dispatch that started a downstream task leaves the run `Running` with
+  the task's ID until the task ends ([`Self::track_running_runs`]); any
+  other success ends it `Succeeded`". An inbound fire's run therefore
+  ends when the inbound is accepted. That is also the proposal of the
+  resolved record named under =* Related=. § "Run history" should then
+  say so, and say that the concurrency policy does not cover the
+  delegated session's later work. Following the session it reached is
+  the other possible design. It would be a change to the code and is the
+  owner's choice.
+
+* Evidence
+
+  Demonstrated by a comparison over the document at agent-harbor
+  =79a928ab07= (branch =agents=), reproduced from a fresh clone:
+
+  #+begin_src sh
+  for c in d99fdcbdc6 79a928ab07; do echo "== $c"
+    git show "$c:specs/Scheduled-Tasks.md" |
+      grep -nE 'stays .Running. while its task runs|Succeeded, +//|Running, +//|already terminal is returned'
+  done
+  #+end_src
+
+  #+begin_example
+  == d99fdcbdc6
+  637:run that is already terminal is returned unchanged.
+  646:    Running,        // dispatcher is processing the fire
+  647:    Succeeded,      // the dispatch succeeded (task created / inbound accepted)
+  == 79a928ab07
+  689:run that is already terminal is returned unchanged.
+  698:    Running,        // dispatcher is processing the fire
+  699:    Succeeded,      // the dispatch succeeded (task created / inbound accepted)
+  707:A `task` fire's run stays `Running` while its task runs and ends with
+  #+end_example
+
+  At the review snapshot =d99fdcbdc6= (=origin/dev=) the "stays
+  =Running=" paragraph does not exist, and the reviewer's finding (run
+  lifetime ends at dispatch for every target) held in full there. At
+  =agents= the paragraph has been added and the enum comments were left
+  as they were.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) narrowed the reviewer's finding to this. The reviewer's
+  scenario (an hourly =Forbid= task whose three-hour run lets two more
+  launch) and its claim that downstream failure and runtime expiry have
+  no projection onto the run do not hold for =task= fires at =agents=:
+  § "Run history" and § "Failure surfaces" points 26 and 27 specify both.
+  The reader did not read the scheduler code. Nothing was run beyond the
+  =grep= above.
+
+  Searched every version of every file that has existed under =issues/=
+  on =agents= (2677 blobs, read with =git cat-file --batch= and searched
+  for =inbound accepted=, =stays .Running.= and =RunState=), and the live
+  agent-harbor-pm =issues/=. One resolved record covers the defect this
+  one is left over from: =issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org=,
+  deleted by =73c18689b= ("fix(scheduler): repair the scheduler defects
+  EP5 builds on"). Its =* Expected= said "The spec's `RunState`
+  definition must be corrected to agree: proposed, a task-target run
+  stays `Running` until its task reaches a terminal state and takes its
+  outcome, while a `DelegatedAgentInbound` target ends at acceptance."
+  The fix changed the code and added the § "Run history" paragraph, and
+  it left the enum comments. So this is the unfinished half of that fix,
+  not a regression. No live record covers it.
+
+* Suggested direction
+
+  Rewrite the two enum comments to match § "Run history". Then decide,
+  and state in § "Run history", when a =delegated_agent_inbound= run
+  ends. A docs-only change. The code's behaviour for =task= fires
+  already follows the paragraph.
+
+* Related
+
+  - Resolved: =issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org= (deleted in =73c18689b=; read it with =git show 73c18689b^:issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org=).
+  - [[file:2026-11-08-a-scheduled-run-orphaned-between-its-claim-and-its-dispatch-record-blocks-forbid-for-ever.org]] (a =Running= run that never recorded its task).
+  - [[file:2026-11-13-a-scheduled-run-ended-by-a-cancel-still-records-its-tasks-failed-as-the-schedules-last-run-state.org]] (how a task's outcome reaches the run).
+  - =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5 (the change that keeps a =task= fire's run =Running=).
+  - [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]] (the delegated session an inbound fire reaches).
+
+* Confirmation
+
+  Confirmed by the document comparison under =* Evidence=: both
+  statements are in =specs/Scheduled-Tasks.md= at =79a928ab07=, and they
+  cannot both hold for a =task= fire. A lint that would keep it fixed:
+  the enum's comments for =Running= and =Succeeded= name every target
+  kind that § "Run history" gives a lifetime. For the
+  =delegated_agent_inbound= half, the code's behaviour quoted under
+  =* Expected= is the reference.
