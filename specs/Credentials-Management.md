@@ -578,7 +578,7 @@ environment … Do you want to use this API key?" (default "No") whenever
 `customApiKeyResponses.approved` of the global configuration it reads
 (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; Claude Code 2.1.300).
 It asks about no other credential form. A launch with the caller's own HOME
-(`--home-isolation host`, the fleet's `ai --ah-lite`) reads the user's own
+(`--home-isolation host`, as the fleet launches agents) reads the user's own
 `~/.claude.json`, which Agent Harbor never writes, so approving the key there is
 not an option, and relocating `CLAUDE_CONFIG_DIR` would take the user's
 settings, history and projects away from the session. Therefore:
@@ -640,7 +640,7 @@ whose agent has active accounts in the registry uses one of them:
 - It is **never** chosen by prompting. The interactive "Select account" picker
   of [Account Selection](#account-selection-in-ah-agent-start) does not run for
   a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
-  pseudo-terminal (the dotfiles `ai --ah-lite` launcher does), so a terminal on
+  pseudo-terminal (the fleet's tmux launcher does), so a terminal on
   stdin is no evidence that someone is there to answer; a scripted `-p` launch
   used to stop at the picker until its timeout.
 - Only an account the launch can read is a candidate. An encrypted account
@@ -749,7 +749,7 @@ agy 1.3.5 has no other variable for them, checked by running it) and from
 the OS keyring (service `gemini`, account `antigravity`), which it prefers to
 both files. The CLI stack's data root is `antigravity-cli` unless agy's
 `--app_data_dir` names another: wrappers pass `--app_data_dir=antigravity`
-to share the Antigravity app's conversations (the dotfiles `ai` does), and
+to share the Antigravity app's conversations (the fleet's launches do), and
 agy 1.3.5 then reads its login from `~/.gemini/antigravity/` and asks for a
 browser sign-in when only `antigravity-cli` holds it (measured with a real
 stored account, HL13). So a host-home agy launch with a stored account runs
@@ -1571,7 +1571,7 @@ limit does not age, so the freshness budget of decision Q86 (15 minutes, or twic
 interval) never discards it, and a limit whose reset has passed holds nothing (the window rolled
 over). An account nobody has observed ("no data yet" in `ah credentials status`) is **not** known
 to be at a limit: it is usable. The rules, for every local launch path (`ah agent start`, the
-direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the remote proxy host:
+direct launchers, the host-home launch `ah <agent> --home-isolation host`) and the remote proxy host:
 
 1. **A launch never starts on an account known to be at a limit while another usable account
    covers the agent.** Such an account is removed from the candidates before the single-account
@@ -1663,7 +1663,7 @@ unobserved one (`weekly_pressure` returned 0 for zero remaining quota) and broke
 rotation hint, which `auto` never advances, so the first candidate in most-recently-used order won
 every time; the other strategies, the configured default, task hints and affinity read no limit
 at all. The account that reached its limit, being the one in use, was the most recently used, and
-a launch started on it again and again (`ai --ah-lite -p hi claude` on a weekly-limited account
+a launch started on it again and again (a host-home `ah claude -- -p hi` on a weekly-limited account
 while 19 other accounts had no data).
 
 <a id="a-limit-met-at-start"></a>
@@ -5960,7 +5960,7 @@ stored rows, or read the served object
    better candidate, as long as its weekly share allows. The concurrency cap that stands in for
    the 5-hour gate (2 per account) may be raised for it.
 4. **The two pickers the operator named.**
-   - The `ai --ah-lite` free-capacity pick: `ah <agent>` with `auto` account resolution, through
+   - The host-home launch's free-capacity pick: `ah <agent>` with `auto` account resolution, through
      this policy.
    - `ah accounts rotate`'s low-5h and round-robin pick (`pick_claude_account`).
 

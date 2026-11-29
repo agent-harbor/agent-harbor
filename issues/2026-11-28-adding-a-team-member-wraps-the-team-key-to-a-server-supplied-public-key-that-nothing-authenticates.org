@@ -1,0 +1,164 @@
+#+TITLE: Adding a team member wraps the Team Key to a server-supplied public key that nothing authenticates, so a malicious server can read the team's credentials
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03
+  :area: specs/Platform-Login-and-Credential-Sync.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the credential-sync-and-minting cluster, batch ah-b1), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading a spec. Nothing was run.
+
+  The threat model the design must meet. =specs/Platform-Login-and-Credential-Sync.md=
+  § "Threat model" (lines 307-310 at 061ffb0a03):
+
+  #+begin_quote
+  - **Honest-but-curious / fully-compromised server.** The platform sees all
+    ciphertext, wrapping blobs, public keys, and membership metadata, and may be
+    malicious. It must not be able to decrypt any secret, nor forge a credential
+    that a client will accept as authentic.
+  #+end_quote
+
+  How a member is added. § "Membership and rotation" (lines 524-525):
+
+  #+begin_quote
+  - **Add member.** An existing member's client fetches the new member's public key
+    and wraps the Team Key to it. No ciphertext is re-encrypted.
+  #+end_quote
+
+  What authenticates members' keys. § "Authorized refresher, shared use"
+  (lines 563-567): "**team membership, role assignments (including
+  `authorized refresher`), and members' public keys are bound in a
+  `team-membership` object signed by a team-admin key chain rooted in the team
+  creator**".
+
+  The defence against key substitution exists, for devices only. § "Device
+  Enrollment and Trust" (lines 487-490): "To defend against a malicious server
+  substituting a public key, the approving device displays a **fingerprint /
+  verification phrase** for out-of-band comparison, and the inviter **signs**
+  the new device key with their Ed25519 key." § "Security Considerations"
+  (line 1309) lists what the zero-knowledge property rests on, ending with
+  "out-of-band device-key fingerprint verification", and names nothing for a
+  team member's key.
+
+  Searched the same spec, =specs/Organizations-and-Teams.md= and
+  =specs/CLI/team.md= for =fingerprint= and for any verification of an
+  invitee's key: none.
+
+  The reasoning. The key the inviter wraps to comes from the server. The
+  admin's signature over the =team-membership= object then binds that key to
+  the invitee's identity, but it only records the admin's decision; it does
+  not show that the key is the invitee's. A malicious server answers the
+  fetch with its own X25519 key under the invitee's identity. The inviter
+  wraps the Team Key to it and signs the membership. Every later check of the
+  chain succeeds, and the server decrypts every secret whose DEK is wrapped
+  to the Team Key. The same spec already names this attack for the refresher
+  key ("otherwise a malicious server simply declares an **attacker's** key")
+  and for devices, and closes it there.
+
+* Expected
+
+  =specs/Platform-Login-and-Credential-Sync.md= § "Threat model": the server
+  "must not be able to decrypt any secret". Meeting it needs a rule the spec
+  lacks. Proposed: the inviter wraps the Team Key only to a recipient key it
+  has authenticated independently of the server, such as an out-of-band
+  fingerprint comparison like the device ceremony, a key already pinned from
+  an earlier verified contact, or a key-transparency log the client checks.
+  The invitation and its acceptance bind the team, the organization, the
+  invitee's identity and both of the invitee's keys (encryption and signing).
+  The invitee in turn authenticates the team creator's root key before
+  trusting the chain.
+
+* Evidence
+
+  Inferred from reading =specs/Platform-Login-and-Credential-Sync.md= at
+  agent-harbor =061ffb0a03= (branch =agents=). The cited sections are
+  unchanged from the review snapshot =d99fdcbdc6=. Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim as written, kind =gap=, severity =medium=. It
+  did not establish whether team sharing is implemented or in use: it read
+  only the module header of =crates/ah-local-db/src/team_membership.rs=,
+  which calls =vault_team_members= "a credential-vault directory of published
+  public keys", and a tree-wide search of =crates/= for invitee-key
+  verification did not finish. Severity follows from that: high if team
+  sharing is in use, medium as a gap in a design not yet relied on.
+
+  Searched =issues/= at 061ffb0a03 for =team key=, =invit.*public key= and
+  =membership.*sign=, and the deleted records for =team-key=, =invit= and
+  =membership=. Related, not duplicates:
+  =2026-10-20-no-device-enrollment-or-shared-device-registry.org= (device
+  enrollment) and
+  =2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.org=
+  (pulling shared objects).
+
+  2026-11-28, added by a second review of the same spec (cluster
+  platform-identity-access, batch ahp-b2), which found the same gap
+  independently and was checked by another independent reader. Read at
+  agent-harbor =870cf0629= (=agents=); the cited sections are unchanged
+  from =061ffb0a03=. Nothing was run. Two additions:
+
+  - Team sharing is implemented, which settles the question left open
+    above. =milestones/Platform-Login-and-Credential-Sync.milestones.org=
+    "M6: Team Sharing (Team Key, Recipient Wrapping, Membership, Epochs)"
+    is =:status: completed=, with the deliverable "Add member (wrap Team
+    Key to new public key, no ciphertext re-encryption — byte-identical
+    asserted)" checked and =test_add_member_no_reencryption= passing.
+    =crates/ah-vault/src/team.rs= =TeamState::add_member(&mut self,
+    team_key: &TeamKey, member_id: &str, x25519_public: [u8; 32])= checks
+    only the epoch and a duplicate id, then
+    =wrap_to_recipient(&RecipientPublicKey::from_bytes(x25519_public),
+    &team_key.key)=: it wraps to whatever bytes it is given. The reader
+    therefore rated the gap =high= (a security failure on an implemented
+    path). Whether any caller fetches those bytes from the platform and
+    adds a check of its own was not searched; the M7 share commands are the
+    place to look.
+  - The second review also names the invitee's side as its own trigger: a
+    new member has no specified way to authenticate the team creator's root
+    key before it trusts a =team-membership= object signed by "a team-admin
+    key chain rooted in the team creator" (§ "Authorized refresher, shared
+    use"). It proposes an invitation that binds organization, team,
+    intended user, recipient key, creator-root fingerprint and membership
+    epoch over an independently authenticated channel, and pins that root
+    for the user's later device enrollments. This matches the last sentence
+    of =* Expected= above.
+
+* Related
+
+  - [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]] § "Device Enrollment and Trust", § "Membership and rotation", § "Authorized refresher, shared use", § "Threat model".
+  - =issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org=.
+  - =issues/2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.org=.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  If team sharing is implemented: an attack-shaped test with a hostile
+  platform stub. Alice creates a team. Bob publishes his key. The stub
+  answers Alice's fetch of Bob's public key with an attacker key pair it
+  controls. Alice adds Bob.
+  - Assertion 1: Alice's client refuses to wrap the Team Key without an
+    authenticated binding for Bob's key (for example, it requires a
+    fingerprint confirmation). Today the spec specifies none, so the add is
+    expected to succeed.
+  - Assertion 2: the stub, holding the attacker private key, cannot unwrap
+    the Team Key from what Alice uploaded. Today it is expected to unwrap it.
+  - Control: the same flow with the stub returning Bob's real key succeeds,
+    and Bob decrypts a shared secret.
+
+  The test belongs with the vault team-sharing tests of the crate that wraps
+  the Team Key (=crates/ah-local-db/src/team_membership.rs= is the entry
+  point to start from). Exact assertions. Linux is enough.
+
+  If team sharing is not implemented, there is nothing to run yet. The
+  finding is then confirmed by the independent reading above and waits for
+  the owner to choose the authentication mechanism. In that case the
+  qualifier becomes =provisional (awaiting decision)= and a =* Decision
+  needed= heading states the choice (fingerprint ceremony, pinned key, or key
+  transparency).
