@@ -132,6 +132,16 @@
   -i -G= over =issues/= for =additionalProperties= and
   =session-events.schema=): no record of this defect.
 
+  2026-11-29: =23d47e35e= moves the closing to =unevaluatedProperties: false=
+  on each composed event. The same validator, extended to all eight event
+  types, a batch and a single event through the ingest schema, and four
+  invalid events (an unknown property, another event's field, a missing
+  required field, =origin= other than =leader=), prints =valid= for every
+  valid event and =INVALID= for every invalid one; at =bf9436fee= it prints
+  =INVALID= for all of them. What this record still asks is the regression
+  check of * Confirmation, enrolled where the repository checks its
+  schemas; it closes when that check runs in the gate.
+
 * Related
 
   - [[file:../specs/Schemas/session-events.schema.json][session-events.schema.json]], [[file:../specs/Schemas/session-events.ingest.schema.json][session-events.ingest.schema.json]].
