@@ -64,6 +64,22 @@
   updated with the change. =cargo fmt --all --check= is a required local gate
   and passes on =agents=.
 
+* Also failing: an ah-cli attach palette test (found in the slice C review)
+
+  =attach_chrome::tests::palette_lists_the_rows_it_is_given=
+  (=crates/ah-cli/src/attach_chrome.rs:405=) fails on =saas-m8= @ c4efd3fef9
+  with slice C's uncommitted changes, which touch neither =attach_chrome.rs=
+  nor =ah-tui=: "assertion failed: bytes.contains(\"Switch between native and
+  Agent Activity UI\")". 2e99d64e6e ("tui: one status row for the agent's TUI
+  and the AH TUI, in the WebUI's terms", SVSB-AREQ1, an ancestor of
+  c4efd3fef9) renamed the view toggle's description to "Switch between the
+  agent's TUI and the AH TUI" and did not update this test; the old text no
+  longer occurs in any non-test source. =crates/ah-cli/tests/live_upgrades_m3.rs=
+  (lines 415, 429, 724 and 735) asserts the same old text and was not run
+  here. Expected: the tests assert the description
+  =KeyboardOperation::english_description= gives today, not a copy of the
+  retired string.
+
 * Already recorded, not repeated here
 
   - 503 "the session index is still opening" in =data_access_step_up= (13),
