@@ -1243,7 +1243,7 @@ warm call carries what a forwarded request would.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
   `ah agent monitor` notification where the baseline runs Claude Code's
-  `Monitor` stream tool (2.1.140–2.1.312), started by the first-response
+  `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
   Either way the turn the agent sends is answered by the rule above; the

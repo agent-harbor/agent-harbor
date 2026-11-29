@@ -271,7 +271,7 @@ pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
         },
         user_agent_product: "claude-cli",
         first: "2.1.140",
-        last: "2.1.312",
+        last: "2.1.332",
         acts_during_foreground_command: false,
         deferral: Some(DeferredToolRecord {
             search_tool: "ToolSearch",
@@ -342,7 +342,24 @@ pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
                    mode, the queued event reaches the model as a <task-notification>, \
                    every request carries the pinned session id; likewise with only \
                    tengu_breezy_crescent=false cached (session-length variant, \
-                   tengu_amber_sentinel unset)",
+                   tengu_amber_sentinel unset). Extended to 2.1.332 (2.1.322 is the pin since \
+                   cffd334524; 2.1.332 the newest release on 2026-11-29): the Monitor module \
+                   of the 2.1.322 and 2.1.332 bundles keeps the input fields, defaults, \
+                   deadline bounds (1000..=3600000), the `persistent || timeout_ms <= max` \
+                   refinement and both schema variants of 2.1.312, the two releases' modules \
+                   differing only in minified names; the deferred-tool heading, both \
+                   conversation headers, --session-id, tengu_breezy_crescent and the \
+                   \"runs until TaskStop or session end\" result text are in \
+                   every published linux-x64 build 2.1.312..=2.1.332 (2.1.313 and 2.1.320 \
+                   were never published), each downloaded from the vendor's release \
+                   manifest and checked against its sha256. 2.1.314 adds a host mode that \
+                   stops every process left running a few minutes after each reply \
+                   (stopsAfterReply), set only by a host that says so; the command-line \
+                   Claude Code is not one. Observed with the real 2.1.322 (the dev shell's) \
+                   and 2.1.332 (AH_TEST_CLAUDE) binaries offline against a fake provider \
+                   (test_real_claude_code_runs_the_bootstrapped_monitor), tool search on and \
+                   off, as for 2.1.312; and a real `ah claude` session on 2.1.322 was \
+                   bootstrapped (milestones/harness-messages.milestones.org HMSG6)",
     }];
 
 /// Surveyed background facilities that do **not** qualify for the
@@ -1217,7 +1234,7 @@ mod tests {
 
         for reported in [
             Some("2.1.139"),
-            Some("2.1.313"),
+            Some("2.1.333"),
             Some("not a version"),
             None,
         ] {
@@ -1229,6 +1246,34 @@ mod tests {
             assert_eq!(degraded.verified_stream_tool(), None);
             assert!(degraded.stream_degradation().is_some());
             assert_eq!(degraded.delivery_tier(true), NotificationTier::ProxyInject);
+        }
+    }
+
+    /// A proxied Claude Code session at the release the dev shell pins and the
+    /// fleet runs (2.1.322) gets the `native-stream` tier: the proxy
+    /// bootstraps its `Monitor` instead of delivering events as Active Proxy
+    /// notes. Before the record reached 2.1.322 the tier was `proxy-inject`
+    /// (issue 2026-11-27, Claude Code 2.1.322 falls back to proxy notes).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_proxied_claude_code_2_1_322_session_is_native_stream() {
+        for reported in ["2.1.322", "2.1.322 (Claude Code)"] {
+            let capability = notification_capability(&AgentType::ClaudeCode, Some(reported));
+            assert_eq!(
+                capability.stream_degradation(),
+                None,
+                "{reported}: the Monitor is verified"
+            );
+            assert_eq!(
+                capability.verified_stream_tool().map(|tool| tool.name.as_str()),
+                Some("Monitor"),
+                "{reported}"
+            );
+            assert_eq!(
+                capability.delivery_tier(true),
+                NotificationTier::NativeStream,
+                "{reported}"
+            );
         }
     }
 
