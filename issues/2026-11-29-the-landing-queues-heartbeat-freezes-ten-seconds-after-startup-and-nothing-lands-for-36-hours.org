@@ -49,6 +49,23 @@
   its lease left behind needs the gate host, and the pilot's rule is to look
   read-only and never restart or signal the service.
 
+  *Observed 2026-11-29T10:10Z (fsa13-memory, from nixos-ci-bare-003, read
+  only).* The service's journal on the gate host
+  (=journalctl --user -u agent-harbor-land-queue.service=, host time EET) has
+  its network calls to GitHub timing out from at least 2026-11-27T18:00Z:
+  hold pushes and =git ls-remote origin refs/landing/hold/...= after 30 s,
+  lease renewals (=git ls-remote -- origin refs/landing/agent-harbor/lease=
+  in its records checkout) after 120 s. At 18:52Z systemd's watchdog (15
+  min) killed the service during a gate of 4 candidates, and it started
+  again at 20:19Z, the =running since= above. From about 2026-11-28T02:27Z
+  every step failed the same way, on =refs/heads/agents= or the lease, and
+  the journal then has nothing until 2026-11-29T10:09Z, when a step failed
+  with =Could not resolve host: github.com=. So the gate host cannot reach
+  GitHub reliably (DNS or its network), which leaves the queue neither
+  landing nor bouncing while its status reports it running. The registered
+  push of =fsa13-memory= (2026-11-29T08:20Z) waits in it; meanwhile other
+  sessions land on =agents= by pushing it directly.
+
 * Expected
 
   - The heartbeat advances while the service runs, so =STALE= means the queue

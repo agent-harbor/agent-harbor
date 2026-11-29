@@ -63,6 +63,13 @@ IDENTIFIERS = (
     "M12",
 )
 
+# The project's glossary terms the brief uses: the Bulgarian STT prompt leads with
+# them (call_server.Brief.terms). Matched against specs/Glossary.md, this brief
+# gives only "Finished", "Call Brief" and "Server", which here are ordinary words
+# or the brief's own name, not terms a caller would say; so none, and the call
+# keeps the glossary prompt.
+TERMS = ()
+
 TITLE = "The voice talker's redeploy, infra#2492, has queued on CI for a day and a half"
 
 SITUATION = (

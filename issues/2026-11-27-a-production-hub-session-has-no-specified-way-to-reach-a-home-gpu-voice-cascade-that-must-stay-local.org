@@ -1,0 +1,42 @@
+#+TITLE: A production-hub session has no specified way to reach a home GPU voice cascade that must stay local
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =origin/agents= at =37d587c00b= (specs only)
+  :area: =specs/Phone-PWA.md= (The Terminal App), =specs/Voice-Apps.md= (Voice Endpoints), the hosted hub (front door, access point)
+  :END:
+
+* Observed
+
+  The operator decided on 2026-11-27 (mobile-pwa question 2, relayed by voice-mgr) that the
+  phone terminal app takes a configurable hub URL, and that the pilot pairs with whichever hub
+  runs then. He expects to move to the production hub at =agent-harbor.com= soon.
+
+  The voice apps the terminals serve run their speech pipeline (STT, the talker, TTS) on the
+  operator's home GPU hosts. Some, such as the пансион family game, must stay local-only: the
+  child's audio does not leave the home.
+
+  No spec says how a session owned by the production hub reaches a voice cascade on the
+  user's own GPU hosts, or how a voice app marks itself local-only so that its audio is never
+  sent to, or relayed through, the hosted hub. Phone-PWA.md and Voice-Apps.md assume the
+  terminal, the hub and the cascade are on one network.
+
+* Expected
+
+  A spec that says, for a user on the hosted hub with self-hosted executors or inference
+  nodes: where a voice endpoint's audio goes, whether the hosted hub sees it, and how a
+  local-only voice app is kept on the home network (for example, the endpoint talks to a local
+  relay or executor directly, and the hosted hub sees only the session's events).
+
+* Evidence
+
+  - =mobile-pwa-answers-2026-11-27-q2.md= item 2 (the operator's decision: configurable hub,
+    decide later, record this gap for the hosted-hub owner).
+  - =specs/Voice-Apps.md= § Voice Endpoints (pairing with "the user's hub").
+
+* Related
+
+  - The hosted hub's owner is not named yet (mobile-pwa question 3, decision 4).
+  - =milestones/2026-11-27-Agent-Harbor-Phone.milestones.org=, PHN-T milestones.

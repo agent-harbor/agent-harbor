@@ -1370,6 +1370,22 @@ is a new session linked by `continues_from`. A native session imported into
 the server is an ordinary recorded session with an AHR, so it resumes through
 this capability like any recorded one.
 
+☐ `ah session new --seed-from`
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session);
+approved 2026-11-29 by the operator, relayed by fm-mgr, FM2 Spec Changes record
+11; not built yet) is a second consumer: it imports the parent's AHR up to its
+latest completed turn into the agent `--agent` names, same agent or not, through
+this capability. Unlike the resume above, it runs the preflight first, so a
+`native` target (Claude Code, Codex, Grok Build) is admitted from any agent. A
+seed into Gemini CLI, Qwen Code, goose or opencode from a session of the same
+agent is exempt from the refusal of a lossless `structured_context` import while
+the target's context limit is undeclared; a seed into them from another agent is
+still refused, and so is a lossy `structured_context` result (this text's reading
+of the ruling's "context-limit refusal", pending fm-mgr's confirmation). The
+seeded session is linked by `forkedFrom`, not
+`continues_from`, and, like the resume, is not yet a step of the durable
+operation (§7.6).
+
 ### 7.4 AHR continuation checkpoint
 
 The handoff source is an immutable, content-addressed

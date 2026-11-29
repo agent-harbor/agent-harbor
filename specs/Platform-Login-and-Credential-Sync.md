@@ -572,6 +572,19 @@ timestamp)` with their Ed25519 key** and re-wrap the new DEK to the Team Key.
   reject writes from non-authorized identities, but the authoritative guarantees are the
   refresher signature and the admin-signed membership chain, neither of which it can
   forge.
+- **Non-human members and sole holding.** ☐ (Planned, vault plan M19; approved
+  2026-11-29 by operator (relayed by fm-mgr).) The chain can also enroll a member that
+  is not a person: a service identity such as the connector broker service of
+  [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker)
+  (rules 4 and 6 there). An admin enrolls it by a signed link that records its kind
+  (`broker_service`) and the deployment it serves, after approving its key by
+  fingerprint as for a device; every place that lists the team's members lists it with
+  that kind. A signed link can also name a member the **sole holder** and authorized
+  refresher of one `secret-id`; the secret's DEK is then wrapped to that member alone.
+  Every client refuses to load, refresh, share or re-wrap a secret whose sole holder is
+  another member, and accepts its new versions only with that holder's signature,
+  verified through the chain. Removing the member, or a new signed link withdrawing the
+  sole-holder role, are ordinary chain links with their epoch.
 
 `ah credentials share <account> --team <team> --refresher <member>` sets the
 authorized refresher; omitting `--refresher` defaults it to the sharer.

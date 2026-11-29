@@ -124,3 +124,73 @@ async def test_vuc_d1_smoke_keeps_the_microphone_open_so_a_held_turn_ends(tmp_pa
             report = await smoke.run_call(url, talker="minicpm", fixtures=list(zip(questions, wavs)),
                                           turn_timeout=20, end_timeout=20)
     assert report["ended"] == "user_requested", report
+
+
+async def test_a_reply_that_comes_before_its_transcript_is_still_the_turns_reply(tmp_path):
+    """The talker can answer from the audio before the STT's transcript of the
+    question reaches the page (the prepared-opening measurement, 2026-11-29, before
+    round 2: the reply and the listening state came first). The smoke client counts
+    that reply for the turn instead of waiting for another.
+
+    A scripted page server, not the call server: the order depends on STT timing,
+    which the real server can't be made to reverse on demand. It speaks the page
+    protocol smoke.py reads: hello, ring, the opening, then per question
+    reply -> listening -> the user's transcript."""
+    from aiohttp import web
+
+    questions = ["Has any check failed?", "Okay, goodbye."]
+    wavs = [tone_wav(tmp_path / f"q{i}.wav") for i in range(len(questions))]
+
+    async def page(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "hello"})
+        asked, loud, quiet = 0, False, 0
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                m = msg.json()
+                if m["type"] == "stage":
+                    await ws.send_json({"type": "ring", "call_id": "c1", "kind": "urgent", "title": "t"})
+                elif m["type"] == "answer":
+                    await ws.send_json({"type": "timing", "turn": 0, "what": "opening", "secs": 0.1})
+                    await ws.send_json({"type": "transcript", "role": "assistant", "turn": 0, "kind": "opening",
+                                        "text": "Hi."})
+                    await ws.send_json({"type": "state", "state": "listening"})
+                continue
+            if msg.type != web.WSMsgType.BINARY:
+                break
+            if any(msg.data):
+                loud, quiet = True, 0
+                continue
+            quiet += 1
+            if not (loud and quiet == 10):
+                continue
+            loud = False
+            q = questions[asked]
+            asked += 1
+            if asked == len(questions):
+                await ws.send_json({"type": "transcript", "role": "user", "turn": asked, "text": q})
+                await ws.send_json({"type": "ended", "reason": "user_requested"})
+                break
+            await ws.send_json({"type": "transcript", "role": "assistant", "turn": asked, "kind": "reply",
+                                "text": "No, none failed."})
+            await ws.send_json({"type": "state", "state": "listening"})
+            await ws.send_json({"type": "transcript", "role": "user", "turn": asked, "text": q})
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/call-demo/ws", page)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        report = await smoke.run_call(f"ws://127.0.0.1:{port}/call-demo/ws", talker="cascade",
+                                      fixtures=list(zip(questions, wavs)), turn_timeout=3, end_timeout=3,
+                                      answer_after=0)
+    finally:
+        await runner.cleanup()
+    assert report["turns"][0]["reply"] == "No, none failed.", report
+    assert report["errors"] == [], report
+    assert report["problems"] == [], report

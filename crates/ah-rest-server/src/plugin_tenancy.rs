@@ -84,7 +84,7 @@ pub fn register_plugin_db(db: &Arc<Database>) {
 }
 
 /// Upgrade the registered database handle, if a server registered one.
-fn current_plugin_db() -> Option<Arc<Database>> {
+pub(crate) fn current_plugin_db() -> Option<Arc<Database>> {
     PLUGIN_DB.read().ok()?.as_ref()?.upgrade()
 }
 
@@ -208,7 +208,7 @@ pub fn reset() -> std::io::Result<()> {
 /// re-plans its per-tenant executions. Awaits until a fresh host is observed up, so
 /// on return the new enablement is LIVE. No-op when no host is registered.
 pub async fn reload_host() {
-    if let Some(sup) = crate::plugin_install::current_supervisor() {
+    if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         sup.reload().await;
     }
 }
@@ -472,7 +472,7 @@ pub async fn reload_plugin_options(
         changes
     })?
     .unwrap_or_default();
-    if let Some(sup) = crate::plugin_install::current_supervisor() {
+    if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         for change in &changes {
             info!(
                 tenant = %change.tenant,

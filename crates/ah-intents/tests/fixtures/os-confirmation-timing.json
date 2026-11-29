@@ -1,0 +1,56 @@
+{
+  "schema": "ah.intents.confirm-timing.v1",
+  "arming_delay_ms": 500,
+  "answer_timeout_ms": 60000,
+  "cases": [
+    {
+      "name": "a confirm within the arming delay is refused",
+      "answer": "confirm",
+      "shown_ms": 0,
+      "answered_ms": 499,
+      "expect": "refused-early"
+    },
+    {
+      "name": "a confirm at the arming delay runs",
+      "answer": "confirm",
+      "shown_ms": 0,
+      "answered_ms": 500,
+      "expect": "confirmed"
+    },
+    {
+      "name": "a confirm at the timeout is a timeout",
+      "answer": "confirm",
+      "shown_ms": 0,
+      "answered_ms": 60000,
+      "expect": "timed-out"
+    },
+    {
+      "name": "a confirm after the timeout is a timeout",
+      "answer": "confirm",
+      "shown_ms": 0,
+      "answered_ms": 61000,
+      "expect": "timed-out"
+    },
+    {
+      "name": "a cancel is a cancel",
+      "answer": "cancel",
+      "shown_ms": 0,
+      "answered_ms": 2000,
+      "expect": "cancelled"
+    },
+    {
+      "name": "a cancel at the timeout is a timeout",
+      "answer": "cancel",
+      "shown_ms": 0,
+      "answered_ms": 60000,
+      "expect": "timed-out"
+    },
+    {
+      "name": "the arming delay counts from when the dialog is shown",
+      "answer": "confirm",
+      "shown_ms": 10000,
+      "answered_ms": 10499,
+      "expect": "refused-early"
+    }
+  ]
+}
