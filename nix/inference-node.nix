@@ -493,5 +493,6 @@ in
     voice-closure-check
     vllm-env
     ah-vllm
+    sglang-env
     ;
 }
