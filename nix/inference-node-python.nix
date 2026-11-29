@@ -477,9 +477,42 @@ let
       };
   };
 
+  # The model path the talker is given, made safe for transformers' remote
+  # code: MiniCPM-o loads its configuration and model classes with
+  # trust_remote_code, and for a local directory transformers names the
+  # dynamic module after the directory's basename, unchanged
+  # (transformers/dynamic_module_utils.py, get_cached_module_file:
+  # `submodule = os.path.basename(pretrained_model_name_or_path)`). The node's
+  # models directory names a model by its catalog id, such as
+  # `minicpm-o-4.5`, and the dot makes the module
+  # `transformers_modules.minicpm-o-4.5`, whose relative imports then fail
+  # ("No module named 'transformers_modules.minicpm-o-4'"; IN3 window B,
+  # 2026-11-29). A directory whose basename has a dot is linked under a
+  # dot-free name in $TMPDIR, and that link is printed; any other path is
+  # printed unchanged. Plain shell with absolute tool paths: the image has no
+  # shell utilities on PATH.
+  ah-voice-talker-model-path = pkgs.writeScript "ah-voice-talker-model-path" ''
+    #!${pkgs.runtimeShell}
+    set -eu
+    path=$1
+    base=''${path%/}
+    base=''${base##*/}
+    case $base in
+      *.*) ;;
+      *) printf '%s\n' "$path"; exit 0 ;;
+    esac
+    links=''${TMPDIR:-/tmp}/ah-voice-talker-models
+    ${pkgs.coreutils}/bin/mkdir -p "$links"
+    link=$links/$(printf '%s' "$base" | ${pkgs.coreutils}/bin/tr . _)
+    ${pkgs.coreutils}/bin/ln -sfn "$path" "$link"
+    printf '%s\n' "$link"
+  '';
+
   # The talker's server and its MiniCPM-o backend, unchanged from
   # PoC/voice-mode/talker (the files its GPU Dockerfile copies), run as that
   # image runs them; ffmpeg is on PATH as the image's apt package puts it.
+  # The launcher rewrites only the --model path (see
+  # ah-voice-talker-model-path); the talker's own sources stay as they are.
   ah-voice-talker = pkgs.runCommand "ah-voice-talker" { } ''
     mkdir -p $out/share/voice-talker $out/bin
     cp ${../PoC/voice-mode/talker/server.py} $out/share/voice-talker/server.py
@@ -490,6 +523,22 @@ let
     set -eu
     export PATH=${lib.makeBinPath [ pkgs.ffmpeg_6-headless ]}:\$PATH
     export PYTHONUNBUFFERED=1 HF_HUB_DISABLE_TELEMETRY=1
+    # rebuild the arguments with a remote-code-safe --model path
+    n=\$#
+    while [ \$n -gt 0 ]; do
+      a=\$1; shift; n=\$((n - 1))
+      case \$a in
+        --model)
+          if [ \$n -gt 0 ]; then
+            m=\$(${ah-voice-talker-model-path} "\$1"); shift; n=\$((n - 1))
+            set -- "\$@" --model "\$m"
+          else
+            set -- "\$@" --model
+          fi ;;
+        --model=*) set -- "\$@" "--model=\$(${ah-voice-talker-model-path} "\''${a#--model=}")" ;;
+        *) set -- "\$@" "\$a" ;;
+      esac
+    done
     exec ${talker-env}/bin/python $out/share/voice-talker/server.py "\$@"
     EOF
     chmod +x $out/bin/ah-voice-talker
@@ -765,6 +814,31 @@ let
         import torch, torchaudio, transformers, soundfile, librosa, minicpmo
         import minicpm
         ')
+
+        # A remote-code model in a directory named like a catalog id with a
+        # dot (minicpm-o-4.5) loads through the talker's model path, and fails
+        # without it: the IN3 window B failure, with transformers' own loader.
+        rc=$TMPDIR/remote-code/m-4.5
+        mkdir -p $rc
+        echo '{"model_type": "rctest", "auto_map": {"AutoConfig": "configuration_rc.RcConfig"}}' > $rc/config.json
+        printf '%s\n' 'from transformers import PretrainedConfig' 'from .helper_rc import VALUE' \
+          'class RcConfig(PretrainedConfig):' '    model_type = "rctest"' > $rc/configuration_rc.py
+        echo 'VALUE = 1' > $rc/helper_rc.py
+        load_rc() {
+          env -i HOME=$TMPDIR TMPDIR=$TMPDIR HF_HUB_OFFLINE=1 HF_MODULES_CACHE=$TMPDIR/hf-modules-$2 \
+            ${talker-env}/bin/python -c '
+        import sys
+        from transformers import AutoConfig
+        AutoConfig.from_pretrained(sys.argv[1], trust_remote_code=True)
+        ' "$1"
+        }
+        if load_rc $rc direct 2>/dev/null; then
+          echo "the remote-code fixture loads from a dotted directory: it no longer reproduces the failure" >&2; exit 1
+        fi
+        safe=$(env -i TMPDIR=$TMPDIR ${ah-voice-talker-model-path} $rc)
+        [ "''${safe##*/}" = m-4_5 ] || { echo "unexpected talker model path: $safe" >&2; exit 1; }
+        load_rc "$safe" safe
+        [ "$(env -i TMPDIR=$TMPDIR ${ah-voice-talker-model-path} /m/plain-model)" = /m/plain-model ]
         echo ok > $out
       '';
 
