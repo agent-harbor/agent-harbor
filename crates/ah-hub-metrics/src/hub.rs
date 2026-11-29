@@ -95,6 +95,12 @@ pub struct HubMetrics {
     pub topic_history_only_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
+    // The roster of active sessions (HHP-M3).
+    pub roster_seed_fallbacks_total: Family<Counter>,
+    // The startup facts' watcher (HHP-M3, `wait_facts_watch`).
+    pub wait_facts_dropped_total: Family<Counter>,
+    pub wait_facts_watched: Family<Gauge>,
+    pub wait_facts_watch_tick_seconds: Family<Histogram>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -286,6 +292,33 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            roster_seed_fallbacks_total: Family::new(
+                "ah_hub_roster_seed_fallbacks_total",
+                "Reads that waited for the roster's startup seed and fell back to the store, by \
+                 reason (timeout: the seed outlasted the wait; failed: the seed ended unseeded).",
+                &["reason"],
+                Counter::default,
+            ),
+            wait_facts_dropped_total: Family::new(
+                "ah_hub_wait_facts_dropped_total",
+                "Startup wait facts dropped by their watcher, by reason (external_write: another \
+                 connection wrote the row; watcher_failed: the watcher stopped, every fact ended).",
+                &["reason"],
+                Counter::default,
+            ),
+            wait_facts_watched: Family::new(
+                "ah_hub_wait_facts_watched",
+                "Databases whose startup wait facts a watcher keeps (no time bound); 0: the facts \
+                 end at their window.",
+                &[],
+                Gauge::default,
+            ),
+            wait_facts_watch_tick_seconds: Family::new(
+                "ah_hub_wait_facts_watch_tick_seconds",
+                "Time of a startup-facts watcher tick that read the rows (data_version moved).",
+                &[],
+                || Histogram::new(WALK_BOUNDS),
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -385,6 +418,10 @@ impl HubMetrics {
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
             &self.topic_lagged_subscriptions_total,
+            &self.roster_seed_fallbacks_total,
+            &self.wait_facts_dropped_total,
+            &self.wait_facts_watched,
+            &self.wait_facts_watch_tick_seconds,
             &BuildInfo,
         ]
     }
@@ -436,6 +473,15 @@ impl HubMetrics {
         ] {
             family.with(&[]);
         }
+        // HHP-M3: the roster's seed fallbacks, one series per reason.
+        for reason in ["timeout", "failed"] {
+            self.roster_seed_fallbacks_total.with(&[reason]);
+        }
+        // HHP-M3: the startup facts' watcher.
+        for reason in ["external_write", "watcher_failed"] {
+            self.wait_facts_dropped_total.with(&[reason]);
+        }
+        self.wait_facts_watched.with(&[]);
     }
 }
 
@@ -528,6 +574,24 @@ mod tests {
                 "{name} at 0 in:\n{text}"
             );
         }
+        for reason in ["timeout", "failed"] {
+            let series = format!("ah_hub_roster_seed_fallbacks_total{{reason=\"{reason}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "{series} in:\n{text}"
+            );
+        }
+        for reason in ["external_write", "watcher_failed"] {
+            let series = format!("ah_hub_wait_facts_dropped_total{{reason=\"{reason}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "{series} in:\n{text}"
+            );
+        }
+        assert!(
+            text.lines().any(|line| line == "ah_hub_wait_facts_watched 0"),
+            "the watched gauge at 0 in:\n{text}"
+        );
     }
 
     /// The `job` label values are a contract with the dashboards: renaming

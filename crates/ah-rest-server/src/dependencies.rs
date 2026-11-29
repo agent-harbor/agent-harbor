@@ -6346,6 +6346,10 @@ impl DefaultServerDependencies {
         // the running list from then on.
         {
             let seed_state = state.clone();
+            // Scheduled before the task is spawned, so a request that arrives
+            // before the task runs waits for it (bounded) instead of finding
+            // the roster unseeded (`roster::await_seed`).
+            crate::roster::seed_scheduled(&seed_state);
             tokio::spawn(async move { crate::roster::seed(&seed_state).await });
         }
         // A server that runs (not a read-only replay, which starts no task and

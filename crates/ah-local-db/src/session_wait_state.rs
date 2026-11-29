@@ -138,6 +138,73 @@ pub struct SessionWaitStateRecord {
     pub updated_at: String,
 }
 
+impl SessionWaitStateRecord {
+    /// Whether `self` and `other` say the same of the session, every column
+    /// but `fold` (the fold's own state, which readers of the projection
+    /// never use and which can be large), `version` and `updated_at` (both
+    /// set in SQL by [`SessionWaitStateStore::upsert_in_tx`], so a record a
+    /// writer holds is behind on them). What the startup facts' watcher
+    /// compares (HHP-M3). Written as a destructuring, so a new column must
+    /// be placed here or among the excluded ones.
+    pub fn same_projection(&self, other: &Self) -> bool {
+        let Self {
+            session_id,
+            org_id,
+            team_id,
+            state,
+            state_source,
+            state_since,
+            needs_input,
+            kind,
+            entered_at,
+            question,
+            request_id,
+            wait_source,
+            budget,
+            counts,
+            unobservable,
+            sources,
+            status,
+            fold_version,
+            origin,
+            store_seq,
+            recording_seq,
+            route,
+            alive,
+            runner_lease_until,
+            manager_due_at,
+            fold: _,
+            version: _,
+            updated_at: _,
+        } = self;
+        *session_id == other.session_id
+            && *org_id == other.org_id
+            && *team_id == other.team_id
+            && *state == other.state
+            && *state_source == other.state_source
+            && *state_since == other.state_since
+            && *needs_input == other.needs_input
+            && *kind == other.kind
+            && *entered_at == other.entered_at
+            && *question == other.question
+            && *request_id == other.request_id
+            && *wait_source == other.wait_source
+            && *budget == other.budget
+            && *counts == other.counts
+            && *unobservable == other.unobservable
+            && *sources == other.sources
+            && *status == other.status
+            && *fold_version == other.fold_version
+            && *origin == other.origin
+            && *store_seq == other.store_seq
+            && *recording_seq == other.recording_seq
+            && *route == other.route
+            && *alive == other.alive
+            && *runner_lease_until == other.runner_lease_until
+            && *manager_due_at == other.manager_due_at
+    }
+}
+
 /// The columns, in the order [`SessionWaitStateStore::upsert_in_tx`] binds
 /// them (`updated_at` last).
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
@@ -469,6 +536,46 @@ impl SessionWaitStateStore {
                 pool,
                 &format!(
                     "SELECT {COLUMNS} FROM session_wait_state WHERE session_id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                records.push(Self::map(&row)?);
+            }
+        }
+        Ok(records)
+    }
+
+    /// [`Self::get_many`] without the `fold` column (read as empty): what a
+    /// reader that compares the rows' projections reads, with no fold text
+    /// (which can be large). One statement per [`IN_CHUNK`] ids (HHP-M3:
+    /// the startup facts' watcher, `ah-rest-server`'s `wait_facts_watch`).
+    pub async fn get_many_projected(
+        pool: &AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionWaitStateRecord>> {
+        let columns = COLUMNS
+            .split(", ")
+            .map(|column| {
+                if column == "fold" {
+                    "'' AS fold"
+                } else {
+                    column
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut records = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT {columns} FROM session_wait_state WHERE session_id IN ({placeholders})"
                 ),
             )
             .await?;

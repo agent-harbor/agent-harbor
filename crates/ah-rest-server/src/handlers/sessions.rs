@@ -274,7 +274,11 @@ pub(crate) async fn caller_may_address_session(
     let tenant_ctx = team_ctx.tenant();
     // HHP-M6: the roster holds the session's row in the caller's
     // organization with its owning team: the scope with no read. A row it
-    // does not hold, or an owner it does not know, asks the store.
+    // does not hold, or an owner it does not know, asks the store. It waits
+    // for the startup seed, bounded (`roster::await_seed`).
+    if let Some(topics) = state.session_store.active_sessions() {
+        crate::roster::await_seed(&topics).await;
+    }
     let held = state.session_store.active_sessions().and_then(|topics| {
         crate::roster::session_for(&topics, session_id, tenant_ctx.org_id().as_str(), None)?;
         crate::roster::team_of(&topics, session_id)
