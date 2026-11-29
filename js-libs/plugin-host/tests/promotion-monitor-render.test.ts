@@ -476,12 +476,23 @@ describe('promotion-monitor web rendering', () => {
       /class="ahpm-(pill|banner) ahpm-tone-\w+"[^>]*><span class="ahpm-dot" aria-hidden="true"><\/span>[^<]/,
     );
 
-    // The token values, read from the WebUI's app.css (dark :root, light :root.light).
+    // The token values, read from the WebUI's app.css (dark :root, light
+    // :root.light): the theme rule of each, the first rule whose selector list
+    // starts with that selector and that defines the surface tokens. A rule may
+    // list further selectors after it (`:root,\n:where([data-theme]) {`, since
+    // the WebUI's themes share the base blocks), and app.css has other rules
+    // on the same selector (the motion tokens' `:root {`), so neither the first
+    // match nor a bare `:root {` is the theme.
     const css = readFileSync(
       fileURLToPath(new URL('../../../webui/app/src/app.css', import.meta.url)),
       'utf8',
     );
-    const block = (sel: string) => css.match(new RegExp(`\\n${sel} \\{([^}]*)\\}`))![1]!;
+    const block = (sel: string) => {
+      const rules = [...css.matchAll(new RegExp(`\\n${sel}(?:,[^{]*)? \\{([^}]*)\\}`, 'g'))];
+      const theme = rules.map(m => m[1]!).find(b => b.includes('--surface-card:'));
+      expect(theme, `the ${sel} theme rule in app.css`).toBeDefined();
+      return theme!;
+    };
     const token = (b: string, name: string) => {
       const v = b.match(new RegExp(`--${name}: (#[0-9a-f]{6});`));
       expect(v, name).not.toBeNull();
@@ -565,9 +576,13 @@ describe('promotion-monitor web rendering', () => {
         }
       }
     }
-    // The pure light warning, for the record, fails: that is why the mix exists.
+    // The pure light warning, for the record, fails the 4.5:1 text contrast
+    // (3.2:1 on the card since the WebUI's 2026-11 light theme; under 3:1
+    // before): that is why the mix exists.
     const light = block(':root\\.light');
-    expect(contrast(token(light, 'status-warning'), token(light, 'surface-card'))).toBeLessThan(3);
+    expect(contrast(token(light, 'status-warning'), token(light, 'surface-card'))).toBeLessThan(
+      4.5,
+    );
   });
 
   it('loading, forge error, hub unreachable and empty states', () => {

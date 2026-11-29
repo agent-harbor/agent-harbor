@@ -204,6 +204,12 @@ struct PreparedLaunch {
     /// workload must not change (see [`ProcessManager::protect_agent_harbor_config`]).
     /// Empty for a launch without the full sandbox mount tree.
     protected_config: ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
+    /// The directories hidden whole (see [`ProcessManager::hide_state_roots_whole`]),
+    /// resolved in the parent from the environment the setup helper inherits
+    /// (`ah_domain_types::agent_harbor_state::linux_state_roots_to_hide`),
+    /// so that the launcher can create the missing ones before it forks.
+    /// Empty for a launch without the full sandbox mount tree.
+    state_roots: Vec<std::path::PathBuf>,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -1700,6 +1706,16 @@ impl ProcessManager {
                 )));
             }
             prepared.protected_config = fs_policy::host_protected_config(daemon_dir);
+            // The same environment the setup helper inherits, and the
+            // directory of the launch's daemon, which it may no longer name.
+            prepared.state_roots = ah_domain_types::agent_harbor_state::linux_state_roots_to_hide(
+                &|key| std::env::var_os(key),
+                prepared
+                    .protected_config
+                    .daemon_step_up_factors
+                    .as_deref()
+                    .and_then(std::path::Path::parent),
+            );
         }
 
         Ok(prepared)
@@ -1754,6 +1770,16 @@ impl ProcessManager {
         }
 
         let prepared = self.prepare_launch()?;
+        // This crate's unit tests only: a test launch must not create the
+        // paths below in the real user's home (see the guard's doc).
+        #[cfg(test)]
+        crate::tests::assert_launch_stays_in_a_scratch_home(
+            prepared
+                .protected_config
+                .all()
+                .chain(&prepared.state_roots)
+                .map(std::path::PathBuf::as_path),
+        );
         // Create the protected paths that do not exist yet, as the caller,
         // before forking: the sandbox can only protect an existing path, and
         // a missing configuration directory or factor file is precisely what
@@ -1763,6 +1789,33 @@ impl ProcessManager {
                 "cannot protect Agent Harbor's configuration from the sandbox: {e}"
             ))
         })?;
+        // Likewise the state roots the sandbox hides whole: a mount can only
+        // cover an existing path, and a root a daemon creates during the
+        // session (its first `server.pid`, its sockets when `XDG_RUNTIME_DIR`
+        // is unset) would otherwise be visible with everything in it. An
+        // empty owner-only directory is what the daemon creates there first
+        // (`ah_server::paths::ensure_parent_dir`). A root another user owns
+        // the place of (`sudo` with the user's HOME), or that cannot be
+        // created where it is (a read-only or missing HOME), is skipped with
+        // a warning: no daemon of this user can create it either. Any other
+        // failure fails closed.
+        let skipped_roots = ah_domain_types::agent_harbor_state::ensure_state_roots_exist(
+            &prepared.state_roots,
+            nix::unistd::geteuid().as_raw(),
+        )
+        .map_err(|e| {
+            Error::Execution(format!(
+                "cannot create the Agent Harbor state roots the sandbox hides: {e}"
+            ))
+        })?;
+        for skipped in &skipped_roots {
+            warn!(
+                root = %skipped.root.display(),
+                reason = %skipped.reason,
+                "Agent Harbor state root not created, so not hidden whole: a daemon that \
+                 creates it during the session is visible in it"
+            );
+        }
         // Likewise the connector proposal directory of the daemon this launch
         // belongs to: it must exist for `hide_agent_harbor_state` to cover
         // it, or a workload that can write the daemon's directory could
@@ -2633,7 +2686,13 @@ impl ProcessManager {
         // stores (SDS9) and the person's browser profiles, whose cookie
         // stores hold the signed-in WebUI's session cookie
         // (`ah_domain_types::browser_stores`).
-        self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
+        let carried_endpoints = self.hide_agent_harbor_state(
+            child_env,
+            &prepared.protected_config,
+            &prepared.state_roots,
+            &plan,
+            &mounted_overlays,
+        )?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
@@ -2895,7 +2954,7 @@ impl ProcessManager {
         // must be the last mount step: anything mounted after sealing would
         // be writable.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
-        self.apply_sealing(&plan, &mounted_overlays)?;
+        self.apply_sealing(&plan, &mounted_overlays, &carried_endpoints)?;
         // The one exception: Agent Harbor's configuration is sealed after
         // everything else, so that no writable area re-opened above (a
         // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
@@ -3051,24 +3110,57 @@ impl ProcessManager {
     ///
     /// The set is resolved from the environment captured before forking (the
     /// sandbox launcher's `HOME`, XDG directories and `AH_*` overrides), plus
-    /// the per-worktree state directories that exist. Directories are covered
-    /// by an empty tmpfs and files by `/dev/null`, carrying this sandbox's own
-    /// mounts across: the session's read-write
-    /// `recordings/<session>/artifacts` directory stays reachable while every
-    /// other recording is hidden. Unlike the `~/.ssh`-style list above, a
-    /// failure here aborts the launch: running a session that can read the
-    /// history key is not an acceptable degradation.
+    /// the per-worktree state directories that exist. The state roots
+    /// themselves (`state_roots`: `$XDG_STATE_HOME/agent-harbor`,
+    /// `$XDG_DATA_HOME/agent-harbor`, `$AH_HOME`, the daemon's socket
+    /// fallback directory and the launch's daemon directory when it lies in
+    /// one of them; the launcher created the missing ones it could) are
+    /// first hidden whole ([`Self::hide_state_roots_whole`]), so that an
+    /// entry the daemon creates in one later (an endpoint bound by a daemon
+    /// that starts or restarts during the session) is covered too. Returns
+    /// the endpoint files carried across a hidden root, which
+    /// [`Self::apply_sealing`] seals last. Then every other entry of the set
+    /// that exists is covered on its own: directories by an empty tmpfs and
+    /// files by `/dev/null`, carrying this sandbox's own mounts across, so
+    /// the session's read-write `recordings/<session>/artifacts` directory
+    /// stays reachable while every other recording is hidden. Unlike the
+    /// `~/.ssh`-style list above, a failure here aborts the launch: running a
+    /// session that can read the history key is not an acceptable
+    /// degradation.
     fn hide_agent_harbor_state(
         &self,
         child_env: &ChildEnv,
         protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
+        state_roots: &[std::path::PathBuf],
+        plan: &sandbox_fs::policy::WritePlan,
         mounted_overlays: &[std::path::PathBuf],
-    ) -> Result<()> {
+    ) -> Result<Vec<std::path::PathBuf>> {
         use ah_domain_types::agent_harbor_state::{
             StatePlatform, agent_harbor_sensitive_paths_on_host, daemon_endpoints_of_state_root,
             entries_of_state_root,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
+        // The user's HOME, from which the roots were resolved, and the HOME
+        // the workload runs with: the launch's own value when it sets one
+        // (an agent's managed home under `$AH_HOME/agents/`), else the
+        // inherited one.
+        let user_home = child_env.get("HOME").map(std::path::Path::new);
+        let workload_home = self
+            .config
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "HOME")
+            .map(|(_, home)| std::path::Path::new(home.as_str()))
+            .or(user_home);
+        let (hidden_roots, carried_endpoints) = self.hide_state_roots_whole(
+            state_roots,
+            user_home,
+            workload_home,
+            plan,
+            protected,
+            mounted_overlays,
+        )?;
         let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
         // The state of the daemon this launch belongs to, as the launcher
         // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
@@ -3111,15 +3203,16 @@ impl ProcessManager {
         let mut hidden = 0usize;
         for path in &paths {
             if !path.exists() {
-                // Nothing to cover yet. A mount can only cover an existing
-                // path; the roots themselves are never hidden (they hold what
-                // the workload uses: the task-manager socket's
-                // `run/task-manager/` leaf, the agents' managed homes; see
-                // `ah_domain_types::agent_harbor_state`). An entry created
-                // later, while this sandbox runs, is NOT hidden from it: that
-                // includes a daemon endpoint bound by a daemon that starts or
-                // restarts during the session (issue
-                // `2026-11-25-a-daemon-endpoint-created-after-a-linux-sandbox-starts-is-visible-to-it`). In
+                // Nothing to cover: either the entry lies in a state root
+                // hidden whole above (and no longer exists in this view), or
+                // it does not exist yet. A mount can only cover an existing
+                // path, so an entry created later, while this sandbox runs,
+                // is NOT hidden from it unless its root was hidden whole: a
+                // root that `whole_root_hiding_blocker` refused, a root that
+                // could not be created, a daemon directory outside every
+                // root, and the paths outside every state root (the
+                // credential and configuration key stores, the explicit
+                // `AH_*` paths) keep that limit. In
                 // general the sandbox does not create a missing entry itself,
                 // because an empty placeholder would change how its owner
                 // creates it (a key file, a database). The exceptions are the
@@ -3144,10 +3237,11 @@ impl ProcessManager {
         }
         debug!(
             hidden,
+            hidden_roots = hidden_roots.len(),
             candidates = paths.len(),
             "Agent Harbor state hidden"
         );
-        Ok(())
+        Ok(carried_endpoints)
     }
 
     /// Hide prohibited device paths by mounting empty tmpfs filesystems over them.

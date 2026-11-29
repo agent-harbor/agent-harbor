@@ -923,6 +923,9 @@ pub(crate) async fn store_minted_account(
         .retain(|a| !(a.name == account.name && a.agent == account.agent));
     registry.accounts.push(account.clone());
     save_registry(config, &registry).await.context("save the credential registry")?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the minted account.
+    vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
     Ok((account, key_path))
 }
 

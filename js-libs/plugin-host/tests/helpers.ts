@@ -5,6 +5,8 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CORE_GITHUB_ID, type CoreServiceSource } from '../src/core-services.js';
+import type { ProviderRef } from '../src/services.js';
 
 /** Absolute path to the reference plugins directory (hello-panel, promotion-monitor). */
 export function referencePluginsDir(): string {
@@ -53,4 +55,45 @@ export function allGoldenNames(): string[] {
     .filter(f => f.endsWith('.json'))
     .map(f => f.replace(/\.json$/, ''))
     .sort();
+}
+
+/**
+ * The broker half of a plugin context (`listProviders` / `invokeService`), as
+ * the host offers it to a consumer of `forge.provider@1.1`, over a core
+ * service source (e.g. the recorded `core:github`). A failed call rejects with
+ * an `Error` carrying its `code`, as the worker API does. `calls` records each
+ * call's method and arguments.
+ */
+export function brokeredForge(source: CoreServiceSource): {
+  listProviders: (iface: string, repo?: unknown) => Promise<ProviderRef[]>;
+  invokeService: (iface: string, provider: string, method: string, args: unknown) => Promise<any>;
+  calls: { provider: string; method: string; args: unknown }[];
+} {
+  const calls: { provider: string; method: string; args: unknown }[] = [];
+  return {
+    calls,
+    listProviders: async iface =>
+      iface === 'forge.provider'
+        ? [
+            {
+              plugin: CORE_GITHUB_ID,
+              interface: { name: 'forge.provider', version: { major: 1, minor: 1 } },
+              implName: CORE_GITHUB_ID,
+            },
+          ]
+        : [],
+    invokeService: async (iface, provider, method, args) => {
+      calls.push({ provider, method, args });
+      const answer = await source({
+        pluginId: 'promotion-monitor',
+        tenant: 't1',
+        provider,
+        interface: `${iface}@1.1`,
+        method,
+        args,
+      });
+      if (answer.ok) return answer.value;
+      throw Object.assign(new Error(answer.error), { code: answer.code });
+    },
+  };
 }

@@ -1,0 +1,51 @@
+#+TITLE: Adding a workspace crate makes the commit hook check the whole workspace, which ran over six hours with no progress or time bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =inference-node= @ =afa59732f5= plus a staged change that adds =crates/ah-inference-node= (root =Cargo.toml= gains the member and two =[workspace.dependencies]= entries, =Cargo.lock= gains the crate); high-mem-server, a fresh =repro= workspace with a cold target directory; =git commit= run as =flock ~/.promote-heavy-2.lock systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 -p CPUQuota=800% nice -n 19 env CARGO_BUILD_JOBS=8 nix develop -c git commit=, the cap the main manager set for that host on 2026-11-27
+  :area: =.pre-commit-config.yaml= hook =clippy= (no =stages=, so =default_stages: [pre-commit]=), =scripts/hooks/clippy-scope.py= and =scripts/hooks/clippy-push-gate.py= (root =Cargo.toml= read as a global input)
+  :severity: medium (a commit that adds a crate cannot finish in reasonable time on a shared, loaded host; it holds the host's heavy-build lock while it runs, so every other session's build waits)
+  :END:
+
+* Observed
+
+  The commit's =pre-commit= hook ran
+  =cargo clippy --locked --workspace --exclude agent-client-protocol --tests --all-targets --all-features=
+  (its =cargo check= child as recorded in =/proc/<pid>/cmdline=). It started
+  at about 16:36 and was stopped at 22:44, after more than six hours, with no
+  output and no end in sight:
+
+  - the hook printed nothing after the list of skipped hooks;
+  - at the end, =cargo= (single-threaded, =State: R=) had no compiler child,
+    222,104 involuntary context switches against 51,807 voluntary ones, and
+    gained about 0.1 s of CPU per second of wall time while its read-syscall
+    count rose by about 800 a second with almost no bytes read; the host's
+    load average was 210-240;
+  - its open descriptors were the jobserver pipe (fds 9 and 10), the build
+    directory's =.cargo-lock= and the host lock.
+
+  So the last part was cargo's own single thread, starved of CPU at
+  =nice 19=, reading fingerprints, not a deadlock that =/proc= showed. The
+  session that owned it stopped it (its own PIDs only) to free the lock.
+
+* Expected
+
+  - A commit that adds one crate checks that crate and what can reach it. The
+    root =Cargo.toml= change here adds a =members= entry and two
+    =[workspace.dependencies]= entries that no other crate uses, and the
+    =Cargo.lock= change adds only that crate's package. =cargo metadata= on
+    both sides shows which members' resolved dependency graphs differ, which
+    is a narrower selection than "the whole workspace" for a global input.
+  - Whatever the hook selects, a run that cannot finish says so: it prints
+    progress (what it checks, how many members remain) and is bounded in
+    time, failing with a message that names the remedy (run it on a bigger
+    host, or push with the pre-push gate doing the whole-workspace lint),
+    rather than holding a shared host lock silently for hours.
+
+* Evidence
+
+  The process tree, =/proc/<pid>/status=, =/proc/<pid>/io= and descriptor
+  listing were recorded at 22:42 in
+  =high-mem-server:~/ah/fixes/inference-node-ws-logs/hang-evidence-2026-11-27.txt=.

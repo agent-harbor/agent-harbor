@@ -1,0 +1,22 @@
+# GitHub REST API: List SSH signing keys for a user (GET /users/{username}/ssh_signing_keys); no credential needed.
+# https://docs.github.com/en/rest/users/ssh-signing-keys#list-ssh-signing-keys-for-a-user
+# https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#checking-the-status-of-your-rate-limit
+# Hand-written from the public API documentation cited above, for the VCS
+# activity metrics forge import test (crates/ah-vcs-activity/tests/forge_import.rs).
+# Not recorded from a live API: no request was ever sent to a forge. Only the
+# fields the import reads are given, with the documented types; the forge sends
+# more, which the import ignores. `{reset}` is replaced by the test's reset time.
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 4979
+x-ratelimit-reset: {reset}
+
+[
+  {
+    "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILyDkHKi1hX0nzjbRRC6zfFvYLD4wGUHRxSK5FZNwfCv",
+    "id": 2,
+    "title": "laptop",
+    "created_at": "2020-06-11T21:31:57Z"
+  }
+]

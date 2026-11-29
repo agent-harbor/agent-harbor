@@ -620,8 +620,9 @@ variant with a native launcher), so every obligation applies:
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into
    `ALL`, `label`, `from_name`, `fixture_key` (`minimax-code`) and
    `software_key` → `AgentSoftware::MinimaxCode`.
-2. **Capability descriptor** (version scope `0.7.x`, refined per pinned
-   version): genuine question tool **`ask_user`** _(source:
+2. **Capability descriptor** (version scope: from 0.7.6, a change point; the
+   window's 0.7.7 and 0.7.8 archives and 0.7.9's live request declare the
+   same `ask_user` parameter schema, with only its description reworded): genuine question tool **`ask_user`** _(source:
    `packages/agent-tools/src/desktop/builtin-defs.ts`)_ — `mode:
 "questionnaire"`, optional `title`, `requiresExplicitResponse`; `steps`
    1–4 (`max_questions = 4`), each with `question`, optional `header`,
@@ -655,7 +656,15 @@ variant with a native launcher), so every obligation applies:
 7. **Real-agent E2E**: `matrix_native_tui.rs` entry in which `mcode` asks via
    `ask_user` against the mock LLM, the M12 pipe parks it, and it is answered
    via the human path and the Manager path (assembled-prompt golden). A host
-   without the binary is a tracked skip.
+   without the binary is a tracked skip, and so is a host whose `mcode` is
+   0.7.6: under the recorder it aborts in its `better-sqlite3` teardown
+   before its first model request
+   (`AgentType::native_tui_host_unavailable_reason`). The harness types the
+   prompt only once `mcode` draws its empty-prompt placeholder (`Ask Mcode
+to do anything`) after `Starting server...`; input written earlier meets
+   a PTY still in cooked mode, whose line discipline turns the submit `\r`
+   into `\n` (MiniMax Code's Ctrl+J newline), so the prompt becomes a
+   two-line "Long draft" that is never sent. Measured with 0.7.9.
 8. **Upkeep**: the weekly release cadence makes CM3 automation essential;
    TBD markings above are kept explicit so the workflow can resolve them.
 

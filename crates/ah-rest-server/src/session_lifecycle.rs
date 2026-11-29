@@ -434,6 +434,11 @@ impl SessionLifecycleJournal {
                     // longer holds) has no origin to report.
                     origin_front_end: Default::default(),
                     host: None,
+                    title: None,
+                    description: None,
+                    handle: None,
+                    branch: None,
+                    withheld: Vec::new(),
                     at,
                 }
             }

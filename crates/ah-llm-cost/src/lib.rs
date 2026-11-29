@@ -43,6 +43,7 @@ pub mod context_breakdown;
 pub mod context_files;
 pub mod context_request;
 pub mod live_usage;
+pub mod mix_rescale;
 pub mod observation;
 pub mod occupancy;
 pub mod plan_priors;

@@ -192,6 +192,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         rest_host,
         rest_port_pref,
         no_rest: args.no_rest,
+        rest_tls_dir: None,
+        rest_allow_plain_http: false,
         webui_pid_file: args.webui_pid_file.clone(),
         recordings_dir: args.recordings_dir.clone(),
         remote_server: args.remote_server.clone(),

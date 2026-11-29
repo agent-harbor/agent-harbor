@@ -283,6 +283,9 @@ pub async fn take_custody(
     let held = custody::commit_custody(config, account, payload, device)
         .await
         .context("store the held login")?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the held login.
+    crate::credentials::vault_bridge::drop_pending_removal(config, &held.name, &held.agent)?;
     let (tombstone, tombstone_note) =
         record_held_in_vault(config, &held, vault_passphrase, minted_by).await?;
     report.tombstone = tombstone;
