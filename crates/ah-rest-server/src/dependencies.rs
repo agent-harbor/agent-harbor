@@ -5251,16 +5251,43 @@ impl DefaultServerDependencies {
             }
         }
 
+        // Notification-Routing A.10c: the Web Push provider and the `push`
+        // sink, when a VAPID key is configured. The private key is a server
+        // credential (`specs/Notification-Routing.md` § Database Schema: never
+        // a table column), read through `server_secrets` like the Twilio
+        // credentials; the subject is the hub's origin or a `mailto:` contact
+        // (RFC 8292 § 2.1), which push services require. Without both, push
+        // stays off: the key endpoint answers 503 and a route to `push`
+        // falls through.
+        let notification_webpush = webpush_provider_from_env();
+        if let (Some(store), Some(provider)) = (&notification_routes, &notification_webpush) {
+            let providers: Vec<std::sync::Arc<dyn ah_notification_routing::PushProvider>> =
+                vec![provider.clone() as std::sync::Arc<dyn ah_notification_routing::PushProvider>];
+            let push_sink = std::sync::Arc::new(ah_notification_routing::PushSink::new(
+                store.clone(),
+                providers,
+            ));
+            notification_sinks
+                .register(push_sink as std::sync::Arc<dyn ah_notification_routing::Sink>);
+        }
+
         // Notification-Routing A.3: build the route resolver alongside
         // the store + sink registry so the publish path consults the
         // full DelegatedAgent → User → Tenant → BuiltInDefault
         // precedence chain.  The resolver holds the shipped built-in
         // routes in-memory (see `ah_notification_routing::builtin`); no
         // DB writes are required at boot.
+        // Notification-Routing A.10a/A.10b: the live client attention state the
+        // PresenceTracker reads (fed by `PUT /api/v1/ui/clients/{id}`).
+        let notification_screens = ah_notification_routing::InMemoryScreens::new();
         let notification_resolver: Option<Arc<ah_notification_routing::RouteResolver>> =
-            notification_routes
-                .as_ref()
-                .map(|store| Arc::new(ah_notification_routing::RouteResolver::new(store.clone())));
+            notification_routes.as_ref().map(|store| {
+                // A.10a: `presence_state` route filters read the live attention state.
+                Arc::new(
+                    ah_notification_routing::RouteResolver::new(store.clone())
+                        .with_screens(notification_screens.clone()),
+                )
+            });
 
         // Notification-Routing A.6: shared awaiters registry threaded
         // through every per-request router.  Always present so
@@ -5667,6 +5694,40 @@ impl DefaultServerDependencies {
                 (*rbac_store).clone(),
             )
         };
+
+        // Notification-Routing A.10b: reach the user where they are. One
+        // CommunicationChannel sink per connected chat channel, and the
+        // escalation engine — the presence-aware walk over the user's reach
+        // order and failover execution — installed on the shared sink
+        // registry so every router consults it, with its sweep spawned for
+        // the process's lifetime. Live screens start empty (A.10a feeds
+        // them); push devices come from the store; the last-seen chat
+        // channel from the background binding store (the sweep runs outside
+        // any request).
+        if let (Some(store), Some(resolver)) = (&notification_routes, &notification_resolver) {
+            crate::notification_reach::register_channel_sinks(&channel_router, &notification_sinks);
+            let channels: Arc<dyn ah_notification_routing::ChannelPresence> =
+                Arc::new(crate::notification_reach::BindingChannelPresence::new(
+                    background_chat_bindings.clone(),
+                ));
+            let tracker: Arc<dyn ah_notification_routing::PresenceTracker> =
+                Arc::new(ah_notification_routing::HubPresenceTracker::new(
+                    notification_screens.clone(),
+                    store.clone(),
+                    Some(channels),
+                ));
+            let escalator = Arc::new(ah_notification_routing::Escalator::new(
+                store.clone(),
+                notification_sinks.clone(),
+                resolver.clone(),
+                tracker,
+                None,
+            ));
+            notification_sinks.set_escalator(&escalator);
+            let _escalation_sweep =
+                escalator.spawn(ah_notification_routing::DEFAULT_ESCALATION_INTERVAL);
+        }
+
         let chat_rbac_policy = Some(Arc::new(crate::chat_rbac::ChatRbacPolicy::new(
             background_chat_rbac_store,
         )));
@@ -6218,6 +6279,10 @@ impl DefaultServerDependencies {
             notification_resolver,
             // Notification-Routing A.6 — shared awaiters registry
             // threaded through every per-request router.
+            // Notification-Routing A.10c — the Web Push provider, when a VAPID key is configured.
+            notification_webpush,
+            // Notification-Routing A.10a — the live attention state the tracker reads.
+            notification_screens,
             notification_awaiters,
             // AMPA v1.1 E.2 — manifest store starts empty.  The
             // discovery loader (E.4) will populate it at startup;
@@ -8199,5 +8264,35 @@ mod notification_store_url_tests {
             err.to_string().contains("per-host database path"),
             "the refusal names what is missing: {err}"
         );
+    }
+}
+
+/// The Web Push provider configured through the environment
+/// (Notification-Routing A.10c): `AH_NOTIFICATION_VAPID_PRIVATE_KEY` (the
+/// base64url P-256 private scalar, a server secret) and
+/// `AH_NOTIFICATION_VAPID_SUBJECT`. `None`, with the reason logged, when
+/// either is missing or the key is malformed.
+fn webpush_provider_from_env() -> Option<std::sync::Arc<ah_notification_routing::WebPushProvider>> {
+    let key = ah_proc_contain::server_secrets::var("AH_NOTIFICATION_VAPID_PRIVATE_KEY").ok()?;
+    let Ok(subject) = std::env::var("AH_NOTIFICATION_VAPID_SUBJECT") else {
+        tracing::warn!(
+            "AH_NOTIFICATION_VAPID_PRIVATE_KEY is set but AH_NOTIFICATION_VAPID_SUBJECT is not; \
+             Web Push stays off (push services require a VAPID subject, RFC 8292 section 2.1)"
+        );
+        return None;
+    };
+    let vapid = match ah_notification_routing::webpush_crypto::VapidKey::from_private_b64(&key) {
+        Ok(vapid) => vapid,
+        Err(err) => {
+            tracing::warn!(error = %err, "the VAPID private key is malformed; Web Push stays off");
+            return None;
+        }
+    };
+    match ah_notification_routing::WebPushProvider::new(vapid, subject) {
+        Ok(provider) => Some(std::sync::Arc::new(provider)),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot build the Web Push provider; Web Push stays off");
+            None
+        }
     }
 }

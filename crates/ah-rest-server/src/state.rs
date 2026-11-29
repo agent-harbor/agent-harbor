@@ -3048,6 +3048,18 @@ pub struct AppState {
     /// initialized so test code can inject mock sinks.
     pub notification_sinks: ah_notification_routing::SinkRegistry,
 
+    /// Notification-Routing A.10c: the Web Push provider, `Some` when a
+    /// VAPID key is configured (`AH_NOTIFICATION_VAPID_PRIVATE_KEY`). The
+    /// `push` sink in [`Self::notification_sinks`] sends through it, and
+    /// `GET /api/v1/push/vapid-public-key` serves its public key.
+    pub notification_webpush: Option<std::sync::Arc<ah_notification_routing::WebPushProvider>>,
+
+    /// Notification-Routing A.10a: live client attention state, fed by
+    /// `PUT /api/v1/ui/clients/{client_id}` and read by the PresenceTracker
+    /// and the `presence_state` route filter. In memory by design: after a
+    /// restart there are no present screens until clients re-report.
+    pub notification_screens: ah_notification_routing::InMemoryScreens,
+
     /// Notification-Routing A.3: route resolver carrying the in-memory
     /// built-in default routes alongside the persistent store handle.
     /// `Some(_)` exactly when `notification_routes` is `Some(_)`; the

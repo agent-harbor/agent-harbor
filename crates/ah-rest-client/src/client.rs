@@ -2420,6 +2420,22 @@ impl RestClient {
         self.request(Method::PUT, &url, None::<&()>).await
     }
 
+    /// Report this client's attention (UI-Broker § Client Attention Reports).
+    pub async fn put_client_attention(
+        &self,
+        client_id: &str,
+        report: &ah_rest_api_contract::client_attention::ClientAttentionReport,
+    ) -> RestClientResult<ah_rest_api_contract::client_attention::ClientAttentionLease> {
+        let url = format!("/api/v1/ui/clients/{client_id}");
+        self.request(Method::PUT, &url, Some(report)).await
+    }
+
+    /// Withdraw this client's attention report.
+    pub async fn delete_client_attention(&self, client_id: &str) -> RestClientResult<()> {
+        let url = format!("/api/v1/ui/clients/{client_id}");
+        self.request(Method::DELETE, &url, None::<&()>).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,
