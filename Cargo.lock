@@ -1210,6 +1210,7 @@ version = "0.6.17"
 dependencies = [
  "ah-core",
  "ah-domain-types",
+ "ah-macos-install-check",
  "ah-mux",
  "ah-mux-core",
  "ah-process-output",
@@ -2729,6 +2730,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-logging",
+ "ah-macos-install-check",
  "ah-process-output",
  "ah-recorder",
  "ah-sandbox-macos",
