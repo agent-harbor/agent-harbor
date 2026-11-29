@@ -730,3 +730,30 @@ Entry format:
 - Category: environment
 - Project-agnostic? yes: a fleet manager needs a liveness signal that does not depend on the manager's own shell, and every session must stop finished background tasks.
 - Follow-up: no long-lived polling loops from this session; monitor checks stay short one-shot commands. The campaign's long jobs run on nixos-ci-bare-002, not m4.
+
+## 2026-11-29 The extractor parsed only 3 of 8 answer layouts; 77 of 118 answers gave zero findings
+
+- Where: `tools/extract_findings.py`, `tools/make_filing_packages.py`, the round-2 and round-3 confirmation batches.
+- What happened: wave-2 and coverage answers use bold-wrapped headings, bold numbered paragraphs, title-first items, lettered ids and severity section headers. The parser handled none of them, so 15 of 27 wave-2 answers and 62 of 91 round-3 answers produced no findings. Their batches were empty, the sessions reported "nothing to do", and I counted those reports as confirmation work. I did not check the "answers with no parsed findings" warning the tool prints.
+- Expected: every answer yields its findings, and an unparsed answer fails the tick loudly.
+- Category: tool-defect
+- Project-agnostic? yes: any workspace that reads free-form reviewer answers meets this.
+- Follow-up: five layouts added with tests (`c9d9c5221c`); findings rose from 273 to 614 (wave 2) and 636 to 1838 (round 3); the affected clusters were un-batched and re-sent. The pipeline tick must treat a non-empty "no parsed findings" list as a blocker, and a batch whose `file_first` is empty must not count as a confirmation report.
+
+## 2026-11-29 Coverage clusters copied the template cluster's primer
+
+- Where: `tools/make_coverage_clusters.py`.
+- What happened: each new cluster was copied from an existing cluster of the same repository, primer included. A reviewer received a platform architecture map as the primer of a contributor-docs bundle and refused ("the material is not the design specification"), after 12 reviews had run on wrong primers.
+- Expected: a new cluster carries only the material it was built from.
+- Category: tool-defect
+- Project-agnostic? yes.
+- Follow-up: new clusters carry no primer (test added); round 3 was discarded and redone.
+
+## 2026-11-29 A bundle over about 1.3M characters never reaches the page
+
+- Where: `ah ask --service chatgpt` with a 1.49M-character paste.
+- What happened: the review waited an hour with "delivered: nothing" and timed out in Electron; 1.22M characters had gone through. Split into 665k, 813k and 185k, all three succeeded.
+- Expected: a clear error when a prompt is too large, not an hour of waiting.
+- Category: tool-defect
+- Project-agnostic? yes.
+- Follow-up: bundles stay under about 1.0M characters; `split_oversize.py` splits by measured file size and lists single files too large to split.
