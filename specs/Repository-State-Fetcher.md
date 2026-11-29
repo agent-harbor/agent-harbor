@@ -1,7 +1,7 @@
 ---
 title: Repository State Fetcher
 status: Draft
-last_updated: 2026-11-26
+last_updated: 2026-11-29
 ---
 
 # Repository State Fetcher
@@ -493,8 +493,14 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    blob-less pool: it is blob-less there (rule 2, amendment 35, approved
    2026-11-29 by operator, relayed by fm-mgr). A keep's copy from a checkout is not a fetch of the
    promisor remote and cannot be filtered without leaving the commit's own
-   blobs behind; in a blob-less pool it can still meet a delta against a
-   blob the pool lacks ([`issues/2026-11-24-a-keeps-copy-…`](../issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org)).
+   blobs behind; it needs no lazy fetch either, because it asks for a pack
+   that is not thin, and what the checkout cannot supply is fetched from
+   `origin` blob-less, the filter declared as here (§ "Reading and
+   subscribing", the keep copy, amendment 37, amended in RSF-M1, approval
+   pending operator review). The source's `upload-pack` sets
+   `GIT_NO_LAZY_FETCH` to 1 itself unless it is explicitly 0
+   (<https://git-scm.com/docs/git-upload-pack#_environment>); the fetcher
+   never sets it to 0.
 6. **Probe and fetch go to the pool's `origin`.** In a pool the probe is
    `git -C <pool> ls-remote --symref origin HEAD 'refs/heads/*'` and the fetch
    uses `origin`, the pool's promisor remote, so the pool's own settings for
@@ -510,7 +516,9 @@ origin +refs/heads/*:<N>/heads/*`. The empty
    2.54.0; Reprobuild's §3.1 pool configuration sets none); declared for the
    invocation, it leaves Git nothing to record, so the read adds objects and
    changes no ref and no configuration. A round's fetch of a blob-less pool
-   declares the same option (rule 2, amendment 35). A lazy fetch asks for the
+   declares the same option (rule 2, amendment 35), and so does a keep's
+   fetch from the upstream of what a checkout could not supply (amendment
+   37, amended in RSF-M1, approval pending operator review). A lazy fetch asks for the
    missing objects by id and sends no "have" lines, so its pack has no delta
    against an object the pool lacks. These are objects Reprobuild's own
    refill would add for a reader of the same commits. Such a read is bounded
@@ -911,11 +919,12 @@ commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   nothing), then pins it under `<N>/keep/`. As implemented (amended in RSF-M1
   stage 2, approved 2026-11-24 by operator, relayed by fm-mgr): `keep` and `release` take the
   consumer's own key (`keep(remote, consumer, commit, key,
-  source_checkout)`, `release(remote, consumer, key)`); the pin
+source_checkout)`, `release(remote, consumer, key)`); the pin
   `<N>/keep/<consumer>/<commit>` stays while any key of that consumer holds
   the commit; the ref copied from the checkout is the first of its refs that
-  contains the commit, else `HEAD`, fetched into `<N>/staging/<consumer>/<commit>`
-  (deleted once the commit is pinned); a consumer is named by 1 to 64
+  contains the commit, else `HEAD` (as amended in RSF-M1 for the keep copy,
+  approval pending operator review, it is copied without a staging ref; see
+  below); a consumer is named by 1 to 64
   lowercase letters, digits, `-` and `_`; an interest is registered for a
   time-to-live and can be withdrawn (`release_interest`). `keep`, `release`
   and a round's re-pinning of one remote run one at a time, each holding
@@ -924,17 +933,69 @@ commit, source_checkout)`, `release(…)`. `keep` copies a commit the mirror
   `release` under one key could find no other key holding a commit, a
   concurrent `keep` under another key pin and record it, and the release
   delete the pin, leaving a kept commit without its ref.
-  ☐ Planned (RSF-M1, the keep copy; decided 2026-11-29 by operator, relayed
-  by fm-mgr, from
-  `issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org`):
-  a keep is as robust as possible. It first copies the commit's full
-  contents from the checkout (a pack that is not thin, so no delta needs a
-  base the mirror lacks; this works offline and spends no bandwidth). Only
-  when that leaves contents missing does it fetch them from the upstream.
-  It always verifies the result: the commit counts as kept only when its
-  whole closure is in the mirror, so a commit object that a failed copy
-  left loose is treated as absent, not pinned. The detailed wording comes
-  with the implementation.
+  The keep copy (amendment 37: decided 2026-11-29 by operator, relayed by
+  fm-mgr, from
+  `issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org`;
+  the details below amended in RSF-M1, approval pending operator review): a
+  keep is as robust as possible, works offline and spends no bandwidth where
+  the checkout suffices, in three steps under the mirror's lock.
+  1. **The checkout, whole.** `git fetch-pack` without `--thin`, in the
+     mirror, asks the checkout for the ref above
+     (<https://git-scm.com/docs/git-fetch-pack>). The pack is not thin, so no
+     delta in it is based on an object the mirror lacks; `git fetch` always
+     asks for a thin pack, and a blob-less mirror lacks the old version of a
+     changed file. `--keep` with `-c fetch.unpackLimit=0` stores the pack
+     through `index-pack`, which writes nothing until the whole pack is in,
+     and marks it with no `.keep` file (one `--keep` with a nonzero unpack
+     limit leaves a `.keep` file that only `git fetch` removes, locking the
+     pack against every repack; measured on Git 2.54.0). `fetch-pack` writes
+     no ref and no `FETCH_HEAD`, so the copy needs no staging ref: the pin is
+     the only ref a keep writes.
+  2. **The upstream, for what the checkout could not supply.** When the copy
+     fails or leaves the commit's closure incomplete (a blob-less checkout
+     lacks the blobs its own promisor remote promised, and its `upload-pack`
+     runs without lazy fetch; a shallow checkout sends a pack that lacks the
+     commits before its boundary, which Git takes without complaint), a
+     mirror whose `extensions.partialClone` is `origin` (a blob-less
+     daemon-owned mirror, or a pool) fetches the commit from `origin`
+     (`fetch … --refmap= origin <commit>`, with `--quiet`, `--no-tags`,
+     `--no-write-fetch-head`, `--no-auto-gc`, `--no-auto-maintenance` and
+     `--no-recurse-submodules`), with
+     `-c remote.origin.partialclonefilter=blob:none` before `fetch` when the
+     mirror is blob-less (the test of § "Reprobuild clone-cache mode",
+     rule 2) and unfiltered in a full pool, as its rounds are. It negotiates
+     with the mirror's refs, so it sends the commits and trees the mirror
+     lacks; blob-less, it sends no blob, so no delta is based on one the
+     mirror lacks, the commit's blobs stay promised, and Git records no
+     filter. It writes no ref and no `FETCH_HEAD`, runs with the round's
+     transport (the effective SSH command, the copied transport settings
+     the mirror's configuration includes, the password of a fetch URL
+     passed to the process alone as a round passes it) and the fetch
+     timeout, and in a pool is bounded as every process under the pool's
+     lock is (rule 5). A multi-tenant fetcher never takes this step: its
+     mirrors are full and every fetch of its is vetted. A commit the
+     upstream does not hold, in a checkout that lacks part of what it
+     reaches, cannot be kept: the keep fails and pins nothing.
+  3. **Always verified.** A commit counts as held, before the copy as after
+     each step, only when the mirror holds the commit object and
+     `rev-list --quiet --objects --missing=allow-promisor <commit>`, with
+     `--not --glob=<N>/heads/*` and `GIT_NO_LAZY_FETCH=1`, succeeds: every
+     object the commit reaches that no branch the fetcher fetched reaches is present,
+     or was promised by a promisor pack. The commit object is checked on its
+     own because `rev-list` passes over a missing commit named on its
+     command line under that option (measured on Git 2.54.0). The branches'
+     closures are complete, as Git's own connectivity check takes every
+     ref's to be; pins are not trusted, since a keep before this check could
+     pin an incomplete commit. So a commit object that a failed copy left
+     loose (a thin copy's `unpack-objects` wrote it as it went) is treated
+     as absent: a keep naming a checkout copies it again, one naming none
+     fails, and neither pins it.
+  4. **Outcome and re-pinning.** The outcome says which step held the
+     commit (`Pinned`, already held; `CopiedFromCheckout`;
+     `CompletedFromUpstream`). A round's re-pinning (§ "Reprobuild
+     clone-cache mode", rule 3) copies from the remote's other mirror the
+     same way, step 2 included when that mirror could not supply the commit
+     whole, and verifies the same way.
 
 - ☐ Planned (RSF-M2; answered 2026-11-26 to the promotion monitor, this
   wording: approval pending): `MirrorReader::ahead_behind(a, b)`, the counts
