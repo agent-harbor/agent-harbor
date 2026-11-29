@@ -271,6 +271,8 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod voice_engine;
+pub mod voice_rings;
 pub mod wait_state;
 pub mod watch;
 pub mod webui_assets;

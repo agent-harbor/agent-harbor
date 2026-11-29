@@ -478,6 +478,73 @@ where
     Ok((serving_url, worker_url, maintenance_url))
 }
 
+/// The call settings of `[voice.call]` the hub applies
+/// (`specs/Voice-Channel.md` § Configuration; the rings: [`crate::voice_rings`]).
+///
+/// Milliseconds in a `u32`, not a `Duration`, for the reason
+/// `ServerConfig::usage_summary_keep_alive_millis` gives: the server
+/// configuration is copied through many frames of a test thread's stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCallServerConfig {
+    /// `ring_timeout_s`: how long a call rings before it ends unanswered.
+    pub ring_timeout_millis: u32,
+    /// `engine_url`: the call engine's WebSocket base, to which
+    /// `/calls/{ringId}` is appended (`crate::voice_engine`); `None`: no
+    /// engine, so calls ring but cannot be taken here.
+    pub engine_url: Option<std::sync::Arc<str>>,
+    /// The bearer token the hub sends on each engine connection, from the
+    /// environment only (`AH_VOICE_ENGINE_TOKEN`, a server secret taken out
+    /// of the environment at start-up; never in a configuration file).
+    pub engine_token: Option<std::sync::Arc<str>>,
+}
+
+impl VoiceCallServerConfig {
+    /// A configuration whose calls ring for `ring_timeout` (at most
+    /// `u32::MAX` milliseconds, about 49 days).
+    pub fn with_ring_timeout(ring_timeout: std::time::Duration) -> Self {
+        Self {
+            ring_timeout_millis: u32::try_from(ring_timeout.as_millis()).unwrap_or(u32::MAX),
+            engine_url: None,
+            engine_token: None,
+        }
+    }
+
+    /// The same configuration with the call engine at `url`.
+    pub fn with_engine_url(mut self, url: impl Into<std::sync::Arc<str>>) -> Self {
+        self.engine_url = Some(url.into());
+        self
+    }
+
+    /// The call engine's settings from the environment, where they are set:
+    /// `AH_VOICE_ENGINE_URL` and the secret `AH_VOICE_ENGINE_TOKEN`
+    /// (read through `ah_proc_contain::server_secrets`, which takes it out of
+    /// the environment so no child inherits it). An empty value is unset.
+    pub fn apply_env_overrides(&mut self) {
+        if let Some(url) =
+            std::env::var("AH_VOICE_ENGINE_URL").ok().filter(|value| !value.is_empty())
+        {
+            self.engine_url = Some(url.into());
+        }
+        if let Some(token) = ah_proc_contain::server_secrets::var_os("AH_VOICE_ENGINE_TOKEN")
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+        {
+            self.engine_token = Some(token.into());
+        }
+    }
+
+    /// `ring_timeout_s` as a `Duration`.
+    pub fn ring_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.ring_timeout_millis))
+    }
+}
+
+impl Default for VoiceCallServerConfig {
+    fn default() -> Self {
+        Self::with_ring_timeout(crate::voice_rings::DEFAULT_RING_TIMEOUT)
+    }
+}
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -1320,6 +1387,10 @@ pub struct ServerConfig {
     /// body overflow it with little growth).
     pub usage_summary_keep_alive_millis: u32,
 
+    /// The call settings of `[voice.call]` the hub applies
+    /// (`specs/Voice-Channel.md` § Configuration).
+    pub voice_call: VoiceCallServerConfig,
+
     /// How often a session watch stream (`GET /api/v1/sessions/{id}/watch`)
     /// sends a `: keep-alive` comment while it has nothing else to send
     /// (`specs/REST-Service/API.md` § Session watch streams). Defaults to
@@ -1747,6 +1818,7 @@ impl Default for ServerConfig {
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
+            voice_call: VoiceCallServerConfig::default(),
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
