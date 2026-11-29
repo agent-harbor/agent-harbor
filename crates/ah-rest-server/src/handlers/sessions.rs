@@ -6323,20 +6323,31 @@ fn latest_execution_start(events: &[SessionEvent]) -> Option<DateTime<Utc>> {
         .max()
 }
 
-/// The `outcome:` word a settled session's stored report carries, validated
-/// against the closed vocabulary (`ReportedOutcome`) so nothing else a report
-/// file holds can reach a session listing.
-async fn local_report_outcome(database: &FsPath, session_id: &str) -> Option<String> {
-    let report = local_report(database, session_id).await?;
-    let word = report.get("reportedOutcome")?.as_str()?;
-    ah_notification_routing::ReportedOutcome::from_word(word).map(|outcome| outcome.as_str().into())
-}
-
-/// Fill each local session's reported outcome from its stored report.
+/// Fill each local session's reported outcome from its stored report: the
+/// `outcome:` word, validated against the closed vocabulary
+/// (`ReportedOutcome`) so nothing else a report file holds can reach a
+/// session listing. Read from the in-memory index of the reports
+/// (`crate::report_outcomes`, Hub Hot-Path Performance L5): a page costs no
+/// file access while its directory watcher runs, and a `stat` per session
+/// otherwise.
 async fn attach_local_report_outcomes(database: &FsPath, sessions: &mut [Session]) {
+    let Some(index) = crate::report_outcomes::ReportOutcomes::for_database(database) else {
+        return;
+    };
+    let mut outcomes = {
+        let wanted = sessions
+            .iter()
+            .filter(|session| session.activity.reported_outcome.is_none())
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return;
+        }
+        index.outcomes(&wanted).await
+    };
     for session in sessions {
         if session.activity.reported_outcome.is_none() {
-            session.activity.reported_outcome = local_report_outcome(database, &session.id).await;
+            session.activity.reported_outcome = outcomes.remove(&session.id);
         }
     }
 }
