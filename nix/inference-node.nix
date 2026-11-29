@@ -491,5 +491,6 @@ in
     ah-voice-talker
     voice-engines-check
     voice-closure-check
+    vllm-env
     ;
 }

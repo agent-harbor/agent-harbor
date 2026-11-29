@@ -186,10 +186,25 @@ let
   # library directories of the wheels it depends on, directly or through
   # torch, added to its autoPatchelf search path, which writes them into its
   # RPATH.
+  # A wheel's dependency names. CUDA 13's PyTorch reaches its `nvidia-*`
+  # wheels through the `cuda-toolkit` metapackage's extras (`cuda-toolkit
+  # [cudart,cublas,…]`), so those extras are expanded into the wheels they
+  # name; a CUDA 12 wheel has no such dependency and is unaffected.
+  depNamesIn =
+    prev: pkg:
+    let
+      deps = pkg.passthru.dependencies or { };
+      toolkit = prev.cuda-toolkit.passthru.optional-dependencies or { };
+    in
+    lib.attrNames deps
+    ++ lib.optionals (deps ? cuda-toolkit) (
+      lib.concatMap (e: lib.attrNames (toolkit.${e} or { })) deps.cuda-toolkit
+    );
+
   cudaWheelFixups =
     final: prev:
     let
-      depNames = pkg: lib.attrNames (pkg.passthru.dependencies or { });
+      depNames = depNamesIn prev;
       fix =
         name: pkg:
         let
@@ -210,6 +225,9 @@ let
         "torch"
         "torchvision"
         "torchaudio"
+        # vLLM's and FlashInfer's own CUDA kernels, built against torch.
+        "vllm"
+        "flashinfer-python"
       ]
     ) (lib.attrNames prev)) (name: fix name prev.${name})
     // lib.optionalAttrs (prev ? triton) {
@@ -749,9 +767,133 @@ let
         ')
         echo ok > $out
       '';
+
+  # The vLLM engine's environment (nix/inference-node/vllm-env; IN-AREQ12,
+  # the operator's Q29: llama.cpp, vLLM and SGLang behind the node, each GPU
+  # class's default chosen by measurement).
+  vllm-env = mkUvEnv {
+    name = "vllm-env";
+    src = ./inference-node/vllm-env;
+    deps = {
+      ah-vllm-env = [ ];
+    };
+    overrides =
+      final: prev:
+      let
+        cuda' = cudaWheelFixups final prev;
+        depNames = depNamesIn prev;
+        # vLLM's stack has many more wheels built against torch, NCCL or
+        # TVM-FFI than the voice engines; each gets the library directories
+        # of every direct dependency (and of torch's CUDA wheels).
+        # Some of them link torch or NCCL without declaring it
+        # (torchaudio, torchcodec, nccl-extensions), so torch, its CUDA
+        # wheels and NCCL are always searched.
+        implicit = [
+          "torch"
+          "nvidia-nccl-cu13"
+        ];
+        withDepLibs =
+          name:
+          let
+            pkg = prev.${name};
+            direct = depNames pkg ++ implicit;
+            names = lib.unique (direct ++ depNames prev.torch);
+            deps = map (d: final.${d}) (lib.filter (d: final ? ${d}) names);
+          in
+          stripToRedistributable (
+            pkg.overrideAttrs (old: {
+              preFixup =
+                (old.preFixup or "")
+                + lib.concatMapStrings (d: ''
+                  for l in ${d}/${python.sitePackages}/*/lib ${d}/${python.sitePackages}/nvidia/*/lib; do
+                    if [ -d "$l" ]; then
+                      addAutoPatchelfSearchPath "$l"
+                      appendRunpaths="''${appendRunpaths:-} $l"
+                    fi
+                  done
+                '') deps;
+              appendRunpaths = (old.appendRunpaths or [ ]) ++ [ "$ORIGIN" ] ++ driverLibDirs;
+              autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libcuda.so.1" ];
+            })
+          );
+        torchUsers = lib.filter (n: prev ? ${n}) [
+          "torchaudio"
+          "torchcodec"
+          "humming-kernels"
+          "nccl-extensions"
+          "xgrammar"
+          "tilelang"
+          "torch-c-dlpack-ext"
+          "pynvvideocodec"
+        ];
+        fixed = lib.genAttrs torchUsers withDepLibs;
+        rdma = old: { buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.rdma-core ]; };
+      in
+      cuda'
+      // fixed
+      // lib.optionalAttrs (prev ? nvidia-cufile) {
+        nvidia-cufile = cuda'.nvidia-cufile.overrideAttrs rdma;
+      }
+      // lib.optionalAttrs (prev ? nvidia-nvshmem-cu13) {
+        # NVSHMEM's bootstrap and transport plugins for MPI, OpenSHMEM, PMIx,
+        # UCX and libfabric are loaded only when a multi-node job asks for
+        # them; the node runs on one host, so they stay unresolved.
+        nvidia-nvshmem-cu13 = cuda'.nvidia-nvshmem-cu13.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.rdma-core ];
+          autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [
+            "libfabric.so.1"
+            "libmpi.so.40"
+            "liboshmem.so.40"
+            "libpmix.so.2"
+            "libucp.so.0"
+            "libucs.so.0"
+          ];
+        });
+      }
+      // lib.optionalAttrs (prev ? torchcodec) {
+        # torchcodec ships its core for several FFmpeg majors and loads the
+        # one the host has; only the FFmpeg 7 one is kept, linked to nixpkgs'.
+        torchcodec = fixed.torchcodec.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ [
+            (lib.getLib pkgs.ffmpeg_7-headless)
+            (lib.getLib pkgs.libheif)
+          ];
+          postInstall = (old.postInstall or "") + ''
+            for f in $(find $out -name '*.so*' -type f); do
+              needed=$(${pkgs.patchelf}/bin/patchelf --print-needed "$f" 2>/dev/null || true)
+              if echo "$needed" | grep -qE '^libavcodec\.so\.[0-9]+$' && ! echo "$needed" | grep -qx 'libavcodec.so.61'; then
+                echo "removing $f (an FFmpeg major other than 7)"; rm "$f"
+              fi
+            done
+          '';
+        });
+      }
+      // lib.optionalAttrs (prev ? torch-c-dlpack-ext) {
+        # Both it and FlashInfer ship a stray top-level `build_backend.py`
+        # (a packaging leftover), which collides in the environment.
+        torch-c-dlpack-ext = fixed.torch-c-dlpack-ext.overrideAttrs (old: {
+          postInstall = (old.postInstall or "") + ''
+            rm -f $out/${python.sitePackages}/build_backend.py
+          '';
+        });
+      }
+      // lib.optionalAttrs (prev ? tilelang) {
+        # TileLang uses z3 only to compile its own kernels, which vLLM uses
+        # on Hopper and later; nixpkgs' z3 is 4.16, not the 4.15 it links.
+        tilelang = fixed.tilelang.overrideAttrs (old: {
+          autoPatchelfIgnoreMissingDeps = (old.autoPatchelfIgnoreMissingDeps or [ ]) ++ [ "libz3.so.4.15" ];
+        });
+      }
+      // lib.optionalAttrs (prev ? numba) {
+        numba = prev.numba.overrideAttrs (old: {
+          buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.tbb ];
+        });
+      };
+  };
 in
 {
   inherit
+    vllm-env
     voice-engines-check
     voice-nvidia-notices
     voice-closure-check
