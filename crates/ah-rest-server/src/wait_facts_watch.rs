@@ -96,13 +96,26 @@ impl Drop for Watched {
 }
 
 pub(crate) async fn run(db: Weak<Database>, url: String, scope: usize, generation: u64) {
+    // Its statements are not logged: a poll every WATCH_INTERVAL would fill
+    // the statement log (and keep a server whose tests wait for a quiet log
+    // from ever being quiet).
+    let options = match <sqlx::any::AnyConnectOptions as std::str::FromStr>::from_str(&url) {
+        Ok(options) => sqlx::ConnectOptions::disable_statement_logging(options),
+        Err(error) => {
+            tracing::warn!(
+                "the startup facts' watcher could not parse the database URL; the wait facts end now: {error:#}"
+            );
+            crate::wait_state::facts_watch_failed(scope, generation);
+            return;
+        }
+    };
     let connection = sqlx::any::AnyPoolOptions::new()
         .max_connections(1)
         .min_connections(1)
         .idle_timeout(None)
         .max_lifetime(None)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&url)
+        .connect_with(options)
         .await;
     let connection = match connection {
         Ok(connection) => connection,
