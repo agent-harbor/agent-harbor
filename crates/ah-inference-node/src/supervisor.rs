@@ -131,6 +131,9 @@ pub struct Prepared {
     /// The port the engine itself listens on: its configured port, or the
     /// internal one when the node fronts it.
     pub engine_port: u16,
+    /// The node's key, when the engine enforces it on its own port; the
+    /// node's own requests to the engine (its warm-up) must carry it.
+    pub engine_key: Option<String>,
 }
 
 /// Steps 1-3 of an engine start (see the module documentation).
@@ -160,9 +163,13 @@ pub async fn prepare(
     // loopback on its internal port; the node's front owns its public port.
     let (effective, listen) = crate::front::effective(node, cfg);
     let mut launch = engines::launch(&effective, model, lease.dir(), &listen, program)?;
+    let mut engine_key = None;
     if let Some(key_file) = &node.api_key_file {
         let key = std::fs::read_to_string(key_file)?;
         engines::apply_key(&mut launch, &cfg.engine, key_file, key.trim());
+        if launch.key_enforced {
+            engine_key = Some(key.trim().to_string());
+        }
         if !launch.key_enforced && !node.is_loopback_only() && !crate::front::needs_front(node, cfg)
         {
             tracing::warn!(
@@ -179,6 +186,7 @@ pub async fn prepare(
         launch,
         settings_digest,
         engine_port: effective.port,
+        engine_key,
     })
 }
 
@@ -350,8 +358,16 @@ impl Supervisor {
                 .warmup_post
                 .as_ref()
                 .map(|p| format!("http://127.0.0.1:{}{p}", prepared.engine_port));
-            let outcome =
-                self.watch(&name, &mut child, &health, warmup.as_deref(), &mut shutdown).await;
+            let outcome = self
+                .watch(
+                    &name,
+                    &mut child,
+                    &health,
+                    warmup.as_deref(),
+                    prepared.engine_key.as_deref(),
+                    &mut shutdown,
+                )
+                .await;
             drop(prepared.lease);
             match outcome {
                 Watched::Shutdown => {
@@ -390,6 +406,7 @@ impl Supervisor {
         child: &mut tokio::process::Child,
         health: &str,
         warmup: Option<&str>,
+        engine_key: Option<&str>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Watched {
         let started = tokio::time::Instant::now();
@@ -411,7 +428,13 @@ impl Supervisor {
                         // the first real request does not pay for it. A failed
                         // warm-up is logged; the engine still serves.
                         warmed = true;
-                        let res = self.warmup_http.post(url).send().await;
+                        // An engine that enforces the key (Speaches) refuses
+                        // the warm-up without it (RFC 6750 §2.1).
+                        let mut req = self.warmup_http.post(url);
+                        if let Some(key) = engine_key {
+                            req = req.bearer_auth(key);
+                        }
+                        let res = req.send().await;
                         if let Err(e) = res.and_then(|r| r.error_for_status()) {
                             tracing::warn!(engine = %name, %url, error = %e, "warm-up failed");
                         }

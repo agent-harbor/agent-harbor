@@ -458,3 +458,94 @@ async fn a_fronted_engine_becomes_ready_through_its_internal_port() {
     tx.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(60), task).await.unwrap().unwrap();
 }
+
+/// Regression (found in IN3's second GPU smoke run, 2026-11-29): Speaches
+/// enforces the node's key on its own port (`API_KEY`), and the node's
+/// warm-up `POST /api/ps/<repo>` carried no key, so Speaches answered 403
+/// and never loaded its model. The warm-up must send the key to an engine
+/// that enforces it. The fixture is a `speaches`-shaped engine: `/health`
+/// answers anyone, the warm-up answers 201 only with
+/// `Authorization: Bearer $API_KEY`, and it records which it saw.
+#[tokio::test]
+async fn the_warm_up_carries_the_key_to_an_engine_that_enforces_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let data = b"a stand-in whisper model\n".to_vec();
+    let sha = hex::encode(Sha256::digest(&data));
+    std::fs::write(
+        dir.join("catalog.toml"),
+        format!(
+            "schema = \"{CATALOG_SCHEMA}\"\n[[model]]\nid = \"whisper\"\ndescription = \"t\"\nengine = \"speaches\"\ncapabilities = [\"stt\"]\nlicense = \"MIT\"\nrevision = \"0123456789abcdef0123456789abcdef01234567\"\n[[model.file]]\npath = \"model.bin\"\nurl = \"https://huggingface.co/org/whisper-ct2/resolve/0123456789abcdef0123456789abcdef01234567/model.bin\"\nsize = {}\nsha256 = \"{sha}\"\n",
+            data.len()
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("key"), "s3cret\n").unwrap();
+    let engine = dir.join("fake-speaches");
+    write_exec(
+        &engine,
+        r#"#!/usr/bin/env bash
+set -eu
+here=$(dirname "$0")
+port=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "--port" ]; then port="$a"; fi
+  prev="$a"
+done
+exec python3 - "$port" "$here/warmup.txt" <<'PY'
+import http.server, os, sys
+port, record = int(sys.argv[1]), sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        self.send_response(200 if self.path == "/health" else 404)
+        self.end_headers()
+    def do_POST(self):
+        ok = self.headers.get("Authorization") == "Bearer " + os.environ.get("API_KEY", "")
+        with open(record, "a") as f:
+            f.write(("authorized " if ok else "refused ") + self.path + "\n")
+        self.send_response(201 if ok else 403)
+        self.end_headers()
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+"#,
+    );
+    std::fs::write(
+        dir.join("node.toml"),
+        format!(
+            "[inference-node]\nlisten = \"127.0.0.1\"\nport = {}\napi-key-file = \"{}\"\nmodels-dir = \"{}\"\ncatalog = \"catalog.toml\"\npull-on-start = false\nprograms = {{ speaches = \"{}\" }}\n[[inference-node.engine]]\nname = \"llm\"\ncapability = \"stt\"\nengine = \"speaches\"\nmodel = \"whisper\"\nport = {}\n",
+            free_port(),
+            dir.join("key").display(),
+            dir.join("models").display(),
+            engine.display(),
+            free_port(),
+        ),
+    )
+    .unwrap();
+    let (file, catalog) = ConfigFile::load(&dir.join("node.toml")).unwrap();
+    let manager = ModelManager::new(&file.node.models_dir, None).unwrap();
+    let model = file.node.models_dir.join("whisper/model.bin");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, &data).unwrap();
+    manager.verify(catalog.get("whisper").unwrap()).unwrap();
+
+    let sup = Arc::new(Supervisor::new(
+        Arc::new(file.node),
+        Arc::new(catalog),
+        manager,
+        GpuTool::default(),
+    ));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(sup.clone().run(rx));
+    wait_for_state(&sup, |s| *s == EngineState::Ready, "ready").await;
+    // The warm-up runs just before the engine is marked ready.
+    let record = std::fs::read_to_string(dir.join("warmup.txt")).unwrap_or_default();
+    assert_eq!(
+        record.trim(),
+        "authorized /api/ps/org/whisper-ct2",
+        "the warm-up must carry the key: {record}"
+    );
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), task).await.unwrap().unwrap();
+}
