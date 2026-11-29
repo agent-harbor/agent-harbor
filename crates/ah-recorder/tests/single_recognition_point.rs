@@ -368,8 +368,20 @@ fn without_negative_lookarounds(pattern: &str) -> String {
             }
             continue;
         }
-        // Copy one token: an escape pair, or one character.
-        let len = if bytes[i] == b'\\' { 2 } else { 1 };
+        // Copy one token: a whole character class (so a `(?!` written inside
+        // `[...]`, which is literal characters there, never starts a skipped
+        // group and hides what follows it), an escape pair, or one character.
+        let len = match bytes[i] {
+            b'\\' => 2,
+            b'[' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b']' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                (j + 1).min(bytes.len()) - i
+            }
+            _ => 1,
+        };
         let end = (i + len).min(bytes.len());
         // Patterns are ASCII where they matter; keep any multi-byte character whole.
         let end = (end..=pattern.len())
@@ -490,9 +502,16 @@ const HALF = a / b / c;
 // const COMMENTED = /0-9a-f/g;
 const PLACEHOLDER = /\$\{options\.([A-Za-z0-9_.-]+)\}/g;
 const RELATIVE_MD_LINK = /(?<!!)\[([^\]]+)\]\((?!https?:|mailto:|#)[^)\s]+\)/g;
+const GUARDED_URL = /(?!mailto:)https?:\/\/\S+/g;
+const CLASS_LOOKALIKE = /[(?!]0-9a-f)/g;
 "#;
     let found = identifier_scanning_regexes(source);
-    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found.len(), 4, "{found:?}");
     assert!(found[0].contains("https?"));
     assert!(found[1].starts_with("/[A-Za-z0-9_.~/"));
+    // A shape outside the negative lookaround is still scanned for.
+    assert!(found[2].starts_with("/(?!mailto:)https?"), "{found:?}");
+    // `(?!` inside a character class is literal text, not a lookaround, so
+    // it hides nothing after it.
+    assert!(found[3].starts_with("/[(?!]0-9a-f"), "{found:?}");
 }

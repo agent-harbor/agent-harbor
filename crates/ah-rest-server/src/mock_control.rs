@@ -565,7 +565,8 @@ pub struct StateResponse {
     pub drafts_created: usize,
 }
 
-/// Body for `POST /__mock__/emit-link-spans` (Click-to-Open-File M6).
+/// Body for `POST /__mock__/emit-link-spans` (`specs/Clickable-Identifiers.md`
+/// § "Where the one filter sits").
 ///
 /// Stands in for the recorder: runs the REAL annotation stage
 /// (`ah_recorder::annotation_stage`) over `text` as a thought against the
@@ -1119,7 +1120,8 @@ async fn set_state(
 
 /// Handler for `POST /__mock__/emit-link-spans`.
 ///
-/// This is the E2E activation seam for click-to-open (M6): it runs the same
+/// This is the E2E activation seam for clickable identifiers
+/// (`specs/Clickable-Identifiers.md`): it runs the same
 /// annotation stage the production recorder installs and emits its real
 /// batches onto the session's `/events` stream, so a WebUI client linkifies a
 /// stage-produced source map.
@@ -1757,7 +1759,8 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), num_tasks);
     }
 
-    /// Click-to-open M6: the `/__mock__/emit-link-spans` endpoint runs the REAL
+    /// Clickable identifiers (`specs/Clickable-Identifiers.md`): the
+    /// `/__mock__/emit-link-spans` endpoint runs the REAL
     /// annotation stage over the activity text and stores a genuine
     /// `SessionEvent::LinkSpans` on the session's event stream (stage-produced,
     /// not hand-authored). This guards the WebUI E2E's real-emission requirement.

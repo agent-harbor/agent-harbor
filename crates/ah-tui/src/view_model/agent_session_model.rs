@@ -137,12 +137,53 @@ pub struct OutputModal {
     pub body: String,
 }
 
+/// The shown timeline rows and the scroll's window of them
+/// ([`AgentSessionViewModel::timeline_window`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineWindow {
+    /// Activity indices of the rows the presentation shows, oldest first.
+    pub display: Vec<usize>,
+    /// The window is `display[start..end]`.
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The card count the last render fitted. Atomic so the view model stays
+/// `Sync` while the view records it through a shared reference; a clone
+/// copies the value.
+#[derive(Debug, Default)]
+struct FittedCards(std::sync::atomic::AtomicUsize);
+
+impl FittedCards {
+    fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, cards: usize) {
+        self.0.store(cards, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Clone for FittedCards {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(self.get()))
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentSessionViewModel {
     title: String,
     activity: Vec<AgentActivityRow>,
     scroll: usize,
+    /// The timeline window's size, in terminal rows, until a render reports
+    /// how many cards fit ([`Self::window_len`]).
     viewport_rows: usize,
+    /// How many cards the last render drew in the timeline area. A card is
+    /// several rows tall, so the window the scroll moves is counted in these
+    /// cards, not in `viewport_rows`: counted in rows it is several times
+    /// what the screen shows, and the cards above the drawn ones could not
+    /// be scrolled to.
+    fitted_cards: FittedCards,
     auto_follow: bool,
     fork_index: Option<usize>,
     show_fork_tooltip: bool,
@@ -408,6 +449,7 @@ impl AgentSessionViewModel {
             activity,
             scroll: 0,
             viewport_rows,
+            fitted_cards: FittedCards::default(),
             auto_follow: true,
             fork_index: None,
             show_fork_tooltip: false,
@@ -845,7 +887,11 @@ impl AgentSessionViewModel {
     }
 
     pub fn scroll_up(&mut self, delta: usize) {
+        // Scrolling up leaves the end, so the window stops following it
+        // (`timeline_window` keeps a following window at the end).
+        self.settle_scroll();
         self.scroll = self.scroll.saturating_sub(delta);
+        self.auto_follow = false;
         // Dock the hero card when scrolling up and it goes out of view.
         // The hero card is always the last activity row, so when scroll moves
         // such that it's no longer visible in the viewport, dock it.
@@ -854,7 +900,7 @@ impl AgentSessionViewModel {
 
     pub fn scroll_down(&mut self, delta: usize) {
         self.clamp_scroll();
-        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.display_len().saturating_sub(self.window_len());
         self.scroll = (self.scroll + delta).min(max_scroll);
         if self.scroll == max_scroll {
             self.auto_follow = true;
@@ -866,7 +912,7 @@ impl AgentSessionViewModel {
     pub fn scroll_to_end(&mut self) {
         // The scroll counts the rows the presentation shows (a collapsed
         // group is one), as `visible_indices` does.
-        self.scroll = self.display_len().saturating_sub(self.viewport_rows);
+        self.scroll = self.display_len().saturating_sub(self.window_len());
         self.auto_follow = true;
         // Undock hero when at end of document
         self.is_hero_docked = false;
@@ -886,7 +932,7 @@ impl AgentSessionViewModel {
 
         // The hero's place among the shown rows (a collapsed group is one).
         let hero_idx = self.display_len().saturating_sub(1);
-        let viewport_end = self.scroll + self.viewport_rows;
+        let viewport_end = self.scroll + self.window_len();
 
         // Hero is out of view if its index is beyond the viewport
         let hero_out_of_view = hero_idx >= viewport_end;
@@ -902,8 +948,21 @@ impl AgentSessionViewModel {
     /// Without clamping the scroll offset becomes stale, `visible_indices()`
     /// returns an empty range, and the viewport goes blank (the "overscroll"
     /// bug observed in Codex sessions).
+    /// Set the scroll to the window as `timeline_window` draws it: the end
+    /// while following it, otherwise clamped. The cards that fit can change
+    /// between renders, which moves a following window's start without a
+    /// scroll step, so a step taken from the stored offset would start from
+    /// a window that was never drawn.
+    fn settle_scroll(&mut self) {
+        if self.auto_follow {
+            self.scroll = self.display_len().saturating_sub(self.window_len());
+        } else {
+            self.clamp_scroll();
+        }
+    }
+
     fn clamp_scroll(&mut self) {
-        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.display_len().saturating_sub(self.window_len());
         if self.scroll > max_scroll {
             self.scroll = max_scroll;
         }
@@ -943,14 +1002,53 @@ impl AgentSessionViewModel {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
+        let window = self.timeline_window();
+        window.display[window.start..window.end].to_vec()
+    }
+
+    /// The rows the timeline shows and the window of them the scroll selects.
+    ///
+    /// The view draws the window's cards bottom-anchored, ending at
+    /// `window.end`, and fills any room left above them with the cards before
+    /// `window.start`, so the screen is full wherever the window is.
+    pub fn timeline_window(&self) -> TimelineWindow {
         // The rows the presentation shows (AFP): a collapsed group is its first
         // member's index, which the view draws as the group's card.
         let display = self.display_indices();
+        let window = self.window_len();
         // Defensively clamp scroll to avoid empty ranges when activity shrank.
-        let max_scroll = display.len().saturating_sub(self.viewport_rows);
-        let scroll = self.scroll.min(max_scroll);
-        let end = (scroll + self.viewport_rows).min(display.len());
-        display[scroll..end].to_vec()
+        let max_scroll = display.len().saturating_sub(window);
+        // A window that follows the end stays at the end even when the number
+        // of cards that fit changed since the scroll was set (a resize, or
+        // taller cards): otherwise the newest cards would drop out of view.
+        let start = if self.auto_follow {
+            max_scroll
+        } else {
+            self.scroll.min(max_scroll)
+        };
+        let end = (start + window).min(display.len());
+        TimelineWindow {
+            display,
+            start,
+            end,
+        }
+    }
+
+    /// How many shown rows the scroll moves the window by and the window
+    /// holds: the cards the last render fitted, or `viewport_rows` before
+    /// any render reported it.
+    pub fn window_len(&self) -> usize {
+        match self.fitted_cards.get() {
+            0 => self.viewport_rows.max(1),
+            fitted => fitted.min(self.viewport_rows).max(1),
+        }
+    }
+
+    /// Record how many cards the render just drew in the timeline area (see
+    /// `fitted_cards`). Called by the view with a shared reference, as it
+    /// renders from one.
+    pub fn record_fitted_cards(&self, cards: usize) {
+        self.fitted_cards.set(cards);
     }
 
     /// How many rows the presentation shows: what the scroll counts.
@@ -1249,7 +1347,7 @@ impl AgentSessionViewModel {
         if let Some(cursor) = self.search_cursor {
             if let Some(&idx) = self.search_matches.get(cursor) {
                 self.selected = Some(idx);
-                self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+                self.scroll = idx.saturating_sub(self.window_len() / 2);
                 self.clamp_scroll();
                 self.auto_follow = false;
             }
@@ -1801,6 +1899,7 @@ impl AgentSessionViewModel {
         if self.activity.is_empty() {
             return;
         }
+        self.settle_scroll();
 
         // In the rows the presentation shows (AFP): a collapsed group is one
         // stop, at its card; the scroll counts the same rows.
@@ -1812,7 +1911,7 @@ impl AgentSessionViewModel {
             Some(selected) => Self::display_position(&display, selected),
             None => display.len() - 1,
         };
-        let viewport_bottom = (self.scroll + self.viewport_rows).min(display.len());
+        let viewport_bottom = (self.scroll + self.window_len()).min(display.len());
 
         // Off-screen re-entry: if selection is below viewport, jump to bottommost visible
         let new = if current >= viewport_bottom {
@@ -1847,6 +1946,7 @@ impl AgentSessionViewModel {
         if self.activity.is_empty() {
             return;
         }
+        self.settle_scroll();
 
         let display = self.display_indices();
         if display.is_empty() {
@@ -1868,9 +1968,9 @@ impl AgentSessionViewModel {
         self.selected = Some(display[new]);
 
         // Adjust scroll if needed to keep selection visible
-        let bottom = self.scroll + self.viewport_rows;
+        let bottom = self.scroll + self.window_len();
         if new >= bottom {
-            self.scroll = new.saturating_sub(self.viewport_rows).saturating_add(1);
+            self.scroll = new.saturating_sub(self.window_len()).saturating_add(1);
             self.clamp_scroll();
         }
 
@@ -1895,7 +1995,7 @@ impl AgentSessionViewModel {
 
         let current = self.fork_index.unwrap_or(0);
         let step = delta.unsigned_abs() as usize;
-        let viewport_bottom = (self.scroll + self.viewport_rows).min(len);
+        let viewport_bottom = (self.scroll + self.window_len()).min(len);
 
         let new = if delta.is_negative() {
             // Moving up (previous snapshot)
@@ -2081,6 +2181,8 @@ impl AgentSessionViewModel {
     }
 
     fn handle_operation_timeline(&mut self, op: KeyboardOperation) -> Option<AgentSessionMsg> {
+        // Every timeline step starts from the window as it was drawn.
+        self.settle_scroll();
         match op {
             KeyboardOperation::MoveToNextLine => {
                 self.move_selection_down(1);
@@ -2105,14 +2207,14 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ScrollDownOneScreen => {
-                self.scroll_down(self.viewport_rows.max(1));
-                self.move_selection_down(self.viewport_rows.max(1));
+                self.scroll_down(self.window_len());
+                self.move_selection_down(self.window_len());
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ScrollUpOneScreen => {
                 self.auto_follow = false;
-                self.scroll_up(self.viewport_rows.max(1));
-                self.move_selection_up(self.viewport_rows.max(1));
+                self.scroll_up(self.window_len());
+                self.move_selection_up(self.window_len());
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::MoveToNextField => {
@@ -2351,7 +2453,7 @@ impl AgentSessionViewModel {
         self.search_cursor = Some(next);
         let idx = self.search_matches[next];
         self.selected = Some(idx);
-        self.scroll = idx.saturating_sub(self.viewport_rows / 2);
+        self.scroll = idx.saturating_sub(self.window_len() / 2);
         self.clamp_scroll();
         self.auto_follow = false;
     }

@@ -1747,25 +1747,34 @@ pub fn render_agent_session(
         height: tl_center_raw.height,
     };
 
-    let visible_indices: Vec<usize> =
-        vm.visible_indices().into_iter().filter(|idx| *idx != hero_idx).collect();
+    // The scroll's window of the shown rows. The hero card is drawn in its
+    // own area below the timeline.
+    let window = vm.timeline_window();
+    let shown_until_end: Vec<usize> = window.display[..window.end]
+        .iter()
+        .copied()
+        .filter(|idx| *idx != hero_idx)
+        .collect();
 
     // Bottom-anchored layout: new cards appear at the bottom (just above hero/task entry),
-    // pushing older cards up. We render from bottom to top.
+    // pushing older cards up. We render from bottom to top, starting at the
+    // window's last card and continuing past the window's first one while
+    // there is room, so the screen is full wherever the window is.
     //
     // First pass: calculate heights and determine which cards fit
-    let mut card_data: Vec<(usize, Card, u16, bool, bool)> = Vec::new();
+    type FittedCard = (usize, Card, u16, bool, bool);
+    let mut card_data: Vec<FittedCard> = Vec::new();
     let mut total_height: u16 = 0;
-    for idx in visible_indices.iter().rev() {
-        let row = &vm.activity()[*idx];
-        let dimmed = vm.is_event_dimmed(*idx);
+    let fit_card = |idx: usize, card_data: &mut Vec<FittedCard>, total_height: &mut u16| -> bool {
+        let row = &vm.activity()[idx];
+        let dimmed = vm.is_event_dimmed(idx);
         // An unanswered blocking AGENT QUESTION gets the blocked accent.
         let blocked = matches!(
             row,
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
         // A collapsed run (AFP-AREQ3) or turn (level 0) is one card.
-        let data = match vm.collapsed_group_at(*idx) {
+        let data = match vm.collapsed_group_at(idx) {
             Some(group) => format_group_card(&group, theme),
             None => format_activity_row(row, theme, dimmed, render_now),
         };
@@ -1776,15 +1785,43 @@ pub fn render_agent_session(
         } else {
             height + 1
         };
-        if total_height + needed > tl_center.height {
+        if *total_height + needed > tl_center.height {
+            return false;
+        }
+        *total_height += needed;
+        card_data.push((idx, data, height, dimmed, blocked));
+        true
+    };
+    for idx in shown_until_end.iter().rev() {
+        if !fit_card(*idx, &mut card_data, &mut total_height) {
             break;
         }
-        total_height += needed;
-        card_data.push((*idx, data, height, dimmed, blocked));
     }
-
     // Reverse to get chronological order (oldest first) for rendering top-to-bottom
     card_data.reverse();
+    // A window scrolled to the top shows the first card: when the cards
+    // ending at the window's end do not all fit (they are taller than the
+    // ones the window was sized by), lay the screen out from the first card
+    // down instead, or the first cards could not be scrolled to.
+    let first_shown = window.display.iter().copied().find(|idx| *idx != hero_idx);
+    if !vm.auto_follow()
+        && window.start == 0
+        && first_shown.is_some()
+        && card_data.first().map(|card| card.0) != first_shown
+    {
+        card_data.clear();
+        total_height = 0;
+        let shown: Vec<usize> =
+            window.display.iter().copied().filter(|idx| *idx != hero_idx).collect();
+        for idx in shown {
+            if !fit_card(idx, &mut card_data, &mut total_height) {
+                break;
+            }
+        }
+    }
+    // The scroll counts its window in the cards that fit (see
+    // `AgentSessionViewModel::window_len`).
+    vm.record_fitted_cards(card_data.len());
 
     // Second pass: render cards from top of available space, but positioned so that
     // the last card is at the bottom of tl_center (anchored to hero card area)

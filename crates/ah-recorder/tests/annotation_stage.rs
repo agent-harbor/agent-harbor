@@ -500,3 +500,41 @@ fn test_rows_without_a_newline_anchor_are_placed_by_row() {
     assert_eq!(link.spans[0].anchor_byte, UNKNOWN_ANCHOR_BYTE);
     assert_eq!((link.spans[0].start, link.spans[0].end), (8, 18));
 }
+
+/// The command output `ah serve` logs from its command-trace bridge is
+/// annotated like every event text: the recorder makes the same `Log` event
+/// from the same traced chunk (`ah_core::command_trace_log_event`) and the
+/// stage marks it. Its batch carries the text, because a `Log` event's
+/// millisecond timestamp is shared by the chunks a quick command prints
+/// (`specs/Clickable-Identifiers.md` § "Source-map format"); a thought's batch
+/// does not.
+#[test]
+fn test_log_event_batch_carries_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    workspace(dir.path(), &["src/parser.rs"]);
+    let mut stage = AnnotationStage::new(StageConfig::for_workspace(dir.path())).unwrap();
+    let text = "error: unused variable at src/parser.rs:3";
+    let log = SessionEvent::log(
+        ah_rest_api_contract::SessionLogLevel::Error,
+        text.to_string(),
+        Some("42".to_string()),
+        1_700_000_000_123,
+    );
+    let batches = stage.annotate_event(&log);
+    let batch = identifier_batches(&batches);
+    assert_eq!(batch.len(), 1, "{batches:?}");
+    assert_eq!(batch[0].event_timestamp, 1_700_000_000_123);
+    assert_eq!(batch[0].line_text, text.as_bytes());
+    let start = text.find("src/parser.rs").unwrap() as u32;
+    assert_eq!(
+        relative(&batch[0].spans, start),
+        vec![("file".to_string(), 0, "src/parser.rs:3".len() as u32, vec!["file:src/parser.rs".to_string()])]
+    );
+    // A `Log` batch is never written as `LinkSpans`, which a reader would
+    // attach to another card.
+    assert!(!batches.iter().any(|e| matches!(e, SessionEvent::LinkSpans(_))));
+
+    let thought = stage.annotate_event(&SessionEvent::thought(text.to_string(), None, 1_700_000_000_124));
+    let thought = identifier_batches(&thought);
+    assert!(thought[0].line_text.is_empty());
+}

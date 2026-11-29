@@ -6,11 +6,14 @@
 # the path is in the session's event text (the assistant message, which the
 # recorder records as a thought) and on the agent's own terminal. The workspace
 # the test prepares holds `src/foo.rs`; the answer also names `src/missing.rs`,
-# which is no workspace file and must stay unmarked.
+# which is no workspace file and must stay unmarked. Before answering, the
+# agent runs a shell command whose output names `src/bar.rs`, so a path is in a
+# tool result too (on the agent's terminal and in the recorded tool result).
+# The command spells the path with `%s`, so only its output names the file.
 #
 # Driven by tests/e2e-tests/acp-client-runs-scenario/tests/clickable_identifiers_matrix.rs.
 name: clickable-identifiers-file-path
-description: An agent cites an existing workspace file and a path that names no file
+description: An agent's shell command prints a workspace file, and its answer cites another and a path that names no file
 tags: [clickable-identifiers, file-path]
 
 acp:
@@ -27,6 +30,16 @@ timeline:
 
   - sessionStart:
       sessionId: 'clickable-identifiers-file-path'
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: clk-helpers
+      args:
+        command: "printf 'helpers live in src/%s.rs\\n' bar"
+        description: 'Show where the helpers live'
+      result: |
+        helpers live in src/bar.rs
+      status: ok
 
   - llmResponse:
       - assistant:

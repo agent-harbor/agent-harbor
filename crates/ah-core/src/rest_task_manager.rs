@@ -199,6 +199,87 @@ where
     }
 }
 
+/// The `Log` session event a command-trace bridge's event becomes on the
+/// session's event stream: a traced command's start, a chunk of its output
+/// (stdout at `info`, stderr at `error`) and its end. `None` for every other
+/// event and for an output chunk that is only whitespace.
+///
+/// This is the one conversion: `ah serve`'s bridge makes the session's events
+/// with it, and the recorder in front of that bridge makes the same events
+/// from the same traced requests to annotate their text
+/// (`specs/Clickable-Identifiers.md` § "Where the one filter sits"), so the
+/// annotation stage's batches name events that exist, by their timestamp
+/// and text.
+pub fn command_trace_log_event(event: &SessionEvent) -> Option<ah_rest_api_contract::SessionEvent> {
+    use ah_rest_api_contract::SessionLogLevel;
+    let millis = |ts: &chrono::DateTime<chrono::Utc>| ts.timestamp_millis().max(0) as u64;
+    match event {
+        SessionEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            cwd,
+            ts,
+            ..
+        } => {
+            let cmd_line = if args.is_empty() {
+                executable.clone()
+            } else {
+                format!("{} {}", executable, args.join(" "))
+            };
+            let cwd_info = cwd.as_ref().map(|c| format!(" in {c}")).unwrap_or_default();
+            Some(ah_rest_api_contract::SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("[cmd:start] {cmd_line} (pid={pid}{cwd_info})"),
+                Some(execution_id.clone()),
+                millis(ts),
+            ))
+        }
+        SessionEvent::CommandChunk {
+            execution_id,
+            data,
+            is_stderr,
+            ts,
+        } => {
+            let message = String::from_utf8_lossy(data).to_string();
+            if message.trim().is_empty() {
+                return None;
+            }
+            let level = if *is_stderr {
+                SessionLogLevel::Error
+            } else {
+                SessionLogLevel::Info
+            };
+            Some(ah_rest_api_contract::SessionEvent::log(
+                level,
+                message,
+                Some(execution_id.clone()),
+                millis(ts),
+            ))
+        }
+        SessionEvent::CommandEnd {
+            execution_id,
+            exit_code,
+            signal,
+            ts,
+        } => {
+            let status = match (exit_code, signal) {
+                (Some(code), _) => format!("exit_code={code}"),
+                (None, Some(sig)) => format!("signal={sig}"),
+                (None, None) => "unknown".to_string(),
+            };
+            Some(ah_rest_api_contract::SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("[cmd:end] {status}"),
+                Some(execution_id.clone()),
+                millis(ts),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Convert a contract [`ah_rest_api_contract::SessionEvent`] into the core
 /// [`SessionEvent`] that drives the TUI's
 /// `AgentSessionViewModel::handle_session_event` and the Agent Activity

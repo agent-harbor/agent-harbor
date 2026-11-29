@@ -8977,6 +8977,7 @@ async fn start_passthrough_anti_halting(
     setup: ah_agents::LiveAntiHaltingSetup,
     events: mpsc::UnboundedSender<SessionEvent>,
     agent_commands: broadcast::Sender<AgentCommandEvent>,
+    trace_events: broadcast::Sender<CoreSessionEvent>,
     env_vars: &mut Vec<(String, String)>,
 ) -> Option<(
     ah_core::task_manager_wire::ScopedSocketPath,
@@ -9006,8 +9007,9 @@ async fn start_passthrough_anti_halting(
     }
     // The monitor is fed directly, and the agent's commands
     // (`agent_commands`) feed the session's command spans when it exports;
-    // nothing subscribes to the bridge's broadcast of every trace event.
-    let (trace_events, _) = broadcast::channel::<CoreSessionEvent>(1);
+    // the bridge's broadcast of every trace event (`trace_events`) feeds the
+    // annotation of the command output the launcher's bridge logs
+    // (`annotate_relayed_command_output`).
     match CommandTraceBridge::start(config, trace_events).await {
         Ok(bridge) => {
             env_vars.extend(command_trace_shim_env_vars(socket.path(), None));
@@ -9176,6 +9178,63 @@ async fn feed_annotation_batches(feed: &PassthroughFeed, batches: Vec<SessionEve
         }
     }
     true
+}
+
+/// The batches the annotation stage yields for the `Log` event that the
+/// launcher's command-trace bridge makes from `event`, one of the traced
+/// requests this recorder's bridge relays to it
+/// (`specs/Clickable-Identifiers.md` § "Where the one filter sits"). The
+/// recorder makes the same event with the same conversion
+/// (`ah_core::command_trace_log_event`), so the batches name that event by
+/// its timestamp and carry its text; the event itself is the launcher's to
+/// write. Empty for a trace event that becomes no `Log` event.
+fn relayed_command_output_batches(
+    stage: &ah_recorder::SharedAnnotationStage,
+    event: &CoreSessionEvent,
+) -> Vec<SessionEvent> {
+    match ah_core::command_trace_log_event(event) {
+        Some(log) => lock_annotation_stage(stage).annotate_event(&log),
+        None => Vec::new(),
+    }
+}
+
+/// Annotate the command output the launcher's command-trace bridge logs for
+/// this session (`relayed_command_output_batches`) and write the batches to
+/// the passthrough recording and the session's event sink, until the trace
+/// broadcast closes or the recording ends.
+async fn annotate_relayed_command_output(
+    mut trace: broadcast::Receiver<CoreSessionEvent>,
+    feed: PassthroughFeed,
+    sink: Option<mpsc::Sender<SessionEvent>>,
+) {
+    let Some(stage) = feed.annotation.clone() else {
+        return;
+    };
+    loop {
+        let event = match trace.recv().await {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!(skipped, "Command output arrived faster than it was annotated; some is unmarked");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        let batches = relayed_command_output_batches(&stage, &event);
+        if batches.is_empty() {
+            continue;
+        }
+        if let Some(sink) = sink.as_ref() {
+            for batch in &batches {
+                if sink.send(batch.clone()).await.is_err() {
+                    debug!("Passthrough structured-event receiver closed");
+                    break;
+                }
+            }
+        }
+        if !feed_annotation_batches(&feed, batches).await {
+            break;
+        }
+    }
 }
 
 /// Deliver one event the native session-file watcher parsed: to the live
@@ -9592,6 +9651,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             child_path.as_deref(),
         ),
     };
+    // Every trace event the bridge below receives. When a launcher's bridge
+    // sits behind it (`AH_CMDTRACE_SOCKET`, `ah serve` with command tracing),
+    // the command output that bridge logs is annotated from here; the
+    // receiver is taken before the agent starts so no output is missed.
+    let (relayed_trace_tx, _) = broadcast::channel::<CoreSessionEvent>(1024);
+    let relayed_trace_rx = env::var_os("AH_CMDTRACE_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(|_| relayed_trace_tx.subscribe());
     let anti_halting_bridge = match args
         .anti_halting
         .clone()
@@ -9617,6 +9684,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     *setup,
                     anti_halting_events_tx,
                     passthrough_trace_events.clone(),
+                    relayed_trace_tx.clone(),
                     &mut env_vars,
                 )
                 .await
@@ -10360,6 +10428,20 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         }
     }
 
+    // The command output the launcher's bridge logs, annotated as it is
+    // relayed (`annotate_relayed_command_output`). Without the bridge above
+    // nothing reaches the launcher's bridge either, so nothing is annotated.
+    drop(relayed_trace_tx);
+    let relayed_output_annotation = relayed_trace_rx
+        .filter(|_| anti_halting_bridge.is_some())
+        .map(|trace| {
+            tokio::spawn(annotate_relayed_command_output(
+                trace,
+                feed_tx.clone(),
+                event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+            ))
+        });
+
     // M10: record the live monitor's session events (resume confirmations)
     // in the recording and on the REST socket. The recorder stops native
     // producers when the child exits (`session_watcher_stop`) and waits for
@@ -10603,6 +10685,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     }
     if let Some(forwarder) = anti_halting_forwarder {
         let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
+    }
+    // The bridge has shut down, so its broadcast is closed: the last command
+    // output's batches are written before the terminal status.
+    if let Some(task) = relayed_output_annotation {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
     // Every captured request reaches the session before its terminal status.
     if let Some(forwarder) = llm_request_forwarder {
@@ -11607,6 +11694,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // so we don't miss any events.
     let (cmdtrace_event_tx, _) = broadcast::channel::<CoreSessionEvent>(256);
     let mut cmdtrace_event_rx = cmdtrace_event_tx.subscribe();
+    // When a launcher's bridge sits behind this recorder's
+    // (`AH_CMDTRACE_SOCKET`, `ah serve` with command tracing), the command
+    // output it logs is annotated here, from the same traced requests
+    // (`relayed_command_output_batches`).
+    let mut relayed_trace_rx = env::var_os("AH_CMDTRACE_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(|_| cmdtrace_event_tx.subscribe());
     // The agent's commands among the traced processes, placed by the
     // Anti-Halting Monitor's rule whether or not the monitor runs: what the
     // shim snapshot trigger and the command spans below work on
@@ -14694,6 +14788,33 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         if let Some((cols, rows)) = resize {
                             if let Err(e) = pty_control.resize(cols, rows) {
                                 warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
+                            }
+                        }
+                    }
+                    // The command output the launcher's bridge logs: the
+                    // stage marks the same `Log` events it makes and the
+                    // batches go to the recording and the daemon
+                    // (`specs/Clickable-Identifiers.md` § "Where the one
+                    // filter sits").
+                    relayed = async {
+                        match relayed_trace_rx.as_mut() {
+                            Some(rx) => Some(rx.recv().await),
+                            None => future::pending().await,
+                        }
+                    } => {
+                        match relayed {
+                            Some(Ok(event)) => {
+                                if let Some(log) = ah_core::command_trace_log_event(&event) {
+                                    if let Err(error) = session.annotate_event(&log) {
+                                        warn!(%error, "Failed to write the annotation of logged command output");
+                                    }
+                                }
+                            }
+                            Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                                warn!(skipped, "Command output arrived faster than it was annotated; some is unmarked");
+                            }
+                            Some(Err(broadcast::error::RecvError::Closed)) | None => {
+                                relayed_trace_rx = None;
                             }
                         }
                     }

@@ -836,3 +836,102 @@ fn test_focus_change_preserves_offscreen_selection() {
         "Down should re-enter from off-screen after focus changes"
     );
 }
+
+// --------------------------------------------------------------------------
+// Every card can be scrolled to
+// --------------------------------------------------------------------------
+
+/// The screen of one render of the view at `width` x `height`.
+fn rendered_text(vm: &AgentSessionViewModel, width: u16, height: u16) -> String {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|f| {
+            ah_tui::view::agent_session_view::render_agent_session(f, vm, &Theme::default(), None)
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let mut text = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            text.push_str(buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// A card is several rows tall, so a short terminal shows only the last few
+/// cards of a timeline that the view's row count (`terminal rows - 4`, as
+/// the session loop builds it) would call one screen. PageUp must still
+/// bring every older card into view, and End the newest back
+/// (`specs/Clickable-Identifiers.md` CLK-AREQ4, CLK-AREQ6: a mark on a card
+/// no scroll step displays cannot be clicked).
+#[test]
+fn test_every_card_is_reachable_by_page_up_in_a_short_terminal() {
+    const WIDTH: u16 = 100;
+    const HEIGHT: u16 = 30;
+    let events = create_scrollable_timeline(12);
+    let mut vm = vm_with_events("short-terminal", events, usize::from(HEIGHT) - 4);
+
+    let first_card = "Fix the authentication bug";
+    let newest_card = "cargo test";
+    let mut screen = rendered_text(&vm, WIDTH, HEIGHT);
+    assert!(
+        screen.contains(newest_card),
+        "the newest card is in view:\n{screen}"
+    );
+    assert!(
+        !screen.contains(first_card),
+        "the fixture must not fit one screen, or it shows nothing:\n{screen}"
+    );
+
+    // Each PageUp shows older cards, until the first one is in view.
+    let mut presses = 0;
+    while !screen.contains(first_card) {
+        assert!(
+            presses < 12,
+            "the first card never came into view:\n{screen}"
+        );
+        let before = screen.clone();
+        vm.handle_key_with_minor_modes(key(KeyCode::PageUp));
+        screen = rendered_text(&vm, WIDTH, HEIGHT);
+        presses += 1;
+        assert_ne!(
+            screen, before,
+            "PageUp #{presses} did not scroll the timeline"
+        );
+    }
+    assert!(
+        !screen.contains(newest_card),
+        "scrolled to the top, the newest card is out of view:\n{screen}"
+    );
+
+    // Every step card was on one of the screens on the way: walk back down.
+    let mut seen: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let collect = |screen: &str, seen: &mut std::collections::BTreeSet<usize>| {
+        for step in 1..=10 {
+            if screen.contains(&format!("Analyzing step {step} of the fix")) {
+                seen.insert(step);
+            }
+        }
+    };
+    collect(&screen, &mut seen);
+    for _ in 0..12 {
+        vm.handle_key_with_minor_modes(key(KeyCode::PageDown));
+        screen = rendered_text(&vm, WIDTH, HEIGHT);
+        collect(&screen, &mut seen);
+    }
+    assert_eq!(
+        seen.len(),
+        10,
+        "every card was shown by some scroll step: {seen:?}"
+    );
+
+    vm.handle_key_with_minor_modes(key(KeyCode::End));
+    screen = rendered_text(&vm, WIDTH, HEIGHT);
+    assert!(
+        screen.contains(newest_card),
+        "End shows the newest card:\n{screen}"
+    );
+}

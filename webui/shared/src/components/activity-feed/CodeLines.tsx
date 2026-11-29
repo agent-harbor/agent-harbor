@@ -40,6 +40,17 @@ export interface CodeLinesProps {
    * drawn in this mode.
    */
   wrap?: boolean;
+  /**
+   * What a line shows instead of its plain text (a line with clickable
+   * marks); `undefined` shows the plain text. Receives the line and its
+   * index into `lines`.
+   */
+  lineContent?: ((line: string, index: number) => JSX.Element | undefined) | undefined;
+}
+
+/** A line's text cell content: the caller's rendering of it, else the plain text. */
+function lineText(props: CodeLinesProps, line: string, index: number): JSX.Element {
+  return props.lineContent?.(line, index) ?? (line === '' ? ' ' : line);
 }
 
 /** Digit count of a line number (≥ 1). */
@@ -70,7 +81,7 @@ function WrappedLines(props: CodeLinesProps) {
               <span class="af-code-ln" data-ln={first() + i()} aria-hidden="true">
                 {first() + i()}
               </span>
-              <span class="af-code-text">{line === '' ? ' ' : line}</span>
+              <span class="af-code-text">{lineText(props, line, i())}</span>
             </div>
           )}
         </For>
@@ -154,7 +165,7 @@ export function CodeLines(props: CodeLinesProps) {
                 data-stderr={err(i()) ? '' : undefined}
                 data-type={kind(i())}
               >
-                <span class="af-code-text">{line === '' ? ' ' : line}</span>
+                <span class="af-code-text">{lineText(props, line, i())}</span>
               </div>
             )}
           </For>

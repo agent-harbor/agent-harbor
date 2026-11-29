@@ -149,9 +149,13 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
 - [ ] Move the file kind onto the registry and the stage; delete the second resolver at the
   =ah serve= forwarding seam (FM3, FM4) and the raw-byte scanner, so no code recognizes
   identifiers outside the stage. No viewer contains identifier detection.
-- [ ] Point the code and generated-API comments that still cite the former spec name
+- [x] Point the code and generated-API comments that still cite the former spec name
   (=Click-To-Open-File.md=, in =crates/=, =js-libs/=, =webui/= and the generated =openapi.json=
   copies) at =specs/Clickable-Identifiers.md=, regenerating the generated files with their generator.
+  Evidence: =git grep -nE 'Click-[Tt]o-Open-File|Click-To-Open' -- crates js-libs webui public-repo=
+  finds nothing; the last three citations (=crates/ah-rest-server/src/mock_control.rs=) now name
+  =specs/Clickable-Identifiers.md=. No generated =openapi.json= copy carried the old name, so
+  nothing was regenerated.
 - [x] Keep the wire format and the replay property: spans live in the AHR as =RecAgentEvent=
   records and replay reproduces them.
 - [ ] Every previously passing file-path test still passes unchanged (the file kind's behavior

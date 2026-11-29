@@ -8,13 +8,14 @@
 //! `e2e_file_path_click_still_opens_on_every_surface`: a REAL third-party
 //! agent (Codex, in its native terminal UI) runs the scenario
 //! `tests/scenarios/clickable-identifiers/file-path.yaml` under the production
-//! recorder (`ah agent record`). The agent answers with a sentence citing a
-//! workspace file, `src/foo.rs`, and a path that names no file,
-//! `src/missing.rs`. The recorder's annotation stage, the one place that
-//! recognizes identifiers, marks the citation on the agent's terminal grid and
-//! in the message event, and writes the marks into the recording. The test
-//! then shows that one recording on each surface below and clicks the cited
-//! path:
+//! recorder (`ah agent record`). The agent first runs a shell command whose
+//! output names a workspace file, `src/bar.rs` (a path in a tool result), then
+//! answers with a sentence citing another, `src/foo.rs`, and a path that names
+//! no file, `src/missing.rs`. The recorder's annotation stage, the one place
+//! that recognizes identifiers, marks both paths on the agent's terminal grid
+//! and in the events (the tool result and the message), and writes the marks
+//! into the recording. The test then shows that one recording on each surface
+//! below and clicks each of the two paths:
 //!
 //! 1. **native-TUI view** of the terminal SessionViewer: the real viewer
 //!    (`click_to_open_harness --ahr`, which replays the recording and places
@@ -58,13 +59,17 @@ use tui_testing::TestedTerminalProgram;
 /// The recorder's (and viewer's) terminal size.
 const COLS: u16 = 100;
 const ROWS: u16 = 30;
-/// The window of the Agent Activity view: tall enough for every card of the
-/// recording, which is a dozen cards of up to five rows each.
-const ACTIVITY_ROWS: u16 = 90;
+/// Most PageUp presses the Agent Activity view may need to bring the
+/// citation's card back into view (the recording has about a dozen cards).
+const MAX_PAGE_UPS: usize = 12;
 /// The workspace file the agent cites.
 const CITED: &str = "src/foo.rs";
 /// A path the agent cites that names no file.
 const MISSING: &str = "src/missing.rs";
+/// The workspace file the agent's shell command prints (a tool result).
+const TOOL_CITED: &str = "src/bar.rs";
+/// What `src/bar.rs` holds: shown once a click opened the file.
+const BAR_CONTENT: &str = "HELPERS-DEFINED-IN-BAR";
 /// Text of the last card the Agent Activity view shows for a recording.
 const LAST_CARD: &str = "TurnEnded";
 /// What `src/foo.rs` holds: shown once a click opened the file.
@@ -187,6 +192,27 @@ fn marked_texts(recording: &Recording, source: u8) -> Vec<(String, String)> {
 /// the grid and in the message, written also as `LinkSpans` (which the
 /// viewers of this pin place), and the path that names no file unmarked.
 fn check_recorded_marks(recording: &Recording) -> Result<()> {
+    // The path the shell command printed: marked on the grid and in the
+    // recorded tool result's text.
+    let tool_key = format!("file:{TOOL_CITED}");
+    for (source, name) in [
+        (SPAN_TERMINAL, "terminal grid"),
+        (SPAN_ACTIVITY, "tool result text"),
+    ] {
+        let marks = marked_texts(recording, source);
+        anyhow::ensure!(
+            marks.iter().any(|(text, k)| text == TOOL_CITED && *k == tool_key),
+            "the {name} occurrence of {TOOL_CITED} is marked in the recording: {marks:?}"
+        );
+    }
+    anyhow::ensure!(
+        recording.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::ToolResult(result)
+                if String::from_utf8_lossy(&result.tool_output).contains(TOOL_CITED)
+        )),
+        "the recording holds the tool result that prints {TOOL_CITED}"
+    );
     let key = format!("file:{CITED}");
     for (source, name) in [
         (SPAN_TERMINAL, "terminal grid"),
@@ -221,17 +247,11 @@ async fn click_in_session_viewer(
     view: &str,
     workspace: &Path,
     ahr: &Path,
+    (target, content): (&str, &str),
     log: &mut TestLog,
 ) -> Result<()> {
-    // The Agent Activity view holds the whole recorded timeline only when its
-    // window is tall enough for every card (a card is several rows tall and
-    // the view keeps the newest in view), so it is shown in a tall window;
-    // the native view is the agent's own screen size.
-    let rows = if view == "activity" {
-        ACTIVITY_ROWS
-    } else {
-        ROWS
-    };
+    // Both views are shown at the agent's own screen size.
+    let rows = ROWS;
     let mut runner = TestedTerminalProgram::new(viewer.to_string_lossy().into_owned())
         .arg("--view")
         .arg(view)
@@ -249,26 +269,33 @@ async fn click_in_session_viewer(
         .await
         .context("spawn the session viewer")?;
     let outcome = async {
-        runner
-            .wait_for_text(CITED, Duration::from_secs(30))
-            .await
-            .context("the citation is on screen")?;
         if view == "activity" {
-            wait_for_settled_view(&mut runner, log).await?;
+            wait_for_settled_view(&mut runner, target, log).await?;
+        } else {
+            runner
+                .wait_for_text(target, Duration::from_secs(30))
+                .await
+                .with_context(|| format!("{target} is on screen"))?;
         }
         log.line(format!(
-            "[{view}] screen before the click:\n{}",
+            "[{view}] screen before the click on {target}:\n{}",
             runner.screen_text()
         ));
-        let at = runner.click_text(CITED, 0).await.context("click the citation")?;
-        log.line(format!("[{view}] clicked {CITED} at {at:?}"));
-        runner
-            .wait_for_text(FOO_CONTENT, Duration::from_secs(15))
+        let at = runner
+            .click_text(target, 0)
             .await
-            .context("the clicked file opened (its content is on screen)")
+            .with_context(|| format!("click {target}"))?;
+        log.line(format!("[{view}] clicked {target} at {at:?}"));
+        runner
+            .wait_for_text(content, Duration::from_secs(15))
+            .await
+            .with_context(|| format!("the clicked file {target} opened (its content is on screen)"))
     }
     .await;
-    log.line(format!("[{view}] final screen:\n{}", runner.screen_text()));
+    log.line(format!(
+        "[{view}] final screen after {target}:\n{}",
+        runner.screen_text()
+    ));
     // Quit the viewer; the runner reaps its PTY child when dropped.
     let _ = runner.send("q").await;
     outcome
@@ -277,13 +304,16 @@ async fn click_in_session_viewer(
 /// The Agent Activity view turns the recording's events into cards one frame
 /// at a time and keeps the newest card in view, so the card that cites the
 /// path scrolls up as the later cards arrive (the recorder's own bookkeeping
-/// events follow the agent's answer). A click on the citation before the
-/// replay has settled lands on a card that has moved. Wait until the last
-/// recorded card is shown and the screen has stopped changing, then check the
-/// citation is on the settled screen; the click then lands where it was
-/// found.
+/// events follow the agent's answer) and, at the agent's screen size, out of
+/// view. A click on the citation before the replay has settled lands on a
+/// card that has moved. Wait until the last recorded card is shown and the
+/// screen has stopped changing, then scroll up with PageUp, as a user would,
+/// until the citation is on the settled screen; the click then lands where it
+/// was found. The view must reach it: a timeline whose older cards no scroll
+/// step displays fails here.
 async fn wait_for_settled_view(
     runner: &mut tui_testing::TuiTestRunner,
+    target: &str,
     log: &mut TestLog,
 ) -> Result<()> {
     // The last card of every recording is the turn-ended notice.
@@ -292,13 +322,27 @@ async fn wait_for_settled_view(
         .await
         .context("the replay reached its last card")?;
     runner.wait_for_render(2_000, 300).await.context("the replay settled")?;
-    if runner.find_text(CITED).is_none() {
+    let mut page_ups = 0;
+    while runner.find_text(target).is_none() {
         log.line(format!(
-            "[activity] settled screen:\n{}",
+            "[activity] screen without {target} after {page_ups} PageUp:\n{}",
             runner.screen_text()
         ));
-        anyhow::bail!("the citation is not on the settled Agent Activity screen");
+        anyhow::ensure!(
+            page_ups < MAX_PAGE_UPS,
+            "{target} never came into view on the Agent Activity screen after \
+             {MAX_PAGE_UPS} PageUp presses"
+        );
+        let before = runner.screen_text();
+        runner.send("\x1b[5~").await.context("press PageUp")?;
+        runner.wait_for_render(2_000, 300).await.context("the scroll settled")?;
+        page_ups += 1;
+        anyhow::ensure!(
+            runner.screen_text() != before || runner.find_text(target).is_some(),
+            "PageUp did not scroll the Agent Activity timeline and {target} is not on screen"
+        );
     }
+    log.line(format!("[activity] {target} in view after {page_ups} PageUp"));
     Ok(())
 }
 
@@ -321,6 +365,8 @@ fn run_webui_surfaces(
             "cited": CITED,
             "content": FOO_CONTENT,
             "missing": MISSING,
+            "toolCited": TOOL_CITED,
+            "toolContent": BAR_CONTENT,
             "results": results,
         }))?,
     )?;
@@ -399,6 +445,10 @@ async fn e2e_file_path_click_still_opens_on_every_surface() -> Result<()> {
         workspace.path().join(CITED),
         format!("// {FOO_CONTENT}\npub fn parse() {{}}\n"),
     )?;
+    std::fs::write(
+        workspace.path().join(TOOL_CITED),
+        format!("// {BAR_CONTENT}\npub fn helper() {{}}\n"),
+    )?;
     let ahr = scratch.path().join("session.ahr");
     log.line(format!(
         "workspace={} scratch={}",
@@ -453,9 +503,22 @@ async fn e2e_file_path_click_still_opens_on_every_surface() -> Result<()> {
         ("native", "native-TUI view"),
         ("activity", "Agent Activity view"),
     ] {
-        let outcome = click_in_session_viewer(&viewer, view, workspace.path(), &ahr, &mut log)
-            .await
-            .map_err(|error| format!("{error:#}"));
+        // The path in the agent's answer, then the one in the tool result,
+        // each in a fresh viewer (a click leaves its file open).
+        let mut failures = Vec::new();
+        for target in [(CITED, FOO_CONTENT), (TOOL_CITED, BAR_CONTENT)] {
+            if let Err(error) =
+                click_in_session_viewer(&viewer, view, workspace.path(), &ahr, target, &mut log)
+                    .await
+            {
+                failures.push(format!("{}: {error:#}", target.0));
+            }
+        }
+        let outcome = if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("; "))
+        };
         outcomes.push((surface.to_string(), outcome));
     }
     match run_webui_surfaces(workspace.path(), &recording, scratch.path(), &mut log) {

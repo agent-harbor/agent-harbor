@@ -38,6 +38,7 @@ import { createExpansion } from '@agent-harbor/webui-shared/components/activity-
 import type { FeedSpacing } from '@agent-harbor/webui-shared/components/activity-feed/types';
 import type { LinkedText } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
 import type { LinkSpan } from '@agent-harbor/webui-shared/lib/hit-test';
+import { EventTextMarks } from '@agent-harbor/webui-shared/lib/event-text-marks';
 import {
   CARD_ROW_TYPES,
   renderCardContent,
@@ -225,6 +226,18 @@ export function ActivityFeed(props: ActivityFeedProps) {
   // The session event stream and initial REST activity load independently. On
   // a fast replay, a source map can arrive before the card it annotates.
   const pendingActivityLinkSpans = createPendingActivityLinkSpansSlot();
+  // The annotation stage's marks on event text (tool output, log lines),
+  // keyed by line text; fed every event in stream order, REST hydration and
+  // live alike (`specs/Clickable-Identifiers.md` § "Source-map format").
+  let eventTextMarks = new EventTextMarks();
+  const [eventTextMarksVersion, setEventTextMarksVersion] = createSignal(0);
+  const observeEventText = (event: SessionEvent) => {
+    if (eventTextMarks.observe(event)) setEventTextMarksVersion(v => v + 1);
+  };
+  const lineLinks = (line: string): LinkSpan[] => {
+    void eventTextMarksVersion();
+    return eventTextMarks.fileLinksOnLine(line);
+  };
 
   const triggerUpdate = () => setUpdateTrigger(value => value + 1);
 
@@ -347,6 +360,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     const hydrationPlan = planActivityLinkSpansHydration(scopedEvents);
     for (const event of scopedEvents) {
       questionLifecycle.observe(event);
+      observeEventText(event);
       const key = eventKey(event);
       const alreadyHydrated = hydratedInitialEventKeys.has(key);
 
@@ -405,6 +419,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
     if (sourceSessionId !== props.sessionId) return;
 
     if (questionLifecycle.observe(event) && questionLifecycle.apply(timelineVM)) triggerUpdate();
+    observeEventText(event);
 
     if (event.type === 'status' && isTerminalStatus(event.status)) {
       enterTerminalState(event.status as SessionStatus);
@@ -490,6 +505,8 @@ export function ActivityFeed(props: ActivityFeedProps) {
     pendingEvents = [];
     setPresentedEvents([]);
     pendingActivityLinkSpans.clear();
+    eventTextMarks = new EventTextMarks();
+    setEventTextMarksVersion(v => v + 1);
     lastActivityCardId = null;
     lastLiveActivityCardId = null;
     timelineVM = createTimelineVM();
@@ -1006,6 +1023,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
               seek={seek()}
               keepRowId={forkRowId()}
               linked={linked}
+              lineLinks={lineLinks}
               onOpenFileLink={props.onOpenFileLink}
               onOpenInRawLlm={props.onOpenInRawLlm}
               onOpenExchange={

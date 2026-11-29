@@ -213,10 +213,18 @@ impl EventTextMarks {
         if batch.source != SPAN_ACTIVITY || batch.spans.is_empty() {
             return changed;
         }
-        // The batch counts characters of its event's text; a batch for an
-        // event this view has not seen (or no longer holds) is not placed.
-        let Some(Some(text)) = self.texts.get(&batch.event_timestamp).cloned() else {
-            return changed;
+        // The batch counts characters of the text it carries (a `Log`
+        // event's, whose millisecond timestamp other events can share), else
+        // of its event's text; a batch for an event this view has not seen
+        // (or no longer holds) is not placed (`specs/Clickable-Identifiers.md`
+        // § "Source-map format").
+        let text = if batch.line_text.is_empty() {
+            let Some(Some(text)) = self.texts.get(&batch.event_timestamp).cloned() else {
+                return changed;
+            };
+            text
+        } else {
+            String::from_utf8_lossy(&batch.line_text).into_owned()
         };
         let lines = split_lines(&text);
         for span in &batch.spans {
@@ -439,6 +447,31 @@ mod tests {
         marks.observe(&thought("src/foo.rs", 6));
         marks.observe(&thought("src/foo.rs", 6));
         assert!(marks.observe(&batch(6, &[(0, 10, "src/foo.rs")])));
+    }
+
+    #[test]
+    fn a_batch_carrying_its_text_is_placed_on_it_when_its_timestamp_is_shared() {
+        // Two output chunks of one command, logged in one millisecond: the
+        // batch's `event_timestamp` names both, and the text it carries says
+        // which one its characters count.
+        let mut marks = EventTextMarks::default();
+        let log = |text: &str| SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            text.to_string(),
+            Some("7".to_string()),
+            5,
+        );
+        marks.observe(&log("running tests"));
+        marks.observe(&log("failure in src/lib.rs"));
+        let SessionEvent::IdentifierSpans(mut carried) = batch(5, &[(11, 21, "src/lib.rs")]) else {
+            unreachable!("batch builds an IdentifierSpans event");
+        };
+        assert!(!marks.observe(&SessionEvent::IdentifierSpans(carried.clone())));
+        carried.line_text = b"failure in src/lib.rs".to_vec();
+        assert!(marks.observe(&SessionEvent::IdentifierSpans(carried)));
+        let on_line = marks.marks_on_line("failure in src/lib.rs");
+        assert_eq!(on_line.len(), 1);
+        assert_eq!((on_line[0].start, on_line[0].end), (11, 21));
     }
 
     #[test]

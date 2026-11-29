@@ -13,6 +13,7 @@ import type { GuiStyle } from '../../lib/activity-feed/gui-styles.js';
 import type { Expansion } from './expansion.js';
 import type { LinkedText } from './ActivityFeedView.js';
 import type { OpenFileLinkHandler } from '../task-details/LinkifiedText.js';
+import type { LinkSpan } from '../../lib/hit-test.js';
 
 /** The session a feed shows. */
 export interface FeedSource {
@@ -63,6 +64,12 @@ export interface ActivityFeedViewProps {
   cardIdOf?: ((item: FeedItem) => string | undefined) | undefined;
   /** A row's text with its detected file-path links (M6 click-to-open). */
   linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
+  /**
+   * The file links on a displayed line of event text (a tool's output, a log
+   * line): the annotation stage's marks, keyed by the line's text
+   * (`EventTextMarks.fileLinksOnLine`). Empty when the line has none.
+   */
+  lineLinks?: ((line: string) => LinkSpan[]) | undefined;
   /** A file-path link was clicked. */
   onOpenFileLink?: OpenFileLinkHandler | undefined;
   /**

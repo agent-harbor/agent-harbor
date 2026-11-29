@@ -125,6 +125,12 @@ interface Ctx {
   cardIdOf?: ((item: FeedItem) => string | undefined) | undefined;
   /** The text a row's file-path links index into, and the links (link_spans). */
   linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
+  /**
+   * The file links on a displayed line of event text (tool output, a log
+   * line), from the annotation stage's marks keyed by the line's text; empty
+   * when the line has none.
+   */
+  lineLinks?: ((line: string) => LinkSpan[]) | undefined;
   onOpenFileLink?: OpenFileLinkHandler | undefined;
 }
 
@@ -623,6 +629,7 @@ function Output(props: {
           gutterDigits={digitsOf(lastNumber())}
           stderr={errs()}
           tone={open() ? 'open' : 'rest'}
+          lineContent={line => markedLine(line, props.ctx)}
           class="af-out-code"
           tail={
             more() > 0 ? <MoreButton item={props.item} ctx={props.ctx} more={more()} /> : undefined
@@ -882,6 +889,38 @@ function LinkedProse(props: { linked: LinkedText; ctx: Ctx; variant?: 'sub' | 't
         {...(props.ctx.onOpenFileLink ? { onOpenFileLink: props.ctx.onOpenFileLink } : {})}
       />
     </div>
+  );
+}
+
+/**
+ * One displayed line of event text with the annotation stage's file marks
+ * on it as links (`ctx.lineLinks`), or `undefined` when it has none, so the
+ * caller shows the plain line.
+ */
+function markedLine(line: string, ctx: Ctx): JSX.Element | undefined {
+  const spans = ctx.lineLinks?.(line) ?? [];
+  if (spans.length === 0) return undefined;
+  return (
+    <LinkifiedText
+      text={line}
+      spans={spans}
+      {...(ctx.onOpenFileLink ? { onOpenFileLink: ctx.onOpenFileLink } : {})}
+    />
+  );
+}
+
+/** Event text shown line by line, each line with its marks as links. */
+function MarkedText(props: { text: string; ctx: Ctx }) {
+  const lines = () => props.text.split('\n');
+  return (
+    <For each={lines()}>
+      {(line, i) => (
+        <>
+          {markedLine(line, props.ctx) ?? line}
+          {i() < lines().length - 1 ? '\n' : ''}
+        </>
+      )}
+    </For>
   );
 }
 
@@ -1800,16 +1839,33 @@ function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
 function TechnicalLine(props: { item: FeedItem; ctx: Ctx }) {
   const full = () => props.ctx.expansion.isFull(props.item.id);
   const text = () => join(props.item.title, props.item.detail);
+  /** What follows the row's first ` · ` (a log event's line), or the empty string. */
+  const markedTailText = () => {
+    const at = text().indexOf(' · ');
+    return at < 0 ? '' : text().slice(at + 3);
+  };
+  const markedTail = () => (markedTailText() ? markedLine(markedTailText(), props.ctx) : undefined);
   return (
     <div class="af-card">
       <Line item={props.item} ctx={props.ctx} lead={<Glyph>·</Glyph>} class="af-tech">
         <span class="af-tech-text" title={text()}>
-          {text()}
+          {/*
+            The event's text after its type (`log · <first line>`), with the
+            annotation stage's marks on that line as links.
+          */}
+          <Show when={markedTail()} fallback={text()}>
+            {linked => (
+              <>
+                {text().slice(0, text().length - markedTailText().length)}
+                {linked()}
+              </>
+            )}
+          </Show>
         </span>
       </Line>
       <Show when={full() && props.item.text}>
         <pre class="af-out pl-5 whitespace-pre-wrap" style={{ 'overflow-wrap': 'anywhere' }}>
-          {props.item.text}
+          <MarkedText text={props.item.text} ctx={props.ctx} />
         </pre>
       </Show>
     </div>
@@ -2158,6 +2214,9 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     },
     get linked() {
       return props.linked;
+    },
+    get lineLinks() {
+      return props.lineLinks;
     },
     get cardIdOf() {
       return props.cardIdOf;

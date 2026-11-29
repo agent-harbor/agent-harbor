@@ -693,11 +693,20 @@ impl AnnotationStage {
                 }));
             }
         }
+        // A `Log` event's timestamp has millisecond resolution, and a command
+        // that prints quickly yields several of them in one millisecond, so
+        // its batch carries the text it counts characters of
+        // (§ "Source-map format").
+        let line_text = if matches!(event, SessionEvent::Log(_)) {
+            text.clone().into_bytes()
+        } else {
+            Vec::new()
+        };
         out.push(SessionEvent::IdentifierSpans(SessionIdentifierSpansEvent {
             source: SPAN_ACTIVITY,
             spans: spans.to_vec(),
             timestamp,
-            line_text: Vec::new(),
+            line_text,
             event_timestamp,
             retracted: Vec::new(),
         }));

@@ -262,6 +262,16 @@ recorder for these reasons:
 - Recording the spans in the AHR makes replay, every viewer and every later reader receive the same
   marks (CLK-AREQ9, parity by construction).
 
+**Command output a broker turns into events.** A session that `ah serve` launches with command
+tracing reports its agent's commands to a command-trace bridge in `ah serve`, which turns each traced
+command's start, output chunk and end into a `Log` session event that it stores and streams. The
+recorder's own command-trace bridge sits in front of it: the shim in the agent's commands reports to
+the recorder, and the recorder relays every request upstream, in order. So the recorder sees the same
+requests, makes the same `Log` event from each with the conversion `ah serve` uses
+(`ah_core::command_trace_log_event`), annotates its text and writes only the batches, to the AHR and
+to the session's event stream. `ah serve` keeps making the events and recognizes nothing; the batches
+name their event as every event-text batch does.
+
 ### The registry
 
 _Serves: CLK-AREQ2, CLK-AREQ5._
@@ -514,6 +524,13 @@ the WebUI terminal by `anchor_byte` through the panel's anchor tracker, falling 
 `timestamp` (`activityEventForLinkSpans`). An `IdentifierSpans` batch of event text applies to the
 event whose `timestamp` is its `event_timestamp`, adding its spans to that event's marks, which is
 how a late addition to the registry reaches an event already written.
+
+A batch for the text of a `Log` event carries that text as its `line_text`, and a reader places it
+on that text without looking the event up. A `Log` event's timestamp has millisecond resolution, and
+a command that prints quickly yields several output chunks, each its own `Log` event, within one
+millisecond, so `event_timestamp` alone cannot tell which of them the character ranges count. A
+reader keys event-text marks by the text of each line, as it keys grid marks, so a row showing that
+line carries them whichever event it came from.
 
 Character offsets count Unicode scalar values. A logical line's text is the concatenation of its
 rows' cells, a wide character contributing its character once (its continuation cell contributes

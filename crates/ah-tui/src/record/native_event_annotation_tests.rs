@@ -14,8 +14,9 @@
 //! path's channels are the real ones the recorder and the event forwarder
 //! hang on.
 use super::{
-    FusionConfig, HashMap, PassthroughFeed, feed_session_file_event_into_fusion,
-    forward_native_watcher_event, fusion_feed_from_session_file_event,
+    FusionConfig, HashMap, PassthroughFeed, annotate_relayed_command_output,
+    feed_session_file_event_into_fusion, forward_native_watcher_event,
+    fusion_feed_from_session_file_event,
 };
 use ah_agents::{SessionEntryType, SessionFileEvent};
 use ah_core::observed_events::AgentType;
@@ -255,4 +256,70 @@ async fn test_passthrough_path_writes_no_marks_without_an_identifier_or_a_stage(
         assert_eq!(forwarded.live.len(), 1, "only the message is streamed");
         assert!(matches!(forwarded.recorded[0], SessionEvent::Thought(_)));
     }
+}
+
+/// The command output that `ah serve`'s command-trace bridge logs reaches the
+/// stage through the recorder in front of it (`specs/Clickable-Identifiers.md`
+/// § "Where the one filter sits", CLK-AREQ1, CLK-AREQ9): for each traced
+/// request the recorder relays, it makes the `Log` event `ah serve` makes
+/// (`ah_core::command_trace_log_event`, the one conversion both use) and
+/// writes that event's batches, carrying its text, to the recording and the
+/// live stream. A chunk that cites no file and a chunk of only whitespace
+/// yield nothing.
+#[tokio::test]
+async fn test_relayed_command_output_is_marked_on_the_recording_and_the_live_stream() {
+    use ah_core::task_manager::SessionEvent as CoreEvent;
+    let ws = workspace();
+    let (feed_tx, mut feed_rx) = mpsc::channel(16);
+    let feed = PassthroughFeed::new(feed_tx, None)
+        .with_annotation(ah_recorder::shared_stage_for_workspace(ws.path()));
+    let (live_tx, mut live_rx) = mpsc::channel::<SessionEvent>(16);
+    let (trace_tx, trace_rx) = tokio::sync::broadcast::channel::<CoreEvent>(16);
+    let task = tokio::spawn(annotate_relayed_command_output(trace_rx, feed, Some(live_tx)));
+
+    let ts = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+    let chunk = |text: &str| CoreEvent::CommandChunk {
+        execution_id: "42".into(),
+        data: text.as_bytes().to_vec(),
+        is_stderr: true,
+        ts,
+    };
+    let cited = format!("error: unused at {CITED}:1, not {MISSING}\n");
+    for event in [chunk("   \n"), chunk("compiling\n"), chunk(&cited)] {
+        trace_tx.send(event).unwrap();
+    }
+    drop(trace_tx);
+    task.await.unwrap();
+
+    // The event `ah serve` stores for the cited chunk.
+    let logged = ah_core::command_trace_log_event(&chunk(&cited)).expect("a Log event");
+    let SessionEvent::Log(ref log) = logged else {
+        panic!("a Log event: {logged:?}");
+    };
+    let mut recorded = Vec::new();
+    while let Some(fed) = feed_rx.recv().await {
+        recorded.push(serde_json::from_slice::<SessionEvent>(&fed.payload).unwrap());
+    }
+    let mut live = Vec::new();
+    while let Some(event) = live_rx.recv().await {
+        live.push(event);
+    }
+    for (name, events) in [("recording", &recorded), ("live stream", &live)] {
+        assert_eq!(events.len(), 1, "one batch, for the cited chunk only, on the {name}: {events:?}");
+        let SessionEvent::IdentifierSpans(batch) = &events[0] else {
+            panic!("an IdentifierSpans batch on the {name}: {events:?}");
+        };
+        assert_eq!(batch.source, SPAN_ACTIVITY);
+        assert_eq!(batch.event_timestamp, log.timestamp, "it names the logged event");
+        assert_eq!(batch.line_text, log.message, "it carries the logged text");
+        let text = String::from_utf8_lossy(&batch.line_text).into_owned();
+        let marked: Vec<String> = batch
+            .spans
+            .iter()
+            .map(|s| text.chars().skip(s.start as usize).take((s.end - s.start) as usize).collect())
+            .collect();
+        assert_eq!(marked, vec![format!("{CITED}:1")], "on the {name}");
+    }
+    // The other route, the `Log` event itself, stays `ah serve`'s.
+    assert!(!recorded.iter().chain(&live).any(|e| matches!(e, SessionEvent::Log(_))));
 }

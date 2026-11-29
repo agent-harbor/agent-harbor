@@ -103,6 +103,45 @@
     timeline to apply an event-text =IdentifierSpans= batch to the event its
     =event_timestamp= names.
 
+* Where the marks were lost (re-examined 2026-11-28)
+
+  Checked by reading on the CLK2 tree at the merge of origin/agents
+  (=8ab348d852=) and at the base (=319479e29ee=); nothing was run.
+
+  - The bridge's own events never carried a visible mark. A traced chunk
+    becomes a =Log= event (=convert_core_event_to_api_event=), which the
+    WebUI turns into an =orchestration= card (=convertLogEvent= in
+    =webui/shared/src/hooks/useActivityTimeline.ts=, the same at the base).
+    No orchestration card renders link spans, at the base or now.
+  - What Path 1b's batch reached at the base was another card: a
+    =SPAN_ACTIVITY= =LinkSpans= batch attaches to the latest =thought= or
+    =ran= card (=ACTIVITY_TEXT_CARD_TYPES=, =activityEventForLinkSpans=), so
+    the chunk's character ranges were applied to the preceding tool call's
+    =ran= card. They landed on the right characters only when that card's
+    output was the chunk's text, and on wrong ones otherwise.
+  - The tool result itself is annotated by the stage on the CLK2 tree: the
+    recorder writes it, and =AnnotationStage::annotate_event= emits its
+    marks as =IdentifierSpans= only, as § "Source-map format" requires for
+    every event other than a thought. The WebUI timeline reads no activity
+    =IdentifierSpans= batch (only =task-details-page-vm.ts= reads them, for
+    the terminal), so a tool result's marks never reach its card.
+  - The task page's feed (=webui/app/src/components/task-details/ActivityFeed.tsx=,
+    =linked=, from =e6df71a265= on origin/agents, 2026-11-24) renders links
+    only on message, thought and completed rows, so a tool row would show no
+    mark even with spans applied.
+
+  So the tool-result marks the WebUI timeline lacks are lost on the reading
+  side, not by the stage: applying an activity =IdentifierSpans= batch to the
+  event its =event_timestamp= names (§ "Source-map format", already
+  specified) and rendering links on the feed's tool rows restores them for
+  tool results the recorder writes, with no new recognizer and no change of
+  which process owns which events. Two details the reader needs: the card
+  shows =cleanCallOutput(tool_output)=, so a span is shifted by what the
+  cleaning removed and dropped when its text is not kept, and a tool row of
+  the feed currently has no linked text at all. The ownership question above
+  remains only for the bridge's =Log= events, which no viewer has ever
+  marked.
+
 * Related
 
   =specs/Clickable-Identifiers.md= § "Where the one filter sits", CLK-AREQ9;

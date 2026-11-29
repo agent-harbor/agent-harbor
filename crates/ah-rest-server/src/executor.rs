@@ -11990,80 +11990,13 @@ fn convert_core_event_to_api_event(
     use ah_core::task_manager::SessionEvent as CoreEvent;
 
     match core_event {
-        CoreEvent::CommandStart {
-            execution_id,
-            executable,
-            args,
-            pid,
-            cwd,
-            ts,
-            ..
-        } => {
-            // Format the command start as a log message
-            let cmd_line = if args.is_empty() {
-                executable.clone()
-            } else {
-                format!("{} {}", executable, args.join(" "))
-            };
-            let cwd_info = cwd.as_ref().map(|c| format!(" in {}", c)).unwrap_or_default();
-            let message = format!("[cmd:start] {} (pid={}{})", cmd_line, pid, cwd_info);
-
-            Some(SessionEvent::log(
-                ah_rest_api_contract::SessionLogLevel::Info,
-                message,
-                Some(execution_id.clone()),
-                ts.timestamp_millis() as u64,
-            ))
-        }
-        CoreEvent::CommandChunk {
-            execution_id,
-            data,
-            is_stderr,
-            ts,
-        } => {
-            // Convert command output to a log event
-            let level = if *is_stderr {
-                ah_rest_api_contract::SessionLogLevel::Error
-            } else {
-                ah_rest_api_contract::SessionLogLevel::Info
-            };
-
-            // Convert bytes to string, handling non-UTF8 gracefully
-            let message = String::from_utf8_lossy(data).to_string();
-
-            // Skip empty chunks
-            if message.trim().is_empty() {
-                return None;
-            }
-
-            Some(SessionEvent::log(
-                level,
-                message,
-                Some(execution_id.clone()),
-                ts.timestamp_millis() as u64,
-            ))
-        }
-        CoreEvent::CommandEnd {
-            execution_id,
-            exit_code,
-            signal,
-            ts,
-        } => {
-            // Format the command end as a log message
-            let status = match (exit_code, signal) {
-                (Some(code), _) => format!("exit_code={}", code),
-                (None, Some(sig)) => format!("signal={}", sig),
-                (None, None) => "unknown".to_string(),
-            };
-            let message = format!("[cmd:end] {}", status);
-
-            Some(SessionEvent::log(
-                ah_rest_api_contract::SessionLogLevel::Info,
-                message,
-                Some(execution_id.clone()),
-                ts.timestamp_millis() as u64,
-            ))
-        }
+        // A traced command's start, output and end become `Log` events through
+        // the one conversion the recorder in front of this bridge uses too, so
+        // the annotation stage's batches for their text name these events
+        // (`specs/Clickable-Identifiers.md` § "Where the one filter sits").
+        CoreEvent::CommandStart { .. }
+        | CoreEvent::CommandChunk { .. }
+        | CoreEvent::CommandEnd { .. } => ah_core::command_trace_log_event(core_event),
         // Convert UserInput events to REST SessionUserInputEvent.
         // The core event has author and content; we map author to user_name
         // and default input_type to "text" since core doesn't distinguish audio.

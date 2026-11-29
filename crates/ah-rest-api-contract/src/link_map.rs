@@ -520,6 +520,8 @@ pub struct SessionIdentifierSpansEvent {
     #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub timestamp: u64,
     /// Grid: the logical line's text, which every span of the batch is on.
+    /// Event text of a `Log` event: the annotated text, which the spans count
+    /// characters of (its event's millisecond timestamp can be shared).
     #[serde(
         serialize_with = "serialize_utf8",
         deserialize_with = "deserialize_utf8"

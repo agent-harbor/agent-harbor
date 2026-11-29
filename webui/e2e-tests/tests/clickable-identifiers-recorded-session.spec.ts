@@ -28,10 +28,12 @@
  * - the activity timeline: the agent's message shows the cited path as a link
  *   (the WebUI recognizes nothing; the link exists only because the recorder
  *   wrote a span), the path that names no file is not a link, and a click
- *   opens the file in the files sidebar with its content;
+ *   opens the file in the files sidebar with its content; the path the
+ *   agent's shell command printed is a link in that tool's output, and a
+ *   click opens its file;
  * - the terminal panel: hovering the cited path on the agent's own screen
  *   offers to open it, the path that names no file offers nothing, and a click
- *   opens the file.
+ *   opens the file; the same for the path in the command's output.
  *
  * Stand-ins, and why each is needed:
  *
@@ -72,6 +74,10 @@ interface RecordedSessionBundle {
   content: string;
   /** A path the agent cites that names no file. */
   missing: string;
+  /** The workspace-relative path the agent's shell command printed (a tool result). */
+  toolCited: string;
+  /** Text of that file, shown once it is opened. */
+  toolContent: string;
   /** Where each surface's outcome is appended, one JSON object per line. */
   results: string;
 }
@@ -302,12 +308,17 @@ async function showRecordedSession(
   return answered;
 }
 
-/** The opened-file sidebar shows the cited file's content. */
-async function expectCitedFileOpen(page: Page, recorded: RecordedSessionBundle): Promise<void> {
+/** The opened-file sidebar shows the file at `path`, with `content`. */
+async function expectFileOpen(page: Page, path: string, content: string): Promise<void> {
   const panel = page.getByTestId('opened-file-readonly');
   await expect(panel).toBeVisible({ timeout: 15_000 });
-  await expect(panel).toHaveAttribute('data-file-path', recorded.cited);
-  await expect(page.getByTestId('opened-file-readonly-content')).toContainText(recorded.content);
+  await expect(panel).toHaveAttribute('data-file-path', path);
+  await expect(page.getByTestId('opened-file-readonly-content')).toContainText(content);
+}
+
+/** The opened-file sidebar shows the cited file's content. */
+async function expectCitedFileOpen(page: Page, recorded: RecordedSessionBundle): Promise<void> {
+  await expectFileOpen(page, recorded.cited, recorded.content);
 }
 
 /**
@@ -400,6 +411,23 @@ test.describe('Clickable identifiers on a recorded real-agent session', () => {
 
     await link.click();
     await expectCitedFileOpen(page, recorded);
+
+    // The path in the shell command's output is a link in that tool's row.
+    // Open every row that folds its content away, so the output is shown.
+    const toolLink = page
+      .getByTestId('activity-file-link')
+      .filter({ hasText: recorded.toolCited })
+      .first();
+    for (let pass = 0; pass < 4 && (await toolLink.count()) === 0; pass++) {
+      const closed = page.locator('[data-af-disclosure][aria-expanded="false"]');
+      const count = await closed.count();
+      for (let i = 0; i < count; i++) await closed.nth(0).click();
+    }
+    await expect(toolLink, `${recorded.toolCited} in the tool output is a link`).toBeVisible({
+      timeout: 15_000,
+    });
+    await toolLink.click();
+    await expectFileOpen(page, recorded.toolCited, recorded.toolContent);
   });
 
   test('webui_terminal_opens_the_cited_file', async ({ page }) => {
@@ -432,5 +460,13 @@ test.describe('Clickable identifiers on a recorded real-agent session', () => {
     await page.mouse.up();
     await expectCitedFileOpen(page, recorded);
     expect(answered.contentPaths).toContain(recorded.cited);
+
+    // The path the shell command printed, on the agent's screen.
+    await hover(page, recorded.toolCited, 2);
+    await expect(tooltip).toContainText(recorded.toolCited, { timeout: 15_000 });
+    await page.mouse.down();
+    await page.mouse.up();
+    await expectFileOpen(page, recorded.toolCited, recorded.toolContent);
+    expect(answered.contentPaths).toContain(recorded.toolCited);
   });
 });
