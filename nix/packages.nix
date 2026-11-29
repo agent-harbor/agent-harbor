@@ -3594,6 +3594,7 @@
           ah-sglang
           driver-nvml-check
           llm-engines-check
+          sglang-jit-check
           ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.

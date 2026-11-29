@@ -30,6 +30,9 @@
 {
   pkgs,
   lib,
+  # nixpkgs with the CUDA toolkit allowed (inference-node.nix): SGLang's
+  # kernels are compiled at run time (cudaJitEnv).
+  cudaPkgs,
   pyproject-nix,
   uv2nix,
   pyproject-build-systems,
@@ -218,9 +221,18 @@ let
       lib.concatMap (e: lib.attrNames (toolkit.${e} or { })) deps.cuda-toolkit
     );
 
-  cudaWheelFixups =
+  # `strip`: apply stripToRedistributable (the voice images' licence rule,
+  # Q24 (a)). The LLM engines' environments are not stripped. vLLM and SGLang
+  # compile kernels at run time with Triton's ptxas and NVIDIA's headers, and
+  # our hosts run them with that toolchain. Public images that carry them
+  # fetch it on first start instead (Q36 (b)), and no image includes these
+  # environments as they are. Stripping them by mistake removed Triton's
+  # cuda.h, so its launcher could not build (IN11's follow-up, 2026-11-29).
+  cudaWheelFixupsWith =
+    { strip }:
     final: prev:
     let
+      stripIf = if strip then stripToRedistributable else lib.id;
       depNames = depNamesIn prev;
       fix =
         name: pkg:
@@ -231,7 +243,7 @@ let
             lib.unique (lib.filter (d: lib.hasPrefix "nvidia-" d || d == "torch") (direct ++ viaTorch))
           );
         in
-        stripToRedistributable (withWheelLibs deps pkg);
+        stripIf (withWheelLibs deps pkg);
     in
     # Selected by name; only the selected packages' dependency lists are
     # read, since forcing every value of the scope here would recurse.
@@ -248,10 +260,12 @@ let
       ]
     ) (lib.attrNames prev)) (name: fix name prev.${name})
     // lib.optionalAttrs (prev ? triton) {
-      triton = stripToRedistributable prev.triton;
+      triton = stripIf prev.triton;
       # The upstream wheel as published, for the closure check's fixture.
       nvidia-cuda-runtime-cu12-unstripped = prev.nvidia-cuda-runtime-cu12 or null;
     };
+
+  cudaWheelFixups = cudaWheelFixupsWith { strip = true; };
 
   # Builds the virtual environment of one uv workspace.
   #
@@ -851,7 +865,7 @@ let
   cuda13StackOverrides =
     final: prev:
     let
-      cuda' = cudaWheelFixups final prev;
+      cuda' = cudaWheelFixupsWith { strip = false; } final prev;
       depNames = depNamesIn prev;
       # vLLM's stack has many more wheels built against torch, NCCL or
       # TVM-FFI than the voice engines; each gets the library directories
@@ -1013,16 +1027,152 @@ let
   # store's libraries. AH_DRIVER_LIB_DIRS replaces the searched directories,
   # for tests. No library found leaves the environment as it was.
   driverNvml = pkgs.writeText "ah-driver-nvml.sh" ''
-    for ah_d in ''${AH_DRIVER_LIB_DIRS:-${lib.concatStringsSep " " driverLibDirs}}; do
-      if [ -e "$ah_d/libnvidia-ml.so.1" ]; then
-        ah_links=''${TMPDIR:-/tmp}/ah-driver-nvml
-        ${pkgs.coreutils}/bin/mkdir -p "$ah_links"
-        ${pkgs.coreutils}/bin/ln -sfn "$ah_d/libnvidia-ml.so.1" "$ah_links/libnvidia-ml.so.1"
-        export LD_LIBRARY_PATH="$ah_links''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        break
-      fi
+    ah_links=''${TMPDIR:-/tmp}/ah-driver-nvml
+    ah_linked=
+    # Each library from the first driver directory that holds it. Kernels
+    # that Triton and SGLang build at run time link libcuda.so.1 but carry no
+    # RUNPATH, so it must be on the search path too; vLLM's workers failed to
+    # load Triton's launcher module without it.
+    for ah_lib in libnvidia-ml.so.1 libcuda.so.1; do
+      for ah_d in ''${AH_DRIVER_LIB_DIRS:-${lib.concatStringsSep " " driverLibDirs}}; do
+        if [ -e "$ah_d/$ah_lib" ]; then
+          ${pkgs.coreutils}/bin/mkdir -p "$ah_links"
+          ${pkgs.coreutils}/bin/ln -sfn "$ah_d/$ah_lib" "$ah_links/$ah_lib"
+          ah_linked=1
+          # Triton finds libcuda with `/sbin/ldconfig -p` unless
+          # TRITON_LIBCUDA_PATH names its directory
+          # (triton/backends/nvidia/driver.py, libcuda_dirs), and NixOS has
+          # no /sbin/ldconfig: vLLM's workers failed with "No such file or
+          # directory: '/sbin/ldconfig'" (IN11's follow-up window on
+          # gpu-server-001, 2026-11-29).
+          if [ "$ah_lib" = libcuda.so.1 ] && [ -z "''${TRITON_LIBCUDA_PATH:-}" ]; then
+            export TRITON_LIBCUDA_PATH="$ah_d"
+          fi
+          break
+        fi
+      done
     done
-    unset ah_d ah_links
+    if [ -n "$ah_linked" ]; then
+      export LD_LIBRARY_PATH="$ah_links''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    unset ah_d ah_lib ah_links ah_linked
+  '';
+
+  # SGLang compiles some kernels when it loads a model (the AWQ Marlin repack
+  # among them, with its own ninja builder under sglang/kernels/jit), so it
+  # needs a CUDA toolkit at run time: nvcc, the runtime headers, CCCL, the
+  # libcuda link stub and a host C++ compiler nvcc supports. The wheels carry
+  # nvcc and CCCL but not the runtime headers or the stub, so the toolkit is
+  # nixpkgs' CUDA 13.2, the major version of the PyTorch cu130 wheels, joined
+  # into the layout SGLang's toolchain resolves (CUDA_HOME with bin/, include/,
+  # lib64/ and lib64/stubs/; sglang/kernels/jit/utils/compile/toolchain.py).
+  # Found by IN11's window on gpu-server-001, 2026-11-29: SGLang failed at
+  # model load with "No such file or directory: 'ninja'". This is our hosts'
+  # toolchain; public images fetch theirs on first start instead (Q36 (b)).
+  jitCuda = cudaPkgs.cudaPackages_13_2;
+  jitCudaHome = pkgs.symlinkJoin {
+    name = "inference-node-jit-cuda-home-${jitCuda.cudaMajorMinorVersion}";
+    paths = with jitCuda; [
+      cuda_nvcc
+      cuda_cudart
+      cuda_cccl
+      cuda_crt
+      libnvvm
+    ];
+    postBuild = ''
+      [ -e $out/lib64 ] || ln -s lib $out/lib64
+      for f in bin/nvcc include/cuda_runtime.h lib64/libcudart.so lib64/stubs/libcuda.so; do
+        [ -e $out/$f ] || { echo "the JIT CUDA toolkit lacks $f" >&2; exit 1; }
+      done
+    '';
+  };
+  jitHostCc = jitCuda.backendStdenv.cc;
+
+  # Sourced by ah-sglang and ah-vllm: points their run-time kernel builds at
+  # jitCudaHome, the host compiler nvcc supports, and ninja. SGLang's JIT reads
+  # CUDA_HOME and CXX; Triton builds its launcher module with CC ("Failed to
+  # find C compiler" otherwise), and FlashInfer's JIT reads CUDA_HOME.
+  cudaJitEnv = pkgs.writeText "ah-cuda-jit-env.sh" ''
+    export CUDA_HOME=${jitCudaHome}
+    export CC=${jitHostCc}/bin/cc
+    export CXX=${jitHostCc}/bin/c++
+    # nixpkgs' nvcc.profile names only nvcc's and CCCL's include directories
+    # (the runtime headers normally come from build-time setup hooks), so
+    # every nvcc call also searches the joined toolkit's include directory
+    # (NVCC_PREPEND_FLAGS: https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/#nvcc-environment-variables).
+    export NVCC_PREPEND_FLAGS="-I${jitCudaHome}/include''${NVCC_PREPEND_FLAGS:+ $NVCC_PREPEND_FLAGS}"
+    export PATH=${
+      lib.makeBinPath [
+        pkgs.ninja
+        jitHostCc
+        jitCudaHome
+      ]
+    }''${PATH:+:$PATH}
+  '';
+
+  # The check for cudaJitEnv: with exactly what the launcher sources, SGLang's
+  # toolchain resolves to jitCudaHome and the host compiler, ninja runs, and
+  # the two steps of SGLang's own build rules (compile_cuda, then the link)
+  # compile a CUDA kernel for the RTX 3090s' sm_86 and link it against
+  # libcudart, without a GPU. ninja itself runs each step through /bin/sh,
+  # which the build sandbox lacks and NixOS hosts have, so here the steps run
+  # directly; an image needs a /bin/sh for SGLang's JIT (Q36 (b)'s fetch).
+  sglang-jit-check = pkgs.runCommand "inference-node-sglang-jit-check" { } ''
+    export HOME=$TMPDIR
+    work=$TMPDIR/jit; mkdir -p $work; cd $work
+    cat > k.cu <<'EOF'
+    #include <cuda_runtime.h>
+    __global__ void add_one(int *x) { x[threadIdx.x] += 1; }
+    extern "C" int launch(int *x) { add_one<<<1, 32>>>(x); return (int) cudaGetLastError(); }
+    EOF
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${pkgs.runtimeShell} -c '
+      . ${cudaJitEnv}
+      ninja --version
+      nvcc -ccbin "$CXX" -std=c++17 -arch=sm_86 -Xcompiler -fPIC -c k.cu -o k.o
+      "$CXX" -shared k.o -L"$CUDA_HOME/lib64" -lcudart -o k.so
+    '
+    [ -s k.so ] || { echo "the JIT toolchain built no module" >&2; exit 1; }
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR ${pkgs.runtimeShell} -c ". ${cudaJitEnv}; ${sglang-env}/bin/python -I -c '
+    from sglang.kernels.jit.utils.compile import toolchain
+    home = toolchain.cuda_home()
+    assert home == \"${jitCudaHome}\", home
+    print(\"cuda_home\", home, \"compilers\", toolchain.compilers())
+    '"
+
+    # Triton (vLLM's) builds its CUDA launcher module with CC, its bundled
+    # cuda.h and libcuda; here libcuda is the toolkit's link stub, named
+    # libcuda.so.1 as on a host. It failed with no compiler, and then on a
+    # cuda.h the licence stripping had removed from the LLM environments.
+    mkdir -p $TMPDIR/driver
+    ln -s ${jitCudaHome}/lib64/stubs/libcuda.so $TMPDIR/driver/libcuda.so.1
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR TRITON_CACHE_DIR=$TMPDIR/triton-cache AH_DRIVER_LIB_DIRS=$TMPDIR/driver \
+      ${pkgs.runtimeShell} -c ". ${driverNvml}; . ${cudaJitEnv}; ${vllm-env}/bin/python -I -c '
+    from triton.backends.nvidia.driver import CudaUtils
+    CudaUtils()
+    print(\"triton launcher module built\")
+    '"
+
+    # And Triton compiles a kernel for sm_86 to a cubin with its own ptxas, which
+    # the licence stripping had removed from the LLM environments.
+    cat > $TMPDIR/triton_kernel.py <<'EOF'
+    import triton, triton.language as tl
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    @triton.jit
+    def add_one(x_ptr, n, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        m = i < n
+        tl.store(x_ptr + i, tl.load(x_ptr + i, mask=m) + 1, mask=m)
+
+    src = ASTSource(fn=add_one, signature={"x_ptr": "*fp32", "n": "i32"}, constexprs={"BLOCK": 128})
+    k = triton.compile(src, target=GPUTarget("cuda", 86, 32))
+    assert len(k.asm["cubin"]) > 0
+    print("triton cubin for sm_86:", len(k.asm["cubin"]), "bytes")
+    EOF
+    env -i HOME=$TMPDIR TMPDIR=$TMPDIR TRITON_CACHE_DIR=$TMPDIR/triton-cache-2 \
+      ${pkgs.runtimeShell} -c ". ${cudaJitEnv}; ${vllm-env}/bin/python -I $TMPDIR/triton_kernel.py"
+    echo ok > $out
   '';
 
   # The check for driverNvml: with a fake driver directory holding a real
@@ -1056,6 +1206,11 @@ let
         fi
         out_env=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS=/nonexistent ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${LD_LIBRARY_PATH-unset}]\"")
         [ "$out_env" = "[unset]" ] || { echo "no driver, yet LD_LIBRARY_PATH is $out_env" >&2; exit 1; }
+        cp $drv/libnvidia-ml.so.1 $drv/libcuda.so.1
+        triton=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS="/nonexistent $drv" ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${TRITON_LIBCUDA_PATH-unset}]\"")
+        [ "$triton" = "[$drv]" ] || { echo "TRITON_LIBCUDA_PATH is $triton, not [$drv]" >&2; exit 1; }
+        triton=$(env -i TMPDIR=$TMPDIR AH_DRIVER_LIB_DIRS=/nonexistent ${pkgs.runtimeShell} -c ". ${driverNvml}; echo \"[\''${TRITON_LIBCUDA_PATH-unset}]\"")
+        [ "$triton" = "[unset]" ] || { echo "no driver, yet TRITON_LIBCUDA_PATH is $triton" >&2; exit 1; }
         echo ok > $out
       '';
 
@@ -1090,6 +1245,7 @@ let
     #!${pkgs.runtimeShell}
     set -eu
     . ${driverNvml}
+    . ${cudaJitEnv}
     exec ${vllm-env}/bin/vllm "\$@"
     EOF
     chmod +x $out/bin/ah-vllm
@@ -1103,6 +1259,7 @@ let
     #!${pkgs.runtimeShell}
     set -eu
     . ${driverNvml}
+    . ${cudaJitEnv}
     exec ${sglang-env}/bin/python -m sglang.launch_server "\$@"
     EOF
     chmod +x $out/bin/ah-sglang
@@ -1114,6 +1271,7 @@ in
     ah-vllm
     driver-nvml-check
     llm-engines-check
+    sglang-jit-check
     vllm-env
     sglang-env
     voice-engines-check
