@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode tzdata Rekor -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl -->
 
 ## Overview
 
@@ -5082,7 +5082,23 @@ bpp-question-2026-11-27-docker-server-images.md SI1).
   Attachment A, and the cuDNN Supplement) is pushed only after a license
   record for that variant, approved by the operator, is committed beside its
   recipe. Until then it is built and tested but not published. The image
-  keeps those libraries' license files and notices.
+  keeps those libraries' license files and notices. The records so far
+  ([Inference-Node.md](Inference-Node.md) § Packaging and build, IN-AREQ10):
+  - **Inference node `llm`: approved by Zahary Karadjov, 2026-11-29.** The
+    image carries only the shared CUDA runtime libraries that Attachment A of
+    the CUDA Toolkit EULA lists as distributable: `libcudart`, `libcublas`
+    and `libcublasLt` (`libnvblas` is also allowed). It holds, in
+    `/usr/share/licenses/nvidia-cuda/`, the CUDA EULA, a NOTICE, and a
+    CycloneDX SBOM with one entry per NVIDIA component. A closure test
+    refuses any NVIDIA header, static library or tool, `cuda_cccl` (its
+    headers are under the EULA), and any CUDA library outside that list; it
+    is proven to refuse a fixture closure that holds `cuda_cccl`. The EULA's
+    condition that the image not redistribute the SDK as a stand-alone
+    product is accepted as a residual risk.
+  - **Inference node `voice` and `all`: not approved yet.** Each needs its
+    own check (the cuDNN Supplement per file, and PyTorch's `nvidia-*`
+    wheels) before it is pushed publicly.
+  - The hub and LLM proxy images carry no NVIDIA code.
 - **User.** uid and gid 65532; no capability; works with a read-only root
   filesystem plus the `--tmpfs` mounts the role's docs declare.
 - **Data.** One volume per role (the paths in the table). The image creates
