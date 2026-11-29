@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The shim's signal-context write reaches no other library's `write` hook.
+//! The shim's signal-context work reaches no other library's hooks: not its
+//! `write`, nor any other libc call.
 //!
 //! Spec: `specs/Command-Execution-Tracing.md` § "9. Signal-context safety".
 //! Issue: `issues/2026-11-28-on-macos-the-command-trace-shims-signal-context-write-reaches-other-libraries-write-hooks-and-deadlocks-them.org`.
@@ -33,10 +34,17 @@
 //!   probe, and the shim's own `libc::write` reaches the probe. This is the
 //!   order that deadlocked with reprobuild's monitor shim.
 //!
+//! The probe also interposes the signal path's other libc calls, `getpid`,
+//! `fstat`, `clock_gettime` and `gettimeofday`, which the shim does not
+//! interpose itself, so in either order the shim's calls to them reach the
+//! probe.
+//!
 //! The test requires, in both orders, that the probe saw some write in the
-//! process (its tuple is live), that no write other than the control reached
-//! it while armed, and that the child's end reached the recorder from the
-//! handler as well as from the child itself.
+//! process (its tuple is live), that no write other than the control and none
+//! of the other calls reached it while armed, and that the child's end
+//! reached the recorder from the handler as well as from the child itself.
+//! With only the `write` fix, the `shim:probe` order failed with
+//! `getpid=2 fstat=1 clock_gettime=1` (exit 95).
 //!
 //! Nothing is mocked: the shim, dyld, the processes and the recorder are real.
 
@@ -63,6 +71,9 @@ const EXIT_NOT_REAPED: i32 = 92;
 /// The probe saw no write at all: its tuple is not live in the process.
 const EXIT_PROBE_NOT_LIVE: i32 = 93;
 const EXIT_WRITE_LEAKED: i32 = 94;
+/// A `getpid`, `fstat`, `clock_gettime` or `gettimeofday` reached the probe
+/// while the handler ran.
+const EXIT_CALL_LEAKED: i32 = 95;
 
 const CASE_LIMIT: Duration = Duration::from_secs(30);
 
@@ -72,7 +83,10 @@ const CASE_LIMIT: Duration = Duration::from_secs(30);
 /// call to `write` is not interposed (dyld skips an image's own tuples), as
 /// reprobuild's hook forwards to the real one.
 const PROBE_SOURCE: &str = r#"
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 volatile int probe_armed;
@@ -80,6 +94,11 @@ volatile int probe_control_fd = -1;
 volatile long probe_control_hits;
 volatile long probe_foreign_hits;
 volatile long probe_unarmed_hits;
+/* The signal path's other libc calls, counted only while armed. */
+volatile long probe_getpid_hits;
+volatile long probe_fstat_hits;
+volatile long probe_clock_gettime_hits;
+volatile long probe_gettimeofday_hits;
 
 static ssize_t probe_write(int fd, const void *buf, size_t len) {
     if (probe_armed) {
@@ -91,9 +110,33 @@ static ssize_t probe_write(int fd, const void *buf, size_t len) {
     return write(fd, buf, len);
 }
 
+static pid_t probe_getpid(void) {
+    if (probe_armed) probe_getpid_hits++;
+    return getpid();
+}
+
+static int probe_fstat(int fd, struct stat *st) {
+    if (probe_armed) probe_fstat_hits++;
+    return fstat(fd, st);
+}
+
+static int probe_clock_gettime(clockid_t clock, struct timespec *ts) {
+    if (probe_armed) probe_clock_gettime_hits++;
+    return clock_gettime(clock, ts);
+}
+
+static int probe_gettimeofday(struct timeval *tv, void *tz) {
+    if (probe_armed) probe_gettimeofday_hits++;
+    return gettimeofday(tv, tz);
+}
+
 __attribute__((used, section("__DATA,__interpose")))
 static const struct { const void *replacement; const void *replacee; } interposers[] = {
     { (const void *)probe_write, (const void *)write },
+    { (const void *)probe_getpid, (const void *)getpid },
+    { (const void *)probe_fstat, (const void *)fstat },
+    { (const void *)probe_clock_gettime, (const void *)clock_gettime },
+    { (const void *)probe_gettimeofday, (const void *)gettimeofday },
 };
 "#;
 
@@ -158,11 +201,19 @@ mod helper {
         let control_hits = probe_symbol("probe_control_hits");
         let foreign_hits = probe_symbol("probe_foreign_hits");
         let unarmed_hits = probe_symbol("probe_unarmed_hits");
+        let other_names = [
+            "probe_getpid_hits",
+            "probe_fstat_hits",
+            "probe_clock_gettime_hits",
+            "probe_gettimeofday_hits",
+        ];
+        let others = other_names.map(probe_symbol);
         if armed.is_null()
             || control_fd.is_null()
             || control_hits.is_null()
             || foreign_hits.is_null()
             || unarmed_hits.is_null()
+            || others.iter().any(|hits| hits.is_null())
         {
             return EXIT_SETUP_FAILED;
         }
@@ -237,10 +288,22 @@ mod helper {
                 std::ptr::read_volatile(unarmed_hits),
             )
         };
+        let mut other_report = String::new();
+        let mut other_total = 0;
+        for (name, hits) in other_names.iter().zip(others) {
+            // SAFETY: the probe's exported counter.
+            let count = unsafe { std::ptr::read_volatile(hits) };
+            other_total += count;
+            let name = name.trim_start_matches("probe_").trim_end_matches("_hits");
+            other_report.push_str(&format!(" {name}={count}"));
+        }
         if let Some(report) = std::env::var_os(REPORT_ENV) {
             let _ = std::fs::write(
                 report,
-                format!("control={control} foreign={foreign} unarmed={unarmed} child={pid}\n"),
+                format!(
+                    "control={control} foreign={foreign} unarmed={unarmed}{other_report} \
+                     child={pid}\n"
+                ),
             );
         }
         if control + foreign + unarmed == 0 {
@@ -248,6 +311,9 @@ mod helper {
         }
         if foreign != 0 {
             return EXIT_WRITE_LEAKED;
+        }
+        if other_total != 0 {
+            return EXIT_CALL_LEAKED;
         }
         0
     }
@@ -408,7 +474,7 @@ fn the_shims_signal_context_write_bypasses_other_librarys_write_hooks() {
             Some(0),
             "DYLD_INSERT_LIBRARIES={insert}: helper status {} (91: setup failed, 92: child not \
              reaped in the handler, 93: the probe saw no write at all, 94: the shim's \
-             write entered the probe's hook); report: {:?}; stderr: {}",
+             write entered the probe's hook, 95: another of the shim's signal-path calls did); report: {:?}; stderr: {}",
             run.status,
             run.report,
             run.stderr
