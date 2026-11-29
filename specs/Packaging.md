@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl -->
 
 ## Overview
 
@@ -899,8 +899,10 @@ together: `agent-harbor` on Linux (`.deb`, `.rpm`, Arch, `.apk`), `Agent Harbor.
 and Homebrew cask) on macOS, and the MSI on Windows. No channel
 publishes a CLI-only Agent Harbor package: the CLI-only `agent-harbor-cli` Linux package
 and the CLI-only Homebrew formula are retired, not built and not published. The CLI-only
-artifacts that remain are not packages: the portable and musl-static tarballs, and the
-macOS CLI tarball the Nix package repackages. Every repository channel (4 to 7) and every
+artifacts that remain are not packages: the portable and musl-static tarballs, the
+macOS CLI tarball the Nix package repackages, and the server role images
+([§ Server role images](#server-role-images)). Server-role images are not end-user
+channels and are not counted by PKG-AREQ1. Every repository channel (4 to 7) and every
 release carries at most one package file per format, package name, version and
 architecture.
 _Why:_ the operator, 2026-11-20: "GUI components are necessary for the browser automation
@@ -917,6 +919,12 @@ owners); the channel probe reading the repository indexes and the tap (no
 <!-- Amended by MSI1 (b), Approved by Zahary Karadjov, 2026-11-25
 (bpp-answers-2026-11-25.md, Part 6): "the MSI and NSIS installers on Windows"
 became "the MSI"; Windows ships one installer. -->
+
+<!-- Amended by SI14 and SI14b, Approved by Zahary Karadjov, 2026-11-28
+(bpp-answers-2026-11-29-si.md): the server role images joined the list of
+CLI-only artifacts that are not packages, and the sentence "Server-role images
+are not end-user channels and are not counted by PKG-AREQ1." was added, on the
+operator's ruling, bpp-answers-2026-11-29-si.md SI14. -->
 
 ## Public Release Channels
 
@@ -945,6 +953,8 @@ Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves
 until this spec adds it: the Nix flake of the product repository. The Docker image
 `ghcr.io/agent-harbor/agent-harbor` is discontinued
 ([§ Discontinued: the Docker image](#discontinued-the-docker-image)).
+The server role images are not a public release channel and are outside
+PKG-AREQ1 ([§ Server role images](#server-role-images)).
 
 ### Not a public channel: the GitHub release repository
 
@@ -1845,7 +1855,7 @@ daemon handoff claim.
 | `ah` CLI, daemon, TUI, WebUI host                                                                 | Nix, native Linux, Homebrew, Electron, Windows, portable                             | User daemon, TUI, short CLI invocations, session runners                | Hot-upgrade target. Long-lived daemon and runner processes execute from immutable Nix paths or activation-store versions. New CLI invocations resolve through the current launcher.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `ah agent record` runner mode                                                                     | Same binary as `ah`                                                                  | Per-session runner process                                              | Existing runner processes stay on their original version until their session upgrades at a safe checkpoint ([Live-Upgrades.md](Live-Upgrades.md#agent-upgrades): an agent upgrade under `eager` or by `ah upgrade <agent>`; an Agent Harbor update alone never restarts them), when a new runner from the current version replaces them, and a crash or reboot recovery runs the current runner (Live-Upgrades.md § Which Binaries a Restart Uses). They own PTY/stdio, follower sockets, and backlog. New sessions use the current activated `ah`.                                                                                                                                                                                                                                                                        |
 | Direct agent launchers (`ah codex`, `ah claude`)                                                  | Same binary as `ah`                                                                  | Short parent CLI plus child runner/agent process                        | Recording-enabled launches re-enter through `ah agent record`; old launch parents may exit, while runner and agent payloads remain pinned until the session moves at a safe checkpoint or a recovery ([Live-Upgrades.md § Which Binaries a Restart Uses](Live-Upgrades.md#which-binaries-a-restart-uses)). Non-recording launches are not adoption targets.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `llm-api-proxy`                                                                                   | Nix, native Linux, Homebrew, Electron, Windows, portable                             | Daemon/session sidecar or test harness                                  | Treat as runner-capable. Session-scoped proxy processes (the relay in the agent's tree) restart with their agent at a version transition or recovery and run the new runner's version; otherwise they remain on their started version. New sessions use current. Shared daemon-owned proxy instances must drain and reconnect clients. The payload also ships the scenario files the version probe of an untested agent release replays ([Live-Upgrades.md § Versions no declaration covers](Live-Upgrades.md#versions-no-declaration-covers)).                                                                                                                                                                                                                                                                            |
+| `llm-api-proxy`                                                                                   | Nix, native Linux, Homebrew, Electron, Windows, portable, LLM proxy server image     | Daemon/session sidecar or test harness                                  | Treat as runner-capable. Session-scoped proxy processes (the relay in the agent's tree) restart with their agent at a version transition or recovery and run the new runner's version; otherwise they remain on their started version. New sessions use current. Shared daemon-owned proxy instances must drain and reconnect clients. The payload also ships the scenario files the version probe of an untested agent release replays ([Live-Upgrades.md § Versions no declaration covers](Live-Upgrades.md#versions-no-declaration-covers)). In the `llm-proxy` image, an update replaces the container on the same volume ([§ Server role images](#server-role-images)).                                                                                                                                               |
 | `ah-mcp-connector`                                                                                | Nix, native Linux, Homebrew, Electron, Windows, portable                             | Child of a session's Connector Tool Gateway                             | Session-scoped, started per connector by the gateway from beside the `ah` that runs it (decision S, [Department-SaaS-Connectors.md § The connector server](Department-SaaS-Connectors.md#the-connector-server-ah-mcp-connector)). A running server stays on its started version until its session's agent restarts it with its gateway; new gateways start the server beside the current activated `ah`. Holds no state across restarts and is never shared between sessions.                                                                                                                                                                                                                                                                                                                                              |
 | `oq`                                                                                              | Nix, native Linux, Electron, Windows, portable                                       | Short-lived child of `ah` and of the TypeScript plan readers it starts  | Stateless one-shot CLI with no hot-upgrade participation of its own. It is part of the payload of the `ah` it ships beside: `ah` names that file in `AH_OQ_BIN` for the processes it starts, so a daemon or runner still on an older version keeps starting its own version's `oq` until it restarts, and new invocations through the `/usr/bin/oq` or `bin/oq` stable launcher use the activated current version. Cleanup keeps it as long as it keeps the `ah` payload beside it.                                                                                                                                                                                                                                                                                                                                        |
 | `ah-lib` runtime assets                                                                           | All full packages and Electron bundles                                               | Agents, loop driver, review/workflow code                               | Versioned data payload. Each runner records the `ah-lib` directory it started with. New sessions use current. Cleanup refuses directories still referenced by runner manifests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -1876,7 +1886,7 @@ daemon handoff claim.
 | Package hooks and installer scripts                                                               | nFPM scripts, Homebrew formula/cask, Electron MSI, install scripts                   | Package managers, service managers, app installers                      | Upgrade hooks may activate payloads and reload metadata, but must not stop live user daemons, session runners, mount hosts, or snapshot services. Final removal is the only stop path. The Windows MSI disables Restart Manager's shutdown (`MSIRESTARTMANAGERCONTROL=Disable`) and refuses an install, upgrade or repair, killing nothing, while any process runs from its installation directory; its final uninstall is not refused but stops nothing either: it warns, and files in use are removed at the next restart ([Windows Updates](#windows-updates)). So on Windows final removal stays the only stop path, and of its two forms only a forced destructive uninstall stops anything.                                                                                                                          |
 | `ah-followerd` and fleet follower payloads                                                        | Nix, VM recipes                                                                      | Fleet follower daemon and VM harnesses                                  | Outside the per-user daemon handoff. Fleet followers use service-manager or VM rolling replacement; upgrades must not kill local session runners or delete payloads used by active followers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Linux VM session tools (`qemu-system-*`, `qemu-img`, `cloud-localds`, `ssh`, `scp`, `ssh-keygen`) | Nix closure and native Linux dependencies                                            | Per-session VM launchers                                                | External helper programs for local QEMU/KVM sessions. Existing VM processes and SSH/control channels are not restarted for package upgrade; new VM sessions use the current helper payload or OS package manager version.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`                                | Nix, NixOS modules, Docker admin image                                               | Server/API/access-point/billing services                                | Server, API, access-point, and billing deployment processes are not adopted by the local daemon hot-upgrade protocol. Use rolling deployment or explicit service restart; package cleanup must preserve live process payloads.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`                                | Nix, NixOS modules, the hub server image (`ah server start`), Docker admin image     | Server/API/access-point/billing services                                | Server, API, access-point, and billing deployment processes are not adopted by the local daemon hot-upgrade protocol. Use rolling deployment or explicit service restart; package cleanup must preserve live process payloads.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `ah-migrate`                                                                                      | Nix, NixOS modules                                                                   | One-shot hosted schema migration service                                | Not a long-lived hot-upgrade participant. Deployment must run the new immutable migrator payload to completion before starting the matching serving release. Never replace a running migrator payload in place, and retain it until its one-shot unit exits.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 The integration tests for hot upgrades must keep this table executable: any
@@ -5012,21 +5022,22 @@ architecture slice. The check must cover:
 
 ## Installation Methods Summary
 
-| Method                                | Platform | Target User                                                                  | Req ID   |
-| ------------------------------------- | -------- | ---------------------------------------------------------------------------- | -------- |
-| Website install script (`curl \| sh`) | Linux    | Developers discovering via website                                           | REQ-IM1  |
-| APT/YUM repositories                  | Linux    | Users wanting automatic updates                                              | REQ-IM2  |
-| Direct .deb/.rpm/.pkg.tar.zst/.apk    | Linux    | Offline installation, air-gapped systems                                     | REQ-IM3  |
-| AppImage (Electron desktop app)       | Linux    | Users without root, portable installs                                        | REQ-IM4  |
-| Portable or musl-static CLI tarball   | Linux    | CLI without root or a package manager                                        | REQ-IM12 |
-| Docker image (discontinued)           | —        | None; see [§ Discontinued: the Docker image](#discontinued-the-docker-image) | REQ-IM5  |
-| macOS .dmg                            | macOS    | Typical macOS users (drag-and-drop)                                          | REQ-IM6  |
-| Homebrew cask                         | macOS    | Homebrew users (the DMG's app); the CLI-only formula is retired              | REQ-IM7  |
-| NixOS module (agent-harbor/nixpkgs)   | NixOS    | NixOS users                                                                  | REQ-IM9  |
-| Arch Linux package                    | Linux    | Arch/Manjaro users                                                           | REQ-IM10 |
-| Alpine APK package                    | Linux    | Alpine users, container base images                                          | REQ-IM11 |
-| Windows install script (`irm \| iex`) | Windows  | Windows users                                                                | REQ-IM8  |
-| Windows MSI installer                 | Windows  | IT-managed deployments, manual installs                                      | REQ-IM13 |
+| Method                                              | Platform                                      | Target User                                                                                                                            | Req ID   |
+| --------------------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| Website install script (`curl \| sh`)               | Linux                                         | Developers discovering via website                                                                                                     | REQ-IM1  |
+| APT/YUM repositories                                | Linux                                         | Users wanting automatic updates                                                                                                        | REQ-IM2  |
+| Direct .deb/.rpm/.pkg.tar.zst/.apk                  | Linux                                         | Offline installation, air-gapped systems                                                                                               | REQ-IM3  |
+| AppImage (Electron desktop app)                     | Linux                                         | Users without root, portable installs                                                                                                  | REQ-IM4  |
+| Portable or musl-static CLI tarball                 | Linux                                         | CLI without root or a package manager                                                                                                  | REQ-IM12 |
+| Docker image (discontinued)                         | —                                             | None; see [§ Discontinued: the Docker image](#discontinued-the-docker-image)                                                           | REQ-IM5  |
+| Server role images (hub, LLM proxy, inference node) | Linux (amd64, arm64; GPU variants amd64 only) | People who self-host a hub, an LLM proxy or an inference node; not for running agents; see [§ Server role images](#server-role-images) | REQ-IM14 |
+| macOS .dmg                                          | macOS                                         | Typical macOS users (drag-and-drop)                                                                                                    | REQ-IM6  |
+| Homebrew cask                                       | macOS                                         | Homebrew users (the DMG's app); the CLI-only formula is retired                                                                        | REQ-IM7  |
+| NixOS module (agent-harbor/nixpkgs)                 | NixOS                                         | NixOS users                                                                                                                            | REQ-IM9  |
+| Arch Linux package                                  | Linux                                         | Arch/Manjaro users                                                                                                                     | REQ-IM10 |
+| Alpine APK package                                  | Linux                                         | Alpine users, container base images                                                                                                    | REQ-IM11 |
+| Windows install script (`irm \| iex`)               | Windows                                       | Windows users                                                                                                                          | REQ-IM8  |
+| Windows MSI installer                               | Windows                                       | IT-managed deployments, manual installs                                                                                                | REQ-IM13 |
 
 The install script is published in two ways:
 
@@ -5046,7 +5057,11 @@ anything built at bundle time except its provenance (commit, pull request).
 <!-- provenance: developer -->
 
 Approved by Zahary Karadjov, 2026-11-21 (D1 to D4 of the G6 v3 draft, as
-drafted).
+drafted). Narrowed by Zahary Karadjov, 2026-11-27 (bpp-answers-2026-11-25.md
+Part 19): the discontinuation covers the image for running agents; server
+roles have images of their own ([§ Server role images](#server-role-images)).
+The narrowed text: Approved by Zahary Karadjov, 2026-11-28
+(bpp-answers-2026-11-29-si.md).
 
 `ghcr.io/agent-harbor/agent-harbor` is no longer built or published. Tags pushed
 before the discontinuation (up to `0.6.16-amd64`) stay pullable and get no
@@ -5056,10 +5071,12 @@ updates. `:latest` is not moved again.
 them, their tools, their sandbox and the snapshot daemon as processes on that
 machine, against the user's checkouts. A process inside a container cannot do
 any of that outside the container, so a container image cannot distribute
-Agent Harbor. The one case where Agent Harbor runs in a container is a
-devcontainer. There the agent is meant to run inside the container, and the
-devcontainer base images serve it
+Agent Harbor for running agents. The one case where Agent Harbor runs agents
+in a container is a devcontainer. There the agent is meant to run inside the
+container, and the devcontainer base images serve it
 ([Nix-Devcontainer/Devcontainer-Design.md](Nix-Devcontainer/Devcontainer-Design.md)).
+A server that runs no agent (the hub, the LLM proxy, the inference node) has
+none of these needs, and is published as a server role image.
 
 Users who want Agent Harbor in an image of their own install a Linux channel
 from the table above into it: the portable tarball, or the native package in a
@@ -5070,8 +5087,171 @@ when the container declares itself a devcontainer, and the host rules
 otherwise.
 
 The Helm chart under `deploy/helm/agent-harbor` uses this image. It is not
-published and does not run. A server-only image for the hub would need a
-specification of its own.
+published and does not run. The server role images do not revive it.
+
+### Server role images
+
+<!-- provenance: developer -->
+
+Approved by Zahary Karadjov, 2026-11-28 (bpp-answers-2026-11-29-si.md, on
+bpp-question-2026-11-27-docker-server-images.md). Plan: BPP-M6 in
+[2026-11-02-Background-Process-Packaging.milestones.org](../milestones/2026-11-02-Background-Process-Packaging.milestones.org).
+
+Each release publishes one container image per server role, as one family
+built by one recipe. An image runs its role and nothing else: no agent,
+executor or sandbox runs in it, and it is not a way to install Agent Harbor
+([PKG-AREQ10](#pkg-areq10-agent-harbor-is-one-package-and-a-name-and-version-identify-one-file-statusapproved)).
+The server role images are not a public release channel, and
+[PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
+does not count them. The roles are separate images rather than one image with
+the role chosen at `docker run`, because the inference node's GPU stack shares
+almost nothing with the hub and the proxy, while the hub and the proxy share
+their common parts through identical layers (measurements:
+bpp-question-2026-11-27-docker-server-images.md SI1).
+
+| Image                                 | Role                                                           | Variants                     | Platforms                                   | Runs                                                                     | Contains                                                                                   |
+| ------------------------------------- | -------------------------------------------------------------- | ---------------------------- | ------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `ghcr.io/agent-harbor/hub`            | Self-hosted hub ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)) | none                         | `linux/amd64`, `linux/arm64`                | `ah server start --no-access-point-loop`, state in `/var/lib/ah`         | `ah`, CA certificates, tzdata                                                              |
+| `ghcr.io/agent-harbor/llm-proxy`      | Remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md))  | none                         | `linux/amd64`, `linux/arm64`                | `llm-api-proxy serve-remote`, state and store in `/var/lib/ah-llm-proxy` | `llm-api-proxy`, `ah` (for `ah credentials` on the proxy's store), CA certificates, tzdata |
+| `ghcr.io/agent-harbor/inference-node` | Inference node ([Inference-Node.md](Inference-Node.md))        | `cpu`, `llm`, `voice`, `all` | `linux/amd64` (`cpu` may add `linux/arm64`) | `ah-inference-node`, state and models in `/var/lib/ah-inference`         | as its spec lists per variant; never models, never the GPU driver                          |
+
+**Rules for every server role image.**
+
+- **Build.** Each image is assembled by Nix `dockerTools.streamLayeredImage`
+  from the derivations the release and the role's NixOS module use, in the
+  release job that built them, without a Docker daemon. When reprobuild can
+  produce OCI images and the catalog has the roles' packages, the images move
+  to those recipes, which AgentHarborOS will also use. The switch keeps this
+  section's contract and is made only after both builds pass the contract test.
+- **Contents.** No shell and no package manager. A static binary is copied
+  in as a file, without its store references. Each Agent Harbor binary the
+  portable tarball also ships is byte-identical to the tarball's. An image
+  that needs dynamic libraries (the inference node) ships a Nix closure of
+  runtime outputs only: no compiler, binutils, headers or `-dev` outputs, and
+  no CUDA compiler. CA certificates, tzdata and the image's user complete
+  every image.
+- **Layers.** Each part two images share (`ah`, `llm-api-proxy`, the base)
+  is one layer with the same digest in each, so a host that runs several
+  roles pulls each part once. Up to 120 layers; large libraries get layers of
+  their own.
+- **Architectures.** `linux/amd64` and `linux/arm64`, one index per tag,
+  unless the table above declares fewer for an image or variant.
+- **Reproducible.** The same revision and architecture give the same image
+  digest. A contract test builds each image twice and compares.
+- **Tags.** A release `vX.Y.Z` pushes `X.Y.Z` (never re-pushed with another
+  digest), `X.Y` and `latest`. A prerelease `vX.Y.Z-<pre>` pushes
+  `X.Y.Z-<pre>` and `next`. An image with variants appends the variant as the
+  last component of each of those tags (`X.Y.Z-llm`, `latest-llm`,
+  `X.Y.Z-rc1-llm`) and has no tag without a variant. Variant names never
+  match a prerelease identifier. Dry runs push nothing. The release lists
+  each index digest in its notes and in the release asset
+  `server-images.json`.
+- **Signed and attested.** The publish job signs each index digest with
+  cosign, keyless, as the `release.yml` workflow of a `v*` tag, and attaches
+  a CycloneDX SBOM and SLSA v1 provenance as signed attestations. The docs
+  give the `cosign verify` command with the identity to check. Each
+  signature's entry in the public Sigstore Rekor log names the repository
+  `agent-harbor/agent-harbor`, which is internal, the workflow path and the
+  tag. That log is public and permanent. The operator accepted this
+  disclosure (bpp-answers-2026-11-29-si.md SI7).
+- **Third-party licenses.** An image variant that ships proprietary
+  third-party libraries (the CUDA variants: NVIDIA's CUDA Toolkit EULA,
+  Attachment A, and the cuDNN Supplement) is pushed only after a license
+  record for that variant, approved by the operator, is committed beside its
+  recipe. Until then it is built and tested but not published. The image
+  keeps those libraries' license files and notices. The records so far
+  ([Inference-Node.md](Inference-Node.md) § Packaging and build, IN-AREQ10):
+  - **Inference node `llm`: approved by Zahary Karadjov, 2026-11-29.** The
+    image carries only the shared CUDA runtime libraries that Attachment A of
+    the CUDA Toolkit EULA lists as distributable: `libcudart`, `libcublas`
+    and `libcublasLt` (`libnvblas` is also allowed). It holds, in
+    `/usr/share/licenses/nvidia-cuda/`, the CUDA EULA, a NOTICE, and a
+    CycloneDX SBOM with one entry per NVIDIA component. A closure test
+    refuses any NVIDIA header, static library or tool, `cuda_cccl` (its
+    headers are under the EULA), and any CUDA library outside that list; it
+    is proven to refuse a fixture closure that holds `cuda_cccl`. The EULA's
+    condition that the image not redistribute the SDK as a stand-alone
+    product is accepted as a residual risk.
+  - **Inference node `voice` and `all`: not approved yet.** Each needs its
+    own check (the cuDNN Supplement per file, and PyTorch's `nvidia-*`
+    wheels) before it is pushed publicly.
+  - The hub and LLM proxy images carry no NVIDIA code.
+- **User.** uid and gid 65532; no capability; works with a read-only root
+  filesystem plus the `--tmpfs` mounts the role's docs declare.
+- **Data.** One volume per role (the paths in the table). The image creates
+  its directories with the owners and modes the role's spec requires. Models
+  are never in an image.
+- **Secrets.** Only as mounted files under `/run/secrets/`, owned by 65532
+  and not readable by others. No documented example puts a secret in an
+  environment variable or in argv.
+- **Health.** A Docker `HEALTHCHECK` that runs the role's own binary
+  (`ah server healthcheck`, `llm-api-proxy serve-remote healthcheck`,
+  `ah-inference-node healthcheck`).
+- **Updates.** An update replaces the container with the new version's,
+  on the same volume. Nothing in a container downloads or activates another
+  version of itself. The hub's and the proxy's stance is the one in
+  [Packaged Component Upgrade Stance](#packaged-component-upgrade-stance):
+  restart, not hot hand-over. A hub update follows the hub/client order of
+  [Live-Upgrades.md](Live-Upgrades.md) (LU-AREQ13). Rolling a hub back over
+  a database migration is not supported until LU-AREQ15 is met.
+- **Documentation.** One page per role, for that role only, with a one-line
+  `docker run`, an optional compose snippet, the volume, the secrets, the
+  ports, the GPU flags where the role needs a GPU (`--gpus all`, or
+  `--device nvidia.com/gpu=all` with CDI), and the update and verify
+  commands.
+
+**The hub image, until its hub changes land.** Three `ah server` changes are
+fm-mgr's, each a spec amendment of its own: `ah server start --rest-tls-dir`
+(HTTPS on the REST listener), a first-start initialisation that needs no
+shell, and `ah server healthcheck`. Until they land:
+
+- The hub image serves REST and the WebUI over plain HTTP, on loopback only.
+  Its one-liner publishes port 3001 on `127.0.0.1` alone. To reach it from
+  another host, put your own TLS reverse proxy in front of it.
+- The owner runs the first-start step once, without a shell, as
+  `docker exec ah-hub ah server bootstrap-token --init`, and then reads the
+  token with `docker exec ah-hub ah server bootstrap-token`.
+- The hub image has no `HEALTHCHECK`, because without a shell or curl no
+  other probe can run.
+- A proxy cannot verify tokens against that hub over the network, because
+  `--token-verifier server:URL` accepts `http://` only to a loopback host
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md)). It does so only from the
+  hub's network namespace, with `server:http://127.0.0.1:3001`.
+
+**The proxy's CA key.** RLP-AREQ3 and Q62
+([Remote-LLM-Proxy-Trust.md § A headless Linux proxy host](Remote-LLM-Proxy-Trust.md#a-headless-linux-proxy-host))
+ask for a systemd encrypted credential or the OS store, and a container has
+neither. The `llm-proxy` image keeps `ca-key.pem` (mode 0600) in its volume,
+and `serve-remote` warns about that at every start. The operator accepted
+this fallback for the container (bpp-answers-2026-11-29-si.md SI12). The
+proxy image's docs state the limit: host root and members of the `docker`
+group can read the key. The matching "container" row in Q62's table is
+pending fleet-proxy's agreement and is not yet in Remote-LLM-Proxy-Trust.md.
+
+The one-liners the docs give, for this release's version:
+
+```sh
+docker run -d --name ah-hub --restart unless-stopped -p 127.0.0.1:3001:3001 -p 4433:4433/udp -v ah-hub:/var/lib/ah -e AH_EXECUTOR_GATEWAY_URL=https://hub.example.com:4433 ghcr.io/agent-harbor/hub:<ver>
+docker run -d --name ah-llm-proxy --restart unless-stopped -p 18443:18443 -v ah-llm-proxy:/var/lib/ah-llm-proxy -v /etc/ah/proxy-service-token:/run/secrets/service-token:ro -v /etc/ah/proxy-vault-passphrase:/run/secrets/vault-passphrase:ro ghcr.io/agent-harbor/llm-proxy:<ver> --public-name proxy.example.com --token-verifier server:https://hub.example.com:3001 --server-ca-cert /var/lib/ah-llm-proxy/hub-ca.pem
+docker run -d --name ah-inference --restart unless-stopped --gpus all --cpu-shares 8192 --tmpfs /tmp -p 8769:8769 -p 8080:8080 -v ah-inference:/var/lib/ah-inference -v /etc/ah/inference-node-key:/run/secrets/inference-node-key:ro ghcr.io/agent-harbor/inference-node:<ver>-llm
+```
+
+The hub line is the interim, loopback-only form above. When
+`ah server start --rest-tls-dir` lands, it publishes `-p 3001:3001`. The
+proxy line verifies tokens against a hub served over HTTPS. The inference
+node's one-liners are those of
+[Inference-Node.md § Packaging and build](Inference-Node.md#packaging-and-build);
+the line above is its `llm` variant.
+
+**Relation to the cloud appliance.** The `hub` image and the
+One-Click-Cloud-Launchers appliance images (`AgentHarborOssHub` and the
+other providers' images) are built from the same release tag and run the
+same `ah server start`, with the same `/var/lib/ah` layout. The appliance is
+a whole machine (TLS through nginx and ACME, the data disk, PostgreSQL,
+backups, first-boot units) and stays the launchers' image, owned by fm-mgr.
+The `hub` image is the hub process alone, for hosts that already run
+containers. Neither replaces the other, and the launchers do not use the
+`hub` image.
 
 ---
 
