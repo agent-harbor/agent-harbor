@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: The operator approves VP3's defect-3 amendment (VP3 Spec Changes: unchanged objects under --account); VP4 next; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
+  :next_steps: VP4 next; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
   :last_updated: 2026-11-29
   :current_milestone: VP4
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
@@ -533,7 +533,7 @@
       sections: ah credentials sync / push / pull (the =--account= paragraph)
       summary: =--dry-run= and =--status= apply the =--account= limit to what they show in the push direction "as pushed, withheld, in conflict or unchanged" (VP0's text named pushed, withheld and in conflict), and "what the pull direction would pull is shown as without =--account=" (was "the pull direction is unchanged", which next to the =unchanged= list read ambiguously). The preview's =unchanged= list is filled by the push direction only, so the spec was silent on whether it is limited (defect 3).
       commits: this commit (VP3 defect 3, branch vault-pass-vp3)
-      approval: pending
+      approval: approved 2026-11-29 by operator (relayed by fleet-proxy)
 
 *** Verification
     - One test per defect, failing before the fix.
