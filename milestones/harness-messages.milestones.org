@@ -5,7 +5,7 @@
 :manager: @harness-mgr
 :last_updated: 2026-11-29
 :current_milestone: HMSG5
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756). HMSG4 (one withdrawal per entry) is implemented and awaits landing. Next HMSG5 (commands count as progress), then HMSG6 and the HMSG8 plan.
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (827f480904). Next HMSG5 (commands count as progress), then HMSG6 and the HMSG8 plan.
 :END:
 
 * Introduction
@@ -302,7 +302,7 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 - spec: specs/Agent-Notification-Channel.md
   sections: The sink; The two behavioural detectors (M12)
   summary: An entry is withdrawn once. The in-place refresh applies only to a standing entry; a condition that returns after its entry was withdrawn is a new entry at the tail with a new id, handed to a reader past the withdrawn one and withdrawn once in its turn, and the withdrawn entry stays withdrawn and gives its =correlation_id= to the new one, as a replaced entry does. The behavioural detectors' bullet says a pattern that stands again is a new line. The spec was silent on a condition returning after its withdrawal; design text serving the approved ANC-AREQ5 (one line per event), whose wording is unchanged.
-  commits: (this commit)
+  commits: c045fcfa96 (landed on agents in 827f480904, 2026-11-29; named tests re-run on the merged tree: 22 of 23 in agent_session_anti_halting, agent_session_queue and agent_session_queue_properties, the one failure queue_rows_are_never_deleted pre-existing)
 *** Implementation Details
 - Root cause: =AgentEventQueue::append_directly= (=crates/ah-notification-routing/src/agent_event_queue.rs=) coalesced a correlated append into the row holding the correlation whatever its state, and its =UPDATE= set =retracted = 0=: a withdrawn =thinking.stall= was revived at its old id. A reader whose cursor had passed that id was never handed the returning stall, and the next =StallResolved= found the revived row live (=find_live_correlated=), so =retract_directly= saw it not yet retracted and appended a second retraction naming event 1. =retract='s idempotence did not catch it because the flag had been cleared. The monitor's sequence in the observed session (research loop, progress, the pattern back, progress) is ordinary, so the detector was not at fault; =loop.detected= had the same exposure.
 - Fix: the in-place refresh =UPDATE= matches only =retracted = RETRACTED_NO=. When nothing standing was refreshed (and no deletion notice holds the correlation, which stays final), the withdrawn row that still holds it releases its =correlation_id= in the same transaction, as =supersede_directly= does for a replaced row, and the append inserts a fresh row at the tail. The withdrawn row keeps its id, its flag and its one retraction event. No schema change: the unique =(org_id, session_id, kind, correlation_id)= index already admits a NULL correlation. The module docs gain "A condition that returns is a new entry".
