@@ -111,9 +111,20 @@ export AH_TPWI_LANE_RELAY_PORT="${AH_TPWI_LANE_RELAY_PORT:-19511}"
 export AH_TPWI_LANE_CALLBACK_PORT="${AH_TPWI_LANE_CALLBACK_PORT:-19512}"
 
 # The cargo feature the lane MUST be built with, named once. D4's retarget is
-# what makes the three origin constants `.test` names, and the lane binary's
-# `required-features` refuses to build without it — so this is the selector a
-# build command needs, not a switch that can turn the retarget off.
+# what makes the three origin constants `.test` names, so this is the selector
+# a build command needs, not a switch that can turn the retarget off.
+#
+# CORRECTED 2026-11-27: this comment used to say the lane binary's
+# `required-features` refuses to build without it. It has none, deliberately,
+# and D5's own entry says why — `required-features = ["dev-origin-retarget"]`
+# would make the target invisible to every CI leg, because platform's
+# `test-platform-pg` and the parent's whole-workspace `just test-platform` both
+# build DEFAULT features, so the lane would rot between the demos that use it.
+# What actually happens is that the binary COMPILES in both configurations and
+# REFUSES AT STARTUP in the default one, before opening any socket, with
+# `REFUSAL_WITHOUT_RETARGET`. The distinction matters to a reader debugging a
+# lane that started and then exited 1: the build was never the thing that would
+# have stopped them.
 export AH_TPWI_LANE_FEATURE="${AH_TPWI_LANE_FEATURE:-dev-origin-retarget}"
 
 # Where the lane writes its log when something else runs it in the background

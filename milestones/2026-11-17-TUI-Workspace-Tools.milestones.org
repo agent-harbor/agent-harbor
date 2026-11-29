@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0: regression test for the one-pane task window; then M1 (leader followers, switch to Tab) and M2 (workspace-tools config, ah session run) in parallel
-  :last_updated: 2026-11-27
-  :current_milestone: M0
-  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec landed and approved; code not started.
+  :next_steps: M3: open and focus the tools (new-window, split) on [workspace-tools] and `ah session run`; M1 (leader followers, switch to Tab) proceeds in parallel
+  :last_updated: 2026-11-28
+  :current_milestone: M3
+  :executive_summary: Task window runs only the session TUI; terminal, changes viewer and editor open from leader t/g/e. Spec approved; M0 done (one-pane task window pinned by an e2e test). M2 done: [workspace-tools] is configured and validated (tui-user-shell its alias) and `ah session run` runs a command in a local session's workspace with the user's rights; remote, devcontainer and VM sessions are refused as not supported yet until M5 (manager decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment).
   :manager: @ah-fleet-mgmt
   :END:
 
@@ -24,7 +24,8 @@
 
   Today `ah task` already opens one agent pane per task window
   (`SessionLauncher`, agent-only layout; `tui-user-shell` is only logged), so TWT-AREQ1
-  needs a regression test, not new code. Nothing of TWT-AREQ2/3 exists: no `ah session
+  needed a regression test and one missing stamp (`@ah_attach_session` on the task pane,
+  added in M0). Nothing of TWT-AREQ2/3 exists: no `ah session
   run`, no `[workspace-tools]` configuration, no workspace-tool followers, no `tools`
   widget.
 
@@ -41,14 +42,14 @@
 
 ** M0: The spec lands; the one-pane task window is pinned by a test
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
 
 *** Deliverables
     - [X] The spec commit "task window runs only the session TUI; workspace tools on leader t, g, e" is on `agents` (517fd20090, approved by the operator 2026-11-27)
-    - [ ] A regression test proves `ah task` under tmux creates exactly one pane in the task window, marked `@ah_attach_session`, and no shell or editor pane, also when `tui-user-shell` is set
+    - [X] A regression test proves `ah task` under tmux creates exactly one pane in the task window, marked `@ah_attach_session`, and no shell or editor pane, also when `tui-user-shell` is set
 
 *** Spec Changes
     - spec: specs/TUI-PRD.md
@@ -79,9 +80,23 @@
 
 *** Verification
     - test_name: e2e_task_window_has_only_the_session_pane
+      file: tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs
       description: Under a private tmux server, `ah task` creates one pane in the task window, marked @ah_attach_session, with tui-user-shell set and unset
-      status: pending
-      negative_control: Re-enabling the shell pane in SessionLauncher makes the pane count 2 and the test fails
+      status: passing
+      vacuity_guard: Exactly one `ah-task-*` window exists; the pane's process tree contains `ah agent record`; the pane's @ah_session_id is non-empty and equals @ah_attach_session; with tui-user-shell set, `ah config show --show-origin tui-user-shell` under the launch's environment reports it from the user layer
+      negative_control: Re-enabling the shell pane in SessionLauncher makes the pane count 2 and the test fails (verified 2026-11-27)
+      falsifying_mutation: Dropping the @ah_attach_session stamp from SessionLauncher leaves the marker empty and the test fails (the state before 2026-11-27)
+      allowed_mocks: mock-agent as the project's ACP agent instead of an LLM-driven agent; no provider or credentials may be used, and the layout under test does not depend on the agent
+
+*** Implementation Details
+    - The test drives the real `ah task create` (local task manager, no remote server) with an isolated AH_HOME, its own daemon and a private tmux server selected through the production `TMUX_TEST_SOCKET` seam (`TMUX` unset). It runs twice: `tui-user-shell` unset, and set to `sh -i` in the user layer (`$AH_HOME/config.toml`). The fixture's Drop stops the daemon by its pid file and kills only its own tmux server.
+    - The pane count was already one (agent-only layout), but the task pane carried only `@ah_task_id` and `@ah_session_id`, not the `@ah_attach_session` marker TWT-AREQ1, tmux.md § Creating a Task Window and CLI/session.md require. `SessionLauncher`'s pane stamp (`best_effort_tag_tmux_task_pane`) now also sets `@ah_attach_session=<session id>` on every tmux task pane (dedicated window, split, shared window). No spec text changed.
+    - `tui-user-shell` is not read by any production caller today (`ah task`, the daemon and the TUI construct the launcher and task manager with `None`); the configured case therefore pins that configuring it in the user layer does not add a pane. Wiring it as the alias of `workspace-tools.terminal` is M2's.
+
+*** Key Source Files
+    - tests/e2e-tests/launcher-commands/tests/launcher_task_window.rs - e2e_task_window_has_only_the_session_pane (TWT-AREQ1)
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - `best_effort_tag_tmux_task_pane` stamps the task pane with `@ah_attach_session`
+    - tests/e2e-tests/launcher-commands/Cargo.toml - registers the launcher_task_window test target
 
 *** Modules to Study & Entry Points
     - crates/ah-tui-multiplexer/src/session_launcher.rs — `SessionLauncher` (agent-only layout; the `tui-user-shell` log line)
@@ -134,28 +149,80 @@
 
 ** M2: `[workspace-tools]` and `ah session run` for local sessions
    :PROPERTIES:
-   :status: planned
-   :depends_on: M0
+   :status: completed
+   :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] `[workspace-tools]` configuration: `terminal` (default the login shell), `changes` (default none), `editor` (default `{editor} .`), `placement` (`new-window` default, `split`); templates `{workspace}`, `{branch}`, `{session}`, `{editor}`; `tui-user-shell` read as an alias of `terminal`
-    - [ ] `ah session run <SESSION_ID> [--tty] -- <COMMAND>` for a local session: runs the command in the session's workspace with the user's own rights (not the agent sandbox), forwards the exit status
-    - [ ] A devcontainer or VM session runs the command inside the container or VM
-    - [ ] A remote session reports "not supported yet" naming M5, with a non-zero exit
+    - [X] `[workspace-tools]` configuration: `terminal` (default the login shell), `changes` (default none), `editor` (default `{editor} .`), `placement` (`new-window` default, `split`); templates `{workspace}`, `{branch}`, `{session}`, `{editor}`; `tui-user-shell` read as an alias of `terminal`
+    - [X] `ah session run <SESSION_ID> [--tty] -- <COMMAND>` for a local session: runs the command in the session's workspace with the user's own rights (not the agent sandbox), forwards the exit status
+    - [X] A remote session reports "not supported yet" naming M5, with a non-zero exit
+
+*** Spec Changes
+    - spec: specs/CLI/session.md
+      sections: Branching / Forking Agent-Native Sessions (the status note after the list)
+      summary: Status correction, no behaviour change: the note says `ah session run` is implemented in the CLI for a session on this machine only (870cf06293), and that `ah session attach` is an implemented top-level CLI command with no REST endpoint of its own, attaching a session on another machine over `WS /api/v1/sessions/{id}/terminal` (this commit).
+      commits: 870cf06293, this commit
+      approval: editorial
 
 *** Verification
     - test_name: test_workspace_tools_config_defaults_and_alias
+      file: crates/config-core/tests/workspace_tools_layers.rs
       description: Defaults resolve as specified; tui-user-shell populates workspace-tools.terminal; an explicit terminal wins over the alias
-      status: pending
+      status: passing
+      vacuity_guard: Real TOML files through the real loader (`load_all`) with no layer errors; the login shell given to the resolution is a sentinel no file spells, so a terminal equal to it came from the default
+      negative_control: With the alias and the key both set (in one file, and the key in the less specific layer) the key wins; `a_misspelled_workspace_tools_key_is_refused_by_name` refuses an unknown key and an unknown placement, each named
+      falsifying_mutation: Dropping the `tui-user-shell` fallback from `WorkspaceToolsKeys::resolve` makes the aliased terminal the login shell and the test fails (verified 2026-11-28)
     - test_name: e2e_session_run_local_runs_in_the_workspace
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
       description: `ah session run <id> -- pwd` prints the session's workspace path and returns the command's exit status
-      status: pending
-      negative_control: A command that exits 3 makes `ah session run` exit 3
+      status: passing
+      vacuity_guard: The session is a real recorded `ah claude` launch registered with the fixture's own daemon; `ah session run` is run from a directory that is not the workspace
+      negative_control: A command that exits 3 makes `ah session run` exit 3, as one shell line (`exit 3`) and as a program with arguments (`sh -c 'exit 3'`)
+      falsifying_mutation: Not setting the command's working directory in `session_run::local_command` makes `pwd` print the caller's directory and the test fails (verified 2026-11-28)
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) instead of the real agent, with a placeholder key and a dead-end base URL; what is observed is the recorded session and `ah session run`, not the agent
     - test_name: e2e_session_run_is_not_sandboxed
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
       description: A command run through `ah session run` can write outside the paths the agent sandbox allows
-      status: pending
+      status: passing
+      vacuity_guard: The same session's agent, launched in the sandbox's static posture, attempts the write outside its workspace and is refused (`denied` recorded in the workspace, no file left); only then does `ah session run` write there
+      allowed_mocks: A shell-script `claude` (AH_CLAUDE_BINARY) that attempts one exact write and records the outcome; the sandbox, daemon and `ah session run` are production code
+    - test_name: e2e_session_run_on_a_remote_session_is_not_supported_yet
+      file: tests/e2e-tests/launcher-commands/tests/session_run.rs
+      description: A session the named server holds and this machine does not run is refused with "not supported yet" naming M5 and a non-zero exit; the command does not run
+      status: passing
+      vacuity_guard: `ah session show --remote-server` finds the session on the real in-process REST server before the refusal is checked
+      negative_control: An id neither this machine nor the server knows fails as "No session …", not as "not supported yet"
+      allowed_mocks: mock-agent as the project's ACP agent for `ah task create`; the read-only server never launches it
+    - test_name: devcontainer_and_vm_sessions_are_routed_to_their_guest_and_refused_on_the_host
+      file: crates/ah-cli/src/session_run.rs
+      description: A session record with the devcontainer runtime, the devcontainer or vm workspace provider, or devcontainer details is classified as that guest, and its command is refused (naming M5) rather than run on the host
+      status: passing
+      negative_control: `a_local_session_runs_in_its_workspace`: a local record classifies as local and is not refused
+
+*** Implementation Details
+    - `[workspace-tools]` is declared once, self-contained, in `crates/ah-config-types/src/workspace_tools.rs` (`WorkspaceToolsConfig`, `deny_unknown_fields`), and is included by path into `config-core`'s build script, so the checked-in `specs/config.schema.expected.json` is generated from the runtime type; `SchemaRoot` gains `workspace-tools`, and `UiRoot` (both copies) gains `tui-user-shell`. A misspelled key or placement is a fault of its layer naming the key, as for other sections.
+    - Resolution is `WorkspaceToolsKeys::resolve(login_shell)`, read from the merged configuration with `config_core::extract::get`: `terminal` = `workspace-tools.terminal`, else `tui-user-shell`, else the login shell (`login_shell_from_env`: `$SHELL`, else `/bin/sh`); `changes` = none by default; `editor` = `{editor} .`; `placement` = `new-window`. A blank value counts as unset. The alias is read only when the key is unset, in any layer, so an explicit terminal always wins. `expand_template` substitutes `{workspace}`, `{branch}`, `{session}` as one POSIX shell word each (quoted when needed) and `{editor}` verbatim (it is a command). Nothing reads the section at run time yet (M3); `SessionLauncher` still receives no `tui-user-shell`, so the task window stays one pane.
+    - `ah session run` (`crates/ah-cli/src/session_run.rs`) resolves the session as the attach does: the id goes through the `LocalFirst` session-id slot, then this machine's daemon is asked first (`RestTarget::this_machines_daemon`, observer-safe, never for a direct `--api-base-url`), then the server the caller names or configured (`session_exists_in_fleet`), and `resolve_attach` decides the route. A local route is classified from the daemon's record (`SessionRuntime::of`): devcontainer (runtime type, `devcontainer` provider or devcontainer details), VM (`vm` provider; both written by the `vm-sessions/launch` pipeline), remote (a record whose workspace another machine withholds), else local in `workspace.mountPath`.
+    - A local command runs as `$SHELL -c <line>` (one argument is the line; several are quoted word by word, the `<PROCESS> [ARGS...]` form) with the workspace as its working directory and `PWD`, this process's environment and rights, through `ah_proc_contain::forward_signals::run_as_stand_in` (signals reach it; it keeps the caller's terminal and process group). No sandbox is constructed on this path. The exit code is the command's, or 128+N for a signal. `--tty` is accepted; a local command runs in the caller's own terminal.
+    - Devcontainer and VM sessions are refused with a non-zero exit until M5 (DispatchProcess, Executor-Enrollment), and never run on the host; the refusal names M5. Nothing records a session's container or VM id (`WorkspaceInfo::devcontainer_details` is never populated), `DispatchProcess` is unimplemented, and `VmOrchestrator::exec` is a buffered utility the VM spec forbids for interactive use. Manager decision (ah-fleet-mgmt, 2026-11-28), applying the operator's gating of M5 on Executor-Enrollment; not the operator's own ruling: running inside the container or VM is M5's deliverable; no host-side `docker exec` or `ssh -t` path is added.
+    - Resolutions approved by the manager (ah-fleet-mgmt, 2026-11-28): `--tty` uses the caller's terminal for a local session; `{workspace}`, `{branch}` and `{session}` are shell-quoted while `{editor}` is inserted as written.
+    - A remote session (found on a server, or a share link) is refused with "running a command in a remote session is not supported yet (M5 of the TUI Workspace Tools plan)" and exit 1.
+    - Spec: only the status note in `specs/CLI/session.md` (§ "Branching / Forking Agent-Native Sessions", after the list) changed: it says `ah session run` is implemented in the CLI for a session on this machine, and that `ah session attach` is implemented (it had still said it was not); no behaviour changed (see Spec Changes).
+
+*** Key Source Files
+    - crates/ah-config-types/src/workspace_tools.rs - `WorkspaceToolsConfig`, `WorkspaceToolsKeys::resolve`, `expand_template`, `login_shell_from_env`
+    - crates/ah-config-types/src/ui.rs - `UiRoot::tui_user_shell`
+    - crates/config-core/src/schema.rs - `SchemaRoot::workspace_tools`
+    - crates/config-core/build.rs - includes `workspace_tools.rs`; mirrors `workspace-tools` and `tui-user-shell`
+    - specs/config.schema.expected.json - regenerated (`just regen-config-schema`)
+    - crates/config-core/tests/workspace_tools_layers.rs - test_workspace_tools_config_defaults_and_alias
+    - crates/ah-cli/src/session_run.rs - `SessionRunArgs`, `SessionRuntime::of`, `run_local`, `handle_session_run`
+    - crates/ah-cli/src/session_cmd.rs - `SessionCommands::Run`, its session-id slot and dispatch
+    - crates/ah-cli/src/rest_cli.rs - `RestTarget::this_machines_daemon`
+    - tests/e2e-tests/launcher-commands/tests/session_run.rs - the e2e tests (local, not sandboxed, remote)
+    - tests/e2e-tests/launcher-commands/Cargo.toml - registers the session_run test target
 
 *** Modules to Study & Entry Points
     - crates/ah-cli/src/session_cmd.rs — `SessionCommands` (add `Run` beside `Attach`), `handle_session_attach` for session resolution
@@ -243,6 +310,7 @@
 *** Deliverables
     - [ ] `ah session run` on a remote session runs the command on its executor over the session's attach WebSocket, with a TTY when `--tty` is given; no SSH details are needed
     - [ ] The tools open locally in the multiplexer and run remotely, as for a local session
+    - [ ] A devcontainer or VM session runs the command inside the container or VM (through DispatchProcess, Executor-Enrollment; moved from M2 by the manager's decision, ah-fleet-mgmt 2026-11-28, applying the operator's gating of M5 on Executor-Enrollment; M2 refuses such sessions)
 
 *** Verification
     - test_name: e2e_session_run_remote_runs_on_the_executor
@@ -250,6 +318,9 @@
       status: pending
     - test_name: e2e_workspace_terminal_on_a_remote_session
       description: Leader t on a remote session opens a local pane whose shell runs in the remote workspace
+      status: pending
+    - test_name: e2e_session_run_devcontainer_and_vm_run_inside_the_guest
+      description: `ah session run <id> -- pwd` on a devcontainer session and on a VM session prints the guest's workspace path and forwards the exit status; nothing runs on the host
       status: pending
 
 *** Modules to Study & Entry Points
