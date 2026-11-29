@@ -61,7 +61,7 @@
 
 *** Deliverables
     - [x] Question 2 §§ 9.2-9.3 (the onset rule for leader triggers only; household enrollment, D5), applied 2026-11-27
-    - [ ] Question 2 § 9.1 (always-on input is ambient), now that D4 is decided (approved 2026-11-29 by Zahary Karadjov; Voice-Apps.md § The desktop's always-on Manager wake). The Voice-Activation.md and VUC-W1 text goes to their owners as a draft first
+    - [ ] Question 2 § 9.1 (always-on input is ambient), now that D4 is decided (approved 2026-11-29 by Zahary Karadjov; Voice-Apps.md § The desktop's always-on Manager wake). The Voice-Activation.md and VUC-W1 text went to VUC, their owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § A-B); VUC applies it
 
 *** Verification
     - test_name: just lint-specs
@@ -167,7 +167,7 @@
 
 *** Deliverables
     - [x] The design of voice-apps question 3 § 4.2 (D18, with echo cancellation on the endpoint) and the D10 levels, applied 2026-11-28 after the operator's question 5 answers
-    - [ ] The child-session exception (D19) and the D4 text, both decided 2026-11-29 (Voice-Apps.md holds the approved text); the Voice-Channel.md wording goes to call-surfaces as a draft first
+    - [ ] The child-session exception (D19) and the D4 text, both decided 2026-11-29 (Voice-Apps.md holds the approved text); the Voice-Channel.md wording went to VUC, its owner, as an old→new draft via voice-mgr on 2026-11-29 (voice-apps-to-vuc-2026-11-29-va-s2-s3.md § C); VUC applies it
 
 *** Verification
     - test_name: just lint-specs
