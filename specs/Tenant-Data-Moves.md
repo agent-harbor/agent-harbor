@@ -5,6 +5,8 @@
 > TDM-AREQ8 restate the operator's own requirements; TDM-AREQ2 to
 > TDM-AREQ7 are approved as drafted. Two questions stay open
 > ([Open Questions](#open-questions)): the approval does not answer them.
+> The source recheck of Protocol step 7 and its part of test 4 are
+> Proposed.
 
 **Milestone:** FSA12 (second deliverable) of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
@@ -455,7 +457,13 @@ The same archive travels by either transport:
 7. **Finish.** The move is closed and its import key is destroyed.
    Deleting the moved items from the source is a separate, explicit act
    (`ah tenant move finish --delete-source`), and only a verified move
-   offers it.
+   offers it. The source deletes item by item. In the transaction that
+   deletes an item, it rechecks the item against the manifest: the same
+   recording generation, the same plaintext hash and, for a recording,
+   the exported `acknowledged_seq`. An item that changed since the
+   export is kept and reported, and a repeated move brings it over
+   (TDM-AREQ6). A session marked `live-at-source` is never deleted by
+   the move.
 
 ### Import decisions
 
@@ -590,7 +598,9 @@ exercise the real stores and keys; no store is mocked.
    An interrupted recording resumes at its last frame.
 4. **Verification.** One item corrupted on the target makes `verify` report
    that item and leaves the move unverified. `finish --delete-source` is
-   refused.
+   refused. In a verified move, a recording that gained a frame after the
+   export, a conversation updated after it, and a `live-at-source`
+   session all survive `finish --delete-source`, which reports them.
 5. **Isolation.** Tenants A and B each have their own database. A move
    into tenant A leaves tenant B unable to see any moved item through any
    route, and leaves another member of A unable to see the moved member's
