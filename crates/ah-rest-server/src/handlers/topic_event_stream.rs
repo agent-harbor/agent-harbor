@@ -133,18 +133,31 @@ fn state_history(state: &AppState) -> HistoryReader {
             Box::pin(async move {
                 let mut held = paging.lock().await;
                 if held.is_none() {
-                    let source = match numbering {
-                        Numbering::Store => {
-                            store_gap_source(&state, &session_id, range.high_water).await
+                    // HHP-M6 (A): a producer-numbered gap after a cursor is
+                    // read bounded when it can be numbered exactly.
+                    let bounded = match numbering {
+                        Numbering::Producer => {
+                            bounded_producer_gap(&state, &session_id, range).await
                         }
-                        Numbering::Producer => GapSource::Whole,
+                        Numbering::Store => None,
                     };
-                    *held = Some(match source {
-                        GapSource::Ranged => GapPaging::Ranged,
-                        GapSource::Unnumbered => return None,
-                        GapSource::Whole => GapPaging::Whole(Arc::new(
-                            whole_history(&state, &session_id, numbering).await?,
-                        )),
+                    *held = Some(match bounded {
+                        Some(gap) => GapPaging::Whole(Arc::new(gap)),
+                        None => {
+                            let source = match numbering {
+                                Numbering::Store => {
+                                    store_gap_source(&state, &session_id, range.high_water).await
+                                }
+                                Numbering::Producer => GapSource::Whole,
+                            };
+                            match source {
+                                GapSource::Ranged => GapPaging::Ranged,
+                                GapSource::Unnumbered => return None,
+                                GapSource::Whole => GapPaging::Whole(Arc::new(
+                                    whole_history(&state, &session_id, numbering).await?,
+                                )),
+                            }
+                        }
                     });
                 }
                 let ranged = matches!(held.as_ref(), Some(GapPaging::Ranged));
@@ -420,6 +433,292 @@ async fn producer_history(state: &AppState, session_id: &str) -> Vec<(EventId, S
         None => Vec::new(),
     };
     assemble_producer_history(rows, recorded)
+}
+
+/// Why a producer-numbered gap after a cursor was not served from its
+/// bounded read (HHP-M6 (A)); the gap is then read whole, as before.
+/// Counted in `ah_hub_events_catch_up_fallbacks_total{reason}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchUpFallback {
+    /// A record past the cursor that is neither the mirror of a row read nor
+    /// the next upload in sequence: a mirror whose row was not read (it
+    /// shares the uploads' index space), so the read cannot number it.
+    UnmatchedMirror,
+    /// An upload at or below the topic's high-water mark is not in the
+    /// recording, though uploads are written before they are published.
+    MissingUpload,
+    /// A row whose anchor is above a newer row's: the order the bounded scan
+    /// stops by does not hold.
+    UnorderedAnchors,
+    /// The session's recording is not the recordings directory's file (a
+    /// live recorder's own), whose checkpoints the read uses.
+    Elsewhere,
+    /// The rows, the recording or the high-water mark could not be read.
+    ReadFailed,
+}
+
+impl CatchUpFallback {
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnmatchedMirror => "unmatched_mirror",
+            Self::MissingUpload => "missing_upload",
+            Self::UnorderedAnchors => "unordered_anchors",
+            Self::Elsewhere => "elsewhere",
+            Self::ReadFailed => "read_failed",
+        }
+    }
+}
+
+fn count_fallback(reason: &str) {
+    ah_hub_metrics::hub().events_catch_up_fallbacks_total.with(&[reason]).inc();
+}
+
+/// A producer-numbered gap read bounded ([`read_producer_gap`]).
+#[derive(Debug)]
+pub(crate) struct ProducerGap {
+    /// The events after the cursor, with the ids the topic gives them, in
+    /// id order.
+    pub events: Vec<(EventId, SessionEvent)>,
+    /// The recording records decoded to find them.
+    pub decoded: usize,
+    /// Whether the decoding started at a checkpoint (else at the start).
+    pub from_checkpoint: bool,
+}
+
+/// Rows read per page of [`bounded_producer_rows`]'s backwards scan.
+const ROW_SCAN_PAGE: i64 = 256;
+
+/// The stored rows a producer-numbered gap after upload position `p`
+/// needs, `(seq, payload)`, oldest first: read newest first until the first
+/// anchored row whose anchor plus seq is at most `p`.
+///
+/// A hub event's anchor (the producer's seq when it was published) and its
+/// seq are taken under the session's append lock, so both only grow (an
+/// anchored row whose anchor rises as seq falls ends the read:
+/// [`CatchUpFallback::UnorderedAnchors`]). The row the scan stops at, and
+/// every older one, is anchored before `p`, so its event is not after the
+/// cursor; and its mirror took at most the hub's count of events then
+/// (anchor plus seq), at or below `p`, where the recording read skips it. A
+/// row without an anchor (a sub-agent projection, a delivery event) is kept
+/// for matching but never stops the scan.
+async fn bounded_producer_rows(
+    pool: &sqlx::AnyPool,
+    session_id: &str,
+    p: u64,
+) -> Result<Vec<(u64, String)>, CatchUpFallback> {
+    let store = ah_local_db::SessionEventStore::new(pool);
+    let mut rows = Vec::new();
+    let mut before = None;
+    let mut newer_anchor: Option<u64> = None;
+    'scan: loop {
+        let page = store.read_before(session_id, before, ROW_SCAN_PAGE).await.map_err(|error| {
+            tracing::warn!(
+                session_id,
+                "reading a direct session's newest rows: {error}"
+            );
+            CatchUpFallback::ReadFailed
+        })?;
+        let full = page.len() == ROW_SCAN_PAGE as usize;
+        for row in page {
+            before = Some(row.seq);
+            let Some(payload) = row.payload else {
+                continue;
+            };
+            let Ok(seq) = u64::try_from(row.seq) else {
+                continue;
+            };
+            if let Some(anchor) = crate::models::stream_anchor_of(&payload) {
+                if newer_anchor.is_some_and(|newer| anchor > newer) {
+                    return Err(CatchUpFallback::UnorderedAnchors);
+                }
+                newer_anchor = Some(anchor);
+                if anchor.saturating_add(seq) <= p {
+                    break 'scan;
+                }
+            }
+            rows.push((seq, payload));
+        }
+        if !full {
+            break;
+        }
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
+/// The gap after `after` of a producer-numbered session from its bounded
+/// parts: `rows`, the stored rows [`bounded_producer_rows`] read, and
+/// `recorded`, the recording's records whose index is above `after.seq`, in
+/// file order. `high_water` is the topic's published producer seq (H).
+///
+/// The rule (agreed with hub-perf-ingest):
+/// - a record equal to a row read is that row's mirror: dropped (as the
+///   whole read drops it), wherever it is;
+/// - the uploads are written to the recording before they are published,
+///   so those in `(p, H]` are all there, gapless and in file order: any
+///   other record there (one that repeats or skips an index) is a mirror
+///   whose row was not read, and the gap falls back;
+/// - a record above H is not served here (an upload not published yet,
+///   which live delivers, or a mirror numbered above it).
+///
+/// The rows' events after the cursor keep their `p.k` ids; a row without
+/// an anchor sorts at 0 (as [`assemble_producer_history`] sorts it), before
+/// any cursor, so it is never served.
+pub(crate) fn assemble_producer_gap(
+    after: EventId,
+    rows: &[(u64, String)],
+    recorded: Vec<(u32, SessionEvent)>,
+    high_water: u64,
+) -> Result<Vec<(EventId, SessionEvent)>, CatchUpFallback> {
+    let p = after.seq;
+    let mut mirrored: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut gap = Vec::new();
+    for (seq, payload) in rows {
+        let Ok(event) = serde_json::from_str::<SessionEvent>(payload) else {
+            continue;
+        };
+        *mirrored.entry(serde_json::to_vec(&event).unwrap_or_default()).or_default() += 1;
+        let anchor = crate::models::stream_anchor_of(payload).unwrap_or(0);
+        let id = EventId::new(anchor, u32::try_from(*seq).unwrap_or(u32::MAX));
+        if id > after {
+            gap.push((id, event));
+        }
+    }
+    let mut next = p + 1;
+    for (event_idx, event) in recorded {
+        if let Some(count) = mirrored.get_mut(&serde_json::to_vec(&event).unwrap_or_default()) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        let idx = u64::from(event_idx);
+        if idx > high_water {
+            continue;
+        }
+        if idx != next {
+            return Err(CatchUpFallback::UnmatchedMirror);
+        }
+        gap.push((EventId::from(idx), event));
+        next += 1;
+    }
+    if next <= high_water {
+        return Err(CatchUpFallback::MissingUpload);
+    }
+    gap.sort_by_key(|(id, _)| *id);
+    gap.dedup_by_key(|(id, _)| *id);
+    Ok(gap)
+}
+
+/// A producer-numbered session's gap after `after`, read bounded (HHP-M6
+/// (A)): the rows [`bounded_producer_rows`] reads, and the recording from
+/// the checkpoint before `after` ([`crate::ahr_events::session_events_after`],
+/// hub-perf-ingest's M6), assembled by [`assemble_producer_gap`] up to
+/// `high_water`. Decoding is proportional to the recording past the
+/// checkpoint, not to its whole history.
+pub(crate) async fn read_producer_gap(
+    db: &ah_local_db::Database,
+    recordings_dir: &std::path::Path,
+    session_id: &str,
+    after: EventId,
+    high_water: u64,
+) -> Result<ProducerGap, CatchUpFallback> {
+    let rows = bounded_producer_rows(db.read_pool(), session_id, after.seq).await?;
+    let Ok(after_idx) = u32::try_from(after.seq) else {
+        return Err(CatchUpFallback::ReadFailed);
+    };
+    let read = crate::ahr_events::session_events_after(
+        db,
+        recordings_dir,
+        session_id,
+        Some(after_idx),
+        usize::MAX,
+    )
+    .await
+    .map_err(|error| {
+        tracing::warn!(
+            session_id,
+            "reading a direct session's recording after a cursor: {error:#}"
+        );
+        CatchUpFallback::ReadFailed
+    })?;
+    let events = assemble_producer_gap(after, &rows, read.events, high_water)?;
+    Ok(ProducerGap {
+        events,
+        decoded: read.decoded,
+        from_checkpoint: read.start > 0,
+    })
+}
+
+/// [`read_producer_gap`] counted: `Some` with the gap, or `None` (counted
+/// by reason) for the caller to read it whole. A read without a checkpoint
+/// is served (it decoded from the start, as the whole read would) and
+/// counted `no_checkpoint`.
+pub(crate) async fn producer_gap_or_fallback(
+    db: &ah_local_db::Database,
+    recordings_dir: &std::path::Path,
+    session_id: &str,
+    after: EventId,
+    high_water: u64,
+) -> Option<Vec<(EventId, SessionEvent)>> {
+    match read_producer_gap(db, recordings_dir, session_id, after, high_water).await {
+        Ok(gap) => {
+            if !gap.from_checkpoint {
+                count_fallback("no_checkpoint");
+            }
+            tracing::debug!(
+                session_id,
+                decoded = gap.decoded,
+                from_checkpoint = gap.from_checkpoint,
+                events = gap.events.len(),
+                "a direct session's catch-up read bounded"
+            );
+            Some(gap.events)
+        }
+        Err(reason) => {
+            count_fallback(reason.label());
+            None
+        }
+    }
+}
+
+/// [`producer_gap_or_fallback`] for a topic's gap `range` in `state`.
+/// `None` (the whole read) from the start (no cursor), without a recordings
+/// directory, or for a recording kept elsewhere (counted). The high-water
+/// mark H is the topic's latest published producer seq (or its gap's end);
+/// for a topic nothing was published to since it was entered, the
+/// recording's acknowledged producer seq, which a topic numbered after a
+/// restart starts from too.
+async fn bounded_producer_gap(
+    state: &AppState,
+    session_id: &str,
+    range: HistoryRange,
+) -> Option<Vec<(EventId, SessionEvent)>> {
+    let after = range.after.filter(|after| after.seq > 0)?;
+    let recordings_dir = state.config.recordings_dir.as_deref()?;
+    let path = super::sessions::session_ahr_events_path(state, session_id).await?;
+    if path != crate::ahr_events::events_ahr_path(recordings_dir, session_id) {
+        count_fallback(CatchUpFallback::Elsewhere.label());
+        return None;
+    }
+    let high_water = match range.through.map(|through| through.seq).max(range.high_water) {
+        Some(high_water) => high_water,
+        None => match ah_local_db::RecordingsIndexStore::new(state.db.read_pool())
+            .get(session_id)
+            .await
+        {
+            Ok(record) => record.map_or(0, |record| record.acknowledged_seq.max(0) as u64),
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    "reading a direct session's upload mark: {error:#}"
+                );
+                count_fallback(CatchUpFallback::ReadFailed.label());
+                return None;
+            }
+        },
+    };
+    producer_gap_or_fallback(&state.db, recordings_dir, session_id, after, high_water).await
 }
 
 /// [`producer_history`]'s ids from the stored rows (`seq`, payload) and the

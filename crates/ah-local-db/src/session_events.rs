@@ -529,6 +529,45 @@ impl<'a> SessionEventStore<'a> {
             .collect()
     }
 
+    /// A page of a backwards scan (HHP-M6): the session's events with
+    /// `seq < before_seq` (every one, for `None`), newest first, at most
+    /// `limit`. The next page passes the last seq returned.
+    pub async fn read_before(
+        &self,
+        session_id: &str,
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> SessionEventResult<Vec<SessionEvent>> {
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT session_id, seq, kind, payload, created_at
+              FROM session_events
+             WHERE session_id = ? AND seq < ?
+             ORDER BY seq DESC
+             LIMIT ?
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(before_seq.unwrap_or(i64::MAX))
+            .bind(limit)
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(SessionEvent {
+                    session_id: row.try_get("session_id")?,
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
     /// The durable events of `kind` whose payload contains `needle`, every
     /// session's, in session and sequence order: the session-event index the
     /// session viewer's lineage total searches (an agent's native session id
@@ -727,6 +766,28 @@ async fn lock_for_append(tx: &mut Transaction<'_, Any>) -> SessionEventResult<()
 mod tests {
     use super::*;
     use crate::connection::Database;
+
+    /// HHP-M6: a backwards scan reads a session's events newest first, a page
+    /// at a time, and only that session's.
+    #[tokio::test]
+    async fn read_before_pages_a_sessions_events_newest_first() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = SessionEventStore::new(db.pool());
+        for n in 1..=5 {
+            store.append("s1", "progress", Some(&format!(r#"{{"p":{n}}}"#))).await.unwrap();
+            store.append("s2", "progress", None).await.unwrap();
+        }
+        let seqs = |events: Vec<SessionEvent>| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(
+            seqs(store.read_before("s1", None, 2).await.unwrap()),
+            vec![5, 4]
+        );
+        assert_eq!(
+            seqs(store.read_before("s1", Some(4), 10).await.unwrap()),
+            vec![3, 2, 1]
+        );
+        assert!(store.read_before("s1", Some(1), 10).await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn append_assigns_monotonic_seq_and_resume_is_gapfree() {

@@ -93,6 +93,7 @@ pub struct HubMetrics {
     /// holds uploads the store did not number: history-only), `unknown`
     /// (the whole history, once).
     pub history_gap_sources_total: Family<Counter>,
+    pub events_catch_up_fallbacks_total: Family<Counter>,
     /// The background catch-ups of drifted wait rows a watch card's read
     /// saw (HHP-M6), the rows they wrote, and their time in milliseconds.
     pub wait_state_catch_ups_total: Family<Counter>,
@@ -377,6 +378,12 @@ impl HubMetrics {
                 &["source"],
                 Counter::default,
             ),
+            events_catch_up_fallbacks_total: Family::new(
+                "ah_hub_events_catch_up_fallbacks_total",
+                "Producer-numbered catch-ups not served from their bounded read, by reason; no_checkpoint is served, decoded from the recording's start.",
+                &["reason"],
+                Counter::default,
+            ),
             process_walks_total: Family::new(
                 "ah_hub_process_walks_total",
                 "Walks of the process table.",
@@ -431,6 +438,7 @@ impl HubMetrics {
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
             &self.history_gap_sources_total,
+            &self.events_catch_up_fallbacks_total,
             &self.wait_state_catch_ups_total,
             &self.wait_state_catch_up_rows_total,
             &self.wait_state_catch_up_ms_total,
@@ -491,8 +499,22 @@ impl HubMetrics {
         ] {
             family.with(&[]);
         }
+        for reason in EVENTS_CATCH_UP_FALLBACK_REASONS {
+            self.events_catch_up_fallbacks_total.with(&[reason]);
+        }
     }
 }
+
+/// The `reason` labels of `ah_hub_events_catch_up_fallbacks_total`, every
+/// one exported at 0.
+pub const EVENTS_CATCH_UP_FALLBACK_REASONS: [&str; 6] = [
+    "unmatched_mirror",
+    "missing_upload",
+    "unordered_anchors",
+    "elsewhere",
+    "read_failed",
+    "no_checkpoint",
+];
 
 /// The process's metrics.
 pub fn hub() -> &'static HubMetrics {

@@ -603,3 +603,245 @@ fn the_legacy_position_of_a_topic_event_walks_both_histories_in_step() {
     );
     assert_eq!(legacy_position(&numbered, &[], EventId::from(1)), None);
 }
+
+// HHP-M6 (A): a producer-numbered catch-up read bounded, on hub-perf-ingest's
+// direct-session fixture (10,000 uploads, hub events at 999, 1999, ..., 9999,
+// mirrors at the hub's count, which shares the uploads' index space).
+
+mod producer_catch_up {
+    use super::*;
+    use crate::ahr_events::catch_up_fixture::{Options, producer_session};
+
+    /// The last upload of the fixture's sessions: the topic's high-water mark.
+    const LAST_UPLOAD: u64 = 9_999;
+
+    fn fallbacks(reason: &str) -> u64 {
+        ah_hub_metrics::hub().events_catch_up_fallbacks_total.with(&[reason]).get()
+    }
+
+    /// Test (1): a cursor near the end decodes a checkpoint's worth of the
+    /// recording, not its history, and gives exactly what today's whole read
+    /// gives after it (no gap, no duplicate), for a cursor on an upload and
+    /// on a hub event whose mirror lies just past it. The revert check: the
+    /// whole read decodes every record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_near_the_end_decodes_little_and_matches_the_whole_read() {
+        let session = producer_session(Options {
+            hub_after: vec![999, 4_999, 9_899, 9_949],
+            ..Options::default()
+        })
+        .await;
+        let cursors = [
+            EventId::new(9_900, 0),
+            session.hub_events[2],
+            EventId::new(9_949, 0),
+        ];
+        for after in cursors {
+            let gap = read_producer_gap(
+                &session.db,
+                session.dir.path(),
+                &session.session_id,
+                after,
+                LAST_UPLOAD,
+            )
+            .await
+            .unwrap_or_else(|reason| panic!("{after:?}: served bounded, not {reason:?}"));
+            assert!(
+                gap.from_checkpoint && gap.decoded <= 250,
+                "{after:?}: from a checkpoint, {} decoded",
+                gap.decoded
+            );
+            assert_eq!(
+                gap.events,
+                session.whole_answer(after).await,
+                "{after:?}: what the whole read gives"
+            );
+        }
+        let whole =
+            crate::ahr_events::read_session_events_after(&session.path(), 0, None, usize::MAX)
+                .expect("the whole recording");
+        assert_eq!(
+            whole.decoded,
+            10_000 + 4,
+            "the whole read decodes every record"
+        );
+    }
+
+    /// Test (2), the edge case: hub event 1's mirror is written late, after
+    /// upload 2,500, at the hub's count, which is an upload's index past the
+    /// cursor. Its row is anchored before the cursor, so it is not among the
+    /// rows read: the read falls back, counted `unmatched_mirror`, and the
+    /// stream reads the gap whole (today's exact answer).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_mirror_past_the_cursor_falls_back_counted() {
+        let session = producer_session(Options {
+            late_mirror: Some((1, 2_500)),
+            ..Options::default()
+        })
+        .await;
+        let after = EventId::new(2_200, 0);
+        assert_eq!(
+            read_producer_gap(
+                &session.db,
+                session.dir.path(),
+                &session.session_id,
+                after,
+                LAST_UPLOAD,
+            )
+            .await
+            .err(),
+            Some(CatchUpFallback::UnmatchedMirror)
+        );
+        let before = fallbacks("unmatched_mirror");
+        assert!(
+            producer_gap_or_fallback(
+                &session.db,
+                session.dir.path(),
+                &session.session_id,
+                after,
+                LAST_UPLOAD,
+            )
+            .await
+            .is_none(),
+            "read whole instead"
+        );
+        assert!(fallbacks("unmatched_mirror") > before, "counted");
+        // A cursor past the late mirror is served bounded again: its row is
+        // read, and the mirror matched.
+        let later = EventId::new(9_900, 0);
+        let gap = read_producer_gap(
+            &session.db,
+            session.dir.path(),
+            &session.session_id,
+            later,
+            LAST_UPLOAD,
+        )
+        .await
+        .expect("served bounded");
+        assert_eq!(gap.events, session.whole_answer(later).await);
+    }
+
+    /// Test (3): a recording without checkpoints (not folded yet) is read
+    /// from its start: still exact, served, and counted `no_checkpoint`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recording_without_checkpoints_is_read_from_its_start_counted() {
+        let session = producer_session(Options {
+            fold: false,
+            ..Options::default()
+        })
+        .await;
+        let after = EventId::new(9_900, 0);
+        let gap = read_producer_gap(
+            &session.db,
+            session.dir.path(),
+            &session.session_id,
+            after,
+            LAST_UPLOAD,
+        )
+        .await
+        .expect("served");
+        assert!(!gap.from_checkpoint, "no checkpoint: from the start");
+        assert_eq!(gap.events, session.whole_answer(after).await);
+        let before = fallbacks("no_checkpoint");
+        assert!(
+            producer_gap_or_fallback(
+                &session.db,
+                session.dir.path(),
+                &session.session_id,
+                after,
+                LAST_UPLOAD,
+            )
+            .await
+            .is_some()
+        );
+        assert!(fallbacks("no_checkpoint") > before, "counted");
+    }
+
+    /// Test (4): what the bounded read refuses to guess. An upload at or
+    /// below the high-water mark missing from the recording falls back
+    /// (`missing_upload`); records above the mark, such as an upload written
+    /// after it, are not served (live delivers them).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uploads_are_served_up_to_the_high_water_mark_and_none_missing() {
+        let session = producer_session(Options::default()).await;
+        let after = EventId::new(9_900, 0);
+        assert_eq!(
+            read_producer_gap(
+                &session.db,
+                session.dir.path(),
+                &session.session_id,
+                after,
+                LAST_UPLOAD + 5,
+            )
+            .await
+            .err(),
+            Some(CatchUpFallback::MissingUpload)
+        );
+        let gap = read_producer_gap(
+            &session.db,
+            session.dir.path(),
+            &session.session_id,
+            after,
+            9_950,
+        )
+        .await
+        .expect("served");
+        let expected: Vec<_> = session
+            .whole_answer(after)
+            .await
+            .into_iter()
+            .filter(|(id, _)| id.sub > 0 || id.seq <= 9_950)
+            .collect();
+        assert_eq!(gap.events, expected, "uploads up to the mark, and the rows");
+        // An upload written after the topic's mark (recorded, not published
+        // yet) is left to live delivery: the catch-up serves up to the mark.
+        session.append_upload(10_000);
+        let gap = read_producer_gap(
+            &session.db,
+            session.dir.path(),
+            &session.session_id,
+            after,
+            LAST_UPLOAD,
+        )
+        .await
+        .expect("served");
+        let expected: Vec<_> = session
+            .whole_answer(after)
+            .await
+            .into_iter()
+            .filter(|(id, _)| id.sub > 0 || id.seq <= LAST_UPLOAD)
+            .collect();
+        assert_eq!(gap.events, expected, "not the upload above the mark");
+        assert!(
+            session
+                .whole_answer(after)
+                .await
+                .iter()
+                .any(|(id, _)| *id == EventId::from(10_000)),
+            "premise: the recording holds it"
+        );
+    }
+
+    /// The rule on its own: a mirror whose row was not read and that takes
+    /// an upload's index inside `(p, H]` repeats that index, so the read
+    /// falls back; a row without an anchor is matched but never served.
+    #[test]
+    fn a_colliding_mirror_falls_back_and_an_unanchored_row_is_never_served() {
+        let after = EventId::new(10, 0);
+        let upload = |n: u64| (n as u32, log(n));
+        let mirror = status(900);
+        let recorded = vec![upload(11), (12, mirror.clone()), upload(12), upload(13)];
+        assert_eq!(
+            assemble_producer_gap(after, &[], recorded.clone(), 13).err(),
+            Some(CatchUpFallback::UnmatchedMirror)
+        );
+        let unanchored = serde_json::to_string(&mirror).expect("payload");
+        let gap = assemble_producer_gap(after, &[(7, unanchored)], recorded, 13)
+            .expect("the mirror matched its row");
+        assert_eq!(
+            gap.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![EventId::from(11), EventId::from(12), EventId::from(13)],
+            "the uploads; the unanchored row sorts before the cursor"
+        );
+    }
+}
