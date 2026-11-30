@@ -127,7 +127,7 @@ This document addresses the comprehensive FSKit API review feedback provided by 
 - **Deliverables:**
   - Implement proper `overItem` handling in rename operations
   - When `overItem == nil`, fail with `EEXIST` if destination exists (no-replace semantics)
-  - When `overItem != nil`, implement atomic replace or best-effort unlink-then-rename
+  - When `overItem != nil`, replace through one core rename (`af_rename` → `FsCore::rename`, which replaces the destination atomically as `rename(2)` does); the destination is never removed separately, so a failed rename leaves it intact
   - Ensure byte-safe path handling in rename operations
 
 - **Verification:** File operation integration tests:
@@ -138,9 +138,8 @@ This document addresses the comprehensive FSKit API review feedback provided by 
 
 **Implementation Details:**
 
-- Follow reviewer's Patch 2: Add overItem checking and EEXIST handling
-- Implement unlink-then-rename fallback for replace operations
-- Note: Future FFI enhancement (`af_rename_replace`) could make this fully atomic
+- Add overItem checking and EEXIST handling
+- No unlink-then-rename fallback: the core rename already replaces atomically
 
 **Key Source Files:**
 
