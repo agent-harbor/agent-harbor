@@ -1164,7 +1164,8 @@ server enforces the target session's consent for every caller whose token carrie
 ordinary routes that act on a session (prompt, typed input, a question's answer, a permission
 decision including the sudo and domain gates; [REST-Service/API.md](REST-Service/API.md) "A Manager's credential and the session's
 consent"): the target's `manager` block (`--auto-answer`, FM-AREQ8) must cover the act, and a
-session with none takes no Manager act, not even `continue`. So the consent boundary no longer
+session with none, or with a set that grants nothing (empty, or `none`), takes no Manager act,
+not even `continue`. So the consent boundary no longer
 holds only on the Manager's own side. The token is owner-scoped in its tenant, but a Manager token may
 call only an explicit allowlist of routes and every other route answers `403` (proposed by the
 driver and told to fm-mgr, **approval pending**: B38 is "A now, C later", and this is the interim,
@@ -3411,8 +3412,8 @@ answering a permission gate needs that one, answering a question the first
 operator decision, 2026-11-11).
 
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
-category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
-`none`). Its **default is engine-derived** (`all` for the `agent-harbor` / `manager-harness`
+category values: `questions`, `permissions`, `feedback`, `product-decisions`, `continue`, plus
+`all` / `none`). Its **default is engine-derived** (`all` for the `agent-harbor` / `manager-harness`
 engines, `none` for `native`), applied after configuration is merged. The knob carries one
 further value, `safety-prompts`, that is **not** part of this boundary at all: it permits
 answering a third-party agent's own destructive-command confirmation rather than any of the four
@@ -4069,10 +4070,11 @@ These points the decisions above leave to the implementation:
   any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
-  session, so they apply after a restart too. A session with no stored set
-  takes no Manager act, not even `continue` (FM-AREQ52), so the scheduler
-  does not evaluate its items. That covers a direct session and a task that
-  named no set. The engine-derived default of `all` is not applied: the
+  session, so they apply after a restart too. A session with no stored set,
+  or with a stored set that grants nothing (empty, or `none`), takes no
+  Manager act, not even `continue` (FM-AREQ52), so the scheduler does not
+  evaluate its items. That covers a direct session, a task that named no
+  set and a task that named `none`. The engine-derived default of `all` is not applied: the
   server does not know the engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
   server's item, the stored settings are the item's `manager`, as the owner
