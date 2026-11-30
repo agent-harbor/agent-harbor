@@ -4157,11 +4157,12 @@ not from the window start alone: after a provider's off-schedule reset the accou
 life and its deadline is $\tau_a + H$, so a mass reset never produces an instant overdue state.
 The deadline is $d_a = \min(t_r, \tau_a + H^{\text{eff}}_a)$.
 
-**Achievability.** The 5-hour constraint bounds throughput. With $\lambda_5 = (1-\mu)\hat C_5 / W_5$
-units per hour (the most the gate lets the account spend, assuming back-to-back windows, so an
-upper bound), the earliest the full weekly limit $\hat L_a$ can be spent is
-$H^{\text{ach}}_a = \hat L_a / \lambda_5$ hours; over $H$ days the account can spend at most
-$H \cdot 24/5 \cdot (1-\mu)\hat C_5$. The planner computes
+**Achievability.** The 5-hour constraint bounds throughput. With $\lambda_5 = \hat C_5 / W_5$
+units per hour (the 5-hour limit spent in every window, back to back, so an upper bound: the
+margin $\mu$ of the [admission test](#mas-admission) is kept on the remainder at each admission, so it
+slows the spending of a window without capping it below $\hat C_5$), the earliest the full weekly
+limit $\hat L_a$ can be spent is $H^{\text{ach}}_a = \hat L_a / \lambda_5$ hours; over $H$ days the
+account can spend at most $H \cdot 24/5 \cdot \hat C_5$. The planner computes
 
 $$H^{\text{eff}}_a = \min\big(W_a,\ \max(H_a,\ H^{\text{ach}}_a)\big)$$
 
@@ -4215,18 +4216,18 @@ $\text{now} < t_r - 2\ \text{h}$ (more than the 1 hour by which a daylight-savin
 passed), the life anchors move to the event time, the pace averages restart, and the burst of
 demand after it is bounded by the gate on each account, not by a special rule.
 
-_Worked examples_ ($\hat C_5 = 100\,000$, $\mu = 0.15$, so $\lambda_5 = 17\,000$/h;
+_Worked examples_ ($\hat C_5 = 100\,000$, so $\lambda_5 = 20\,000$/h;
 $W_a = 7$ d $= 168$ h; $H = 2$ d $= 48$ h):
 
-1. _Horizon against the full window._ $\hat L_a = 600\,000$ gives $H^{\text{ach}} = 35.3$ h, so
+1. _Horizon against the full window._ $\hat L_a = 600\,000$ gives $H^{\text{ach}} = 30$ h, so
    $H^{\text{eff}} = 48$ h. One day in with 80% left: $\text{tf}^{\text{eff}} = 24/48 = 0.5$, the ratio is
    1.6, $\log_2 = 0.678$, term $5 \cdot 0.678 = 3.39$. Over the full window, $\text{tf} = 144/168 = 0.857$, ratio
    0.933, $\log_2 = -0.0995$, term $-0.50$.
-2. _Unreachable horizon._ $\hat L_a = 2\,000\,000$: $H^{\text{ach}} = 117.6$ h $= 4.9$ d, so the 2-day
-   horizon is `horizon_unreachable` and the schedule follows 4.9 days. $\hat L_a = 816\,000$ is
-   exactly the 2-day limit ($48 \cdot 17\,000 = 816\,000$, which is $9.6 \cdot 100\,000 \cdot 0.85$).
-   $\hat L_a = 3\,000\,000$: $H^{\text{ach}} = 176.5$ h $= 7.35$ d $> 7$ d, so
-   `cannot_deplete_before_reset` with $\text{max\_depletable\_fraction} = 168 \cdot 17\,000 / 3\,000\,000 = 0.952$.
+2. _Unreachable horizon._ $\hat L_a = 2\,000\,000$: $H^{\text{ach}} = 100$ h $= 4.17$ d, so the 2-day
+   horizon is `horizon_unreachable` and the schedule follows 4.17 days. $\hat L_a = 960\,000$ is
+   exactly the 2-day limit ($48 \cdot 20\,000 = 960\,000$, which is $9.6 \cdot 100\,000$).
+   $\hat L_a = 3\,500\,000$: $H^{\text{ach}} = 175$ h $= 7.29$ d $> 7$ d, so
+   `cannot_deplete_before_reset` with $\text{max\_depletable\_fraction} = 168 \cdot 20\,000 / 3\,500\,000 = 0.96$.
 3. _Overdue._ $\hat L_a = 600\,000$, 3 days in, 40% left (240 000 units, above the 2% floor),
    $d_a$ at day 2: overdue 24 h, boost $20 \cdot \min(1, 24/24) = 20$; at 12 h overdue, 10. The
    pressure term is saturated at 25. A fresh-window account scores at most $10$ (`new_window_bonus`) $+$ its own pressure.
