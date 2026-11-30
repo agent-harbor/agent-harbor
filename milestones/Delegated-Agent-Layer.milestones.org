@@ -1464,8 +1464,12 @@
     - [ ] A migration adds the unique partial index =delegated_agent_sessions_live_scope= over live rows (=Provisioning=, =Active=, =Awaiting:*=).
     - [ ] Steps 4-5 of the session lifecycle (lookup, =session_max_concurrent=, =Provisioning= insert) run in one transaction; a request losing the insert appends its inbound to the winner's queue.
     - [ ] The reaper marks a session =Failed= that stays =Provisioning= past the provisioning timeout and hands its queued inbounds to a fresh session.
+    - [ ] =session_max_messages= is enforced in the same transaction: the accepted inbound increments =message_count= only below the cap; a further inbound is held for the scope, the full session ends with =TerminationReason::MaxMessagesReached= once its queue is drained, and the held inbounds go to a fresh session. Today =reuse_session= increments =message_count= and never compares it, and =MaxMessagesReached= (=crates/ah-delegated-agent-session/src/error.rs=) is never constructed.
 
 *** Verification
     - test_name: concurrent_first_inbounds_on_one_scope_create_one_session
       description: Spec verification point 45. Two inbounds on one new scope_key are released together through two SessionManager instances over one database (SQLite file and PostgreSQL); exactly one session row exists and it receives both inbounds in order. Control: two different scope_keys create two sessions.
+      status: pending
+    - test_name: session_max_messages_caps_one_session_and_hands_the_rest_to_a_fresh_one
+      description: Spec verification point 46. With session_max_messages = 3, five inbounds on one scope (three of them delivered at once) are processed three by session A, which ends with max_messages_reached, and two by a fresh session B. Control: three inbounds leave session A live.
       status: pending

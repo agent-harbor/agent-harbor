@@ -484,7 +484,9 @@ components:
 │ 4. Look up the scope's live session, and claim the scope if there    │
 │    is none (steps 4-5 are one transaction; see                       │
 │    "Session lock serialization"):                                    │
-│    ┌── live & !expired: append to session queue, proceed step 7      │
+│    ┌── live & !expired & message_count < session_max_messages:       │
+│    │     message_count += 1, append to session queue, step 7         │
+│    ├── live but full: hold it (see Session lock serialization)       │
 │    └── none: continue step 5                                         │
 │                                                                      │
 │ 5. Check session_max_concurrent:                                     │
@@ -532,7 +534,13 @@ server process receives them. A scope has at most one live session
 with a unique index over the live rows (see
 [Database schema](#database-schema)). Step 4 looks up and, when there
 is none, checks `session_max_concurrent` and inserts the `Provisioning`
-row, all in one transaction (steps 4-5). A request
+row, all in one transaction (steps 4-5). The same transaction counts the inbound
+against `session_max_messages`: a session accepts at most that many
+inbound messages. A further inbound is held for the scope; once the
+full session has processed its queue it ends (`max_messages_reached`),
+which frees the scope, and the held inbounds go to a fresh session,
+which recovers prior context through `delegated_agent_thread_history`
+as after expiry. A request
 whose insert loses to a concurrent one appends its inbound to the
 winner's queue. A session that stays `Provisioning` past the
 provisioning timeout (its process died between the claim and step 6)
@@ -1325,6 +1333,9 @@ Concurrency of first messages:
     instances over one database produce one session, which processes
     them one at a time; a crash between the claim and provisioning
     leaves a `Failed` session and the next inbound gets a fresh one.
+46. With `session_max_messages = N`, the session processes exactly N
+    inbounds, including N delivered at once; inbound N+1 is processed by
+    a fresh session after the first ends with `max_messages_reached`.
 
 ### Workspace template materialization
 
