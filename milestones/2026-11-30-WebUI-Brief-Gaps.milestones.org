@@ -138,15 +138,16 @@
     - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
 
 *** Verification
-    - test_name: an_unattributed_message_in_a_shared_session_is_not_the_viewers
+    - test_name: is not the viewer in a session another operator has joined
+      file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
       description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
-      status: pending
+      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
 
 *** Key Source Files
     - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's code, which treats an empty =user_name= as the viewer.
+    - [ ] Make the test above pass and change its =it.fails= to =it=.
 
 ** WBG-M7: Rows after a pending fork keep readable text
    :PROPERTIES:
@@ -158,17 +159,17 @@
     - [ ] =.af[data-dimmed]= (=webui/shared/src/components/activity-feed/activity-feed.css=) draws the row's text in =--text-muted= and fades only its marks, avatars, rails and card fills to 45 %, instead of =opacity: 0.45= on the whole row ([[file:../specs/Design-System/WebUI/activity-feed.md][activity-feed.md]] FEED-40).
 
 *** Verification
-    - test_name: dimmed_fork_rows_keep_their_text_at_three_to_one
+    - test_name: keeps every text token at 3:1 on the page in every theme
       file: webui/app/src/__tests__/theme-contrast.test.ts
-      description: For every theme, the text of a dimmed row (its colour, and any opacity the dimmed rule applies to the row, blended over =--surface-page=) is at least 3:1 on the page. Today's whole-row =opacity: 0.45= gives 2.92:1 in Figma Clean, 2.75:1 in Daylight, 2.55:1 in Solar Light and 2.77:1 in Dusk for primary text. Control: undimmed primary text passes.
-      status: pending
+      description: For every theme, the text of a dimmed row (each text token, or the dimmed rule's own colour, at the rule's opacity over =--surface-page=) is at least 3:1 on the page. Control: the file's other tests hold the undimmed tokens to 4.5:1.
+      status: failing (expected): committed as =it.fails= in the describe "dimmed fork rows (FEED-40)"; on 2026-12-01 the body failed with 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme). The fix flips it to =it=.
 
 *** Key Source Files
     - webui/shared/src/components/activity-feed/activity-feed.css - =.af[data-dimmed]=.
     - webui/app/src/__tests__/theme-contrast.test.ts - the theme token contrast checks.
 
 *** Outstanding Tasks
-    - [ ] Write the test above first; it fails on today's CSS.
+    - [ ] Make the test above pass and change its =it.fails= to =it=.
 
 ** WBG-M8: An invitation opened under another account says so
    :PROPERTIES:
