@@ -19,7 +19,9 @@ the contract below. Do not guess: a finding whose outcome you cannot establish i
 - `resolved`: the finding does not hold, is `already specified`, is a duplicate, was moved to the ledger below the bar, or its spec
   commit landed and its gap record (issue or milestone) exists. `ref` names which.
 - `provisional`: a provisional issue record exists for it (`ref` = the record path in the owning repository).
-- `awaiting-decision`: it holds and the report says the ideal design needs an operator decision. `ref` = the Q id in
+- If the covering question's `Q-NNN.md` ends with an `Applied:` line, the decision is already in the specs: verify
+  the commit and record `resolved` (`ref` = the commits and the gap record), never `awaiting-decision`.
+- `awaiting-decision`: it holds, no applied decision covers it, and the report says the ideal design needs an operator decision. `ref` = the Q id in
   `questions/index.tsv` that covers it (match by the decision asked, not by wording); if no question covers it yet,
   write a new entry to `new-questions.md` (the question in two sentences, the options, the report quoted) and use
   `new:<n>` as `ref`.
