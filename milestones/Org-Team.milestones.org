@@ -562,7 +562,19 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =c450b395a6f863e5c8dd5e13b144bdc08aa147c4=.
+      reviewed platform commit =f1a507e2ad09d25c88c51aed05eac630b2f2c508=.
+      (2026-11-29: the gitlink moves to =f1a507e2=, M30 D6's lane
+      population on top of =686fcf0f=. It seeds the TPWI local lane's
+      consent transaction, its two grants and its registered confidential
+      backend, and gives the lane's surfaces ONE instance of each store
+      they had been constructing separately; it also fixes
+      =oauth_callback= discarding the issuance it delivered and
+      =grant_validate='s =aud= naming the relay socket rather than the
+      request's own URL. Measured 152 tests run / 152 passed / 0 skipped
+      for =ah-platform-dev-serve=, with one mutation control. Reviewed by
+      an agent; no human has reviewed this revision. No library, migration
+      or schema change outside =ah-platform-dev-serve=, so the product's
+      Nix release source moves only because the gitlink does.)
       (2026-11-27, later the same day: the gitlink moves to =c450b395=, the
       M30 verification-row unit on top of =9b3590d7=. It adds the two new
       ah-platform-api test binaries that close M30's origin-constant and
@@ -922,7 +934,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-cdEjz2wcLvBBNyF+0zvJ9oxcWjg0dgh2yoQ7nnIu8+Q== with lastModified =1795800715=.
+      reviewed platform lock NAR =sha256-mp6IvZAlki+1aizOpKIxoOZakMATYbZzHmhGwUrdQo0== with lastModified =1795930095=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

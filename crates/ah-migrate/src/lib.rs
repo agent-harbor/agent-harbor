@@ -860,7 +860,18 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `vcs_activity_reports`: the last pass's counts;
 /// * `vcs_authors` and `vcs_author_features`: the author registry's stored
 ///   sources (migration `20261127000100_vcs_activity_authors`), which only
-///   that consumer and the local `ah vcs-activity authors` read and write.
+///   that consumer and the local `ah vcs-activity authors` read and write;
+/// * `vcs_forge_lookups`: what that consumer's forge import asked each forge
+///   (migration `20261127000200_vcs_activity_forge_import`).
+///
+/// Each organization's owner grants record (Extensions.md "Capability-bearing
+/// parts and grants"; migration `20261127000300_extension_owner_grants`),
+/// which the server's Extension install, approve and revoke routes write.
+/// Installing an Extension on a multi-tenant server is not offered yet, so no
+/// hosted path reads or writes it:
+///
+/// * `extension_owner_grants`: one organization's approvals and install
+///   records.
 ///
 /// The inbox cursors (REST-Service/API.md "Inbox cursors"; migration
 /// `20261127004100_inbox_cursors`), each user's walk through the inbox. They
@@ -876,7 +887,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 50] = [
+const UNSERVED_TENANT_TABLES: [&str; 52] = [
     "agents",
     "runtimes",
     "operations",
@@ -926,6 +937,8 @@ const UNSERVED_TENANT_TABLES: [&str; 50] = [
     "vcs_activity_reports",
     "vcs_authors",
     "vcs_author_features",
+    "vcs_forge_lookups",
+    "extension_owner_grants",
     "inbox_cursors",
 ];
 

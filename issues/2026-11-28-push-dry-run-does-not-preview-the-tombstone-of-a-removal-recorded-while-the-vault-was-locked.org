@@ -1,0 +1,88 @@
+#+TITLE: push --dry-run does not preview the tombstone of a removal recorded while the vault was locked
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 80f739623a (branch vault-pass-vp3; code read here, nothing run against a real store)
+  :area: crates/ah-cli/src/credentials/sync.rs (preview_withheld, previewed_withheld); crates/ah-cli/src/credentials/vault_bridge.rs (apply_pending_removals, withheld_from_upload)
+  :plan: found in review of VP3 of milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org; not in its scope
+  :END:
+
+* Observed
+
+  An account removed while the vault was locked is recorded in
+  =pending-removals.json= and keeps its vault object until the next
+  unlocked push. When the name has not been re-added, the real push and an
+  unlocked =push --dry-run= of the same store disagree about that object.
+
+  - The real push (=run_sync=, unlocked) calls
+    =vault_bridge::reconcile_registry_into_vault_selected=, which first calls
+    =apply_pending_removals=: it seals a deletion tombstone over
+    =acct_<name>_<agent>= (=seal_deletion_tombstone=) and empties the ledger.
+    =withheld_from_upload= never withholds a tombstone, so =sync_pass=
+    uploads it.
+  - The dry-run (=preview_withheld= with the vault unlocked without a
+    prompt) seals nothing. =previewed_withheld= classifies the vault's
+    current copy: when that copy is a rotating login sealed for every device
+    before decision Q59, =withheld_from_upload= returns it, and since the
+    registry has no account of that name any more, =push_seals_as_shareable=
+    is not asked and the object stays withheld. The preview lists it under
+    =withheld= (and the text report calls it a rotating login that is never
+    uploaded), while the push uploads its tombstone.
+  - When the pre-removal copy is a shareable login already on the relay, the
+    preview shows it =unchanged= (the dry-run compares versions only), while
+    the push reseals it as a tombstone with a new version and uploads it.
+
+* Expected
+
+  =--dry-run= is a preview of the push's actions.
+  [[file:../specs/CLI/credentials.md][CLI/credentials.md]] § "ah credentials
+  sync / push / pull", OPTIONS: "=--dry-run= Preview sync/push/pull actions
+  without mutating state". The push's actions include sealing the removals
+  recorded while the vault was locked
+  ([[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+  § "Deleting an account across devices", "A locked vault": the removal "is
+  sealed by the next unlocked =push=, =sync= or background pass"), so an
+  unlocked dry-run should show such an object as pushed (its tombstone), not
+  as withheld or unchanged. VP3 settled the same disagreement for an
+  account whose shareable login the push reseals over a withheld object
+  (=push_seals_as_shareable=); a pending removal is the case it does not
+  cover.
+
+* Evidence
+
+  Read, not run. Reproduction for the test that fixes it: on a temporary
+  store, seal a rotating Claude login for every device (as
+  =credentials_push_minted_setup_token.rs='s
+  =reproduction_over_a_rotating_login= does), remove the account with the
+  vault locked (=vault_removal: pending=), then run
+  =push --dry-run --json= with =AH_VAULT_PASSPHRASE_FILE=: =withheld= lists
+  =acct_<name>_claude=. A real =push= with the same passphrase reports the
+  removal sealed ("sealed the removal recorded while the vault was locked")
+  and the relay then holds the tombstone.
+
+* Suggested direction
+
+  Let the preview read =pending-removals.json= as =apply_pending_removals=
+  does (an entry whose name was not re-added since, with the same
+  =created > deleted_at= rule) and show those objects as pushed in a
+  preview of the push direction, as it does for =push_seals_as_shareable=.
+
+* Related
+
+  - Under =push --account=, =reconcile_registry_into_vault_selected= applies
+    every pending removal, of the selected accounts or not, and empties the
+    ledger; =sync_pass= then does not upload the tombstones of the others
+    (their accounts are no longer in the registry, so the selection does not
+    name them), and a later full push uploads them. CLI/credentials.md says
+    =--account= seals only the selected accounts, while
+    Credential-Minting-and-Sync.md says the next unlocked push seals a
+    pending removal; neither says which wins under =--account=. Not
+    specified; a preview that follows this issue's direction must apply the
+    same rule as the push.
+  - =issues/2026-10-18-a-removed-account-keeps-its-vault-object-and-the-next-push-re-uploads-it.org=
+    (open): a removed account's object and the deletion tombstone that
+    answers it in the real push; it does not cover the preview.
+  - push --dry-run --account reported the conflicts of every account (VP3
+    defect 3 of the same milestones file, resolved; its issue file deleted).

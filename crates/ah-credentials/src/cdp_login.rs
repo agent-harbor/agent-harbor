@@ -198,7 +198,7 @@ impl CdpLoginTransport {
         browser: &LaunchedBrowser,
         posture: &LoginBrowserPosture,
     ) -> Result<(Page, String)> {
-        let mut cdp = Cdp::connect(&browser.ws_url).await.map_err(browser_error)?;
+        let mut cdp = browser.devtools().await.map_err(browser_error)?;
         let (_, session) = attach_first_page(&mut cdp).await.map_err(browser_error)?;
         let version =
             cdp.call("Browser.getVersion", json!({}), None).await.map_err(browser_error)?;

@@ -75,6 +75,10 @@ pub struct RouteResolver {
     /// Defaults to [`crate::builtin::builtin_routes`] when constructed
     /// via [`RouteResolver::new`].
     builtin_routes: Arc<Vec<NotificationRoute>>,
+    /// Live client attention state (A.10a), for the `presence_state` match
+    /// filter. Without it a route that names a presence state never
+    /// matches, the conservative A.3 behaviour.
+    screens: Option<crate::presence::InMemoryScreens>,
 }
 
 impl RouteResolver {
@@ -94,12 +98,54 @@ impl RouteResolver {
         Self {
             store,
             builtin_routes: Arc::new(builtin_routes),
+            screens: None,
         }
     }
 
     /// Borrow the underlying store — useful for callers that need to
     /// share the resolver's pool (the rest-server wires the resolver +
     /// the sink registry against the same store handle).
+    /// Evaluate `presence_state` filters against this live attention state
+    /// (Notification-Routing.md § Whereabouts: `Active` while some device is
+    /// at the screen under the route's idle limit, `Idle` otherwise).
+    pub fn with_screens(mut self, screens: crate::presence::InMemoryScreens) -> Self {
+        self.screens = Some(screens);
+        self
+    }
+
+    /// Whether `route`'s `presence_state` filter (if any) holds for `notif`.
+    fn presence_matches(
+        &self,
+        route: &NotificationRoute,
+        notif: &Notification,
+        now: DateTime<Utc>,
+    ) -> bool {
+        use crate::model::{NotificationRecipient, PresenceStateMatcher};
+        let Some(wanted) = &route.match_filter.presence_state else {
+            return true;
+        };
+        if matches!(wanted, PresenceStateMatcher::Any) {
+            return true;
+        }
+        let (Some(screens), NotificationRecipient::User(user)) = (&self.screens, &notif.recipient)
+        else {
+            return false;
+        };
+        let active = !screens
+            .present_at(
+                &notif.org_id,
+                user,
+                crate::reach::idle_limit(&route.sink_config),
+                now,
+            )
+            .is_empty();
+        match wanted {
+            PresenceStateMatcher::Active => active,
+            PresenceStateMatcher::Idle => !active,
+            PresenceStateMatcher::Any => true,
+        }
+    }
+
     pub fn store(&self) -> &Arc<NotificationStore> {
         &self.store
     }
@@ -128,7 +174,11 @@ impl RouteResolver {
             let candidates = self.fetch_scope_candidates(notif, scope_step).await?;
             let matched: Vec<NotificationRoute> = candidates
                 .into_iter()
-                .filter(|r| r.enabled && match_filter(&r.match_filter, notif, now))
+                .filter(|r| {
+                    r.enabled
+                        && match_filter(&r.match_filter, notif, now)
+                        && self.presence_matches(r, notif, now)
+                })
                 .collect();
             if !matched.is_empty() {
                 return Ok(sort_routes(matched));
@@ -257,18 +307,9 @@ pub fn match_filter(filter: &MatchFilter, notif: &Notification, now: DateTime<Ut
             return false;
         }
     }
-    // `presence_state` is deferred — A.3 doesn't ship a presence tracker
-    // yet, so a route that requires a specific presence state can never
-    // match.  Documented in the spec; revisited when the PresenceAware
-    // sink lands.
-    if filter.presence_state.is_some() {
-        // Be conservative: if the route asks for a specific presence
-        // state we can't evaluate, do not match.  This errs on the side
-        // of falling through to lower-precedence routes (which is the
-        // spec's intent for unconfigured features).
-        return false;
-    }
-
+    // `presence_state` needs live attention state, which this pure
+    // function does not have; `RouteResolver::presence_matches` evaluates it
+    // (A.10a) and refuses it when the resolver has no attention state.
     true
 }
 

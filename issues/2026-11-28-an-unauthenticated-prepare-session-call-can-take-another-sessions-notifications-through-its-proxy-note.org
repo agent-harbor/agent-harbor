@@ -1,0 +1,144 @@
+#+TITLE: An unauthenticated /prepare-session call can register a proxy note for another session's queue and take its notifications
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ 061ffb0a03
+  :area: specs/Agent-Notification-Channel.md, crates/llm-api-proxy
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the communication-channels cluster, batch ah-b1), checked 2026-11-28
+  :END:
+
+* Observed
+
+  Found by reading specs and code. Nothing was run.
+
+  =specs/Agent-Notification-Channel.md= § "Proxy first-response monitor
+  bootstrap", "Where it runs." (lines 1435-1448 at 061ffb0a03) explains why an
+  unauthenticated registration endpoint is safe for the bootstrap:
+
+  #+begin_quote
+  `/prepare-session` is unauthenticated, so a local caller can name any
+  organization, session and database. The bootstrap still answers only
+  requests that carry the API key registered with it, and the lookup is
+  read-only. The caller can therefore change nothing but whether its own
+  session is bootstrapped.
+  #+end_quote
+
+  The same endpoint takes a second spec that is not read-only. § "Active Proxy
+  delivery (=proxy-inject=)", "Where it runs." (lines 2688-2690):
+
+  #+begin_quote
+  the managed proxy, where the launcher hands the spec to `/prepare-session`
+  as `proxy_note`. As with the bootstrap, the ledger path in the spec is
+  confined to an absolute `synthesized-turns.jsonl`.
+  #+end_quote
+
+  The note spec names "the session and the organization the launch
+  authenticated ... the absolute daemon database ... the ledger" (same
+  section, the =ProxyNoteSpec= paragraph), and the proxy consumes from that
+  session's queue. "At most once, and only what was delivered." (lines
+  2604-2614):
+
+  #+begin_quote
+  the proxy reads the next batch for its reader (`proxy-inject`, a cursor in
+  `agent_session_reader_cursors`) without consuming it
+  (`AgentEventQueue::peek_for_reader_above`). [...] Second, it claims the
+  batch with a compare-and-set of its cursor from the position it read
+  (`claim_unless_delivered_elsewhere`, with the batch's start)
+  #+end_quote
+
+  The only constraint the spec places on a caller-supplied note spec is the
+  ledger path. Nothing ties the named organization, session or database to
+  the caller. The independent reader traced the code: =handle_prepare_session=
+  (=crates/llm-api-proxy/src/main.rs=) passes the caller's =ProxyNoteSpec= to
+  =register_note_injector= (=crates/llm-api-proxy/src/proxy.rs=), which
+  checks that the ledger path is confined and nothing else.
+
+  The reasoning: a local process that can reach the managed proxy registers
+  its own API key with a note spec naming another session (of its own
+  organization or another one) and that session's database. Its next
+  responses carry the victim's events as notes. The claim moves the victim's
+  =proxy-inject= cursor, so the victim never receives them. The bootstrap's
+  argument ("the lookup is read-only") is never extended to this path, and it
+  does not hold there: the note path reads another session's events and writes
+  its cursor.
+
+* Expected
+
+  Not specified. Proposed: =/prepare-session= accepts a =proxy_note= (and a
+  =monitor_bootstrap=) only together with a credential the launcher holds for
+  that session, such as a session-scoped capability minted by =ah agent start=
+  and verified by the proxy. The organization, session, database and ledger
+  then come from what the credential names, not from the caller's spec. The
+  spec states this in "Where it runs." of both sections, and states what a
+  registration without the credential is refused with.
+
+* Evidence
+
+  Inferred from reading =specs/Agent-Notification-Channel.md= at agent-harbor
+  =061ffb0a03= (branch =agents=). The same unauthenticated wording was in the
+  review snapshot =d99fdcbdc6=. Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it with three corrections, applied here:
+  - the harm is on the =proxy_note= registration, not on the bootstrap, whose
+    read-only argument holds;
+  - the attacker is a local process that can reach the managed proxy's
+    listener, which binds to loopback by default (=crates/llm-api-proxy/src/main.rs=,
+    =#[arg(long, default_value = "127.0.0.1")]=), not any network caller;
+  - only =--llm-api-proxy-url= launches use the managed proxy, and
+    transparent-capture launches get the spec on argv, so their path is not
+    exposed.
+  The reader set severity =medium= (local attacker on one launch mode). It did
+  not read =NoteInjector::new= in =crates/llm-api-proxy/src/notification_injection/=,
+  which could still refuse a database or organization the caller does not own.
+
+  Searched =issues/= at 061ffb0a03 for =first-response monitor= and
+  =proxy.*regist.*(queue|ledger)=, and the deleted records for =notification=:
+  no record of this defect. Related, different defects are listed below.
+
+* Suggested direction
+
+  The launcher already authenticates the launch ("the session and the
+  organization the launch authenticated"). Have it mint a short-lived token
+  for that session and hand it to =/prepare-session= with the spec. The proxy
+  then derives the queue coordinates from the token. Binding to loopback stays
+  as defence in depth, not as the boundary, because several local users and
+  sandboxed agents share loopback.
+
+* Related
+
+  - [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] § "Proxy first-response monitor bootstrap" and § "Active Proxy delivery (=proxy-inject=)".
+  - =issues/2026-11-27-claude-code-2-1-322-falls-back-to-proxy-notes-because-the-monitor-capability-stops-at-2-1-312.org= (makes proxy notes the delivery path for more sessions).
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  An attack-shaped integration test of the managed proxy
+  (=crates/llm-api-proxy=). Set up two sessions, =victim= and =attacker=, each
+  with a queue in its own daemon database (one organization each, and a
+  second variant with both in one organization), and queue one event for
+  =victim=. Start the managed proxy against a stub provider. As the attacker,
+  call =/prepare-session= with the attacker's API key and a =proxy_note= spec
+  naming =victim='s organization, session and database, then send one request
+  with the attacker's key.
+
+  - Assertion 1 (registration): =/prepare-session= refuses the spec. Today it
+    is accepted (only the ledger path is checked).
+  - Assertion 2 (disclosure): the attacker's response carries no note with
+    =victim='s event.
+  - Assertion 3 (loss): =victim='s =proxy-inject= cursor in
+    =agent_session_reader_cursors= has not moved, and the event is still
+    delivered to =victim= by its own proxy.
+  - Control: the same flow with the attacker naming its own session delivers
+    its own event as a note, and passes today.
+
+  It belongs with the proxy's existing notification-injection tests in
+  =crates/llm-api-proxy/tests/=. Exact comparison of the cursor value and of
+  the note content. Linux is enough; the code path is not platform-specific.
+  The test demonstrates a disclosure, so it stays in a private branch or as a
+  patch in this record until the fix ships.

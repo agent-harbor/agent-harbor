@@ -1543,11 +1543,16 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             });
             continue;
         }
-        // The session's `manager` block only when the read already holds it:
-        // a polled read never queries the sessions for it (HHP-M3). A
-        // scheduler on another server reads the block from the session's
-        // own server when it evaluates the item (FM25).
-        let manager = session.manager.clone();
+        // The session's `manager` block, when the read already holds it or
+        // the roster of active sessions does (kept current by the writes
+        // that keep its row current, `crate::roster::manager_of`): a polled
+        // read never queries the sessions for it (HHP-M3). A scheduler on
+        // another server reads the block from the session's own server when
+        // it evaluates the item (FM25).
+        let manager = session.manager.clone().or_else(|| {
+            let topics = state.session_store.active_sessions()?;
+            crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
+        });
         candidates.push(InboxCandidate {
             id: waiting.item_id(&session.id),
             session_id: session.id.clone(),

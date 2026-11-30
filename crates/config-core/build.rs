@@ -36,6 +36,12 @@ mod multiplexer_navigation;
 #[path = "../ah-config-types/src/status_bar_gutter.rs"]
 mod status_bar_gutter;
 
+// `[workspace-tools]` is included from its one declaration too, so the
+// checked-in schema is generated from the runtime type (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/workspace_tools.rs"]
+mod workspace_tools;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -86,6 +92,10 @@ mod schema {
         pub terminal_multiplexer: Option<String>,
         pub editor: Option<String>,
         pub service_base_url: Option<String>,
+        /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
+        /// the terminal workspace tool's command when `workspace-tools.terminal`
+        /// is unset; an explicit `workspace-tools.terminal` wins.
+        pub tui_user_shell: Option<String>,
     }
 
     /// Minimal repo section for schema generation
@@ -1118,6 +1128,35 @@ mod schema {
         /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
         /// wins every conflict with the other sources.
         pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+        /// Ask GitHub and GitLab for the accounts and public signing keys of the
+        /// authors counted and for the user's own verified emails, once a day
+        /// and when a pass finds an unknown email (default false). The one part
+        /// of VCS activity metrics that calls a network API; it takes effect
+        /// only with enabled = true.
+        pub forge_import: Option<bool>,
+        /// The most requests one import run sends each forge, 1 to 5000 (default
+        /// 100); a forge's rate-limit headers stop a run sooner.
+        #[schemars(range(min = 1, max = 5000))]
+        pub forge_import_max_requests: Option<u32>,
+        /// The GitHub REST API base URL (default https://api.github.com); https,
+        /// or http to a loopback host only.
+        pub forge_import_github_api_url: Option<String>,
+        /// The environment variable holding the GitHub import's token (a
+        /// reference, never the token); without one the import is
+        /// unauthenticated and skips the user's own emails.
+        pub forge_import_github_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitHub
+        /// import's token.
+        pub forge_import_github_token_file: Option<String>,
+        /// The GitLab REST API base URL (default https://gitlab.com/api/v4);
+        /// https, or http to a loopback host only.
+        pub forge_import_gitlab_api_url: Option<String>,
+        /// The environment variable holding the GitLab import's token (a
+        /// reference, never the token).
+        pub forge_import_gitlab_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitLab
+        /// import's token.
+        pub forge_import_gitlab_token_file: Option<String>,
     }
 
     /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.
@@ -1200,6 +1239,10 @@ mod schema {
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         pub tui: Option<TuiSection>,
+        // Mirrors `SchemaRoot::workspace_tools` (attributes included).
+        #[serde(default, rename = "workspace-tools")]
+        #[schemars(with = "super::workspace_tools::WorkspaceToolsConfig")]
+        pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
@@ -1296,6 +1339,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

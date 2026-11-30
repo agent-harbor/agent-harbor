@@ -266,6 +266,17 @@ async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
         Some(&write_policy),
     )
     .await?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the added account
+    // (`specs/Credential-Minting-and-Sync.md` § Deleting an account across
+    // devices, "A locked vault"). An onboarded key is an OpenCode account.
+    if outcome.changed {
+        crate::credentials::vault_bridge::drop_pending_removal(
+            &credentials,
+            &outcome.label,
+            &ah_credentials::AgentSoftware::Opencode,
+        )?;
+    }
     let policy_view = policy.as_ref().map(|(scope, _, restriction)| {
         serde_json::json!({
             "scope": scope,
@@ -356,6 +367,17 @@ async fn add_setup_token(
         }
         None => mint_setup_token(&credentials, &label, replace, args).await?,
     };
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the added account. A minted token's
+    // store (`store_minted_account`) has dropped it already; a pasted one is
+    // stored by `onboard_setup_token`, which knows nothing of the vault.
+    if outcome.changed {
+        crate::credentials::vault_bridge::drop_pending_removal(
+            &credentials,
+            &outcome.label,
+            &ah_credentials::AgentSoftware::Claude,
+        )?;
+    }
     if args.json {
         writeln!(std::io::stdout(), "{}", serde_json::to_value(&outcome)?)?;
     } else if !outcome.changed {

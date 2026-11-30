@@ -5,8 +5,8 @@
  * promotion-monitor — where each repository's `agents` -> `dev` promotion
  * stands (milestones/2026-11-04-Promotion-Monitor.milestones.org).
  *
- * The phase model (`phases.mjs`) runs over the facts the GitHub GraphQL reader
- * (`github-graphql.mjs`) returns; the rows become a panel state
+ * The phase model (`phases.mjs`) runs over the facts the forge reader
+ * (`forge-reader.mjs`) returns; the rows become a panel state
  * (`panel-state.mjs`) that the pure renderers turn into the web frame
  * (`render-web.mjs`) and the TUI frame (`render-tui.mjs`). PMON-P1 shows those
  * renderers as StoryBook prototypes. Its settings are plugin options the host
@@ -36,9 +36,12 @@
  * seen to clear. A host with no session source (code `unavailable`, an older
  * host or core) is shown as owners not read, with no error.
  *
- * For the live tests the host's environment may name recorded GitHub
- * responses (`AH_PLUGIN_HTTP_FIXTURES`, `fixture-reader.mjs`), read instead of
- * the network.
+ * Forge access (PMON-M4, the operator's decision (2) of 2026-11-22): the
+ * monitor consumes `forge.provider@1.1` through the host broker and holds no
+ * token; on a server with a GitHub token configured the host offers the
+ * server's own provider, `core:github`, which makes the GitHub calls. For the
+ * live tests the host's environment may select a recorded `core:github` and
+ * the capture's clock (`AH_PLUGIN_HTTP_FIXTURES`, `fixture-reader.mjs`).
  *
  * Like every plugin it runs only when the server enables `experimental.plugins`
  * and the plugin is installed with its capabilities granted.
@@ -47,12 +50,12 @@
  */
 
 import { byUrgency, classify } from './phases.mjs';
-import { createGithubReader } from './github-graphql.mjs';
+import { createForgeReader } from './forge-reader.mjs';
 import { panelState, reduceEvent, withSessions } from './panel-state.mjs';
 import { PANEL_ID, renderWeb } from './render-web.mjs';
 import { renderTui } from './render-tui.mjs';
 import { Poller, monitorSettings, sameRepos } from './settings.mjs';
-import { recordingFromEnv, replayFetch } from './fixture-reader.mjs';
+import { recordedClockMs } from './fixture-reader.mjs';
 import {
   INBOX_CONTRIBUTION_ID,
   heldWhileSessionsUnknown,
@@ -126,13 +129,13 @@ export function boxOfResize(event) {
 /**
  * @typedef {object} ActivateDeps test seams; the plugin host passes none
  * @property {{ fetchRepos(repos: string[]): Promise<Map<string, { facts: any, errors: string[] }>> }} [reader]
- *   the GitHub reader (default: the GraphQL reader with the `github_token` secret)
+ *   the forge reader (default: `createForgeReader` over the context's broker)
  * @property {(fn: () => void, ms: number) => unknown} [setTimer]
  * @property {(handle: unknown) => void} [clearTimer]
  * @property {() => number} [now]
  * @property {Record<string, string | undefined>} [env] the host's environment
- *   (default `process.env`), read for `AH_PLUGIN_HTTP_FIXTURES` only (see
- *   `fixture-reader.mjs`)
+ *   (default `process.env`), read for `AH_PLUGIN_HTTP_FIXTURES` only: the
+ *   capture clock of the live tests (see `fixture-reader.mjs`)
  */
 
 /**
@@ -179,11 +182,11 @@ export async function activate(ctx, deps = {}) {
     title: 'Promotions',
     minSize: { w: PANEL_MIN_SIZE.w, h: PANEL_MIN_SIZE.h },
   });
-  // A recording the host's environment selects (the live tests; never set in
-  // production) replaces GitHub, and its capture clock replaces the wall clock,
-  // so the phases are the ones the capture had.
-  const recording = deps.reader ? null : recordingFromEnv(deps.env ?? process.env);
-  const now = deps.now ?? (recording ? () => recording.clockMs : () => Date.now());
+  // A capture clock the host's environment selects (the live tests, whose
+  // host offers a recorded provider; never set in production) replaces the
+  // wall clock, so the phases are the ones the capture had.
+  const recordedClock = deps.now ? null : recordedClockMs(deps.env ?? process.env);
+  const now = deps.now ?? (recordedClock !== null ? () => recordedClock : () => Date.now());
 
   // Owning sessions are known only once a read of them succeeded; until then,
   // and after a failed read, they are unknown and the Session column shows "—".
@@ -281,28 +284,22 @@ export async function activate(ctx, deps = {}) {
     const why = read.error instanceof Error ? read.error.message : String(read.error);
     return { rows, note: `Reading sessions failed: ${why}. Sessions show as unknown.` };
   };
-  /** @type {ReturnType<typeof createGithubReader> | undefined} */
+  /** @type {{ fetchRepos(repos: string[]): Promise<Map<string, { facts: any, errors: string[] }>> } | undefined} */
   let reader = deps.reader;
 
   const refresh = async () => {
     const repos = settings.repos;
-    if (!reader && recording) {
-      reader = createGithubReader({ token: 'recorded', fetch: replayFetch(recording) });
-    }
+    // No token, no network: the forge is read through the host broker
+    // (`forge.provider@1.1`), whose provider holds the credential.
     if (!reader) {
-      const token = ctx.secret('github_token');
-      if (!token) {
+      try {
+        reader = createForgeReader(ctx);
+      } catch (err) {
         poller.stop();
-        show(
-          panelState({
-            status: 'forge-error',
-            message: 'The github_token secret is not granted.',
-            sessionsKnown,
-          }),
-        );
+        const why = err instanceof Error ? err.message : String(err);
+        show(panelState({ status: 'forge-error', message: `Reading GitHub failed: ${why}`, sessionsKnown }));
         return;
       }
-      reader = createGithubReader({ token });
     }
     // Only the first read shows the loading state; a refresh keeps the rows.
     if (state.rows.length === 0) {
