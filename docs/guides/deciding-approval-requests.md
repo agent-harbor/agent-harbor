@@ -77,8 +77,9 @@ key's PIN, checked by your authenticator before it signs (WebAuthn's UV flag).
 The server checks the assertion as a WebAuthn relying party: the origin and
 RP ID (the deployment's canonical `https` origin), the challenge it issued to
 you for that purpose (single use, five minutes), user presence and user
-verification, the ES256 signature, and a signature counter that must increase
-(a passkey whose counter goes backwards is disabled). Every refusal names
+verification, the ES256 signature, and the signature counter (when either the
+stored or the presented value is non-zero, it must increase, and a passkey whose
+counter does not is disabled; a passkey that always reports zero is accepted). Every refusal names
 APR-AREQ6 and is audited, on the request when it names one. Challenges and
 confirmations are kept in the memory of the server that issued them; a
 deployment of several replicas routes your ceremony and the action it

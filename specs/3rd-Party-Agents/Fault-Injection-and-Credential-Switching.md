@@ -56,11 +56,11 @@ pending-candidate state.
 
 Product implementation note (2026-05-22): persistent AH-managed homes do not imply retaining every
 native session artifact indefinitely. After supervised launches where AH regains control, AH prunes
-known redundant native transcript/session trees while preserving credential and configuration
-material needed for future token refreshes. The implemented cleanup covers Claude Code
-`.claude/projects`, Codex `.codex/sessions` and prompt history, Goose session/log directories, and
-OpenCode session/message/part storage. Pure exec launches cannot run post-exit cleanup until a
-later supervised launch regains control.
+the native sessions no AH session can resume any more, while preserving credential and configuration
+material needed for future token refreshes ([§ Agent HOME Projection](#agent-home-projection)). The
+cleanup covers Claude Code `.claude/projects`, Codex `.codex/sessions` and prompt history, Goose
+session/log directories, and OpenCode session/message/part storage. Pure exec launches cannot run
+post-exit cleanup until a later supervised launch regains control.
 
 Product implementation note (2026-05-22): provider web re-authentication is now a first-class
 credential acquisition path for subscription agents. `ah credentials reauth <account> --method web`
@@ -585,8 +585,15 @@ enabled without losing the original host credential material.
 
 Native session cleanup is deliberately allowlisted by agent/version evidence. Claude Code, Codex,
 Goose, and OpenCode have documented session artifact locations in AH's session watchers, so those
-paths are pruned after supervised runs. Agents without a known redundant transcript path keep their
-managed-home state until a future probe identifies which files are safe to remove.
+locations are where cleanup looks after supervised runs. Agents without a known redundant transcript
+path keep their managed-home state until a future probe identifies which files are safe to remove.
+
+The managed home is shared by every session of the agent family, so cleanup removes one native
+session at a time, never a whole tree. A native session is removed only when no AH session can
+resume it: the AH session it belongs to has a status that ends its work (`completed`, `failed`,
+`cancelled`, `finished`, `reclaimed`; [Glossary § Terminal Status](../Glossary.md)), and no runner
+replacement or rollback of that session holds it. The native session of a `Dormant` session
+(`stopped`, `interrupted`, parked) is kept, whichever session's run triggered the cleanup.
 
 ### LLM API Proxy Switching
 
@@ -1276,14 +1283,24 @@ The proxy-auth path holds the local agent response open while AH either waits ou
    - Extract the rate/usage limit reset timestamp $t_{\text{reset}}$ from upstream response headers
      (`anthropic-ratelimit-*-reset`, `x-ratelimit-reset-*`, `Retry-After`), structured error body
      fields (`resets_at`, `reset_at`, `resets_in_seconds`), or `HealthTelemetry::rate_limits.reset_at`.
-   - If the fault is a rolling session limit and $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$
-     minutes, **hold the request and wait out the limit** on the current `associated_account`
+   - If the limit carries a reset time (a 5-hour or a weekly limit,
+     [RAR-AREQ8](../Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)) and
+     $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ minutes, **hold the request and wait out
+     the limit** on the current `associated_account`
      (emitting `SessionWaitingForRateLimitReset` so anti-halting and slow-session watchdogs pause
      during the wait), then replay the request with the **same** credential to preserve per-account
      prompt-cache locality
      ([Prompt Caching Across Providers and Agents](Prompt-Caching.md#per-account-prompt-cache-isolation-and-empirical-mitm-research-protocol)).
-4. **Select a policy-permitted alternate credential (when $\Delta t > N$ minutes, $N = 0$, or the
-   fault is an auth failure / weekly cap)**:
+   - The request is held in flight only up to the agent's hold limit for the transport the request
+     uses ([§ F8/F9 findings](#f8f9-prompt-cache-account-affinity-findings-2026-10-16)); a longer
+     wait, or a transport with no measured limit, parks the session `Dormant` instead.
+   - Before the replay, the proxy checks again that the agent still waits for this request on its
+     connection (it did not cancel, disconnect or send the request again), that no other attempt of
+     the request was answered, and that the account may still serve the session (in the pool,
+     active, permitted by its repository policy). Otherwise it drops the held request, and where the
+     account no longer serves the session it goes on as step 4.
+4. **Select a policy-permitted alternate credential (when $\Delta t > N$ minutes, $N = 0$, the
+   limit has no reset time, or the fault is an auth failure)**:
    - Reload dynamic alternates from `DynamicCredentialSource` and filter candidates by:
      (a) same provider, auth mode, and billing model; **and**
      (b) the session's **effective repository LLM policy**
@@ -1339,8 +1356,14 @@ Required scenarios:
 | F8  | Rate/usage-limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) ✓            | 429 with `5h` or `7d` reset headers ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}, 3600\text{s}\}$)    | Measures client HTTP timeout survival $T_{\text{client\_max}}(\text{agent})$, in-flight hold vs `Dormant` park + resume, and unified $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and weekly limits. |
 | F9  | Two-account prompt-cache affinity ($A \to A$ vs $A \to B$, same-org & cross-account) | Replay ≥4,096-token prefix on same account $A$ vs alternate account $B$ (both native agent resume and proxy header rewrite) | Measures per-account `cache_read_input_tokens` / `cached_tokens` isolation and post-429 cache survival via MITM (`RAR1`; harness landed, findings below).                                                                      |
 
-The test harness should make F0 mandatory before F1-F9. This prevents the Codex bypass observed on
-2026-05-20 from recurring unnoticed.
+Every run that must not reach a real provider runs inside a network boundary the kernel enforces,
+for the whole run: the agent, the proxy and every process they start see only loopback, and the
+proxy's own outbound connections are loopback-only, as
+[Credential-Switching-Measurement.md § Protocol](Credential-Switching-Measurement.md#protocol) sets
+up its runs. F0 runs first, inside that boundary, and asserts that the agent's requests reach the
+mock: it checks routing, and the boundary is what contains the run. A run against a real provider is
+a separate, explicit run with its own allowlist of hosts, a disposable account and a spending
+limit.
 
 ### F8/F9 Prompt-Cache Account Affinity Findings (2026-10-16)
 
@@ -1382,9 +1405,9 @@ the cache side of F8 through `raw-tls-mitm-launch` with account-bound header rew
     prefix (refreshed by the client's own retry ~240 s / ~540 s earlier). Codex read its stable
     11,264-token prefix after every hold and its conversation-specific remainder after 60 s and 600 s
     but not 180 s or 900 s (best-effort routing, no monotone expiry within 900 s).
-  - These limits are the per-agent hold limits in code
-    (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`); agents without a row are never
-    held (always parked).
+  - These limits are the hold limits per agent and transport in code
+    (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`): Codex's 900 s applies to its
+    HTTPS/SSE transport. An agent or transport without a row is never held (always parked).
 - **Not measured (2026-10-16, `m3`):** whether a **real provider's 429** preserves the account's warm
   entry (inducing one would exhaust the host's only subscription per provider); every **real
   two-account F9 row** (one account per provider); and Gemini CLI, Grok, OpenCode and Cursor Agent,

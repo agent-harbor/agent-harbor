@@ -733,7 +733,7 @@
 ** VUC-C5: Call requests and briefs in the product (VMC7)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M2 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-S1
    :complexity: large
    :END:
@@ -749,7 +749,7 @@
 ** VUC-C6: Urgent-call policy (VMC8, part 1)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C5
    :complexity: large
    :END:
@@ -765,7 +765,7 @@
 ** VUC-C7: Urgent-call delivery and escalation (VMC8, part 2)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M4 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C6
    :complexity: large
    :END:
@@ -781,7 +781,7 @@
 ** VUC-C8: Urgent-call review in real use (by approval)
    :PROPERTIES:
    :status: planned
-   :carried_by: VCP-8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
+   :carried_by: VCP-M8 (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org)
    :depends_on: VUC-C7
    :complexity: medium
    :END:

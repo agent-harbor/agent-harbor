@@ -1,0 +1,90 @@
+#+TITLE: The Linear webhook handler dedups deliveries by the body's webhookId, so later events from one subscription are acknowledged and never dispatched
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f
+  :area: crates/ah-rest-server/src/handlers/chat_webhook.rs, crates/ah-bot-manager/src/adapters/linear/client.rs, docs/operations/linear-cutover.md
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-operations, batch d018), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =handle_linear= takes the delivery key from the body's =webhookId= and
+  records it in =chat_webhook_deliveries= (a global =delivery_id TEXT PRIMARY
+  KEY=); an already-recorded key is answered =200= without dispatch. The
+  Linear adapter's =extract_delivery_id= returns =None=: "Linear publishes its
+  idempotency key as =webhookId= in the body, not in a header". The
+  =Linear-Delivery= header is never read.
+
+  Linear's =webhookId= identifies the webhook subscription, so every event it
+  sends carries the same value: the first event is dispatched and every later
+  one is acknowledged and dropped. The tests do not see it because each
+  synthetic event gets its own =webhookId= (=crates/ah-rest-server/tests/linear_m1.rs=,
+  =linear_m2.rs=).
+
+* Expected
+
+  =specs/External-Conversation-Routing.md= § "Per-network feature matrix —
+  issue trackers + code-collab", row "Delivery dedup header": Linear's is
+  =Linear-Delivery=. =specs/Agent-Messaging-and-Presence-Adapters.md=
+  (=delivery_id_header=) lists the same header. =docs/operations/linear-cutover.md=
+  Appendix B, as amended in this batch (commit =0d8eefb42=): "Linear
+  identifies each payload by its =Linear-Delivery= header ... The body's
+  =webhookId= names the webhook subscription and is the same for every event
+  it sends, so it is not a delivery key." 
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =0ea27574f= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the cited runbook text is unchanged between the two. An independent checker, given only the finding, upheld it (divergence, high).
+
+  #+begin_example
+  $ git grep -n 'Linear-Delivery' 0ea27574f -- specs crates
+  0ea27574f:specs/Agent-Messaging-and-Presence-Adapters.md:475:| `delivery_id_header` | optional string | `"X-GitHub-Delivery"`, `"webhook-id"`, `"Linear-Delivery"`, `"Message-ID"` ...
+  0ea27574f:specs/External-Conversation-Routing.md:1238:| Delivery dedup header  | `X-GitHub-Delivery` | `webhook-id` | (event id in body) | `Linear-Delivery` | ...
+  (no hit under crates/)
+  $ git show 0ea27574f:crates/ah-rest-server/src/handlers/chat_webhook.rs | sed -n 2547,2549p
+      let delivery_id = envelope
+          .get("webhookId")
+          .and_then(|v| v.as_str())
+  $ git show 0ea27574f:crates/ah-bot-manager/src/adapters/linear/client.rs | sed -n 1124,1129p
+      fn extract_delivery_id(&self, _headers: &HeaderMap) -> Option<String> {
+          // Linear publishes its idempotency key as `webhookId` in the
+          // body, not in a header.  The webhook handler reads it from
+          // the parsed envelope.
+          None
+      }
+  #+end_example
+
+  That =webhookId= repeats across a subscription's events is Linear's
+  documented payload shape (its webhook documentation names =Linear-Delivery=
+  as the payload's unique id); it was not observed against a live workspace
+  here. The plan =milestones/Linear-Channel.milestones.org= (completed) took the
+  same key ("Idempotency: dedupe by =webhookId= field (in body)").
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =Linear-Delivery=, =webhookId=): no record.
+
+* Related
+
+  - =specs/External-Conversation-Routing.md= (the dedup header matrix).
+  - =issues/2026-11-30-the-linear-install-creates-its-webhook-with-webhookcreate-which-an-actor-app-token-may-not-call.org=
+    and =issues/2026-11-30-the-linear-install-treats-actor-app-as-a-scope-and-rejects-every-real-token.org=
+    (same adapter, different defects).
+
+* Confirmation
+
+  The search above demonstrates that the code keys on =webhookId= where the
+  specs name =Linear-Delivery=. The test the fix owes, in
+  =crates/ah-rest-server/tests/linear_m3.rs= beside
+  =linear_webhook_retry_idempotent=: two signed deliveries with the same
+  =webhookId= and different =Linear-Delivery= headers each dispatch (two
+  scripted dispatcher calls, two =chat_webhook_deliveries= rows); a retry with
+  the same =Linear-Delivery= dispatches once. Control: the existing retry case.
+  Today the first assertion fails with one dispatch. No expected-failure test
+  was committed: Rust's test harness has no marker that keeps the assertion and
+  reports an unexpected pass, and a =provisional/= branch push runs the
+  whole-workspace pre-push gate.

@@ -1404,6 +1404,46 @@ impl Server {
                 "/voice/calls/:call_id",
                 delete(handlers::voice::finalize_voice_call),
             )
+            // Rings: call requests and urgent calls, and the first response
+            // that ends each everywhere (VCP-M1a; `crate::voice_rings`).
+            .route(
+                "/manager/call-requests",
+                post(handlers::voice_rings::create_call_request),
+            )
+            .route(
+                "/manager/call-requests/:request_id/accept",
+                post(handlers::voice_rings::accept_call_request),
+            )
+            .route(
+                "/manager/call-requests/:request_id/decline",
+                post(handlers::voice_rings::decline_call_request),
+            )
+            .route(
+                "/manager/urgent-calls",
+                post(handlers::voice_rings::create_urgent_call),
+            )
+            .route(
+                "/manager/urgent-calls/:call_id/respond",
+                post(handlers::voice_rings::respond_urgent_call),
+            )
+            .route("/voice/rings", get(handlers::voice_rings::list_rings))
+            .route(
+                "/voice/rings/events",
+                get(handlers::voice_rings::stream_ring_events),
+            )
+            // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
+            .route(
+                "/voice/calls/:call_id/events",
+                get(handlers::voice_engine_calls::stream_call_events),
+            )
+            .route(
+                "/voice/calls/:call_id/media",
+                get(handlers::voice_engine_calls::call_media),
+            )
+            .route(
+                "/voice/calls/:call_id/hangup",
+                post(handlers::voice_engine_calls::hang_up_call),
+            )
             .route(
                 "/manager/context-snapshot",
                 get(handlers::voice::get_manager_context_snapshot),

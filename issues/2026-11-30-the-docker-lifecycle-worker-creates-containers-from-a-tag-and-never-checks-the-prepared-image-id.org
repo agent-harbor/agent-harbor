@@ -1,0 +1,56 @@
+#+TITLE: The Docker lifecycle worker creates containers from a tag and never checks the prepared image ID
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh; tests/prepared-docker-guests/prepare-linux-native-package-base-images.sh
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  The worker runs `docker create` with the run-specific image tag, and the
+  assertions check only that the container came from the expected tag and that
+  the image labels carry the expected family and recipe fingerprint. The
+  prepared image's content ID is captured in the preparation evidence (the
+  inspect JSON) but never compared at launch, so a tag moved to another image
+  with the same labels between preparation and launch would pass every check.
+  Reach is low: the tag includes the fingerprint and a per-run component.
+
+* Expected
+
+  tests/prepared-docker-guests/Prepared-Docker-Guest-Lifecycle-Test-Design.md
+  § Base Artifact Contract and § Assertions And Evidence: the image record
+  carries the prepared image ID, the worker creates its container from that
+  ID, and the container's `.Image` equals it.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader held the finding in part and below the bar; this is
+  the part that remained. The design was changed in 9a18a0abe (branch
+  campaign/spec-review-d032).
+
+  #+begin_example
+  $ git show 1a3df2db91e3:tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh | grep -n -e 'docker create' -e 'docker run'
+  327:  container_id=$(docker create \
+  #+end_example
+
+* Related
+
+  - issues/2026-11-30-the-docker-lifecycle-worker-exits-0-when-it-could-not-
+    remove-its-container-so-the-lease-is-archived-as-released.org (same
+    worker).
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression check owed by
+  the fix: after preparation, retag the run tag to a different local image
+  carrying the same labels, run the worker → it creates the container from the
+  recorded image ID, and the assertion comparing `docker container inspect
+  .Image` with that ID passes; with the fix reverted the container comes from
+  the retagged image and the assertion fails. Needs Docker; not run here.

@@ -2108,12 +2108,12 @@ own and returns at once (`HangAction::TriggerDiagnosis`); later checks relay the
 per-level progress as `DiagnosticStarted` / `DiagnosticComplete` escalation steps and act on
 its verdict:
 
-- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`)
-  while `max_timeout_extensions` remain;
+- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`).
+  A progressing command is never concluded, however many extensions it has had (`AAH-AREQ3`):
+  once `max_timeout_extensions` are used, each later deadline runs the full ladder, and a
+  command the ladder finds progressing is extended again;
 - **stalled** — the engine's bundle goes through `conclude_stall` and the check returns the
-  conclusion (`HangAction::Kill`). Once the extensions are exhausted the engine is asked for
-  the full ladder regardless of progress, so a command that "progresses" forever is still
-  concluded, and its bundle says how many extensions it was granted;
+  conclusion (`HangAction::Kill`). The bundle says how many extensions the command was granted;
 - **process gone** — nothing is concluded (there is no stall; the command's end is on its
   way) and the deadline is re-armed for a full timeout;
 - **uninspectable** (another user's process, an unsupported platform, the engine thread
@@ -2273,13 +2273,11 @@ relays every trace notification to it, so no bridge shadows another.
   (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
   conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
   `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
-  REST executor hands each session's recorder its database and the session's organization in
-  those variables, replacing any operator override of them (with a warning). A server whose
-  database is not a SQLite file (PostgreSQL, or in memory) keeps no agent notification queue at
-  all — the queue is a SQLite store — so the executor tells the recorder
-  (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records conclusions but
-  publishes them nowhere, saying so once, rather than into a default database the session's
-  readers never open.
+  REST executor hands each session's recorder its queue and the session's organization in
+  those variables, replacing any operator override of them (with a warning). Every server
+  keeps its sessions' queues, whatever its own database
+  ([Agent-Notification-Channel.md § Whose queue a producer publishes to](Agent-Notification-Channel.md#whose-queue-a-producer-publishes-to)),
+  so a conclusion is never persisted without being published.
 - **Shim safety.** The shim is never injected into an image that cannot take it — neither by
   the recorder into the recorded command, nor by the ACP client into its agent, nor by
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
