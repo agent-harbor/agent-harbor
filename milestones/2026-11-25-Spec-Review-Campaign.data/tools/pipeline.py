@@ -92,6 +92,13 @@ def qualify_refs(resolutions: list[dict], slug: str) -> list[dict]:
     return out
 
 
+def applied_recorded(text: str, entry: str) -> bool:
+    """Is this `Applied:` entry already in the question file? Compared with whitespace collapsed: the repository's
+    markdown formatter re-wraps long lines, so an exact match would append the same entry every cycle."""
+    squash = lambda t: re.sub(r"\s+", " ", t).strip()  # noqa: E731
+    return squash(entry) in squash(text)
+
+
 def should_restart(restarts: int, stopped_for: float, limit: int = 3, wait: float = 600) -> bool:
     """Relaunch a stopped review driver that left clusters without answers: at most `limit` times, and only after
     it has been stopped for `wait` seconds (a failure that comes from the service's page, not the bundle, is
@@ -159,7 +166,7 @@ class Pipeline:
                 qid, _, rest = line.partition("\t")
                 qf = self.questions / f"{qid}.md"
                 entry = "Applied: " + rest.replace("\t", " ")
-                if qf.is_file() and entry not in qf.read_text(encoding="utf-8") and not rest.startswith("none:"):
+                if qf.is_file() and not applied_recorded(qf.read_text(encoding="utf-8"), entry):
                     with qf.open("a", encoding="utf-8") as fh:
                         fh.write(f"\n{entry}\n")
 

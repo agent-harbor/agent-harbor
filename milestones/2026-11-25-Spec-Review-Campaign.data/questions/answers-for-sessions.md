@@ -1170,3 +1170,58 @@ proposals show` prints the target, and an approval approves that target.
 - Drafted wording, verbatim from `Q-988.md`:
 
   **Drafted wording** (new subsection in `specs/Long-Horizon-Task-Execution.md`, linked from ai-workflow.md): "**Relaunch watchdog.** The process that starts an agentic supervisor watches it. When the supervisor exits, cleanly or not, the watchdog asks the campaign-complete probe; if the campaign is not complete it relaunches the supervisor, which resumes from the durable ledger, up to `max_relaunches` times (default 3; 0 disables). A relaunch is recorded in the ledger with the exit status that caused it."
+
+### Q-985 and Q-985a — renames transfer, `moved from` and `@id` trigger real moves (2026-12-01)
+
+- Decision (operator: "Match by target plus terraform-style moved from (that can be used for actual resource moves) sounds reasonable to me, especially if many resources have an efficient move operation that's different from destroy-then-recreate. Having an @id would be another way to trigger these more efficient moves when they are possible."): when a resource's address changes and the old and new addresses name the same
+  real-world object, the planner transfers the recorded binding to the new address automatically and reports it as
+  moved; nothing is destroyed. A `moved from <old path>` declaration in the source expresses a real move (the object
+  changes, for example a file to a new path or a VM to a new host): the planner then uses the resource type's own
+  efficient move operation where the type has one, and destroy-then-create only where it has none. A resource whose
+  `@id` is kept across the change is matched by it and moved the same way. This applies across the reprobuild DSL,
+  not only to home resources.
+- Applies to: reprobuild-pm `spec/Configurable-System.md` § 2 "Scope-derived name (default persistence key)" and § 3
+  (identity and moves), `spec/Home-Profile-Resource-Lifecycle.md` § "Resource Addresses" (lines 481-493) and §
+  "Lifecycle Decision Algorithm", `repro home resource move` (kept as an explicit form), the planner
+  (`plan.nim` `composePlan`), the resource-type interface (an optional move operation), inbox d056 Q1. The earlier
+  decision recorded in `Q-985.md` (home resources are DSL values with scope-derived identity) stands.
+- Drafted wording (`Configurable-System.md` § 3, a new "Moves" subsection; the home spec cites it):
+
+  > **Moves.** A declaration's persistent identity is its scope-derived name (§ 2), or its `@id` when it has one.
+  > When a plan finds a recorded identity no longer declared and a declared identity not yet recorded, and both name
+  > the same real-world object, it transfers the recorded state to the new identity and reports `moved`; nothing is
+  > destroyed. A declaration may state `moved from <old path>` to move a different object: the planner then calls the
+  > resource type's move operation when the type provides one (a rename, a migration, a live transfer), and only
+  > otherwise plans destroy-then-create, shown as such. An `@id` kept across a change of name or position identifies
+  > the same resource and moves it the same way. Two declarations that claim one recorded identity are refused.
+
+### Q-1051 — no launch receipt line; launches open tabs, a multi-agent launch one composite tab (2026-12-01)
+
+- Decision (operator: "I don't think we need this line in the composer at all. Launching sessions creates tabs in the CodeTracer UI. We have composite tabs as well (already designed). This operation will create a composite tab with the 3 sessions as a sub-tabs."): the composer shows no "Started … session …" receipt. Launching opens the session as a
+  tab; a launch of several agents opens one composite tab with each session as a sub-tab, per the existing
+  composite-tab design. **For the session to resolve:** where an accepted scheduled launch is confirmed, since it
+  creates no session yet.
+- Applies to: codetracer-pm `design/agent-harbor-front-end/` (`brief.md` views `agent-harbor-composer-launch`,
+  `-launch-scheduled`, `-launched`; p2c D9; `inventory.md` INV-P2-10 and INV-X-05), the composite-tab design (the
+  session cites it; not located in this pass), nim-agents `Receipt.notice` and `launchLine`, inbox re048 new:1 and
+  d061 Q1. The operator's "CodeTracer UI" is this Agent Harbor front end as hosted in CodeTracer.
+- Drafted wording (p2c D9, replacing the receipt rule):
+
+  > A launch shows no receipt line in the composer. Each session it creates opens as a tab; a launch that creates
+  > several sessions opens one composite tab with each session as a sub-tab, in the answer's order. An answer that
+  > names no session yet opens the tab in its waiting state.
+
+### Q-1053 — Name the unread server (2026-12-01)
+
+- Decision: with a fleet server unreadable, the empty-inbox statement names that server as unread instead of claiming nothing is waiting.
+- Applies to: Inbox entry `re048/new:3` (`questions/inbox/re048-new.md`), and the batch entries it reconciles: `d061/Q3`. The entry text follows; options, recommendation and drafted wording are the confirming sessions'.
+- Drafted wording, verbatim from `Q-1053.md`:
+  - **Recommendation.** (a). Drafted wording for `brief.md` `inbox-empty`: "With a server the
+    fleet could not read, the notice reads `Nothing known is waiting · <server> could not be
+read` and the chrome title `No known input required`." For `control-center-error`: "The
+    waiting list stays: it is the inbox's, not the initiatives'."
+
+  ## Sources
+
+  Sources: re048/new:3, d061/Q3
+  Origin: spec-review-run-deferred
