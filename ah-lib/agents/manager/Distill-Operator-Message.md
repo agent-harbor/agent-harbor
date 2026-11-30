@@ -46,11 +46,13 @@ Check the developer's message against these three destinations **in strict order
      (`[approved-by:<person>/<role>]`, or `[approved-by:policy:<value>]`). When a later message
      comes from a person who outranks the approver for that AREQ (their role holds
      `requirements.change` for its project and the approver's did not, or both hold it and the
-     expertise profile shows them more expert in its domain), edit the card: the new text, their
+     expertise profile shows them more expert in its domain; a `policy:<value>` approver holds
+     no role), edit the card, whatever its origin: the new text, their
      `[approved-by:<person>/<role>]`, and one line `Overridden: <person>/<role> over
-<person>/<role>, <YYYY-MM-DD>: <message>`, oldest first. An override by someone who does not
+<approver as in its approved-by>, <YYYY-MM-DD>: <message>`, oldest first. An override by someone who does not
      outrank the approver is not applied: propose it as a `requirements.change` decision instead.
-   - **Never change an operator-stated card (`[origin:developer]`)**: propose the change as a
+   - **Never change an operator-stated card (`[origin:developer]`) of your own accord** (an
+     override above is the overriding person's change): propose the change as a
      `requirements.change` decision. An agent-added card (`[origin:agent]`) may be revised when
      evidence shows it is wrong or incomplete: write the reason into the card, and the revision
      passes the approval policy again like a new AREQ. A revision that lands proposed is a new
