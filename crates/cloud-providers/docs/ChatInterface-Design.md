@@ -411,12 +411,26 @@ pub struct ChatSummary {
     pub url: Option<String>,
 }
 
-/// A loaded chat session with message access
+/// A loaded chat session with message access.
+///
+/// A session is bound to the page it was opened on: it keeps that page's
+/// handle, and its operations take no other page. Navigation and submission on
+/// that page are serialized through the session while it lives. Before every
+/// operation the session checks that the page still shows its conversation
+/// (the page URL resolves to `id` on `service_id`, and the signed-in account is
+/// `account`), and fails with `ChatError::ConversationMismatch` otherwise; it
+/// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
+/// submission is acknowledged; the session then adopts the conversation ID the
+/// service assigns and checks it from then on.
 pub struct ChatSession {
-    pub id: String,
+    pub id: Option<String>,
     pub title: Option<String>,
     pub service_id: String,
+    /// The provider account the session was opened under
+    pub account: String,
     pub url: String,
+    /// The page this session is bound to
+    page: Page,
     /// Messages loaded from the chat
     messages: Vec<ChatMessage>,
     /// Reference to the chat interface for sending new messages
@@ -434,21 +448,26 @@ impl ChatSession {
         &self.messages
     }
 
-    /// Refresh messages from the page
-    pub async fn refresh_messages(&mut self, page: &Page) -> Result<(), ChatError> {
-        self.messages = self.interface.enumerate_messages(page).await?;
+    /// Refresh messages from the session's page
+    pub async fn refresh_messages(&mut self) -> Result<(), ChatError> {
+        self.verify_page().await?;
+        self.messages = self.interface.enumerate_messages(&self.page).await?;
         Ok(())
     }
 
     /// Submit a prompt in this session
     pub async fn submit(
-        &self,
-        page: &Page,
+        &mut self,
         prompt: &str,
         options: &SubmitOptions,
     ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
-        self.interface.submit_prompt(page, prompt, options).await
+        self.verify_page().await?;
+        self.interface.submit_prompt(&self.page, prompt, options).await
     }
+
+    /// Fails with `ConversationMismatch` unless the page shows this session's
+    /// conversation under this session's account
+    async fn verify_page(&self) -> Result<(), ChatError>;
 }
 ```
 
@@ -915,6 +934,9 @@ pub enum ChatError {
 
     #[error("Navigation failed: {url}")]
     NavigationFailed { url: String },
+
+    #[error("Page shows {found:?}, not this session's conversation {expected:?}")]
+    ConversationMismatch { expected: Option<String>, found: Option<String> },
 
     #[error("Streaming error: {0}")]
     StreamingError(String),
