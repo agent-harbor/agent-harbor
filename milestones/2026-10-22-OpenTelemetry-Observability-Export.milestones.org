@@ -1326,3 +1326,20 @@
       status: pending
       falsifying_mutation: The removal at one launch path dropped makes it red for that path.
       notes: Per-path tests implemented 2026-11-21 (pending landing): =ah-cli= =test_an_agent_inherits_no_telemetry_vendor_credential= (a real child after =ah agent start='s scrub, and the Linux sandbox environment), =llm-api-proxy= =telemetry_credentials_stop_at_the_wrapper= (the real binary, the child's =/proc/<pid>/environ=), =ah-recorder= =a_recorded_agent_inherits_no_telemetry_vendor_credential=, =ah-otel= =the_credential_names_are_the_defaults_and_every_variable_the_table_names=. The end-to-end form (a session exporting under each preset through each path) is not yet run, so the status stays pending.
+
+** M9: One meaning for the campaign attribute, and span ids per execution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M5
+   :END:
+
+   =specs/OpenTelemetry-Observability-Export.md= § "W3C Trace Context Propagation Across Process Boundaries" and the common attributes table: =ah.campaign_id= is the campaign key (the root session id), =ah.task_id= carries the task id the spend ledger records as =campaign_id=, and the session =span_id= is derived from the session id and its execution epoch. Today =ah_otel::SessionTraceIds::derive= derives the session span from the session id alone and =SessionTrace::turn= numbers turns from 1 per recorder start, so a relaunched session reuses its earlier execution's session and turn span ids; no span or metric carries =ah.task_id=.
+
+*** Deliverables
+    - [ ] =SessionTraceIds::derive= takes the execution epoch; the executor passes it with =AH_TRACEPARENT= on every launch and relaunch.
+    - [ ] The executor's =session_telemetry_env= and the campaign span carry =ah.task_id=.
+
+*** Verification
+    - test_name: test_relaunched_session_exports_distinct_span_ids_in_one_trace
+      description: A task with two root launches and one session relaunched after a daemon restart; the collector receives one trace per campaign key, the relaunch's =ah.session= and turn-1 =ah.turn= span ids differ from the first execution's, and every session span carries =ah.task_id= equal to the spend ledger rows' =campaign_id=. Control: two sessions launched once each have distinct span ids already.
+      status: pending

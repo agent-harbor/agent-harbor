@@ -177,11 +177,13 @@ ah.campaign (ah-server's REST executor)
    environment as `AH_TRACEPARENT=00-<trace_id>-<session_span_id>-01` (W3C Trace
    Context §3.2, <https://www.w3.org/TR/trace-context/>). The campaign is the root
    session of the spawn DAG, found by following each session's first parent. The
-   128-bit `trace_id` and the 64-bit campaign and session `span_id`s are **derived**
-   (SHA-256 of the campaign key or session id, truncated; `ah_otel::SessionTraceIds`)
-   rather than minted and persisted: every launch of every session of one campaign —
-   a sub-session spawned hours later, or a relaunch after a daemon restart — lands in
-   the same trace without a stored id. The keys are random UUIDs/ULIDs, so derived
+   128-bit `trace_id` and the 64-bit campaign `span_id` are **derived** from the
+   campaign key, and the session `span_id` from the session id and its execution
+   epoch (SHA-256, truncated; `ah_otel::SessionTraceIds`), rather than minted and
+   persisted: every launch of every session of one campaign — a sub-session spawned
+   hours later, or a relaunch after a daemon restart — lands in the same trace without
+   a stored id, and each execution of a session has span ids of its own, because the
+   [execution epoch](Agent-Session-Supervision.md) advances on every relaunch. The keys are random UUIDs/ULIDs, so derived
    ids stay unpredictable to anyone who does not know them, which is what W3C
    §3.2.2.3's randomness advice protects. (`RuntimeConfig` is the REST wire type and
    does not carry the context.)
@@ -337,7 +339,8 @@ common resource and session context attributes:
 | -------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ah.org_id`                      | `string` | Organization ID (`TenantId`)                                                                                                                       |
 | `ah.team_id`                     | `string` | Team / department ID (`TeamId`, omitted when org-level)                                                                                            |
-| `ah.campaign_id`                 | `string` | Task / campaign ID (`task_id` / `LoopDriver.campaign_id`)                                                                                          |
+| `ah.campaign_id`                 | `string` | Campaign key: the root session id of the spawn DAG (§ "W3C Trace Context Propagation Across Process Boundaries"; the campaign key of `AH_TELEMETRY_SESSION`)                 |
+| `ah.task_id`                     | `string` | Task ID; the key the spend ledger records as `campaign_id` ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md) § "Database Tables")           |
 | `ah.milestone_id`                | `string` | Active milestone ID (e.g., `"M3"`, `"AL2"`) when running a milestone campaign                                                                      |
 | `ah.session_id`                  | `string` | Canonical session ID                                                                                                                               |
 | `ah.parent_session_id`           | `string` | Parent session ID for sub-sessions spawned via `spawnSession`                                                                                      |
@@ -910,8 +913,7 @@ exists between them.
   session ends — the executor observes its process exit, or stops or cancels it — and covers
   the root's lifetime, from its creation (`created_at`) to its end (`ended_at`).
   A sub-session that outlives the root still belongs to the trace (OpenTelemetry
-  lets a child end after its parent). Attributes: `ah.campaign_id` (the root
-  session id, the campaign key of `AH_TELEMETRY_SESSION`), `ah.session_id` of the
+  lets a child end after its parent). Attributes: `ah.campaign_id`, `ah.task_id`, `ah.session_id` of the
   root, `ah.org_id`, `ah.team_id` when the root runs under a team, and an error
   status when the root failed; no `ah.milestone_id` (the executor knows none). It
   is exported with the **root session's own** `[telemetry.otel]` table — the table
