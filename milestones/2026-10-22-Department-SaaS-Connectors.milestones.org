@@ -4352,12 +4352,12 @@
    :END:
 
    Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
-   Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves the broker out of the launcher's uid: the gate stage is part of the broker core both share.
+   Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves a third-party session's approved calls out of the launcher's uid: the gate stage is part of the broker core both share, so M10 builds on M8's core when it lands. Steering through the netns resolver is not in this milestone (decision DI2).
 
 
 *** Deliverables
-    - [ ] Agent access to the session's broker (proxy environment and CA variables on a trusted-local session; resolver steering on a restricted Linux session), decision DI2.
-    - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5, argument normalization, the decision through `POST /api/v1/proposals`.
+    - [ ] The gate listener: agent access to the session's broker through its own proxy secret, proxy environment and CA variables on a trusted-local session only (decision DI2), no gate listener, proxy or placeholder in a `third_party_no_store` session, and the three listener roles (the gate stage on the gate listener only).
+    - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5 with the strict framing, header allowlist and duplicate-key refusals, canonical re-serialization, argument normalization, the `[AH_TKN_...]` refusal, the decision through `POST /api/v1/proposals`.
     - [ ] The replayable call in the proposal record, the request fingerprint, `428` pending responses, the bounded `hold_wait_seconds`, replay of the recorded response, and the table of states.
     - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
     - [ ] Bearer, named-header and Basic placeholder substitution and `placeholder_shape`.
@@ -4376,9 +4376,33 @@
       file: crates/ah-cli/tests/http_gate_launch.rs
       description: In the real sandbox the agent's environment holds placeholders only; a direct call to the fixture carries the placeholder and a write through the gate is held.
       status: pending, not written yet
-    - test_name: test_gate_resolver_steering_reaches_a_client_that_ignores_the_proxy
+    - test_name: test_gate_pending_response_and_bounded_wait
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A held write answers 428 with the proposal id and the vendor-shaped body; `hold_wait_seconds` releases a request approved inside the wait and never exceeds its limit; more than 20 pending proposals are refused.
+      status: pending, not written yet
+    - test_name: test_gate_fingerprint_states_and_isolation
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: Pending, executed, rejected, retryable, scheduled and expired fingerprints answer as the table says; a request differing in a forwarded header or Content-Type is a new proposal; another session never gets the answer; an unattended read is never replayed.
+      status: pending, not written yet
+    - test_name: test_gate_refuses_duplicates_head_method_override_and_header_tricks
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: Duplicate JSON, form and query keys, a BOM, a header containing `method`, a body on GET, HEAD against a route that does not list it, obsolete line folds, and a Transfer-Encoding other than chunked are refused; what is sent is the canonical re-serialization.
+      status: pending, not written yet
+    - test_name: test_gate_basic_auth_and_placeholder_shape
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A Basic placeholder with an empty password is substituted; extra bytes, bad base64 or a non-empty password are refused; a shaped placeholder in a URL or a body is refused by the lock's scan.
+      status: pending, not written yet
+    - test_name: test_gate_stage_runs_on_the_gate_listener_only
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A connector server's own POST read through its listener is unaffected; the call's broker replays without holding itself; the read runner's broker refuses a route of a write operation.
+      status: pending, not written yet
+    - test_name: test_gate_is_refused_in_a_third_party_session_and_on_tokens
       file: crates/ah-cli/tests/http_gate_launch.rs
-      description: A restricted Linux session: a client with no proxy setting reaches the gated host through the broker and any other host does not resolve.
+      description: A `third_party_no_store` launch gives the agent no proxy, CA, placeholder or gate listener; an `[AH_TKN_...]` token in a path, query, body or argv refuses the call.
+      status: pending, not written yet
+    - test_name: test_http_replay_refuses_a_redirect_and_honours_failure_when
+      file: crates/ah-rest-server/tests/http_replay.rs
+      description: The executor's broker follows no redirect; a 200 answer matching `failure_when` is `execution_failed`; a lost answer is re-sent only for an idempotent rule with an idempotency header.
       status: pending, not written yet
 
 *** Spec Changes
@@ -4443,6 +4467,10 @@
     - test_name: test_shim_classifies_argv_and_fails_closed
       file: crates/ah-cli/tests/gate_cli_shim.rs
       description: Unmapped subcommand, undeclared flag, a forbidden global flag, an alias: exit 77; `--help` answered locally; a held command exits 75 and the identical rerun prints the recorded output.
+      status: pending, not written yet
+    - test_name: test_shim_reads_files_in_the_agents_view_only
+      file: crates/ah-cli/tests/gate_cli_shim.rs
+      description: A file the agent cannot read, a symbolic link out of the workspace and a path under /proc are refused by the shim; the gate service opens no path named by the agent.
       status: pending, not written yet
     - test_name: test_shim_runs_the_approved_command_with_copied_files_only
       file: crates/ah-cli/tests/gate_cli_shim.rs
@@ -4509,6 +4537,10 @@
     - test_name: test_widening_update_requires_a_new_grant
       file: crates/ah-extensions/tests/gate_update_authorization.rs
       description: A route moved from held to read, and a new host, each require approval; a narrowing update does not.
+      status: pending, not written yet
+    - test_name: test_update_policy_reviews_a_changed_gate_operations_envelope
+      file: crates/ah-extensions/tests/gate_update_authorization.rs
+      description: Under `auto-update-only-with-the-same-capabilities` any change of the `gate.operations` scope, narrowing included, stays pending; the install view lists each operation's capability and its effect under each preset.
       status: pending, not written yet
     - test_name: test_a_third_party_cannot_register_a_built_in_family
       file: crates/ah-extensions/tests/gate_namespace.rs

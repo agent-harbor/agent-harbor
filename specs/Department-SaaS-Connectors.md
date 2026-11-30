@@ -4830,7 +4830,7 @@ operator approved the section once these were folded in:
 
 ## Drop-In Gated Executors
 
-> **Status:** ☐ Proposed 2026-12-01 as a revision of this specification.
+> **Status:** ☐ Proposed as a revision of this specification.
 > **approval: pending.** Nothing here is built. It rests on the operator's
 > design directive of 2026-12-01, which this section paraphrases: agents know
 > the existing APIs, protocols and command-line tools of the services they
@@ -4858,8 +4858,8 @@ reaches for `curl`, the SDK or the CLI instead, which today find no
 credential and fail. The fix is not to teach the agent a new surface but to
 put the gate where the vendor's own surface already passes.
 
-Four surfaces, in order of preference (the brief's "drop-in is always highly
-desirable"):
+Four surfaces, in order of preference (a drop-in replacement is always
+desirable when its cost is not too high):
 
 | #   | Surface                  | What the agent runs                                                  | Where the gate sits                              |
 | --- | ------------------------ | -------------------------------------------------------------------- | ------------------------------------------------ |
@@ -4902,13 +4902,28 @@ third party ship all of it as an Extension.
    `write_gated_tools`, `forbidden_tools`), so the amount field, the approval
    category, the artifact directory and the capability registry entries are
    declared once, whichever surface reaches the operation.
-2. **Arguments are normalized to one JSON object** so `amount_field` (a JSONPath) and the
-   proposal artifact work as they do for an MCP call. HTTP: `{"path": {...captured
-segments}, "query": {...}, "body": <decoded body>}`; CLI: `{"args": {...parsed flags},
-"positional": [...]}`; MCP: the tool's `arguments`. A body is decoded as
-   declared (`json`, or `form` with the bracketed nesting of
-   `application/x-www-form-urlencoded`, which Stripe uses); a body that does not
-   decode as declared is refused.
+2. **Arguments are normalized to one JSON object** so `amount_field` (a field
+   path of the restricted form) and the proposal artifact work as they do for
+   an MCP call. HTTP: `{"path": {...captured segments}, "query": {...}, "body":
+<decoded body>}`; CLI: `{"args": {...parsed flags}, "positional": [...]}`;
+   MCP: the tool's `arguments`. A body is decoded as declared (`json`, or
+   `form` with the bracketed nesting of `application/x-www-form-urlencoded`,
+   which some vendors use); a body that does not decode as declared, is not
+   UTF-8 or starts with a byte-order mark is refused. **The request that is
+   classified is the request that is sent.** A duplicate key in a JSON object, a
+   repeated key of a form (outside the declared `[]` array notation) and a
+   repeated query parameter are refused, because two parsers could read them
+   differently; and what the broker forwards or replays is its own canonical
+   re-serialization of the decoded value (the rule the
+   [interceptor](#the-interceptor) states for MCP messages), with the
+   normalized path that matched, never the client's bytes. The one exception
+   is a `multipart` body, which is classified by its route alone (it supplies
+   no `amount_field`) and forwarded as received. The amount is read after
+   decoding and must be a JSON number (a form value, a decimal string of ASCII
+   digits); a missing or non-numeric amount refuses the call, as for an MCP
+   call. The existing `amount_field` is in USD: a rule whose operation declares
+   `amount_unit` and `currency_field` (decision DI6) refuses a call whose
+   currency is not USD until DI6 is settled.
 3. **The decision is the gateway's, applied by the broker.** The gate evaluates
    `evaluate_connector_tool`, then asks the server to hold or settle the call exactly as the gateway
    does (`POST /api/v1/proposals`), and acts on the answer:
@@ -4930,53 +4945,77 @@ segments}, "query": {...}, "body": <decoded body>}`; CLI: `{"args": {...parsed f
    the broker is stronger than the stdio gateway on one point: the gateway is
    the agent's own child process and a compromised agent can start the
    connector's server without it, while the broker runs in the launcher,
-   outside the sandbox (and out of the agent's uid once M8 lands).
+   outside the sandbox. It is still in the launcher's uid; M8 moves only a
+   third-party session's approved calls out of it.
 
 ### Surface 1: the HTTP gate
 
 **Reaching it.** The agent, or its tool subprocesses, call the vendor's real
-host with the vendor's real client. Two mechanisms, chosen by the session's
-network posture, both ending in the session's broker (decision DI2):
+host with the vendor's real client, through the session's broker (decision
+DI2). On a trusted-local session the launch gives the agent `HTTPS_PROXY` with
+a **gate listener's** proxy secret, the session CA through the variables
+clients read (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`,
+`REQUESTS_CA_BUNDLE`), and each credential's placeholder in the variable the
+vendor's client reads through `inject_as`, which the manifest already declares.
+Today only the connector servers get the proxy and the agent does not
+([Delivered by M2](#delivered-by-m2-and-what-is-not), item 1); this section
+gives it to the agent. A `CONNECT` to a host no connector binds is
+blind-tunnelled, never inspected and never given a credential, when the
+launch's sandbox leaves the network open (a trusted-local launch with no
+egress firewall); where the sandbox restricts the network, the listener
+refuses it, as it refuses every unbound host today, so it cannot be a way
+around the sandbox's own allowlist.
 
-- _Proxy environment_ (trusted-local posture). The launch gives the agent
-  `HTTPS_PROXY` (with the session's proxy secret, as today), the session CA
-  through the variables clients read (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
-  `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`), and each credential's placeholder in
-  the vendor's own variable (`STRIPE_API_KEY`) through `inject_as`, which the
-  manifest already declares. Today only the connector servers get the proxy
-  and the agent does not ([Delivered by M2](#delivered-by-m2-and-what-is-not),
-  item 1); this section gives it to the agent. A `CONNECT` to a host no
-  connector binds is blind-tunnelled, never inspected and never given a
-  credential, because the posture's network is already open; in a restricted
-  posture the listener refuses it, as it refuses every unbound host today.
-- _Resolver steering_ (restricted posture, Linux). The netns's filtering DNS
-  resolver ([Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions))
-  answers the gated hosts with the broker's address, and the session CA is
-  installed as above. No client needs a proxy setting, so SDKs that ignore
-  `HTTPS_PROXY` work, and the broker is the tier-3 SNI-inspecting hop that
-  section lists as follow-up, for gated hosts only.
+A broker has three roles, and only the first applies the gate stage:
 
-A client that can do neither (certificate pinning, a vendor client with its own
-trust store, gRPC over HTTP/2: the broker negotiates HTTP/1.1 only) cannot
-reach a gated host, and so fails closed rather than around the gate. A
-vendor whose SDK signs requests with the secret (AWS Signature Version 4)
-cannot use a placeholder at all and is out of scope for this surface.
+| Listener                                      | Used by                                   | Gate stage                                                                                                            |
+| --------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| the **gate listener** (new, its own secret)   | the agent and its tool processes          | applies the route map: forward a read, hold a write, refuse the rest                                                  |
+| the connector servers' listener (today's)     | the connector's and wrapped server's HTTP | none: the MCP gateway has already classified the call, and the connector's own requests are not the agent's           |
+| a call's broker (M7e, `http-replay`, runners) | an approved call; the mode-S read runner  | none for an approved call (it is the approved path); the read runner's broker forwards only routes of read operations |
+
+The gate listener's secret is given to the agent and to no connector server,
+so a connector server cannot use it to reach the gate stage, and the agent
+cannot use the connector servers' listener to skip it.
+
+**Third-party sessions.** A `third_party_no_store` session gets no proxy, no CA,
+no placeholder and no gate listener, because the session holds no connector
+credential at all ([Delivered by M2](#delivered-by-m2-and-what-is-not), item 3
+and the M8 lift conditions): surface 1 and the shim's gate service are refused
+there, and a gated service is reached only as the held calls the gateway sends.
+In every session of that class a `[AH_TKN_<12 hex>]` token in the arguments of a
+call (a path, a query, a body, an `argv` word) refuses it, as the gateway
+refuses it for an MCP call.
+
+A client that cannot use a proxy and a CA bundle (certificate pinning, a
+vendor client with its own trust store, gRPC over HTTP/2: the broker
+negotiates HTTP/1.1 only) cannot reach a gated host, and fails closed rather
+than around the gate. A vendor whose SDK signs requests with the secret (a
+request-signing scheme such as AWS Signature Version 4) cannot use a
+placeholder at all and is out of scope for this surface. Steering a client that
+ignores the proxy through the netns resolver is not part of this revision: the
+resolver of [Extensions § Network egress](Extensions.md#network-egress-for-third-party-extensions)
+only forwards and fills an allowlist, and an in-netns relay would need its own
+design and its own authentication (decision DI2).
 
 **The route map.** An Extension lists the routes of each gated host. A request is
 matched on the validated `CONNECT` host, then:
 
-| Field             | Meaning                                                                                                          |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                           |
-| `method`          | One method or a list.                                                                                            |
-| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).        |
-| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                               |
-| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                            |
-| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).    |
-| `operation`       | The operation name this route is.                                                                                |
-| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (Stripe: `Idempotency-Key`). |
-| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                 |
-| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                |
+| Field             | Meaning                                                                                                              |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                               |
+| `method`          | One method or a list.                                                                                                |
+| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).            |
+| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                                   |
+| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                                |
+| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).        |
+| `read_via_post`   | Optional, default false: allows a non-safe method on a `read_only` operation (rule 4 below).                         |
+| `graphql`         | Optional, default false: the route is a GraphQL endpoint (below).                                                    |
+| `failure_when`    | Optional: a JSON pointer whose presence in a `2xx` answer makes it a failed effect (GraphQL `/errors`).              |
+| `operation`       | The operation name this route is.                                                                                    |
+| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (for example `Idempotency-Key`). |
+| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                     |
+| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                    |
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
@@ -4993,18 +5032,26 @@ already answers its refusals):
    segment, a `%2e`, an encoded slash or backslash, a NUL, a double slash or an
    invalid percent-encoding in the raw path is refused, never repaired and
    then matched. Matching is case-sensitive on the path.
-3. **Framing.** A request with both `Transfer-Encoding` and `Content-Length`,
-   a duplicate `Content-Length`, an `Upgrade` (WebSocket) or an unsupported
-   `Content-Encoding` on its body is refused. `Expect: 100-continue` is
-   answered by the broker after classification, so a held request's body is
-   never sent upstream. A method override (`X-HTTP-Method-Override`,
-   `X-Method-Override`, `_method`) is refused unless a route declares it.
+3. **Framing and headers.** The request is parsed strictly: a request with
+   both `Transfer-Encoding` and `Content-Length`, a duplicate `Content-Length`,
+   a `Transfer-Encoding` other than a lone `chunked`, an obsolete line fold, a
+   bare line feed, whitespace before a header's colon, an `Upgrade`
+   (WebSocket) or a `Content-Encoding` on a body is refused. `Expect:
+100-continue` is answered by the broker after classification, so a held
+   request's body is never sent upstream. Any header whose name contains
+   `method`, and a `_method` parameter, is refused unless a route declares it.
+   A body on a `GET`, `HEAD` or `DELETE` is refused unless the route declares a
+   `body_format`, and `HEAD` matches only a route that lists it. What reaches
+   the vendor is an allowlist: the credential's declared header, `Content-Type`,
+   `Accept`, `Accept-Language`, `User-Agent`, the route's `forward_headers` and
+   headers the broker frames itself, for a forwarded read as well as a replay.
 4. **A read must be safe.** A route that maps a method other than `GET`,
    `HEAD` or `OPTIONS` to a `read_only` operation is a manifest error unless
    it states `read_via_post = true` (a search endpoint, a GraphQL query), and
    the Marketplace's audit view marks it ([Distributing](#distributing-gated-executors-as-extensions)).
 5. **Bodies.** A write is classified only after the broker has buffered the
-   whole body, at most 256 KiB (the proposal limit); a larger one is refused
+   whole body, decoded, at most 256 KiB (the proposal limit, which applies to
+   the decoded body here and to the normalized `arguments` in the artifact); a larger one is refused
    (`gate_body_too_large`). A route with `body_format = "multipart"` is held with its
    parts' names, types and digests in the artifact, and its raw bytes in the
    replay, under the same limit. Chunked bodies are de-chunked by the
@@ -5029,19 +5076,25 @@ no name is refused), expands fragments, ignores aliases, and takes the **root
 fields of that operation**. Every root field must be mapped, else the request
 is refused. The request's tier is the strictest tier among its root fields, and a
 request with several root fields is held as one proposal (its arguments an
-array in field order, the amount the sum of the fields' amounts). A
+array in field order) only when none of its operations declares an
+`amount_field`; otherwise it is refused, and the agent sends the fields
+separately. A
 subscription, an unknown directive, an introspection field the table does not
 map, a batch array of operations and a persisted-query request whose hash the
 table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
-refused. Variables are part of the arguments, so an `amount_field` reads them.
+refused. The arguments are the field's arguments with the variables resolved
+and inline literals taken as written, so an `amount_field` reads the value the
+vendor will see. A `200` answer whose body has an `errors` member is a failed
+effect (`failure_when = "/errors"`).
 
 **Batch endpoints.** A route that carries several operations in one request (a
 JSON array of calls, a `/batch` endpoint, a JSON-RPC batch) is refused unless the
 manifest declares `[[gate_batches]]`: `items` (a JSONPath to the array), the
 `item_route` each element is classified by, and `max_items` (at most 100). The
-request's tier is the strictest among its items, it is held as one proposal that lists them,
-and the replay sends the original body unchanged. A multipart batch is refused in this
-revision.
+request's tier is the strictest among its items, it is held as one proposal
+that lists them (refused when more than one item's operation declares an
+`amount_field`), and the replay sends the canonical re-serialization. A
+multipart batch is refused in this revision.
 
 **What a held write returns to the waiting client** (decision DI1). A
 request the server holds is not forwarded, and the client gets, at once:
@@ -5065,27 +5118,42 @@ and it holds no unbounded connection.
 
 **Retry collects the result; the effect happens once.** The approval runs
 the recorded request once through the executor (below). The request
-fingerprint is the SHA-256 of the method, host, normalized path, sorted query
-and body bytes. When the same session sends a request with the fingerprint of
-one of its proposals:
+fingerprint is the SHA-256 of the method, host, normalized path, sorted query,
+`Content-Type`, the values of the route's `forward_headers` and the canonical
+body. Only a call the server held has one: a read forwarded under `unattended`
+is never replayed. When the same session sends a request with the fingerprint
+of one of its proposals:
 
 | Proposal state                        | Answer                                                                                                                    |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | pending                               | the pending response again; no second proposal                                                                            |
 | executed                              | the vendor's recorded status, safe headers and body, with `Ah-Replayed-Proposal: prop_...`; nothing is sent to the vendor |
-| failed (not retryable), rejected      | `403` with the decision's reason and no vendor call                                                                       |
+| failed (not retryable), rejected      | `403` with the decision's reason and no vendor call, until the record expires; the agent may then propose it again        |
+| failed, retryable (`dispatch_failed`) | the pending response; approving again sends ([Execution](#approval-proposals))                                            |
 | ambiguous, executing                  | the pending response; the effect is not re-sent ([Execution](#approval-proposals))                                        |
+| scheduled (a cancel window)           | the pending response with `runs_at`                                                                                       |
+| cancelled                             | `403` with the reason, as a rejection                                                                                     |
 | expired (24 hours after the decision) | treated as a new request                                                                                                  |
 
 The client's retry is therefore the natural "poll", and a client that never
 retries loses nothing: the approval already performed the call. A request that
 differs in any byte is a new proposal. An agent that changes an amount to dodge an
 approval gets a new proposal for the new amount; it cannot reuse an approval
-for another request.
+for another request, and one session cannot obtain another's answer, because
+the lookup is by session and fingerprint. Consequences stated: a deliberately
+repeated identical write after it executed returns the recorded result and
+does not run again (to run it again the agent changes something the vendor
+treats as a new request, such as its idempotency key, and gets a new
+proposal); SDKs do not retry a `428`, so a script that re-runs with a fresh
+nonce makes a new proposal each run, which is why a session holds at most 20
+pending proposals from the gate (`gate_too_many_pending`).
 
-**The executor's `http-replay` dispatch.** A third dispatch of the shared
-operation executor (beside the registered integration action and the stdio
-server) replays the recorded request. It starts the call's broker as M7e does,
+**The executor's `http-replay` dispatch.** A fourth dispatch of the shared
+operation executor (beside the registered integration action, the stdio server
+and `cli-exec`, below) replays the recorded request. "An approval whose tool has
+neither a registered action nor a stdio server is refused (`422`)"
+([Execution](#approval-proposals)) gains the exception of an operation that a
+route, command or tool map of its Extension reaches. It starts the call's broker as M7e does,
 binding only the `[[executor_credentials]]` of the call's write tier (the
 session credentials for a held read, operator option (a)), writes the recorded
 method, path, query, allowlisted headers and body through the same destination
@@ -5095,23 +5163,34 @@ body, at most 1 MiB, in the proposal's receipt. No third-party code runs, so no
 sandbox is started. The outcome table of
 [Execution](#approval-proposals) applies unchanged: a `2xx` is
 `effect_performed`; another status the vendor answered is `execution_failed`,
-not retryable; no connection is `dispatch_failed`; a lost answer or a `502`,
-`503`, `504` is recovered or `ambiguous` and never re-sent. A recorded body
+not retryable, and so is a `2xx` whose body matches the route's `failure_when`
+(the rule of [Execution](#approval-proposals) for a tool failure inside a
+`2xx`); no connection is `dispatch_failed`; a lost answer or a `502`, `503`,
+`504` is recovered or `ambiguous` and never re-sent. The recovery re-send
+(at most three) applies only when the rule has `idempotent = true` and the
+route carries an `idempotency` header; otherwise a lost answer is `ambiguous`.
+The receipt of an HTTP call holds the status, the safe headers and the body (or
+its digest), where a JSON-RPC receipt holds the answer: the receipt shapes of
+[Execution](#approval-proposals) gain this one. A recorded body
 over the limit is stored as its digest with the first 1 MiB, and a replay of it
 answers `502 gate_response_too_large` with the vendor's status in a header.
 
 **Substituting the placeholder.** The vendor's client puts the credential in a
 header value, in three shapes the broker must read: `Authorization: Bearer <p>`,
-a named header (`X-Api-Key: <p>`), and `Authorization: Basic base64(<p>:)`
-(Stripe's own scheme). The credential's `auth` field (`bearer`, `header:<name>` or
-`basic`) tells the broker which, and for `basic` it decodes the userinfo, checks and
-substitutes, and encodes it again. A placeholder in a query string or a body
-stays refused ([destination lock](#destination-lock), rule 3): a vendor
-that takes its key in the URL is not supported by this surface. The placeholder
-may carry the vendor's key shape so a client that validates the prefix accepts
-it (`placeholder_shape = "sk_live_{ref}"`, where `{ref}` is the usual
-`ah_broker_ref:...` body made URL-safe); the broker matches the shape by the
-credential's declaration, never by a pattern over traffic.
+a named header (`X-Api-Key: <p>`), and `Authorization: Basic base64(<p>:)` (a
+scheme some vendors use). The credential's `auth` field (`bearer`,
+`header:<name>` or `basic`) tells the broker which, and only that header is
+read. For `basic` the broker decodes the value with strict base64 (RFC 4648
+section 4, padded), and the decoded text must be exactly the placeholder, a
+colon and an empty password; anything else is refused. A placeholder in a query
+string, a body or any other header stays refused ([destination
+lock](#destination-lock), rule 3): a vendor that takes its key in the URL is
+not supported by this surface. The placeholder may carry the vendor's key
+shape so a client that validates a prefix accepts it
+(`placeholder_shape = "key_prefix_{ref}"`, an example, where `{ref}` is the
+usual `ah_broker_ref:...` body unchanged), so the lock's scan for
+`ah_broker_ref:` still finds it in a URL or a body and refuses it there. A
+client that also validates the key's character set is not supported.
 
 ### Surface 2: CLI drop-ins
 
@@ -5147,8 +5226,10 @@ cli = "stripe"
 argv = ["refunds", "create"]
 operation = "stripe.refunds.create"
 file_args = []
-amount = { field = "$.args.amount", unit = "minor", currency_field = "$.args.currency" }
 ```
+
+A command, like a route, names only its operation: the amount, the tier and the
+capability are the operation's, in `[connector_policy]`.
 
 The classifier matches the leading non-flag words against the trie of `argv`
 entries, skips `global_flags` by their arity, and parses the remaining flags
@@ -5164,10 +5245,14 @@ map, without running the real tool.
 
 **Files.** A tool reads files named in its arguments, and a held write must run
 exactly what was approved. A command's `file_args` list the flags and `@file`
-forms that name files; the gate service copies those files (at most 256 KiB in
-total) into the proposal at hold time, and the runner is given the copies, with
-its `argv` rewritten to them. A path the map does not declare is not read by the
-runner, which sees no workspace.
+forms that name files. **The shim reads them, with the agent's own permissions
+and in the agent's own mount view, and sends their contents with the `argv`**
+(at most 256 KiB in total, no symbolic link followed outside the workspace); the
+gate service opens no path the agent names, so it cannot be made to read a
+file the agent could not. The contents are copied into the proposal at hold
+time, and the runner is given the copies, with its `argv` rewritten to them. A
+path the map does not declare is not read by the runner, which sees no
+workspace.
 
 **The runners.** The real binary is never in the agent's sandbox. A **read
 runner** (a read operation under `unattended`) and the approved-call
@@ -5195,8 +5280,15 @@ agent's `PATH`. The sandbox profile hides the real tool's directory when it
 is private to the Extension (an Extension-shipped binary), and otherwise
 relies on custody: a direct call to the host's `/usr/bin/gh` has no
 credential, because the isolated home holds none of the user's tool state. A shim
-Extension carries the shim's name and digest as a capability request
-(`exec.binary`, [Extensions § Capability-bearing parts](Extensions.md#capability-bearing-parts-and-grants)).
+Extension carries the shim's name and digest as a `process.execute` capability
+request ([Extensions § Capability-bearing parts](Extensions.md#capability-bearing-parts-and-grants)).
+
+**Mode S needs custody to mean something.** The shim is a convenience, and the
+boundary is that the session holds no credential. A tool that keeps credentials
+of its own in local state (a login file, a keychain entry) can be run directly,
+past the shim, with those credentials, so a mode-S `[[gate_clis]]` entry must
+declare `no_local_credentials = true`, which the launch checks by giving the
+tool only the isolated home; an entry that cannot say so is mode P or nothing.
 
 ### Surface 3: wrapped upstream MCP servers
 
@@ -5207,16 +5299,17 @@ instead of a custom one, and a **tool map** that classifies its tools:
 [[mcp_servers]]
 name = "stripe-upstream"
 type = "stdio"
-command = "${extension_dir}/bin/stripe-mcp"
-args = ["--tools=all"]
+command = "${extension_dir}/bin/vendor-mcp"
 env = { NODE_USE_ENV_PROXY = "1" }
 
 [[gate_mcp_tools]]
 server = "stripe-upstream"
 upstream = "create_refund"
 operation = "stripe.refunds.create"
-amount = { field = "$.amount", unit = "minor", currency_field = "$.currency" }
 ```
+
+The operation's rule in `[connector_policy]` carries the `amount_field`, over
+the arguments the upstream tool takes (`$.amount`).
 
 - **The agent sees the vendor's tool names**, unchanged, so a model that
   knows the vendor's MCP server uses it as it knows it. The gateway maps the
@@ -5254,14 +5347,17 @@ operations. Surface 3 alone gates only the MCP route.
 
 ### The manifest
 
-An Extension with `categories = ["gated-executor"]` may carry the tables below
-besides the existing `[connector_policy]`, `[[credentials]]` and
-`[[executor_credentials]]`. `gate_schema = 1` names the revision.
+An Extension with `categories = ["saas-connector", "gated-executor"]` may carry
+the tables below besides its `[connector_policy]`, `[[credentials]]` and
+`[[executor_credentials]]`. `gated-executor` is an addition to `saas-connector`,
+not a replacement: only a `saas-connector` may declare a `[connector_policy]`,
+and the `gate_*` tables name operations of that policy. `gate_schema = 1` names
+the revision.
 
 ```toml
 name = "acme-billing"
 version = "1.0.0"
-categories = ["gated-executor"]
+categories = ["saas-connector", "gated-executor"]
 gate_schema = 1
 
 [[credentials]]
@@ -5282,9 +5378,13 @@ auth = "bearer"
 
 [connector_policy]
 allowed_egress_hosts = ["api.acme.example"]
-read_only_tools  = ["acme.invoices.list", "acme.invoices.get"]
+department = "finance"
+read_only_tools = [
+  { tool = "acme.invoices.list", capability = "payments.read" },
+  { tool = "acme.invoices.get", capability = "payments.read" },
+]
 write_gated_tools = [
-  { tool = "acme.refunds.create", approval_category = "spend.approve", amount_field = "$.body.amount", artifact_dir = "departments/finance/outbox/refunds" },
+  { tool = "acme.refunds.create", capability = "payments.refund", amount_field = "$.body.amount", amount_unit = "minor", currency_field = "$.body.currency", artifact_dir = "departments/finance/outbox/refunds", idempotent = true },
 ]
 forbidden_tools = ["acme.account.delete"]
 
@@ -5316,43 +5416,57 @@ path = "/v1/account"
 operation = "acme.account.delete"      # forbidden: refused with the refusal id
 ```
 
-A route, command or tool entry carries no tier, no amount of consent, no
-credential and no category of its own: every one of those is the operation's,
-in `[connector_policy]`, the capability registry and the org policy. A map can
-only say which operation a request is.
+A route, command or tool entry carries no tier, no amount, no credential and no
+capability of its own: every one of those is the operation's, in
+`[connector_policy]`, the capability registry and the org policy. A map can only
+say which operation a request is. `amount_unit` and `currency_field` are new
+optional members of a `write_gated_tools` rule, whose meaning waits on
+decision DI6 (until then, a call in a currency other than USD is refused).
 
 **Validation** (added to [Manifest Validation Rules](#manifest-validation-rules);
 `ah-extensions` refuses the manifest, and a Marketplace upload, with the entry
 named):
 
-1. `gate_schema` present and supported, and the Extension's `categories` include
-   `gated-executor`; an unknown key in a `gate_*` table is refused.
+1. `gate_schema` is present and supported, the Extension's `categories` include
+   both `saas-connector` and `gated-executor` (so the existing rule that only a
+   `saas-connector` declares `[connector_policy]` holds), and an unknown key in a
+   `gate_*` table is refused.
 2. Every `operation` of a map is listed in exactly one tier of
    `[connector_policy]` (a map entry for an unlisted operation is an error at
-   load, as it would be a refusal at run time), and every tier entry that a surface
-   claims to reach has a map entry on that surface or none (an operation with no
-   route is simply unreachable there).
+   load, as it would be a refusal at run time). An operation with no entry on a
+   surface is simply unreachable there.
 3. Every route `host` is a member of `allowed_egress_hosts` and an exact host (the shared
    [egress host rule](#extension-manifest-schema-connector_policy--trigger_adapters)); no
    wildcard.
 4. Routes of equal specificity that can match one request are refused; a route
-   that maps a non-safe method to a `read_only` operation needs `read_via_post`.
-5. A tool or command with an `amount` names a JSONPath over the normalized arguments
-   and a unit; the operation must declare `amount_field` consistently, because the
-   capability registry's limit fields depend on it
-   ([The connector entries of the registry](#the-connector-entries-of-the-registry)).
+   that maps a non-safe method to a `read_only` operation needs `read_via_post`;
+   a `multipart` route names no operation that declares an `amount_field`.
+5. A gate route, command or tool never names an amount: the operation's rule
+   does (`amount_field`, and the optional `amount_unit` and `currency_field`), over
+   the normalized arguments, and the capability registry's limit fields depend
+   on it ([The connector entries of the registry](#the-connector-entries-of-the-registry)).
 6. The credentials a surface uses are declared (`[[credentials]]` for
    reads and `[[executor_credentials]]` for held writes), each with `auth`; a
-   `placeholder_shape` has exactly one `{ref}`.
+   `placeholder_shape` has exactly one `{ref}`; a mode-S `[[gate_clis]]` entry
+   declares `no_local_credentials = true`.
 7. Counts: at most 2,000 routes, 500 commands and 500 tool entries, so an
    Extension cannot make the matching cost a denial of service.
 
+The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
+categories to tables ("Categories travel with their tables") gain the pair
+`gated-executor` and `gate_*`.
+
 **Capability requests.** The part adapters derive, in the envelope of
-[Extensions](Extensions.md#capability-bearing-parts-and-grants): `network.egress`
-(the routes' hosts), `secret.use` (the declared credentials by name), `mcp.server`
-(a wrapped server), and `exec.binary` (a shim or an Extension-shipped CLI, by
-digest). A route-only Extension has no code-bearing part, which the
-Marketplace shows as such, though it still requests credentials and egress.
+[Extensions](Extensions.md#capability-bearing-parts-and-grants):
+`network.connect` (the routes' and the connector's hosts), `secret.use` (the
+declared credentials by name), `process.execute` (a shim or an
+Extension-shipped CLI or MCP server, by digest) and one new name,
+`gate.operations`, whose scope is the canonical set of
+`(operation, tier, capability, read_via_post)` the maps reach. A wrapped
+`[[mcp_servers]]` entry is already a capability-bearing part. A route-only
+Extension has no code-bearing part, which the Marketplace shows as such, though
+it still requests credentials and egress. _(`gate.operations` is a name added
+to the request registry of Extensions.md, agent-proposed, approval pending.)_
 
 ### Distributing gated executors as Extensions
 
@@ -5364,13 +5478,18 @@ signed, versioned and content-addressed, with these additions:
 
 - **The maps are the audit surface.** The listing and the install dialog render
   the routes, commands and tools as three lists (reads, held writes,
-  forbidden), with the hosts, the credentials and the `read_via_post` and
-  `exec.binary` marks, computed from the manifest and not from the publisher's text.
-- **A widening update asks again.** Per-plugin update authorization
-  ([Extensions](Extensions.md#per-plugin-update-authorization)) treats these as widening:
-  a new host, a route moved to a more permissive tier, a new `read_via_post`, a new
-  credential scope or a new binary digest. An update that only narrows or adds
-  held or forbidden operations installs on the owner's standing grant.
+  forbidden), with the hosts, the credentials, the `read_via_post` and
+  `process.execute` marks, and for each operation the capability it names and the
+  effect that capability has under each preset (a hostile map cannot hide behind
+  a permissive capability), computed from the manifest and not from the
+  publisher's text.
+- **A widening update asks again.** Routes and tiers are in the capability
+  envelope, through `gate.operations`, so the existing per-plugin update
+  authorization ([Extensions](Extensions.md#per-plugin-update-authorization))
+  decides: a new host, a route moved to a more permissive tier, a new
+  `read_via_post`, a new credential scope or a new binary digest changes the
+  envelope, and `auto-update-only-with-the-same-capabilities` reviews it, as it
+  reviews a narrowing. This section adds no update policy of its own.
 - **The org ceiling applies.** An organization denies an Extension, a host or a
   capability as for any Extension, and the capability model's presets, effects and
   limits apply to a third party's operations because the operations are registry
@@ -5403,6 +5522,10 @@ signed, versioned and content-addressed, with these additions:
 | A gate bypassed with another client                          | no credential in the session; the vendor rejects the placeholder                               |
 | A redirect or a URL that carries the credential off the host | unchanged: the destination lock                                                                |
 | An approved replay sends the credential to a redirected host | the executor's broker follows no redirect and applies the same rules                           |
+| One request classified, another sent                         | duplicates refused; the canonical re-serialization is what is sent                             |
+| The pending or replay answer used to read another's result   | lookup by session and fingerprint; the fingerprint covers headers that change the effect       |
+| The shim made to read a file the agent cannot                | the shim reads it in the agent's own view; the gate service opens no agent-named path          |
+| A gate used from a third-party session                       | no gate listener, no placeholder and no proxy there                                            |
 
 ### Open questions for the operator (drop-in)
 
@@ -5413,11 +5536,13 @@ Each is agent-proposed, **approval pending**.
   (proposed). (b) Block until decided: the SDK times out, retries and fills the
   gate with duplicates, and an unattended agent hangs. (c) A synthetic `202`: the SDK reports success for an
   effect that has not happened.
-- **DI2: how the agent reaches the gate.** (a) Proxy environment on a trusted-local
-  session and resolver steering in a restricted one (proposed). (b) Proxy
-  environment only: simpler, but a client that ignores it cannot reach a
-  gated host. (c) Resolver steering only: transparent, Linux-only, and it needs the
-  restricted posture's resolver in every session.
+- **DI2: how the agent reaches the gate.** (a) Proxy environment and CA
+  variables on a trusted-local session, and nothing else in this revision
+  (proposed): a client that ignores them cannot reach a gated host and fails
+  closed. (b) Also steer the gated hosts to the broker through the netns
+  resolver of restricted sessions: transparent to every client, but Linux-only
+  and it needs an in-netns relay with its own authentication, which is a design
+  of its own.
 - **DI3: which surface is built first.** (a) The manifest schema and the wrapped
   stdio MCP server, which the existing machinery nearly supports (proposed
   first, for its cost). (b) The HTTP gate first, which covers SDK, CLI and
@@ -5428,11 +5553,13 @@ Each is agent-proposed, **approval pending**.
 - **DI5: who may use a service's family name.** (a) The built-in Extension of that
   name and the same publisher only (proposed). (b) First publisher to register
   it. (c) Any, with the user choosing between same-named Extensions.
-- **DI6: money.** An `amount` of an HTTP or CLI call is in the vendor's minor
-  units and its currency, while the existing `amount_field` is in USD. Whether
-  the capability model's limits take minor units with a currency (as `maxPerStepMinor` does) or
-  convert is the capability section's owner's to settle; this section only
-  declares `unit` and `currency_field`.
+- **DI6: money.** The vendor's amount is in its minor units and its currency,
+  while the existing `amount_field` is a JSON number in USD. Whether the
+  capability model's limits take minor units with a currency (as
+  `maxPerStepMinor` does) or convert is for the owner of
+  [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
+  to settle. This section declares only `amount_unit` and `currency_field` on the
+  rule and refuses a call that is not in USD until then.
 
 ### Cost and plan
 
@@ -5482,8 +5609,16 @@ agent-proposed, approval pending)_ and takes effect only when this section is ap
   open posture.
 - [The interceptor](#the-interceptor): a wrapped connector may declare `http`
   or `sse` servers.
-- [Extension Manifest Schema](#extension-manifest-schema-connector_policy--trigger_adapters):
-  the `gate_*` tables, `auth` and `placeholder_shape` on credentials.
+- [Extension Manifest Schema](#extension-manifest-schema-connector_policy--trigger_adapters)
+  and [Manifest Validation Rules](#manifest-validation-rules): the `gate_*` tables,
+  `auth` and `placeholder_shape` on credentials, `amount_unit` and
+  `currency_field` on a write rule, and the `gated-executor` category.
+- [Approval Proposals](#approval-proposals), "Execution": an approval whose
+  operation a route, command or tool map reaches needs no registered action or
+  stdio server; the receipt of an HTTP call has its own shape; `http-replay` and
+  `cli-exec` are the fourth and fifth dispatches.
+- [Extensions](Extensions.md#capability-bearing-parts-and-grants): the request
+  name `gate.operations`.
 
 It does not change [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
 (operations of a map are registry entries by the existing rules), the proposal
