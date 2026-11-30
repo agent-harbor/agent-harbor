@@ -463,7 +463,8 @@ The prompt must contain:
   - **When the brief gives some evidence**, a tentative answer, clearly marked as one: "I
     think it failed on the clippy step, but let me check." It hands the question on all the
     same, and if the finding differs it corrects itself: "I checked: it was the test step,
-    not clippy."
+    not clippy." From then on the finding stands in place of the brief's fact it contradicts:
+    the live responder does not state the brief's version again in that call.
   - **When the brief gives no evidence**, only an acknowledgement in the caller's own voice: "Let me
     check." or "Let me think about this." The call is one mind to the user: the live responder never
     mentions a thinking assistant, another agent or handing a question on, and it tells a finding as
@@ -497,6 +498,8 @@ The prompt must contain:
   - one the brief does not cover: an acknowledgement only, with no stated fact.
 
   The tests check what the responder states, not whether it mentions the brief.
+  _(A finding standing in place of the brief's fact it contradicts: Proposed.)_
+
   _(The rules on Expected-question answers and on prompt examples: approved 2026-11-24 by
   Zahary Karadjov, from VUC-C9. Expected questions carried in the prompt: approved
   2026-11-24 by Zahary Karadjov, from VUC-C9's re-run.)_
