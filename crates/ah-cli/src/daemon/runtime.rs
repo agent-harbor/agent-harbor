@@ -1202,8 +1202,9 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
 /// it, and install it for every later open of the file in this process
 /// (`ah_local_db::daemon_db_key`). Nothing happens unless
-/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
-/// release build until the openers outside the daemon are migrated.
+/// [`ah_local_db::daemon_db_key::keying_enabled`]: on in a release build on
+/// Linux (plan step 6), off in a release build elsewhere, and in a debug
+/// build only under the test hook.
 ///
 /// A still-plaintext file is converted only when no other process has it
 /// open (decision 3b); otherwise the daemon runs on it as before, logs why,

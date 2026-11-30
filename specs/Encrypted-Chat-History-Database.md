@@ -2945,7 +2945,7 @@ daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by
 [Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md).
 
-Built on Linux (2026-11-17); keyed at daemon start since 2026-11-19, switched off in production (below):
+Built on Linux (2026-11-17); keyed at daemon start since 2026-11-19; switched on in Linux release builds since 2026-11-30, off in macOS and Windows release builds until their suites pass (below):
 
 - `Database::open_sqlite_path_keyed` opens a database under a SQLCipher key.
   Every connection of every pool the open builds (the read-only currency
@@ -2987,19 +2987,24 @@ harness's `AH_TEST_INJECTED_KEYS_DIR` gives it
 `agent-harbor.daemon-db.daemon-key-v1.key` in the injected directory, and
 a test run without injected keys never reaches the OS store.
 
-**Keying at daemon start (SDS3 step 4, 2026-11-19; built, switched off in
-production).**
+**Keying at daemon start (SDS3 step 4, 2026-11-19; on in Linux release
+builds since 2026-11-30).**
 
 - **The switch.** `ah_local_db::daemon_db_key::keying_enabled` returns
-  false in every release build. A debug build reads the test hook
-  `AH_TEST_DAEMON_DB_KEYING=1`, which follows `TestKeyCustody`: it is read
-  only under `debug_assertions`, and a shipped install cannot set it. There
-  is no configuration key, so no configuration scope can reach an
-  encryption toggle. Turning keying on in production is a code change in
-  that function. It waits until every open item under "Openers outside the
-  daemon" below is decided and its openers are migrated (manager decision,
-  2026-11-19). The items are decided (operator, 2026-11-24); the steps to
-  the switch are in [Plan: switching keying on in release builds](#plan-switching-keying-on-in-release-builds).
+  true in a release build on Linux and false in a release build on macOS or
+  Windows (`RELEASE_BUILD_KEYS_DAEMON_DATABASE`, a compile-time constant;
+  plan step 6, 2026-11-30). A release build follows the platform alone; the
+  test hook neither turns it on nor off. A debug build ignores the platform
+  and reads only the test hook `AH_TEST_DAEMON_DB_KEYING=1`, which follows
+  `TestKeyCustody`: it is read only under `debug_assertions`, and a shipped
+  install cannot set it. So every test runs unkeyed unless it asks, and one
+  that asks injects its keys and never reaches the OS keystore (decision
+  3a). There is no configuration key, so no configuration scope can reach
+  an encryption toggle; switching a platform on is a code change to that
+  constant. The switch waited until every open item under "Openers outside
+  the daemon" below was decided and its openers migrated (manager decision,
+  2026-11-19); the items were decided by the operator on 2026-11-24, and
+  the steps are in [Plan: switching keying on in release builds](#plan-switching-keying-on-in-release-builds).
 - **At start.** Before anything else in the daemon opens the file
   (`daemon::runtime::key_daemon_database`, right after the foreign-database
   helpers are installed), the daemon loads the key
@@ -3555,6 +3560,13 @@ true in release builds only after these steps, each with its tests:
 6. The switch: `keying_enabled` returns true in release builds on Linux.
    macOS and Windows follow when SDS3's suites pass there (Outstanding
    Tasks), each a separate change. The test hook stays for debug builds.
+   Built on Linux, 2026-11-30: `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is
+   `cfg!(target_os = "linux")`, tested by `ah-local-db`
+   `sds3_daemon_db_keying`
+   (`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
+   On the first start of a release daemon after the update, a plaintext
+   `daemon.sqlite` that no other process holds open is converted, and one
+   held open is converted at a later start (decision 3b).
 
 ### ☐ Key storage: remaining work (SDS3)
 
