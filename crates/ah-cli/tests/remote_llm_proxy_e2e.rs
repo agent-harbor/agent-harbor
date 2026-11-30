@@ -1387,6 +1387,8 @@ async fn launch(
                     env!("CARGO_BIN_EXE_ah"),
                     "agent",
                     "start",
+                    // Unsandboxed, as before SBP-M3 made `local` the default.
+                    "--no-sandbox",
                     "--agent",
                     "claude",
                 ])
@@ -1420,6 +1422,7 @@ async fn launch(
                 .args([
                     "agent",
                     "start",
+                    "--no-sandbox",
                     "--agent",
                     "claude",
                     "--no-record",
@@ -4983,6 +4986,7 @@ async fn launch_acp(device: &Device, bridge: &str, log: &mut TestLog) -> Launch 
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--acp-agent-cmd",

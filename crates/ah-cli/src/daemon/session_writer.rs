@@ -421,6 +421,10 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             .await;
             SessionWriteReply::Done
         }
+        SessionOp::RecordSandboxSpec { spec, digest } => {
+            runs.record_sandbox_spec_text(&spec, &digest).await;
+            SessionWriteReply::Done
+        }
         SessionOp::RefuseAHeldName { requested } => {
             result_reply(runs.refuse_a_held_name_for_launch(&requested).await)
         }

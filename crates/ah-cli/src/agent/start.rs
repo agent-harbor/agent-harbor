@@ -3880,13 +3880,37 @@ pub struct AgentStartArgs {
     #[arg(long = "starting-point", value_name = "MODE|ID")]
     pub starting_point: Option<StartingPointMode>,
 
-    /// Enable sandbox mode
-    #[arg(long)]
-    pub sandbox: bool,
+    /// The sandbox selection flags every launching command shares
+    /// (`crate::sandbox_selection`, `specs/CLI/sandbox.md` § Sandbox Profile
+    /// Selection). With no selection the launch runs under the built-in
+    /// `local` profile; `--no-sandbox` runs it unsandboxed.
+    #[command(flatten)]
+    pub sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs,
 
-    /// Sandbox type (when sandbox is enabled)
-    #[arg(long, default_value = "local")]
-    pub sandbox_type: String,
+    /// The sandbox override flags every launching command shares (`--mode`,
+    /// `--allow-network`, `--mount-rw`, `--pids-max`, …). `--mode` keeps the
+    /// `--sandbox-mode` spelling the REST server's launch surface uses.
+    #[command(flatten)]
+    pub sandbox_overrides: crate::sandbox_selection::SandboxOverrideArgs,
+
+    /// The spec this launch runs under, once [`Self::resolve_sandbox`] reduced
+    /// the flags above (or read the parent's `--resolved-sandbox-spec`). Every
+    /// sandbox decision of the launch reads it, never the flags.
+    #[arg(skip)]
+    pub resolved_sandbox: Option<crate::sandbox_selection::ResolvedSandbox>,
+
+    /// The `[sandbox]` settings the resolved spec lowers to
+    /// (`crate::sandbox_selection::lower_to_sandbox_config`): what the local
+    /// sandbox, the VM and devcontainer launches and the egress planner read.
+    /// Default (all unset) until [`Self::resolve_sandbox`] runs.
+    #[arg(skip)]
+    pub sandbox_settings: ah_config_types::sandbox::SandboxConfig,
+
+    /// The configuration layers the sandbox resolves against, when the caller
+    /// already loaded them (a direct launcher); otherwise `run` loads them for
+    /// `--cwd`.
+    #[arg(skip)]
+    pub sandbox_config: Option<std::sync::Arc<ah_config_types::sandbox_profiles::EffectiveConfig>>,
 
     /// Where this session's safety measurements live
     /// (`specs/Agent-Safety-Prompts.md`).
@@ -3905,24 +3929,6 @@ pub struct AgentStartArgs {
         env = "AH_SESSION_STATE_DIR"
     )]
     pub session_state_dir: Option<PathBuf>,
-
-    /// The posture a `--sandbox --sandbox-type local` launch builds.
-    ///
-    /// `dynamic` (the default, and the behaviour before this flag existed)
-    /// keeps the host's tree writable and gates reads interactively, which is
-    /// what an interactive agent keeping state under `$HOME` needs.
-    ///
-    /// `static` seals the whole mount tree read-only and re-opens only the
-    /// workspace, the private `/tmp` and the directories the launch binds
-    /// read-write. It is the posture the safety-prompt gate's third condition
-    /// is *satisfiable* in: the dynamic posture does not remount the host's
-    /// root read-only, so `ah_recorder::filesystem_sandbox`'s probe correctly
-    /// reports a writable host view there and every destructive-command prompt
-    /// parks (`specs/Agent-Safety-Prompts.md`, milestone S4). Choosing it
-    /// means the agent's `$HOME` is read-only unless the launch also isolates
-    /// it (`--home-isolation`), which binds the managed home read-write.
-    #[arg(long = "sandbox-mode", value_enum, default_value = "dynamic")]
-    pub sandbox_mode: crate::sandbox::SandboxModeArg,
 
     /// VM orchestrator backend to use when --sandbox-type vm is specified.
     ///
@@ -3973,22 +3979,6 @@ pub struct AgentStartArgs {
     /// cleaned up after execution completes.
     #[arg(long)]
     pub vm_name: Option<String>,
-
-    /// Allow network access in sandbox
-    #[arg(long, value_parser = parse_bool)]
-    pub allow_network: Option<bool>,
-
-    /// Allow container access in sandbox
-    #[arg(long, value_parser = parse_bool)]
-    pub allow_containers: Option<bool>,
-
-    /// Allow VM workloads in sandbox
-    #[arg(long = "allow-vms", value_parser = parse_bool)]
-    pub allow_vms: Option<bool>,
-
-    /// Allow KVM access in sandbox
-    #[arg(long, value_parser = parse_bool)]
-    pub allow_kvm: Option<bool>,
 
     /// Enable seccomp filtering
     #[arg(long, value_parser = parse_bool)]
@@ -4052,14 +4042,6 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub minimax_code_model: Option<String>,
 
-    /// Additional writable paths to bind mount
-    #[arg(long)]
-    pub mount_rw: Vec<PathBuf>,
-
-    /// Paths to promote to copy-on-write overlays
-    #[arg(long)]
-    pub overlay: Vec<PathBuf>,
-
     /// Mount the workspace read-only inside the sandbox (bound read-only onto
     /// itself after the writable areas are opened), so the agent changes
     /// nothing in it; `--mount-rw` paths outside it stay writable. Needs
@@ -4067,15 +4049,6 @@ pub struct AgentStartArgs {
     /// `sandbox.read-only-workspace` here.
     #[arg(long = "read-only-workspace")]
     pub read_only_workspace: bool,
-
-    /// Hide a path inside the sandbox (repeatable): a directory is covered by
-    /// an empty one, a file by an empty file. A `--mount-rw`, `--mount-ro` or
-    /// workspace path below it stays reachable with its own class. Needs the
-    /// Linux sandbox in the static posture (`--sandbox --sandbox-mode
-    /// static`), the only posture that hides; refused otherwise rather than
-    /// ignored. The REST server passes a task's `sandbox.blacklist-paths` here.
-    #[arg(long = "blacklist", value_name = "PATH")]
-    pub blacklist: Vec<PathBuf>,
 
     /// Bind a path read-only onto itself inside the sandbox (repeatable),
     /// sealed after the writable areas are opened; below a `--blacklist` path
@@ -5060,11 +5033,6 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn default_allow_kvm() -> bool {
-    Path::new("/dev/kvm").exists()
-}
-
 /// The headline a failed Linux sandbox launch is reported under.
 ///
 /// It is built from the [`SandboxEgressPlan`] the sandbox was actually
@@ -5157,36 +5125,26 @@ pub(crate) enum ExecutionTarget {
 }
 
 impl ExecutionTarget {
-    /// Resolve the execution target from the two flags that select it.
-    ///
-    /// `sandbox_type` is the already-normalized launcher spelling (`local`,
-    /// `devcontainer`, `vm`); `ah review` normalizes its `remote-*` aliases
-    /// through `review_launcher_sandbox_type` before calling in. Unrecognized
-    /// values resolve to [`Self::LocalSandbox`] because that is where the
-    /// dispatch in `run()` sends them (and where `validate_args` rejects them).
-    pub(crate) fn resolve(sandbox_enabled: bool, sandbox_type: &str) -> Self {
-        if !sandbox_enabled {
-            return Self::Host;
-        }
-        match sandbox_type {
-            "vm" => Self::Vm,
-            "devcontainer" => Self::Devcontainer,
-            _ => Self::LocalSandbox,
+    /// The execution target of a resolved sandbox kind.
+    pub(crate) fn resolve(kind: ah_domain_types::sandbox::SandboxKind) -> Self {
+        match kind {
+            ah_domain_types::sandbox::SandboxKind::Disabled => Self::Host,
+            ah_domain_types::sandbox::SandboxKind::Local => Self::LocalSandbox,
+            ah_domain_types::sandbox::SandboxKind::Devcontainer => Self::Devcontainer,
+            ah_domain_types::sandbox::SandboxKind::Vm => Self::Vm,
         }
     }
 
-    /// Human-readable description of the resolved target, including the flag
-    /// state that produced it, for the refusal message.
-    fn describe(self, sandbox_type: &str) -> String {
+    /// Human-readable description of the resolved target, naming the
+    /// selection that produced it (`flag` is the command's selection flag,
+    /// `--sandbox-profile`, or `ah review`'s `--sandbox-type`), for the refusal
+    /// message.
+    fn describe(self, flag: &str, profile: &str) -> String {
         match self {
             Self::Host => "the host itself (no sandbox is enabled)".to_string(),
-            Self::LocalSandbox => {
-                format!("the host-local sandbox (--sandbox-type {sandbox_type})")
-            }
-            Self::Devcontainer => {
-                "a devcontainer executor (--sandbox-type devcontainer)".to_string()
-            }
-            Self::Vm => "a VM executor (--sandbox-type vm)".to_string(),
+            Self::LocalSandbox => format!("the host-local sandbox ({flag} {profile})"),
+            Self::Devcontainer => format!("a devcontainer executor ({flag} {profile})"),
+            Self::Vm => format!("a VM executor ({flag} {profile})"),
         }
     }
 
@@ -5256,14 +5214,16 @@ pub(crate) struct ExecutionTargetSelectors<'a> {
 /// request is refused rather than coerced, because silently upgrading an
 /// invocation to a VM would be just as surprising as silently downgrading it.
 pub(crate) fn ensure_execution_target_honors_selectors(
-    sandbox_enabled: bool,
-    sandbox_type: &str,
+    kind: ah_domain_types::sandbox::SandboxKind,
+    flag: &str,
+    profile: &str,
     selectors: ExecutionTargetSelectors<'_>,
 ) -> anyhow::Result<()> {
-    let target = ExecutionTarget::resolve(sandbox_enabled, sandbox_type);
+    let target = ExecutionTarget::resolve(kind);
+    let sandbox_enabled = kind != ah_domain_types::sandbox::SandboxKind::Disabled;
 
     // Selectors only the VM executor reads. Evidence: `--vm-orchestrator` and
-    // `--vm-guest-os` are read by `validate_args` (under `sandbox_type == "vm"`),
+    // `--vm-guest-os` are read by `validate_args` (under the `vm` kind),
     // `resolve_vm_starting_point_image`, and `create_vm_orchestrator`;
     // `--vm-name` by `resolve_vm_starting_point_image` and `run_in_vm`. None of
     // them is read on the devcontainer or host-local paths.
@@ -5326,18 +5286,14 @@ pub(crate) fn ensure_execution_target_honors_selectors(
     // When any VM-only selector is present only `vm` will do; otherwise either
     // image-backed executor satisfies the request.
     let needed = if vm_only.is_empty() {
-        "--sandbox-type vm (or --sandbox-type devcontainer)"
+        format!("{flag} vm (or {flag} devcontainer)")
     } else {
-        "--sandbox-type vm"
+        format!("{flag} vm")
     };
     let remedy = if sandbox_enabled {
         format!("Pass {needed} to run there")
     } else {
-        format!(
-            "Enable the sandbox and pass {needed} to run there \
-             (`ah agent start` spells this `--sandbox {needed}`; the direct launchers \
-             such as `ah codex` and `ah review` sandbox by default, so drop `--no-sandbox`)"
-        )
+        format!("Enable the sandbox and pass {needed} to run there (drop --no-sandbox)")
     };
 
     let offending_flags: Vec<&str> = vm_only
@@ -5352,7 +5308,7 @@ pub(crate) fn ensure_execution_target_honors_selectors(
          would run {} while the requested executor was ignored. \
          {}, or drop {} to run on the resolved target on purpose.",
         requirements.join("; "),
-        target.describe(sandbox_type),
+        target.describe(flag, profile),
         target.execution_locus(),
         remedy,
         offending_flags.join(", ")
@@ -5464,6 +5420,182 @@ pub(crate) fn sandbox_read_only_paths(
 }
 
 impl AgentStartArgs {
+    /// The backend kind this launch runs under: the resolved spec's, or
+    /// `disabled` before [`Self::resolve_sandbox`] ran.
+    pub(crate) fn sandbox_kind(&self) -> ah_domain_types::sandbox::SandboxKind {
+        self.resolved_sandbox
+            .as_ref()
+            .map_or(ah_domain_types::sandbox::SandboxKind::Disabled, |r| {
+                r.kind()
+            })
+    }
+
+    /// The profile the resolved spec came from (`disabled` before
+    /// [`Self::resolve_sandbox`] ran).
+    pub(crate) fn sandbox_profile_name(&self) -> String {
+        self.resolved_sandbox.as_ref().map_or_else(
+            || crate::sandbox_selection::DISABLED_PROFILE.to_string(),
+            |r| r.spec.origin.profile.as_str().to_string(),
+        )
+    }
+
+    /// Whether the launch runs in a sandbox of any kind.
+    pub(crate) fn sandboxed(&self) -> bool {
+        self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Disabled
+    }
+
+    /// Whether the launch runs in this host's native (`local`) sandbox.
+    pub(crate) fn sandboxed_locally(&self) -> bool {
+        self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Local
+    }
+
+    /// Whether the launch runs in a guest: a `vm` or `devcontainer` backend.
+    pub(crate) fn sandboxed_in_guest(&self) -> bool {
+        matches!(
+            self.sandbox_kind(),
+            ah_domain_types::sandbox::SandboxKind::Vm
+                | ah_domain_types::sandbox::SandboxKind::Devcontainer
+        )
+    }
+
+    /// The access mode the resolved spec gives the sandbox.
+    pub(crate) fn sandbox_mode(&self) -> crate::sandbox::SandboxModeArg {
+        match self.sandbox_settings.effective_mode() {
+            ah_config_types::sandbox::SandboxMode::Dynamic => {
+                crate::sandbox::SandboxModeArg::Dynamic
+            }
+            ah_config_types::sandbox::SandboxMode::Static => crate::sandbox::SandboxModeArg::Static,
+        }
+    }
+
+    /// The spec's writable paths (`--mount-rw`, `sandbox.rw-paths`), plus any
+    /// the launch added for itself.
+    pub(crate) fn sandbox_rw_paths(&self) -> Vec<PathBuf> {
+        self.sandbox_settings.rw_paths.iter().map(PathBuf::from).collect()
+    }
+
+    /// The spec's copy-on-write overlay paths.
+    pub(crate) fn sandbox_overlay_paths(&self) -> Vec<PathBuf> {
+        self.sandbox_settings.overlay_paths.iter().map(PathBuf::from).collect()
+    }
+
+    /// The spec's hidden paths a user or profile asked for (Agent Harbor's own
+    /// state, which every spec also hides, is hidden by the sandbox itself in
+    /// every posture).
+    pub(crate) fn sandbox_blacklist(&self) -> Vec<PathBuf> {
+        self.sandbox_settings.blacklist_paths.iter().map(PathBuf::from).collect()
+    }
+
+    /// Whether the invocation asked explicitly for sandbox isolation: a named
+    /// selection other than `disabled`, a bare `--sandbox`, or any override
+    /// flag. A launch with a server target cannot forward it (yet).
+    pub(crate) fn sandbox_explicitly_requested(&self) -> bool {
+        self.sandbox_selection.requests_a_sandbox()
+            || self.sandbox_selection.resolved_sandbox_spec.is_some()
+            || !self.sandbox_overrides.is_empty()
+    }
+
+    /// Reduce the sandbox flags to this launch's spec, once, before any side
+    /// effect (`specs/Sandboxing/Sandbox-Spec.md` § Reduction at the edge),
+    /// or take the spec the parent handed over with `--resolved-sandbox-spec`
+    /// without re-resolving it (§ Crossing process boundaries). Lowers the spec
+    /// for the launch paths below and refuses a field none of them enforces.
+    ///
+    /// `extra` is a launcher's implied selection (a native sandbox-bypass flag
+    /// implies `--no-sandbox`).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::sandbox_selection::SandboxSelectionRefused`] (exit code 2), or
+    /// a configuration that cannot be loaded.
+    pub fn resolve_sandbox(
+        &mut self,
+        extra: &[crate::sandbox_selection::ExtraSelection],
+    ) -> anyhow::Result<&crate::sandbox_selection::ResolvedSandbox> {
+        if self.resolved_sandbox.is_none() {
+            let resolved = self.resolve_sandbox_spec(extra)?;
+            self.adopt_sandbox(resolved)?;
+        }
+        self.lower_sandbox()?;
+        Ok(self.resolved_sandbox.as_ref().expect("resolved above"))
+    }
+
+    /// The spec the sandbox flags reduce to (or the parent handed over),
+    /// without taking it: what `--print-sandbox-spec` prints.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve_sandbox`], without the lowering refusals.
+    pub fn resolve_sandbox_spec(
+        &self,
+        extra: &[crate::sandbox_selection::ExtraSelection],
+    ) -> anyhow::Result<crate::sandbox_selection::ResolvedSandbox> {
+        let config = match &self.sandbox_config {
+            Some(config) => config.clone(),
+            None => std::sync::Arc::new(crate::sandbox_selection::load_effective_config(
+                self.cwd.as_deref(),
+            )?),
+        };
+        Ok(crate::sandbox_selection::resolve_invocation(
+            crate::sandbox_selection::SandboxInvocation {
+                selection: &self.sandbox_selection,
+                overrides: &self.sandbox_overrides,
+                extra,
+                extra_overrides: &[],
+            },
+            &config,
+            &crate::sandbox_selection::process_env,
+        )?)
+    }
+
+    /// Lower the adopted spec onto the `[sandbox]` settings the launch paths
+    /// read ([`Self::sandbox_settings`]); a field none of them enforces is
+    /// refused here, naming it.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::sandbox_selection::SandboxSelectionRefused`] (exit code 2).
+    pub fn lower_sandbox(&mut self) -> anyhow::Result<()> {
+        if let Some(resolved) = self.resolved_sandbox.as_ref().filter(|r| r.sandboxed()) {
+            self.sandbox_settings = crate::sandbox_selection::lower_to_sandbox_config(
+                &resolved.spec,
+                &crate::sandbox_selection::sensitive_data_paths(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Take `resolved` as this launch's spec (a direct launcher resolved it,
+    /// or [`Self::resolve_sandbox`] did); [`Self::lower_sandbox`] lowers it.
+    ///
+    /// # Errors
+    ///
+    /// None today; kept fallible for the backend admission of SBP-M4.
+    pub fn adopt_sandbox(
+        &mut self,
+        resolved: crate::sandbox_selection::ResolvedSandbox,
+    ) -> anyhow::Result<()> {
+        // `--vm-orchestrator` / `--vm-guest-os` stay launcher flags: they
+        // name adapters (`gosti`, `aws-ec2`, `kube-pod`, …) the spec's
+        // `VmOrchestrator` does not have. A flag left at `auto` takes the
+        // `vm` profile's own `vm-orchestrator` / `vm-guest-os`.
+        if let ah_domain_types::sandbox::SandboxBackend::Vm {
+            orchestrator,
+            guest_os,
+            ..
+        } = &resolved.spec.backend
+        {
+            if self.vm_orchestrator == "auto" {
+                self.vm_orchestrator = orchestrator.as_str().to_string();
+            }
+            if self.vm_guest_os == "auto" {
+                self.vm_guest_os = guest_os.as_str().to_string();
+            }
+        }
+        self.resolved_sandbox = Some(resolved);
+        Ok(())
+    }
+
     /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
     /// sandbox"): start the browser session of a sandboxed launch granted a
     /// browser profile, unless the launch already has a session token (the
@@ -5481,7 +5613,7 @@ impl AgentStartArgs {
     /// it is sandboxed and has no session token of its own; `None` otherwise.
     fn direct_browser_profiles(&self) -> Option<Vec<String>> {
         use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
-        if !self.sandbox
+        if !self.sandboxed()
             || ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
                 .is_ok_and(|token| !token.trim().is_empty())
         {
@@ -6165,8 +6297,8 @@ impl AgentStartArgs {
                 // (Credential-Switching-Shim.md Q2), nor on a Windows host
                 // without a sandbox (decision Q97).
                 super::remote_llm_proxy::RelayPlacement::for_launch(
-                    self.sandbox,
-                    cfg!(target_os = "linux") && self.sandbox_type == "local",
+                    self.sandboxed(),
+                    cfg!(target_os = "linux") && self.sandboxed_locally(),
                     cfg!(windows),
                 ),
             ))
@@ -6338,9 +6470,7 @@ impl AgentStartArgs {
             // The Linux sandbox arm runs this command (the wrapper) inside the
             // namespace sandbox, as it does the remote relay above, and the
             // macOS one inside the Seatbelt profile.
-            crate::agent_launchers::WrapperSandbox::for_local_launch(
-                self.sandbox && self.sandbox_type == "local",
-            ),
+            crate::agent_launchers::WrapperSandbox::for_local_launch(self.sandboxed_locally()),
         );
         let Some(crate::agent_launchers::TransparentCaptureWrapper {
             program: proxy_program,
@@ -7055,7 +7185,7 @@ impl AgentStartArgs {
     }
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
-        self.sandbox && matches!(self.sandbox_type.as_str(), "vm" | "devcontainer")
+        self.sandboxed_in_guest()
     }
 
     /// Take over the stop-signal handling this launch installed before it
@@ -7114,7 +7244,7 @@ impl AgentStartArgs {
     /// `run()` branches on exactly this value, so a test that pins this pins
     /// the real dispatch decision without booting anything.
     pub(crate) fn execution_target(&self) -> ExecutionTarget {
-        ExecutionTarget::resolve(self.sandbox, &self.sandbox_type)
+        ExecutionTarget::resolve(self.sandbox_kind())
     }
 
     /// How the devcontainer or VM guest this launch runs the agent in
@@ -7158,7 +7288,7 @@ impl AgentStartArgs {
     }
 
     fn vm_recipe_guest_workdir(&self, start_dir: &Path) -> Option<String> {
-        if !(self.sandbox && self.sandbox_type == "vm") {
+        if self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Vm {
             return None;
         }
         let recipe_path = match discover_linux_vm_recipe(start_dir) {
@@ -7201,10 +7331,13 @@ impl AgentStartArgs {
     }
 
     fn vm_session_runtime_env(&self, start_dir: &Path) -> BTreeMap<String, String> {
-        let recipe_path = match self.sandbox_type.as_str() {
-            "vm" if self.sandbox => discover_linux_vm_recipe(start_dir),
-            "devcontainer" if self.sandbox => discover_devcontainer_recipe(start_dir),
-            _ => return BTreeMap::new(),
+        let recipe_path = match self.sandbox_kind() {
+            ah_domain_types::sandbox::SandboxKind::Vm => discover_linux_vm_recipe(start_dir),
+            ah_domain_types::sandbox::SandboxKind::Devcontainer => {
+                discover_devcontainer_recipe(start_dir)
+            }
+            ah_domain_types::sandbox::SandboxKind::Disabled
+            | ah_domain_types::sandbox::SandboxKind::Local => return BTreeMap::new(),
         };
         let Ok(recipe_path) = recipe_path else {
             return BTreeMap::new();
@@ -7233,7 +7366,7 @@ impl AgentStartArgs {
     }
 
     fn devcontainer_image_workdir(&self, image_ref: &str) -> Option<String> {
-        if !(self.sandbox && self.sandbox_type == "devcontainer") {
+        if self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Devcontainer {
             return None;
         }
         let runtime = if which::which("docker").is_ok() {
@@ -8758,22 +8891,16 @@ impl AgentStartArgs {
         // creating any task until these settings can be faithfully forwarded.
         // `--read-only-workspace` and a non-default `--sandbox-mode` are
         // listed too: a per-agent launcher with a server target drops its
-        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandbox`
+        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandboxed()`
         // alone no longer catches them there.
-        if self.sandbox
+        // What the invocation asked for, not what it resolved to: a launch
+        // with no selection resolves to the `local` profile, which is this
+        // machine's default and not a request about the server's.
+        if self.sandbox_explicitly_requested()
             || self.read_only_workspace
-            || !self.blacklist.is_empty()
             || !self.mount_ro.is_empty()
-            || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
-            || !matches!(self.sandbox_type.as_str(), "" | "local")
-            || self.allow_network.is_some()
-            || self.allow_containers.is_some()
-            || self.allow_vms.is_some()
-            || self.allow_kvm.is_some()
             || self.seccomp.is_some()
             || self.seccomp_debug.is_some()
-            || !self.mount_rw.is_empty()
-            || !self.overlay.is_empty()
             || self.allowed_sudo_commands.is_some()
             || self.allow_dynamic_sudo
             || self.sudo_run_as.is_some()
@@ -9294,25 +9421,28 @@ impl AgentStartArgs {
                 SecurityValue::text("disabled"),
             );
         }
-        if let Some(allow_network) = self.allow_network {
+        // The invocation's own flags; the configuration's values are already
+        // in `requests` above.
+        let flags_given = &self.sandbox_overrides;
+        if let Some(allow_network) = flags_given.allow_network {
             push_flag(
                 SecurityCriticalKey::SandboxAllowNetwork,
                 SecurityValue::Bool(allow_network),
             );
         }
-        if let Some(allow_containers) = self.allow_containers {
+        if let Some(allow_containers) = flags_given.allow_containers {
             push_flag(
                 SecurityCriticalKey::SandboxContainers,
                 SecurityValue::Bool(allow_containers),
             );
         }
-        if let Some(allow_vms) = self.allow_vms {
+        if let Some(allow_vms) = flags_given.allow_vms {
             push_flag(
                 SecurityCriticalKey::SandboxVm,
                 SecurityValue::Bool(allow_vms),
             );
         }
-        if let Some(allow_kvm) = self.allow_kvm {
+        if let Some(allow_kvm) = flags_given.allow_kvm {
             push_flag(
                 SecurityCriticalKey::SandboxAllowKvm,
                 SecurityValue::Bool(allow_kvm),
@@ -9371,6 +9501,21 @@ impl AgentStartArgs {
             )
             .context("writing the launch's secret needs to stdout")?;
             return Ok(());
+        }
+        // The sandbox spec, reduced once before any side effect (or taken
+        // from the parent's `--resolved-sandbox-spec`): every sandbox decision
+        // below reads it, never the flags (`specs/Sandboxing/Sandbox-Spec.md`
+        // § Reduction at the edge). A direct launcher resolved it already,
+        // with its implied selections.
+        // It is lowered (and a field no launch path enforces refused) after
+        // the policy floor and the argument validation, which report first.
+        if self.resolved_sandbox.is_none() {
+            let resolved = self.resolve_sandbox_spec(&[])?;
+            self.adopt_sandbox(resolved)?;
+        }
+        if self.sandbox_selection.print_sandbox_spec {
+            let spec = &self.resolved_sandbox.as_ref().expect("resolved above").spec;
+            return crate::sandbox_selection::print_spec(spec);
         }
         // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
         // bare: reduced to the bare name every reader below takes, or refused
@@ -9473,6 +9618,17 @@ impl AgentStartArgs {
         // marker here and carries this root through to sandbox construction.
         self.validate_args()?;
 
+        self.lower_sandbox()?;
+
+        // The session record stores the spec this session runs under and its
+        // digest (`Sandbox-Spec.md` § Crossing process boundaries), so audit
+        // and `ah session show` report what it actually ran under.
+        if let (Some(session_id), Some(resolved)) = (&self.session_id, &self.resolved_sandbox) {
+            if let Some(runs) = crate::run_sessions::RunSessions::open(session_id).await {
+                runs.record_sandbox_spec(&resolved.spec).await;
+            }
+        }
+
         // `--branch <id>`: run **in** a branch `ah branch create` already made,
         // rather than provisioning a workspace of this launch's own. Resolved
         // here — after validation, before the cgroup scope, credentials or
@@ -9511,7 +9667,7 @@ impl AgentStartArgs {
         };
 
         #[cfg(target_os = "linux")]
-        let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
+        let delegated_cgroup_root = if self.sandboxed_locally() {
             Some(self.acquire_delegated_cgroup_root().await?)
         } else {
             None
@@ -9628,11 +9784,7 @@ impl AgentStartArgs {
                 &granted,
                 &self.data_sources_write,
             )?;
-            grant::require_path_hiding_sandbox(
-                &self.directory_exposure,
-                self.sandbox,
-                &self.sandbox_type,
-            )?;
+            grant::require_path_hiding_sandbox(&self.directory_exposure, self.sandbox_kind())?;
         }
 
         // The launch's account (remote or local), selected and recorded on the
@@ -9749,7 +9901,7 @@ impl AgentStartArgs {
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
-            self.sandbox,
+            self.sandboxed(),
         ) && self.remote_llm_proxy.is_none()
             && !self.acp_stdio;
 
@@ -9989,8 +10141,7 @@ impl AgentStartArgs {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
-            && self.sandbox
-            && self.sandbox_type == "local"
+            && self.sandboxed_locally()
             && matches!(agent_software, AgentSoftware::Codex | AgentSoftware::Gemini)
         {
             bind_notification_drain_endpoint(session_binding)
@@ -10116,9 +10267,8 @@ impl AgentStartArgs {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut proxy_note_drain_endpoint = None;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let proxy_runs_in_local_sandbox = self.sandbox
-            && self.sandbox_type == "local"
-            && self.request_capture_should_wrap_agent(agent_software);
+        let proxy_runs_in_local_sandbox =
+            self.sandboxed_locally() && self.request_capture_should_wrap_agent(agent_software);
         if let Some(spec) = self.proxy_note.as_mut() {
             if let Some(socket) = inherited_proxy_drain_socket.as_ref() {
                 tracing::info!(
@@ -10157,9 +10307,8 @@ impl AgentStartArgs {
         // every session it sandboxes, not only for one with a note.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut monitor_drain_endpoint = None;
-        let own_monitor_is_sandboxed = cfg!(any(target_os = "linux", target_os = "macos"))
-            && self.sandbox
-            && self.sandbox_type == "local";
+        let own_monitor_is_sandboxed =
+            cfg!(any(target_os = "linux", target_os = "macos")) && self.sandboxed_locally();
         let monitor_socket = if self.proxy_note.is_some()
             || self.monitor_bootstrap.is_some()
             || tui_inject_armed
@@ -10168,7 +10317,7 @@ impl AgentStartArgs {
             match inherited_monitor_socket.clone() {
                 Some(socket) => Some(socket),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                None if self.sandbox && self.sandbox_type == "local" => {
+                None if self.sandboxed_locally() => {
                     monitor_drain_endpoint =
                         session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
                     monitor_drain_endpoint
@@ -10197,9 +10346,8 @@ impl AgentStartArgs {
                 // profile) is one this arm builds around the agent with the
                 // database hidden; the other arms leave the agent this
                 // process's own access (`own_monitor_can_record`).
-                let agent_in_local_sandbox = cfg!(any(target_os = "linux", target_os = "macos"))
-                    && self.sandbox
-                    && self.sandbox_type == "local";
+                let agent_in_local_sandbox =
+                    cfg!(any(target_os = "linux", target_os = "macos")) && self.sandboxed_locally();
                 if let Some(spec) = self.proxy_note.as_ref() {
                     if !own_monitor_can_record(agent_in_local_sandbox, &spec.database).await {
                         tracing::warn!(
@@ -10377,7 +10525,7 @@ impl AgentStartArgs {
         // `AH_SANDBOX_NET_POLICY` handed to the injected interpose shim.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let extras_effective_allow_network = extras_sandbox_posture
-            .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
+            .coarse_effective_allow_network(self.sandbox_settings.effective_allow_network());
         // Linux binds its own `extras_effective_allow_network` above from
         // `resolve_extras_egress`, so the posture is consumed on every platform
         // that has a sandbox launcher. Keep the binding alive for any other
@@ -10447,12 +10595,11 @@ impl AgentStartArgs {
 
         let agent_home_cleanup =
             self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-        let vm_session_daemon_context =
-            if self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm") {
-                Some(vm_session_daemon_context_from_current_env())
-            } else {
-                None
-            };
+        let vm_session_daemon_context = if self.sandboxed_in_guest() {
+            Some(vm_session_daemon_context_from_current_env())
+        } else {
+            None
+        };
 
         // WHERE THE FORK CAPABILITY'S SERVER WILL BE FOUND, captured before the
         // scrub because the scrub is what takes it away (agentic-UX M10).
@@ -10606,14 +10753,14 @@ impl AgentStartArgs {
         // like the hidden state, before the scrub removes the daemon
         // coordinates they are read from.
         #[cfg(target_os = "macos")]
-        let daemon_private_sockets = if self.sandbox {
+        let daemon_private_sockets = if self.sandboxed() {
             recording_daemon_private_sockets()
         } else {
             Vec::new()
         };
         #[cfg(target_os = "macos")]
         let hidden_state_paths = scrub_internal_env_vars_after(|| {
-            if self.sandbox {
+            if self.sandboxed() {
                 crate::sandbox::agent_harbor_hidden_state_paths(
                     &session_binding
                         .as_ref()
@@ -10772,7 +10919,7 @@ impl AgentStartArgs {
         }
 
         // Execute the agent (replace current process)
-        if self.sandbox {
+        if self.sandboxed() {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
 
             // AQ6: a sandboxed launch granted a browser profile gets a
@@ -11293,12 +11440,12 @@ impl AgentStartArgs {
                 // Validate sandbox type for Linux namespace sandbox path.
                 // The devcontainer and VM sandbox types are handled in separate code
                 // paths (run_in_devcontainer, run_in_vm) before reaching this block.
-                if self.sandbox_type != "local" {
+                if self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Local {
                     return Err(anyhow::anyhow!(
-                        "Linux namespace sandbox only supports 'local' type, got '{}'. \
-                         Use --sandbox-type devcontainer for container-based isolation \
-                         or --sandbox-type vm for VM-based isolation.",
-                        self.sandbox_type
+                        "Linux namespace sandbox only supports the local kind, got '{}'. \
+                         Use --sandbox-profile devcontainer for container-based isolation \
+                         or --sandbox-profile vm for VM-based isolation.",
+                        self.sandbox_kind()
                     ));
                 }
 
@@ -11324,7 +11471,7 @@ impl AgentStartArgs {
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
 
                 // Collect additional paths that need to be bind-mounted into the sandbox.
-                let mut extended_mount_rw: Vec<PathBuf> = self.mount_rw.clone();
+                let mut extended_mount_rw: Vec<PathBuf> = self.sandbox_rw_paths();
                 // The directories of the Agent Harbor endpoints the agent
                 // connects to: the task manager's socket (so the sandboxed
                 // agent can send its events back), the command-trace and
@@ -11582,14 +11729,9 @@ impl AgentStartArgs {
                     extended_mount_rw.push(config.home_dir.clone());
                 }
 
-                let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
-                let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
-                    if allow_vms {
-                        default_allow_kvm()
-                    } else {
-                        false
-                    }
-                });
+                // The resolved spec's nesting (`allow-kvm` is off unless the
+                // profile, the configuration or `--allow-kvm` turns it on).
+                let allow_kvm = self.sandbox_settings.effective_allow_kvm();
 
                 let delegated_cgroup_root = delegated_cgroup_root.ok_or_else(|| {
                     anyhow::anyhow!(
@@ -11632,7 +11774,7 @@ impl AgentStartArgs {
                 let safety_preflight = self
                     .session_state_dir
                     .clone()
-                    .filter(|_| self.sandbox_mode == crate::sandbox::SandboxModeArg::Static)
+                    .filter(|_| self.sandbox_mode() == crate::sandbox::SandboxModeArg::Static)
                     .and_then(|state_dir| {
                         let scratch = ah_managed_state_root()
                             .ok()?
@@ -11656,19 +11798,22 @@ impl AgentStartArgs {
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
-                    self.allow_containers.unwrap_or(true),
+                    self.sandbox_settings.effective_containers(),
                     allow_kvm,
                     self.seccomp.unwrap_or(false),
                     self.seccomp_debug.unwrap_or(false),
                     &extended_mount_rw,
-                    &self.overlay,
+                    &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
                     &self.directory_exposure.hidden,
                     &read_only_paths,
-                    &self.blacklist,
+                    &self.sandbox_blacklist(),
                     delegated_cgroup_root,
-                    self.sandbox_mode.into(),
+                    // The spec's `tmpfs-size` and `limits` (issue
+                    // 2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox).
+                    &self.sandbox_settings,
+                    self.sandbox_mode().into(),
                     agent_harbor_daemon_dir.as_deref(),
                 )?
                 // The agent's sandbox never outlives this launcher, even when
@@ -13390,76 +13535,50 @@ impl AgentStartArgs {
             }
         }
 
-        // Validate sandbox type. The supported values are "local" (Linux namespace
-        // sandbox or macOS Seatbelt), "devcontainer" (Docker/Podman container),
-        // and "vm" (virtual machine via VmOrchestrator).
-        if self.sandbox {
-            match self.sandbox_type.as_str() {
-                "local" | "devcontainer" | "vm" => {}
+        // The sandbox kind is the resolved spec's (`resolve_sandbox`), so it
+        // is one of the four kinds by construction. Validate the VM
+        // orchestrator flags when the launch runs in a VM.
+        if self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Vm {
+            match self.vm_orchestrator.as_str() {
+                // Local backends.
+                "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
+                // gosti `vm-harness` subprocess binding (opt-in; not in the
+                // `auto` sweep). Constructed in `create_vm_orchestrator`.
+                | "gosti"
+                // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
+                // These are constructed in `create_vm_orchestrator`; keep
+                // this whitelist in sync with that match's arms.
+                | "aws-ec2" | "gcp-compute" | "azure-vm" | "oci-compute"
+                | "hetzner-cloud" | "digitalocean" | "ovh-cloud" | "openstack"
+                | "kube-pod" | "kubevirt" | "nomad-job" => {}
                 other => {
                     return Err(anyhow::anyhow!(
-                        "Unsupported --sandbox-type '{}'. Supported values: local, devcontainer, vm",
+                        "Unsupported --vm-orchestrator '{}'. \
+                         Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
+                         gosti, aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                         digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                         other
                     ));
                 }
             }
-
-            // Validate VM orchestrator flag when using VM sandbox type.
-            if self.sandbox_type == "vm" {
-                match self.vm_orchestrator.as_str() {
-                    // Local backends.
-                    "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
-                    // gosti `vm-harness` subprocess binding (opt-in; not in the
-                    // `auto` sweep). Constructed in `create_vm_orchestrator`.
-                    | "gosti"
-                    // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
-                    // These are constructed in `create_vm_orchestrator`; keep
-                    // this whitelist in sync with that match's arms.
-                    | "aws-ec2" | "gcp-compute" | "azure-vm" | "oci-compute"
-                    | "hetzner-cloud" | "digitalocean" | "ovh-cloud" | "openstack"
-                    | "kube-pod" | "kubevirt" | "nomad-job" => {}
-                    other => {
-                        return Err(anyhow::anyhow!(
-                            "Unsupported --vm-orchestrator '{}'. \
-                             Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
-                             gosti, aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
-                             digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
-                            other
-                        ));
-                    }
-                }
-                match self.vm_guest_os.as_str() {
-                    "auto" | "macos" | "linux" => {}
-                    other => {
-                        return Err(anyhow::anyhow!(
-                            "Unsupported --vm-guest-os '{}'. \
-                             Supported values: auto, macos, linux",
-                            other
-                        ));
-                    }
+            match self.vm_guest_os.as_str() {
+                "auto" | "macos" | "linux" => {}
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "Unsupported --vm-guest-os '{}'. \
+                         Supported values: auto, macos, linux",
+                        other
+                    ));
                 }
             }
-        } else if !matches!(self.sandbox_type.as_str(), "" | "local") {
-            // `--sandbox-type` without `--sandbox` selects an executor that is
-            // never reached: `run()` dispatches on `execution_target()`, which
-            // is `Host` whenever the sandbox is off. Refuse instead of running
-            // on the host under a VM/devcontainer-shaped invocation.
-            return Err(anyhow::anyhow!(
-                "refusing to launch: --sandbox-type {} selects a non-local execution target, \
-                 but no sandbox is enabled, so the agent would run directly on the host. \
-                 Pass --sandbox alongside --sandbox-type {} (the direct launchers such as \
-                 `ah codex` sandbox by default; drop --no-sandbox instead), or drop \
-                 --sandbox-type to run on the host on purpose.",
-                self.sandbox_type,
-                self.sandbox_type
-            ));
         }
 
         // Fail closed when an execution-target-specific selector cannot be
         // honoured by the target this invocation actually dispatches to.
         ensure_execution_target_honors_selectors(
-            self.sandbox,
-            &self.sandbox_type,
+            self.sandbox_kind(),
+            "--sandbox-profile",
+            &self.sandbox_profile_name(),
             self.execution_target_selectors(),
         )?;
 
@@ -13606,7 +13725,7 @@ impl AgentStartArgs {
     /// the effective Extra set inside the executor (see [`Self::run_vm_task`]),
     /// not on the local host.
     fn is_remote_executor_launch(&self) -> bool {
-        self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm")
+        self.sandboxed_in_guest()
     }
 
     /// Resolve the effective Extra set for this launch from the layered
@@ -13845,9 +13964,9 @@ impl AgentStartArgs {
             resolved,
             &crate::agent::extras_launch::LlmTrafficRoute::Unshielded {
                 why: format!(
-                    "the agent runs in a remote executor (--sandbox-type {}), and the Extension \
-                     delivery to it carries no shield patterns to an LLM proxy there",
-                    self.sandbox_type
+                    "the agent runs in a remote executor (--sandbox-profile {}), and the \
+                     Extension delivery to it carries no shield patterns to an LLM proxy there",
+                    self.sandbox_profile_name()
                 ),
             },
         )?;
@@ -13977,10 +14096,10 @@ impl AgentStartArgs {
             if !handed_off.is_empty() {
                 anyhow::bail!(
                     "refusing to launch: connector(s) {:?} were handed over for brokering, and \
-                     a remote executor (--sandbox-type {}) runs no connector egress broker \
+                     a remote executor (--sandbox-profile {}) runs no connector egress broker \
                      (Department SaaS Connectors M7d)",
                     handed_off.iter().map(|item| item.extra.name()).collect::<Vec<_>>(),
-                    self.sandbox_type
+                    self.sandbox_profile_name()
                 );
             }
             return Ok(unrestricted());
@@ -14320,7 +14439,7 @@ impl AgentStartArgs {
         &self,
         posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
     ) -> (bool, Vec<String>) {
-        let requested = self.allow_network.unwrap_or(false);
+        let requested = self.sandbox_settings.effective_allow_network();
         let effective = posture.effective_allow_network(requested);
         if !effective || posture.egress_hosts.is_empty() {
             return (effective, Vec::new());
@@ -14416,7 +14535,8 @@ impl AgentStartArgs {
                 return Ok((None, None));
             }
             #[cfg(target_os = "linux")]
-            let reach = self.sandbox.then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
+            let reach =
+                self.sandboxed().then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
             #[cfg(not(target_os = "linux"))]
             let reach: Option<std::net::IpAddr> = None;
             let mut passphrase = None;
@@ -14495,7 +14615,7 @@ impl AgentStartArgs {
             self.session_id = Some(id.clone());
         }
         if let Some(artifacts) = crate::sub_session_reporting::artifacts_dir(config) {
-            self.mount_rw.push(artifacts);
+            self.sandbox_settings.rw_paths.push(artifacts.to_string_lossy().into_owned());
         }
     }
 
@@ -14620,7 +14740,7 @@ impl AgentStartArgs {
         // A sandboxed launch reaches a loopback endpoint at the slirp host
         // address (`sandbox_reachable_llm_api`).
         if let Some(api) = &self.llm_api {
-            config = config.api_server(if self.sandbox {
+            config = config.api_server(if self.sandboxed() {
                 sandbox_reachable_llm_api(api)
             } else {
                 api.clone()
@@ -14664,7 +14784,7 @@ impl AgentStartArgs {
         // (its credential role's own variable), promoted to the configured
         // credential for the endpoint the launch names, so it crosses as a
         // command variable; nothing else from the parent does.
-        if self.sandbox && self.llm_api.is_some() && self.llm_api_key.is_none() {
+        if self.sandboxed() && self.llm_api.is_some() && self.llm_api_key.is_none() {
             if let Some(key) =
                 ah_agents::llm_credentials::credential_roles(agent_software.cli_arg())
                     .iter()
@@ -14840,7 +14960,7 @@ impl AgentStartArgs {
 
         // Set unrestricted mode when running in sandbox
         // TODO: Remove this once sandbox is properly integrated
-        //if self.sandbox {
+        //if self.sandboxed() {
         config = config.unrestricted(true);
         //}
 
@@ -14851,16 +14971,16 @@ impl AgentStartArgs {
         // the caller believed it bounded (`AgentSoftware::supports_tool_allow_list`).
         // `--read-only-workspace` is enforced by the Linux sandbox alone; a
         // launch that has none would run with a writable workspace.
-        if self.read_only_workspace && (!self.sandbox || !cfg!(target_os = "linux")) {
+        if self.read_only_workspace && (!self.sandboxed() || !cfg!(target_os = "linux")) {
             anyhow::bail!(
                 "--read-only-workspace needs the Linux sandbox (--sandbox); without it the \
                  workspace would stay writable"
             );
         }
         sandbox_path_classes_problem(
-            self.sandbox && cfg!(target_os = "linux"),
-            self.sandbox_mode,
-            &self.blacklist,
+            self.sandboxed() && cfg!(target_os = "linux"),
+            self.sandbox_mode(),
+            &self.sandbox_blacklist(),
             &self.mount_ro,
         )
         .map_or(Ok(()), |problem| Err(anyhow::anyhow!(problem)))?;
@@ -15661,7 +15781,7 @@ impl AgentStartArgs {
                 );
             }
         }
-        if self.sandbox {
+        if self.sandboxed() {
             // The projection home lives under the AH state root and is
             // released when this process has waited for its agent; neither is
             // arranged for a sandboxed launch.
@@ -15907,7 +16027,7 @@ impl AgentStartArgs {
     fn host_home_keeps_its_own_login(&self) -> bool {
         !self.home_isolation.enabled()
             && self.account.is_none()
-            && (self.sandbox
+            && (self.sandboxed()
                 || !host_home_projection::has_host_home_carrier(self.credential_agent()))
     }
 
@@ -16093,7 +16213,7 @@ impl AgentStartArgs {
             }
             tracing::debug!(
                 agent = ?self.agent,
-                sandbox = self.sandbox,
+                sandbox = self.sandboxed(),
                 "Host-home launch without --account and no host-home carrier: the agent keeps its own login"
             );
             return Ok((ResolvedCredentials::EnvironmentFallback, None));
@@ -18133,14 +18253,15 @@ impl AgentStartArgs {
         // This configuration is passed to the TerminalCommandExecutor which wraps
         // terminal commands (like `terminal/executeCommand` requests from the ACP agent)
         // with `ah sandbox` to enforce isolation.
-        let sandbox_config = if self.sandbox {
-            let allow_vms = self.allow_vms.or_else(|| self.allow_kvm.filter(|kvm| *kvm));
+        let sandbox_config = if self.sandboxed() {
+            // The resolved spec's network, nesting and writable paths.
+            let settings = &self.sandbox_settings;
             Some(SandboxConfig {
-                allow_network: self.allow_network,
-                containers: self.allow_containers,
-                vm: allow_vms,
-                allow_kvm: self.allow_kvm,
-                rw_paths: self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                allow_network: settings.allow_network,
+                containers: settings.containers,
+                vm: settings.vm,
+                allow_kvm: settings.allow_kvm,
+                rw_paths: settings.rw_paths.clone(),
                 ..SandboxConfig::default()
             })
         } else {
@@ -19427,10 +19548,15 @@ impl AgentStartArgs {
                 "LR3: launching VM session via daemon REST endpoint"
             );
             let agent_label = agent_software.to_string().to_ascii_lowercase();
-            let image_workdir_owned = match args.sandbox_type.as_str() {
-                "devcontainer" => args.devcontainer_image_workdir(vm_id),
-                "vm" => args.vm_recipe_guest_workdir(&config.working_dir),
-                _ => None,
+            let image_workdir_owned = match args.sandbox_kind() {
+                ah_domain_types::sandbox::SandboxKind::Devcontainer => {
+                    args.devcontainer_image_workdir(vm_id)
+                }
+                ah_domain_types::sandbox::SandboxKind::Vm => {
+                    args.vm_recipe_guest_workdir(&config.working_dir)
+                }
+                ah_domain_types::sandbox::SandboxKind::Disabled
+                | ah_domain_types::sandbox::SandboxKind::Local => None,
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
             let mut runtime_env = args.vm_session_runtime_env(&config.working_dir);
@@ -19507,7 +19633,8 @@ impl AgentStartArgs {
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
-                allow_kvm: args.allow_kvm,
+                // Only an explicit `--allow-kvm` is a request about the guest.
+                allow_kvm: args.sandbox_overrides.allow_kvm,
                 base_image: starting_point.base_image,
                 starting_point_selection: starting_point.selection,
                 cpus: None,
@@ -19671,7 +19798,7 @@ impl AgentStartArgs {
     }
 
     fn validate_lr2_fallback_supported(&self) -> anyhow::Result<()> {
-        if self.sandbox_type == "devcontainer"
+        if self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Devcontainer
             || matches!(
                 self.vm_orchestrator.as_str(),
                 "devcontainer" | "docker" | "podman"
@@ -19683,7 +19810,7 @@ impl AgentStartArgs {
                  cannot boot devcontainers. Restart the Agent Harbor daemon/server and retry."
             );
         }
-        if self.sandbox_type == "vm"
+        if self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Vm
             && (matches!(
                 self.vm_orchestrator.as_str(),
                 "qemu" | "lima" | "hyperv" | "virtualbox"

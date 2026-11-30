@@ -182,6 +182,7 @@ fn agent_start_acp_stdio_hands_the_caller_the_agents_stdio() {
         .args([
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "acp",
             "--acp-stdio",
@@ -219,7 +220,13 @@ fn agent_start_refuses_acp_stdio_with_a_prompt_or_another_agent() {
         &["--agent", "codex"][..],
     ] {
         let output = isolated_ah(dir.path())
-            .args(["agent", "start", "--acp-stdio", "--non-interactive"])
+            .args([
+                "agent",
+                "start",
+                "--no-sandbox",
+                "--acp-stdio",
+                "--non-interactive",
+            ])
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())

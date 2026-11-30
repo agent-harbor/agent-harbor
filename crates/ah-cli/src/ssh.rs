@@ -34,6 +34,8 @@ use crate::task::TaskCreateArgs;
 
 /// `ah ssh user@host[:port] …` — open a remote session over SSH.
 #[derive(Debug, Clone, clap::Args)]
+// `--sandbox <PROFILE>` always took its value as a separate word; it still may.
+#[command(mut_arg("sandbox", |arg| arg.require_equals(false)))]
 pub struct SshArgs {
     /// Remote target: `user@host[:port]`. Port defaults to 22.
     #[arg(value_name = "USER@HOST[:PORT]")]
@@ -138,7 +140,8 @@ impl SshArgs {
             daemon_sha256: self.daemon_sha256.clone(),
             mode: RemoteModeArgs {
                 agentharborfs: self.mode.agentharborfs,
-                sandbox: self.mode.sandbox.clone(),
+                sandbox_selection: self.mode.sandbox_selection.clone(),
+                sandbox_overrides: self.mode.sandbox_overrides.clone(),
             },
             transport,
         }
@@ -161,6 +164,10 @@ impl SshArgs {
             starting_point: self.starting_point.clone(),
             from_snapshot: self.from_snapshot.clone(),
             remote: self.to_remote_task_args(transport),
+            // The session's agent runs under the spec these flags select, as
+            // an `ah task --remote` launch's does.
+            sandbox_selection: self.mode.sandbox_selection.clone(),
+            sandbox_overrides: self.mode.sandbox_overrides.clone(),
             ..TaskCreateArgs::default()
         }
     }

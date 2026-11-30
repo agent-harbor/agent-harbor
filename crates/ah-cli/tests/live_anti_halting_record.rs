@@ -869,6 +869,10 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 env!("CARGO_BIN_EXE_ah").into(),
                 "agent".into(),
                 "start".into(),
+                // Unsandboxed, as before SBP-M3 made `local` the default of
+                // `ah agent start`: the executor's launch shape without a
+                // sandbox request.
+                "--no-sandbox".into(),
                 "--agent".into(),
                 "claude".into(),
                 "--no-record".into(),

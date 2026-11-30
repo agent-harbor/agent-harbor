@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SBP-M3 (shared selection/override flags on every launching command, all reducing through resolve_sandbox_spec; --print-sandbox-spec; --resolved-sandbox-spec across process boundaries) and SBP-M8 (sandbox-profiles DB fragment and REST projection) can start; WA4's execution-profile sandbox-profile field can reference the catalog and pin NormalizedProfile revisions now.
-  :last_updated: 2026-10-13
+  :next_steps: SBP-M3 is implemented and reviewed; every verification but the sandbox_path_classes regression guard passes. Two things close it (ah milestone complete SBP-M3): a human approves its six Spec Changes entries (all written during implementation; the ah ssh / ah winrm default profile is an open conflict with SSH-Remote-Sessions §1.3, and the default profile of a surface launching through ah-core is a recorded spec gap), and sandbox_path_classes passes against this checkout's test snapshots daemon (start it with just start-ah-fs-snapshots-daemon, which needs sudo; it is not running on nixos-ci-bare-002). Then SBP-M4 (Linux admission and lowering beside sandbox-core, replacing SBP-M3's lower_to_sandbox_config bridge and its sandbox_field_not_enforced refusals), SBP-M5, SBP-M6, SBP-M8 and SBP-M11 can start. Open follow-ups: hand the spec file to the launchers' own re-executions, show it in ah session show, carry it on server-routed tasks, forward a REST task's sandbox.limits (issue 2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org).
+  :last_updated: 2026-11-29
   :current_milestone: SBP-M3
-  :executive_summary: SandboxSpec domain type with RFC 8785 digest and dependency-boundary test (SBP-M1); keyed profile catalog, built-ins and resolve_sandbox_spec through the policy floor (SBP-M2). No launch path calls the resolver yet; SBP-M3 next.
+  :executive_summary: SandboxSpec domain type with RFC 8785 digest and dependency-boundary test (SBP-M1); keyed profile catalog, built-ins and resolve_sandbox_spec through the policy floor (SBP-M2); every launching command (ah sandbox, ah agent start, the direct launchers, ah task create, ah ssh/winrm) shares one selection and override flag set, defaults to the local profile, reduces through the resolver and prints the spec with --print-sandbox-spec, and ah-core hands the parent's spec to the agent with --resolved-sandbox-spec (SBP-M3, partially completed: its spec changes await approval and its path-class regression guard awaits this checkout's test snapshots daemon). Backend admission (SBP-M4..M6) next.
   :status: active
   :END:
 
@@ -245,7 +245,7 @@
 
 ** SBP-M3: Every command reduces through the resolver
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: SBP-M2
    :complexity: large
    :END:
@@ -259,49 +259,146 @@
    implemented for WA3. When SBP-M4 measures =devcontainer= and =vm=, that function
    changes with the matrix.
 
-   Implements [[file:../specs/CLI/sandbox.md::*Planned Changes: Sandbox Profile Selection and Shared Flags][CLI/sandbox.md § Planned Changes]] and
+   Implements [[file:../specs/CLI/sandbox.md::*Sandbox Profile Selection and Shared Flags][CLI/sandbox.md § Sandbox Profile Selection and Shared Flags]] (formerly its Planned Changes section) and
    [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]]. Serves SBP-AREQ4, SBP-AREQ5.
 
 *** Deliverables
-    - [ ] Shared clap groups (selection, overrides) flattened into =ah sandbox=,
+    - [x] Shared clap groups (selection, overrides) flattened into =ah sandbox=,
       =ah agent start=, =CommonAgentFlags= (direct launchers), =ah task= and =ah remote=;
-      deprecated aliases warn; =--print-sandbox-spec= on each.
-    - [ ] String matching on =sandbox_type= replaced by =SandboxSpec= /
+      deprecated aliases warn; =--print-sandbox-spec= on each. "=ah remote=" is the
+      remote-session command pair =ah ssh= / =ah winrm= (=RemoteModeArgs=), which
+      launch through =ah task create=.
+    - [x] String matching on =sandbox_type= replaced by =SandboxSpec= /
       =SandboxBackend= in =agent/start.rs=, =review/machinery.rs=, =review/dispatch.rs=,
-      =sandbox_jobs.rs= and =ah sandbox=.
-    - [ ] =ah-core= passes =--resolved-sandbox-spec= to the agent process instead of
+      =sandbox_jobs.rs= and =ah sandbox=. (=review/machinery.rs= does not exist; the
+      review string matching was in =review/invocation.rs=, now
+      =review_launcher_sandbox_kind=.)
+    - [x] =ah-core= passes =--resolved-sandbox-spec= to the agent process instead of
       re-deriving flags; the child does not re-resolve; the session record stores
       the spec and its digest.
-    - [ ] With no selection every command uses the built-in =local= profile;
+    - [x] With no selection every command uses the built-in =local= profile;
       =ah agent start= and =ah task= stop defaulting to unsandboxed.
-    - [ ] The CLI specs' main bodies (=CLI/sandbox.md=, =CLI/task.md=,
+    - [x] The CLI specs' main bodies (=CLI/sandbox.md=, =CLI/task.md=,
       =CLI/direct-launchers.md=) describe the shipped flags; the Planned Changes
       section is removed.
+    - Delivered: =crates/ah-cli/src/sandbox_selection.rs= (=SandboxSelectionArgs=,
+      =SandboxOverrideArgs=, =resolve_invocation=, the =AH_SANDBOX_*= mapping,
+      =print_spec=, the spec file hand-over, and =lower_to_sandbox_config=, the bridge
+      onto today's launch paths that refuses with =sandbox_field_not_enforced= every
+      field none of them enforces until SBP-M4..M6); =AgentStartArgs::resolve_sandbox=
+      / =adopt_sandbox= / =lower_sandbox= and the =sandbox_kind()= accessors that
+      replace =sandbox: bool= + =sandbox_type: String=; the Linux agent sandbox takes
+      its cgroup limits and =/tmp= size from the spec (the =ah agent start= half of
+      issue =2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=;
+      its REST half, a task's =sandbox.limits= that =sandbox_config_to_cli_args= does
+      not forward, stays open there); =TaskLaunchParams::sandbox_spec= and its file in the session
+      directory (=ah_core::agent_executor::resolved_sandbox_spec_path=);
+      =RunSessions::record_sandbox_spec= (=sandboxSpec=, =sandboxSpecDigest= on the
+      session row, routed through the daemon's =SessionOp::RecordSandboxSpec=);
+      =config_core::env::env_overlay= no longer turns =AH_SANDBOX_PROFILE= into the
+      legacy list's key (fixes issue
+      =2026-10-13-ah-sandbox-profile-env-collides-with-the-legacy-sandbox-profile-list.org=,
+      deleted on closure; regression test
+      =test_ah_sandbox_profile_env_leaves_the_legacy_profile_list_intact=); =ah-core= writes =--no-sandbox= for an =ah agent start= launch with no
+      sandbox request (a surface that asks for nothing keeps its unsandboxed launch;
+      the TUI always names a profile);
+      =ah-tui='s =sandbox_requested_on_command_line= reads =--sandbox-profile= and
+      =--resolved-sandbox-spec=. 21 =ah-cli= integration tests that launched
+      =ah agent start= relying on the old unsandboxed default now say =--no-sandbox=.
+    - Not done (open, recorded in the specs): the direct launchers' and =ah task='s
+      own re-executions (recorder child, detached run) re-resolve the same argv
+      rather than receive the spec file (Sandbox-Spec § Crossing process
+      boundaries); =ah session show= does not display the recorded spec yet; a task
+      routed to a server does not carry the spec; under a third-party grant a
+      launch now resolves =third_party_native_minimal_v1= and is refused at lowering
+      (=network= brokered / =confinement=) until the launchers route grants
+      (SBP-M4 and the grant-router work). =approval: pending= in CLI/sandbox.md: the
+      default of =ah ssh= / =ah winrm= sessions. Spec gap recorded in CLI/sandbox.md
+      (review): which profile a surface launching through =ah-core= with no request
+      of its own selects by default; until it is decided such a launch keeps its
+      pre-SBP-M3 =--no-sandbox=, as the direct launchers' already did there.
+    - Review (2026-11-29): =crates/ah-cli/tests/sandbox_path_classes.rs= pins
+      =AH_FS_SNAPSHOTS_DAEMON_SOCKET= to this checkout's test daemon on Linux (its
+      =ah sandbox= children run in temporary repositories, which in dev mode named a
+      daemon that never exists); =specs/Sandbox-Profiles.md='s status row for the
+      shared selection flags was still =☐=. Every spec change of this milestone is
+      =approval: pending= (*** Spec Changes): they were written during
+      implementation, and no human has approved them yet. The package runs found
+      more callers that relied on =ah agent start='s old unsandboxed default and now
+      say =--no-sandbox=: the REST server's Manager ACP host launch
+      (=manager_acp_launch.rs=, whose design note says "no sandbox"), and the tests
+      =agent_account_label=, =agy_screen_parity=, =held_login_remote_launch_e2e=,
+      =remote_llm_proxy_e2e=, =live_anti_halting_record= (=ah-cli=), =snapshot_indicator_integration=
+      (=ah-tui=, the =*_agent_start_*= cases) and
+      =tests/extension-mcp-session-config/=. =connector_shield_remote_executor=:
+      under a third-party grant a =vm= / =devcontainer= selection is now refused by
+      the policy floor (=third_party_sandbox_profile_required=) before the
+      connector check, so its grant rows assert that refusal; the check itself
+      stays unit-tested in =agent::extras_launch=. =sandbox_selection_tests= gained
+      =a_third_party_confinement_spec_is_never_lowered=.
+
+*** Spec Changes
+    - spec: specs/CLI/sandbox.md
+      sections: Sandbox Profile Selection and Shared Flags; Execution Mode & Security; Daemon Sandbox Jobs; Environment Variables; Exit Codes; Examples
+      summary: The Planned Changes section becomes the shipped one shared selection and override flag set of every launching command (ah ssh / ah winrm among them), with local as the default and exit 2 for every refused selection; amendments made during implementation: until SBP-M4 a launch refuses with sandbox_field_not_enforced every spec field no launch path enforces (egress allowlist, brokered egress, host-view other than full, confinement, io-max), ah sandbox runs only the local kind and ah task create only local and disabled, --seccomp has no effect, AH_SANDBOX_* are read by the commands and are not a configuration layer, an ah ssh session's agent runs under the resolved spec on the launching host while the remote backend is chosen only by an explicit selection (an open conflict with SSH-Remote-Sessions §1.3), and an ah-core launch with no request from its surface stays unsandboxed (which profile such a surface selects is an open spec gap).
+      commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
+      approval: pending
+    - spec: specs/CLI/task.md
+      sections: ah ssh / ah winrm (SSH Remote Sessions); ah task create options; Behavior overview
+      summary: ah task create and ah ssh / ah winrm take the shared selection and override flags instead of --sandbox <TYPE> and their own allow flags, default to the local profile instead of no sandbox, and ah task create hands its resolved spec to each agent process as a file; a task routed to a server does not carry the spec yet.
+      commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
+      approval: pending
+    - spec: specs/CLI/direct-launchers.md
+      sections: Sandbox setup with native bypass mirroring; COMMON OPTIONS
+      summary: The direct launchers take the shared selection and override flags (--sandbox-type deprecated), resolve the spec before anything else, and ah agent start now defaults to the local profile like them; the recorder's agent and a detached run re-resolve the same argv.
+      commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
+      approval: pending
+    - spec: specs/Sandboxing/Sandbox-Spec.md
+      sections: Crossing process boundaries; Implementation; Key Integration Tests
+      summary: Names where the parent writes the spec (sandbox-spec.json in the session directory, owner-only), that the child re-validates it and ignores its own flags, environment and configuration, and that the session row records sandboxSpec and sandboxSpecDigest; narrows the section by recording two open gaps: ah session show does not display the spec, and a command re-executing its own argv hands over the argv rather than the spec.
+      commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
+      approval: pending
+    - spec: specs/Sandboxing/Sandbox-Profile-Catalog.md
+      sections: Configuration representation; Implementation
+      summary: config-core's environment layer drops the sandbox-profile key AH_SANDBOX_PROFILE would otherwise become, so the variable no longer replaces a file's legacy [[sandbox-profile]] list; every launching CLI command resolves through the catalog.
+      commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
+      approval: pending
+    - spec: specs/Sandbox-Profiles.md
+      sections: Status; Selection per command; Planned Changes
+      summary: Status only: kind selection, the shared flags and the resolver callers are marked delivered by SBP-M3, and the per-command selection table is replaced by the one shared rule CLI/sandbox.md specifies.
+      commits: the commit that lands SBP-M3 (feat(sandbox): reduce every command through the profile resolver (SBP-M3))
+      approval: editorial
 
 *** Verification
     - test_name: agent_start_takes_its_configured_limits
       description: (Added 2026-11-18 with the measurement of the gap; issue =2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=.) =crates/ah-cli/tests/agent_start_configured_limits_linux.rs=: a user configuration sets =[sandbox.limits]= =pids-max= and =memory-max=, =ah config= shows them (the control), and a stand-in agent started by a real =ah agent start --sandbox= reads the =pids.max= and =memory.max= of the cgroup it runs in. Committed =#[ignore]=d and red when run; this milestone removes the =#[ignore]= when =ah agent start= takes its limits from the resolved spec.
-      status: pending (ignored, red: see the issue for the measured values)
+      file: crates/ah-cli/tests/agent_start_configured_limits_linux.rs
+      status: passing 2026-11-29; no longer ignored, the stand-in read pids.max 77 and memory.max 349175808 inside the sandbox
       vacuity_guard: The stand-in really ran in the sandbox and read a value.
       negative_control: =ah config= reports the configured values, so a red result is the launch ignoring them.
     - test_name: e2e_sandbox_selection_parity_across_commands
-      description: For a table of inputs (selection flags, overrides, user and repo config files in a temporary HOME and repo), ah sandbox, ah agent start, ah claude, ah task and ah remote run with --print-sandbox-spec all print the same spec digest, or all exit 2 with the same error key. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
-      status: pending
+      description: For a table of inputs (selection flags, overrides, user and repo config files in a temporary HOME and repo), ah sandbox, ah agent start, ah claude, ah task and ah remote run with --print-sandbox-spec all print the same spec digest, or all exit 2 with the same error key. ("ah remote" is ah ssh; ah task is ah task create.)
+      file: crates/ah-cli/tests/sandbox_selection_parity.rs
+      status: passing 2026-11-29; 16 rows x 5 commands (12 specs, 4 error ids)
       vacuity_guard: At least 12 input rows; every command produced output for every row.
       negative_control: Two rows differing only in profile produce different digests.
-      falsifying_mutation: Giving ah task a different default profile turns the no-selection row red.
+      falsifying_mutation: Giving ah task a different default profile turns the no-selection row red (demonstrated 2026-11-29: ah task create defaulting to default-tight failed the "no selection" row, the other four commands agreeing).
     - test_name: e2e_child_agent_runs_the_parent_resolved_spec
-      description: A task launch resolves the spec; the user config is then changed before the agent process starts; the agent runs under the parent's spec, and the session record's digest equals the parent's. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
-      status: pending
+      description: A task launch resolves the spec; the user config is then changed before the agent process starts; the agent runs under the parent's spec, and the session record's digest equals the parent's. (The parent's spec is ah task create's; ah-core's get_agent_command_with_options, which the local task manager calls, builds the agent's command; the stand-in agent runs for real in the Linux sandbox.)
+      file: crates/ah-cli/tests/sandbox_selection_parity.rs
+      status: passing 2026-11-29; the agent's pids.max was the parent's 77 after the config changed to 88, and the row's sandboxSpecDigest equals the parent's
+      negative_control: The same command without --resolved-sandbox-spec resolves to a different digest after the change.
     - test_name: e2e_unknown_profile_exits_2_listing_resolvable_names
-      description: An unknown profile name exits 2 on every command, listing the names that resolve in that scope. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
-      status: pending
+      description: An unknown profile name exits 2 on every command, listing the names that resolve in that scope.
+      file: crates/ah-cli/tests/sandbox_selection_parity.rs
+      status: passing 2026-11-29; all 5 commands, the built-ins and a user-defined profile listed
     - test_name: e2e_deprecated_sandbox_type_alias_selects_the_builtin
-      description: --sandbox-type vm and ah sandbox --type local warn once and resolve to the same digest as --sandbox-profile vm / local. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
-      status: pending
+      description: --sandbox-type vm and ah sandbox --type local warn once and resolve to the same digest as --sandbox-profile vm / local.
+      file: crates/ah-cli/tests/sandbox_selection_parity.rs
+      status: passing 2026-11-29; --sandbox-type vm on ah agent start, ah claude and ah task create, ah sandbox --type local, and ah task create --sandbox none (≡ --no-sandbox): one warning each naming the replacement
     - test_name: cargo nextest run -p ah-cli --test sandbox_path_classes
       description: Regression guard. The six path-class invariants still hold after ah sandbox moves onto the resolver.
-      status: pending
+      status: failing 2026-11-29 (review): the test cannot reach a snapshots daemon. Root cause, two parts. (1) A harness defect, fixed in this milestone: under the test runner (AH_DEV_MODE=1) the daemon socket is per worktree, derived from the working directory's git top level, and every ah sandbox here runs in a fresh temporary repository, so it asked for a daemon named after that repository, which never exists (Failed to prepare writable workspace: "the ah-fs-snapshots daemon is not running (socket .../agentharborfsd/ws-<hash>/...)"); the test now pins AH_FS_SNAPSHOTS_DAEMON_SOCKET to the socket the test process resolves for this checkout. (2) A host precondition the review could not meet: this checkout's test daemon (/run/user/1012/agentharborfsd/agent-harbor-44691818/) is not running on nixos-ci-bare-002, and starting it (just start-ah-fs-snapshots-daemon) needs sudo with a password. /dev/fuse (0666), the fusermount3 setuid wrapper and user_allow_other are in place, and other checkouts' daemons run there, but they are a week older and refuse this build's on-demand FUSE host request ("Failed to read response length"), so they cannot stand in. 8 tests self-skip and test_parked_directory_is_hidden_on_every_platform fails on the missing provider; this is no evidence about the change either way. To close: start the daemon (just start-ah-fs-snapshots-daemon, as a user with sudo) and run just test-rust-package-focused ah-cli -E 'binary_id(=ah-cli::sandbox_path_classes)' with no [skip lines. (The earlier "mount did not become ready within 15s" came from runs that reached the machine-wide production daemon, the installed ah 0.6.17 among them; under the test runner the failure is the missing test daemon above.)
 
 *** Modules to Study & Entry Points
     - =crates/ah-cli/src/common_agent_flags.rs=: =CommonAgentFlags= (=no_sandbox=, =sandbox_type=), =into_agent_start_args=.

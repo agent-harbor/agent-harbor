@@ -3034,7 +3034,7 @@ async fn sub_session_reporting_launch_contract() {
                 "/tmp",
                 "--clearenv",
             ]);
-            for path in &args.mount_rw {
+            for path in &args.sandbox_rw_paths() {
                 command.arg("--bind").arg(path).arg(path);
             }
             for (key, value) in sandbox_env {
@@ -8275,7 +8275,6 @@ async fn test_mcp_config_tilde_expansion() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
-        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
@@ -8308,12 +8307,11 @@ async fn test_mcp_config_tilde_expansion() {
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
-        sandbox: false,
-        sandbox_type: "local".to_string(),
-        allow_network: None,
-        allow_containers: None,
-        allow_vms: None,
-        allow_kvm: None,
+        sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs::disabled(),
+        sandbox_overrides: Default::default(),
+        resolved_sandbox: None,
+        sandbox_settings: Default::default(),
+        sandbox_config: None,
         seccomp: None,
         seccomp_debug: None,
         allow_web_search: false,
@@ -8326,8 +8324,6 @@ async fn test_mcp_config_tilde_expansion() {
         muse_model: None,
         zcode_model: None,
         minimax_code_model: None,
-        mount_rw: vec![],
-        overlay: vec![],
         prompt: Some("test".to_string()),
         agent_flags: None,
         mcp_config: Some(PathBuf::from("~/test_mcp_config_tilde.json")),
@@ -8375,7 +8371,6 @@ async fn test_mcp_config_tilde_expansion() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
-        blacklist: Vec::new(),
         mount_ro: Vec::new(),
     };
 
@@ -8432,7 +8427,6 @@ async fn test_mcp_config_absolute_path() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
-        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
@@ -8465,12 +8459,11 @@ async fn test_mcp_config_absolute_path() {
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
-        sandbox: false,
-        sandbox_type: "local".to_string(),
-        allow_network: None,
-        allow_containers: None,
-        allow_vms: None,
-        allow_kvm: None,
+        sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs::disabled(),
+        sandbox_overrides: Default::default(),
+        resolved_sandbox: None,
+        sandbox_settings: Default::default(),
+        sandbox_config: None,
         seccomp: None,
         seccomp_debug: None,
         allow_web_search: false,
@@ -8483,8 +8476,6 @@ async fn test_mcp_config_absolute_path() {
         muse_model: None,
         zcode_model: None,
         minimax_code_model: None,
-        mount_rw: vec![],
-        overlay: vec![],
         prompt: Some("test".to_string()),
         agent_flags: None,
         mcp_config: Some(config_path),
@@ -8532,7 +8523,6 @@ async fn test_mcp_config_absolute_path() {
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
-        blacklist: Vec::new(),
         mount_ro: Vec::new(),
     };
 
@@ -8789,7 +8779,7 @@ fn test_allow_vms_cli_parsing() {
         "--non-interactive",
     ]);
 
-    assert_eq!(wrapper.args.allow_vms, Some(false));
+    assert_eq!(wrapper.args.sandbox_overrides.allow_vms, Some(false));
 }
 
 /// Tests --nodejs-interpreter CLI flag parses auto value correctly.
@@ -12207,6 +12197,15 @@ fn locally_supported_vm_orchestrator_reaches_the_legacy_starting_point_resolver(
     }
 }
 
+/// Give `args` the spec the built-in `profile` resolves to (against no
+/// configuration layers), as `AgentStartArgs::run` does before anything else.
+pub(super) fn set_test_sandbox(args: &mut AgentStartArgs, profile: &str) {
+    args.resolved_sandbox = None;
+    args.sandbox_selection = crate::sandbox_selection::SandboxSelectionArgs::of_profile(profile);
+    args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    args.resolve_sandbox(&[]).expect("a built-in profile resolves");
+}
+
 /// Build a minimal `AgentStartArgs` for orchestrator-selection tests.
 ///
 /// We need a fully-populated value because `AgentStartArgs` has dozens of
@@ -12218,8 +12217,7 @@ fn vm_orch_test_args(
     vm_orchestrator: &str,
     vm_guest_os: &str,
 ) -> AgentStartArgs {
-    AgentStartArgs {
-        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+    let mut args = AgentStartArgs {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
@@ -12252,12 +12250,11 @@ fn vm_orch_test_args(
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
-        sandbox: sandbox_type != "local",
-        sandbox_type: sandbox_type.to_string(),
-        allow_network: None,
-        allow_containers: None,
-        allow_vms: None,
-        allow_kvm: None,
+        sandbox_selection: Default::default(),
+        sandbox_overrides: Default::default(),
+        resolved_sandbox: None,
+        sandbox_settings: Default::default(),
+        sandbox_config: None,
         seccomp: None,
         seccomp_debug: None,
         allow_web_search: false,
@@ -12270,8 +12267,6 @@ fn vm_orch_test_args(
         muse_model: None,
         zcode_model: None,
         minimax_code_model: None,
-        mount_rw: vec![],
-        overlay: vec![],
         prompt: Some("test".to_string()),
         agent_flags: None,
         mcp_config: None,
@@ -12319,9 +12314,18 @@ fn vm_orch_test_args(
         priority: None,
         allowed_tools: None,
         read_only_workspace: false,
-        blacklist: Vec::new(),
         mount_ro: Vec::new(),
-    }
+    };
+    // `local` here is the old "no sandbox" default of these fixtures.
+    set_test_sandbox(
+        &mut args,
+        if sandbox_type == "local" {
+            "disabled"
+        } else {
+            sandbox_type
+        },
+    );
+    args
 }
 
 // -----------------------------------------------------------------------
@@ -12485,12 +12489,13 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     let base = spawn_create_task_probe_server(hits.clone()).await;
     let mut cases = Vec::new();
     for sandbox_type in ["local", "vm", "devcontainer"] {
-        let mut args = vm_orch_test_args(sandbox_type, "auto", "auto");
-        args.sandbox = true;
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // An explicit selection of each kind is a request about the server.
+        set_test_sandbox(&mut args, sandbox_type);
         cases.push(args);
     }
     let mut network = vm_orch_test_args("local", "auto", "auto");
-    network.allow_network = Some(false);
+    network.sandbox_overrides.allow_network = Some(false);
     cases.push(network);
     let mut seccomp = vm_orch_test_args("local", "auto", "auto");
     seccomp.seccomp = Some(true);
@@ -12507,7 +12512,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     read_only.read_only_workspace = true;
     cases.push(read_only);
     let mut static_mode = vm_orch_test_args("local", "auto", "auto");
-    static_mode.sandbox_mode = crate::sandbox::SandboxModeArg::Static;
+    static_mode.sandbox_overrides.mode = Some(crate::sandbox::SandboxModeArg::Static);
     cases.push(static_mode);
 
     let mut rejected = 0;
@@ -12515,7 +12520,7 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
         let result = args.dispatch_direct_remote(&base).await;
         append_test_log(
             &log,
-            &format!("sandbox={} result={result:?}", args.sandbox_type),
+            &format!("sandbox={} result={result:?}", args.sandbox_profile_name()),
         );
         if let Err(error) = result {
             let message = error.to_string();
@@ -12572,7 +12577,7 @@ fn direct_remote_preserves_working_copy_isolation() {
 // -----------------------------------------------------------------------
 
 /// Build args with explicit control over the two flags that select the
-/// execution target (`vm_orch_test_args` ties `sandbox` to `sandbox_type`).
+/// execution target (`vm_orch_test_args` takes `local` as "no sandbox").
 fn execution_target_args(
     sandbox: bool,
     sandbox_type: &str,
@@ -12580,7 +12585,7 @@ fn execution_target_args(
     vm_guest_os: &str,
 ) -> AgentStartArgs {
     let mut args = vm_orch_test_args(sandbox_type, vm_orchestrator, vm_guest_os);
-    args.sandbox = sandbox;
+    set_test_sandbox(&mut args, if sandbox { sandbox_type } else { "disabled" });
     args
 }
 
@@ -12639,10 +12644,10 @@ fn vm_selectors_with_local_sandbox_target_are_refused_before_launch() {
         "{message}"
     );
     assert!(
-        message.contains("the host-local sandbox (--sandbox-type local)"),
+        message.contains("the host-local sandbox (--sandbox-profile local)"),
         "{message}"
     );
-    assert!(message.contains("--sandbox-type vm"), "{message}");
+    assert!(message.contains("--sandbox-profile vm"), "{message}");
 
     append_test_log(&log, "local target refused the VM selectors");
 }
@@ -12666,7 +12671,7 @@ fn vm_selectors_without_any_sandbox_are_refused_before_launch() {
         "{message}"
     );
     assert!(
-        message.contains("Enable the sandbox and pass --sandbox-type vm"),
+        message.contains("Enable the sandbox and pass --sandbox-profile vm"),
         "{message}"
     );
 
@@ -12688,10 +12693,10 @@ fn vm_selectors_with_devcontainer_target_are_refused_before_launch() {
     let message = format!("{error:#}");
     assert!(message.contains("--vm-orchestrator qemu"), "{message}");
     assert!(
-        message.contains("a devcontainer executor (--sandbox-type devcontainer)"),
+        message.contains("a devcontainer executor (--sandbox-profile devcontainer)"),
         "{message}"
     );
-    assert!(message.contains("--sandbox-type vm"), "{message}");
+    assert!(message.contains("--sandbox-profile vm"), "{message}");
 
     append_test_log(&log, "devcontainer target refused the VM-only selector");
 }
@@ -12742,7 +12747,7 @@ fn image_artifact_starting_point_with_local_target_is_refused_before_launch() {
         "{message}"
     );
     assert!(
-        message.contains("--sandbox-type vm (or --sandbox-type devcontainer)"),
+        message.contains("--sandbox-profile vm (or --sandbox-profile devcontainer)"),
         "{message}"
     );
 
@@ -12807,27 +12812,27 @@ fn starting_point_modes_and_snapshot_ids_stay_accepted_on_local_targets() {
 
 #[test]
 #[serial_test::parallel(env)]
-fn non_local_sandbox_type_without_a_sandbox_is_refused_before_launch() {
+fn non_local_sandbox_type_with_no_sandbox_is_refused_before_launch() {
     let log = create_test_log("non-local-sandbox-type-without-sandbox-refused");
     let _failure_log = FailureLog(log.clone());
 
-    let args = execution_target_args(false, "vm", "auto", "auto");
-    assert_eq!(args.execution_target(), ExecutionTarget::Host);
-
-    let error = args
-        .validate_args()
-        .expect_err("--sandbox-type vm without --sandbox must be refused");
+    // `--sandbox-type vm` now selects the `vm` profile by itself (it no longer
+    // needs `--sandbox`), so the contradiction that remains is selecting it
+    // beside `--no-sandbox`: refused, not run on the host.
+    let mut args = capture_test_args("claude", &["--sandbox-type", "vm", "--no-sandbox"]);
+    args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    let error = args.resolve_sandbox(&[]).expect_err("two selections must be refused");
     let message = format!("{error:#}");
-    assert!(
-        message.contains("--sandbox-type vm selects a non-local execution target"),
-        "{message}"
-    );
-    assert!(
-        message.contains("the agent would run directly on the host"),
-        "{message}"
-    );
+    assert!(message.contains("sandbox_keys_conflict"), "{message}");
+    assert!(message.contains("--no-sandbox"), "{message}");
 
-    append_test_log(&log, "unsandboxed non-local sandbox type refused");
+    // Alone, it selects the VM target.
+    let mut args = capture_test_args("claude", &["--sandbox-type", "vm"]);
+    args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    args.resolve_sandbox(&[]).expect("resolves");
+    assert_eq!(args.execution_target(), ExecutionTarget::Vm);
+
+    append_test_log(&log, "a non-local sandbox type beside --no-sandbox refused");
 }
 
 #[tokio::test]
@@ -17886,23 +17891,33 @@ fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
         args: AgentStartArgs,
     }
 
-    let default = Wrapper::parse_from(["cmd", "--agent", "claude"]);
+    let mut default = Wrapper::parse_from(["cmd", "--agent", "claude"]).args;
+    assert_eq!(default.sandbox_overrides.mode, None, "no flag, no override");
+    set_test_sandbox(&mut default, "local");
     assert_eq!(
-        default.args.sandbox_mode,
+        default.sandbox_mode(),
         crate::sandbox::SandboxModeArg::Dynamic,
         "`ah agent start` must still build the dynamic posture when nothing asks for another, \
          or every existing sandboxed launch changes behaviour"
     );
     assert_ne!(
-        ah_config_types::sandbox::SandboxMode::from(default.args.sandbox_mode),
+        ah_config_types::sandbox::SandboxMode::from(default.sandbox_mode()),
         ah_config_types::sandbox::SandboxMode::Static,
         "the posture the default converts to must not be the sealed one: \
          `create_sandbox_from_args_with_cgroup_root` takes `static_mode` from this conversion"
     );
 
-    let chosen = Wrapper::parse_from(["cmd", "--agent", "claude", "--sandbox-mode", "static"]);
+    // `--sandbox-mode` (the REST server's spelling) is `--mode`.
+    let mut chosen =
+        Wrapper::parse_from(["cmd", "--agent", "claude", "--sandbox-mode", "static"]).args;
     assert_eq!(
-        chosen.args.sandbox_mode,
+        chosen.sandbox_overrides.mode,
+        Some(crate::sandbox::SandboxModeArg::Static)
+    );
+    chosen.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+    chosen.resolve_sandbox(&[]).expect("resolves");
+    assert_eq!(
+        chosen.sandbox_mode(),
         crate::sandbox::SandboxModeArg::Static,
         "the sealed posture the safety-prompt gate's sandbox condition needs has to be \
          reachable by name"
@@ -18558,7 +18573,10 @@ fn blacklist_and_mount_ro_reach_the_launch_or_are_refused() {
             "/srv/root/own-report",
         ],
     );
-    assert_eq!(args.blacklist, vec![PathBuf::from("/srv/root")]);
+    assert_eq!(
+        args.sandbox_overrides.blacklist,
+        vec![PathBuf::from("/srv/root")]
+    );
     assert_eq!(args.mount_ro, vec![PathBuf::from("/srv/root/own-trace")]);
 
     let problem = |linux: bool, mode, blacklist: &[&str], mount_ro: &[&str]| {

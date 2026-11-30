@@ -53,17 +53,151 @@ runs. ⚠ Today only `local` is implemented; see
 ah sandbox [OPTIONS] [--] <COMMAND> [ARGS...]
 ```
 
-Runs `<COMMAND>` inside a sandboxed environment with filesystem isolation, resource limits, and network restrictions. Configuration is loaded with the standard precedence hierarchy:
+Runs `<COMMAND>` inside a sandboxed environment with filesystem isolation, resource limits, and network restrictions. The command first reduces its [selection and override flags](#sandbox-profile-selection-and-shared-flags), the `AH_SANDBOX_*` [environment variables](#environment-variables) and the layered configuration to one [`SandboxSpec`](../Sandboxing/Sandbox-Spec.md), with this precedence:
 
 ```text
-CLI flags > Environment variables > CLI config file > Repo-local config > Repo config > User config > System config
+CLI flags > AH_SANDBOX_* environment variables > CLI config file > Repo-local config > Repo config > User config > System config
 ```
 
 ---
 
 ## Options
 
+### Sandbox Profile Selection and Shared Flags
+
+Every command that launches work (`ah sandbox`, `ah agent start`, the direct
+launchers `ah claude`/`ah codex`/…, `ah task create`, and the remote-session
+commands `ah ssh`/`ah winrm`) accepts **one** selection flag set and **one**
+override flag group, with the same values and defaults, and reduces them to a
+`SandboxSpec` through the same resolver
+([Sandbox-Spec § Reduction at the edge](../Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)).
+Profiles and their resolution are specified in the
+[Sandbox Profile Catalog](../Sandboxing/Sandbox-Profile-Catalog.md).
+
+```text
+SELECTION (every launching command):
+  --sandbox-profile <NAME>    Select a sandbox profile by name
+  --sandbox[=<NAME>]          Same as --sandbox-profile; a bare --sandbox asks for
+                              a sandbox and selects the default profile
+  --no-sandbox                Same as --sandbox-profile disabled
+  --print-sandbox-spec        Print the resolved spec as JSON and exit
+
+DEPRECATED ALIASES (accepted with a warning naming the replacement):
+  --sandbox-type <KIND>       → --sandbox-profile <KIND> (the built-in of that name)
+  ah sandbox --type <KIND>    → --sandbox-profile <KIND>
+  --sandbox none              → --no-sandbox
+
+OVERRIDES (every launching command; applied over the profile under its
+`overrides` policy):
+  --mode <dynamic|static>     sandbox.mode (`--sandbox-mode` is accepted as an alias)
+  --allow-network <BOOL>      sandbox.allow-network (≡ network = host | none)
+  --allow-containers <BOOL>   sandbox.containers
+  --allow-vms <BOOL>          sandbox.vm
+  --allow-kvm <BOOL>          sandbox.allow-kvm
+  --debug <BOOL>              sandbox.debug
+  --no-escape                 sandbox.allow-escape = false
+  --mmap-exec-policy <P>      sandbox.mmap-exec-policy
+  --mmap-exec-allow <PATH>    sandbox.mmap-exec-allowlist (repeatable)
+  --mount-rw <PATH>           sandbox.rw-paths (repeatable)
+  --overlay <PATH>            sandbox.overlay-paths (repeatable)
+  --blacklist <PATH>          sandbox.blacklist-paths (repeatable)
+  --tmpfs-size <SIZE>         sandbox.tmpfs-size
+  --pids-max <N>              sandbox.limits.pids-max
+  --memory-max <SIZE>         sandbox.limits.memory-max
+  --memory-high <SIZE>        sandbox.limits.memory-high
+  --cpu-max "<QUOTA> <PERIOD>" sandbox.limits.cpu-max
+```
+
+- `<BOOL>` takes `yes`/`no`, `true`/`false`, `1`/`0` or `y`/`n`. An override
+  flag replaces the field (a repeatable path flag replaces the list); a field
+  no flag sets keeps the profile's or the configuration's value.
+- `--sandbox` takes its value with `=` (`--sandbox=public-intake`), so a bare
+  `--sandbox` before a prompt or a positional argument never consumes it.
+  `ah task` and `ah ssh`/`ah winrm`, whose `--sandbox` always took a value, also
+  accept it as a separate word (`--sandbox local`).
+- The deprecated aliases warn once per invocation, on stderr, naming the
+  replacement; the children a launch re-executes (its recorder's agent, a
+  detached run) do not repeat the warning.
+- Environment: `AH_SANDBOX_PROFILE` selects a profile below the flags and above
+  the configuration's `sandbox.profile`; the documented `AH_SANDBOX_*` override
+  variables ([Environment Variables](#environment-variables)) apply below the
+  flags. An empty variable is unset.
+- Selecting more than one of `--sandbox-profile`, `--sandbox=<NAME>`,
+  `--no-sandbox` and a deprecated alias, with different values, is exit code `2`
+  (`sandbox_keys_conflict`); so is a bare `--sandbox` with `--no-sandbox`. On a
+  direct launcher a native sandbox-bypass flag (`--dangerously-skip-permissions`,
+  …) implies `--no-sandbox`, so an explicit selection of another profile beside
+  it is refused the same way.
+- A resolution error (unknown profile, widening override of a `tighten-only`
+  profile, invalid value) is exit code `2`. The message starts with the error's
+  id (`sandbox_profile_unknown`, `sandbox_override_widens_profile`, …) and names
+  the key, the flag, variable or layer, and the profile; an unknown profile lists
+  the names that resolve in this scope, and a policy-floor refusal (a
+  third-party grant's `third_party_*` ids) points at `ah config --explain-security`.
+- A spec the selected backend cannot enforce is refused before launch, with exit
+  code `2` and the unenforceable field named
+  ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
+  Until backend admission lands (SBP-M4..M6) the launch paths enforce
+  `network = none | host`, `host-view = full`, the path classes, `mode`, nesting,
+  `tmpfs-size` and the `pids`/`memory`/`cpu` limits; a spec with an egress
+  allowlist, brokered egress, another `host-view`, a `confinement` profile or an
+  `io-max` throttle is refused with `sandbox_field_not_enforced` naming the
+  field. `ah sandbox` runs only the `local` kind and `ah task create` only `local`
+  and `disabled`; another kind is refused the same way, naming `backend`.
+- With no selection, every command uses the built-in `local` profile. Running
+  unsandboxed always takes an explicit `--no-sandbox` (or `disabled`), on
+  `ah agent start` and `ah task create` too. A launch with a server target
+  (`--server`, `--api-base-url`) runs under the executor's own isolation: only
+  an explicit selection or override is a request about it, and is refused while
+  it cannot be forwarded.
+- The default above is the commands'. A launch the execution core (`ah-core`,
+  `TaskLaunchParams`) builds for another surface carries that surface's
+  request: a resolved spec (`ah task create` always passes one), a profile
+  name (the TUI always passes one, `disabled` included), or nothing. With
+  nothing the agent's command says `--no-sandbox`, for `ah agent start` as for
+  the direct launchers and `ah acp client`, so a caller that asks for nothing
+  keeps the unsandboxed launch it had before SBP-M3. ☐ Spec gap: which profile
+  such a surface selects by default is not specified here; the TUI's picker is
+  SBP-M9.
+- `--print-sandbox-spec` prints the resolved `SandboxSpec` as its RFC 8785
+  canonical JSON form on one line of stdout (so the SHA-256 of the line is the
+  spec's digest) and exits `0` without launching or creating anything, or exits
+  `2` with the resolution error. It answers before backend admission, so it
+  prints a spec the command would then refuse to launch. It is accepted by every
+  launching command and is what the cross-command parity test drives.
+- `--resolved-sandbox-spec <PATH>` is hidden and internal: a parent process
+  passes an already-resolved spec, the child reads and re-validates it and does
+  not resolve again, and it conflicts with every flag above
+  ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)).
+- Each command resolves against the configuration layers of the launch's
+  repository: the global `--repo` (`ah sandbox`, `ah task create`, `ah ssh`) or
+  `--cwd` (`ah agent start`, the direct launchers) when given, else the current
+  directory, so a repository's `.agents/config.toml` profiles and `[sandbox]`
+  keys apply wherever the command runs in it. `ah sandbox` and `ah task create`
+  also read the global `--config` file layer. For the same flags, environment
+  and repository every command therefore produces the same spec digest.
+- `--vm-orchestrator` and `--vm-guest-os` (`ah agent start`, the launchers)
+  stay launcher flags: they name adapters (`gosti`, `aws-ec2`, `kube-pod`, …)
+  that the spec's `VmOrchestrator` does not have. Left at `auto`, they take the
+  `vm` profile's `vm-orchestrator` / `vm-guest-os`.
+- `ah ssh` / `ah winrm`: the flags select the spec the session's agent runs
+  under, exactly as for `ah task create`, which they launch through. An
+  explicit selection (`--sandbox[=<NAME>]`, `--sandbox-profile <NAME>`) also
+  selects the remote daemon's sandboxed backend (the AgentHarborFS overlay
+  plus the named profile, [task.md § ah ssh](task.md#ah-ssh--ah-winrm-ssh-remote-sessions));
+  with no selection the remote backend stays in place.
+  `approval: pending`: SSH-Remote-Sessions §1.3 makes a remote session in-place
+  with no sandbox by default, while this section makes `local` the default
+  profile of every launching command. Until a human decides, the agent of an
+  `ah ssh` session runs under the resolved spec (by default `local`) on the
+  launching host, the remote backend is chosen only by an explicit selection,
+  and the spec's host-relative resources are resolved against the launching
+  host, not the remote one.
+
 ### Execution Mode & Security
+
+The following flags are the [override group](#sandbox-profile-selection-and-shared-flags)
+as `ah sandbox` documents them.
 
 - `--mode <dynamic|static>`:
   Selects the sandbox access mode:
@@ -76,11 +210,16 @@ CLI flags > Environment variables > CLI config file > Repo-local config > Repo c
 - `--allow-vms <BOOL>`:
   Permit nested virtual machine workloads inside the sandbox using user-mode networking.
 - `--allow-kvm <BOOL>`:
-  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux).
+  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`.
 - `--seccomp <BOOL>`:
-  Enable seccomp system call filtering (Linux, default: `yes`).
+  Accepted for compatibility and has no effect: seccomp-based file access
+  gating is the dynamic mode (`--mode dynamic`), which enables it
+  ([Sandbox-Spec § The type](../Sandboxing/Sandbox-Spec.md#the-type)). It is
+  not an override flag of the shared group. `ah agent start --seccomp` /
+  `--seccomp-debug` remain that launcher's own flags until SBP-M4 lowers the
+  access mode uniformly.
 - `--debug <BOOL>`:
-  Allow in-sandbox debugging operations (e.g., `ptrace`, `/proc/<pid>/mem`). Confined strictly to child processes inside the sandbox session. Defaults to `false` for untrusted sessions.
+  Allow in-sandbox debugging operations (e.g., `ptrace`, `/proc/<pid>/mem`). Confined strictly to child processes inside the sandbox session. Defaults to the profile's `debug` (`true` for the built-in `local`).
 - `--no-escape`:
   Disable the supervisor-mediated escape hatch. Guarantees no interactive privilege escalation can be requested (recommended for CI pipelines and automated test runs).
 
@@ -162,7 +301,9 @@ With `--via-daemon`/`--detach`, the options that only make sense for an
 interactive in-process sandbox are **rejected with an error rather than
 ignored**: `--mode dynamic`, `--allow-vms`, `--seccomp`, `--debug`,
 `--mmap-exec-*`, `--mount-rw`, `--overlay`, `--blacklist`,
-`--agentharborfs-socket`, `--branch`.
+`--agentharborfs-socket`, `--branch`, `--resolved-sandbox-spec`, and a selection
+of any profile other than `local` (a sandbox job runs the local substrate).
+`--print-sandbox-spec` answers before the daemon is contacted.
 
 The lifecycle, TTL, cleanup and REST endpoints a job goes through are
 specified in [Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md);
@@ -173,10 +314,16 @@ daemon discovery and on-demand start in
 
 ## Environment Variables
 
-All sandbox parameters may be configured or overridden using `AH_SANDBOX_*` environment variables:
+Every launching command reads these `AH_SANDBOX_*` variables into its sandbox
+request, below its flags and above every configuration layer. They are not a
+configuration layer: `ah config` does not show them (the configuration's
+environment layer has flat keys and no `[sandbox]` table), and
+`AH_SANDBOX_PROFILE` never reaches the merged document, where it would collide
+with the legacy `[[sandbox-profile]]` list. Booleans take the flags' spellings.
 
 | Variable                        | Config Key                   | Description                            |
 | :------------------------------ | :--------------------------- | :------------------------------------- |
+| `AH_SANDBOX_PROFILE`            | `sandbox.profile`            | Profile to select                      |
 | `AH_SANDBOX_MODE`               | `sandbox.mode`               | `dynamic` or `static`                  |
 | `AH_SANDBOX_DEBUG`              | `sandbox.debug`              | Boolean toggle for ptrace/debugging    |
 | `AH_SANDBOX_ALLOW_NETWORK`      | `sandbox.allow-network`      | Boolean toggle for network egress      |
@@ -193,15 +340,15 @@ All sandbox parameters may be configured or overridden using `AH_SANDBOX_*` envi
 
 ## Exit Codes
 
-| Exit Code | Meaning                                                                                |
-| :-------- | :------------------------------------------------------------------------------------- |
-| `0`       | Target command completed successfully with exit code 0.                                |
-| `1`       | Command execution failed, or general sandbox error.                                    |
-| `2`       | Invalid command-line arguments or incompatible flags.                                  |
-| `126`     | Target command found but cannot execute (permission denied in sandbox).                |
-| `127`     | Target command not found inside the sandboxed filesystem view.                         |
-| `137`     | Child process terminated by `SIGKILL` (typically cgroup OOM containment).              |
-| `N`       | When `<COMMAND>` exits with non-zero status `N`, `ah sandbox` propagates `N` verbatim. |
+| Exit Code | Meaning                                                                                                                                                                                                 |
+| :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `0`       | Target command completed successfully with exit code 0.                                                                                                                                                 |
+| `1`       | Command execution failed, or general sandbox error.                                                                                                                                                     |
+| `2`       | Invalid command-line arguments or incompatible flags; a refused sandbox selection, resolution or unenforceable spec field ([§ Sandbox Profile Selection](#sandbox-profile-selection-and-shared-flags)). |
+| `126`     | Target command found but cannot execute (permission denied in sandbox).                                                                                                                                 |
+| `127`     | Target command not found inside the sandboxed filesystem view.                                                                                                                                          |
+| `137`     | Child process terminated by `SIGKILL` (typically cgroup OOM containment).                                                                                                                               |
+| `N`       | When `<COMMAND>` exits with non-zero status `N`, `ah sandbox` propagates `N` verbatim.                                                                                                                  |
 
 A `<COMMAND>` killed by signal `N` makes `ah sandbox` exit with `128 + N`, as a
 shell reports it; `ah sandbox` is not itself killed. It finishes its own
@@ -236,6 +383,13 @@ Attach to a designated AgentHarborFS branch with custom writable carve-outs:
 ah sandbox --branch br_01hz89k2 --mount-rw ./build_cache -- make release
 ```
 
+Run under a named profile, and print the spec it resolves to:
+
+```shell
+ah sandbox --sandbox-profile default-tight -- make test
+ah sandbox --sandbox-profile default-tight --pids-max 512 --print-sandbox-spec -- true
+```
+
 Run the same command as a daemon sandbox job (auto-starts the daemon):
 
 ```shell
@@ -253,61 +407,6 @@ Fire-and-forget job with a lifetime and labels; prints the job JSON:
 ```shell
 ah sandbox --detach --ttl 3600 --job-name build-42 --label pool=ci -- make test
 ```
-
----
-
-## Planned Changes: Sandbox Profile Selection and Shared Flags
-
-☐ Planned (SBP-M3). Every command that launches work (`ah sandbox`,
-`ah agent start`, the direct launchers `ah claude`/`ah codex`/…, `ah task`,
-`ah remote`) accepts **one** selection flag set and **one** override flag group,
-with the same values and defaults, and reduces them to a `SandboxSpec` through
-the same resolver
-([Sandbox-Spec § Reduction at the edge](../Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)).
-Profiles and their resolution are specified in the
-[Sandbox Profile Catalog](../Sandboxing/Sandbox-Profile-Catalog.md).
-
-```
-SELECTION (every launching command):
-  --sandbox-profile <NAME>    Select a sandbox profile by name
-  --sandbox[=<NAME>]          Same as --sandbox-profile; a bare --sandbox selects
-                              the default profile (launching commands only)
-  --no-sandbox                Same as --sandbox-profile disabled
-
-DEPRECATED ALIASES (accepted with a warning naming the replacement):
-  --sandbox-type <KIND>       → --sandbox-profile <KIND> (the built-in of that name)
-  ah sandbox --type <KIND>    → --sandbox-profile <KIND>
-  ah task --sandbox none      → --no-sandbox
-
-OVERRIDES (every launching command; applied over the profile under its
-`overrides` policy):
-  --mode, --allow-network, --allow-containers, --allow-vms, --allow-kvm,
-  --seccomp, --debug, --no-escape, --mmap-exec-policy, --mmap-exec-allow,
-  --mount-rw, --overlay, --blacklist, --tmpfs-size,
-  --pids-max, --memory-max, --memory-high, --cpu-max
-```
-
-- Environment: `AH_SANDBOX_PROFILE` ↔ `sandbox.profile`. The `AH_SANDBOX_*`
-  variables above keep their keys.
-- Selecting more than one of `--sandbox-profile`, `--sandbox=<NAME>`,
-  `--no-sandbox` and a deprecated alias, with different values, is exit code `2`.
-- A resolution error (unknown profile, widening override of a `tighten-only`
-  profile, invalid value) is exit code `2`. The message names the key, the flag
-  or layer, and the profile.
-- A spec the selected backend cannot enforce is refused before launch, with exit
-  code `2` and the unenforceable field named
-  ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
-- With no selection, every command uses the built-in `local` profile. Running
-  unsandboxed always takes an explicit `--no-sandbox` (or `disabled`); this
-  changes the defaults of `ah agent start` and `ah task`, which run unsandboxed
-  today.
-- `--print-sandbox-spec` prints the resolved `SandboxSpec` as JSON on stdout and
-  exits `0` without launching anything, or exits `2` with the resolution error.
-  It is accepted by every launching command and is what the cross-command parity
-  test drives.
-- `--resolved-sandbox-spec <PATH>` is hidden and internal: a parent process
-  passes an already-resolved spec, and it conflicts with every flag above
-  ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)).
 
 ---
 

@@ -221,6 +221,7 @@ impl Fixture {
             &[
                 "agent",
                 "start",
+                "--no-sandbox",
                 "--agent",
                 "gemini",
                 "--non-interactive",
@@ -1242,6 +1243,7 @@ fn e2e_practices_builtin_resolves_through_the_ah_lib_overlay_flag() {
         &[
             "agent",
             "start",
+            "--no-sandbox",
             "--ah-lib-overlay",
             &overlay,
             "--agent",

@@ -236,6 +236,58 @@ fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(Stri
     insert_outer_recorder_args(args, recorder_metadata_args_from_env(env_vars));
 }
 
+/// The hidden flag a parent hands its resolved sandbox spec to the agent
+/// process with (`specs/CLI/sandbox.md`, `--resolved-sandbox-spec`).
+pub const RESOLVED_SANDBOX_SPEC_FLAG: &str = "--resolved-sandbox-spec";
+
+/// The file a session's resolved sandbox spec is written to: inside the
+/// session directory (`{base}/recordings/{session_id}/`, `specs/Local-Mode.md`
+/// §3.4), so it lives and is cleaned up with the session.
+pub fn resolved_sandbox_spec_path(session_id: &str) -> Result<PathBuf, String> {
+    if session_id.is_empty()
+        || session_id.contains(['/', '\\'])
+        || session_id == "."
+        || session_id == ".."
+    {
+        return Err(format!(
+            "{session_id:?} is not a session id a directory can be named after"
+        ));
+    }
+    let base = AgentExecutor::get_recordings_dir().map_err(|error| error.to_string())?;
+    Ok(base.join(session_id).join("sandbox-spec.json"))
+}
+
+/// Write `spec` (its RFC 8785 canonical JSON form) where
+/// [`resolved_sandbox_spec_path`] names it, readable by its owner only, and
+/// return the path.
+fn write_resolved_sandbox_spec(
+    spec: &ah_domain_types::sandbox::SandboxSpec,
+    session_id: &str,
+) -> Result<PathBuf, String> {
+    let path = resolved_sandbox_spec_path(session_id)?;
+    let fail = |error: std::io::Error| {
+        format!(
+            "cannot write the resolved sandbox spec to {}: {error}",
+            path.display()
+        )
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    use std::io::Write as _;
+    let mut file = options.open(&path).map_err(fail)?;
+    file.write_all(spec.canonical_json().as_bytes()).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    Ok(path)
+}
+
 /// The one place an agent launcher's final command line is assembled:
 /// [`AgentExecutor::get_agent_command`], the sandbox/extra arguments, and the
 /// recorder output-path and native-home rewrites. Both the real spawn and the
@@ -287,7 +339,16 @@ fn assemble_launch_command(
     // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
     // added, rather than passing `--sandbox` (which launchers don't accept).
     if !extra_cli_args.is_empty() {
-        let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
+        // `get_agent_command` writes `--no-sandbox` for every agent; a caller
+        // asking for a sandbox (`--sandbox`, the launcher sentinel, or a
+        // handed-over spec) replaces it, since the selection flags conflict.
+        let has_enable_sandbox = extra_cli_args.iter().any(|a| {
+            a == "__enable_sandbox"
+                || a == "--sandbox"
+                || a.starts_with("--sandbox=")
+                || a == "--sandbox-profile"
+                || a == RESOLVED_SANDBOX_SPEC_FLAG
+        });
         if has_enable_sandbox {
             command_args.retain(|a| a != "--no-sandbox");
         }
@@ -684,12 +745,16 @@ impl AgentExecutor {
                 "--no-sandbox".to_string(),
             ]
         } else {
+            // `ah agent start` sandboxes by default (the built-in `local`
+            // profile), like the launchers: a launch here is unsandboxed
+            // unless the caller asks for a sandbox, which replaces this flag.
             vec![
                 exe_path.clone(),
                 "agent".to_string(),
                 "start".to_string(),
                 "--agent".to_string(),
                 agent_type.to_string(),
+                "--no-sandbox".to_string(),
             ]
         };
 
@@ -1092,32 +1157,24 @@ impl AgentExecutor {
 
         // Sandbox settings.
         //
-        // `get_agent_command` always adds `--no-sandbox` for launcher/ACP commands
-        // (since sandbox is on by default for those). When sandbox IS requested via
-        // a sandbox_profile, we need to remove the `--no-sandbox` flag that was
-        // added earlier, and for `ah agent start` we add `--sandbox`.
-        let is_acp = agent_cli_arg.eq_ignore_ascii_case("acp");
-        let is_launcher = agent_type_has_direct_launcher(agent_cli_arg);
-        let uses_launcher_sandbox_semantics = is_launcher || is_acp;
-
-        if let Some(sandbox_profile) = params.sandbox_profile() {
-            if sandbox_profile == "disabled" {
-                // No sandbox requested.
-                // For launchers: --no-sandbox was already added by get_agent_command.
-                // For `ah agent start`: sandbox is off by default, no flag needed.
-            } else {
-                // Sandbox IS requested — enable it.
-                if uses_launcher_sandbox_semantics {
-                    // Remove the --no-sandbox that get_agent_command added.
-                    agent_args.retain(|a| a != "--no-sandbox");
-                } else {
-                    // `ah agent start` needs explicit --sandbox
-                    agent_args.push("--sandbox".to_string());
-                }
-
-                // Add sandbox type if non-default
+        // `get_agent_command` adds `--no-sandbox` for every agent command, so
+        // a launch with no sandbox request runs unsandboxed. A resolved spec
+        // (the launching command reduced its flags and configuration to it,
+        // `specs/Sandboxing/Sandbox-Spec.md` § Crossing process boundaries)
+        // is handed to the agent process as a file in the session directory,
+        // and the child does not resolve again; the selection flags conflict
+        // with it, so `--no-sandbox` goes. A bare profile name (REST, the TUI)
+        // is passed as `--sandbox-profile`.
+        if let Some(spec) = params.sandbox_spec() {
+            let path = write_resolved_sandbox_spec(spec, session_id)?;
+            agent_args.retain(|a| a != "--no-sandbox");
+            agent_args.push(RESOLVED_SANDBOX_SPEC_FLAG.to_string());
+            agent_args.push(path.to_string_lossy().into_owned());
+        } else if let Some(sandbox_profile) = params.sandbox_profile() {
+            if sandbox_profile != "disabled" {
+                agent_args.retain(|a| a != "--no-sandbox");
                 if !sandbox_profile.is_empty() && sandbox_profile != "local" {
-                    agent_args.push("--sandbox-type".to_string());
+                    agent_args.push("--sandbox-profile".to_string());
                     agent_args.push(sandbox_profile.to_string());
                 }
             }

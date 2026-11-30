@@ -242,6 +242,7 @@ impl LaunchFixture {
         let mut args = vec![
             "agent",
             "start",
+            "--no-sandbox",
             "--agent",
             "claude",
             "--role",

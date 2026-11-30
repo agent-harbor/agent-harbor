@@ -5905,9 +5905,12 @@ async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::
     let ah_cli::acp::AcpSubcommands::Client(client_args) = acp_args.command else {
         panic!("expected ACP client command");
     };
-    assert_eq!(client_args.common.allow_containers, Some(false));
-    assert_eq!(client_args.common.allow_vms, Some(false));
-    assert_eq!(client_args.common.allow_kvm, Some(false));
+    assert_eq!(
+        client_args.common.sandbox_overrides.allow_containers,
+        Some(false)
+    );
+    assert_eq!(client_args.common.sandbox_overrides.allow_vms, Some(false));
+    assert_eq!(client_args.common.sandbox_overrides.allow_kvm, Some(false));
 
     Ok(())
 }
@@ -5967,18 +5970,18 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         .into_agent_start_args(ah_domain_types::AgentSoftware::Claude)?;
     assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
     assert_eq!(
-        claude.common.sandbox_mode,
+        claude.common.sandbox_overrides.mode,
         Some(ah_cli::sandbox::SandboxModeArg::Static)
     );
     assert_eq!(
-        claude.common.mount_rw,
+        claude.common.sandbox_overrides.mount_rw,
         vec![std::path::PathBuf::from("/srv/report")]
     );
     assert!(claude.common.read_only_workspace);
     // Before they were emitted, a task's `blacklist-paths` was stored on the
     // session and hid nothing.
     assert_eq!(
-        claude.common.blacklist,
+        claude.common.sandbox_overrides.blacklist,
         vec![
             std::path::PathBuf::from("/srv/traces"),
             std::path::PathBuf::from("/home/operator")
@@ -5989,7 +5992,10 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         vec![std::path::PathBuf::from("/srv/traces/own")]
     );
     // And they reach the launch the launcher builds.
-    assert_eq!(start.blacklist, claude.common.blacklist);
+    assert_eq!(
+        start.sandbox_overrides.blacklist,
+        claude.common.sandbox_overrides.blacklist
+    );
     assert_eq!(start.mount_ro, claude.common.mount_ro);
 
     // No list and the default posture: no flags, as before.

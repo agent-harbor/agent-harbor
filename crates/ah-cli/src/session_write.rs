@@ -197,6 +197,15 @@ pub enum SessionOp {
         mount_path: PathBuf,
         bound_clone: Option<(PathBuf, String)>,
     },
+    /// `RunSessions::record_sandbox_spec`: the spec the session runs under
+    /// and its digest (`specs/Sandboxing/Sandbox-Spec.md` § Crossing process
+    /// boundaries).
+    RecordSandboxSpec {
+        /// The spec's canonical JSON form.
+        spec: String,
+        /// `sha256:<hex>` of it.
+        digest: String,
+    },
     /// `RunSessions::refuse_a_held_name_for_launch`: the early name check of a
     /// launch (SH-AREQ5).
     RefuseAHeldName {
