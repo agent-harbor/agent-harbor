@@ -77,6 +77,10 @@ or behavior update:
 - Ensure the change is cleanly recorded in the governing spec/milestone Review Record and in a
   short `.ah/manager-journal/` entry citing the exact file paths and commit SHAs (`FM-AREQ26`,
   `FM-AREQ29`).
-- Because the Task Details **Spec Changes** review tab surfaces `AREQ` deltas and
-  wide-blast-radius changes at a glance with 1-click **Undo** and **Request Changes**
-  buttons, prefer making a well-documented, reversible forward step over halting the fleet.
+- Because the Task Details **Changes** sidebar (its **Requirements** and **Specs** tabs)
+  surfaces `AREQ` deltas and wide-blast-radius changes at a glance with 1-click **Undo** and
+  **Request Changes** buttons, prefer making a well-documented, reversible forward step over
+  halting the fleet. A step is reversible only together with the work built on it: track the
+  sessions and milestones that implement an `AREQ` you record (`ah agent areq track`), and when
+  the developer undoes it, redirect them to the restored text and tell the developer about any
+  work you cannot redirect.

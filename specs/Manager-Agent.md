@@ -2703,7 +2703,12 @@ AREQ card, this key decides only whether the edit lands now; whether it lands
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
      operator rejected it) and a **[Request Changes]** button (which spawns a Manager
-     session with the operator's correction to refine the wording).
+     session with the operator's correction to refine the wording). The Manager
+     session that the notice reaches also undoes what was built on the change: it
+     looks up the sessions and milestones tracked against the AREQ
+     (`ah agent areq show <ID>`) and redirects each one to the restored text, and
+     tells the developer about any it cannot redirect and any landed work that
+     still implements the reverted text.
 
 <a id="the-areq-ledger"></a>
 
