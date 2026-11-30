@@ -522,10 +522,11 @@ add a third variant, which does not exist in the code yet:
 ```rust
     /// `"kind": "workflow"` (planned). The fire creates one workflow task that
     /// runs `workflow_ref` on the Generalized Workflow Engine in a
-    /// server-managed working copy of `repository` in `workspace_id`, with
+    /// working copy of `repository` in `workspace_id` (placed as in §5), with
     /// `input_json` (owner key, scope and resolved options) as its input.
     Workflow {
         workflow_ref: String,          // ah-lib reference, resolved at materialization
+        workflow_digest: String,       // sha256 of the resolved content, pinned at materialization
         workspace_id: WorkspaceId,
         repository: Option<String>,    // canonical repository; None for workspace scope
         input_json: serde_json::Value,
@@ -1349,13 +1350,17 @@ unchanged.
    labelled with the workflow and the owner key, that runs the workflow on the
    Generalized Workflow Engine `ah exec` uses — a
    [workflow task](Task-Orchestration-SDK.md#the-tasks-launch-envelope) with no
-   session of its own — in a server-managed working copy of the scope's
-   repository. No server-side workflow runner exists today: `ah exec` runs the
-   engine only on the client, against the caller's checkout in place, so this
-   addition includes a server-side runner. The workflow receives the owner key,
-   the scope and the resolved options as JSON input. The reference resolves through the ah-lib overlay chain when the
-   schedule is materialized; an unresolvable reference fails reconciliation for
-   that part with a visible error and creates no row.
+   session of its own — in a working copy of the scope's repository. The server
+   orchestrates the task and its execution is placed like a `workflow`
+   operation's: on the server's own executor, and on a hosted deployment on one
+   of the organization's executors, never on the server
+   ([Graph Workflows → Shared operation API](Graph-Workflows.md#shared-operation-api)).
+   The workflow receives the owner key, the scope and the resolved options as
+   JSON input. The reference resolves through the ah-lib overlay chain when the
+   schedule is materialized, and the row pins the content digest it resolved
+   to; every fire runs that pin until the next materialization. An
+   unresolvable reference fails reconciliation for that part with a visible
+   error and creates no row.
 6. **Execution principal.** An owned task fires as its Extension's execution
    principal (see
    [Server-Initiated Workflows → Rules](Server-Initiated-Workflows.md#rules-for-server-initiated-work)),
@@ -1378,9 +1383,14 @@ same execution editor as webhook, persistent-agent, and conversation bindings.
 
 ## Planned Changes: Visually Defined Graph Workflows and Executive / CEO Trajectory Reviews
 
-☐ A Scheduled Task's `workflow` target (§5 above) can point to a **visually defined
-[Graph Workflow](Graph-Workflows.md)** authored in the WebUI or checked into the
-workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
+☐ A Scheduled Task's `workflow` target (§5 above) can point to a registered revision
+of a **visually defined [Graph Workflow](Graph-Workflows.md)**, authored in the WebUI or
+exported to the repository and registered
+([Graph authoring lifecycle](Graph-Workflows.md#graph-authoring-lifecycle)); a
+repository file alone does not authorize execution. The schedule pins the revision when
+it is created or edited, as a trigger binding does
+([Trigger Bindings → Authority, revisions, and replay](Trigger-Bindings.md#authority-revisions-and-replay)),
+and every occurrence runs that pin. Because Graph Workflows
 compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
 shared durable operation API, a scheduled run can execute a multi-stage pipeline with
 **arbitrary gates** — including human approval gates, CI/verification script gates
