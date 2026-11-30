@@ -6,11 +6,11 @@ last_updated: 2026-12-01
 
 # Negotiated Access Standard (NAS)
 
-<!-- cspell:words idempotency idempotent unreachability elicit elicitation preflight sandboxed namespaced stdin canonicalization attenuable attenuation attenuate attenuated attenuates macaroons macaroon biscuit backchannel ciba httpapi downscoped downscoping downscope unattended datatypes ndss -->
+<!-- cspell:words recoverably idempotency idempotent unreachability elicit elicitation preflight sandboxed namespaced stdin canonicalization attenuable attenuation attenuate attenuated attenuates macaroons macaroon biscuit backchannel ciba httpapi downscoped downscoping downscope unattended datatypes ndss -->
 
 > **Status:** ☐ Proposed 2026-12-01. **approval: pending.** A vendor-neutral open
 > standard, written in this repository so that it can be reviewed here and then
-> moved to a neutral home (decision NS1). Agent Harbor's broker is one
+> moved to a neutral home (decision NS1, approved). Agent Harbor's broker is one
 > implementation of it ([Agent Harbor as a host](#agent-harbor-as-a-host)); the
 > normative sections do not depend on Agent Harbor.
 > Tracked in [2026-12-01-Negotiated-Access-Standard.milestones.org](../milestones/2026-12-01-Negotiated-Access-Standard.milestones.org).
@@ -46,10 +46,10 @@ in this order of importance:
 
 Two paths reach the same result for the agent, chosen per service:
 
-| Path                   | When                                                                                                | What the agent's stock tool presents                                                                                        | Who enforces                                                                                                              |
-| ---------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| **V**, vendor-narrowed | The service conforms to [the vendor requirements](#the-vendor-side-granular-scopes-and-attenuation) | A narrowed **vendor** credential, minted by the vendor for the session's scope.                                             | The vendor.                                                                                                               |
-| **B**, broker-issued   | The service does not conform                                                                        | A **broker-issued** granular credential (verb and resource scopes), which the stock tool presents in place of the vendor's. | The broker, which checks each request against the credential and makes the call with the full vendor credential it holds. |
+| Path                   | When                                                                                                | What the agent's stock tool presents                                                                                          | Who enforces                                                                                                              |
+| ---------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **V**, vendor-narrowed | The service conforms to [the vendor requirements](#the-vendor-side-granular-scopes-and-attenuation) | A narrowed **vendor** credential, minted by the vendor for the session's scope.                                               | The vendor.                                                                                                               |
+| **B**, broker-issued   | The service does not conform                                                                        | A **broker-issued** granular credential (action and resource scopes), which the stock tool presents in place of the vendor's. | The broker, which checks each request against the credential and makes the call with the full vendor credential it holds. |
 
 Either way the agent runs the stock tool. A tool that adopts the optional
 [tool-side declarations](#tool-side-declarations-and-discovery) can say more
@@ -78,16 +78,16 @@ Either way the agent runs the stock tool. A tool that adopts the optional
 
 ## Terms
 
-| Term                | Meaning                                                                                                                                              |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **service**         | A SaaS or platform whose API the agent uses (a payments service, a source host).                                                                     |
-| **broker**          | The process outside the sandbox that holds the full credential and issues narrower ones. May be the operator's, an organization's or Agent Harbor's. |
-| **full credential** | The credential the broker holds for a service: the authority from which every narrower one is derived. It is never given to the agent.               |
-| **scope entry**     | One permission: a set of **actions** (verbs) on a set of **resources**, with optional **limits**, and a **mode** (`allow` or `hold`).                |
-| **session grant**   | The scope entries pre-approved for a session at launch.                                                                                              |
-| **access request**  | The agent's request, during the session, for more scope; approved or denied by the operator.                                                         |
-| **held**            | The request was not decided yet; the same request may be sent again later.                                                                           |
-| **operator**        | The person (or policy) who decides an access request or a held request. Not the agent and not the tool.                                              |
+| Term                | Meaning                                                                                                                                                        |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **service**         | A SaaS or platform whose API the agent uses (a payments service, a source host).                                                                               |
+| **broker**          | The process outside the sandbox that holds the full credential and issues narrower ones. May be the operator's, an organization's or Agent Harbor's.           |
+| **full credential** | The credential the broker holds for a service: the authority from which every narrower one is derived. It is never given to the agent.                         |
+| **scope entry**     | One permission: a set of **actions** (the service's own action names) on a set of **resources**, with optional **limits**, and a **mode** (`allow` or `hold`). |
+| **session grant**   | The scope entries pre-approved for a session at launch.                                                                                                        |
+| **access request**  | The agent's request, during the session, for more scope; approved or denied by the operator.                                                                   |
+| **held**            | The request was not decided yet; the same request may be sent again later.                                                                                     |
+| **operator**        | The person (or policy) who decides an access request or a held request. Not the agent and not the tool.                                                        |
 
 ## Prior art
 
@@ -124,7 +124,7 @@ level, but the broker states to the operator which a service lacks.
 
 The requirements:
 
-1. **R1, verb and resource scopes.** A permission is an **action** on a
+1. **R1, action and resource scopes.** A permission is an **action** (the service's own name for it, tagged with a [risk tag](#the-risk-tag)) on a
    **resource**, expressed as an [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)
    `authorization_details` object (`type`, `actions`, `locations`, `identifier`) or an
    equivalent scope string with a resource suffix. Resources are named by an
@@ -162,24 +162,51 @@ A scope entry is the NAS form of an authorization detail:
 ```json
 {
   "service": "payments.example",
-  "actions": ["read", "create"],
+  "actions": ["customers.list", "invoices.create"],
   "resources": ["customer:cus_123", "invoice:*"],
   "limits": { "max_amount": { "value": 5000, "unit": "minor", "currency": "usd" } },
   "mode": "allow"
 }
 ```
 
-| Member      | Rule                                                                                                                                                                                                                                                                         |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `service`   | The service the credential is for.                                                                                                                                                                                                                                           |
-| `actions`   | One or more verbs of the vocabulary: `read`, `create`, `update`, `delete`, `send`, `publish`, `pay`, `admin` (decision NS4). A service's own verbs map onto these.                                                                                                           |
-| `resources` | `type:id` patterns over immutable identifiers; `*` matches one whole identifier of the type and never a `/` or `:`; no pattern crosses a tenant or an account. Entries are combined by union, and where an `allow` and a `hold` entry both match a request, **`hold` wins**. |
-| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests`, `expires`.                                                                                                                                                           |
-| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`.                                                                                            |
+| Member      | Rule                                                                                                                                                                                                                                                                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `service`   | The service the credential is for.                                                                                                                                                                                                                                                                                                                     |
+| `actions`   | One or more of the service's **own action names** (`refunds.create`, `repos.contents.write`); a trailing `.*` matches a family. There is no shared verb set. Instead every action carries one **risk tag** (next table), which the service declares, and which an entry may name in `risks` to cover every action of that tag on the listed resources. |
+| `risks`     | Optional: risk tags (the next section) instead of, or besides, `actions`: every action of those tags on the listed resources.                                                                                                                                                                                                                          |
+| `resources` | `type:id` patterns over immutable identifiers; `*` matches one whole identifier of the type and never a `/` or `:`; no pattern crosses a tenant or an account. Entries are combined by union, and where an `allow` and a `hold` entry both match a request, **`hold` wins**.                                                                           |
+| `limits`    | Optional: `max_amount` (per request; a cumulative cap is the capability model's limit), `max_requests`, `expires`.                                                                                                                                                                                                                                     |
+| `mode`      | `allow` (an in-scope request runs) or `hold` (each in-scope request is held for approval on demand: [the core exchange](#the-hold-approve-and-resume-exchange)). Default `allow`.                                                                                                                                                                      |
 
 A grant is a list of scope entries. The effective authority of a credential is
 **always a subset** of the full credential's, of the organization's ceiling, and of
 what the operator approved.
+
+### The risk tag
+
+A service keeps its own action names, and **tags each action with exactly one
+standard risk tag**. The tag is required: an action without one is not offered, and
+a map entry without one is a load error. The tag is the only vocabulary the standard
+fixes, because it is what policy and the approval screen need to read without
+knowing the service.
+
+| Tag       | The action                                                                   | Default approval (decision NS6) |
+| --------- | ---------------------------------------------------------------------------- | ------------------------------- |
+| `read`    | Returns data and changes nothing.                                            | per scope                       |
+| `write`   | Creates or changes data inside the account, reversibly or recoverably.       | per scope                       |
+| `money`   | Moves, commits or authorizes money, or changes how money is paid.            | per call                        |
+| `send`    | Delivers a message or document to a person outside the account.              | per call                        |
+| `publish` | Makes content visible outside the account (a site, a repository, a listing). | per call                        |
+| `delete`  | Destroys data or revokes access in a way the service cannot undo.            | per call                        |
+| `admin`   | Changes permissions, credentials, members or settings of the account itself. | per call (agent-proposed)       |
+
+When an action fits two tags, the more restrictive default applies (`money`, `send`,
+`publish`, `delete` and `admin` over `write`, and `write` over `read`); a service that
+cannot tell tags it `write` at the latest, never `read`. Policy (the capability
+model's effects and the default approval above) and the approval screen key on the
+tag; the service's own action name is what is shown beside it and what a scope entry
+lists. A tag can be tightened by the operator for one action and never loosened below
+the service's declaration.
 
 ### Path V: a narrowed vendor credential
 
@@ -197,9 +224,11 @@ For a service that does not conform, **the broker implements the standard on the
 vendor's behalf**:
 
 1. The broker issues the agent its own granular credential for the session: an
-   opaque bearer handle (`nas_...`) whose scope entries, lifetime and session are
-   held by the broker, or an attenuable token ([decision NS2](#decisions)). The
-   handle is placed in the variable or file where the stock tool expects the
+   **attenuable token** in the manner of [Biscuit](https://www.biscuitsec.org/) (a signed chain of
+   blocks whose caveats can only narrow it; [decision NS2](#decisions), approved).
+   The token carries the scope entries, the session, the audience (the broker's
+   listener for that session) and an expiry as caveats, and the broker alone holds the
+   key that verifies it. The token is placed in the variable or file where the stock tool expects the
    vendor's credential, in a form the tool accepts (a prefix or shape declared by
    the service's profile).
 2. The stock tool presents it to the vendor's host; the request reaches the
@@ -236,11 +265,21 @@ vendor's behalf**:
    depends on data from the vendor. A request **no map entry matches** is not an
    access question: it is refused as unmapped, with no request-access hint, because
    more scope cannot fix it.
-5. A vendor credential is never in the sandbox. A broker handle works **only on its
-   session's listener**, only for its scope and lifetime, is substituted by the
+5. A vendor credential is never in the sandbox. A broker-issued token works **only on its
+   session's listener** (an audience caveat), only for its scope and lifetime, is substituted by the
    broker's header-only rule (so it is refused in a URL or a body), is redacted from
    logs, proposals and the model's traffic (it appears in an audit record as an id),
    expires, and is revoked at the end of the session at once.
+
+**Widening is re-issue; revocation is lifetime plus a list.** A token is never widened
+in place: an approved request makes the broker sign a new token (a new identifier, the
+wider scope, a fresh expiry) and deliver it where the tool reads its credential
+(decision NS5), and the superseded token goes on the broker's **revocation list**
+until its own expiry. Lifetimes are short (minutes to an hour, refreshed by the
+same delivery), so the list stays small and a revoked or leaked token dies on its
+own. The gate checks the list on every request, and ending a session revokes every
+token of it at once. A tool that cannot take a new credential while running
+restarts, or uses a credential helper.
 
 Path B needs no change at the vendor and no change in the stock tool. It needs a client
 that can use a proxy (or a steered connection) and a certificate bundle, and a
@@ -259,15 +298,15 @@ operator.
 The mechanism is Agent Harbor's [Sudo Broker](Sandboxing/Sudo-Broker.md), applied to
 credentials:
 
-| Sudo broker                                                                                                    | Here                                                                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--allowed-sudo-commands`: commands that run without prompting                                                 | an access-allow option: the **session grant**, the scope entries pre-approved at launch; the launch narrows each service's credential to them.                                                                                                                                                                                                                                        |
-| `--allow-dynamic-sudo`: the agent may request more at runtime                                                  | a dynamic-access option: the agent may **request** more scope at runtime.                                                                                                                                                                                                                                                                                                             |
-| `ah agent request-sudo --command ... --reason ...`: blocks, grants permission, the agent then runs the command | an access-request command (`--service`, `--actions`, `--resources`, `--reason`): blocks, to a bound, until decided; on approval the broker widens the credential and the agent **retries the stock tool**.                                                                                                                                                                            |
-| The policy engine and its decision values                                                                      | The same values: `Allow` (this request for its stated lifetime only), `AllowPersist{Session}` (the same scope again for the rest of the session), `AllowPersist{User}`, `Deny`, `DenyPersist{Session}`. `AllowPersist{User}` is not offered for `pay`, `send`, `publish`, `delete`, `admin` or a `hold` entry, and a user grant is checked against the ceiling again at every launch. |
-| The approval bus shared with the sandbox's access requests                                                     | The same bus: the approver sees a structured request.                                                                                                                                                                                                                                                                                                                                 |
-| Prompt augmentation telling the agent how to ask                                                               | The same: the agent's preamble names the services, the pre-approved scope and the request command.                                                                                                                                                                                                                                                                                    |
-| The audit log                                                                                                  | The same, with the service, the scope entries, the reason, the decision, the lifetime, the verified requesting process and, for every in-scope call, the call itself.                                                                                                                                                                                                                 |
+| Sudo broker                                                                                                    | Here                                                                                                                                                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--allowed-sudo-commands`: commands that run without prompting                                                 | an access-allow option: the **session grant**, the scope entries pre-approved at launch; the launch narrows each service's credential to them.                                                                                                                                                                                                                                                                  |
+| `--allow-dynamic-sudo`: the agent may request more at runtime                                                  | a dynamic-access option: the agent may **request** more scope at runtime.                                                                                                                                                                                                                                                                                                                                       |
+| `ah agent request-sudo --command ... --reason ...`: blocks, grants permission, the agent then runs the command | an access-request command (`--service`, `--actions`, `--resources`, `--reason`): blocks, to a bound, until decided; on approval the broker widens the credential and the agent **retries the stock tool**.                                                                                                                                                                                                      |
+| The policy engine and its decision values                                                                      | The same values: `Allow` (this request for its stated lifetime only), `AllowPersist{Session}` (the same scope again for the rest of the session), `AllowPersist{User}`, `Deny`, `DenyPersist{Session}`. `AllowPersist{User}` is not offered for an action tagged `money`, `send`, `publish`, `delete` or `admin`, or for a `hold` entry, and a user grant is checked against the ceiling again at every launch. |
+| The approval bus shared with the sandbox's access requests                                                     | The same bus: the approver sees a structured request.                                                                                                                                                                                                                                                                                                                                                           |
+| Prompt augmentation telling the agent how to ask                                                               | The same: the agent's preamble names the services, the pre-approved scope and the request command.                                                                                                                                                                                                                                                                                                              |
+| The audit log                                                                                                  | The same, with the service, the scope entries, the reason, the decision, the lifetime, the verified requesting process and, for every in-scope call, the call itself.                                                                                                                                                                                                                                           |
 
 **The access request.** `POST /negotiated-access/v1/requests` on the broker's
 endpoint ([discovery](#tool-side-declarations-and-discovery)), or the command above:
@@ -276,7 +315,7 @@ endpoint ([discovery](#tool-side-declarations-and-discovery)), or the command ab
 {
   "request_id": "6f1c0c9e-5b0d-4c5b-9c1e-2f0f6c3f7a10",
   "service": "source.example",
-  "scope": [{ "actions": ["update"], "resources": ["repo:example/widgets"] }],
+  "scope": [{ "actions": ["repos.contents.write"], "resources": ["repo:example/widgets"] }],
   "ttl_seconds": 3600,
   "reason": "push the fix branch and open a pull request"
 }
@@ -288,7 +327,7 @@ expiry), `deny` (a code and reason), or `held` (the operator has not decided: a
 default) and then answers `held`; the agent asks again with the same `request_id` and gets the
 decision ([the re-send of the core exchange](#the-hold-approve-and-resume-exchange);
 GNAP's pending state and continuation are the model). On `allow` the credential the
-stock tool already uses is **widened in place** (Path B: the broker's handle) or
+stock tool uses is **re-issued** (Path B: the broker issues a new token with the wider scope, and the previous one is added to its revocation list) or
 **replaced** (Path V: a new narrowed vendor credential written where the tool reads
 it); the agent runs the stock command again.
 
@@ -398,9 +437,9 @@ not consent under NAS.
 
 ## Security considerations
 
-- **A handle is not a secret that matters.** A broker-issued credential works only
-  through the broker, only for its session, scope and lifetime, and is revoked at
-  once; copying it out of the sandbox gains nothing beyond what was approved. A
+- **A broker-issued token is not a vendor secret.** It works only
+  through the broker, only for its session, scope and lifetime, and is bounded by a
+  short lifetime and the revocation list; copying it out of the sandbox gains nothing beyond what was approved. A tool may narrow it further offline (an attenuation can only add caveats); it can never widen it, because only the broker can sign a wider one. A
   narrowed vendor credential (Path V) **is** a real vendor credential: its blast radius
   is its scope, its lifetime and the vendor's network restrictions, which the broker
   sets as narrowly as the vendor allows, and the operator sees it as such.
@@ -432,7 +471,7 @@ Three parties are tested, each with language-neutral vectors and a test kit:
   within a stated bound, and that
   the discovery metadata lists the action and resource types.
 - **A broker**: scope subset on every issuance, the access-request exchange (allow,
-  deny, held, re-send, expiry), widening in place, the `insufficient_scope` refusal,
+  deny, held, re-send, expiry), re-issue on widening, the revocation of the superseded token, the `insufficient_scope` refusal,
   the held-request exchange (`428`, one proposal for identical re-sends, exactly once,
   `ambiguous` never re-sent), the ceilings, no credential in the sandbox, and an
   unmapped request outside every scope.
@@ -458,27 +497,36 @@ This section is the only part of this document that names Agent Harbor.
 
 ## Decisions
 
-All **approval: pending**.
+The operator ruled on NS1 to NS5 and NS7 on 2026-12-01; NS6 is the DI7 ruling.
+The document as a whole is still **approval: pending**.
 
 - **NS1: where the standard lives.** This repository now, then a neutral repository
-  under an open foundation once it has a second implementer (proposed); a neutral
-  repository from the start; or an extension of an existing project.
-- **NS2: the broker's credential format.** An opaque handle with its scope held by
-  the broker (proposed: widening in place is a broker-side change, revocation is
-  instant, nothing to leak but a handle), or an attenuable token (macaroon or
-  Biscuit style) that a tool could narrow further offline but whose widening needs a
-  new token.
-- **NS3: licence.** Apache-2.0 for the code and CC BY 4.0 for the document (proposed).
-- **NS4: the verb vocabulary.** `read`, `create`, `update`, `delete`, `send`,
-  `publish`, `pay`, `admin` (proposed), against a smaller set (`read`, `write`,
-  `money`) matching the declaration classes.
+  under an open foundation once it has a second implementer. _Approved 2026-12-01 by
+  ZK (NS1)._
+- **NS2: the broker's credential format.** An **attenuable token** in the manner of
+  Biscuit. Widening is a re-issue; revocation is
+  short lifetimes plus revocation lists ([Path B](#path-b-a-broker-issued-credential)).
+  (Rejected: an opaque handle whose scope the broker holds, which a tool cannot narrow.) _Approved 2026-12-01
+  by ZK (NS2)._
+- **NS3: licence.** Apache-2.0 for the code and CC BY 4.0 for the document. _Approved
+  2026-12-01 by ZK (NS3)._
+- **NS4: the action vocabulary.** There is **no shared verb set**. A service keeps its
+  own action names, and tags each with a required risk tag (`read`, `write`, `money`,
+  `send`, `publish`, `delete`, `admin`); policy and the approval screen key on the
+  tag ([the risk tag](#the-risk-tag)). _Approved 2026-12-01 by ZK (NS4)._ The
+  tie-break between tags and the default for `admin` are agent-proposed within this
+  ruling.
 - **NS5: how a credential is delivered to a stock tool.** An environment variable or
-  file, with a credential-process helper for tools that support one (proposed), so
-  that widening and refresh reach a tool that has already started.
-- **NS6: the default granularity of `approval`.** Per scope for reads and ordinary
-  writes, per call for `money`, `send`, `publish` and `delete` (proposed).
+  file, with a credential-process helper for tools that support one, so that
+  re-issue and refresh reach a tool that has already started. _Approved 2026-12-01 by
+  ZK (NS5)._
+- **NS6: the default granularity of `approval`.** The new explicit **per scope** value
+  is added; the default is per scope for actions tagged `read` and `write`, and per
+  call for `money`, `send`, `publish` and `delete`; existing `approval` settings keep
+  their per-call meaning. _Approved 2026-12-01 by ZK (DI7)._
 - **NS7: first adopters.** One service we do not operate, asked to implement the
   vendor requirements, and one command-line tool, to test the optional declarations.
+  _Approved 2026-12-01 by ZK (NS7)._
 
 ## Cross-References
 

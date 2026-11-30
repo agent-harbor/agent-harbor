@@ -95,7 +95,7 @@ page. Each cell above rests on the pages listed for its vendor.
 ## Distance to the standard
 
 The [Negotiated Access Standard](Negotiated-Access-Standard.md#the-vendor-side-granular-scopes-and-attenuation)
-asks a service for verb-and-resource scopes and for narrowing by API. Its levels:
+asks a service for action-and-resource scopes and for narrowing by API. Its levels:
 **N0** coarse scopes only; **N1** verb scopes per resource type; **N2** N1 and
 credentials pinned to instances (by a person); **N3** N2 and a narrower credential
 minted by API at run time, with a short life (revocation by lineage, limits and metadata are valued extras). The level below is the

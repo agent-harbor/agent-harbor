@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Await the operator's approval of specs/Negotiated-Access-Standard.md (decisions NS1 to NS7). Nothing is built; the broker half is M15 and M16 of the Department SaaS Connectors plan.
+  :next_steps: Await the operator's approval of specs/Negotiated-Access-Standard.md (decisions NS1 to NS7, now ruled on 2026-12-01 and written in). Nothing is built; the broker half is M15 and M16 of the Department SaaS Connectors plan.
   :last_updated: 2026-12-01
   :current_milestone: NM1
-  :executive_summary: A vendor-neutral open standard: services offer verb-and-resource scopes and narrowing by API; a broker holds the full credential and narrows it for a session and on request, negotiated like sudo; a service that does not conform is served by a broker-issued credential; a held, approve and resume exchange covers the per-call decisions. Agent Harbor's broker implements it.
+  :executive_summary: A vendor-neutral open standard: services offer action-and-resource scopes, each action with a required risk tag, and narrowing by API; a broker holds the full credential and narrows it for a session and on request, negotiated like sudo; a service that does not conform is served by a broker-issued credential; a held, approve and resume exchange covers the per-call decisions. Agent Harbor's broker implements it.
   :status: planned
   :END:
 
@@ -31,13 +31,13 @@
    :END:
 
 *** Deliverables
-    - [ ] The operator's rulings on decisions NS1 to NS7 are written into specs/Negotiated-Access-Standard.md.
+    - [X] The operator's rulings on decisions NS1 to NS7 are written into specs/Negotiated-Access-Standard.md (2026-12-01, relayed by fm-mgr).
     - [ ] JSON Schemas for the scope entry, the access request and its three answers, the held-request body and the tool declarations are published beside the spec.
 
 *** Verification
     - test_name: test_nas_schemas_accept_the_spec_examples_and_refuse_their_mutations
       file: crates/negotiated-access/tests/schemas.rs
-      description: Every example JSON of the specification validates against its schema, and a mutation of each (an unknown verb, a resource pattern that crosses a tenant, a missing idempotency key) is refused.
+      description: Every example JSON of the specification validates against its schema, and a mutation of each (an action without a risk tag, a resource pattern that crosses a tenant, a missing idempotency key) is refused.
       status: pending, not written yet
 
 *** Spec Changes

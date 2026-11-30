@@ -6,7 +6,7 @@ last_updated: 2026-11-17
 
 # Pre-Built Department SaaS Connectors and Extension Presets
 
-<!-- cspell:words esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis svcb -->
+<!-- cspell:words attenuable esign docusign pandadoc quickbooks xero hubspot brex intuit soql webflow bluesky ga4 redline redlines battlecards unreviewed exfiltrated iban msas payables BANKTRANSACTION itin firstname lastname rehydrator clis svcb -->
 
 > **Status:** ☐ Proposed. Composes [Extensions](Extensions.md),
 > [Workspace Templates](Workspace-Templates.md),
@@ -5077,23 +5077,24 @@ proxy environment is the only mechanism; Windows is not supported.
 **The route map.** An Extension lists the routes of each gated host. A request is
 matched on the validated `CONNECT` host, then:
 
-| Field             | Meaning                                                                                                                                                                                                                    |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                                                                                                                                     |
-| `method`          | One method or a list.                                                                                                                                                                                                      |
-| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).                                                                                                                  |
-| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                                                                                                                                         |
-| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                                                                                                                                      |
-| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).                                                                                                              |
-| `read_via_post`   | Optional, default false: allows a non-safe method on a `read_only` operation (rule 4 below).                                                                                                                               |
-| `graphql`         | Optional, default false: the route is a GraphQL endpoint (below).                                                                                                                                                          |
-| `failure_when`    | Optional: a JSON pointer whose presence in a `2xx` answer makes it a failed effect (GraphQL `/errors`).                                                                                                                    |
-| `operation`       | The operation name this route is.                                                                                                                                                                                          |
-| `action`          | The verb of the [Negotiated Access Standard](Negotiated-Access-Standard.md#the-scope-entry) this route is (`read`, `create`, `update`, `delete`, `send`, `publish`, `pay`, `admin`). Required once a service takes Path B. |
-| `resource`        | A template over the path captures, the query and the body (`customer:{customer}`) naming the resource the request touches; compared with the credential's scope entries.                                                   |
-| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (for example `Idempotency-Key`).                                                                                                       |
-| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                                                                                                                           |
-| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                                                                                                                          |
+| Field             | Meaning                                                                                                                                                                                                                                                                                                       |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `host`            | One exact host of `allowed_egress_hosts`; no wildcard.                                                                                                                                                                                                                                                        |
+| `method`          | One method or a list.                                                                                                                                                                                                                                                                                         |
+| `path`            | A pattern: literal segments, `{name}` (one segment, captured), `*` (one segment), `**` (rest, last only).                                                                                                                                                                                                     |
+| `query`           | Optional: parameters that must be present, or equal a value, to select this route.                                                                                                                                                                                                                            |
+| `body_format`     | `json`, `form`, `multipart` or `none`; how `arguments.body` is built.                                                                                                                                                                                                                                         |
+| `body_match`      | Optional JSON pointers and values that select among routes sharing a path (a JSON-RPC style `method` member).                                                                                                                                                                                                 |
+| `read_via_post`   | Optional, default false: allows a non-safe method on a `read_only` operation (rule 4 below).                                                                                                                                                                                                                  |
+| `graphql`         | Optional, default false: the route is a GraphQL endpoint (below).                                                                                                                                                                                                                                             |
+| `failure_when`    | Optional: a JSON pointer whose presence in a `2xx` answer makes it a failed effect (GraphQL `/errors`).                                                                                                                                                                                                       |
+| `operation`       | The operation name this route is.                                                                                                                                                                                                                                                                             |
+| `action`          | The service's **own** name for what this route does (`refunds.create`), as the [Negotiated Access Standard](Negotiated-Access-Standard.md#the-scope-entry) lists it in a scope entry. Required once a service takes Path B.                                                                                   |
+| `risk`            | The route's required [risk tag](Negotiated-Access-Standard.md#the-risk-tag): `read`, `write`, `money`, `send`, `publish`, `delete` or `admin`. Required on every route of a service that takes Path B; a missing or unknown tag is a manifest error. Policy and the approval screen key on it (decision NS4). |
+| `resource`        | A template over the path captures, the query and the body (`customer:{customer}`) naming the resource the request touches; compared with the credential's scope entries.                                                                                                                                      |
+| `idempotency`     | Optional: the header the vendor honours and its value, `"{proposal_id}"` by default (for example `Idempotency-Key`).                                                                                                                                                                                          |
+| `forward_headers` | Header names kept in the replay besides `Content-Type` and `Accept` (a vendor's version header).                                                                                                                                                                                                              |
+| `pending`         | Optional: the vendor-shaped body of the pending response (below).                                                                                                                                                                                                                                             |
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
@@ -5314,11 +5315,15 @@ global_flags = [{ flag = "--api-key", arity = 1, forbidden = true }, { flag = "-
 cli = "stripe"
 argv = ["refunds", "create"]
 operation = "stripe.refunds.create"
+action = "refunds.create"      # Path B: the service's own action name
+risk = "money"                 # Path B: the required risk tag
+resource = "charge:{charge}"   # Path B: a template over the parsed flags
 file_args = []
 ```
 
-A command, like a route, names only its operation: the amount, the tier and the
-capability are the operation's, in `[connector_policy]`.
+A command, like a route, names its operation (the amount, the tier and the
+capability are the operation's, in `[connector_policy]`) and, on Path B, the same
+`action`, `risk` and `resource` members as a route.
 
 The classifier matches the leading non-flag words against the trie of `argv`
 entries, skips `global_flags` by their arity, and parses the remaining flags
@@ -5395,6 +5400,9 @@ env = { NODE_USE_ENV_PROXY = "1" }
 server = "stripe-upstream"
 upstream = "create_refund"
 operation = "stripe.refunds.create"
+action = "refunds.create"      # Path B: the service's own action name
+risk = "money"                 # Path B: the required risk tag
+resource = "charge:{charge}"   # Path B: a template over the tool arguments
 ```
 
 The operation's rule in `[connector_policy]` carries the `amount_field`, over
@@ -5632,15 +5640,15 @@ This section says how Agent Harbor's gate becomes that broker.
 
 **Two paths, one experience for the agent.**
 
-| Path                   | When                                                                        | The stock tool presents                                       | Enforcement                                                                                                                                                                 |
-| ---------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **V**, vendor-narrowed | The vendor can mint a narrower credential by API (the standard's level N3). | A narrowed **vendor** credential, minted per session.         | The vendor.                                                                                                                                                                 |
-| **B**, broker-issued   | Every other vendor.                                                         | A **broker-issued** credential with verb and resource scopes. | The broker's gate: it maps each request to a verb and a resource, checks it against the credential's scope entries, and calls the vendor with the full credential it holds. |
+| Path                   | When                                                                        | The stock tool presents                                         | Enforcement                                                                                                                                                                 |
+| ---------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **V**, vendor-narrowed | The vendor can mint a narrower credential by API (the standard's level N3). | A narrowed **vendor** credential, minted per session.           | The vendor.                                                                                                                                                                 |
+| **B**, broker-issued   | Every other vendor.                                                         | A **broker-issued** credential with action and resource scopes. | The broker's gate: it maps each request to a verb and a resource, checks it against the credential's scope entries, and calls the vendor with the full credential it holds. |
 
 **The route maps become the broker's enforcement engine.** A route (and a shim's
 command, and a wrapped server's tool) already names an operation. It also gets an
-`action` (a verb) and a `resource` template, so the gate can reduce a request to
-"this verb on this resource" and compare it with the credential's scope entries:
+`action` (the service's own name), a required `risk` tag and a `resource` template, so the gate can reduce a request to
+"this action on this resource" and compare it with the credential's scope entries:
 
 ```toml
 [[gate_routes]]
@@ -5648,14 +5656,15 @@ host = "api.acme.example"
 method = "POST"
 path = "/v1/customers/{customer}/refunds"
 operation = "acme.refunds.create"
-action = "pay"                       # the standard's verb vocabulary
+action = "refunds.create"            # the service's own action name
+risk = "money"                       # the required risk tag: read, write, money, send, publish, delete, admin
 resource = "customer:{customer}"      # a template over the captures, the query and the body
 ```
 
 A request inside a scope entry in mode `allow` runs with the full credential
 substituted, with no per-call gate; inside an entry in mode `hold` it is **held**
 for approval (the `428` exchange above); inside **no** entry it is refused with
-`403` and an `insufficient_scope` challenge naming the missing verb and resource and
+`403` and an `insufficient_scope` challenge naming the missing action and resource and
 how to ask for it. Operations stay what the capability model, the proposals and the
 policies key on. The scope entries are the **session's** grant, and they are derived
 from the capabilities whose effect for the session is `unattended`.
@@ -5666,16 +5675,17 @@ capabilities that are `unattended` for the session, or named on the launch line)
 the agent needs more, it asks (`ah agent request-access`, or the standard's request
 endpoint) and **waits, to a bound, for an operator to approve** (then answers `held` and the
 agent asks again), as `ah agent request-sudo` waits for a privileged command ([Sudo Broker](Sandboxing/Sudo-Broker.md)); on approval
-the broker widens the session's credential in place (Path B) or mints a wider vendor
+the broker re-issues the session's credential with the wider scope (Path B, a new attenuable token) or mints a wider vendor
 credential (Path V), and the agent **retries the stock command**. The approval uses the
-proposal store, the approver chain and the approval bus; the request shows the verbs,
+proposal store, the approver chain and the approval bus; the request shows the actions and their risk tags,
 the resources, the limits and the lifetime in structured form, and the agent's reason
 as its claim.
 
 **Approval has two granularities.** Today an `approval` effect means a person decides
 **each call**, and every existing setting keeps that meaning. **Per scope** is a new,
-explicit value (for the owner of [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
-to settle, decision DI7), and the approver of an access request must hold the right to
+explicit value (decision DI7, approved by the operator; the owner of [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
+confirms the wording), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`,
+per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The approver of an access request must hold the right to
 decide every operation the requested scope reaches:
 
 - **per scope**: the operator approves an access request, and the agent then uses the
@@ -5704,7 +5714,7 @@ rows, which still hold "not verified" cells, and they are re-derived in M16.
 
 **What Path V costs.** A narrowed vendor credential in the workspace is a real
 credential, so a prompt-injected agent can send it anywhere it can reach. The
-mitigations, all required where they exist: the narrowest verbs and resources the
+mitigations, all required where they exist: the narrowest actions and resources the
 vendor can express; the shortest lifetime (at most an hour, refreshed by the broker,
 never a refresh credential in the workspace); an egress allowlist to the vendor's
 hosts in a restricted sandbox; the vendor's own network restriction where it has one;
@@ -5720,7 +5730,7 @@ request-signing scheme such as AWS Signature Version 4, a gRPC client, a certifi
 pinning client).
 
 **Neither path in a third-party session.** A `third_party_no_store` session holds no
-connector credential at all, so neither path is available in it: a broker handle is
+connector credential at all, so neither path is available in it: a broker-issued token is
 under the same refusal as a placeholder, and the session's gated calls are held as
 before.
 
@@ -5752,8 +5762,8 @@ returns a credential and its expiry); it is code, so a third party's minter is a
 
 ### Decisions (drop-in)
 
-The operator ruled on DI1 to DI5 on 2026-12-01; the section as a whole, and
-milestones M9 to M16, are still **approval: pending** (DI6 and DI7 are open).
+The operator ruled on DI1 to DI5 and DI7 on 2026-12-01; the section as a whole, and
+milestones M9 to M16, are still **approval: pending** (DI6 is open, with saas-connectors; DI7 and the NS rulings are written in).
 
 - **DI1: what an HTTP client gets while its write waits.** An immediate `428`
   with the proposal id; the identical re-send collects the result; exactly-once
@@ -5773,12 +5783,16 @@ milestones M9 to M16, are still **approval: pending** (DI6 and DI7 are open).
 - **DI5: who may declare a service's family name.** Only the built-in Extension
   of that name, or the namespace's existing publisher. _Approved 2026-12-01 by
   ZK (DI5)._
-- **DI7: the granularity of `approval`.** Existing `approval` settings keep meaning
-  **per call**. **Per scope** (an access request widens the session's credential for a
-  time) is a new explicit value that an administrator sets per capability. Agent-proposed
-  default for new settings: per scope for reads and ordinary writes, per call for money,
-  send, publish and delete. For the owner of the capability section to settle with the
-  operator; approval: pending.
+- **DI7: the granularity of `approval`.** The new explicit **per scope** value is
+  added (an access request widens the session's credential for a time). Its default
+  for a new setting is per scope for actions tagged `read` and `write`, and per call
+  for `money`, `send`, `publish` and `delete`; existing `approval` settings keep their
+  per-call meaning. _Approved 2026-12-01 by ZK (DI7)._ The default for `admin` (per
+  call) is agent-proposed within this ruling; the owner of the capability section
+  confirms the wording.
+- **DI8: the action vocabulary of the maps.** A route, command or tool entry names the
+  service's own action and carries one required risk tag; there is no shared verb set.
+  This is decision NS4 of the standard. _Approved 2026-12-01 by ZK (NS4)._
 - **DI6: money.** The vendor's amount is in minor units and a currency, while the
   existing `amount_field` is a JSON number in USD. This is for the owner of
   [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
@@ -5791,19 +5805,19 @@ milestones M9 to M16, are still **approval: pending** (DI6 and DI7 are open).
 Estimates are engineer-weeks for a developer who knows the broker, gateway and
 executor code, and exclude review and landing. They are estimates, not commitments.
 
-| Surface or piece                                                                                                                                                 | Estimate     | Cheapest reuse                                                                        |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------- |
-| Manifest tables, validation, capability requests (no runtime)                                                                                                    | 1.5 to 2     | the `[connector_policy]` schema and its validator                                     |
-| Wrapped stdio MCP: tool map, hiding unmapped tools, digest pin, proxy `env`                                                                                      | 1 to 1.5     | the gateway, the unclassified-tool rule, the M7e executor                             |
-| HTTP gate, REST routes: agent access to the broker, matching, hold and replay, `http-replay`, Basic substitution, Stripe proof                                   | 5 to 7       | the broker, the destination lock, the proposal store, the effect log                  |
-| GraphQL and batch classification                                                                                                                                 | 2 to 3       | the HTTP gate's hold and replay                                                       |
-| Resolver steering: filtering-resolver answers, `ah-gate-relay`, its secret handling, tests in a restricted netns                                                 | 2.5 to 3.5   | the netns resolver and ruleset of Extensions § Network egress                         |
-| CLI mode P (declaration, environment, CA variables), per-CLI conformance                                                                                         | 1 + 0.5 each | the HTTP gate                                                                         |
-| CLI mode S: shim, gate service, command map, file copies, runners, installation                                                                                  | 4 to 5       | the M7e sandbox and call broker                                                       |
-| Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                                                  | 2 to 3       | the registered-integration-action path                                                |
-| Marketplace audit view, update authorization, namespace rule                                                                                                     | 2 to 3       | the Extensions Marketplace and per-plugin update authorization                        |
-| Path B, broker-issued scoped credentials: scope entries, the handle, `action` and `resource` on maps, the scope check, session grant, `request-access`, ceilings | 6 to 8       | the gate, the proposal store, the Sudo Broker's policy engine, approval bus and audit |
-| Path V, vendor-narrowed credentials: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, lineage revocation                        | 3 to 4       | the vendors' own minting APIs                                                         |
+| Surface or piece                                                                                                                                                                   | Estimate     | Cheapest reuse                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------- |
+| Manifest tables, validation, capability requests (no runtime)                                                                                                                      | 1.5 to 2     | the `[connector_policy]` schema and its validator                                     |
+| Wrapped stdio MCP: tool map, hiding unmapped tools, digest pin, proxy `env`                                                                                                        | 1 to 1.5     | the gateway, the unclassified-tool rule, the M7e executor                             |
+| HTTP gate, REST routes: agent access to the broker, matching, hold and replay, `http-replay`, Basic substitution, Stripe proof                                                     | 5 to 7       | the broker, the destination lock, the proposal store, the effect log                  |
+| GraphQL and batch classification                                                                                                                                                   | 2 to 3       | the HTTP gate's hold and replay                                                       |
+| Resolver steering: filtering-resolver answers, `ah-gate-relay`, its secret handling, tests in a restricted netns                                                                   | 2.5 to 3.5   | the netns resolver and ruleset of Extensions § Network egress                         |
+| CLI mode P (declaration, environment, CA variables), per-CLI conformance                                                                                                           | 1 + 0.5 each | the HTTP gate                                                                         |
+| CLI mode S: shim, gate service, command map, file copies, runners, installation                                                                                                    | 4 to 5       | the M7e sandbox and call broker                                                       |
+| Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                                                                    | 2 to 3       | the registered-integration-action path                                                |
+| Marketplace audit view, update authorization, namespace rule                                                                                                                       | 2 to 3       | the Extensions Marketplace and per-plugin update authorization                        |
+| Path B, broker-issued scoped credentials: scope entries, the attenuable token, `action`, `risk` and `resource` on maps, the scope check, session grant, `request-access`, ceilings | 6 to 8       | the gate, the proposal store, the Sudo Broker's policy engine, approval bus and audit |
+| Path V, vendor-narrowed credentials: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, lineage revocation                                          | 3 to 4       | the vendors' own minting APIs                                                         |
 
 The sum is 27 to 38 engineer-weeks if all of it is built; the first two rows and
 the HTTP gate give the largest part of the benefit for about 8 to 10 (10 to 14
@@ -5824,7 +5838,7 @@ file; decision DI3):
 6. **M14: distribution.** The Marketplace audit view, update authorization,
    namespace rule and a third-party route-only Extension installed end to end.
 7. **M15: broker-issued scoped credentials and access requests (Path B).** The
-   scope entry, the handle, `action` and `resource` on the maps, the scope check,
+   scope entry, the attenuable token, `action`, `risk` and `resource` on the maps, the scope check,
    the session grant and `ah agent request-access`, built on the Sudo Broker's
    machinery. It serves every service, so it comes before Path V.
 8. **M16: vendor-narrowed credentials (Path V).** The minter interface and minters for

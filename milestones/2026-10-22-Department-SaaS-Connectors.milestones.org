@@ -4586,20 +4586,23 @@
    Proposed 2026-12-01 from the operator's directions of that day: the broker implements granular credentials for a service that does not offer them, the agent uses the stock tool with that credential, and a request for more access is approved like Agent Harbor's sudo gating. Spec: specs/Negotiated-Access-Standard.md and specs/Department-SaaS-Connectors.md § Credential strategy and dynamic gating. approval: pending. Estimate 6 to 8 engineer-weeks, reusing the Sudo Broker's policy engine, approval bus and audit log, and the proposal store.
 
 *** Deliverables
-    - [ ] The scope entry (actions, resources, limits, mode) and the broker-issued credential (an opaque handle, decision NS2) placed in the stock tool's variable or file in the shape the service's profile declares, expiring, revoked at session end.
-    - [ ] `action` and `resource` on routes, commands and tool entries, and the gate's check of a request against the credential's scope entries: in scope runs with the full credential, in mode `hold` is held, outside every entry is `403` with an `insufficient_scope` challenge.
+    - [ ] The scope entry (actions, resources, limits, mode) and the broker-issued credential (an attenuable Biscuit-style token, decision NS2, approved) placed in the stock tool's variable or file in the shape the service's profile declares, expiring, revoked at session end.
+    - [ ] `action` (the service's own name), a required `risk` tag (`read`, `write`, `money`, `send`, `publish`, `delete`, `admin`; a missing one is a load error, decision NS4) and `resource` on routes, commands and tool entries, and the gate's check of a request against the credential's scope entries: in scope runs with the full credential, in mode `hold` is held, outside every entry is `403` with an `insufficient_scope` challenge.
     - [ ] The session grant at launch (`--allow-access`) from the capabilities that are `unattended` for the session, and `--allow-dynamic-access`.
-    - [ ] `ah agent request-access` and the standard's request endpoint: blocks to a bound, answers allow, deny or held, widens the credential in place on approval, with the Sudo Broker's decision values, approval bus, prompt augmentation and audit.
+    - [ ] `ah agent request-access` and the standard's request endpoint: blocks to a bound, answers allow, deny or held, re-issues the credential with the wider scope on approval and puts the superseded token on the revocation list, with the Sudo Broker's decision values, approval bus, prompt augmentation and audit.
     - [ ] Ceilings: the vendor credential's authority, the organization's and the standing deny list; a request beyond one is denied unasked.
+
+    - [ ] The explicit per-scope `approval` value (decision DI7, approved), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`, per call for `money`, `send`, `publish`, `delete` and `admin`; an existing `approval` setting keeps its per-call meaning.
+    - [ ] Token lifetimes, re-issue on widening, the revocation list the gate checks on every request, and revocation of every token of a session at its end.
 
 *** Verification
     - test_name: test_broker_credential_allows_in_scope_holds_hold_mode_and_refuses_the_rest
       file: crates/llm-api-proxy/tests/scoped_credential.rs
       description: A stock HTTP client with the broker credential: a request inside an allow entry reaches the fixture vendor with the full credential and no hold; inside a hold entry it is held with 428; outside every entry, and an unmapped one, it gets 403 insufficient_scope naming the verb and resource.
       status: pending, not written yet
-    - test_name: test_access_request_widens_the_credential_in_place_after_approval
+    - test_name: test_access_request_reissues_the_credential_after_approval
       file: crates/ah-cli/tests/request_access.rs
-      description: The agent asks for more scope; the request blocks to its bound and answers held; the operator approves; the same stock tool call now succeeds with the same credential string; a denial and an expiry leave the scope as it was.
+      description: The agent asks for more scope; the request blocks to its bound and answers held; the operator approves; the same stock tool call now succeeds with the re-issued credential delivered where the tool reads it, and the superseded token is refused; a denial and an expiry leave the scope as it was.
       status: pending, not written yet
     - test_name: test_access_request_cannot_exceed_a_ceiling
       file: crates/ah-cli/tests/request_access.rs
@@ -4617,13 +4620,21 @@
       file: crates/ah-cli/tests/request_access.rs
       description: A connector or tool process cannot obtain a wider credential than the agent or reach the decision channel; the same request id with another body is refused; an approval after cancel, expiry or session end is void; the approver must hold the decide right for every reached operation; AllowPersist{User} is not offered for pay, send, publish, delete, admin or hold entries; existing approval settings stay per call.
       status: pending, not written yet
+    - test_name: test_risk_tags_are_required_and_drive_the_default_approval
+      file: crates/ah-extensions/tests/gate_map_risk.rs
+      description: A route, command or tool entry of a Path B service without a risk tag, or with an unknown one, is a load error; the default approval of a new setting is per scope for read and write and per call for money, send, publish, delete and admin; an existing approval setting still means per call.
+      status: pending, not written yet
+    - test_name: test_reissue_revokes_the_superseded_token_and_a_tool_cannot_widen_one
+      file: crates/llm-api-proxy/tests/scoped_credential.rs
+      description: After a widening the previous token is on the revocation list and refused; a token a tool has narrowed offline is honoured only at the narrower scope; a token with a caveat removed or a forged block is refused; every token of a session is refused after it ends.
+      status: pending, not written yet
     - test_name: test_third_party_session_gets_no_credential_on_either_path
       file: crates/ah-cli/tests/scoped_credential_launch.rs
-      description: A third_party_no_store launch gives the agent no handle and no minted credential and holds its gated calls as before.
+      description: A third_party_no_store launch gives the agent no token and no minted credential and holds its gated calls as before.
       status: pending, not written yet
     - test_name: test_broker_credential_is_useless_outside_the_broker_and_revoked_at_session_end
       file: crates/ah-cli/tests/scoped_credential_launch.rs
-      description: The handle sent directly to the fixture vendor is rejected; it works only on its session's listener, never in a URL or body, never in a log, proposal or model request; an expiry or revocation wins over a request in flight; after the session ends it is refused at once.
+      description: The token sent directly to the fixture vendor is rejected; it works only on its session's listener, never in a URL or body, never in a log, proposal or model request; an expiry or revocation wins over a request in flight; after the session ends it is refused at once.
       status: pending, not written yet
 
 *** Spec Changes
