@@ -1083,8 +1083,9 @@ native session files, which is a fusion source of its own
 runs around the agent. A launch asks for capture before anyone knows whether a
 wrapper can be built: the launcher hands the session a notification socket
 whenever monitoring is on, and the wrapper may then find no proxy, no redirect
-shim, or no production route for the agent (amp: `ampcode.com` speaks amp's
-own wire and has no production route). The recorder therefore checks the
+shim, or no production route for the agent (an agent that is not supported,
+[LLM-Traffic-Sources.md § The sources declaration](LLM-Traffic-Sources.md#the-sources-declaration)).
+The recorder therefore checks the
 evidence when the session ends. Only a capture proxy binds the notification
 socket, so a recorder that never connected to it and recorded no `LlmRequest`
 event knows that no wrapper ran. It then writes a second capability event with
