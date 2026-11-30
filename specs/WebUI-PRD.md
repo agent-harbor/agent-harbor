@@ -1212,7 +1212,7 @@ for the full data model.
   detected `Intl.DateTimeFormat().resolvedOptions().timeZone`.
 - **Concurrency Policy**: Radio buttons — `Allow` (default), `Forbid`,
   `Replace`. Hover tooltips explain each.
-- **Misfire Policy**: Radio buttons — `RunOnce` (default), `RunAll`.
+- **Misfire Policy**: Radio buttons — `RunOnce` (default), `RunAll`, `Skip`.
   Selecting `RunAll` reveals a numeric field for
   `catch_up_window_secs` (default 21600).
 - **Jitter (secs)**: Numeric input 0..`scheduled_tasks.jitter_cap_secs`
