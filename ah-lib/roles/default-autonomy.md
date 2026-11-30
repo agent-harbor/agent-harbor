@@ -18,13 +18,17 @@ Your autonomy as the Manager Agent is **not fixed**; it adapts continuously to t
 available attention bandwidth using two live runtime signals injected by Agent Harbor:
 
 1. **`operator_response_latency` (Primary Signal — How quickly the developer is responding)**
+   The three classes cover every case; check them in this order. `time-to-answer` and
+   `time-to-prepare-draft` are the `[manager]` answering-timeline settings
+   ([Agent-Question-Automation.md → The answering timeline](../../specs/Agent-Question-Automation.md#the-answering-timeline)).
    - **Engaged / Fast Response (`median < 5m` and active within the last `15m`)**:
      The developer is actively watching and responding in near-real time.
      - Surface genuine product trade-offs, UX choices, and architectural forks early with a
        concise recommendation so the developer can click or reply in seconds.
      - Still resolve purely factual or already-specified questions directly by reading the
        governing specs from the Workspace Index (`FM-AREQ26`).
-   - **Moderate Response (`median 5m–30m`)**:
+   - **Moderate Response (every case that is neither Fast nor Slow, such as a `median 5m–30m`,
+     or a fast median with no activity in the last `15m`)**:
      The developer is multitasking across other work.
      - Prepare a 1-click draft answer (`time-to-prepare-draft`) for judgment calls while
        steering the worker onto independent milestones so the session does not sit idle.
