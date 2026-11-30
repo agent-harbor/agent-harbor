@@ -357,8 +357,11 @@ Requirements per kind (all styles):
   strip, FB-27). Disabled (`--disabled`) it shows nothing or a
   disabled cursor with a tooltip saying why.
 - **FEED-40 Fork state.** While a fork is pending, the rows after its point
-  are dimmed to 45 % (`.af[data-dimmed]`; still ≥ 3:1 for their text), and
-  the point holds the page's Instructions Card itself, in the sticky
+  are dimmed (`.af[data-dimmed]`): their text is drawn in `--text-muted`,
+  which keeps it ≥ 4.5:1 on the page in every theme (THM-6), and their
+  marks, avatars, rails and card fills fade to 45 %; the row as a whole is
+  never faded with `opacity`, which would take its text under 3:1. The
+  point holds the page's Instructions Card itself, in the sticky
   `.af-fork-slot` (the operator, 2026-11-25: "clicking fork here was
   supposed to move the insturction card to the position where the fork
   starts [...] If the user scrolls the timeline in such a way that the fork
