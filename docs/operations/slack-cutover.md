@@ -47,11 +47,11 @@ component URL.
 3. Paste the contents of `infra/slack/agent-harbor.manifest.json`.
    Before pasting, substitute the placeholders:
    - `${AH_PUBLIC_BASE_URL}` → the public base URL of the AH server (e.g. `https://app.agent-harbor.example.com`).
-   The Events API and Interactivity request URLs are app-level: Slack
-   sends every workspace's events to the one URL the app configures,
-   and confirms it with a `url_verification` challenge before the
-   settings can be saved, before any workspace has installed the app
-   (Appendix A).
+     The Events API and Interactivity request URLs are app-level: Slack
+     sends every workspace's events to the one URL the app configures,
+     and confirms it with a `url_verification` challenge before the
+     settings can be saved, before any workspace has installed the app
+     (Appendix A).
 4. Review the OAuth scopes against the manifest: 16 bot scopes, plus the 3
    Sign-in-with-Slack user scopes (`openid`, `email`, `profile`). The app
    declares both sets, but Slack refuses a flow that requests them together

@@ -1480,11 +1480,14 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
-            // Workspace Template catalog (Workspace-Templates M6): the one
-            // category of `GET /extensions` that exists today.
+            // The Extensions: `GET /extensions` lists the offered Extensions
+            // and their enablement, or with `?category=` one category's
+            // catalog (the Workspace Templates, the Department Connectors);
+            // `POST /extensions` adds one from a local directory.
             .route(
                 "/extensions",
-                get(handlers::workspace_templates::list_extensions),
+                get(handlers::workspace_templates::list_extensions)
+                    .post(handlers::extensions::add_extra),
             )
             // Department SaaS Connectors M6, operator decision R: each declared
             // credential's state in the device vault, never a secret.
@@ -1520,31 +1523,31 @@ impl Server {
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
             )
-            // Extras management (EX5) — list/info/add/remove/publish
+            // Extension management (EX5): info, remove, publish.
             .route(
-                "/extras",
-                get(handlers::extras::list_extras).post(handlers::extras::add_extra),
+                "/extensions/:name",
+                get(handlers::extensions::get_extra).delete(handlers::extensions::remove_extra),
             )
             .route(
-                "/extras/:name",
-                get(handlers::extras::get_extra).delete(handlers::extras::remove_extra),
+                "/extensions/publish",
+                post(handlers::extensions::publish_extra),
             )
-            .route("/extras/publish", post(handlers::extras::publish_extra))
-            // Per-scope Extras-default editors (EX17) — read/write a scope's
-            // enabled Extra set + option overrides in the EX11 `extras` config
-            // fragment. Backs the WebUI defaults editors + the launch dialog's
-            // offered-extras fetch. GET is read-open; PUT is admin-gated.
+            // Per-scope Extension-default editors (EX17): read/write a scope's
+            // enabled Extension set + option overrides in the EX11 `extensions`
+            // config fragment. Backs the WebUI defaults editors + the launch
+            // dialog's offered-extensions fetch. GET is read-open; PUT is
+            // admin-gated.
             .route(
-                "/extras/defaults",
-                get(handlers::extras_defaults::get_extra_defaults)
-                    .put(handlers::extras_defaults::set_extra_defaults),
+                "/extensions/defaults",
+                get(handlers::extensions_defaults::get_extra_defaults)
+                    .put(handlers::extensions_defaults::set_extra_defaults),
             )
             // Plugin Framework (EXPERIMENTAL): the signature-verified inbound
             // webhook route for the `webhook` capability. Inert unless
             // `experimental.plugins` is enabled; delegates HMAC verification to
             // the fast ah-plugin-protocol crate (see plugin_webhook.rs).
             .route(
-                "/extras/:plugin/webhook",
+                "/extensions/:plugin/webhook",
                 post(crate::plugin_webhook::handle_plugin_webhook),
             )
             // Plugin Framework (EXPERIMENTAL): the browser-facing panel frame
@@ -1560,11 +1563,19 @@ impl Server {
             // enabled for tenant A streams for A only. Both 404 unless
             // `experimental.plugins` is enabled. See plugin_tenancy.rs.
             .merge(crate::plugin_tenancy::routes())
-            // Marketplace catalog browse (D10) — enumerate a registry's
-            // published Extras + their declared-capability audit surface.
+            // Marketplace catalog browse (D10): enumerate a registry's
+            // published Extensions + their declared-capability audit surface.
+            .route(
+                "/marketplace/extensions",
+                get(handlers::extensions::browse_marketplace),
+            )
+            // The old name of the browse route, kept only for the deployed
+            // agent-harbor.com website, which calls it until it is redeployed
+            // (REST-Service/API.md § Extensions; issues/2026-11-28-drop-the-
+            // marketplace-extras-alias-once-the-website-calls-the-extensions-route.org).
             .route(
                 "/marketplace/extras",
-                get(handlers::extras::browse_marketplace),
+                get(handlers::extensions::browse_marketplace),
             )
             // Local credentials REST API (Credential-Automation M12) — the
             // vault-holding daemon surfaces per-executor credential

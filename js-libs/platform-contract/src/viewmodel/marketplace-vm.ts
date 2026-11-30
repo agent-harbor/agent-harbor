@@ -9,8 +9,8 @@
  * live entitlement state (PM1's `GET /api/v1/orgs/:org/entitlements/:sku`), the
  * derived "Entitled" / "Purchase" / "Contact Sales" call-to-action, the paid
  * purchase action (a Stripe Checkout redirect via
- * `POST /api/v1/orgs/:org/extras/:sku/checkout`), and the published-registry
- * browse of free/community Extras (D10's `GET /api/v1/marketplace/extras`).
+ * `POST /api/v1/orgs/:org/extensions/:sku/checkout`), and the published-registry
+ * browse of free/community Extras (D10's `GET /api/v1/marketplace/extensions`).
  *
  * The SolidJS component (`platform/src/marketplace/MarketplacePage.tsx`) threads
  * these pure functions through signals; the VM unit tests
@@ -78,10 +78,10 @@ export interface CheckoutSession {
 /**
  * A single published Extra from the registry browse — the free/community catalog
  * counterpart to the paid SKU catalog. A structural subset of the rest-client
- * `MarketplaceExtraSummary` (only the display fields the marketplace card needs),
+ * `MarketplaceExtensionSummary` (only the display fields the marketplace card needs),
  * declared here so the VM never imports the rest-client type directly.
  */
-export interface PublishedExtraSummary {
+export interface PublishedExtensionSummary {
   /** The Extra name. */
   name: string;
   /** The highest published version. */
@@ -99,7 +99,7 @@ export interface MarketplaceBrowseResult {
   /** The registry root that was enumerated. */
   registry: string;
   /** The published Extras (already filtered by any `q` term). */
-  extras?: PublishedExtraSummary[];
+  extras?: PublishedExtensionSummary[];
 }
 
 // =============================================================================
@@ -118,9 +118,9 @@ export interface MarketplaceApi {
   listExtraCatalog(): Promise<ExtraSku[]>;
   /** Checks the org's entitlement for a SKU (`GET /api/v1/orgs/:org/entitlements/:sku`). */
   getEntitlement(orgId: string, sku: string): Promise<EntitlementState>;
-  /** Creates a Stripe Checkout session for a paid Extra (`POST /api/v1/orgs/:org/extras/:sku/checkout`). */
+  /** Creates a Stripe Checkout session for a paid Extra (`POST /api/v1/orgs/:org/extensions/:sku/checkout`). */
   createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSession>;
-  /** Browses the published registry catalog (`GET /api/v1/marketplace/extras`, D10). */
+  /** Browses the published registry catalog (`GET /api/v1/marketplace/extensions`, D10). */
   browseMarketplace(options?: { registry?: string; q?: string }): Promise<MarketplaceBrowseResult>;
 }
 
