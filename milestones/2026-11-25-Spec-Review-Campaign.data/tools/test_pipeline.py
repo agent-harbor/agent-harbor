@@ -23,6 +23,14 @@ class Select(unittest.TestCase):
         self.assertEqual(p.select_next(READY, {"c"}, 1, True), [])
 
 
+class Restart(unittest.TestCase):
+    def test_restart_is_bounded_and_waits(self):
+        self.assertFalse(p.should_restart(0, 100))
+        self.assertTrue(p.should_restart(0, 700))
+        self.assertTrue(p.should_restart(2, 700))
+        self.assertFalse(p.should_restart(3, 7000))
+
+
 class Refs(unittest.TestCase):
     def test_local_ids_get_the_session_slug_and_global_ids_do_not(self):
         out = p.qualify_refs([{"state": "awaiting-decision", "ref": "new:1"}, {"state": "awaiting-decision", "ref": "Q-12"},

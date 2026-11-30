@@ -1,3 +1,7 @@
+<!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess uncapturable -->
+
+<!-- cspell:words uncapturable -->
+
 <!-- cspell:ignore runquota wslock CTFS debugserver sigaltstack filemap clasess -->
 
 # Decisions
@@ -209,3 +213,5 @@ reviewed, cut into confirmation batches (cap 30) and confirmed, then the loop re
 - 2026-11-30 — Q-975 (general principle; the question itself stays open): the operator: "codetracer recordings may contain sensitive information. it's inevitable that they will store credentials and other stuff. we can never close all possible ways for this to happen. We need to store everything that's necessary for replay and we can only potentially tag the recordings with warnings that are surfaced to the user when certain clasess of sensitive information are detected. A team may establish policies regarding the sharing/propagation of such sensitive information which are enforced by our cloud products."
 - 2026-11-30 — Q-962: reprobuild records its previous builds' hook bodies and migrates bodies proven older on its own, shell entry included; unknown bodies are still refused; the EVM installer stops passing `--re-anchor`.
 - 2026-11-30 — Q-976: the live correlation index keeps a worst-case insert bound (G6) through a keyed hash and a chain cap.
+- 2026-11-30 — Q-965: every supported agent's LLM traffic is captured; an uncapturable agent is unsupported; `--no-monitoring` stays a diagnostics mode without source facts.
+- 2026-11-30 — Q-987: captcha caps can be set per organization and per user, both enforced in one server ledger (operator: "I think agent harbor should support both per-org caps and per-user caps"); the overcharge suspension is the drafter's proposal.
