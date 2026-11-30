@@ -1467,6 +1467,10 @@ Returns the task records visible to the current tenant. Filters are optional:
 - `limit`: maximum records to return, 0 to 10000.
 - `offset`: pagination offset.
 
+The server reads the sessions only of the tasks it returns, or of those a
+filter must examine, never every session of the tenant: an unfiltered page
+costs the same however long the tenant's history is.
+
 Response `200 OK`:
 
 ```json
