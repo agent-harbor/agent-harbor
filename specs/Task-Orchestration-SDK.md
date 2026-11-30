@@ -597,6 +597,15 @@ implementation/reviewer sub-sessions may append only
 `deliverable_marked_done` and localized notes. This prevents a
 prompt-injected implementer from forging a human/supervisor approval.
 
+**`milestone_completed` follows the completion gate, never replaces it.**
+Every orchestrator closes a milestone through `ah milestone complete`
+([Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)), so the
+append accepts `milestone_completed` only for a milestone whose file records
+`:status: completed`, which only that gate sets. Otherwise it answers `409`
+`milestone-not-completed`, naming the gate, and appends nothing. A user's or
+supervisor's approval to merge is a `supervisor_decision`; it does not
+complete the milestone.
+
 ### Context files
 
 The Manager has full access to the [Context Files API](REST-Service/API.md#task-context-files).
@@ -1513,14 +1522,13 @@ const { confirmed } = await sdk.feedback.ask({
   attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
 });
 
-// Persist the decision: a rejected merge completes nothing.
-if (confirmed) {
-  await sdk.appendMilestoneEntry({
-    type: 'milestone_completed',
-    milestoneId: 'M2',
-    payload: { mergedBy: 'manager', userApproved: true },
-  });
-}
+// Persist the decision. Approval is not completion: the Manager's session then
+// closes M2 through `ah milestone complete M2`, and a rejected merge closes nothing.
+await sdk.appendMilestoneEntry({
+  type: 'supervisor_decision',
+  milestoneId: 'M2',
+  payload: { decision: confirmed ? 'merge' : 'reject', userApproved: confirmed },
+});
 
 // Record the decision for the next manager session.
 await sdk.memory.append(
@@ -1623,13 +1631,15 @@ confirmation = await sdk.feedback.ask(
     attachments=[{'type': 'url', 'src': f"/sessions/{impl['id']}/diff"}],
 )
 
-# A rejected merge completes nothing.
+# Approval is not completion: `ah milestone complete M2` closes M2 afterwards,
+# and a rejected merge closes nothing.
+await sdk.append_milestone_entry(
+    type='supervisor_decision',
+    milestone_id='M2',
+    payload={'decision': 'merge' if confirmation['confirmed'] else 'reject',
+             'userApproved': confirmation['confirmed']},
+)
 if confirmation['confirmed']:
-    await sdk.append_milestone_entry(
-        type='milestone_completed',
-        milestone_id='M2',
-        payload={'mergedBy': 'manager', 'userApproved': True},
-    )
     await sdk.memory.append('decisions.md',
         '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
 else:
