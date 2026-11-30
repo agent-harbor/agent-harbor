@@ -120,3 +120,4 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
   with the failure reason pinned), the devops modules (Python and a NixOS VM test) and nim-shm-lease (the Nim
   marker). One record got `no test` because the fix must add the interface a test would assert on. The ros-b1 test
   was not flipped as briefed: the existing test asserts a correct refusal, so a separate test was added.
+- **Heavy-build lock rule updated** (main-manager, 2026-11-30, dotfiles `26fc3dc`): one step per hold, at most 90 minutes (`flock ~/.promote-heavy.lock timeout 90m <one step>`); changed-file-only commits and pushes take no lock; whole-workspace hooks do and are never made light with `--no-verify`. Added to the confirmation brief; the running session (`r10mc`, docs only) was told.
