@@ -100,7 +100,33 @@ def agent_verdict(text: str, reasoning: str) -> dict:
                 "model": d.get("model")}
     except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
         return {"verdict": "not", "latency_s": round(time.perf_counter() - t0, 3),
-                "error": f"{type(e).__name__}: {str(e)[:200]}"}
+                "error": f"{type(e).__name__}: {str(e)[:200]}", "outage": is_outage(e)}
+
+
+def is_outage(e: BaseException) -> bool:
+    """True when the server isn't there to judge: refused or reset, or a 5xx while it restarts.
+
+    A timeout is not an outage: the model was answering, too slowly, and that is a `not`
+    verdict (Voice-Apps.md § The verifier)."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    reason = getattr(e, "reason", e)
+    return isinstance(reason, (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError,
+                               BrokenPipeError)) or "Connection refused" in str(reason)
+
+
+def wait_for_server(poll_s: int = 60) -> float:
+    """Block until the model server lists its models again; return the seconds waited."""
+    t0 = time.time()
+    while True:
+        try:
+            with urllib.request.urlopen(LLM_URL + "/v1/models", timeout=10) as r:
+                if r.status == 200:
+                    return time.time() - t0
+        except (urllib.error.URLError, OSError):
+            pass
+        print(f"PAUSED: {LLM_URL} is not answering; checking again in {poll_s} s", flush=True)
+        time.sleep(poll_s)
 
 
 def verdict(mode: str, text: str, reasoning: str = "off") -> dict:
@@ -170,9 +196,20 @@ def cmd_verify(a) -> int:
         return 1
     t = json.loads(a.transcripts.read_text())
     rows, streak = [], 0
+    pauses = []
     for r in t["rows"]:
         row = {**r, "source": t["source"], "mode": a.mode,
                "reasoning": None if a.mode == "rules" else a.reasoning, **verdict(a.mode, r["text"], a.reasoning)}
+        # The reasoning-on arm outlasts inference-node's maintenance windows (voice-mgr,
+        # 2026-11-30): on an outage it waits for the server and asks the same item again, so a
+        # window is never scored. The gated arm stops instead (below).
+        while a.reasoning == "on" and row.get("outage"):
+            waited = wait_for_server()
+            pauses.append({"id": r["id"], "condition": r["condition"], "waited_s": round(waited)})
+            print(f"RESUMED after {waited:.0f} s at {r['id']} {r['condition']}", flush=True)
+            row = {**r, "source": t["source"], "mode": a.mode, "reasoning": a.reasoning,
+                   **verdict(a.mode, r["text"], a.reasoning)}
+        row.pop("outage", None)
         # A failed call is a `not` verdict (Voice-Apps.md § The verifier), but a run of them means the
         # model server is down, not that it judged: stop without writing, so no outage is scored.
         streak = streak + 1 if row.get("error") else 0
@@ -184,7 +221,7 @@ def cmd_verify(a) -> int:
     arm = "" if a.mode == "rules" else f"-reasoning-{a.reasoning}"
     out = b.RESULTS / f"va-p2-{time.strftime('%Y-%m-%d')}-{t['source']}-{a.mode}{arm}.json"
     out.write_text(json.dumps({"schema": "voice-apps.va-p2.verdicts.v1", "p2_commit": a.p2_commit,
-                               "llm_url": LLM_URL, "llm_model": LLM_MODEL, "rows": rows},
+                               "llm_url": LLM_URL, "llm_model": LLM_MODEL, "pauses": pauses, "rows": rows},
                               ensure_ascii=False, indent=0))
     print(f"wrote {out} ({len(rows)} rows)")
     return 0

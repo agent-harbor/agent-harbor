@@ -46,6 +46,15 @@ class AgentReply(unittest.TestCase):
         self.assertEqual(p.parse_agent_reply('{"verdict": real}'), "not")
 
 
+class Outage(unittest.TestCase):
+    def test_kinds(self):
+        import urllib.error
+        self.assertTrue(p.is_outage(urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))))
+        self.assertTrue(p.is_outage(urllib.error.HTTPError("u", 503, "loading", {}, None)))
+        self.assertFalse(p.is_outage(TimeoutError("timed out")))
+        self.assertFalse(p.is_outage(urllib.error.HTTPError("u", 400, "bad", {}, None)))
+
+
 class Scoring(unittest.TestCase):
     def rows(self, p_real: int, iw_real: int) -> list[dict]:
         base = {"mode": "rules-then-agent", "source": "large-v3", "condition": "clean", "reasoning": "off"}
