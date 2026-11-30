@@ -6,7 +6,8 @@
   :recorded: 2026-11-30
   :observed_in: agent-harbor @ 4e68bc2abf (crates/llm-api-proxy)
   :area: crates/llm-api-proxy/src/config.rs (BackendConfig), crates/llm-api-proxy/src/backends/, crates/llm-api-proxy/src/proxy.rs (send_backend_request), specs/Inference-Node.md (External inference stacks, IN-AREQ9), specs/Remote-LLM-Proxy.md
-  :kind: gap
+  :kind: defect
+  :owner: fleet-proxy (llm-api-proxy), proposal relayed via voice-mgr 2026-11-30
   :severity: high
   :source: preparing milestone IN7 (gpu-server-001's :8080 on the inference node), question 17 / Q43 answered (a) by the operator on 2026-11-30
   :END:
@@ -52,7 +53,7 @@
   request for =local-default= then falls through to a cloud provider
   (=2026-11-02-the-llm-proxy-sends-a-local-model-request-to-its-cloud-provider-when-no-local-backend-serves-it.org=).
 
-* Proposal (for llm-api-proxy's owner; not made here)
+* Proposal (for llm-api-proxy's owner, fleet-proxy; not made here)
 
   1. A per-backend key file. =BackendConfig= gains an optional
      =api_key_file=, which =~= expands. It is read at start and on
