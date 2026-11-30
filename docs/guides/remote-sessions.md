@@ -26,11 +26,10 @@ A remote session's server backend is pluggable (SSH-Remote-Sessions §1.1):
 - **`--agentharborfs`.** Run the remote daemon with the AgentHarborFS overlay (copy-on-write
   - snapshots) for isolation/snapshotting on the remote.
 - **`--sandbox <profile>`.** Select the sandboxed backend (overlay + a platform
-  sandbox profile). NOTE: this currently enables the overlay and records the
-  profile, but **applying the platform sandbox profile on the remote is not yet
-  implemented** — the session runs in overlay mode without the profile, and a
-  warning is emitted. Remote-side sandbox application is tracked for a later
-  milestone.
+  sandbox profile): the remote agent runs confined by the named profile. A remote
+  that cannot apply the profile refuses the launch, naming the profile and the
+  reason, before the agent starts; it never runs the session unconfined. See
+  [`ah task` remote mode knobs](../../specs/CLI/task.md).
 
 `--agentharborfs` and `--sandbox` are mutually exclusive.
 
