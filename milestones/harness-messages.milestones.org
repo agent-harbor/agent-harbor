@@ -5,7 +5,7 @@
 :manager: @harness-mgr
 :last_updated: 2026-11-29
 :current_milestone: HMSG8
-:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a), HMSG5 too (ccb157cc8a). HMSG6 (Claude Code's Monitor verified through 2.1.332) is reviewed and awaits landing. Next the HMSG8 plan.
+:next_steps: HMSG1 and HMSG2 are on agents (00eeb5fd3c), HMSG3 too (25d207a756), HMSG4 too (2ccfd9bd7a), HMSG5 too (ccb157cc8a), HMSG6 too (b82bf5bafb). Next the HMSG8 plan (release upkeep, ACM-AREQ1).
 :END:
 
 * Introduction
@@ -408,15 +408,15 @@ Specs follow =ah-lib/guides/Spec-Driven-Development.md= and agent-harbor =specs/
 - spec: specs/Agent-Notification-Channel.md
   sections: Proxy first-response monitor bootstrap (Which agents); Background stream-watching tools (M9) (the survey table and the text after it)
   summary: Claude Code's =Monitor= is verified for 2.1.140 through 2.1.332; the real 2.1.322 and 2.1.332 binaries join the list observed against a fake provider. New: from 2.1.314 Claude Code knows a host that stops every process left running a few minutes after each reply, where the session-length variant does not outlive the reply; the command-line Claude Code that =ah claude= launches is not such a host (the real 2.1.322 session above). Design text; no areq's wording changed.
-  commits: (this commit)
+  commits: cde478849b (landed on agents in b82bf5bafb, 2026-11-30)
 - spec: specs/Agent-Anti-Halting.md
   sections: Process Timeout Delivery and Periodic Backoff
   summary: the bootstrap's verified range reads 2.1.140–2.1.332. The Bash background-launch wording in § "How the table is resolved, and what a reminder is" (2.1.140–2.1.312) is a different record and is unchanged.
-  commits: (this commit)
+  commits: cde478849b (landed on agents in b82bf5bafb, 2026-11-30)
 - spec: specs/Active-Proxy.md
   sections: Journal-feed turns (Manager proxy-fed baseline), "How entries arrive"
   summary: the =Monitor= range reads 2.1.140–2.1.332.
-  commits: (this commit)
+  commits: cde478849b (landed on agents in b82bf5bafb, 2026-11-30)
 *** Implementation Details
 - How the range is verified (=b43406299d= set 2.1.312 this way, and this milestone repeats it): read the =Monitor= module of the new release's bundle against the record's contract; check that the contract strings are in every build of the widened range; run the real binary through =test_real_claude_code_runs_the_bootstrapped_monitor=; then widen =last=, append the evidence to the row, move the above-range test examples past the new end, and update the specs that name the range.
 - Bundle reading: the 2.1.322 and 2.1.332 =Monitor= modules keep the input fields (=description=, =command= or =ws=, =timeout_ms= 1000..=3600000 with default 300000, =persistent=), the strict session-length and plain bounded variants, and the =persistent || timeout_ms <= max= refinement of 2.1.312; 2.1.322 and 2.1.332 differ only in minified names. Every published linux-x64 build 2.1.312..=2.1.332 (19 builds; 2.1.313 and 2.1.320 were never published), each downloaded from =downloads.claude.ai= and checked against its release manifest's sha256, carries the =command= description, the session-length description, the deferred-tool heading prefix, the schema-not-sent hint, both conversation headers, =--session-id=, =tengu_breezy_crescent= and the persistent result text. New since 2.1.312: a =stopsAfterReply= host mode (from 2.1.314) that a host sets through a callback; =ah claude= does not, and the real session's monitor outlived the reply.
