@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive -->
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend -->
 
 # Answers for sessions
 
@@ -329,3 +329,317 @@ See each Q file for the owner and the evidence.
 
   Gap record: the existing record; its test becomes: a principal without `scheduled_task.admin` (or not in the team)
   is refused and the schedule is unchanged; control: a team member holding the grant succeeds.
+
+### Q-010 — dropped after re-evaluation (2026-11-30)
+
+- Settled by Q-001: a bundle at its per-bundle bound is not re-reviewed; round 12 already ran (6 clusters, 2026-11-30
+  07:08–09:07, `~/spec-review-run-r12`). Later rounds follow the per-bundle bound. Q-008 (do records awaiting a decision
+  count toward that bound) stays open.
+
+### Q-858 — CodeTracer local debug endpoints authenticate their client (2026-11-30)
+
+- Decision: the DAP endpoint carries a random per-run token checked before `attach`/`launch`; the debugserver RSP listens on a 0600 Unix socket (a token where TCP is needed).
+- Applies to: codetracer-specs Editor-Hosted-Front-Ends.md (pane-server protocol version 1, the DAP bullet) and debugserver.md; nvim-dap and dap-mode plugin changes; inbox d006 Q1 and d019 Q14; related Q-507.
+- Drafted wording (unchanged from `Q-858.md`):
+
+  > `dap: {host, port, token} | null` ... **The DAP endpoint** listens on loopback at the
+  > port `initialize` names and serves only a client that has proved it holds the token:
+  > every request before an `attach` or `launch` whose arguments carry `token` equal to
+  > `initialize`'s is answered with an error and the connection is closed. The token is
+  > random per pane-server run, is sent only over the editor's stdio pipe, and is never
+  > written to a file or a command line.
+
+### Q-861 — refused boundary requests expire with the site key's retention (2026-11-30)
+
+- Decision: a refused request's row is deleted once older than its site key's `retention_days`, by the ingest maintenance pass; this also answers the codetracer-pm record of 2026-10-27 (refused boundary sessions) with its option A.
+- Applies to: codetracer-specs Boundary-Ingest.md § 8; the 2026-10-27 codetracer-pm record; inbox d006 Q4.
+- Drafted wording (unchanged from `Q-861.md`):
+
+  > A refused request's `boundary_batch_refusals` row is deleted once its `received_at` is
+  > older than its site key's `retention_days`, by the ingest's maintenance pass.
+
+### Q-905 — io-mon runs context-sensitive trapped calls through a resume stub (2026-11-30)
+
+- Decision: signal-mask, sigaltstack, self-signal and interruptible blocking calls are issued from a resume stub in the program's own context; other calls stay one-trap; a differential test per listed call against an unmonitored control.
+- Applies to: io-mon architecture.md § 3 (the "A trapped call runs as it would unmonitored" bullet); reprobuild-pm issues/2026-11-20-a-trapped-inline-syscall-runs-inside-the-trap-handler-so-a-signal-it-raises-sees-the-shim-context.md; inbox d007 Q1.
+- Drafted wording (unchanged from `Q-905.md`):
+
+  > **A trapped call runs as it would unmonitored.** A call whose effect lives in the interrupted context (`rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `rt_sigsuspend`, `rt_sigtimedwait`, a signal the caller sends to itself, and a blocking call a signal can interrupt) is never issued inside the handler: the handler does its pre-call bookkeeping and returns to a resume stub of the trapped site, which issues the call in the program's own context and traps again to record the result. Every other call is replayed in the handler, which writes its result back into the interrupted context. A `clone` or `clone3` that names a child stack goes through the stub for the reason below.
+
+### Q-906 — the injector owns a parked Windows child through a kill-on-close park job (2026-11-30)
+
+- Decision: before resuming a child into the `EB FE` park, the injector assigns it to its own job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and holds the only handle, so the child dies with the injector instead of spinning.
+- Applies to: nim-stackable-hooks docs/windows-borrowed-call-deadline.md § "Relation to the stranding record"; reprobuild-pm issues/2026-10-20-windows-entry-park-strands-a-spinning-child-when-the-injector-dies.md; inbox d007 Q2.
+- Drafted wording (unchanged from `Q-906.md`):
+
+  > The injector owns a parked or borrowed child for exactly the window in which its entry bytes are not the image's own. Before it resumes the child into the park, it assigns the child to a park job of its own with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and it holds the only handle to that job. Once the entry bytes are restored (`releaseEntryPark`, `detachBorrowedChild`), it clears the limit, and the child lives on as any other member of the tree. An injector that dies inside the window closes the job's last handle, and the child ends with it instead of spinning on `EB FE`.
+
+### Q-801 — in remote mode the device parks a session waiting out a limit (2026-11-30)
+
+- Decision: RAR-AREQ8's park-until-reset holds in remote mode; the proxy answers with a durable `park` intent and the
+  device daemon parks the session `Dormant` and resumes it at the reset on the same account.
+- Applies to: agent-harbor `specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime switching and wait-out (the "wait
+  out, park" bullet), `specs/Credentials-Management.md` RAR-AREQ8, the record
+  `issues/2026-11-30-rar-areq8s-park-until-reset-is-delivered-neither-in-remote-mode-nor-for-daemon-executed-tasks-while-its-sections-are-marked-implemented.org`
+  (its daemon-task half needs no decision), inbox d001 Q1.
+- Drafted wording (unchanged from `Q-801.md`, replacing the "wait out, park" bullet):
+
+  > **wait out, park:** a wait-out the hold cannot serve, with no permitted alternate, is answered with
+  > `waiting_for_limit_reset` carrying a `park` intent (`reset_at_ms`, the binding generation); the device's daemon
+  > parks the session `Dormant` and resumes it at the reset on the same account through the `Dormant` delivery path,
+  > and a repeated intent for the same generation changes nothing. With a permitted alternate the session switches
+  > (Q114).
+
+### Q-805 — `--auto-answer none` consents to nothing; a new value permits only `continue` (2026-11-30)
+
+- Decision (operator: "We can have a separate setting level that allows only continue. none consents to nothing"):
+  not the recommendation. `none` leaves every `ConsentBoundary` flag `false`, `allow_continue` included, so the
+  Manager never steers a `none` session. A new category value permits only `continue`. **The name `continue` is a
+  proposal**, chosen because `--auto-answer` is a set of category values (Agent-Question-Automation.md § Category
+  values), so the new level is a category, not a separate level. Proposal for how `continue` composes: every other
+  category implies it, so a set that names any category also allows `continue`.
+- Applies to: agent-harbor `specs/Agent-Question-Automation.md` § Category values and § Mapping onto
+  `ConsentBoundary` (lines 191-250 on agents); `specs/REST-Service/API.md` § "A Manager's credential and the
+  session's consent" (its sentence already says `none` takes no Manager act, so it gains only the new value);
+  `specs/Manager-Agent.md` FM-AREQ52; the `ConsentBoundary` compilation (`QuestionAutomationMode::apply_to` and the
+  resolver); the record
+  `issues/2026-11-30-the-evaluation-scheduler-lets-the-manager-continue-a-session-with-no-manager-block-which-fm-areq52-says-takes-no-manager-act.org`,
+  inbox d002 Q3. Check line 274 ("`continue` is allowed under every `--auto-answer` set") and every other text that
+  says the same.
+- Drafted wording, Agent-Question-Automation.md § Category values, a new row:
+
+  > | `continue` | The Manager may urge the session on with a `continue` that decides nothing. Every other category implies it. |
+
+  and the `none` row reads "Shorthand for the empty set: no category, not even `continue`." In § Mapping onto
+  `ConsentBoundary`, the last table row maps `continue` (or any other category) to `allow_continue`, and the
+  paragraph after the table becomes:
+
+  > `all` sets every flag. `none` sets every flag `false`, `allow_continue` included: the Manager takes no act on a
+  > `none` session, not even `continue`. `--auto-answer continue` sets only `allow_continue`: the Manager may urge
+  > the session on, and it answers no question, approves no gate, resolves no feedback and makes no product decision.
+
+  API.md, the consent paragraph:
+
+  > A session with no block, an empty set or `none` takes no Manager act at all, a bare `continue` included. A
+  > session whose set is `continue` takes only `continue`: a prompt that urges the session on and decides nothing
+  > ([Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values)).
+
+### Q-806 — a consultation inside a recorded session belongs to that session's audience (2026-11-30)
+
+- Decision: an `ah ask` consultation run inside a recorded coding session is part of the session's recording and
+  visible as the session is; FSA12's member-only rule covers consultations outside a recorded session.
+- Applies to: agent-harbor `specs/Encrypted-Chat-History-Database.md` FSA12 Visibility and §5.2; the record
+  `issues/2026-11-30-an-ah-ask-consultation-is-promised-to-its-member-only-and-is-also-recorded-in-the-team-visible-coding-session.org`;
+  inbox d002 Q4.
+- Drafted wording (unchanged from `Q-806.md`, FSA12 Visibility):
+
+  > - **A member's chats** are visible to that member only. That covers backfilled chats, `ah ask` consultations run
+  >   outside a recorded session, the adapter sources' conversations, and their sync state. ... A consultation run
+  >   inside a recorded session is part of that session's recording (§5.2) and is visible as the coding session is.
+
+### Q-807 — `oracle-consensus` without a quorum: a configurable strategy, the human fallback as a race (2026-11-30)
+
+- Decision (operator: "Add configuration knobs - alert, fallback to human, keep retrying periodically are possible
+  strategies. fallback to human should be a race. If the provider is back before the human sees the item, the agents
+  can settle it and it will be removed from the inbox."): not the recommendation.
+- **Proposals, for the session to keep or rename:** the knob `question_automation.no_quorum` (REST
+  `manager.questionAutomationNoQuorum`), values `retry`, `alert`, `human`; default `retry`. The default follows from
+  the mode's own contract, "The human Inbox is never used" (Agent-Question-Automation.md § Question automation mode),
+  which `retry` and `alert` keep and `human` relaxes by explicit choice. "Seen" is the Inbox's existing viewing signal:
+  a viewing heartbeat for the item's session ([API.md § Viewing heartbeat](../REST-Service/API.md#viewing-heartbeat))
+  received after the item entered the Inbox.
+- Applies to: agent-harbor `specs/Agent-Question-Automation.md` § Question automation mode (the `oracle-consensus`
+  row: "The human Inbox is never used" becomes "unless `no_quorum` is `human`"), the workspace configuration and the
+  per-task REST field, the Inbox's withdrawal of an item, the record
+  `issues/2026-11-30-oracle-consensus-answers-through-a-coordinator-oracle-fm-areq22-replaced-and-a-single-manager-answers-under-its-label.org`,
+  inbox d002 Q5.
+- Drafted wording, after the mode table:
+
+  > When fewer than `min_review_vendors` model families can be reached, or their answers do not agree, the question
+  > is handled as `question_automation.no_quorum` says. `retry` (the default) holds it: the session waits `blocked`
+  > with the reason `oracle_quorum_unavailable` or `oracle_disagreement`, and the forks try again periodically.
+  > `alert` does the same and also notifies the operator that a zero-human question is held. `human` races the
+  > operator: the question enters the human Inbox while the forks keep trying, and if they reach a quorum before the
+  > operator has seen the item (a viewing heartbeat for its session after it entered the Inbox), they answer it and
+  > the item is withdrawn from the Inbox. Once the operator has seen it, the forks stop and the operator answers.
+
+### Q-008 — records waiting on a decision count toward the bundle's bound (2026-11-30)
+
+- Decision: with Q-001's per-bundle bound, a bundle's records that wait on a decision count toward it as records that
+  wait for a test do. Each provisional record names the bundle (cluster) whose review filed it.
+- Applies to: agent-harbor `specs/Fleet-Balance/Issue-Hunting-Campaigns.md` (lines 323-336; the per-tracker limit of 5
+  for records awaiting a decision goes), `ah-lib/guides/Provisional-Issues.md` (lines 323, 383), and the campaign's
+  filing brief.
+- Drafted wording (unchanged from `Q-008.md`, appended to the Q-001 sentence):
+
+  > A record of that bundle that waits on a decision counts toward the bound as one that waits for a test does: a finding
+  > is addressed only when its test or its decision has been given.
+
+### Q-940 — a proxied turn without a usage report is charged an estimate from the request (2026-11-30)
+
+- Decision: option (a); caps stay hard.
+- Applies to: agent-harbor `specs/Spend-Circuit-Breakers.md` § "Boundary 1" item 3 and § "Database Tables"
+  (`usage_state` on `spend_ledger_entries`), `crates/llm-api-proxy/src/spend_gate.rs` (`settle`), the record
+  `issues/2026-11-30-a-proxied-turn-that-ends-without-a-usage-report-is-never-written-to-the-spend-ledger.org`, inbox
+  d034 Q1.
+- Drafted wording (unchanged from `Q-940.md`):
+
+  > **Attempts with unknown usage.** Before forwarding a turn, the proxy records a pending entry for its `request_id`. The entry carries an estimate made from the request: its input, counted locally and priced at the input rate, plus its `max_tokens` priced at the output rate. Settlement with the final usage replaces the estimate. A turn that ends without one (the stream breaks or is abandoned, the upstream fails after generating, the proxy stops) keeps the estimate as its cost, marked `usage_unknown`, and that cost counts against every cap. A proxy that starts settles the pending entries it left as `usage_unknown`.
+
+  and § "Database Tables" adds `usage_state TEXT NOT NULL` (`settled` | `pending` | `usage_unknown`) to
+  `spend_ledger_entries`.
+
+### Q-951 — daemon development runs a root-owned copy per worktree (2026-11-30)
+
+- Decision (operator: "I like the idea of a root owned per-worktree copy. Then the amount of interactive sudo
+  required is for refreshing the build. The rare sessions that need to work on the daemon itself will be given broader
+  sudo rights to be able to rebuild it"): each worktree has a root-owned installed copy of the daemon, and `NOPASSWD`
+  names only that copy; refreshing it from a new build takes interactive sudo; only sessions that work on the daemon
+  itself get broader sudo rights.
+- **Proposals, for the session to keep or change:** the per-worktree path is keyed by a hash of the worktree's path,
+  as the test daemon's socket directory already is (`agent-harbor-<hash>`); the broader rights are a separate sudoers
+  drop-in that the operator installs for a named session and removes when it ends.
+- Applies to: agent-harbor `scripts/dev/setup-daemon-dev-sudo.sh`, `docs/development/daemon-development.md` ("What
+  Gets Passwordless Access?"), the `restart-daemon-dev` recipes, the record
+  `issues/2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-through-a-binary-path-the-developers-own-build-writes.org`,
+  inbox d039 Q1.
+- Drafted wording (the guide's "What Gets Passwordless Access?"):
+
+  > Only each worktree's installed copy of the daemon,
+  > `/usr/local/libexec/agent-harbor-dev/<worktree-hash>/ah-fs-snapshots-daemon`, with the arguments
+  > `just restart-daemon-dev` passes, runs without a password. `just setup-daemon-dev-sudo` creates that directory
+  > and its `NOPASSWD` rule once per worktree. `just restart-daemon-dev` refreshes the copy from a new build with
+  > `sudo install -o root -g wheel -m 0755`, which asks for your password. No `NOPASSWD` rule names a file you can
+  > write. A session that works on the daemon itself, and so must rebuild and reinstall it without a prompt, is given
+  > broader sudo rights by the operator for that session only, through a separate sudoers drop-in removed when the
+  > session ends.
+
+### Q-967 — ReproOS anti-replay records live in their own forward-only subvolume (2026-11-30)
+
+- Decision: option 1; one more subvolume or mount on btrfs bases.
+- Applies to: reprobuild-specs `spec/ReproOS-Add-On-Mode.md` §5.1 and §9.1, the record
+  `issues/2026-11-30-booting-an-older-root-snapshot-rewinds-the-agents-anti-replay-state-with-etc.md`, inbox d046 Q2.
+- Drafted wording (unchanged from `Q-967.md`, §5.1):
+
+  > `/var/lib/repro` stays in the root subvolume, so booting an older snapshot rolls the add-on's state back together with `/etc`, except the agent's anti-replay records: the sequence floor, the last accepted `issuedAt`, the quarantine and the pause marker (§9.1) live in `/var/lib/repro-hwm`, a subvolume of its own outside every root snapshot. They only move forward, and an agent that finds them ahead of the generation it booted reports it and applies only above them.
+
+### Q-968 — the Anywhere acknowledgement covers the projected service transitions (2026-11-30)
+
+- Decision: option 1, falling back to a second acknowledgement only when the live plan differs.
+- Applies to: reprobuild-specs `spec/ReproOS-Add-On-Mode.md` §6.5.3 step 4 and step 5, §7.1; the record
+  `issues/2026-11-30-the-anywhere-acknowledgement-pins-the-profile-text-not-the-service-transitions-the-apply-will-make.md`;
+  inbox d046 Q3.
+- Drafted wording (unchanged from `Q-968.md`, §6.5.3 step 4, appended):
+
+  > It also covers the transition list of the §7.1 plan that step 5 would make, computed against the preflight's
+  > observed units, and step 5 computes the §7.1 plan again before it applies: when its plan id differs from the
+  > projection, step 5 stops, prints both, and applies only after the operator acknowledges the new plan id.
+
+### Q-953 — a compromised evidence shipper's drops are detected by sequence gaps (2026-11-30)
+
+- Decision: option 1; T64 becomes a controlled threat with a new control and detector.
+- Applies to: reprobuild-specs `spec/ReproOS-Add-On-Mode-Threat-Model.md` §6 T64, §8 (DET-6 row), §9 (a new detector
+  row), and the record format in §10.4 (check first whether it already carries a host-assigned sequence); the record
+  `issues/2026-11-30-a-compromised-evidence-shipper-can-drop-chosen-records-while-it-heartbeats-and-nothing-detects-it.md`;
+  inbox d040 Q1.
+- Drafted wording (unchanged from `Q-953.md`): T64's last cell becomes
+
+  > **Controlled** by C1xx: the root writer that creates an evidence record gives it the host's next sequence number
+  > before the shipping unit can read it, and the sink raises DET-AO-1x on a gap, on a reused number, or on a number
+  > unacknowledged past its bound. A compromised shipper can delay every record, but it cannot drop a chosen one
+  > unseen.
+
+  A new §9 row reads "DET-AO-1x | Evidence gap | a host's evidence sequence skips or repeats a number, or a number
+  stays unacknowledged past its bound | alert; the host's evidence stream is incomplete from that number on", and the
+  §8 DET-6 row also names C1xx.
+
+### Q-936 — publication is judged against the push's team audience (2026-11-30; a design for the spec owner)
+
+- Decision (the operator's design, verbatim in `Q-936.md`): the workspace metadata models which teams can read
+  which repositories; when a commit is pushed to a team repository, the pinned siblings must sit on repositories
+  the same team can read. Developers may belong to several teams, and the teams' repository sets may overlap.
+- **Status: a design that needs the reprobuild-pm spec owner.** Nothing below is approved spec text. Two
+  sub-choices are still the operator's (`scratchpad/ask-queue-followups.md`, Q-936a and Q-936b); do not apply this
+  entry before they are answered.
+- Applies to: reprobuild-pm `spec/Unified-Locking-And-Hooks.md` (the deferral rule's definition of "published",
+  and § 9 Publication Contract), `spec/Nix-Flake-Coexistence.md` § 3.1a item 5, `spec/CLI/push-hook-publication-protocol.md`
+  (the `unpublished` stage), `spec/Workspace-Manifests.md` (a new `team` fragment), reprobuild's
+  `flakeClassifyPublication`, and the record
+  `issues/2026-11-30-publication-is-proven-by-a-ref-of-any-remote-so-a-lock-can-pin-a-commit-only-a-fork-holds.md`.
+- Proposed metadata: one new fragment kind beside `repos/` and `url-prefixes/`, authored by humans in the workspace
+  metadata repository.
+
+  ```toml
+  # teams/<team>.toml
+  schema = "reprobuild.workspace.team.v1"
+
+  [team]
+  name = "agent-harbor-core"
+  # what this team can read: url-prefixes and single repos; sets of different teams may overlap
+  reads = ["url-prefix:agent-harbor", "url-prefix:metacraft-labs", "repo:infra"]
+  ```
+
+  A remote's **audience** is the set of teams whose `reads` cover its URL, and `public` names every reader.
+  Membership is not needed by the rule, because the gate judges the destination's audience, not the pusher. A
+  developer in several teams only has more remotes they can push to.
+
+- Proposed gate rule (replacing "reachable from a remote-tracking ref"):
+
+  > A sibling commit is **published for a push to remote R** when, for every team in R's audience, the commit is
+  > reachable from a remote-tracking ref of a remote that team can read. A push to a public remote therefore needs
+  > every sibling on a public remote, which is the tier-isolation invariant (§ 3) restated. When the metadata
+  > declares no teams, or does not describe R, the rule is the canonical-remote rule: the commit must be reachable
+  > on the remote whose URL matches the identity the lock records (sub-choice Q-936b).
+
+- What the lock records: unchanged. A pin keeps its repository identity and commit. The 2026-11-02 decision ("A pin
+  records its commit and no branch; lock bytes do not depend on remote-tracking refs", `Unified-Locking-And-Hooks.md`
+  § 14) rules out recording which remote proved publication. Consumers fetch through the identity, and when teams
+  use different remotes for one repository, each team resolves the identity through its own url-prefix mapping
+  (sub-choice Q-936a).
+
+### Q-939 — Administrators only (2026-11-30)
+
+- Decision: the ReproOS `development` activity puts only administrators in the root-equivalent `docker` group, not every declared user.
+- Applies to: `questions/inbox/d033.md` Q4 (spec/ReproOS-Configuration-Architecture.md §4.2; issues/2026-11-30-the-development-activity-puts-every-declared-user-in-the-root-equivalent-docker-group.md). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-939.md`:
+
+  **Recommendation.** 1. Drafted replacement for the `groups:` block and its bullet:
+
+  ```nim
+    groups:
+      "docker":
+        members: profile.administrators   # root-equivalent: administrators only
+  ```
+
+  > - `groups:` — system group membership rules. `profile.users.keys` reads every user declared in the importing `system.nim`'s `users:` block; `profile.administrators` reads those of them marked administrator. A group that confers root-equivalent control (the privileged groups of [ReproOS-Add-On-Mode.md](./ReproOS-Add-On-Mode.md)) is given only to administrators, and the plan lists each such membership as an administrative grant.
+
+  Record: `reprobuild-pm/issues/2026-11-30-the-development-activity-puts-every-declared-user-in-the-root-equivalent-docker-group.md`.
+
+### Q-947 — §8: hard-fail (2026-11-30)
+
+- Decision: an unrecorded macOS counter read during replay hard-fails, as MCR-Cross-Mode-Replay-Core §8 requires; the emulator does not answer it from its progress model.
+- Applies to: `questions/inbox/d036.md` Q1 (MCR-Cross-Mode-Replay-Core.md §8; MCR-CPU-Identity-Reads-macOS.md §7; issues/2026-11-30-the-macos-emulator-answers-an-unrecorded-counter-read-…). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-947.md`:
+  - **Drafted wording for (a)**, replacing §7's replay bullet: "**Replay (emulator).** A counter read is served when the executing thread's next recorded counter read is at this instruction. A counter read with no record at this instruction stops the replay by name (Cross-Mode §8)." and replacing the record bullet's last sentence: "At the rendezvous the counter sites, like the CPU-identity sites, get islands, so every later read is recorded on the reading thread's stream."
+
+### Q-960 — Bounded queue, whole frames (2026-11-30)
+
+- Decision: a non-blocking RunQuota observation send queues whole frames in a bounded queue and drops (and counts) an observation when the queue is full, never a partly written frame; one connection per session keeps its ordering, and the Windows pipe gets an overlapped write.
+- Applies to: `questions/inbox/d043.md` Q2 (issues/2026-11-29-an-observation-send-must-not-block-but-the-only-way-to-drop-a-partly-written-frame-closes-the-lease-connection.md). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-960.md`:
+
+  **Drafted wording (a)**, for Observation-Store § Write Path, after "drops the observation and is counted":
+
+  > The client queues observations in a bounded buffer that a writer of its own drains; the writer finishes every frame it has started, so only a frame not yet started is dropped, and control frames are never queued behind a stalled observation. On Windows the pipe write is overlapped and bounded the same way.
+
+### Q-964 — Keep a session search (2026-11-30)
+
+- Decision: the task page activity feed keeps an in-session search, because a virtual list hides unrendered rows from the browser's own find.
+- Applies to: `questions/inbox/d045.md` Q1 (specs/Design-System/WebUI/activity-feed-gui.md FST-B-56; activity-feed.md FEED-78; modals-and-popups.md POP-34). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-964.md`:
+
+  **Recommendation:** 1. Drafted wording, a new requirement in activity-feed-gui.md after FST-B-55:
+
+  > **FST-B-58 Search within the session.** Ctrl+F or `/` in the feed opens the search bar of POP-33. It matches over all of the session's events: the members of collapsed groups and the rows that the current GUI style or verbosity hides count too. Each match has a stable id (the event id and its offset). Moving to a match expands its group, scrolls its row into the virtual list's window, and highlights the match with the token; Escape closes the bar and returns focus to the row it came from. "N of M" counts matches, not rows.
+
+  FEED-78 then says "Ctrl+F / `/` opens the session search (FST-B-58)", POP-33 names the bar without the deleted component, and §9 lists the new stories.
