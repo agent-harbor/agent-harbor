@@ -56,9 +56,11 @@ The operator, 2026-11-24 (in full in
   cores. Its remedies change the workload (fewer questions reach the
   operator) and never ask the operator to work faster or longer
   ([Operator-Remedies.md](Operator-Remedies.md)).
-- It is **not a work-time tracker**. No surface shows when or how long the
-  operator worked; the balance reads two derived numbers (below), and the raw
-  signals stay on the operator's machine unless they share them.
+- It is **not a work-time tracker**. No surface shows anyone but the operator
+  when or how long they worked (their own numbers come from their own daemon,
+  [Fleet-Summary.md → The operator's numbers](Fleet-Summary.md#the-operators-numbers));
+  the balance reads two derived numbers (below), and the raw signals stay on
+  the operator's machine unless they share them.
 
 ## The signals
 
