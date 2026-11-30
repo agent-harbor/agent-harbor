@@ -44,7 +44,7 @@ On macOS, we use the dyld interposition mechanism via `__DATA,__interpose` secti
 **Key Benefits:**
 
 - Deterministic ordering (by priority, then registration order)
-- Resilient to libraries loading/unloading
+- Independent of the order in which participating libraries load
 - Only one actual interpose needed (the dispatcher)
 
 ##### Dispatcher Selection Mechanism
@@ -470,7 +470,20 @@ initialization (`#[ctor::ctor]`):
 2. **Register in Shared Registry**: Get the canonical registry via `canonical_symbol()`
    (macOS) or `dlsym(RTLD_DEFAULT)` (Linux), lock it, and prepend our node to the list
 
-3. **Node Stays Resident**: The node lives in static memory for the library's lifetime
+3. **Node Stays Resident**: The node lives in static memory for the library's lifetime,
+   which is the life of the process (see "Library lifetime" below)
+
+#### Library lifetime
+
+A library that registers a hook or a propagation node stays loaded until the
+process exits. The canonical registries, the hook and propagation nodes and the
+cached real-function pointers live in participating libraries, and readers walk
+them without a lock, so an unloaded participant would leave dangling nodes and
+function pointers that nothing can retract safely. Libraries loaded through
+`LD_PRELOAD` or `DYLD_INSERT_LIBRARIES` are never unloaded by the loader. A
+participant loaded with `dlopen` is pinned before it registers anything (its
+constructor reopens itself with `RTLD_NOLOAD | RTLD_NODELETE`), so a later
+`dlclose` does not unmap it. Hooks are never unregistered.
 
 #### Enabling Auto-Propagation
 
@@ -629,7 +642,7 @@ Potential improvements:
 2. **Hook statistics**: Track call counts, timing per hook
 3. **Conditional hooks**: Enable/disable hooks based on runtime conditions
 4. **Windows support**: Implement using Detours or similar
-5. **Hot patching**: Add/remove hooks at runtime (currently only via library load/unload)
+5. **Hot patching**: Add hooks at runtime without loading a new library
 
 ## References
 
