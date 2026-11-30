@@ -197,8 +197,15 @@ The canary verifies the round-trip works on the live network.
    WebUI (Settings -> Chat networks -> IRC -> "Mint bind token").
 3. Within a few seconds the bot should PM back:
    ```
-   <bot-nick> | Bound. (Your binding key is `<your-nick>`.)
+   <bot-nick> | Bound. (Your binding key is account `<your-account>` on this server.)
    ```
+   The key is the services account the server reports in the IRCv3
+   `account` message tag, which the bot negotiates (`CAP REQ
+   :account-tag`) along with `sasl`, and it is scoped to this
+   install. Every later message is resolved by the `account` tag it
+   carries, never by the nickname alone, so a user who takes the nick
+   after you disconnect, or holds it on another installed server, is
+   not you.
 4. If the PM does not arrive in 10s, check:
    - The `IrcGatewaySupervisor` log for `irc supervisor: connect
 failed` errors (typical cause: SASL re-auth failure if the
@@ -265,7 +272,9 @@ Operator guidance:
 M3's `IrcGatewaySupervisor` supports multiple concurrent IRC
 installs - one tenant can install on Libera.Chat + OFTC + a private
 ergo simultaneously, each landing as a distinct `chat_org_installs`
-row, each driven by its own `IrcGatewayWorker` task.
+row, each driven by its own `IrcGatewayWorker` task. User bindings
+belong to one install: the same account name on two servers is two
+different users.
 
 Concurrency is capped globally via
 `ServerConfig::irc_max_concurrent_connections` (default 50) - the
