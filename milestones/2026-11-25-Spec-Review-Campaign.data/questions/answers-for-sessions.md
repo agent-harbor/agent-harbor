@@ -1,4 +1,4 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend -->
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted -->
 
 # Answers for sessions
 
@@ -677,3 +677,50 @@ See each Q file for the owner and the evidence.
   > file's trust stays what it was. An answer that refuses the caller access to the workspace (403) suspends it
   > instead: while the server refuses, this machine's record grants the workspace file no trust, and the next answer
   > that serves the caller restores it.
+
+### Q-979 — Shipped one is 2, CKF-3 is 3 (2026-11-30)
+
+- Decision: the `filemap.bin` layout that ships today is version 2, and the CKF-3 layout becomes version 3.
+- Applies to: `questions/inbox/d052.md` Q3 (issues/2026-11-30-filemap-bin-is-laid-out-three-ways-and-version-2-names-two-different-layouts.md; MCR-Portable-Trace-Format.md; CTFS-Binary-Format.md §3.7). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-979.md`:
+
+  **Drafted wording (option 1).** `MCR-Portable-Trace-Format.md` §"filemap.bin" header:
+  `version: u16 = 2`, then a paragraph: "Version 3 (CKF-3, written from CKF-5 with the bundled-file
+  family) differs in two places: `ctfs_name` is `reserved: u64`, which MUST be zero, and a
+  `DebugSymbol` entry's `binary_ref` is the 0-based index of its binary's entry. Readers refuse every
+  other version, naming it." `CTFS-Binary-Format.md` §3.7 becomes one paragraph: "`filemap.bin`'s
+  layout is `MCR-Portable-Trace-Format.md` §"filemap.bin"; this catalogue writes version 3." Every
+  "`filemap.bin` version 2" in §2, in CKF-3/CKF-5 and in `MCR-Memory-Page-CAS.milestones.org` that
+  means CKF-3's change reads "version 3".
+
+### Q-946 — Cooperative program (2026-11-30)
+
+- Decision: the recorded program is trusted not to attack the in-process recorder: the recorder is a fidelity mechanism for cooperative programs, and integrity against a hostile program is not a recorder property; this is stated once in Multi-Core-Recorder.md.
+- Applies to: `questions/inbox/d035.md` Q4 (Multi-Core-Recorder.md (trust boundary); MCR-Linux-Instruction0.md §3.2; MCR-Ring-Drain-Modes.md §3.4). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-946.md`:
+
+  **Recommendation:** option 1. **Drafted wording** (`Multi-Core-Recorder.md`, a short subsection under the recorder architecture):
+
+  > **Trust boundary.** The recorder runs inside the recorded program and shares its address space
+  > and privileges. It records programs that do not attack it: a program that writes recorder memory,
+  > rings, descriptors or signal state gets a trace with no guarantee. The controller still checks
+  > every offset, length and publication counter it reads from a ring against its own mapping, so a
+  > corrupt ring fails the recording and never the controller. Isolation between users is provided
+  > outside the recorder: each hosted recording runs in its own VM or sandbox, and traces are stored
+  > per tenant (`MCR-Memory-Page-CAS.md` §4.1).
+
+### Q-992 — Absolute floor (2026-11-30)
+
+- Decision: the partner pricing floor is absolute: a commission-funded promotion may not take the bundle below it, and Partner-funded discounts on the AH portion come only from the Partner's commission share and stay above the floor.
+- Applies to: `questions/inbox/d059.md` Q1 (contracts/03-Partner-Agreement.md §5.2, §5.4; contracts/15-Schedule-F-…md §8; specs/Platform-Partner-Program.md goal 3). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-992.md`:
+
+  **Drafted wording (option 1).** Schedule F § 8 paragraph 2 is removed. PA § 5.4, last sentence: "Partner-funded discounts applied to the AH portion are permitted only if funded entirely from Partner's commission share and only while the discounted Bundled Offering still satisfies Section 5.2; the Commission to Schelling Point continues to be computed on the undiscounted Schelling Point–published price." Decision Log #1 rationale: "`≥` (parity allowed: at parity the customer pays the same as buying directly, never less)". E9 item 6: "your uplift must be at least the standalone AH price, so customers never pay less for Agent Harbor through you than directly."
+
+### Q-995 — From receipt; one miss per ticket (2026-11-30)
+
+- Decision: every SLA target runs from the ticket's receipt (a reclassification changes which severity's targets apply, not when they started), and a ticket counts as at most one SLA miss.
+- Applies to: `questions/inbox/d059.md` Q4 (contracts Schedule G §4.1, §9; PA §9.2, §9.6). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-995.md`:
+
+  **Drafted wording.** Schedule G § 4.1, second sentence: "Every target runs from the ticket's receipt; a reclassification under § 4.2 changes which severity's targets apply, not when they started." New § 9.3: "An SLA miss is a ticket that missed at least one of its targets; a ticket counts once toward § 9.2 however many of its targets it missed." PA § 9.2 points at Schedule G § 4 instead of restating the clock.

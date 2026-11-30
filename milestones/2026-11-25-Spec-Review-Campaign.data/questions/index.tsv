@@ -341,7 +341,7 @@ Q-942	agent-harbor	specs/Account-Limits-Dashboard.md § Access control	On a mult
 Q-943	codetracer-pm	MCR-Snapshot-Lockstep-Soundness.md §2.2	What does the snapshot barrier do when a live thread can never arrive?	open	needs-operator		
 Q-944	codetracer-pm	MCR-Recreation-API-v2.md §1.4, §2.4	Should recorder-internal band entries be bound to the issuing thread on replay?	open	needs-operator		
 Q-945	codetracer-pm	MCR-Joint-Replay.md §2.3; MCR-Linux-Instruction0.md XW-3	Does an outside opener of a recorded shared object promote it to X, or refuse the recording?	open	needs-operator		
-Q-946	codetracer-pm	Multi-Core-Recorder.md (trust boundary); MCR-Linux-Instruction0.md §3.2; MCR-Ring-Drain-Modes.md §3.4	Is the recorded program trusted not to attack the in-process recorder?	open	needs-operator		
+Q-946	codetracer-pm	Multi-Core-Recorder.md (trust boundary); MCR-Linux-Instruction0.md §3.2; MCR-Ring-Drain-Modes.md §3.4	Is the recorded program trusted not to attack the in-process recorder?	answered	needs-operator	2026-11-30	2026-11-30
 Q-947	codetracer-pm	MCR-Cross-Mode-Replay-Core.md §8; MCR-CPU-Identity-Reads-macOS.md §7; issues/2026-11-30-the-macos-emulator-answers-an-unrecorded-counter-read-…	Does an unrecorded macOS counter read hard-fail, or may the emulator answer it from its progress model?	answered	needs-operator	2026-11-30	2026-11-30
 Q-948	agent-harbor	specs/Public-Telemetry-Badges.md § Badge Scope Across Organizations	Does a departed member's public badge keep counting their work in the organization they left?	open	needs-operator		
 Q-949	agent-harbor	specs/OpenTelemetry-Observability-Export.md § Exporter Pipeline (VAM-M2 amendment)	Should retired gauge series count against a memory limit while they wait for their final export?	open	needs-operator		
@@ -374,7 +374,7 @@ Q-975	codetracer-pm	spec/Testing/UI-CTFS-Schema6-Source-Materialization.md Requi
 Q-976	codetracer-trace-format-spec	ctfs-keyed-families.md §1 G6, §5.3, §5.8.4	Does the live correlation index owe a worst-case insert bound (G6), or an expected one?	open	needs-operator		
 Q-977	codetracer-trace-format-spec	trace-events.md § Encoding Rules	How does a column refinement stay "not a step" when the encoding rule writes it as an AbsoluteStep?	open	needs-operator		
 Q-978	codetracer-trace-format-spec	ctfs-container.md §6 (writer liveness)	May a reader or co-writer take over a hosted writer whose process still exists but whose heartbeat is stale?	open	needs-operator		
-Q-979	codetracer-pm	issues/2026-11-30-filemap-bin-is-laid-out-three-ways-and-version-2-names-two-different-layouts.md; MCR-Portable-Trace-Format.md; CTFS-Binary-Format.md §3.7	Which `filemap.bin` layout is version 2?	open	needs-operator		
+Q-979	codetracer-pm	issues/2026-11-30-filemap-bin-is-laid-out-three-ways-and-version-2-names-two-different-layouts.md; MCR-Portable-Trace-Format.md; CTFS-Binary-Format.md §3.7	Which `filemap.bin` layout is version 2?	answered	needs-operator	2026-11-30	2026-11-30
 Q-980	codetracer-trace-format-spec	ctfs-container.md §1 (Encryption byte)	Is `Encryption = 1` (AES-256-GCM) a format feature to specify, or an allocation to withdraw?	open	needs-operator		
 Q-981	reprobuild-pm	Marketing/Reprobuild-Com-Copy.md (standing promise, /pricing); Legal/Legal-Readiness.md W1	Does a company below the employer threshold pay for hosted usage?	open	needs-operator		
 Q-982	reprobuild-pm	Marketing/Website-Design-Brief.md §3, §7; spec/Reprobuild-Overview.md	Should the approved W0 hero name only what W0 ships?	open	needs-operator		
@@ -387,10 +387,10 @@ Q-988	agent-harbor	specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.
 Q-989	agent-harbor	specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17	When an import partly fails, should a failed child table hold back its parent table's rows?	open	needs-operator		
 Q-990	codetracer-trace-format-spec + codetracer-pm	Trace-Filters.md §1, §2, §3	Do trace filters protect every channel of a trace, or only variable values?	open	needs-operator		
 Q-991	codetracer-pm	milestones/Value-Origin-Tracking.milestones.org; codetracer-wasm-recorder replay.go (spec §8)	Should WASM boundary replay support a host callback that re-enters the module?	open	needs-operator		
-Q-992	platform	contracts/03-Partner-Agreement.md §5.2, §5.4; contracts/15-Schedule-F-…md §8; specs/Platform-Partner-Program.md goal 3	Is the partner pricing floor absolute, or may a commission-funded promotion take the bundle below it?	open	needs-operator		
+Q-992	platform	contracts/03-Partner-Agreement.md §5.2, §5.4; contracts/15-Schedule-F-…md §8; specs/Platform-Partner-Program.md goal 3	Is the partner pricing floor absolute, or may a commission-funded promotion take the bundle below it?	answered	needs-operator	2026-11-30	2026-11-30
 Q-993	platform	Schedule A v0.1; specs/Platform-Partner-Program.md §7.3	Which paid SKUs can earn the 30% Software-Only partner tier?	open	needs-operator		
 Q-994	platform	contracts PA §17.1(d); Schedule K §2, §4, K-S, §7	Is a Critical-CVE upgrade automatic, and is a release supported until EOL or only for its adoption window?	open	needs-operator		
-Q-995	platform	contracts Schedule G §4.1, §9; PA §9.2, §9.6	When does an SLA clock start after a severity reclassification, and what counts as one SLA miss?	open	needs-operator		
+Q-995	platform	contracts Schedule G §4.1, §9; PA §9.2, §9.6	When does an SLA clock start after a severity reclassification, and what counts as one SLA miss?	answered	needs-operator	2026-11-30	2026-11-30
 Q-996	platform	contracts Schedule C §2, §3; PA §2.4–2.6, §18.6	Can a D6 response authorize a change Schedule C says needs a PA amendment?	open	needs-operator		
 Q-997	platform	contracts PA §6.7(e); Schedule B §8	How is a refund on a Resold SKU settled now that Resold commission is netted?	open	needs-operator		
 Q-998	platform	todo F4 (metering retention); DPA §9.2; Schedule L §3	How long may raw metering events outlive the DPA's 90-day deletion?	open	needs-operator		
