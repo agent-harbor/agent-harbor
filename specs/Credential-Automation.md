@@ -1,7 +1,7 @@
 ---
 title: Automated Credential Management & Refresh
 status: Draft
-last_updated: 2026-10-15
+last_updated: 2026-11-25
 ---
 
 # Automated Credential Management & Refresh
@@ -16,7 +16,7 @@ sessions by syncing **soft credentials**, and — to the degree the developer au
 credential renewal using optional **hard credentials** or interactive escalation.
 
 This document is the root specification for the credential-automation suite and holds its
-authoritative requirements (`CRED-AREQ1`–`CRED-AREQ8`), routing to the detail specifications:
+authoritative requirements (`CRED-AREQ1`–`CRED-AREQ13`), routing to the detail specifications:
 
 - [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md): minting and capturing soft
   credentials, the registry ⇄ vault bridge, blind-relay synchronization, and the least-privilege
@@ -34,22 +34,24 @@ authoritative requirements (`CRED-AREQ1`–`CRED-AREQ8`), routing to the detail 
 
 ## Implementation Status
 
-| Component                                                                | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------------------------------------------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Credential-kind taxonomy, per-executor lineage, profile-safe detector    | ✓      | [`kind.rs`](../crates/ah-credentials/src/kind.rs), [`lineage.rs`](../crates/ah-credentials/src/lineage.rs), [`profile_safe.rs`](../crates/ah-credentials/src/profile_safe.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Soft-credential minting (`claude`, `codex`, `gemini`) and vault bridge   | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs), [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Open-server blind relay and `push` / `pull` / `sync` CLI                 | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Portable `SessionBundle` capture, DBSC gate, and profile injection       | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); success path verified in Chromium, verify-failure discard e2e pending (M7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Vault-backed 2FA factor store (`Totp`, `SoftTokenCredential`)            | ✓      | [`two_factor.rs`](../crates/ah-credentials/src/two_factor.rs), `ah credentials 2fa`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Add-account consent UX and per-provider capability descriptors           | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), `GET /api/v1/login-capabilities/{provider}` (M16)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Post-login hard-credential enrollment drivers                            | ☐      | Planned (M17): CDP virtual-authenticator passkey registration, inline TOTP capture, email-channel mint                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Email magic-link correlation engine and least-privilege Gmail forwarding | ⚠     | Engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook bridge and Gmail filter automation planned (M23)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Per-executor refresh urgency, local REST API, WebUI and TUI screens      | ⚠     | [`refresh.rs`](../crates/ah-credentials/src/refresh.rs), [`handlers/credentials.rs`](../crates/ah-rest-server/src/handlers/credentials.rs), `CredentialsManager.tsx`, `ah-tui`. The daemon lists the real registry read-only ([`registry_credentials_provider.rs`](../crates/ah-rest-server/src/registry_credentials_provider.rs), Account-Limits-Dashboard AL7); Refresh-now, Verify, 2FA, browser-session and reset over the real vault are M12's deferred file-vault-backed provider. Since AL7 the reads (`GET`, `HEAD`) of `/api/v1/credentials` are SDS5 data endpoints of the `account-limits` source ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)); its other methods keep the M12 owner model |
-| Interactive login escalation (`LocalDesktop`, wayvnc → noVNC)            | ⚠     | Substrate and per-request compositor in [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M18, M19); full non-hermetic e2e pending (M6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Component                                                                | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Credential-kind taxonomy, per-executor lineage, profile-safe detector    | ✓      | [`kind.rs`](../crates/ah-credentials/src/kind.rs), [`lineage.rs`](../crates/ah-credentials/src/lineage.rs), [`profile_safe.rs`](../crates/ah-credentials/src/profile_safe.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Soft-credential minting (`claude`, `codex`, `gemini`) and vault bridge   | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs), [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Open-server blind relay and `push` / `pull` / `sync` CLI                 | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Portable `SessionBundle` capture, DBSC gate, and profile injection       | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); success path verified in Chromium, verify-failure discard e2e pending (M7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Vault-backed 2FA factor store (`Totp`, `SoftTokenCredential`)            | ✓      | [`two_factor.rs`](../crates/ah-credentials/src/two_factor.rs), `ah credentials 2fa`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Add-account consent UX and per-provider capability descriptors           | ✓      | [`enrollment.rs`](../crates/ah-credentials/src/enrollment.rs), `GET /api/v1/login-capabilities/{provider}` (M16)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Post-login hard-credential enrollment drivers                            | ☐      | Planned (M17): CDP virtual-authenticator passkey registration, inline TOTP capture, email-channel mint                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Email magic-link correlation engine and least-privilege Gmail forwarding | ⚠     | Engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook bridge and Gmail filter automation planned (M23)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Per-executor refresh urgency, local REST API, WebUI and TUI screens      | ⚠     | [`refresh.rs`](../crates/ah-credentials/src/refresh.rs), [`handlers/credentials.rs`](../crates/ah-rest-server/src/handlers/credentials.rs), `CredentialsManager.tsx`, `ah-tui`. The daemon lists the real registry read-only ([`registry_credentials_provider.rs`](../crates/ah-rest-server/src/registry_credentials_provider.rs), Account-Limits-Dashboard AL7); Refresh-now, Verify, 2FA, browser-session and reset over the real vault are M12's deferred file-vault-backed provider. Since AL7 the reads (`GET`, `HEAD`) of `/api/v1/credentials` are SDS5 data endpoints of the `account-limits` source ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)); its other methods keep the M12 owner model                |
+| Interactive login escalation (`LocalDesktop`, wayvnc → noVNC)            | ⚠     | Substrate and per-request compositor in [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M18, M19); full non-hermetic e2e pending (M6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Vault passphrase: no-echo prompts, `passphrase change`, service stores   | ⚠     | CRED-AREQ11 implemented: every secret prompt goes through [`ah-secret-prompt`](../crates/ah-secret-prompt/src/lib.rs) (VP1). CRED-AREQ12 implemented: `ah credentials passphrase change` ([`passphrase_change.rs`](../crates/ah-cli/src/credentials/passphrase_change.rs)), the staged change, journal and recovery in [`ah-vault`](../crates/ah-vault/src/passphrase_change.rs), the `.enc` re-encryption in [`ah-credentials`](../crates/ah-credentials/src/passphrase_change.rs) (VP2). CRED-AREQ13, [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device): planned in [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org) (the proxy's passphrase is infra's, VP4) |
 
 ## Authoritative Requirements
 
-Stated and confirmed by the developer on 2026-10-15.
+Stated and confirmed by the developer on 2026-10-15, except where a requirement gives its own
+date: CRED-AREQ11–CRED-AREQ13 record the operator's decisions of 2026-11-25, quoted in each.
 
 ### CRED-AREQ1: Fleet-wide visibility of credentials, sessions, and factors
 
@@ -256,6 +258,79 @@ flow and creating `$HOME/.config/agent-harbor/credentials/temp/`, exactly the in
 (`AH_DEV_MODE=1`, no test-harness marker) is not refused; and the invocation is not refused once the
 narrow override is set to its exact sentinel value, but remains refused when the override variable is
 set to some other, accidentally-plausible value.
+
+### CRED-AREQ11: A secret typed at a prompt never appears on the terminal
+
+Stated by the operator on 2026-11-25, after the vault passphrase they typed at `ah credentials
+mint` was shown in clear: "when agent harbor or the script that you called asked me for the vault
+credentials, my password was echoed back in the terminal. This should be fixed."
+
+When `ah` prompts on a terminal for a passphrase, password, key, token or any other secret (the
+vault passphrase, a new passphrase and its confirmation, the passphrase of an encrypted account, a
+service secret, an API key, a TOTP seed), the characters typed are not displayed, and the
+terminal's echo is the same after the prompt as before it, whether the answer was entered, ended
+with end-of-input or interrupted with Ctrl-C. The prompt text goes to stderr, and the answer is
+never written to stdout or stderr. When stdin is not a terminal, the answer is read from it as
+one line with its line terminator removed (a secret that is a document, such as a pasted
+credential JSON, to end-of-input), so piped and scripted use keeps working. Rationale: a
+passphrase shown in clear reaches anyone who sees the screen, its scrollback, a shared tmux pane or
+a session recording. Observed: a PTY test types a secret at each
+such prompt; the terminal output does not contain it, the command succeeds, and echo is on again
+after the prompt, also after Ctrl-C; the same command with the secret piped on stdin succeeds.
+Detail: [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device),
+[CLI/credentials.md § Secret prompts](CLI/credentials.md#secret-prompts).
+
+### CRED-AREQ12: The operator can change the vault passphrase of a device
+
+Stated by the operator on 2026-11-25: "Is there a command for changing the vault credentials? I'd
+like to change them to something I remember." No command did; the operator chose to have one
+specified and built.
+
+One command changes the passphrase that protects a device's copy of the vault, on the credential
+store `ah` resolves (the default store, or the one `AH_HOME` names), from its current passphrase to
+a new one the operator chooses. Afterwards the new passphrase opens everything on that store the
+old one opened (the vault, and through it every sealed object; the passphrase-encrypted 2FA
+factors; the passphrase-encrypted registry credentials), the old one opens none of it, and nothing
+else changes: the vault's identity, its sealed objects, its other unlock methods, the server's
+copy and the other devices are as they were. The new passphrase is never taken from a
+command-line argument: on a terminal it is typed twice without echo, and for unattended use it is
+read from a file or from stdin. The change takes effect entirely or not at all: a wrong current
+passphrase, a mismatched confirmation, an empty new passphrase, or any failure or interruption
+before the change completes leaves the store opening with the old passphrase only, as before. The
+change is this device's alone: every other device of the vault, and any copy of this store's
+wrapped vault key on another host, keeps its own passphrase until it is changed there, and keeps
+working with it. Rationale: the operator should be able to replace a generated passphrase with
+one they remember without re-enrolling the device or touching the vault's contents. Observed: on a
+temporary store named by `AH_HOME`, after the change the new passphrase unlocks the vault and opens
+a sealed object and an enrolled factor while the old one is refused, and `ed25519_public` and the
+sealed objects are unchanged; a wrong current passphrase, a mismatched confirmation, an empty new
+passphrase and a failure or a kill injected before the change completes each leave the store's
+wrapped items byte for byte as they were and the old passphrase working. Detail:
+[§ Changing the passphrase](#changing-the-passphrase),
+[CLI/credentials.md § ah credentials passphrase change](CLI/credentials.md#ah-credentials-passphrase-change).
+
+### CRED-AREQ13: A store run by a service account seals without a prompt
+
+Stated by the operator on 2026-11-25, about the remote LLM proxy's credential store: "If they
+are used automatically when consuming the accounts, I think they should be also used when storing
+them." The operator chose that the proxy's deployment hands its store a passphrase of its own.
+
+A credential store that belongs to a service account and not to the operator, such as the remote
+LLM proxy's store (its own system user, its own `AH_HOME`), can be given its vault passphrase by
+its deployment as a file, named by `AH_VAULT_PASSPHRASE_FILE`, so that `mint`, `add`, `import`,
+`push` and `sync` run against that store unlock the vault and seal (and `push` uploads) without
+asking anyone for a passphrase, on a terminal or not. That passphrase protects that store only; it
+is not the operator's. The operator's own passphrase file at the default location
+(`~/.local/share/agent-harbor/vault-passphrase`) is used only for the store at the default
+location: it is never read when `AH_HOME` names the store. Rationale: the operator should not have
+to type a passphrase to add an account to the proxy, and a passphrase kept for one store is never
+offered to another. Observed: with `AH_HOME` naming a temporary store and
+`AH_VAULT_PASSPHRASE_FILE` naming a file with its passphrase, `mint --from-stdin`, `add`, `import`
+and `push` seal (and `push` uploads) with stdin not a terminal and no prompt on stderr; with
+`AH_HOME` set, no other passphrase source and a default file under `HOME` that holds the store's
+passphrase, the vault stays locked and `mint --from-stdin` reports that nothing was sealed. Detail:
+[§ Stores run by a service account](#stores-run-by-a-service-account),
+[Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device).
 
 ## The Soft and Hard Credential Model
 
@@ -851,6 +926,130 @@ expose only the blind ciphertext endpoints `/api/v1/vault/objects*`):
 - `POST /api/v1/credentials/:id/reset` (provider-gated)
 - `GET /api/v1/login-capabilities/:provider` (per-provider soft/hard capability descriptor)
 
+## The Vault Passphrase on a Device
+
+Serves: CRED-AREQ11, CRED-AREQ12, CRED-AREQ13.
+
+Each device of a vault protects its copy of the vault key (the UMK) with a passphrase of its own:
+`vault/umk.json` holds the UMK wrapped under the Root Unlock Key that Argon2id derives from the
+passphrase and the device's Secret Key (2SKD,
+[Platform-Login-and-Credential-Sync.md § Unlock Paths](Platform-Login-and-Credential-Sync.md#unlock-paths)).
+How a command obtains the passphrase is the VAULT UNLOCK ORDER of
+[CLI/credentials.md § ah credentials unlock / lock](CLI/credentials.md#ah-credentials-unlock--lock).
+
+### Secret prompts
+
+Every prompt in `ah` that reads a secret goes through one shared prompt function. When stdin is a
+terminal it turns the terminal's echo off for the read and restores the previous setting on every
+exit path (an answer, end-of-input, an error, Ctrl-C), and it writes the prompt to stderr. When
+stdin is not a terminal it reads one line and removes its line terminator, with no other change.
+A secret that is a document rather than a line (the provider credential JSON of `mint --from-stdin`)
+is read up to end-of-input instead, without echo on a terminal and whole from a pipe
+([CLI/credentials.md § Secret prompts](CLI/credentials.md#secret-prompts)). An empty answer is the
+caller's error, as before (for the vault passphrase, "no vault passphrase provided"). The prompts
+that do not read a secret (a yes/no confirmation, an account name) keep their echo.
+
+### Changing the passphrase
+
+`ah credentials passphrase change` replaces the passphrase of the store's own wrappings. It does
+not rotate the UMK or any other key: the sealed objects, the identity keys
+(`ed25519_public`, `x25519_public`), the roster, the team state, the recovery configuration and the
+other unlock methods (`os-keychain`, `tpm`, `passkey`, each wrapping the UMK under a key of its
+own) are not touched, so nothing has to be re-sealed or re-uploaded.
+
+**What is re-wrapped.** Everything on the store that the current passphrase protects:
+
+| Item                                                                    | How the passphrase protects it                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vault/umk.json`                                                        | The UMK wrapped under the Root Unlock Key (passphrase + Secret Key). Re-wrapped under a fresh Argon2id salt; the Secret Key and the cost parameters are kept.                                                                                                       |
+| `vault/this-device.json`                                                | This device's X25519 and Ed25519 private keys, sealed under the same Root Unlock Key. Absent on a host that holds only a copy of a vault.                                                                                                                           |
+| `keys/<account>/two-factor/<label>.enc`                                 | An enrolled 2FA factor (TOTP seed, soft-passkey private key, the IMAP-read app password), encrypted under the passphrase itself ([Credential-Minting-and-Sync.md § Sync Policy by Credential Tier](Credential-Minting-and-Sync.md#sync-policy-by-credential-tier)). |
+| `keys/<account>/<agent>.enc` and the executor-scoped `.enc` credentials | Registry credentials encrypted at rest under a passphrase (`ah credentials encrypt`, captures of the login driver). Re-encrypted only when the current passphrase opens them; one encrypted under another passphrase is left as it is and reported.                 |
+
+A posted, unanswered enrollment (`vault/pending-enrollment.json`, its keypair sealed under the
+passphrase it was posted with) is not re-wrapped: the change refuses while one exists, because the
+join it waits for writes the device's wrapping under that passphrase. The passphrase sources
+outside the store (`AH_VAULT_PASSPHRASE`, the `AH_VAULT_PASSPHRASE_FILE` file, the systemd
+credential `agent-harbor.vault-passphrase`, the default file) are never written by the command; it
+names the one that supplied the current passphrase, since that source now holds a passphrase that
+no longer opens the store.
+
+**The change is all or nothing.** The items are several files (`umk.json` and
+`this-device.json` are both wrapped under the Root Unlock Key, so neither can change without the
+other), and no single rename replaces them together. The change therefore stages the new
+wrappings beside the old ones and records its progress in a journal,
+`vault/passphrase-change.json` (the paths of the items and a state, never a secret), written
+atomically (write a temporary file, flush it, rename it over the journal). It holds an OS file
+lock on `vault/passphrase-change.lock` from the first step to the last; the lock is released when
+the process ends, so a crashed change leaves no stale lock.
+
+1. Take the lock. Open `vault/umk.json` (and `vault/this-device.json`) with the current
+   passphrase and read the new one. Every refusal happens here; nothing has been written.
+2. Write the journal in state `prepared`.
+3. Write every re-wrapped item beside its original as `<file>.passphrase-new` (mode 0600), and
+   flush each.
+4. For each item, rename the original to `<file>.passphrase-old`, then the staged file to the
+   original's name, and flush the directories.
+5. Rewrite the journal in state `committed`. This is the commit: from here the new passphrase
+   opens every item.
+6. Remove the `.passphrase-old` files, then the journal, and release the lock.
+
+A failure before the commit is rolled back by the command itself before it exits; after the commit
+only clean-up is left. An interruption (the process killed, the host losing power) is recovered by
+the next `ah` process that reads the store: before it opens the vault (`ah_vault::Vault::open`),
+the 2FA factor store or a passphrase-encrypted registry credential, it checks whether the journal
+exists, and only if it does, takes the lock (waiting for a change that is still running) and looks
+again:
+
+- **`prepared`**: roll back. For each item whose `.passphrase-old` file exists, rename it back
+  over the item; remove every `.passphrase-new` file; remove the journal. The store opens with the
+  old passphrase only, as CRED-AREQ12 requires.
+- **`committed`**: finish. Remove the remaining `.passphrase-old` and `.passphrase-new` files and
+  the journal. The store opens with the new passphrase only; no wrapping under the old passphrase
+  is left on the store.
+
+Both recoveries are renames and removals only; they need no passphrase and are safe to repeat if
+they are interrupted themselves.
+
+A factor enrolled, or an account encrypted, by another `ah` process during the change is written
+under whichever passphrase that process held, and a process that unlocked the store before the
+change (a running daemon) still holds the old passphrase, which no longer opens
+`this-device.json`, the factors or the encrypted credentials. The operator runs the change while
+nothing else writes to the store, and restarts the daemon afterwards (with its passphrase source
+replaced, if it reads one).
+
+**Other devices and copies.** The UMK is the same on every device, but each device wraps it under
+its own passphrase and Secret Key, so the change is local. A device that is not changed keeps
+opening the vault with its old passphrase, keeps syncing, and opens every object sealed anywhere,
+because none of them depends on a passphrase. A copy of this store's `vault/umk.json` on another
+host (copied by hand, before `ah credentials device enroll` replaced it,
+[Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device))
+is a separate file and keeps the old wrapping. The one thing a passphrase change can break
+elsewhere is a passphrase source shared between devices: one passphrase file used by several
+devices holds a single passphrase, so after one device is changed and the file is replaced, the
+devices still on the old passphrase no longer open with the file (from `AH_VAULT_PASSPHRASE_FILE`
+the unlock fails; the default file is skipped and the unlock falls through to the keystore and the
+prompt). Each device is changed where it runs, and its sources are replaced with it.
+
+### Stores run by a service account
+
+A store that a service account runs, such as the remote LLM proxy's
+([Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device)),
+is a vault device of its own with a passphrase of its own. Its deployment supplies that
+passphrase as a file readable only by the service account, named by `AH_VAULT_PASSPHRASE_FILE` in
+the environment of every `ah credentials` command run against the store (step 1 of the VAULT UNLOCK
+ORDER), so those commands seal without a prompt. Nothing new is needed in `ah` for this:
+`AH_VAULT_PASSPHRASE_FILE` is read by every vault unlock (`ah_vault::passphrase_from_environment`).
+
+**The default file is not read when `AH_HOME` is set.** `~/.local/share/agent-harbor/vault-passphrase`
+is the operator's passphrase for the store at the default location, and `AH_HOME` names another
+store, which is a device of its own with its own passphrase (Self-Hosted-Fleet.md §3.6.1: a joining
+device protects the vault "with a passphrase of this device's own"). Reading the file there would
+offer one store's passphrase to another, and would let a test that isolates itself with `AH_HOME`
+(the isolation CRED-AREQ10 relies on) unlock with a passphrase file from the real home directory.
+A store named by `AH_HOME` gets its passphrase from `AH_VAULT_PASSPHRASE_FILE`, the systemd
+credential or the prompt.
+
 ## Testing Strategy
 
 Serves: CRED-AREQ7.
@@ -1032,7 +1231,7 @@ Execution is tracked in
   and [`crates/ah-rest-server/src/handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs):
   local daemon credential endpoints, open-server blind vault relay, and request-scoped login
   surface lifecycle.
-- [`webui/app/src/viewmodel/credentials-vm.ts`](../webui/app/src/viewmodel/credentials-vm.ts) and
+- [`webui/shared/src/viewmodel/credentials-vm.ts`](../webui/shared/src/viewmodel/credentials-vm.ts) and
   [`crates/ah-tui/src/view/credentials_view.rs`](../crates/ah-tui/src/view/credentials_view.rs):
   secret-free WebUI and TUI credentials, factors, and per-executor status matrix views.
 

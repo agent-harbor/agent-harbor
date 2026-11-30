@@ -24,6 +24,7 @@
 //! - `grok-build` - Grok Build CLI agent
 //! - `muse` - Meta Muse Code CLI agent
 //! - `zcode` - Z.ai ZCode CLI agent
+//! - `minimax-code` - MiniMax Code CLI agent (`mcode`)
 //! - `windsurf` - Windsurf agent
 //!
 //! # Sandbox Enforcement
@@ -112,6 +113,7 @@ pub use ah_extensions as ah_extras;
 
 // `<agent> --version` probing for version-stamped session formats
 pub mod installed_version;
+pub mod version_probe_cache;
 
 // Claude Code session writer
 pub mod claude_code;
@@ -160,10 +162,8 @@ pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
 pub mod extras_fixture;
-pub mod extras_install;
 pub mod extras_translate;
 pub use extras_fixture as extensions_fixture;
-pub use extras_install as extensions_install;
 pub use extras_translate as extensions_translate;
 pub mod fake_agent_cli;
 /// An agent `exec`ed by a launcher re-run inside a branch view dies with the
@@ -310,6 +310,16 @@ pub mod muse;
 #[cfg(feature = "zcode")]
 pub mod zcode;
 
+// ZCode session writer
+#[cfg(feature = "zcode")]
+pub mod zcode_session;
+
+#[cfg(feature = "minimax-code")]
+pub mod minimax_code;
+
+#[cfg(feature = "minimax-code")]
+pub mod minimax_code_session;
+
 pub mod antigravity;
 pub mod antigravity_gui;
 pub mod cursor_deeplink;
@@ -322,16 +332,6 @@ pub mod common;
 pub use traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
     SkillConfig,
-};
-
-// Re-export the Plugin-Framework ExtraBundle → agent-skill landing (X7d)
-pub use extras_install::{
-    LandedAgentSkill, install_extra_agent_skills, skill_capable_agents,
-    uninstall_extra_agent_skills,
-};
-pub use extras_install::{
-    install_extra_agent_skills as install_extension_agent_skills,
-    uninstall_extra_agent_skills as uninstall_extension_agent_skills,
 };
 
 // Re-export the Extras per-agent translation layer (EX2)
@@ -528,6 +528,12 @@ pub fn zcode() -> zcode::ZcodeAgent {
     zcode::ZcodeAgent::new()
 }
 
+/// Create a MiniMax Code agent executor
+#[cfg(feature = "minimax-code")]
+pub fn minimax_code() -> minimax_code::MinimaxCodeAgent {
+    minimax_code::MinimaxCodeAgent::new()
+}
+
 pub fn antigravity() -> antigravity::AntiGravityAgent {
     antigravity::AntiGravityAgent::new()
 }
@@ -596,6 +602,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "zcode")]
         "zcode" => Some(Box::new(zcode::ZcodeAgent::new())),
 
+        #[cfg(feature = "minimax-code")]
+        "minimax-code" | "mcode" => Some(Box::new(minimax_code::MinimaxCodeAgent::new())),
+
         "agy" => Some(Box::new(antigravity::AntiGravityAgent::new())),
         "antigravity" => {
             let home =
@@ -660,6 +669,9 @@ pub fn available_agents() -> Vec<&'static str> {
 
         #[cfg(feature = "zcode")]
         agents.push("zcode");
+
+        #[cfg(feature = "minimax-code")]
+        agents.push("minimax-code");
 
         agents.push("agy");
         agents.push("antigravity");
@@ -845,6 +857,8 @@ mod tests {
             "muse",
             #[cfg(feature = "zcode")]
             "zcode",
+            #[cfg(feature = "minimax-code")]
+            "minimax-code",
             #[cfg(feature = "opencode")]
             "opencode",
             #[cfg(feature = "amp")]
@@ -1197,6 +1211,7 @@ mod tests {
             AgentSoftware::Acp => cfg!(feature = "acp").then_some("acp"),
             AgentSoftware::Muse => cfg!(feature = "muse").then_some("muse"),
             AgentSoftware::Zcode => cfg!(feature = "zcode").then_some("zcode"),
+            AgentSoftware::MinimaxCode => cfg!(feature = "minimax-code").then_some("minimax-code"),
             // Browser-automation agents: no CLI adapter drives them.
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

@@ -9,11 +9,28 @@
 > [Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies);
 > the server side is
 > [REST-Service/API.md](../REST-Service/API.md#proposals-write-gated-connector-tool-calls).
-> ☐ Proposed, approval pending (2026-11-16): `list` shows each proposal's
-> capability in place of its approval category, with a `--capability <NAME>`
-> filter, and `show` prints the capability, its grant bundle and the condition
-> that selected it
+> Approved 2026-11-28 by operator (relayed by fm-mgr), not built
+> (2026-11-16, revised 2026-11-24): `list` shows
+> each proposal's capability in place of its approval category, its context
+> (`session` or `trigger`) and who settled it (`person`, `grant:<id>` or
+> `policy:<id>@<revision>`), with `--capability <NAME>`, `--context` and
+> `--settled-by` filters, and `show` prints the capability, its grant bundle,
+> the condition that selected it and the settlement
 > ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+> Revised 2026-11-27 to the operator's answers of that day (relayed by
+> fm-mgr), not built: `ah extensions connector-gateway` refuses to start
+> without a non-blank `--session`, and a launch refuses any connector without
+> a session id
+> ([Every connector call has a session](../Department-SaaS-Connectors.md#every-connector-call-has-a-session)).
+> Revised 2026-11-28 to the operator's answer of that day (relayed by
+> fm-mgr), not built: a launch with no session id obtains one from the
+> daemon, which registers a full server session in the launch's workspace
+> (a session the server holds, whose effective policy the gateway reads;
+> operator, 2026-11-28 (relayed by fm-mgr)), more than a direct
+> `ah <agent>` launch registers today, and refuses the connector only when
+> no daemon answers or the daemon registers no session. The proposal's capability is a tool capability, for
+> a write as for a read
+> ([Capability sets](../Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 
 A write-gated tool of a Department SaaS connector (a Stripe refund, a QuickBooks
 journal entry, a CMS post, a DocuSign envelope) is never run by the agent that
@@ -206,9 +223,10 @@ DESCRIPTION
   A write-gated call is held only for a session the server knows and that is
   still live: the server takes the proposal's workspace, and the organization
   context that routes it, from its own record of that session, never from the
-  gateway. A gateway started without `--session` refuses every write-gated call
-  with a tool error (nothing is held or run), and a launch that would start a
-  connector with write-gated tools without a session is refused. A connector's
+  gateway. The gateway refuses to start without a non-blank `--session`, and
+  a launch that would start any connector without a session obtains one from
+  the daemon, and is refused only when it cannot. (Amended 2026-11-28 by the
+  capability model, approved by operator (relayed by fm-mgr).) A connector's
   credentials reach the session only as `ah_broker_ref:<svc>:<cred>`
   placeholders, which the session's egress broker substitutes outside the
   sandbox (Department SaaS Connectors M7d), so a connector with write-gated
@@ -229,8 +247,9 @@ OPTIONS
   --session <ID>             The requesting session, which every held proposal
                              is bound to: the server writes the proposal into
                              the workspace it recorded for that session. Both
-                             launch paths pass the launch's session id. Without
-                             it a write-gated call is refused, not held
+                             launch paths pass the launch's session id.
+                             Required: without it the gateway does not start
+                             (amended 2026-11-28)
   --session-trust-class <CLASS>
                              trusted-local | third-party-no-store. The launch
                              passes third-party-no-store under a third-party

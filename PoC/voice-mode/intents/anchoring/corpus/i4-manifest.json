@@ -1,0 +1,68 @@
+{
+ "corpus": {
+  "path": "corpus/i4-corpus.json",
+  "sha256": "97399dbb6dbbdd72c72462f1b0384347b28b7e4b7b5de1dc122fe26ff3c79fe9"
+ },
+ "generator": {
+  "params": {
+   "act_from_ms": 200,
+   "items_per_session": 6,
+   "p_away": 0.2,
+   "p_clear": 0.1,
+   "p_in_order": 0.7,
+   "p_point": 0.45,
+   "p_read_on": 0.3,
+   "p_select": 0.25,
+   "p_stay_if_visible": 0.5,
+   "pause_ms": [
+    2500,
+    6000
+   ],
+   "read_on_lines": [
+    5,
+    20
+   ],
+   "scroll_before_speech_ms": 500,
+   "seed": 20261125,
+   "sessions": 12,
+   "speak_ms": [
+    2000,
+    6000
+   ],
+   "viewport_lines": 40
+  },
+  "path": "i4_corpus.py",
+  "sha256": "ce3f0aed16f6a551ac2094db6f717c0629d5d667639d197b10be26128b96367d"
+ },
+ "milestone": "VUC-I4 (milestones/2026-11-21-Voice-Use-Cases.milestones.org)",
+ "page": {
+  "path": "corpus/i4-page.json",
+  "sha256": "88c7c0c58c8c2a4163de12c47d21016fd66034476fa2a74e2bbc0f6900871156"
+ },
+ "prereg": {
+  "accuracy": "correct / items, with a Wilson 95 % score interval (z = 1.959964); items within a session share state, so the interval treats them as independent, which it understates",
+  "breakdown": "accuracy per pointer behaviour and per selection behaviour, so the behaviour model's probabilities can be re-weighted",
+  "combinations": {
+   "object_score": "PRIMARY, Consumers item 3 'the best-scoring object of its moment': each object's score is the sum over every baseline record on it of overlap-with-the-moment x quality; the highest wins (ties: ref)",
+   "preference_order": "Voice-Dictation-Intents 'Anchoring Feedback' order: the first of selection, cursor, viewport that has a record in the moment, then that signal's anchor",
+   "record_score": "the E1 PoC's word alignment (gaze/pairing.py record_for_moment) over all baseline records: the single record with the highest overlap x quality"
+  },
+  "correct": "an item is correct when its anchor's ref is the item's target_ref; an anchor below min_anchor_quality is counted by its top choice and also reported as offered",
+  "decision_quality": "the applied/offered decision uses the anchor's quality: the chosen record's (per signal, record_score, preference_order) or the highest quality among the records on the chosen object (object_score)",
+  "items": 72,
+  "lead_ms": 800,
+  "min_anchor_quality": 0.5,
+  "min_items": 60,
+  "moment": "an item's moment is [item start - lead_ms, item end], the E1 pairing rule for a word applied to the item's span",
+  "per_signal": "a signal's anchor is its record with the highest overlap-with-the-moment x quality (ties: later start, then ref); none overlapping: no anchor, counted wrong",
+  "records": "the traces are replayed by gaze/replay.py with eye tracking disabled, so the baseline signals give the records, with gaze/quality.py's quality (hit rate x dwell factor)",
+  "threshold": "none: no pass/fail; each figure is reported with its 95 % CI (approved 2026-11-25 by Zahary Karadjov)",
+  "weights": {
+   "cursor": 0.5,
+   "selection": 0.7,
+   "viewport": 0.2
+  },
+  "weights_source": "Eye-Tracking.md 'How quality is computed' class defaults, as gaze/quality.py has them"
+ },
+ "schema": "voice-poc.vuc-i4.manifest.v1"
+}

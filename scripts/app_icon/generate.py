@@ -56,13 +56,16 @@ ICNS_BLOCKS = (
     (b"ic10", 1024),  # 512 pt @2x
 )
 ICNS_SIZES = tuple(sorted({px for _, px in ICNS_BLOCKS}))
-# electron-builder's Windows sizes (and the NSIS installer's).
+# electron-builder's Windows sizes (the app and the MSI).
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 # Favicon sizes the shipped favicons carried, kept so no browser or OS
 # surface loses the size it picked before.
 FAVICON_SIZES = (16, 24, 32, 48, 64, 72, 96, 128, 256)
 # electron-builder Linux icons (AppImage, deb, rpm, .desktop).
 LINUX_SIZES = (16, 24, 32, 48, 64, 128, 256, 512, 1024)
+# The web app manifest's icon sizes: Chrome's installability needs 192 and
+# 512 (https://web.dev/articles/install-criteria).
+PWA_SIZES = (192, 512)
 
 
 @dataclass(frozen=True)
@@ -81,7 +84,7 @@ ASSETS: tuple[Asset, ...] = (
           consumer="electron-builder mac, nix/macos-app.nix, scripts/assemble-macos-app.py, "
                    "the background-app recipe (ah-background bundle)"),
     Asset("electron-app/assets/icon.ico", "ico", ICO_SIZES,
-          consumer="electron-builder Windows, NSIS installer and uninstaller"),
+          consumer="electron-builder Windows: the app and the MSI (ARPPRODUCTICON)"),
     Asset("electron-app/assets/icon.png", "png", (512,), consumer="electron-builder"),
     *(Asset(f"electron-app/assets/icons/{n}x{n}.png", "png", (n,),
             consumer="electron-builder Linux") for n in LINUX_SIZES),
@@ -94,6 +97,17 @@ ASSETS: tuple[Asset, ...] = (
       for p in ("assets/favicon.ico", "webui/app/public/favicon.ico",
                 "apps/agent-harbor.com/app/favicon.ico",
                 "apps/docs.agent-harbor.com/app/favicon.ico")),
+    # The installable WebUI (specs/Phone-PWA.md § The Manifest). "any" icons
+    # keep the tile's own shape; "maskable" ones fill the square, because the
+    # launcher crops them to its own shape and a transparent margin would show
+    # (https://www.w3.org/TR/appmanifest/#icon-masks). iOS rounds the Home
+    # Screen icon itself, so the Apple touch icon fills the square too.
+    *(Asset(f"webui/app/public/icons/icon-{n}.png", "png", (n,),
+            consumer="web app manifest, purpose any") for n in PWA_SIZES),
+    *(Asset(f"webui/app/public/icons/icon-maskable-{n}.png", "png", (n,), full_bleed=True,
+            consumer="web app manifest, purpose maskable") for n in PWA_SIZES),
+    Asset("webui/app/public/icons/apple-touch-icon.png", "png", (180,), full_bleed=True,
+          consumer="iOS Home Screen icon (link rel=apple-touch-icon)"),
 )
 
 

@@ -13,6 +13,8 @@ pub mod commands;
 pub mod connector_call;
 pub mod enablement;
 pub mod gateway;
+pub mod gateway_policy;
+pub mod grants;
 pub mod options;
 pub mod site_pack;
 

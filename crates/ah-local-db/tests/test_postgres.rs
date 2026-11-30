@@ -819,6 +819,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         })
         .await
@@ -2200,4 +2201,166 @@ async fn session_account_affinity_roundtrips_on_real_postgres() {
     let replay = events.replay_account_lineage(codec, &bound_id).await.expect("replay");
     assert_eq!(replay.associated_account(), Some("corp-b"));
     assert_eq!(replay.account_lineage().len(), 2);
+}
+
+/// CLD-AREQ1: the cloud-session registry (the PostgreSQL half of migration
+/// `20261125000100_cloud_sessions`) behaves on a real PostgreSQL as on SQLite:
+/// a merge sets launch facts once and clears `shared`, the hub's answer sets
+/// it, a conflicting batch writes nothing, the filters select, and two
+/// concurrent first writes of one session both land through the retry.
+/// Fail-not-skip once `DATABASE_URL` names a Postgres.
+#[tokio::test]
+async fn cloud_sessions_roundtrip_on_real_postgres() {
+    use ah_domain_types::cloud_session::{
+        CloudLandStatus, CloudLandStep, CloudSessionFilter, CloudSessionLand, CloudSessionRecord,
+        CloudSessionState,
+    };
+    use ah_local_db::CloudSessionStore;
+
+    skip_if_no_postgres!();
+    let Some(db) = open_durable_ha_pg().await else {
+        return;
+    };
+    let store = CloudSessionStore::new(db.pool());
+    // A fresh organization per run, so a reused database starts empty.
+    let org = format!("cld-{}", uniq());
+    let record = |session_id: &str, seq: i64| CloudSessionRecord {
+        session_id: session_id.to_string(),
+        url: format!("https://claude.ai/code/{session_id}"),
+        account: "work".to_string(),
+        repo: "org/repo".to_string(),
+        batch_id: "batch-1".to_string(),
+        state: CloudSessionState::Running,
+        worker_status: "running".to_string(),
+        observed_at_ms: 1_000 + seq,
+        last_event_seq: Some(seq),
+        ..CloudSessionRecord::default()
+    };
+
+    let first = record("session_pga", 1);
+    assert_eq!(store.merge(&org, &first, 5).await.expect("merge"), first);
+    assert_eq!(
+        store.unshared(&org).await.expect("unshared"),
+        vec![first.clone()]
+    );
+    store
+        .merge_from_hub(&org, std::slice::from_ref(&first), 6)
+        .await
+        .expect("hub answer");
+    assert!(store.unshared(&org).await.expect("unshared").is_empty());
+
+    let newer = CloudSessionRecord {
+        account: String::new(),
+        branches: vec!["claude/x".to_string()],
+        ..record("session_pga", 2)
+    };
+    let merged = store.merge(&org, &newer, 7).await.expect("merge newer");
+    assert_eq!(merged.account, "work", "a launch fact is set once");
+    assert_eq!(merged.branches, ["claude/x"]);
+
+    // The `lands` column (migration 20261126000200_cloud_session_lands)
+    // round-trips and is joined per key by the newer entry.
+    let landing = |at: i64, step: CloudLandStep| CloudSessionLand {
+        target_repo: "github.com/org/repo".to_string(),
+        target_branch: "agents".to_string(),
+        source: "branch:claude/x".to_string(),
+        step,
+        status: CloudLandStatus::Ok,
+        updated_at_ms: at,
+        ..CloudSessionLand::default()
+    };
+    let landed = CloudSessionRecord {
+        lands: vec![landing(20, CloudLandStep::Done)],
+        ..merged.clone()
+    };
+    store.merge(&org, &landed, 7).await.expect("merge lands");
+    let older = CloudSessionRecord {
+        lands: vec![landing(10, CloudLandStep::Fetch)],
+        ..merged.clone()
+    };
+    let merged = store.merge(&org, &older, 7).await.expect("merge older lands");
+    assert_eq!(merged.lands, [landing(20, CloudLandStep::Done)]);
+    assert_eq!(
+        store.get(&org, "session_pga").await.expect("get").expect("row").record,
+        merged
+    );
+    assert_eq!(
+        store.unshared(&org).await.expect("unshared"),
+        vec![merged.clone()]
+    );
+
+    let conflicting = CloudSessionRecord {
+        repo: "org/other".to_string(),
+        ..record("session_pga", 3)
+    };
+    let error = store
+        .exchange(&org, &[record("session_pgb", 1), conflicting], 8)
+        .await
+        .expect_err("a conflict is refused");
+    assert!(
+        matches!(error, ah_local_db::Error::CloudSessionConflict(ref c) if c.field == "repo"),
+        "{error}"
+    );
+    assert!(
+        store.get(&org, "session_pgb").await.expect("get").is_none(),
+        "all or nothing"
+    );
+    assert_eq!(
+        store.get(&org, "session_pga").await.expect("get").expect("row").record,
+        merged
+    );
+
+    // Two concurrent first writes of one session: one inserts, the other
+    // loses the race, retries, and merges into the inserted row.
+    let early = record("session_pgc", 1);
+    let late = CloudSessionRecord {
+        task_key: "ISSUE-1".to_string(),
+        ..record("session_pgc", 2)
+    };
+    let (early, late) = ([early], [late]);
+    let (one, two) = tokio::join!(
+        store.exchange(&org, &early, 9),
+        store.exchange(&org, &late, 9)
+    );
+    one.expect("first concurrent write");
+    two.expect("second concurrent write");
+    let row = store.get(&org, "session_pgc").await.expect("get").expect("row").record;
+    assert_eq!(row.task_key, "ISSUE-1");
+    assert_eq!(row.last_event_seq, Some(2));
+
+    let idle = CloudSessionRecord {
+        state: CloudSessionState::Idle,
+        account: "home".to_string(),
+        ..record("cse_pgd", 1)
+    };
+    store.merge(&org, &idle, 10).await.expect("merge idle");
+    let ids = |rows: Vec<ah_local_db::StoredCloudSession>| -> Vec<String> {
+        rows.into_iter().map(|stored| stored.record.session_id).collect()
+    };
+    assert_eq!(
+        ids(store.list(&org, &CloudSessionFilter::default()).await.expect("list")),
+        ["cse_pgd", "session_pga", "session_pgc"]
+    );
+    assert_eq!(
+        ids(store
+            .list(
+                &org,
+                &CloudSessionFilter {
+                    account: Some("home".to_string()),
+                    state: Some(CloudSessionState::Idle),
+                    ..CloudSessionFilter::default()
+                },
+            )
+            .await
+            .expect("filtered list")),
+        ["cse_pgd"]
+    );
+    assert!(
+        store
+            .list(&format!("{org}-other"), &CloudSessionFilter::default())
+            .await
+            .expect("other org")
+            .is_empty(),
+        "rows are scoped to their organization"
+    );
 }

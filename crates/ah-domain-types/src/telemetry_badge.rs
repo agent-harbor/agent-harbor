@@ -398,23 +398,133 @@ pub struct BadgeLedgerCommit {
     pub doc_lines_delta: i64,
 }
 
-/// Fold the rows of one user's ledger that the message rule counts as one
-/// commit (§ "Commit & PR Deduplication Ledger", "Commits without a patch
-/// id"), returning one row per commit counted, in the input's order.
+/// A commit row the message rule of [`message_duplicate_groups`] can fold
+/// (§ "Commit & PR Deduplication Ledger", "Commits without a patch id";
+/// `specs/VCS-Activity-Metrics.md` § "Deduplication"): the badge ledger's
+/// [`BadgeLedgerCommit`] and the VCS activity metrics' cached commits both
+/// implement it, so the same change is recognized the same way in both.
+pub trait MessageFoldRow {
+    /// The rows that may match each other: a badge ledger row's
+    /// `repo_fingerprint`, a VCS activity commit's family of remotes.
+    fn fold_scope(&self) -> &str;
+    /// The blinded patch id, when the commit has one.
+    fn fold_patch_id(&self) -> Option<&str>;
+    /// The private message digest, when the commit has one.
+    fn fold_message_digest(&self) -> Option<&str>;
+    /// The time the window of [`BADGE_MESSAGE_MATCH_WINDOW_SECS`] is
+    /// measured in, Unix seconds: the badge ledger's `first_observed_at`, the
+    /// VCS activity metrics' author date.
+    fn fold_timestamp(&self) -> u64;
+    /// The commit id, the last tie-break of the rank.
+    fn fold_commit_id(&self) -> &str;
+}
+
+impl MessageFoldRow for BadgeLedgerCommit {
+    fn fold_scope(&self) -> &str {
+        &self.repo_fingerprint
+    }
+
+    fn fold_patch_id(&self) -> Option<&str> {
+        self.patch_id_sha256.as_deref()
+    }
+
+    fn fold_message_digest(&self) -> Option<&str> {
+        self.message_digest_sha256.as_deref()
+    }
+
+    fn fold_timestamp(&self) -> u64 {
+        self.first_observed_at
+    }
+
+    fn fold_commit_id(&self) -> &str {
+        &self.commit_sha
+    }
+}
+
+/// One commit counted by the message rule ([`message_duplicate_groups`]):
+/// the row that absorbed the others, and every member (itself included), in
+/// the input's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageFoldGroup {
+    /// The index of the absorbing row.
+    pub root: usize,
+    /// The indices of every row it stands for, `root` included, ascending.
+    pub members: Vec<usize>,
+}
+
+/// Group the rows the message rule counts as one commit (§ "Commit & PR
+/// Deduplication Ledger", "Commits without a patch id"), one group per
+/// commit counted, in the input's order of their absorbing rows.
 ///
 /// A row with no patch id (one recorded before patch ids existed, a merge,
 /// an empty commit, a commit whose patch id could not be read) cannot be
 /// matched by change, so it is matched by message: it is a duplicate of
-/// another row of the same repository with the same
-/// [`BadgeLedgerCommit::message_digest_sha256`] whose first observation is
-/// at most [`BADGE_MESSAGE_MATCH_WINDOW_SECS`] away from its own, and that
-/// ranks before it. Rows rank by having a patch id (those first: their
-/// change is already deduplicated by it), then by first observation, then by
-/// commit id. Of the candidates, the first in rank absorbs the row; a row
-/// absorbed by a row that is itself absorbed belongs to that row's absorber,
-/// so a chain of duplicates counts once. A row with a patch id is never
-/// absorbed, and a row without a digest neither absorbs nor is absorbed: it
-/// counts once on its own.
+/// another row of the same [`MessageFoldRow::fold_scope`] with the same
+/// message digest whose [`MessageFoldRow::fold_timestamp`] is at most
+/// [`BADGE_MESSAGE_MATCH_WINDOW_SECS`] away from its own, and that ranks
+/// before it. Rows rank by having a patch id (those first: their change is
+/// already deduplicated by it), then by timestamp, then by commit id. Of the
+/// candidates, the first in rank absorbs the row; a row absorbed by a row
+/// that is itself absorbed belongs to that row's absorber, so a chain of
+/// duplicates counts once. A row with a patch id is never absorbed, and a
+/// row without a digest neither absorbs nor is absorbed: it counts once on
+/// its own.
+pub fn message_duplicate_groups<T: MessageFoldRow>(rows: &[T]) -> Vec<MessageFoldGroup> {
+    fn rank<T: MessageFoldRow>(row: &T) -> (bool, u64, &str) {
+        (
+            row.fold_patch_id().is_none(),
+            row.fold_timestamp(),
+            row.fold_commit_id(),
+        )
+    }
+
+    // Rows that can match by message, by scope and digest, best rank first.
+    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(digest) = row.fold_message_digest() {
+            groups.entry((row.fold_scope(), digest)).or_default().push(index);
+        }
+    }
+    // The row that absorbs each row, if any. It always ranks strictly
+    // before the row it absorbs, so following absorbers terminates.
+    let mut absorber: Vec<Option<usize>> = vec![None; rows.len()];
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| rank(&rows[*a]).cmp(&rank(&rows[*b])));
+        for (position, &index) in members.iter().enumerate() {
+            let row = &rows[index];
+            if row.fold_patch_id().is_some() {
+                continue;
+            }
+            absorber[index] = members[..position].iter().copied().find(|&candidate| {
+                rows[candidate].fold_timestamp().abs_diff(row.fold_timestamp())
+                    <= BADGE_MESSAGE_MATCH_WINDOW_SECS
+            });
+        }
+    }
+    let root = |mut index: usize| {
+        while let Some(next) = absorber[index] {
+            index = next;
+        }
+        index
+    };
+
+    let mut members_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for index in 0..rows.len() {
+        members_of.entry(root(index)).or_default().push(index);
+    }
+    (0..rows.len())
+        .filter(|index| absorber[*index].is_none())
+        .map(|index| MessageFoldGroup {
+            root: index,
+            members: members_of.remove(&index).unwrap_or_else(|| vec![index]),
+        })
+        .collect()
+}
+
+/// Fold the rows of one user's ledger that the message rule counts as one
+/// commit ([`message_duplicate_groups`], over each row's
+/// `repo_fingerprint` and `first_observed_at`), returning one row per commit
+/// counted, in the input's order.
 ///
 /// The folded row is the absorbing row, read as if it had seen every
 /// observation of what it absorbed, like a patch-id merge: the earliest
@@ -432,52 +542,13 @@ pub fn fold_message_duplicates(commits: &[BadgeLedgerCommit]) -> Vec<BadgeLedger
         )
     }
 
-    // Rows that can match by message, by repository and digest, best rank
-    // first.
-    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
-    for (index, commit) in commits.iter().enumerate() {
-        if let Some(digest) = commit.message_digest_sha256.as_deref() {
-            groups
-                .entry((commit.repo_fingerprint.as_str(), digest))
-                .or_default()
-                .push(index);
-        }
-    }
-    // The row that absorbs each row, if any. It always ranks strictly
-    // before the row it absorbs, so following absorbers terminates.
-    let mut absorber: Vec<Option<usize>> = vec![None; commits.len()];
-    for members in groups.values_mut() {
-        members.sort_by(|a, b| rank(&commits[*a]).cmp(&rank(&commits[*b])));
-        for (position, &index) in members.iter().enumerate() {
-            let commit = &commits[index];
-            if commit.patch_id_sha256.is_some() {
-                continue;
-            }
-            absorber[index] = members[..position].iter().copied().find(|&candidate| {
-                commits[candidate].first_observed_at.abs_diff(commit.first_observed_at)
-                    <= BADGE_MESSAGE_MATCH_WINDOW_SECS
-            });
-        }
-    }
-    let root = |mut index: usize| {
-        while let Some(next) = absorber[index] {
-            index = next;
-        }
-        index
-    };
-
-    let mut members_of: HashMap<usize, Vec<usize>> = HashMap::new();
-    for index in 0..commits.len() {
-        members_of.entry(root(index)).or_default().push(index);
-    }
-    commits
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| absorber[*index].is_none())
-        .map(|(index, commit)| {
-            let members = members_of.get(&index).map(Vec::as_slice).unwrap_or_default();
+    message_duplicate_groups(commits)
+        .into_iter()
+        .map(|group| {
+            let commit = &commits[group.root];
             let mut folded = commit.clone();
-            let earliest = members
+            let earliest = group
+                .members
                 .iter()
                 .map(|&member| &commits[member])
                 .min_by(|a, b| {
@@ -487,7 +558,8 @@ pub fn fold_message_duplicates(commits: &[BadgeLedgerCommit]) -> Vec<BadgeLedger
                 })
                 .unwrap_or(commit);
             folded.first_observed_at = earliest.first_observed_at;
-            folded.last_observed_at = members
+            folded.last_observed_at = group
+                .members
                 .iter()
                 .map(|&member| commits[member].last_observed_at)
                 .max()

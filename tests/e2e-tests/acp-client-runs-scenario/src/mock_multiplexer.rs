@@ -57,6 +57,8 @@ fn snapshot_process_tree(root_pid: u32) -> Vec<ProcessIdentity> {
     // for every host process: a loaded development machine can have thousands
     // of entries, and cleanup must remain bounded independently of that count.
     let mut system = System::new();
+    // Test harness: inspects the processes it started, statuses included (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
     let root = SysPid::from_u32(root_pid);
     let Some(root_process) = system.process(root) else {
@@ -120,6 +122,8 @@ fn refresh_identity_processes(identities: &[ProcessIdentity]) -> System {
     if pids.is_empty() {
         return system;
     }
+    // Test harness: inspects the processes it started, statuses included (RA-M6).
+    #[allow(clippy::disallowed_methods)]
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&pids),
         true,

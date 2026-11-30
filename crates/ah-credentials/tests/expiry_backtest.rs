@@ -6,6 +6,10 @@
 //! the exponential overdue boost, against the measures of `MAS-AREQ7`
 //! (`specs/Credentials-Management.md#mas-areq7`, § Expiry-weighted ordering,
 //! `X14`; `specs/Account-Selection-Test-Strategy.md` SEL-T-522, `FM-23`).
+//! EWS9: experiment `X15` and SEL-T-131 (`test_x15_weekly_admission_backtest`)
+//! — the same replay with the weekly gate deciding the accounts that report
+//! no 5-hour window, against the measures of `MAS-AREQ9`
+//! (`#mas-areq9`, § Weekly-window admission).
 //!
 //! # Inputs and test doubles
 //!
@@ -52,7 +56,10 @@
 //!   at the rung-4 burn, the closed-state rows kept between openings and the
 //!   simulated clock; 25 is the fail-safe while the gate decides, and the
 //!   shipped cap of 2 applies while it is unavailable (a reading older than
-//!   `telemetry-max-age`, 15 minutes, or no 5-hour window).
+//!   `telemetry-max-age`, 15 minutes). An account with no 5-hour window is
+//!   gated on its weekly window by the weekly gate (`MAS-AREQ9`,
+//!   `#mas-weekly-admission`; the library derives it, the `selection_sim`
+//!   module documentation says how), at the same caps.
 //! * The selector's readings follow the proxy host's cadence
 //!   (`Telemetry::UntilUsed`): an account's readings refresh in a step after
 //!   it served a session, and an idle account keeps its last one, which the
@@ -121,13 +128,14 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ah_credentials::admission::{DEFAULT_WEEKLY_RESERVE_FRACTION, WeeklyAdmissionConfig};
 use ah_credentials::replay::{
-    Baseline, BaselineDefinition, RECORDED_FIXTURE_ENV, RESET_TOLERANCE_SECONDS, Recording,
-    compute_baseline, recorded_fixture_path,
+    Baseline, BaselineDefinition, FIVE_HOUR_WINDOW, RECORDED_FIXTURE_ENV, RESET_TOLERANCE_SECONDS,
+    Recording, compute_baseline, recorded_fixture_path,
 };
 use ah_credentials::selection_sim::{
     FiveHourModel, OrderingTally, RecordedTrace, RecordedTraceOptions, SimConfig, SimOutcome,
-    Telemetry, Trace, simulate,
+    Telemetry, Trace, WeeklyGateTally, simulate,
 };
 use ah_credentials::{LaunchClass, PolicyWeights};
 
@@ -694,15 +702,16 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
             ));
         }
     }
-    // Report-only modelling of the operator's input of 2026-11-17 (EWS6 and
-    // EWS8 Notes of that day), not the recording's reading: the accounts with
-    // no 5-hour window of their own (probably verified accounts with no
-    // 5-hour limit) get none, and are gated on their weekly window instead
-    // (`SimConfig::weekly_gate`: the simulator hands the gate the weekly
-    // reading), at a fail-safe cap of 25, 50 and 100. The cap is the one
-    // configured `max-concurrent-per-account`, so it is the fail-safe of the
-    // other accounts too. The boost neutral and the shipped defaults at each
-    // cap (runs[44..50]).
+    // The operator's input of 2026-11-17 (EWS6 and EWS8 Notes of that day):
+    // the accounts with no 5-hour window of their own (probably verified
+    // accounts with no 5-hour limit) are gated on their weekly window, which
+    // the library derives from their readings since EWS9 (`MAS-INV31`; the
+    // `selection_sim` module documentation), at a fail-safe cap of 25, 50 and
+    // 100. The cap is the one configured `max-concurrent-per-account`, so it
+    // is the fail-safe of the other accounts too. The boost neutral and the
+    // shipped defaults at each cap (runs[44..50]). Experiment `X15`
+    // (`test_x15_weekly_admission_backtest`) reports the `MAS-AREQ9`
+    // measures of these accounts.
     let weekly_gated: Vec<String> = backtest
         .trace
         .trace
@@ -718,7 +727,6 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
         ] {
             let mut config = interactive(weights);
             config.weights.max_concurrent_per_account = cap;
-            config.weekly_gate = weekly_gated.clone();
             runs.push(measure_with(
                 &backtest,
                 &format!(
@@ -729,31 +737,19 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
             ));
         }
     }
-    // The control of that modelling (runs[50..52]): the substitution also
-    // reaches the score's 5-hour risk term, so the same two configurations
-    // without the admission stage (the shipped defaults, the cap of 25 as a
-    // plain cap, the proxy's reading cadence), without and with the weekly
-    // reading in the 5-hour row, show what the score alone does with it.
-    for (label, gate) in [
-        ("", Vec::new()),
-        (
-            " with the weekly reading in the 5-hour row",
-            weekly_gated.clone(),
-        ),
-    ] {
-        runs.push(measure_with(
-            &backtest,
-            &format!("control: no admission, cap 25{label}, {shipped}"),
-            &SimConfig {
-                telemetry: Telemetry::UntilUsed,
-                weekly_gate: gate,
-                ..SimConfig::new(PolicyWeights {
-                    max_concurrent_per_account: FLEET_CAP,
-                    ..PolicyWeights::default()
-                })
-            },
-        ));
-    }
+    // The control (runs[50]): the shipped defaults without the admission
+    // stage (the cap of 25 as a plain cap, the proxy's reading cadence).
+    runs.push(measure_with(
+        &backtest,
+        &format!("control: no admission, cap 25, {shipped}"),
+        &SimConfig {
+            telemetry: Telemetry::UntilUsed,
+            ..SimConfig::new(PolicyWeights {
+                max_concurrent_per_account: FLEET_CAP,
+                ..PolicyWeights::default()
+            })
+        },
+    ));
     // The unspent share against the boost-neutral run of the same
     // configuration: the first run of each block.
     let neutral_of = |index: usize| match index {
@@ -930,7 +926,7 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     // With the admission stage the gate decides bindings: at least one
     // scored binding of every run was admitted by it (the stage is not
     // vacuously unavailable).
-    // (The two control runs at the end run without it.)
+    // (The control run at the end runs without it.)
     for run in runs[20..50].iter() {
         if run.outcome.admitted == 0 {
             failures.push(format!(
@@ -942,6 +938,342 @@ fn test_x14_grid_reports_the_measures_for_each_target_and_time_constant() {
     assert!(
         failures.is_empty(),
         "X14 grid: {}; log {}",
+        failures.join("; "),
+        log.display()
+    );
+}
+
+// ============================================================================
+// X15 (SEL-T-131): the weekly gate over the recorded series
+// ============================================================================
+
+/// `X15`'s fail-safe caps: the configured `max-concurrent-per-account`, the
+/// one cap of the agent (`OD-40`), so the 5-hour-limited accounts take it
+/// too.
+const X15_CAPS: [u32; 3] = [25, 50, 100];
+/// `X15`'s weekly reserves `R0`, as a share of the weekly capacity (`OD-37`).
+const X15_RESERVES: [f64; 3] = [0.05, 0.10, 0.20];
+/// The shipped point: the fleet's cap of 25 (`OD-40`) and the reserve of
+/// [`DEFAULT_WEEKLY_RESERVE_FRACTION`].
+const X15_SHIPPED_CAP: u32 = FLEET_CAP;
+/// `OD-36` (proposed, pending the operator), measure (a): interrupted sessions
+/// per account-week at most half the baseline's.
+const OD36_INTERRUPTED_SHARE_OF_BASELINE: f64 = 0.5;
+/// `OD-36` (proposed, pending the operator), measure (b).
+const OD36_COMPLETED_SHARE: f64 = 0.95;
+/// The vacuity guard of SEL-T-131 (the milestone's EWS9 Verification), at
+/// every grid point: arrival decisions with a weekly-gated candidate, and the
+/// weekly gate's refusals and admissions.
+const X15_MIN_DECISIONS: u64 = 1_000;
+const X15_MIN_REFUSALS: u64 = 100;
+const X15_MIN_ADMISSIONS: u64 = 100;
+
+/// One `X15` run: its configuration and its measures.
+struct X15Run {
+    label: String,
+    cap: u32,
+    /// `R0` of a grid point; `None` for a baseline run.
+    reserve: Option<f64>,
+    measures: Measures,
+}
+
+impl X15Run {
+    fn weekly(&self) -> &WeeklyGateTally {
+        &self.measures.outcome.weekly
+    }
+
+    /// One table row: the `MAS-AREQ9` measures and the counts behind them,
+    /// then the `MAS-AREQ7` measures (a), (b), (d) and the `MAS-AREQ2`
+    /// 5-hour limit rate of the accounts that have one.
+    fn row(&self, baseline: Option<&X15Run>) -> String {
+        let w = self.weekly();
+        let m = &self.measures;
+        let f = |value: Option<f64>| value.map_or("n/a".to_string(), |v| format!("{v:.3}"));
+        let against = baseline
+            .and_then(|b| {
+                Some(
+                    w.interrupted_per_account_week()?
+                        / b.weekly().interrupted_per_account_week()?,
+                )
+            })
+            .map_or("n/a".to_string(), |ratio| format!("{ratio:.3}"));
+        format!(
+            "| {} | (a) {} interrupted/acct-wk ({} sessions at {} limits over {:.2} acct-wk; {} of the baseline) \
+             | (b) {} ({} of {} bound ended before the limit) | (c) {} of {} refuse-all \
+             | gate: {} decisions with a candidate, {} admitted, {} refusals in {} decisions, {} unavailable, \
+             {} overrides; oracle decided {}, refusals with headroom {}, admissions without {} \
+             | AREQ7 (a) {} (b) {} windows (d) {} | AREQ2 5-hour rate {} ({}/{}) |",
+            self.label,
+            f(w.interrupted_per_account_week()),
+            w.interrupted,
+            w.limit_hits,
+            w.account_weeks,
+            against,
+            f(w.completed_share()),
+            w.bound_sessions - w.bound_interrupted,
+            w.bound_sessions,
+            w.refuse_all_with_headroom,
+            w.refuse_all,
+            w.decisions_with_candidate,
+            w.admitted,
+            w.refusals,
+            w.refusal_decisions,
+            w.unavailable,
+            w.overridden,
+            w.oracle_decided,
+            w.refusals_with_headroom,
+            w.admitted_without_headroom,
+            f(m.ordering_share),
+            m.unspent_never_limited,
+            f(m.load_ratio),
+            f(m.five_hour_rate),
+            m.outcome.five_hour.limited_with_binding,
+            m.outcome.five_hour.windows_with_binding,
+        )
+    }
+}
+
+/// The fleet's configuration ([`fleet`]: admission on, interactive openings,
+/// the proxy's reading cadence, the shipped boost) at the fail-safe `cap`
+/// with the weekly settings `weekly`.
+fn x15_config(cap: u32, weekly: WeeklyAdmissionConfig) -> SimConfig {
+    let mut config = fleet(PolicyWeights::default(), LaunchClass::Interactive);
+    config.weights.max_concurrent_per_account = cap;
+    config.weekly = weekly;
+    config
+}
+
+/// The baseline of `MAS-AREQ9` (_Baseline_ of the spec): the behavior before
+/// the weekly gate, the interim rule of `OD-40` (EWS8 step 3), which gave
+/// such an account the configured cap with no weekly test while its weekly
+/// reading was fresh, and the shipped cap of 2 otherwise. Through the
+/// production library that is the weekly gate with no reserve (`R0` = 0 and
+/// no floor): it then refuses only when the live sessions' rung-4 burn over
+/// `min(2 h, T_r)` exceeds the remainder, which for `n_cap` sessions is
+/// `2 (1 - mu) C-hat_w / 168`, about one point of the weekly window at any
+/// cap, so it differs from the interim rule only in the last point before
+/// the limit (where that rule's sessions hit the limit within the hour).
+fn x15_baseline_weekly() -> WeeklyAdmissionConfig {
+    WeeklyAdmissionConfig {
+        reserve_fraction: 0.0,
+        live_burn_floor_ms: 0,
+        ..WeeklyAdmissionConfig::default()
+    }
+}
+
+/// The weekly gate off (report only): the shipped cap of 2 for every such
+/// account, `E29`'s fallback and the state before `OD-40`, reached through
+/// the library's own fallback (an invalid weekly setting makes the weekly
+/// gate `Unavailable { InvalidConfig }`, `MAS-INV4`).
+fn x15_gate_off_weekly() -> WeeklyAdmissionConfig {
+    WeeklyAdmissionConfig {
+        reserve_fraction: f64::NAN,
+        ..WeeklyAdmissionConfig::default()
+    }
+}
+
+/// SEL-T-131, experiment `X15` (`specs/Credentials-Management.md` §
+/// Experiments, `MAS-AREQ9`): the recorded series replayed through the
+/// simulator with the weekly gate deciding the accounts that report no
+/// 5-hour window, at the fail-safe caps of [`X15_CAPS`] and the reserves of
+/// [`X15_RESERVES`], against the baseline at each cap ([`x15_baseline_weekly`])
+/// and, report only, with the gate off ([`x15_gate_off_weekly`]). Every
+/// binding is the production library's (`place_admitted`); nothing of the
+/// gate is reimplemented in the run. The table of every measure per run goes
+/// to the test log under `CARGO_TARGET_TMPDIR`, `ews9-x15-*.log` (the
+/// milestone's EWS9 Notes carry it).
+///
+/// Asserted at every grid point:
+///
+/// * the run replays the whole recording ([`assert_backtest_sane`]);
+/// * the vacuity guard: at least [`X15_MIN_DECISIONS`] arrival decisions with
+///   a weekly-gated candidate, [`X15_MIN_REFUSALS`] refusals and
+///   [`X15_MIN_ADMISSIONS`] admissions by the weekly gate;
+/// * measure (c) of `MAS-AREQ9`: no decision at which the weekly gate refused
+///   every weekly-gated candidate while one had headroom by the rule at the
+///   estimator's quantile (the independent `weekly_rule_headroom`), and no
+///   single refusal or admission that disagrees with that rule;
+/// * no binding on an account the gate denied except by the reasoned
+///   override, and none on a weekly-gated account at its bound (the cap while
+///   the gate decides, the smaller of it and 2 while it is unavailable).
+///
+/// The numbers of `OD-36` are proposals pending the operator; they are
+/// reported at every run and asserted at the shipped point (cap 25, reserve
+/// 10%), where each held when this test was written (2026-11-26, EWS9 Notes):
+/// (a) interrupted sessions per account-week at most
+/// [`OD36_INTERRUPTED_SHARE_OF_BASELINE`] of the baseline's at the same cap,
+/// (b) at least [`OD36_COMPLETED_SHARE`] of the sessions bound to such
+/// accounts end before the weekly limit, (c) zero refuse-all bindings with
+/// headroom (asserted at every grid point above).
+#[test]
+fn test_x15_weekly_admission_backtest() {
+    let backtest = load_backtest();
+    let gated: Vec<&str> = backtest
+        .trace
+        .trace
+        .accounts
+        .iter()
+        .filter(|account| account.weekly_gated())
+        .map(|account| account.name.as_str())
+        .collect();
+    // How the replay decides which accounts have no 5-hour limit: the series
+    // carries no 5-hour marker, so an account the trace fits no 5-hour rate
+    // to has no `rolling_5h` row in the replay (`Trace::from_recording`).
+    // Of those, the ones with no recorded `rolling_5h` reading at all.
+    let recording = Recording::open(&recorded_fixture_path()).expect("the recorded fixture reads");
+    let no_five_hour_series = gated
+        .iter()
+        .filter(|account| {
+            recording
+                .window_readings(account, "claude", FIVE_HOUR_WINDOW, "")
+                .iter()
+                .all(|reading| reading.utilization.is_none())
+        })
+        .count();
+    let mut runs: Vec<X15Run> = Vec::new();
+    for cap in X15_CAPS {
+        runs.push(X15Run {
+            label: format!("baseline (no weekly test), cap {cap}"),
+            cap,
+            reserve: None,
+            measures: measure_with(
+                &backtest,
+                &format!("x15 baseline cap {cap}"),
+                &x15_config(cap, x15_baseline_weekly()),
+            ),
+        });
+        for reserve in X15_RESERVES {
+            runs.push(X15Run {
+                label: format!("weekly gate, cap {cap}, R0 {:.0}%", reserve * 100.0),
+                cap,
+                reserve: Some(reserve),
+                measures: measure_with(
+                    &backtest,
+                    &format!("x15 cap {cap} reserve {reserve}"),
+                    &x15_config(
+                        cap,
+                        WeeklyAdmissionConfig {
+                            reserve_fraction: reserve,
+                            ..WeeklyAdmissionConfig::default()
+                        },
+                    ),
+                ),
+            });
+        }
+    }
+    runs.push(X15Run {
+        label: format!("weekly gate off (shipped cap 2), cap {X15_SHIPPED_CAP}"),
+        cap: X15_SHIPPED_CAP,
+        reserve: None,
+        measures: measure_with(
+            &backtest,
+            "x15 gate off",
+            &x15_config(X15_SHIPPED_CAP, x15_gate_off_weekly()),
+        ),
+    });
+
+    let mut text = header(&backtest);
+    let _ = writeln!(
+        text,
+        "X15: {} of {} accounts are weekly-gated (no 5-hour rate in the recording, a weekly window); \
+         {} of them have no recorded rolling_5h utilization reading at all",
+        gated.len(),
+        backtest.trace.trace.accounts.len(),
+        no_five_hour_series
+    );
+    let baseline_of = |cap: u32| {
+        runs.iter().find(|run| {
+            run.cap == cap && run.reserve.is_none() && run.label.starts_with("baseline")
+        })
+    };
+    for run in &runs {
+        let _ = writeln!(text, "{}", run.row(baseline_of(run.cap)));
+    }
+    // The table is the test log (the repository's lints keep tests off
+    // stderr, `specs/Logging-Guidelines.md`); a failure names its path.
+    let log = write_log("ews9-x15", &text);
+
+    let mut failures: Vec<String> = Vec::new();
+    for run in &runs {
+        assert_backtest_sane(&run.measures, &backtest, &log);
+        let w = run.weekly();
+        if w.denied_bound_without_override > 0 || w.bound_above_bound > 0 {
+            failures.push(format!(
+                "{}: {} bindings on a denied account without the override, {} on a weekly-gated \
+                 account at its bound",
+                run.label, w.denied_bound_without_override, w.bound_above_bound
+            ));
+        }
+        if run.reserve.is_none() {
+            continue;
+        }
+        if w.decisions_with_candidate < X15_MIN_DECISIONS
+            || w.refusals < X15_MIN_REFUSALS
+            || w.admitted < X15_MIN_ADMISSIONS
+        {
+            failures.push(format!(
+                "{}: vacuous: {} decisions with a weekly-gated candidate (at least \
+                 {X15_MIN_DECISIONS}), {} weekly refusals (at least {X15_MIN_REFUSALS}), {} weekly \
+                 admissions (at least {X15_MIN_ADMISSIONS})",
+                run.label, w.decisions_with_candidate, w.refusals, w.admitted
+            ));
+        }
+        if w.refuse_all_with_headroom > 0
+            || w.refusals_with_headroom > 0
+            || w.admitted_without_headroom > 0
+        {
+            failures.push(format!(
+                "{}: (c) {} refuse-all decisions with headroom; {} refusals with headroom and {} \
+                 admissions without it by the weekly rule",
+                run.label,
+                w.refuse_all_with_headroom,
+                w.refusals_with_headroom,
+                w.admitted_without_headroom
+            ));
+        }
+    }
+    // `OD-36` at the shipped point.
+    let shipped = runs
+        .iter()
+        .find(|run| {
+            run.cap == X15_SHIPPED_CAP
+                && run.reserve.is_some_and(|r| (r - DEFAULT_WEEKLY_RESERVE_FRACTION).abs() < 1e-12)
+        })
+        .expect("the shipped point is a grid point");
+    let baseline = baseline_of(X15_SHIPPED_CAP).expect("the baseline at the shipped cap");
+    match (
+        shipped.weekly().interrupted_per_account_week(),
+        baseline.weekly().interrupted_per_account_week(),
+    ) {
+        (Some(run), Some(base)) if base > 0.0 => {
+            if below(OD36_INTERRUPTED_SHARE_OF_BASELINE * base, run) {
+                failures.push(format!(
+                    "{}: OD-36 (a): {run:.3} interrupted sessions per account-week, more than \
+                     {OD36_INTERRUPTED_SHARE_OF_BASELINE} of the baseline's {base:.3}",
+                    shipped.label
+                ));
+            }
+        }
+        (run, base) => failures.push(format!(
+            "{}: OD-36 (a) not computed: {run:?} against a baseline of {base:?} (the baseline must \
+             interrupt sessions for the measure to mean anything)",
+            shipped.label
+        )),
+    }
+    if below(
+        shipped.weekly().completed_share().unwrap_or(f64::NAN),
+        OD36_COMPLETED_SHARE,
+    ) {
+        failures.push(format!(
+            "{}: OD-36 (b): {:?} of the sessions bound to weekly-gated accounts ended before the \
+             weekly limit, below {OD36_COMPLETED_SHARE}",
+            shipped.label,
+            shipped.weekly().completed_share()
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "X15: {}; log {}",
         failures.join("; "),
         log.display()
     );

@@ -8,7 +8,9 @@
  * a pending or failed build or image cleanup when there is one, and the
  * starting point's details (what the status bar's chips once carried in their
  * tooltips) behind the card's expand control, in the timeline's own card style
- * (`ActivityCard`), as one more kind beside EDITED and RAN.
+ * (`ActivityCard`), drawn as a feed row: no frame, its text on the feed's text
+ * edge (the operator, 2026-11-24: "I think it may actually work better without
+ * a border"; activity-feed.md FEED-37).
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
@@ -47,6 +49,7 @@ export function StartingPointCard(props: StartingPointCardProps): JSX.Element {
     <div data-testid="starting-point-event">
       <ActivityCard
         type="started"
+        frameless
         title={props.event.name ?? 'Starting point'}
         timestamp={eventTime(props.event.at)}
         onCopy={() => copyText(detailsText())}

@@ -1,0 +1,64 @@
+#+TITLE: The public OpenAPI golden no longer matches the REST contract on agents
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =origin/agents= =65ddac3db6= (contract inputs byte-identical in =saas-connectors= =80f3511796=), debug build
+  :area: =crates/ah-rest-api-contract/tests/public_contract_tests.rs=, =public-repo/api/openapi.json=
+  :END:
+
+* Observed
+
+  Two golden tests fail:
+
+  - =test_generated_openapi_output_validates_current_contract_types=
+    (=public_contract_tests.rs:112=)
+  - =verify_extras_request_carries_structured_with= (=public_contract_tests.rs:221=)
+
+  Both report "=public-repo/api/openapi.json= must match
+  =ah_rest_api_contract::openapi_schema()=". The other six tests of the binary
+  pass.
+
+  The command was =just test-rust-package-focused ah-rest-api-contract
+  --test-threads 8 -E 'binary(public_contract_tests)'=, and the result was
+  =8 tests run: 6 passed, 2 failed=.
+
+  The failure was seen on =saas-connectors= =80f3511796=, a merge of =agents=
+  =65ddac3db6=. It is not caused by that branch. =git diff origin/agents
+  80f3511796= is empty for all of these, which decide the generated schema and
+  the golden it is compared with:
+  - =crates/ah-rest-api-contract=;
+  - =public-repo/api=;
+  - =crates/ah-config-types=;
+  - =crates/ah-domain-types=;
+  - =crates/ah-process-output=;
+  - =Cargo.lock=.
+
+  The same tests passed on =saas-connectors= =1a1ec5d3f4= (whose =agents=
+  base predates these commits).
+
+* Expected
+
+  The golden file matches the generated schema on =agents=, as the tests
+  require. Every change to a contract type regenerates =openapi.json= in the
+  same commit.
+
+* Candidates
+
+  These commits on =agents= changed contract types between the two bases:
+  - =a2d157a482= "feat(sessions): record each session's originating front-end
+    (FES-M2)": =session_lifecycle.rs=, =types.rs=, =direct_sessions.rs= and
+    =validation.rs=, but not =openapi.json=;
+  - =65b26cfd6e= "feat(fleet-balance): approved snapshot contract, fixtures,
+    endpoints";
+  - =b335c71d82= "fix(direct-upstream): register live sessions before
+    uploading backlogs", which last touched =openapi.json=.
+
+  Which of them left the golden behind was not bisected.
+
+* Plan
+
+  The owner of the contract change regenerates =public-repo/api/openapi.json=
+  from =openapi_schema()=, as the test's message says, and lands it on
+  =agents=.

@@ -411,12 +411,11 @@ fn resolve_password(args: &LoginArgs) -> Result<Option<Zeroizing<String>>> {
                 .with_context(|| format!("read the password file {}", path.display()))?,
         )
     } else if args.password_stdin {
-        let mut buf = Zeroizing::new(String::new());
-        std::io::stdin()
-            .read_line(&mut buf)
-            .context("read the password from standard input")?;
-        buf
-    } else if let Ok(value) = std::env::var(PASSWORD_ENV) {
+        // The shared secret prompt (CRED-AREQ11): without echo when stdin is
+        // a terminal, one line from a pipe.
+        ah_secret_prompt::read_secret("Password: ", ah_secret_prompt::PipedPrompt::Hide)
+            .context("read the password from standard input")?
+    } else if let Ok(value) = ah_proc_contain::server_secrets::var(PASSWORD_ENV) {
         Zeroizing::new(value)
     } else {
         bail!(
@@ -721,6 +720,10 @@ async fn execute_login(
 
     let mut launch = BrowserLaunch::new(executable, user_data_dir);
     launch.headless = args.headless;
+    // The interactive login keeps the loopback DevTools port: its end-to-end
+    // test plays the operator by attaching to it (credentials_login_m2.rs).
+    // The non-interactive mints use the pipe.
+    launch.devtools_pipe = false;
     launch.extra_args = match std::env::var(BROWSER_ARGS_ENV) {
         Ok(value) => shell_words::split(&value).with_context(|| {
             format!("{BROWSER_ARGS_ENV} is not a valid shell-quoted argument list")

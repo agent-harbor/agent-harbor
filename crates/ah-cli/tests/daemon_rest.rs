@@ -280,6 +280,18 @@ async fn spawn_unhealthy_sessions_rest() -> Result<(RestEndpoint, tokio::task::J
     ))
 }
 
+/// A live but stale daemon's control socket: it accepts, and holds each
+/// connection until the client closes it, as a real daemon does.
+///
+/// Dropping the stream on accept made the client's check of the listener's
+/// kernel credentials (`ah_ipc::connect_trusted`) race the drop on macOS:
+/// Darwin answers `LOCAL_PEERPID` with `ENOTCONN` once the server end is
+/// closed, so the client refused the socket ("the connection carries no
+/// kernel peer credentials") instead of treating the daemon as stale. Linux
+/// keeps `SO_PEERCRED` after the peer closes. The same fixture fix is in
+/// `daemon_discovery.rs` (`hold_until_client_closes`); XNU's handling is in
+/// `uipc_ctloutput`:
+/// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c
 async fn spawn_fake_control_socket(path: &std::path::Path) -> Result<tokio::task::JoinHandle<()>> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -290,8 +302,11 @@ async fn spawn_fake_control_socket(path: &std::path::Path) -> Result<tokio::task
     let listener = tokio::net::UnixListener::bind(path)
         .with_context(|| format!("bind fake control socket {}", path.display()))?;
     Ok(tokio::spawn(async move {
-        while let Ok((stream, _addr)) = listener.accept().await {
-            drop(stream);
+        while let Ok((mut stream, _addr)) = listener.accept().await {
+            tokio::spawn(async move {
+                // EOF (the client dropped its end) or an error ends the hold.
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+            });
         }
     }))
 }
@@ -759,6 +774,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
         expected_version: None,
         version_match: ah_server::client::PayloadVersionMatch::Exact,
         overall_timeout: DAEMON_READY_TIMEOUT,
+        launchd_registration: None,
     };
 
     let counter_for_closure = counter.clone();
@@ -2213,20 +2229,27 @@ async fn agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart(
 }
 
 /// Whether a data-endpoint response shows the request passed authentication:
-/// the history handler answered, with the status (`200`) or, when this host
-/// keeps no history key the daemon can load, `503 history-unavailable`.
-/// Either way it is not the `401 data-auth-required` of a refused caller.
+/// the history handler answered, with the status (`200`), or, when this host
+/// keeps no history key the daemon can load, `503 history-unavailable`, or,
+/// while the session index is still opening in the background as the daemon
+/// starts, the handler's `503 service-unavailable` "the session index is still
+/// opening" (`handlers::chat_history`; specs/Encrypted-Chat-History-Database.md,
+/// "The migration never blocks the server", step 1). The handler runs after
+/// the data-auth middleware, so each is past authentication, and none is the
+/// `401 data-auth-required` of a refused caller.
 /// Only the `cfg(target_os = "linux")` tests below call this, so on every other
 /// target it is dead code and the workspace's `-D warnings` clippy hook refuses
 /// the build. The gate matches its callers'.
 #[cfg(target_os = "linux")]
 fn passed_data_auth(status: reqwest::StatusCode, body: &str) -> bool {
-    let problem = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|json| json["type"].as_str().map(str::to_string));
+    let problem = serde_json::from_str::<Value>(body).ok();
+    let problem_type = problem.as_ref().and_then(|json| json["type"].as_str());
+    let detail = problem.as_ref().and_then(|json| json["detail"].as_str()).unwrap_or_default();
     status == reqwest::StatusCode::OK
         || (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            && problem.as_deref() == Some("https://docs.example.com/errors/history-unavailable"))
+            && (problem_type == Some("https://docs.example.com/errors/history-unavailable")
+                || (problem_type == Some("https://docs.example.com/errors/service-unavailable")
+                    && detail.starts_with("the session index is still opening"))))
 }
 
 /// SDS5 (`specs/Sensitive-Data-Sources.md` § "Daemon authentication as

@@ -228,7 +228,13 @@ impl DecisionTokenTable {
     /// it. A poisoned lock answers `true`, so the daemon errs toward staying
     /// up.
     pub(crate) fn has_unconsumed(&self) -> bool {
-        self.entries.lock().map(|map| !map.is_empty()).unwrap_or(true)
+        self.unconsumed_count() > 0
+    }
+
+    /// How many registered tokens are unconsumed. A poisoned lock counts as
+    /// one, so [`Self::has_unconsumed`] keeps erring toward staying up.
+    pub(crate) fn unconsumed_count(&self) -> usize {
+        self.entries.lock().map(|map| map.len()).unwrap_or(1)
     }
 
     /// Register (or overwrite) a token binding.
@@ -750,6 +756,9 @@ pub struct DaemonServer {
     /// The listener [`Self::run`] handed back to be kept open across the
     /// exec, when it returned for a replacement.
     replacement_listener: Option<std::os::unix::net::UnixListener>,
+    /// Reports a request that live work holds: deferred, pending, overdue
+    /// past the deadline (see [`Self::with_replacement_reporter`]).
+    replacement_reporter: crate::replacement::ReplacementReporter,
 }
 
 impl DaemonServer {
@@ -773,6 +782,7 @@ impl DaemonServer {
             exited_idle: false,
             replacement: None,
             replacement_listener: None,
+            replacement_reporter: Default::default(),
         }
     }
 
@@ -889,6 +899,7 @@ impl DaemonServer {
             exited_idle: false,
             replacement: None,
             replacement_listener: None,
+            replacement_reporter: Default::default(),
         })
     }
 
@@ -951,6 +962,27 @@ impl DaemonServer {
         self
     }
 
+    /// Report a request that live work holds with `reporter`: its deadline,
+    /// its status file and the launcher whose `--version` names the activated
+    /// version (specs/Daemon-Hot-Upgrades.md, "Under OpenRC: idle re-exec",
+    /// "Deadline"). Without it, the default reporter logs only, with the
+    /// 24-hour deadline.
+    pub fn with_replacement_reporter(
+        mut self,
+        reporter: crate::replacement::ReplacementReporter,
+    ) -> Self {
+        self.replacement_reporter = reporter;
+        self
+    }
+
+    /// Keep the `failed` state after a replacement failed with `reason`. The
+    /// caller clears the request afterwards, so the next one retries.
+    pub fn report_replacement_failed(&mut self, reason: &str) {
+        if let Some(request) = &self.replacement {
+            self.replacement_reporter.failed(request, reason);
+        }
+    }
+
     /// The replacement request [`Self::run`] honours, if idle re-exec is
     /// enabled.
     pub fn replacement_request(&self) -> Option<&crate::replacement::ReplacementRequest> {
@@ -969,38 +1001,42 @@ impl DaemonServer {
         self.listener = Some(listener);
     }
 
-    /// Whether a pending replacement may proceed now; logs
-    /// `replacement_deferred` once per request while live work holds it.
-    async fn replacement_ready(&self, deferred_logged: &mut bool) -> bool {
-        let Some(request) = &self.replacement else {
+    /// Whether a pending replacement may proceed now. While live work holds
+    /// it, the reporter logs `replacement_deferred` once per request, keeps
+    /// the pending state, and reports the request as overdue past the
+    /// deadline, without ever forcing it.
+    async fn replacement_ready(&mut self) -> bool {
+        let Some(request) = self.replacement.clone() else {
             return false;
         };
         if !request.is_pending() {
-            *deferred_logged = false;
+            self.replacement_reporter.reset();
             return false;
         }
         if self.is_idle().await {
             return true;
         }
-        if !*deferred_logged {
-            *deferred_logged = true;
-            let mut live_work = self.state.live_work_kinds().await;
-            let clients = self.client_tasks.len();
-            if clients > 0 {
-                live_work.push(format!("{clients} client connection(s)"));
-            }
-            let children = self.active_sessions.count().await;
-            if children > 0 {
-                live_work.push(format!("{children} sandbox or elevated child process(es)"));
-            }
-            warn!(
-                operation = "replacement_deferred",
-                version = env!("CARGO_PKG_VERSION"),
-                live_work = %live_work.join(", "),
-                "Replacement requested; waiting until the daemon has no live work"
-            );
-        }
+        let live_work = self.live_work().await;
+        self.replacement_reporter.held(&request, &live_work).await;
         false
+    }
+
+    /// Everything that holds the daemon, by kind and count: the client
+    /// connections and spawned children this server tracks, then the live
+    /// work in [`DaemonState`].
+    async fn live_work(&self) -> Vec<crate::replacement::LiveWork> {
+        use crate::replacement::LiveWork;
+        let mut live_work = Vec::new();
+        let clients = self.client_tasks.len();
+        if clients > 0 {
+            live_work.push(LiveWork::new("client connection", clients));
+        }
+        let children = self.active_sessions.count().await;
+        if children > 0 {
+            live_work.push(LiveWork::new("sandbox or elevated child process", children));
+        }
+        live_work.extend(self.state.live_work().await);
+        live_work
     }
 
     /// The idle-exit predicate: no open client connection, no spawned child
@@ -1053,7 +1089,6 @@ impl DaemonServer {
         let replacement = self.replacement.clone();
         let mut replacement_tick = tokio::time::interval(REPLACEMENT_CHECK_EVERY);
         replacement_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut deferred_logged = false;
         let mut replace_now = false;
 
         let mut connection_count = 0;
@@ -1065,13 +1100,13 @@ impl DaemonServer {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if self.replacement_ready(&mut deferred_logged).await {
+                    if self.replacement_ready().await {
                         replace_now = true;
                         break;
                     }
                 }
                 _ = replacement_tick.tick(), if replacement.is_some() => {
-                    if self.replacement_ready(&mut deferred_logged).await {
+                    if self.replacement_ready().await {
                         replace_now = true;
                         break;
                     }
@@ -1669,23 +1704,30 @@ impl DaemonState {
             || self.interpose_manager.has_live_session().await
     }
 
-    /// The kinds of live work [`Self::has_live_work`] sees, for the log line
-    /// that says what holds a replacement.
-    pub async fn live_work_kinds(&self) -> Vec<String> {
-        let mut kinds = Vec::new();
+    /// The live work [`Self::has_live_work`] sees, by kind and count, for
+    /// the reports that say what holds a replacement.
+    pub async fn live_work(&self) -> Vec<crate::replacement::LiveWork> {
+        use crate::replacement::LiveWork;
+        let mut live_work = Vec::new();
         if self.shutting_down.load(Ordering::Acquire) {
-            kinds.push("shutdown in progress".to_string());
+            live_work.push(LiveWork::new("shutdown in progress", 1));
         }
-        if self.decision_tokens.has_unconsumed() {
-            kinds.push("unconsumed elevation decision token".to_string());
+        let tokens = self.decision_tokens.unconsumed_count();
+        if tokens > 0 {
+            live_work.push(LiveWork::new("unconsumed elevation decision token", tokens));
         }
-        if self.fuse_manager.has_live_mount().await {
-            kinds.push("AgentHarborFS FUSE mount host".to_string());
+        let mounts = self.fuse_manager.live_mount_count().await;
+        if mounts > 0 {
+            live_work.push(LiveWork::new("AgentHarborFS FUSE mount host", mounts));
         }
-        if self.interpose_manager.has_live_session().await {
-            kinds.push("AgentHarborFS interpose supervisor".to_string());
+        let supervisors = self.interpose_manager.live_session_count().await;
+        if supervisors > 0 {
+            live_work.push(LiveWork::new(
+                "AgentHarborFS interpose supervisor",
+                supervisors,
+            ));
         }
-        kinds
+        live_work
     }
 
     /// Stop both AgentHarborFS transports, attempting each cleanup independently.
@@ -2096,6 +2138,17 @@ impl DaemonState {
                 let _guard = self.zfs_mutations.lock().await;
                 handle_zfs_unmount_exact(target, policy).await
             }
+            Request::PrepareZfsCloneTeardownExact((target, policy)) => {
+                let target = match decode_zfs_wire_target(target, "exact ZFS teardown target") {
+                    Ok(target) => target,
+                    Err(message) => return Response::error(message),
+                };
+                if let Err(msg) = self.validate_zfs_dataset(&target) {
+                    return Response::error(msg);
+                }
+                let _guard = self.zfs_mutations.lock().await;
+                crate::operations::handle_zfs_prepare_clone_teardown_exact(target, policy).await
+            }
             Request::ConfirmZfsAbsentExact((target, policy)) => {
                 let target = match decode_zfs_wire_target(target, "exact ZFS absence target") {
                     Ok(target) => target,
@@ -2185,11 +2238,11 @@ impl DaemonState {
                 )
                 .await
             }
-            Request::UnmountAgentHarborFsInterpose(_) => {
-                self.handle_unmount_agentharborfs_interpose().await
+            Request::UnmountAgentHarborFsInterpose(socket) => {
+                self.handle_unmount_agentharborfs_interpose(&socket).await
             }
-            Request::StatusAgentHarborFsInterpose(_) => {
-                self.handle_status_agentharborfs_interpose().await
+            Request::StatusAgentHarborFsInterpose(socket) => {
+                self.handle_status_agentharborfs_interpose(&socket).await
             }
             Request::LaunchAgentHarborFsSandbox(req) => {
                 // SECURITY: the trampoline accepts arbitrary argv/uid/gid
@@ -2399,12 +2452,12 @@ impl DaemonState {
         }
     }
 
-    async fn handle_unmount_agentharborfs_interpose(&self) -> Response {
-        handle_unmount_agentharborfs_interpose(self.interpose_manager()).await
+    async fn handle_unmount_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
+        handle_unmount_agentharborfs_interpose(self.interpose_manager(), socket).await
     }
 
-    async fn handle_status_agentharborfs_interpose(&self) -> Response {
-        handle_status_agentharborfs_interpose(self.interpose_manager()).await
+    async fn handle_status_agentharborfs_interpose(&self, socket: &[u8]) -> Response {
+        handle_status_agentharborfs_interpose(self.interpose_manager(), socket).await
     }
 
     #[cfg(target_os = "macos")]
@@ -3433,6 +3486,7 @@ impl DaemonState {
                                             | TaskManagerMessage::SessionEventSeq(_)
                                             | TaskManagerMessage::SendPrompt(_)
                                             | TaskManagerMessage::DeliverQuestionAnswer(_)
+                                            | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
                                             | TaskManagerMessage::BacklogFloor(_)
                                             | TaskManagerMessage::RegisterPromptSubscriber(_)
                                             | TaskManagerMessage::SendPromptOperation(_)
@@ -3447,7 +3501,12 @@ impl DaemonState {
                                             | TaskManagerMessage::RunnerReplacing(..)
                                             | TaskManagerMessage::UpgradePrepared(..)
                                             | TaskManagerMessage::RunnerReplacingAborted(..)
-                                            | TaskManagerMessage::PtyExitSignal(..),
+                                            | TaskManagerMessage::PtyExitSignal(..)
+                                            | TaskManagerMessage::SessionControlAckRequest(_)
+                                            | TaskManagerMessage::SessionControlAck(_)
+                                            | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+                                            | TaskManagerMessage::NativeWatchVerdict(_)
+                                            | TaskManagerMessage::NativeFilesChanged(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is
@@ -4285,6 +4344,7 @@ mod server_lifecycle_tests {
             listener_origin: ListenerOrigin::ServiceManager,
             replacement: None,
             replacement_listener: None,
+            replacement_reporter: Default::default(),
             idle_exit_after: None,
             exited_idle: false,
         }
@@ -6074,6 +6134,67 @@ mod idle_reexec_tests {
             let _ = state.decision_tokens.validate_and_consume(b"token", b"true", 0, 0);
         })
         .await;
+    }
+
+    /// The Deadline rule at the server: a request a registered child holds
+    /// past a 1 s deadline is overdue (state file and report), the server
+    /// keeps running on the old image, and it still replaces once the child
+    /// is gone.
+    #[tokio::test]
+    async fn held_past_the_deadline_is_overdue_and_still_replaces_once_idle() {
+        use crate::replacement::{ReplacementReporter, ReplacementState, ReplacementStatus};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let status_path = temp.path().join("replacement-status.json");
+        let (server, _socket, request) = self_bound(temp.path(), test_state(temp.path()));
+        let mut server = server.with_replacement_reporter(ReplacementReporter::new(
+            Duration::from_secs(1),
+            Some(status_path.clone()),
+            None,
+        ));
+        let sessions = server.active_sessions.clone();
+        sessions.register(std::process::id(), None).await;
+        request.request();
+
+        let observed = std::sync::Mutex::new(Vec::new());
+        let (result, ()) = tokio::join!(timeout(PATIENCE, server.run()), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            observed
+                .lock()
+                .unwrap()
+                .push(ReplacementStatus::read(&status_path).expect("read"));
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            observed
+                .lock()
+                .unwrap()
+                .push(ReplacementStatus::read(&status_path).expect("read"));
+            sessions.unregister(std::process::id()).await;
+        });
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "run did not return for the replacement once idle: {result:?}"
+        );
+        let observed = observed.into_inner().unwrap();
+        let states: Vec<_> = observed.iter().map(|s| s.as_ref().map(|s| s.state)).collect();
+        assert_eq!(
+            states,
+            [
+                Some(ReplacementState::Pending),
+                Some(ReplacementState::Overdue)
+            ],
+            "{observed:?}"
+        );
+        let overdue = observed[1].as_ref().unwrap();
+        assert_eq!(overdue.deadline_secs, 1);
+        assert!(overdue.waited_secs >= 1, "{overdue:?}");
+        assert_eq!(
+            overdue.live_work,
+            [crate::replacement::LiveWork::new(
+                "sandbox or elevated child process",
+                1
+            )]
+        );
+        assert_eq!(server.replacement_reporter.overdue_reports(), 1);
+        assert!(server.take_replacement_listener().is_some());
     }
 
     #[tokio::test]

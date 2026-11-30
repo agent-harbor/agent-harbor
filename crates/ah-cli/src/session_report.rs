@@ -1446,8 +1446,10 @@ mod tests {
                 agent: Some(ah_domain_types::AgentSoftware::Claude),
                 workers: &[],
                 priority: Default::default(),
+                origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
                 description: None,
                 name: None,
+                manager: None,
             })
             .await;
         assert!(database_holds_session(&database, held).await);

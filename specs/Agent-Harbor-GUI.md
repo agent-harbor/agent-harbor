@@ -257,6 +257,7 @@ same store:
 | -------------------------------- | -------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `gui.accountLimitsNotifications` | boolean  | false   | Notify when a pinned account becomes available again or one of its windows crosses 90 % ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § Electron app). A value of another type reads as false |
 | `gui.pinnedAccounts`             | string[] | `[]`    | The pinned accounts, by dashboard account id (`<agent>:<name>`)                                                                                                                                             |
+| `gui.windowFrame`                | string   | `auto`  | The main window's frame: `auto`, `overlay` or `native` (§ Window Management). Read when the window is created; another value reads as `auto`                                                                |
 
 A change made through the app takes effect at once; an edit of the settings file while the app
 runs is read at its next start.
@@ -266,32 +267,82 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Window Management
 
-- **Single Window Mode**: Embeds WebUI in a single Electron window with native window controls
+- **Single Window Mode**: Embeds WebUI in a single Electron window; the WebUI draws the whole window and the OS window controls are drawn over its top bar (below)
 - **Multiple Window Mode**: Opens separate windows for different tasks/sessions
 - Window state persistence and restoration
 
-**Window controls over the WebUI.** On macOS the main window has no title
-bar (`titleBarStyle: 'hiddenInset'`): the WebUI is drawn up to the window's
-top edge and the OS window controls (the traffic lights) are drawn over its
-top-left corner, at `trafficLightPosition` `{ x: 16, y: 25 }`, which centres
-them on the WebUI top bar's control row. The WebUI **must** keep that corner
-free and provide the window's drag area: at client start, when
-`window.agentHarborConfig` reports the Electron app on `darwin`, it marks the
-root element `data-window-controls="macos-inset"`, and under that mark every
-top bar reserves `--window-controls-inset-start` (80 px) before its first
-control, is draggable (`-webkit-app-region: drag`) and keeps every control in
-it (buttons, links, inputs, menus, the activity strip, popups) `no-drag`; a
-page frame without a top bar draws a blank drag band. In full screen, where
-macOS hides the lights, the main process reports the change and the WebUI
-drops the mark. The window does not set `titleBarOverlay`: the lights'
-position is fixed by the app, so the WebUI needs no `titlebar-area-*`
-`env()` values. On Windows and Linux the window keeps its native frame and
-controls, nothing is drawn over the WebUI and the mark is never set
+**Window controls over the WebUI.** "Can we implement similar handling in
+Electron for the OS Windows chrome on all operating systems (in other words,
+we draw the entire window, but we leave room for the window control buttons
+and we let the desktop system to draw them?)" (the operator, 2026-11-24). On
+every OS the main window has no title bar: the WebUI is drawn up to the
+window's top edge, the window controls are drawn over its top bar by the
+Window Controls Overlay (`titleBarOverlay`), and the WebUI leaves room for
+them where the overlay says they are
+(`electron-app/src/main/window-controls.ts`):
+
+| OS      | Window options                                                                                    | Controls (drawn by)                                                                       | Reported free titlebar area (CSS px, window width W) |
+| ------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| macOS   | `titleBarStyle: 'hiddenInset'`, `trafficLightPosition: { x: 16, y: 25 }`, `titleBarOverlay: true` | the traffic lights, top-left, centred on y = 32 (macOS)                                   | `{ x: 86, y: 0, width: W - 86, height: 64 }`         |
+| Windows | `titleBarStyle: 'hidden'`, `titleBarOverlay: { color, symbolColor, height: 54 }`                  | minimize / maximize / close, top-right, 54 px tall (Windows-style, drawn by Electron)     | `{ x: 0, y: 0, width: W - ~138, height: 54 }`        |
+| Linux   | as Windows                                                                                        | minimize / maximize / close, top-right, 3 x 32 px, 54 px tall (Electron, not the desktop) | `{ x: 0, y: 0, width: W - 96, height: 54 }`          |
+
+The WebUI **must** keep the controls' room free and provide the window's drag
+area, from the overlay's geometry and with one code path on every OS
+(`webui/app/src/lib/window-controls.ts`): at client start, and at every
+`geometrychange` of `navigator.windowControlsOverlay`, it turns the free
+titlebar area (`getTitlebarAreaRect()`) into the room the controls take at
+each edge and marks the root element `data-window-controls="start|end|both"`
+with `--window-controls-inset-start`, `--window-controls-inset-end`,
+`--window-controls-center-y` and `--window-titlebar-height`. Under that mark
+every top bar keeps its controls clear of both insets, is draggable
+(`-webkit-app-region: drag`) and keeps every control in it (buttons, links,
+inputs, menus, the activity strip, popups) `no-drag`; a page frame without a
+top bar draws a blank drag band as tall as the overlay. With no visible
+overlay (a browser, the native frame) nothing is marked. In full screen
+every OS hides the controls: the main process reports full screen
+(`window:full-screen`) and the WebUI drops the mark (the overlay's own
+`geometrychange` follows, late on Linux). The overlay's colours on Windows
+and Linux are the theme's top-bar colours: the WebUI reports
+`--surface-chrome` and `--text-secondary` as `#rrggbb`
+(`window:title-bar-colors`, at start and on every theme change) and the main
+process repaints the overlay (`win.setTitleBarOverlay`); before the first
+report it is the loading page's colour. When the window loses focus Electron
+dims the symbols itself (the bar's colour does not change). Sizes are CSS px,
+so high-DPI scaling needs nothing of its own
 ([WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) WUI-SH-9).
+
+**The frame setting and the Linux fallback.** `gui.windowFrame` (`auto`, the
+default; `overlay`; `native`) picks the frame when the window is created (a
+change applies at the next start). `native` keeps the OS title bar and
+controls on any OS, with nothing drawn over the WebUI. `auto` is the overlay,
+except on a Linux tiling window manager or compositor (detected from
+`XDG_CURRENT_DESKTOP` / `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION` naming
+Hyprland, sway, i3, niri, river, bspwm, awesome, dwm, qtile, xmonad and
+similar, or from `HYPRLAND_INSTANCE_SIGNATURE`, `SWAYSOCK`, `I3SOCK`,
+`NIRI_SOCKET`): there minimize and maximize have no use and the compositor
+draws no controls (Hyprland) or its own title bar (sway), so the window keeps
+the native frame and gets no controls of ours. What Electron 41.10 does on
+Linux (read from its source, `shell/browser/ui/views/opaque_frame_view.cc`,
+and run under Xvfb (X11) and a headless sway (Wayland), 2026-11-24): with
+`titleBarOverlay` Electron draws the three buttons itself, in Chromium's
+style, always at the right (its button order is fixed; the desktop's
+`gtk-decoration-layout` / button-layout setting is not read), on X11 and on
+Wayland alike, and hides them in full screen; a compositor with server-side
+decorations (sway) still draws its own title bar above the window. The
+WebUI's safe area takes controls at either edge from the overlay, so a
+future Electron that follows the desktop's layout needs no WebUI change
+(Storybook's `linux-left` variant checks it). With `titleBarStyle: 'hidden'`
+there is no menu bar on Windows and Linux. Not verified on real hardware:
+Windows (button sizes, snap layouts on hover over maximize), macOS (the
+reported rect is read from Electron's `native_window_mac.mm`), GNOME and KDE
+on Wayland and X11, fractional scaling, and the app menu's accelerators
+without the menu bar.
 
 ### App Navigation
 
-The window's home screen is the WebUI's tasks view (`/`). Its top bar is the
+The window's home screen is the WebUI's new-conversation page (`/`,
+[WebUI-PRD.md → WHOME-AREQ1](WebUI-PRD.md#whome-areq1-the-app-opens-on-the-new-conversation-page-the-dashboard-is-a-page-of-its-own)). Its top bar is the
 app's main navigation and **must** reach every portal page (`/portal/*`) the
 connected deployment offers: a page appears exactly when the portal's side
 navigation would show it for that deployment's mode and capabilities
@@ -617,7 +668,8 @@ appeared on the WebUI's page colour (`--surface-page`, `#05070d`) while the
 WebUI fetched its first data. The measured phases are recorded in the plan.
 
 **Design.** The main window is created with `backgroundColor` set to the
-WebUI's page colour and immediately loads the loading page
+WebUI's page colour (in its default theme on a dark OS, Graphite: `#181818`,
+[Themes.md THM-5a](Design-System/Themes.md#thm-5-choosing-a-theme)) and immediately loads the loading page
 (`electron-app/src/main/loading-page.ts`): a `data:` URL, so nothing is
 packaged for it, with no script and a CSP that allows none. It draws the
 mark (the 13-dot geometry the tray icon uses, in the logo gradient), the app
@@ -774,7 +826,9 @@ list; every button's accessible name includes the issue summary; status changes
 go to one `aria-live="polite"` region; focus moves to the row's status text
 after a fix finishes and never jumps while one is running; everything is
 operable by keyboard; text and icons meet WCAG 2.2 AA contrast in light and
-dark themes; reduced motion is respected. Every element has a `data-testid`.
+dark themes; motion follows the WebUI's `ui.motion` setting (off means no
+transition or animation; Design-System.md § Motion, "Other surfaces"). Every
+element has a `data-testid`.
 
 **Tests (hermetic).** Renderer component tests with a fake bridge (justified: the
 real bridge needs a spawned `ah` and an Electron preload, which the main-process
@@ -951,19 +1005,20 @@ entry and the tests all read this one record:
     "ranForMs": 412,
     "detectedAt": "2026-11-02T21:14:03.120+02:00",
     "consecutiveFailures": 2,
-    "appVersion": "0.6.16 (1a2b3c4d)",
+    "appVersion": "0.6.16 (1a2b3c4d5e6f)",
     "lastOutput": ["…"],
     "logPath": "/Users/me/Library/Application Support/agent-harbor-gui/logs/ah-background.log"
   },
   "lastHealthyAt": "2026-11-01T09:02:11.004+02:00",
-  "notified": ["0.6.16 (1a2b3c4d)|exited"]
+  "notified": ["0.6.16 (1a2b3c4d5e6f)|exited"]
 }
 ```
 
 `problem` is `null` while there is none. `lastHealthyAt` is `null` until the
 GUI first sees a healthy start. `spawnError` is `{ code, message }`
-for an `error` event. `appVersion` is `longVersionString`
-(`electron-app/src/main/build-info.ts`). Timestamps are ISO 8601 with the local
+for an `error` event. `appVersion` is `<version> (<revision>)`
+(`electron-app/src/main/app-version.ts`; [Packaging.md § Version and revision
+stamp](Packaging.md#version-and-revision-stamp)). Timestamps are ISO 8601 with the local
 offset. The rules for the file:
 
 - It is written with `fs/promises` and is never on the startup path. It is
@@ -1279,7 +1334,7 @@ quits.
 | A6  | On NixOS an AppImage runs through `appimage-run`, which extracts it into `$XDG_CACHE_HOME/appimage-run/<sha256>/` and keeps that directory. The registration then works until that cache is removed. `$APPIMAGE` itself cannot be executed there unless NixOS's `programs.appimage.binfmt` routes it through `appimage-run`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | BPP-M2 smoke evidence (`login_registration_exec_start`)                                                                                                                                                                                                                                                                            |
 | A7  | electron-builder's `AppRun` is a bash script whose `EXIT` trap `exec`s `$APPDIR/agent-harbor-gui` with its own arguments, so every start of the image reaches whatever file has that name. app-builder (`app-builder-bin` 5.0.0-alpha.10) writes `AppRun` from its built-in template. Its `appimage` command accepts `--template`, but app-builder-lib 25.1.8's `AppImageTarget` never passes it, and no [AppImage option](https://www.electron.build/appimage) replaces `AppRun`: `executableArgs` only changes the `.desktop` `Exec=` line (`AppRun --no-sandbox %U`). Electron 33 ships Node 20, which has no `process.execve` (added in Node 22.15 and 23.11), so the Electron main process cannot replace itself with the launcher. (Since 2026-11-18 the app pins Electron 41, whose Node.js 24.18 has `process.execve` ([Packaging.md](Packaging.md) PKG-AREQ5); the design below was not revisited.)                                                                                                                                                                                                                                                                                                                                                  | `AppRun` of `Agent Harbor-0.6.16.AppImage`; `node_modules/app-builder-lib/out/targets/AppImageTarget.js`; [app-builder `appLauncher.go`](https://github.com/develar/app-builder/blob/master/pkg/package-format/appimage/appLauncher.go)                                                                                            |
 | A8  | The Linux helper is `resources/cli/ah-background`, an 807-byte launcher, plus `resources/lib/ah-background/`, 429 files and 106 MiB for x64 0.6.16. The launcher finds its runtime at `../lib/ah-background` relative to itself and starts it through its own loader with `--library-path`, so `AppRun`'s `LD_LIBRARY_PATH` does not affect how it loads. `runtime.json` lists the SHA-256 of every runtime file.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `linux-unpacked/resources/` of the 0.6.16 x64 build; [Packaging.md](Packaging.md) §_Linux_                                                                                                                                                                                                                                         |
-| A9  | The AppImage's file name carries its version (`Agent Harbor-<version>.AppImage`), so a downloaded update is a new file at a new path. Agent Harbor ships no in-app updater. [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) moves an image it integrates into its applications directory (`~/Applications` by default), and its "Remove" action deletes the file. It does not know about Agent Harbor's registration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `electron-app/electron-builder.yml`; AppImageLauncher documentation                                                                                                                                                                                                                                                                |
+| A9  | The AppImage's file name carries its version (`Agent Harbor-<version>.AppImage`), so a downloaded update is a new file at a new path. Agent Harbor ships no in-app updater on Linux; on Windows it updates itself ([Packaging.md § Windows Updates](Packaging.md#windows-updates)). [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) moves an image it integrates into its applications directory (`~/Applications` by default), and its "Remove" action deletes the file. It does not know about Agent Harbor's registration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `electron-app/electron-builder.yml`; AppImageLauncher documentation                                                                                                                                                                                                                                                                |
 | A10 | The runtime in the 0.6.16 image is AppImageKit's type-2 runtime: dynamically linked (`libz.so.1`, and `libfuse.so.2` through `dlopen`). It forks a FUSE daemon that serves the mount, sets `APPIMAGE`, `APPDIR` and `ARGV0`, and `exec`s `AppRun` in its own process. The daemon unmounts when every process holding the read end of its keepalive pipe has exited. That descriptor is not close-on-exec, so `AppRun`, the program it `exec`s and their children all keep the mount alive. With `APPIMAGE_EXTRACT_AND_RUN` set, or with the argument `--appimage-extract-and-run`, the runtime extracts the whole image under `$TMPDIR` (`/tmp` when unset) instead (A16). The argument form removes the argument and sets only `APPIMAGE`, `APPDIR` and `ARGV0`, so the program it starts sees no `APPIMAGE_EXTRACT_AND_RUN`. When extracting, the runtime does not `exec` `AppRun`: it forks, runs `AppRun` in the child, waits for it, then removes the directory unless `NO_CLEANUP` is set, and exits with the child's exit status (or its own error status when the child was killed by a signal). The static [type2-runtime](https://github.com/AppImage/type2-runtime) (`src/runtime/runtime.c`) does the same.                                       | `readelf -d` and `strings` of the 0.6.16 runtime; [AppImageKit `runtime.c`](https://github.com/AppImage/AppImageKit/blob/master/src/runtime.c)                                                                                                                                                                                     |
 | A11 | A probe on home-pc used nixpkgs' `squashfuse`, because the image's own runtime cannot run there. Mounting the 0.6.16 image (253 MB, gzip, 128 KiB blocks) took 0.05 s. The first `resources/cli/ah-background --help` from the new mount took 0.94 s, and later ones took 0.05 s. From `linux-unpacked/` the times were 0.37 s and 0.05 s. `squashfuse` used 8.7 MiB of resident memory afterwards. The image file was in the page cache. The image's own runtime was measured by the Real runtime test on 2026-11-13, in an Incus Ubuntu 24.04 container with the image in the page cache: its FUSE daemon used about 2 MiB of resident memory with Tier 1 running (1,844 to 2,044 KiB in three runs), and the tray appeared 6.3 s to 7.3 s after the session opened, most of it the 5 s restart of A18. A start from an image that is not in the page cache was not measured.                                                                                                                                                                                                                                                                                                                                                                               | home-pc, 2026-11-05                                                                                                                                                                                                                                                                                                                |
 | A12 | `appimage-run` hashes the whole image with `sha256sum` on every start (1.5 s for the 0.6.16 image on home-pc, file cached), sets `APPIMAGE_SILENT_INSTALL=1` and `exec`s `$APPDIR/AppRun` with the arguments it was given.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `appimage-exec.sh` of nixpkgs' `appimage-run`                                                                                                                                                                                                                                                                                      |

@@ -130,6 +130,11 @@ impl Drop for SocketCleanup {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
+            // A daemon that execs in place hands its sockets to the next
+            // image: the path must stay (`crate::exec_handover`).
+            if crate::exec_handover::endpoints_retained() {
+                return;
+            }
             if self.still_owns_path() {
                 let _ = std::fs::remove_file(&self.path);
             }
@@ -260,6 +265,17 @@ impl PreBoundListeners {
 /// - pair each bound listener with its handler closure and call
 ///   [`run_bound_with_handlers`].
 pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
+    bind_paths_adopting(paths, |_| None)
+}
+
+/// [`bind_paths`], except that a path for which `adopt` returns a listener
+/// uses that listener (a socket passed across an in-place exec of the daemon,
+/// `crate::exec_handover`) instead of unlinking the path and binding afresh,
+/// so a client connecting meanwhile never finds the path missing.
+pub fn bind_paths_adopting(
+    paths: Vec<PathBuf>,
+    mut adopt: impl FnMut(&std::path::Path) -> Option<IpcListener>,
+) -> Result<PreBoundListeners> {
     if paths.is_empty() {
         anyhow::bail!("bind_paths requires at least one path");
     }
@@ -268,8 +284,30 @@ pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
     let mut cleanups: Vec<SocketCleanup> = Vec::with_capacity(paths.len());
 
     for path in paths {
+        // A path that does not fit `sun_path` fails here, naming the path and
+        // the limit, rather than with a bare `InvalidInput` from `bind`
+        // (`specs/Auto-Daemonization.md` AD-AREQ10, AQ7 (a)). It is never
+        // truncated.
+        #[cfg(unix)]
+        if !ah_ipc::is_named_pipe_path(&path)
+            && !ah_core::task_manager_wire::unix_socket_path_fits(&path)
+        {
+            return Err(ah_core::task_manager_wire::unix_socket_path_too_long(&path).into());
+        }
         ensure_parent_dir(&path)
             .with_context(|| format!("creating parent directory for {}", path.display()))?;
+        if let Some(adopted) = adopt(&path) {
+            cleanups.push(
+                SocketCleanup::for_bound_path(path.clone()).with_context(|| {
+                    format!("recording cleanup metadata for {}", path.display())
+                })?,
+            );
+            listeners.push(PreBoundListener {
+                socket_path: path,
+                listener: adopted,
+            });
+            continue;
+        }
         #[cfg(unix)]
         if path.exists() {
             let _ = std::fs::remove_file(&path);
@@ -510,6 +548,26 @@ pub async fn run_multi(listeners: Vec<DaemonListener>, idle_timeout: Duration) -
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// AD-AREQ10, AQ7 (a): binding a socket path that does not fit `sun_path`
+    /// fails with an error naming the path and the limit, creates nothing,
+    /// and never binds a truncated path.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_too_long_for_sun_path_is_refused_by_name() {
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let limit = ah_core::task_manager_wire::UNIX_SOCKET_PATH_SIZE;
+        let long = dir.path().join("x".repeat(limit)).join("task-manager.sock");
+        let error = match bind_paths(vec![long.clone()]) {
+            Ok(_) => panic!("an overlong path was bound"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains(&long.display().to_string()) && error.contains(&limit.to_string()),
+            "{error}"
+        );
+        assert!(!long.parent().unwrap().exists(), "nothing was created");
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

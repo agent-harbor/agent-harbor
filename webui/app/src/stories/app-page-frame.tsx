@@ -2,36 +2,53 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * A page story's frame: the production `AppFrame` with the app's `Navbar`, as
- * `routes/(app).tsx` renders every page that has no top bar of its own. The
- * Navbar carries the window-controls safe area (WUI-SH-9), so a page title
- * never sits under the macOS traffic lights. Wrap it in `StorybookProviders`.
+ * A page story's frame: the production {@link AppShellView} (the AppFrame and
+ * the shell's one top bar, as `routes/(app).tsx`, `routes/portal.tsx` and
+ * `routes/admin.tsx` render every page through `AppShell`) over the
+ * stand-ins: the story workspaces with their counters for the crumb, a search
+ * with nothing to complete, the stand-in tree in the left sidebar (open by
+ * default on every page, WUI-SH-10) and the stand-in inbox. Wrap it in
+ * `StorybookProviders`.
  */
 
 import type { JSX } from 'solid-js';
 
-import { AppFrame } from '../components/layout/AppFrame';
-import { Navbar } from '../components/layout/Navbar';
-import { FakeInboxProvider } from './fixtures/inbox';
+import { AppShellView } from '../components/layout/AppShell';
+import type { InboxItem } from '@agent-harbor/rest-client';
+import { createStandInExecutorSummary } from '../stand-ins/executors';
+import { FakeInboxProvider, type StandInInboxOptions } from '../stand-ins/inbox';
+import { createStandInWorkspaceSidebarServices } from '../stand-ins/sidebar';
+import { createFakeWorkspaceSwitcher } from '../stand-ins/workspaces';
 
 export function AppPageFrame(props: {
   children: JSX.Element;
   /** The page's title in the bar's crumbs (a story's location has no route). */
   title?: string;
+  /** False for a page that carries its own top bar, as the `(app)` layout decides. */
+  navbar?: boolean;
+  /** The stand-in inbox's items; absent: its default items. */
+  inboxItems?: InboxItem[];
+  /** How the stand-in inbox's read goes (loading, failed, a server not read). */
+  inbox?: StandInInboxOptions;
 }): JSX.Element {
+  // One executor-summary service for the shell: its top bar's executor
+  // button and its sidebar's fleet pulse read the same stand-in fleet.
+  const executors = createStandInExecutorSummary();
   return (
-    <FakeInboxProvider>
-      <AppFrame
-        navbar={
-          <Navbar
-            {...(props.title ? { title: props.title } : {})}
-            // The shell bar's search; a story has nothing to complete.
-            search={{ complete: async () => [], onSelect: () => {} }}
-          />
-        }
+    <FakeInboxProvider
+      {...(props.inboxItems ? { items: props.inboxItems } : {})}
+      {...(props.inbox ? { options: props.inbox } : {})}
+    >
+      <AppShellView
+        {...(props.navbar === undefined ? {} : { navbar: props.navbar })}
+        title={props.title}
+        workspaceSwitcher={createFakeWorkspaceSwitcher()}
+        search={{ complete: async () => [], onSelect: () => {} }}
+        executors={executors}
+        sidebar={createStandInWorkspaceSidebarServices({ executors })}
       >
         {props.children}
-      </AppFrame>
+      </AppShellView>
     </FakeInboxProvider>
   );
 }

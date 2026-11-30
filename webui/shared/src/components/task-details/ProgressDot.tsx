@@ -109,15 +109,19 @@ export const PROGRESS_DOT_TRACK =
 /**
  * The one pace of every ring's animation (the operator, 2026-11-19: "Let's try
  * slightly slower pie indicators everywhere"): a change of the part done or of
- * the colour eases over this many milliseconds, and a pulse's cycle lasts
- * {@link PROGRESS_DOT_PULSE_CYCLES} of them.
+ * the colour eases over 700 ms (at Normal motion speed).
  */
-export const PROGRESS_DOT_ANIMATION_MS = 700;
+const RING_DURATION = 'calc(var(--motion-duration-cycle) * 0.7)';
 
-/** How many {@link PROGRESS_DOT_ANIMATION_MS} a pulse's cycle lasts (4 × 700 = 2.8 s; Tailwind's is 2 s). */
-export const PROGRESS_DOT_PULSE_CYCLES = 4;
+/**
+ * A pulse's cycle: four ring paces (4 × 700 ms = 2.8 s at Normal speed;
+ * Tailwind's is 2 s). Both are the motion tokens (Design-System.md "Motion"),
+ * so they follow the motion setting and speed.
+ */
+const PULSE_DURATION = 'calc(var(--motion-duration-cycle) * 2.8)';
 
-const ARC_TRANSITION = `stroke-dasharray ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out, color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`;
+const RING_TRANSITION = `color ${RING_DURATION} var(--motion-ease-standard)`;
+const ARC_TRANSITION = `stroke-dasharray ${RING_DURATION} var(--motion-ease-standard), ${RING_TRANSITION}`;
 
 /** The ring's stroke width for a ring `size` px across: 2 px at 12, never under 1.5. */
 export function ringStroke(size: number): number {
@@ -158,7 +162,7 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
       style={{
         width: `${size()}px`,
         height: `${size()}px`,
-        transition: `color ${PROGRESS_DOT_ANIMATION_MS}ms ease-in-out`,
+        transition: RING_TRANSITION,
       }}
       title={title()}
       role="img"
@@ -251,7 +255,7 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
             fill="currentColor"
             class="animate-pulse"
             style={{
-              'animation-duration': `${PROGRESS_DOT_ANIMATION_MS * PROGRESS_DOT_PULSE_CYCLES}ms`,
+              'animation-duration': PULSE_DURATION,
             }}
             data-testid="progress-dot-pulse"
           />

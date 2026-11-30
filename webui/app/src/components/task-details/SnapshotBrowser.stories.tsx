@@ -11,7 +11,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import type { FsSnapshot, FsBranch, FsProviderStatus } from '@agent-harbor/rest-client';
-import { SnapshotBrowser } from './SnapshotBrowser';
+import { SnapshotBrowser } from '@agent-harbor/webui-shared/components/task-details/SnapshotBrowser';
 
 // =============================================================================
 // Fixtures

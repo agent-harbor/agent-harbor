@@ -1,0 +1,67 @@
+#+TITLE: The account limits change fingerprints miss the latest bindings, and on SQLite move with every commit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor agents (e981bc0990 and later), reading; found while designing Hub Hot-Path Performance R4 item 1 (the in-memory view of GET /api/v1/account-limits)
+  :area: crates/ah-local-db/src/account_limit_changes.rs (=FingerprintProbe=, =POSTGRES_FINGERPRINT=), crates/ah-rest-server/src/account_limits/view.rs
+  :spec: specs/Account-Limits-Dashboard.md § REST API, "Change detection for SSE"
+  :END:
+
+* Observed
+
+  The account limits tables' change notification has two sources: writes in
+  this process announce themselves (=AccountLimitStore::for_database=), and a
+  watcher polls a fingerprint of the tables every second for every other
+  writer (another process, or a store made with =AccountLimitStore::new=).
+
+  - *The bindings are in neither fingerprint.* =POSTGRES_FINGERPRINT= digests
+    the =xmin= of =account_limit_windows=, =account_credential_facts=,
+    =account_limit_collector_state=, =account_limit_device_rosters= and
+    =account_limit_device_status=, but not =account_limit_latest_bindings=
+    (milestone EWS10). A binding written by another process is never
+    announced while no other table changes. In this process the binding
+    writers do announce (=upsert_latest_binding=, =record_batch_with=).
+  - *On SQLite the fingerprint is not the tables'.* It is
+    =PRAGMA data_version= of the watcher's own connection, which moves with
+    every commit to the database by any other connection, including the
+    pool's. On a busy hub (sessions, recordings, the inbox) that is every
+    second, so every subscriber is told the account limits changed about
+    once a second whether they did or not.
+
+* Consequence
+
+  The change stream (=GET /api/v1/account-limits/events=) re-reads on every
+  such notice. The in-memory view of =GET /api/v1/account-limits= (R4)
+  therefore treats the watcher's notice only as a safety net: it rebuilds
+  an organization at most once per =EXTERNAL_REBUILD_INTERVAL= (10 s), so
+  another process's write shows within that interval rather than within a
+  second, and a binding written by another process only with the next
+  change to another table.
+
+* Update 2026-11-27: the SQLite half is gone
+
+  RA-M1b S4b (5863959260, ra-db-routing) removed the SQLite watcher: while
+  a daemon runs it is the database's only writer and announces what it
+  writes, so a SQLite database polls nothing, and no subscriber is told of
+  changes it did not make. What remains is the PostgreSQL half: the xmin
+  digest still leaves out =account_limit_latest_bindings=. The counter
+  proposed below is now only for PostgreSQL, if its digest's gap matters.
+
+* Proposed fix
+
+  A table-precise fingerprint on SQLite, which also covers the bindings: a
+  migration (SQLite and PostgreSQL sets together, append-only) adds a
+  one-row counter, =account_limit_change_counter(id INTEGER PRIMARY KEY
+  CHECK (id = 1), n INTEGER NOT NULL)=, with =AFTER INSERT=, =AFTER UPDATE=
+  and =AFTER DELETE= triggers on the six tables (the five above and
+  =account_limit_latest_bindings=) that increment =n=. The SQLite probe reads
+  =PRAGMA data_version= first (free) and the counter only when it moved.
+  PostgreSQL keeps the =xmin= digest, with =account_limit_latest_bindings=
+  added to it. The view's safety-net interval could then shrink to the
+  watcher's second.
+
+  Follow-up only if measurement shows the 10 s safety net too coarse or too
+  costly (hub-perf-lead, 2026-11-26); agent-upgrades names the migration's
+  owner then.

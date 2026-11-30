@@ -1,0 +1,63 @@
+#+TITLE: A refused runtime selection leaves the operator no way to log in as admin, which the spec promises
+
+* Issue
+  :PROPERTIES:
+  :status: resolved 2026-11-26 (decision G, option 1, approved 2026-11-26 by operator, relayed by fm-mgr: the creator-key step runs whatever the selection did; =ah-hub-creator-key.service=, =ah server bootstrap-from-carrier --creator-key-only=; spec Runtime Selection sections 4 item 3, 6 and 8 amended; refused-selection boot test asserts ssh admin works and the hub stays down)
+  :recorded: 2026-11-25
+  :observed_in: agent-harbor =cloud-launchers= at =78c14b6e55=, the real packaged x86_64 image booted under QEMU/KVM with a NoCloud seed from the real renderer (M6 note REAL IMAGE BOOT, DECISION A (2026-11-25))
+  :area: specs/One-Click-Cloud-Launchers.md (Runtime Selection sections 4 and 6), nix/ah-oss-hub-appliance.nix (=ah-bootstrap-from-carrier=), crates/ah-cli/src/server/bootstrap_from_carrier.rs (=write_authorized_key=)
+  :END:
+
+* Observed
+
+  The seed asked for =AH_TLS_MODE=custom= with certificate paths that do not
+  exist (a launcher accepts this; only the selector can check the files). On the
+  real image:
+
+  - =ah-hub-selection.service= failed closed as the spec requires: no listener
+    on 80, 443, 9443 or 3001, no CA, no =identity/=, no =bootstrap/=, no record,
+    nothing started; the refusal is on the journal and, with the console order
+    fixed, on the serial console.
+  - =ssh admin@host= is refused with =Permission denied (publickey)=. The
+    operator's key is installed only by =ah-bootstrap-from-carrier.service=
+    (=write_authorized_key=), which section 4 item 3 orders after the selection
+    and which does not start when the selection failed. The refusal message can
+    therefore only be read from the cloud's console log, and =ah server status=
+    (which prints it) cannot be run; there is no way in to run =hub-select --reset=
+    or to correct =/etc/ah/hub-launcher.env=.
+
+* Expected
+
+  Section 6 says: "sshd and cloud-init are unaffected, so the operator can log in
+  as =admin= and read the message (=ah server status= also prints it)". Section 4
+  item 3 says the payload consumer "must not start in a boot whose selection was
+  refused". The consumer is the only thing that installs the key, so the two
+  cannot both hold on the image.
+
+  Options (a decision, not made here):
+  1. Install the creator key independently of the selection: the launcher
+     document already carries it (=creator.ssh_authorized_key= in the payload);
+     cloud-init could write =~admin/.ssh/authorized_keys= itself (a =users:=
+     entry or a =write_files= entry owned by =admin=) so that sshd works in a
+     refused boot, and the consumer keeps the enrollment part only. The key is
+     not a secret and the sshd stays key-only.
+  2. Split =ah-bootstrap-from-carrier= into a key step that does not depend on the
+     selection and an enrollment step that does (the token's =_fp_= suffix depends
+     on the mode, the key does not).
+  3. Amend section 6: the operator reads the message on the serial console and
+     the only remedy is a new instance (not recommended: a retained volume with a
+     fixable file would need a new launch).
+
+  Whichever is chosen, section 8's "refusals" obligation should assert that
+  =admin= can log in, which the VM test cannot show today because it uses the
+  test driver's own shell.
+
+* Reproduce
+
+  Boot the image with a seed whose =hub-launcher.env= holds =AH_TLS_MODE=custom=
+  and paths of files that do not exist; =ssh admin@host= is refused, and the
+  serial log carries
+  =Error: ah-hub-selection refused: AH_TLS_CUSTOM_CERT_FILE: cannot read ...=.
+  Evidence in the session scratchpad: =rb2/g.evidence.log= (second boot, with an
+  extra key delivered by =write_files= only to get in), =rb2/g1.serial.log.keep=
+  (first boot, login refused, refusal on serial).

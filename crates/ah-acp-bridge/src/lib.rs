@@ -127,6 +127,12 @@ pub fn session_event_to_notification(
             "[llm_usage_timing] {}",
             bytes_to_string(&evt.request_id),
         )),
+        // The session host's published prevented-halts count (PHM-AREQ1):
+        // derived state the peer's display layer holds, forwarded as the
+        // level it is.
+        ApiSessionEvent::PreventedHalts(evt) => {
+            agent_chunk(&format!("[prevented_halts] {}", evt.count))
+        }
         // A runner's report to its daemon, never stored or served (Agent
         // Session Supervision §3.3); one that reaches a client is only noted.
         ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
@@ -904,6 +910,17 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        // The session host's published prevented-halts count (PHM-AREQ1),
+        // forwarded as the level it is so an ACP peer's own display layer can
+        // show it without counting anything either.
+        CoreSessionEvent::PreventedHalts { count, ts } => (
+            agent_chunk(&format!("[prevented_halts] {count}")),
+            json!({
+                "type": "prevented_halts",
+                "count": count,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
         CoreSessionEvent::LlmUsage { record, ts } => (
             agent_chunk(&format!("[llm_usage] {} {}", record.model, record.role)),
             json!({
@@ -1339,6 +1356,11 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "llm_usage_timing",
             "requestId": bytes_to_string(&evt.request_id),
             "firstUsageAtMs": evt.first_usage_at_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::PreventedHalts(evt) => json!({
+            "type": "prevented_halts",
+            "count": evt.count,
             "timestamp": evt.timestamp,
         }),
         // Never served (Agent Session Supervision §3.3): its content (PIDs,

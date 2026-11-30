@@ -15,10 +15,11 @@ import { MetaProvider } from '@solidjs/meta';
 
 import { create } from 'storybook/theming';
 
-import '../src/app.css';
-// app.css's own `@import`s of these two are not inlined by Storybook's
-// Tailwind pipeline (the served app.css has none of their rules), so every
-// <Markdown> story rendered unstyled; load them directly.
+// app.css's own `@import`s of these are not inlined by Storybook's Tailwind
+// pipeline (the served app.css has none of their rules), so they are loaded
+// directly — BEFORE app.css, where production's inlined @imports put them, so
+// app.css's rules win the cascade as in the app (e.g. its themed select
+// chevron over Tom Select's bootstrap5 #343a40 one).
 import '../../shared/src/components/markdown/markdown.css';
 import '../../shared/src/components/activity-feed/tokens.css';
 import '../../shared/src/components/activity-feed/feed-detail.css';
@@ -28,6 +29,7 @@ import '../../shared/src/components/activity-feed/activity-feed.css';
 import '../../shared/src/components/activity-feed/sticky-message.css';
 import '../src/components/task-details/gui-style-control.css';
 import '../src/styles/tom-select.css';
+import '../src/app.css';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -37,8 +39,15 @@ import {
   networkProfileId,
   setNetworkProfile,
   storyNetworkDefault,
-} from '../src/stories/stand-in-network';
+} from '../src/stand-ins/network';
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
+import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
+import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+
+// The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
+// as in the app: `data-motion` and `--motion-scale`, following the OS's
+// reduced-motion preference while the choice is `system`.
+startMotion();
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -70,26 +79,23 @@ const withMetaProvider = (Story: () => any) => (
 );
 
 /**
- * Theme decorator that applies the selected theme class to the story container.
- * Reads from the Storybook theme toolbar global.
+ * Theme decorator: every story in the theme the toolbar's `theme` global
+ * names (specs/Design-System/Themes.md): the root's `data-theme`, plus the
+ * `light` class for a light-based theme, exactly as the app sets them
+ * (applyTheme). `dark` and `light` are Neon Cyan and Figma Clean, so the
+ * capture script's `theme:dark` / `theme:light` keep working; an unknown
+ * value falls back to dark.
  */
 const withTheme = (Story: () => any, context: any) => {
-  const theme = context.globals.theme || 'dark';
-  // Apply theme class to document root for CSS custom properties
-  if (typeof document !== 'undefined') {
-    if (theme === 'light') {
-      document.documentElement.classList.add('light');
-    } else {
-      document.documentElement.classList.remove('light');
-    }
-  }
+  const theme = context.globals.theme;
+  applyTheme(isThemeId(theme) ? theme : 'dark');
   return <Story />;
 };
 
 /**
  * Network-condition decorator (specs/WebUI-Testing-Architecture.md,
  * WTA-AREQ12). Publishes the selected `NetworkProfile` to the stand-in
- * network wrapper (`withNetwork` in src/stories/stand-in-network.ts), which
+ * network wrapper (`withNetwork` in src/stand-ins/network.ts), which
  * reads it at each call. A story (or its meta) may declare a default profile
  * with `parameters: { network: { default: 'slow-3g' } }`: on arrival at the
  * story the toolbar's "Network" item is set to it and shows it, and the
@@ -195,15 +201,19 @@ export const globalTypes = {
     defaultValue: 'dark',
     toolbar: {
       icon: 'paintbrush',
-      items: [
-        { value: 'dark', title: 'Dark (Neon Cyan)' },
-        { value: 'light', title: 'Light (Figma Clean)' },
-      ],
+      dynamicTitle: true,
+      // Every theme of the registry, its id as the value (`dark`, `light`,
+      // `fjord`, ...), so a story URL's `globals=theme:<id>` selects it.
+      items: THEMES.map(theme => ({
+        value: theme.id,
+        title: themeLabel(theme),
+        right: theme.base,
+      })),
     },
   },
-  // The macOS app's traffic lights over a full-page story, with the production
-  // safe area applied (./window-controls.tsx, WUI-SH-9). Windows and Linux
-  // keep the native frame, so they need no option.
+  // The desktop app's OS window controls (macOS, Windows, Linux right or left)
+  // over a full-page story, with the production safe area applied from a
+  // simulated Window Controls Overlay (./window-controls.tsx, WUI-SH-9).
   windowControls: WINDOW_CONTROLS_GLOBAL_TYPE,
   network: {
     name: 'Network',

@@ -41,15 +41,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::duration::parse_config_duration;
-use crate::policy_floor::ScopeRef;
+use crate::host_section::{
+    HostSection, HostSectionLayer, IgnoredHostKey, ResolvedHostSection, SectionKeyError,
+    resolve_host_section,
+};
 
 /// The section's top-level key.
 pub const SECTION: &str = "repository-fetcher";
 
-/// The configuration scopes the daemon reads the section from
-/// (`config_core::Scope::policy_tag` spellings): the system file, the
-/// account's managed file and the user's own file.
-pub const DAEMON_SCOPE_TAGS: [&str; 3] = ["system", "managed", "user"];
+/// The configuration scopes the daemon reads the section from: the shared
+/// rule of every machine-wide section ([`crate::host_section`]).
+pub use crate::host_section::DAEMON_SCOPE_TAGS;
 
 /// `repository-fetcher.filter`: the partial-clone filter of daemon-owned
 /// mirrors.
@@ -143,21 +145,7 @@ pub struct RepositoryFetcherConfig {
 }
 
 /// A `[repository-fetcher]` key whose value is out of range or malformed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepositoryFetcherKeyError {
-    /// The dotted key (`repository-fetcher.interval`).
-    pub key: String,
-    /// Why the value is refused.
-    pub message: String,
-}
-
-impl std::fmt::Display for RepositoryFetcherKeyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.key, self.message)
-    }
-}
-
-impl std::error::Error for RepositoryFetcherKeyError {}
+pub type RepositoryFetcherKeyError = SectionKeyError;
 
 /// The section after validation: every value typed, `None` where nothing was
 /// set (the reader's default stands).
@@ -228,13 +216,31 @@ impl RepositoryFetcherConfig {
     /// Parse every duration and check every range. The first refused key is
     /// the error.
     ///
+    /// Ranges: see [`HostSection::validate`] below.
+    pub fn validate(&self) -> Result<RepositoryFetcherSettings, RepositoryFetcherKeyError> {
+        <Self as HostSection>::validate(self)
+    }
+
+    /// The dotted keys this section sets, in declaration order.
+    pub fn set_keys(&self) -> Vec<&'static str> {
+        <Self as HostSection>::set_keys(self)
+    }
+}
+
+impl HostSection for RepositoryFetcherConfig {
+    const SECTION: &'static str = SECTION;
+    type Settings = RepositoryFetcherSettings;
+
+    /// Parse every duration and check every range. The first refused key is
+    /// the error.
+    ///
     /// Ranges: every duration positive (a zero interval would fetch at every
     /// scheduler pass, a zero timeout would kill every round, a zero
     /// retention would delete a mirror the moment its remote left the set);
     /// `max-concurrent` and `max-per-host` at least 1; `exclude` entries not
     /// empty; `reprobuild-clones-root` absolute, so its meaning does not
     /// depend on the directory the daemon was started from.
-    pub fn validate(&self) -> Result<RepositoryFetcherSettings, RepositoryFetcherKeyError> {
+    fn validate(&self) -> Result<RepositoryFetcherSettings, RepositoryFetcherKeyError> {
         let exclude = match &self.exclude {
             Some(patterns) => {
                 if let Some(empty) = patterns.iter().position(|pattern| pattern.trim().is_empty()) {
@@ -285,7 +291,7 @@ impl RepositoryFetcherConfig {
     }
 
     /// The dotted keys this section sets, in declaration order.
-    pub fn set_keys(&self) -> Vec<&'static str> {
+    fn set_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
         let mut note = |set: bool, key: &'static str| {
             if set {
@@ -366,98 +372,32 @@ impl RepositoryFetcherConfig {
 
 /// One configuration layer's `[repository-fetcher]` section and the scope it
 /// came from, lowest precedence first in a slice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepositoryFetcherLayer {
-    /// The layer's scope, with the trust tier it was loaded at.
-    pub scope: ScopeRef,
-    /// What the layer set.
-    pub section: RepositoryFetcherConfig,
-}
-
-impl RepositoryFetcherLayer {
-    /// The section of a whole layer document (one `config_core::ResolvedLayer`'s
-    /// `json`), or `None` when the layer has no `[repository-fetcher]` table.
-    ///
-    /// A malformed section is an error, not an absence: a layer that tried to
-    /// set a key and failed must not silently fall back to a lower layer (the
-    /// schema gate refuses such a layer at load time anyway).
-    pub fn from_layer_document(
-        scope: ScopeRef,
-        document: &serde_json::Value,
-    ) -> Result<Option<Self>, serde_json::Error> {
-        let Some(section) = document.get(SECTION) else {
-            return Ok(None);
-        };
-        if section.is_null() {
-            return Ok(None);
-        }
-        let section = RepositoryFetcherConfig::deserialize(section)?;
-        Ok(Some(Self { scope, section }))
-    }
-}
+pub type RepositoryFetcherLayer = HostSectionLayer<RepositoryFetcherConfig>;
 
 /// A value a layer set that the daemon did not take, because the layer is
 /// not one of [`DAEMON_SCOPE_TAGS`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IgnoredRepositoryFetcherKey {
-    /// The dotted key.
-    pub key: &'static str,
-    /// The scope that set it (`repo`, `workspace-file`, …).
-    pub scope: String,
-}
+pub type IgnoredRepositoryFetcherKey = IgnoredHostKey;
 
 /// The section as the daemon reads it ([`resolve_repository_fetcher`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedRepositoryFetcher {
-    /// The validated settings; `None` fields leave the daemon's defaults.
-    pub settings: RepositoryFetcherSettings,
-    /// Every value a layer the daemon does not read set, to report.
-    pub ignored: Vec<IgnoredRepositoryFetcherKey>,
-}
+pub type ResolvedRepositoryFetcher = ResolvedHostSection<RepositoryFetcherSettings>;
 
 /// Resolve the daemon's `[repository-fetcher]` from its configuration's
 /// layers (lowest precedence first, as `config_core::Resolved::layers` lists
-/// them).
-///
-/// Only the layers [`DAEMON_SCOPE_TAGS`] names are read, key by key in
-/// precedence order; every other layer's value is listed in
-/// [`ResolvedRepositoryFetcher::ignored`]. Pins (`enforced`) need nothing
-/// here: each layer document is the one `config-core` left after masking the
-/// keys a lower layer pinned (`config_core::ResolvedLayer::json`), so a
-/// pinned key reaches this function only from its pinning layer and the
-/// layers below it, and ordinary precedence over those gives the pinned
-/// value. (Taking the lowest layer's value instead would replace the value a
-/// managed or user file pins with whatever the system file holds.) The
-/// merged section is then validated; a refused value is the error, so a
-/// reader never runs on a value the user did not write (an `exclude`
-/// silently dropped would fetch what the user excluded).
+/// them): the shared machine-wide rule ([`resolve_host_section`]). Only the
+/// layers [`DAEMON_SCOPE_TAGS`] names are read; every other layer's value is
+/// listed as ignored; a refused value is the error, so a reader never runs
+/// on a value the user did not write (an `exclude` silently dropped would
+/// fetch what the user excluded).
 pub fn resolve_repository_fetcher(
     layers: &[RepositoryFetcherLayer],
 ) -> Result<ResolvedRepositoryFetcher, RepositoryFetcherKeyError> {
-    let mut merged = RepositoryFetcherConfig::default();
-    let mut ignored = Vec::new();
-    for layer in layers {
-        if !DAEMON_SCOPE_TAGS.contains(&layer.scope.tag.as_str()) {
-            ignored.extend(layer.section.set_keys().into_iter().map(|key| {
-                IgnoredRepositoryFetcherKey {
-                    key,
-                    scope: layer.scope.tag.clone(),
-                }
-            }));
-            continue;
-        }
-        merged.overlay(&layer.section);
-    }
-    Ok(ResolvedRepositoryFetcher {
-        settings: merged.validate()?,
-        ignored,
-    })
+    resolve_host_section(layers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy_floor::ConfigScopeTier;
+    use crate::policy_floor::{ConfigScopeTier, ScopeRef};
 
     fn layer(tag: &str, tier: ConfigScopeTier, toml_text: &str) -> RepositoryFetcherLayer {
         RepositoryFetcherLayer {

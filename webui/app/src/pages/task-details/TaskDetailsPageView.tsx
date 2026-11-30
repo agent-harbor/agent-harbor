@@ -10,7 +10,7 @@
 
 import { ModelSwitchDialog } from '../../components/task-details/ModelSwitchDialog';
 import { formatAttachmentSize } from './composer-attachments';
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import {
@@ -33,13 +33,19 @@ import {
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
-import { ActivityFeed } from '../../components/task-details/ActivityFeed';
+import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
+import { Relocatable } from './Relocatable';
 import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
-import { StartingPointCard } from '../../components/task-details/cards/StartingPointCard';
+import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
+import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-details/cards/ContractionPanel';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
-import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+import {
+  API_EQUIVALENT_LABEL,
+  API_EQUIVALENT_TOOLTIP,
+  withoutByModel,
+} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
 import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
@@ -48,7 +54,7 @@ import {
   TaskPriorityLight,
   createSessionPriority,
 } from '../../components/task-details/TaskPriorityLight';
-import { TaskProgressViewer } from '../../components/task-details/TaskProgressViewer';
+import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
 import {
   PageTopBar,
   TopBarSearch,
@@ -63,19 +69,21 @@ import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-de
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { InstructionsCard } from '../../components/task-details/InstructionsCard';
-import { FeedbackResponse } from '../../components/task-details/FeedbackResponse';
-import { QuestionStrip } from '../../components/task-details/QuestionStrip';
-import { ContextFilesPanel } from '../../components/task-details/ContextFilesPanel';
+import { InstructionsCard } from '@agent-harbor/webui-shared/components/task-details/InstructionsCard';
+import { OpenQuestions } from '../../components/task-details/OpenQuestions';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
 import {
   ActiveAgentsPill,
   SessionBreadcrumbs,
-} from '../../components/task-details/SessionBreadcrumbs';
-import { ProgressDot, progressDotTone } from '../../components/task-details/ProgressDot';
-import { ShareControl } from '../../components/task-details/ShareControl';
+} from '@agent-harbor/webui-shared/components/task-details/SessionBreadcrumbs';
+import {
+  ProgressDot,
+  progressDotTone,
+} from '@agent-harbor/webui-shared/components/task-details/ProgressDot';
+import { ShareControl } from '@agent-harbor/webui-shared/components/task-details/ShareControl';
 import { PageWorkspaceSwitcher } from '../../components/layout/PageWorkspaceSwitcher';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
-import { ActivityStrip } from '../../components/task-details/ActivityStrip';
+import { ActivityStrip } from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import { TerminalSeekPreview } from '../../components/task-details/TerminalSeekPreview';
 import { LATEST_MOMENT_MS } from '@agent-harbor/webui-shared/lib/terminal-keyframes';
 import { isVerbosityKey, nextVerbosity } from '../../components/task-details/VerbosityControl';
@@ -85,22 +93,22 @@ import {
 } from '@agent-harbor/webui-shared/lib/ui-settings';
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
-import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
-import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
-import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
-import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
+import { SnapshotBrowser } from '@agent-harbor/webui-shared/components/task-details/SnapshotBrowser';
+import { TaskHealthChips } from '@agent-harbor/webui-shared/components/task-details/TaskHealthChips';
+import { ContextReconstructionHint } from '@agent-harbor/webui-shared/components/task-details/ContextReconstructionHint';
+import { SessionUpgradeBadges } from '@agent-harbor/webui-shared/components/common/SessionUpgradeBadges';
 import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
-} from '../../components/task-details/TaskDetailsShell';
+} from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
 import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
-import { SudoApprovalCard } from '../../components/task-details/cards/SudoApprovalCard';
-import { DomainApprovalCard } from '../../components/task-details/cards/DomainApprovalCard';
-import { SuggestionCard } from '../../components/task-details/cards/SuggestionCard';
-import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
-import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
-import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
+import { SudoApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard';
+import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
+import { SuggestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/SuggestionCard';
+import { ApprovalRequestCard } from '@agent-harbor/webui-shared/components/task-details/cards/ApprovalRequestCard';
+import { LoginRequiredCard } from '@agent-harbor/webui-shared/components/task-details/cards/LoginRequiredCard';
+import { promptDisplayTitle } from '@agent-harbor/webui-shared/viewmodel/session-card-vm';
 import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
@@ -140,7 +148,7 @@ function ExportButton(props: {
       disabled={props.disabled}
       type="button"
       title={props.title}
-      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-150 hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
+      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
       data-testid={props.testId}
     >
       <Show
@@ -251,10 +259,7 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
-              <span
-                class="rounded border border-brand/30 bg-brand/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-brand"
-                data-testid="chat-session-provider-badge"
-              >
+              <span class="chip chip-brand" data-testid="chat-session-provider-badge">
                 {props.detail.provider}
               </span>
               <Show when={accountBadge()}>
@@ -364,6 +369,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     contextFilesTotalCount,
     contextReconstructionHint,
     startingPointEvent,
+    contractionPanel,
     domainApprovals,
     exportError,
     exportingFormat,
@@ -399,6 +405,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     active,
     handleSubmitPrompt,
     handleTimelineBranch,
+    cancelPendingBranch,
+    pendingForkCardId,
     healthChips,
     historyStepUp,
     initialActivityEvents,
@@ -406,6 +414,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     approvalRequests,
     loginRequests,
     managerFollowup,
+    composerAutocomplete,
+    managerAutocomplete,
     milestoneProgress,
     modifiedFilesEmptyState,
     navigate,
@@ -435,6 +445,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     setShowSnapshotBrowser,
     setStreamTerminalSessionId,
     setTaskListVisible,
+    hideSidebar,
+    sidebarsFit,
     setTerminalGrid,
     setTerminalWatchOnly,
     sharingPolicy,
@@ -595,7 +607,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             onSubmit={text => {
               void managerFollowup.submitManagerInstruction(text);
             }}
-            placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+            placeholder="Message the Manager: @ a file, / a command or workflow"
+            {...(managerAutocomplete ? { autocomplete: managerAutocomplete } : {})}
             registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
             submissionState={
               managerFollowup.submissionState() === 'submitting'
@@ -650,6 +663,40 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     ),
   );
 
+  // The centre's bottom dock (request cards, composer): an open question's
+  // form stops above it (QuestionStrip `bottomEdge`).
+  const [centerDock, setCenterDock] = createSignal<HTMLDivElement>();
+
+  // The inline fork composer (TDP-AREQ7, CARD-36, FST-B-57; the operator,
+  // 2026-11-25: "clicking fork here was supposed to move the insturction card
+  // to the position where the fork starts"). While a fork is pending at a
+  // feed row and the feed is shown, the one Instructions Card stands in the
+  // feed's slot at the fork point (moved, not remounted: the draft, the
+  // attachments and the caret come along); otherwise it is docked at the
+  // bottom. The bottom slot is left empty: the card is always on screen
+  // (inline, or stuck to an edge of the feed), so a "composing above" bar
+  // there would only repeat it.
+  const [forkSlot, setForkSlot] = createSignal<ForkSlot | null>(null);
+  const inlineFork = () =>
+    centerView() === 'activity' && pendingBranchPoint() !== null ? forkSlot() : null;
+  // Its moves, said politely (the card's place is otherwise only seen).
+  const [forkAnnouncement, setForkAnnouncement] = createSignal('');
+  createEffect(
+    on(
+      inlineFork,
+      (slot, previous) => {
+        if (slot) setForkAnnouncement(`Composing a fork from ${slot.at}`);
+        else if (previous)
+          setForkAnnouncement(
+            pendingBranchPoint() === null
+              ? 'Fork cancelled: the composer is back at the bottom'
+              : 'The fork composer is at the bottom',
+          );
+      },
+      { defer: true },
+    ),
+  );
+
   // The activity feed's verbosity (AFP-AREQ4): the user's setting
   // (`ui.activity.verbosity`); the knob's change holds for this session's view
   // until another session is shown, unless it is saved.
@@ -691,24 +738,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           aria-label="Center panel view"
           data-testid="center-view-tabs"
         >
-          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25): the box beside
-              "GUI" opens the style menu; "GUI" itself switches views. */}
+          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25), `[[E] GUI]`:
+              the style box in front of "GUI" opens the style menu; "GUI"
+              itself switches views. */}
           <span
             class={`${CENTER_TAB_CLASS} gap-0 p-0`}
             data-selected={centerView() === 'activity'}
             role="presentation"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerView() === 'activity'}
-              data-testid="center-view-tab-activity"
-              title="GUI: the conversation and the agent's activity, rendered"
-              onClick={() => switchCenterView('activity')}
-              class="self-stretch py-0.5 pl-2.5 pr-1"
-            >
-              GUI
-            </button>
             <GuiStyleMenuButton
               level={verbosity()}
               saved={savedVerbosity()}
@@ -720,6 +757,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               guiShown={centerView() === 'activity'}
               onShowGui={() => switchCenterView('activity')}
             />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={centerView() === 'activity'}
+              data-testid="center-view-tab-activity"
+              title="GUI: the conversation and the agent's activity, rendered"
+              onClick={() => switchCenterView('activity')}
+              class="self-stretch py-0.5 pl-1 pr-2.5"
+            >
+              GUI
+            </button>
           </span>
           <button
             type="button"
@@ -884,8 +932,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     <Show when={modelSwitch.spend()}>
       {rows => (
         <section aria-label="Spend per model" data-testid="spend-by-model">
-          <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
-            By model, with the sub-agents
+          {/* The per-model dollars are API-rate equivalents (WUI-AREQ1): labelled as the
+              cost popup labels its API-equivalent sections. */}
+          <h3
+            class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted"
+            title={API_EQUIVALENT_TOOLTIP}
+          >
+            By model, with the sub-agents ({API_EQUIVALENT_LABEL})
           </h3>
           <For each={rows()}>
             {row => (
@@ -1190,19 +1243,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         onClick={() => setShowTaskProgress(!showTaskProgress())}
                         aria-expanded={showTaskProgress()}
                         class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
-                        title={`${progress().completed} of ${progress().total} milestones${
+                        title={`${progress().text}${
                           progress().current ? ` · now ${progress().current}` : ''
                         } — milestones and sessions`}
-                        aria-label={`${progress().completed} of ${progress().total} milestones. Open the milestones and sessions`}
+                        aria-label={`${progress().text}. Open the milestones and sessions`}
                         data-testid="breadcrumb-progress"
                       >
                         <ProgressDot
                           tone={progressDotTone(focusedSessionStatus())}
-                          fraction={
-                            progress().total > 0 ? progress().completed / progress().total : 0
-                          }
+                          fraction={progress().fraction}
                           size={10}
-                          title={`${progress().completed} of ${progress().total} milestones`}
+                          title={progress().text}
                           testId="breadcrumb-progress-dot"
                         />
                       </button>
@@ -1377,6 +1428,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           resizable
           expanded={expandedSidebar()}
           onExpandedChange={setExpandedSidebar}
+          onSidebarHide={hideSidebar}
+          onSidebarsFit={sidebarsFit}
+          sidebarLabels={{ right: 'Changes' }}
           taskList={<WorkspaceSidebar vm={sidebar} />}
           center={
             <Show
@@ -1398,58 +1452,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 {/* The focused session's open questions (feedback requests), one
                     row each at the very top of the centre column, three at most
                     with paging (TDP-AREQ22); a row opens its form over the feed. */}
-                <Show when={focusedFeedbackRequests().length > 0}>
-                  <QuestionStrip
-                    questions={focusedFeedbackRequests()}
-                    openId={openFeedbackId()}
-                    onOpen={setOpenFeedbackId}
-                    asker={feedbackRequestAsker}
-                    error={feedbackError()}
-                    retrying={feedbackRetrying()}
-                    onRetry={async id => {
-                      if (await retryFeedbackRespond(id)) {
-                        setOpenFeedbackId(null);
-                      }
-                    }}
-                    form={item => (
-                      <>
-                        <Show when={feedbackError()?.id === item().id}>
-                          <p
-                            class="m-0 border-b border-l-[3px] border-b-bdr-subtle border-l-status-error px-4 py-2 text-xs text-status-error-text"
-                            role="alert"
-                            data-testid="feedback-request-error"
-                          >
-                            The answer was not sent: {feedbackError()?.message}
-                          </p>
-                        </Show>
-                        <Show when={item().id} keyed>
-                          <FeedbackResponse
-                            feedbackId={item().id}
-                            taskId={item().taskId}
-                            feedbackType={item().type}
-                            question={item().question}
-                            asker={feedbackRequestAsker(item())}
-                            {...(item().options != null ? { options: item().options! } : {})}
-                            {...(item().attachments != null
-                              ? { attachments: item().attachments! }
-                              : {})}
-                            {...(item().context != null ? { context: item().context } : {})}
-                            {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
-                            {...(item().links?.content != null
-                              ? { contentUrl: item().links!.content! }
-                              : {})}
-                            onRespond={async (feedbackId, response) => {
-                              if (await handleFeedbackRespond(feedbackId, response)) {
-                                setOpenFeedbackId(null);
-                              }
-                            }}
-                            onCancel={() => setOpenFeedbackId(null)}
-                          />
-                        </Show>
-                      </>
-                    )}
-                  />
-                </Show>
+                <OpenQuestions
+                  questions={focusedFeedbackRequests()}
+                  openId={openFeedbackId()}
+                  bottomEdge={centerDock}
+                  onOpen={setOpenFeedbackId}
+                  asker={feedbackRequestAsker}
+                  error={feedbackError()}
+                  retrying={feedbackRetrying()}
+                  onRetry={retryFeedbackRespond}
+                  onRespond={handleFeedbackRespond}
+                />
                 <Show
                   when={
                     clientMounted() &&
@@ -1476,9 +1489,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialEvents={initialActivityEvents}
                           initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
                           leading={
-                            <Present when={startingPointEvent()}>
-                              {event => <StartingPointCard event={event()} />}
-                            </Present>
+                            <>
+                              <Present when={startingPointEvent()}>
+                                {event => <StartingPointCard event={event()} />}
+                              </Present>
+                              <Present when={contractionPanel()}>
+                                {panel => <ContractionPanel panel={panel()} />}
+                              </Present>
+                            </>
                           }
                           class="min-h-0 flex-1"
                           onAnswerQuestion={answerOwnedQuestion(
@@ -1501,6 +1519,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                             setStreamTerminalSessionId(focusedSessionId() ?? null)
                           }
                           onBranch={handleTimelineBranch}
+                          forkCardId={pendingForkCardId()}
+                          onForkSlot={setForkSlot}
                           onOpenFileLink={handleOpenFileLink}
                           onOpenInRawLlm={openInRawLlm}
                           verbosity={verbosity()}
@@ -1604,95 +1624,123 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </div>
                   </Show>
                 </Show>
-                <Show when={loginRequests.hasPending()}>
+                {/* The bottom dock (the request cards and the composer): an open
+                    question's form drops down over the feed and stops above it. */}
+                <div class="flex-none" ref={setCenterDock}>
+                  <Show when={loginRequests.hasPending()}>
+                    <div
+                      class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                      data-testid="login-required-host"
+                    >
+                      <LoginRequiredCard
+                        vm={loginRequests.vm}
+                        revision={loginRequests.requests}
+                        onCancelled={() => loginRequests.sync()}
+                        onResolved={() => loginRequests.sync()}
+                      />
+                    </div>
+                  </Show>
+                  <Show when={approvalRequests.hasPending()}>
+                    <div
+                      class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                      data-testid="approval-request-host"
+                    >
+                      <ApprovalRequestCard
+                        vm={approvalRequests.vm}
+                        revision={approvalRequests.requests}
+                        onResolved={() => approvalRequests.sync()}
+                      />
+                    </div>
+                  </Show>
+                  <Show when={sudoApprovals.hasPending()}>
+                    <div
+                      class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                      data-testid="sudo-approval-host"
+                    >
+                      <SudoApprovalCard
+                        vm={sudoApprovals.vm}
+                        onResolved={() => sudoApprovals.sync()}
+                      />
+                    </div>
+                  </Show>
+                  <Show when={domainApprovals.hasPending()}>
+                    <div
+                      class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                      data-testid="domain-approval-host"
+                    >
+                      <DomainApprovalCard
+                        vm={domainApprovals.vm}
+                        onResolved={() => domainApprovals.sync()}
+                      />
+                    </div>
+                  </Show>
+                  <Show when={suggestions.hasPending()}>
+                    <div
+                      class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
+                      data-testid="suggestion-host"
+                    >
+                      <SuggestionCard
+                        vm={suggestions.vm}
+                        revision={suggestions.suggestions}
+                        onResolved={() => suggestions.sync()}
+                      />
+                    </div>
+                  </Show>
+                  {/*
+                    TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
+                    view the agent's native TUI has its own input box, so the card
+                    collapses to its bottom row (the view switch, the spend and the
+                    context), as it does in LLM (TDP-AREQ24); the text area stays
+                    mounted but hidden, so a half-typed instruction survives a switch.
+                  */}
+                  {/* No rule over the composer: its frame is the boundary. Collapsed
+                      to its bottom row (no frame), the rule separates it. */}
                   <div
-                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
-                    data-testid="login-required-host"
+                    class="center-column"
+                    classList={{ 'border-t border-bdr-subtle': centerView() !== 'activity' }}
+                    data-testid="instructions-card-host"
+                    data-collapsed={centerView() !== 'activity' ? '' : undefined}
+                    data-fork-inline={inlineFork() ? '' : undefined}
                   >
-                    <LoginRequiredCard
-                      vm={loginRequests.vm}
-                      revision={loginRequests.requests}
-                      onCancelled={() => loginRequests.sync()}
-                      onResolved={() => loginRequests.sync()}
-                    />
+                    <Relocatable
+                      to={inlineFork()?.element}
+                      focusTarget={root =>
+                        root.querySelector<HTMLElement>('[data-testid="instructions-input"]')
+                      }
+                    >
+                      <InstructionsCard
+                        flush
+                        onSubmit={text => void handleSubmitPrompt(text)}
+                        {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
+                        onStop={() => void handleStopFocusedSession()}
+                        isProcessing={false}
+                        isForkMode={pendingBranchPoint() !== null}
+                        onCancelFork={cancelPendingBranch}
+                        forkEdge={inlineFork()?.edge()}
+                        forkFrom={inlineFork()?.at}
+                        onRevealFork={() => inlineFork()?.reveal()}
+                        {...(pendingBranchPoint() !== null
+                          ? { placeholder: 'Continue from selected timeline moment...' }
+                          : {})}
+                        submissionState={promptSubmissionState()}
+                        showModelSelector={false}
+                        collapsed={centerView() !== 'activity'}
+                        leading={viewSwitch()}
+                        center={usageGroup()}
+                        composerControls={composerControls()}
+                        collapsedControls={watchOnlyToggle()}
+                        attachments={attachmentChips()}
+                      />
+                    </Relocatable>
                   </div>
-                </Show>
-                <Show when={approvalRequests.hasPending()}>
                   <div
-                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
-                    data-testid="approval-request-host"
+                    class="sr-only"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="fork-composer-announcer"
                   >
-                    <ApprovalRequestCard
-                      vm={approvalRequests.vm}
-                      revision={approvalRequests.requests}
-                      onResolved={() => approvalRequests.sync()}
-                    />
+                    {forkAnnouncement()}
                   </div>
-                </Show>
-                <Show when={sudoApprovals.hasPending()}>
-                  <div
-                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
-                    data-testid="sudo-approval-host"
-                  >
-                    <SudoApprovalCard
-                      vm={sudoApprovals.vm}
-                      onResolved={() => sudoApprovals.sync()}
-                    />
-                  </div>
-                </Show>
-                <Show when={domainApprovals.hasPending()}>
-                  <div
-                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
-                    data-testid="domain-approval-host"
-                  >
-                    <DomainApprovalCard
-                      vm={domainApprovals.vm}
-                      onResolved={() => domainApprovals.sync()}
-                    />
-                  </div>
-                </Show>
-                <Show when={suggestions.hasPending()}>
-                  <div
-                    class="center-column border-t border-bdr-subtle py-2 [--center-column-pad:0.75rem]"
-                    data-testid="suggestion-host"
-                  >
-                    <SuggestionCard
-                      vm={suggestions.vm}
-                      revision={suggestions.suggestions}
-                      onResolved={() => suggestions.sync()}
-                    />
-                  </div>
-                </Show>
-                {/*
-                  TDP-AREQ4 with the operator's bottom row (2026-11-19): in the Terminal
-                  view the agent's native TUI has its own input box, so the card
-                  collapses to its bottom row (the view switch, the spend and the
-                  context), as it does in LLM (TDP-AREQ24); the text area stays
-                  mounted but hidden, so a half-typed instruction survives a switch.
-                */}
-                <div
-                  class="center-column border-t border-bdr-subtle"
-                  data-testid="instructions-card-host"
-                  data-collapsed={centerView() !== 'activity' ? '' : undefined}
-                >
-                  <InstructionsCard
-                    flush
-                    onSubmit={text => void handleSubmitPrompt(text)}
-                    onStop={() => void handleStopFocusedSession()}
-                    isProcessing={false}
-                    isForkMode={pendingBranchPoint() !== null}
-                    {...(pendingBranchPoint() !== null
-                      ? { placeholder: 'Continue from selected timeline moment...' }
-                      : {})}
-                    submissionState={promptSubmissionState()}
-                    showModelSelector={false}
-                    collapsed={centerView() !== 'activity'}
-                    leading={viewSwitch()}
-                    center={usageGroup()}
-                    composerControls={composerControls()}
-                    collapsedControls={watchOnlyToggle()}
-                    attachments={attachmentChips()}
-                  />
                 </div>
               </>
             </Show>
@@ -1751,42 +1799,48 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={sessionOptions().length > 1}>
                   <StatusBarDivider />
-                  <select
-                    class="h-5 max-w-56 truncate rounded border border-bdr bg-surface-page px-1 text-[11px] text-secondary focus:border-brand/50 focus:outline-none"
-                    value={focusedSessionId() ?? ''}
-                    title={focusedSessionId() ?? ''}
-                    onInput={event => handleSessionSelection(event.currentTarget.value)}
-                    onChange={event => handleSessionSelection(event.currentTarget.value)}
-                    data-testid="task-details-session-selector"
-                  >
-                    <For each={sessionOptions()}>
-                      {session => (
-                        <option value={session.id}>
-                          {buildTaskDetailsSessionOptionLabel({
-                            role: session.role,
-                            id: session.id,
-                          })}
-                        </option>
-                      )}
-                    </For>
-                  </select>
+                  {/* The shared select (app.css) at the bar's 24 px, with a visible label. */}
+                  <label class="flex items-center gap-1.5 text-xs text-muted">
+                    Session
+                    <select
+                      class="h-6 max-w-56 truncate text-xs"
+                      value={focusedSessionId() ?? ''}
+                      title={focusedSessionId() ?? ''}
+                      onInput={event => handleSessionSelection(event.currentTarget.value)}
+                      onChange={event => handleSessionSelection(event.currentTarget.value)}
+                      data-testid="task-details-session-selector"
+                    >
+                      <For each={sessionOptions()}>
+                        {session => (
+                          <option value={session.id}>
+                            {buildTaskDetailsSessionOptionLabel({
+                              role: session.role,
+                              id: session.id,
+                            })}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </label>
                 </Show>
                 <Show when={branchOptions().length > 0}>
-                  <select
-                    class="h-5 max-w-48 truncate rounded border border-bdr bg-surface-page px-1 text-[11px] text-secondary focus:border-brand/50 focus:outline-none"
-                    value={selectedBranchId() ?? ''}
-                    onInput={event => handleBranchSelection(event.currentTarget.value)}
-                    onChange={event => handleBranchSelection(event.currentTarget.value)}
-                    // "Fork": a session-level branch ("branch" is the workspace's).
-                    aria-label="Fork"
-                    title="Fork: the session's diff, or one of its forks'"
-                    data-testid="task-details-branch-selector"
-                  >
-                    <option value="">Session diff</option>
-                    <For each={branchOptions()}>
-                      {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
-                    </For>
-                  </select>
+                  <label class="flex items-center gap-1.5 text-xs text-muted">
+                    Fork
+                    <select
+                      class="h-6 max-w-48 truncate text-xs"
+                      value={selectedBranchId() ?? ''}
+                      onInput={event => handleBranchSelection(event.currentTarget.value)}
+                      onChange={event => handleBranchSelection(event.currentTarget.value)}
+                      // "Fork": a session-level branch ("branch" is the workspace's).
+                      title="Fork: the session's diff, or one of its forks'"
+                      data-testid="task-details-branch-selector"
+                    >
+                      <option value="">Session diff</option>
+                      <For each={branchOptions()}>
+                        {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
+                      </For>
+                    </select>
+                  </label>
                 </Show>
               </>
             }

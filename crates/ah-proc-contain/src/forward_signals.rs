@@ -57,10 +57,13 @@
 //! ignored, for it and — through `fork` and `execve` — for the command.
 //!
 //! On **macOS** the kernel reports no origin for these signals (`si_code` is
-//! 0 for a `kill(2)`, a Ctrl-C and a hangup alike), so the rule there is
-//! [`crate::walk::darwin_command_received_forwarded_signal`]: a stop from the
-//! command supervisor the launcher runs under ([`crate::walk::tree_signal_sender`],
-//! read at [`Forwarding::install`]) reached the command too, a `SIGINT` is
+//! 0 for a `kill(2)`, a Ctrl-C and a hangup alike, and `si_pid` is 0 for one
+//! that was pending), so the rule there is
+//! [`crate::walk::darwin_command_received_forwarded_signal`]: a stop the
+//! command supervisor the launcher runs under wrote down for it before sending
+//! it to the whole tree ([`crate::tree_stops`]; the record is named in
+//! [`crate::tree_stops::TREE_STOP_RECORD_ENV`] and opened at
+//! [`Forwarding::install`]) reached the command too, a `SIGINT` is
 //! the terminal's Ctrl-C (not re-sent to a command in this group), and a
 //! `SIGTERM` or `SIGHUP` is re-sent. Darwin sends a hangup to the session
 //! leader alone and pairs no `SIGCONT` with it, so none is re-sent. macOS has
@@ -104,12 +107,12 @@ static LAUNCHER: AtomicI32 = AtomicI32::new(0);
 /// leader, and the handler then needs no syscall beyond POSIX's
 /// async-signal-safe set to know it.
 static SESSION_LEADER: AtomicBool = AtomicBool::new(false);
-/// The command supervisor whose every signal is a tree-wide stop
-/// ([`crate::walk::tree_signal_sender`]), read at [`Forwarding::install`]
-/// (a handler cannot read the environment); 0 for none. macOS only: Linux
-/// reads the queued signal's mark.
+/// The tree-wide stops the command supervisor wrote down
+/// ([`crate::tree_stops`]), opened at [`Forwarding::install`] (a handler
+/// cannot read the environment). macOS only: Linux reads the queued signal's
+/// mark.
 #[cfg(target_os = "macos")]
-static TREE_SENDER: AtomicI32 = AtomicI32::new(0);
+static TREE_STOPS: crate::tree_stops::TreeStops = crate::tree_stops::TreeStops::new();
 
 extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // Async-signal-safe only: atomics, getpid, kill, signal, raise.
@@ -183,22 +186,22 @@ fn command_received(
     )
 }
 
-/// [`command_received`] on macOS, where only the sender (`si_pid`) and the
-/// process groups tell anything (see the module documentation).
+/// [`command_received`] on macOS, where only the supervisor's record of its
+/// tree-wide stops and the process groups tell anything (see the module
+/// documentation); `info` says nothing that can be relied on.
 /// `session_leader` does not matter there: Darwin sends a hangup to the
 /// session leader alone, so it is re-sent either way. Async-signal-safe.
 #[cfg(target_os = "macos")]
 fn command_received(
     signal: libc::c_int,
-    info: &libc::siginfo_t,
+    _info: &libc::siginfo_t,
     command_group: i32,
     own_group: i32,
     _session_leader: bool,
 ) -> bool {
     crate::walk::darwin_command_received_forwarded_signal(
         signal,
-        info.si_pid,
-        TREE_SENDER.load(Ordering::SeqCst),
+        TREE_STOPS.take(signal),
         command_group,
         own_group,
     )
@@ -251,20 +254,22 @@ impl Forwarding {
     /// signal between the fork and [`Self::target`] is lost: it is held and
     /// delivered once the command's PID is known.
     ///
-    /// The command supervisor this process runs under is read from the
-    /// environment ([`crate::walk::tree_signal_sender`]); a launcher that
-    /// already took it out of its environment names it with
-    /// [`Self::install_under`].
+    /// The record of the tree-wide stops of the command supervisor this
+    /// process runs under is named in the environment
+    /// ([`crate::tree_stops::tree_stop_record`]); a launcher that already took
+    /// it out of its environment names it with [`Self::install_under`].
     pub fn install() -> std::io::Result<Self> {
-        Self::install_under(crate::walk::tree_signal_sender())
+        Self::install_under(crate::tree_stops::tree_stop_record().as_deref())
     }
 
-    /// [`Self::install`], under the command supervisor `tree_sender`, whose
-    /// every signal is a tree-wide stop (`None` for none). Linux reads that
+    /// [`Self::install`], under the command supervisor whose record of its
+    /// tree-wide stops is `tree_stops` (`None` for none). Linux reads that
     /// from the signal itself (a queued signal's mark), so only macOS uses it.
-    pub fn install_under(tree_sender: Option<libc::pid_t>) -> std::io::Result<Self> {
+    /// A record that cannot be opened is not used: every stop is then passed
+    /// on, as with none.
+    pub fn install_under(tree_stops: Option<&std::path::Path>) -> std::io::Result<Self> {
         #[cfg(not(target_os = "macos"))]
-        let _ = tree_sender;
+        let _ = tree_stops;
         TARGET.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         RECEIVED.store(0, Ordering::SeqCst);
@@ -276,7 +281,9 @@ impl Forwarding {
             Ordering::SeqCst,
         );
         #[cfg(target_os = "macos")]
-        TREE_SENDER.store(tree_sender.unwrap_or(0), Ordering::SeqCst);
+        if TREE_STOPS.open(tree_stops).is_err() {
+            let _ = TREE_STOPS.open(None);
+        }
         let mut previous = Vec::with_capacity(FORWARDED.len());
         for signal in FORWARDED {
             // SAFETY: a zeroed sigaction is a valid starting point; the
@@ -335,22 +342,27 @@ impl Forwarding {
 /// when this process dies (see `parent_death`), and is reaped before this
 /// returns.
 ///
-/// The command supervisor this process runs under is read from the
-/// environment; see [`run_as_stand_in_under`].
+/// The record of the command supervisor this process runs under is named in
+/// the environment; see [`run_as_stand_in_under`]. The command is not handed
+/// it ([`crate::tree_stops::TREE_STOP_RECORD_ENV`] is removed from its
+/// environment): a stop recorded for this launcher is not the command's.
 pub fn run_as_stand_in(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::ExitStatus> {
-    run_as_stand_in_under(command, crate::walk::tree_signal_sender())
+    let tree_stops = crate::tree_stops::tree_stop_record();
+    command.env_remove(crate::tree_stops::TREE_STOP_RECORD_ENV);
+    run_as_stand_in_under(command, tree_stops.as_deref())
 }
 
-/// [`run_as_stand_in`] under the command supervisor `tree_sender`
-/// ([`Forwarding::install_under`]): for a launcher that read it before it
-/// took it out of its environment, so that the agent does not inherit it.
+/// [`run_as_stand_in`] under the command supervisor whose record of its
+/// tree-wide stops is `tree_stops` ([`Forwarding::install_under`]): for a
+/// launcher that read it before it took it out of its environment, so that
+/// the agent does not inherit it.
 pub fn run_as_stand_in_under(
     command: &mut std::process::Command,
-    tree_sender: Option<libc::pid_t>,
+    tree_stops: Option<&std::path::Path>,
 ) -> std::io::Result<std::process::ExitStatus> {
-    let forwarding = Forwarding::install_under(tree_sender)?;
+    let forwarding = Forwarding::install_under(tree_stops)?;
     #[cfg(target_os = "linux")]
     die_with_launcher(command);
     #[cfg(target_os = "macos")]
@@ -418,6 +430,9 @@ impl Drop for Forwarding {
         // re-raised: the launch has failed, and the launcher is about to
         // report that and clean up — dying here would skip the clean-up.
         PENDING.store(0, Ordering::SeqCst);
+        // The handlers that read the record are gone.
+        #[cfg(target_os = "macos")]
+        TREE_STOPS.close();
     }
 }
 
@@ -1163,27 +1178,34 @@ mod tests {
         info
     }
 
-    /// On macOS a stop from the command supervisor reached the command too,
-    /// and so does a `SIGINT` to a command in the launcher's group (the
-    /// terminal's Ctrl-C); a `SIGTERM` or `SIGHUP` from anybody else is
-    /// passed on, session leader or not.
+    /// On macOS a stop the command supervisor wrote down for this launcher
+    /// reached the command too, whoever `si_pid` names (Darwin reports 0 for
+    /// one that was pending), and so does a `SIGINT` to a command in the
+    /// launcher's group (the terminal's Ctrl-C); a `SIGTERM` or `SIGHUP` not
+    /// written down is passed on, session leader or not, even one that names
+    /// the supervisor as its sender. Each recorded stop accounts for one
+    /// delivery.
     #[cfg(target_os = "macos")]
     #[test]
     #[serial_test::serial(process_state)]
-    fn on_macos_only_the_supervisors_stop_and_a_ctrl_c_are_not_forwarded() {
+    fn on_macos_only_a_recorded_stop_and_a_ctrl_c_are_not_forwarded() {
         let (group, supervisor, other) = (4242, 777, 778);
-        TREE_SENDER.store(supervisor, Ordering::SeqCst);
+        let record = crate::tree_stops::TreeStopRecord::new().expect("record");
+        TREE_STOPS.open(Some(record.env().1)).expect("open the record");
+        // SAFETY: plain syscall.
+        let me = unsafe { libc::getpid() };
         for signal in FORWARDED {
-            for command_group in [group, group + 1] {
+            for (command_group, sender) in [(group, 0), (group + 1, other)] {
+                record.note(me, signal).expect("note");
                 assert!(
                     command_received(
                         signal,
-                        &darwin_info(signal, supervisor),
+                        &darwin_info(signal, sender),
                         command_group,
                         group,
                         false
                     ),
-                    "the supervisor sent {signal} to the command too"
+                    "the supervisor recorded {signal} for the command too"
                 );
             }
         }
@@ -1209,45 +1231,68 @@ mod tests {
         );
         for signal in [libc::SIGTERM, libc::SIGHUP] {
             for leader in [true, false] {
-                assert!(
-                    !command_received(signal, &darwin_info(signal, other), group, group, leader),
-                    "{signal} from another sender is passed on"
-                );
+                for sender in [other, supervisor, 0] {
+                    assert!(
+                        !command_received(
+                            signal,
+                            &darwin_info(signal, sender),
+                            group,
+                            group,
+                            leader
+                        ),
+                        "{signal} not written down (sender {sender}) is passed on"
+                    );
+                }
             }
         }
-        TREE_SENDER.store(0, Ordering::SeqCst);
+        TREE_STOPS.close();
+        record.note(me, libc::SIGTERM).expect("note");
         assert!(
             !command_received(
                 libc::SIGTERM,
-                &darwin_info(libc::SIGTERM, 0),
+                &darwin_info(libc::SIGTERM, supervisor),
                 group,
                 group,
                 false
             ),
-            "with no supervisor, no sender is one"
+            "with no record, nothing is tree-wide"
         );
     }
 
-    /// A launcher that took the supervisor's name out of its environment
-    /// names it to the forwarding itself; `install` reads it from the
-    /// environment.
+    /// A launcher that took the record's name out of its environment names it
+    /// to the forwarding itself; `install` reads it from the environment; a
+    /// record that cannot be opened is not used; dropping the forwarding stops
+    /// reading it.
     #[cfg(target_os = "macos")]
     #[test]
     #[serial_test::serial(process_state)]
-    fn on_macos_the_supervisor_is_named_or_read_at_install() {
-        let forwarding = Forwarding::install_under(Some(4242)).expect("install");
-        assert_eq!(TREE_SENDER.load(Ordering::SeqCst), 4242);
+    fn on_macos_the_record_is_named_or_read_at_install() {
+        let record = crate::tree_stops::TreeStopRecord::new().expect("record");
+        // SAFETY: plain syscall.
+        let me = unsafe { libc::getpid() };
+        let recorded = || {
+            record.note(me, libc::SIGTERM).expect("note");
+            TREE_STOPS.take(libc::SIGTERM)
+        };
+        let forwarding = Forwarding::install_under(Some(record.env().1)).expect("install");
+        assert!(recorded(), "the named record is read");
         drop(forwarding);
+        assert!(!recorded(), "a dropped forwarding reads nothing");
         let forwarding = Forwarding::install_under(None).expect("install");
-        assert_eq!(TREE_SENDER.load(Ordering::SeqCst), 0);
+        assert!(!recorded(), "no record named");
+        drop(forwarding);
+        let forwarding =
+            Forwarding::install_under(Some(std::path::Path::new("/nonexistent/ah-tree-stops")))
+                .expect("install with a record that cannot be opened");
+        assert!(!recorded(), "a record that cannot be opened is not used");
         drop(forwarding);
         // This test runs alone in its process (nextest), under
         // `serial(process_state)`.
-        std::env::set_var(crate::walk::TREE_SIGNAL_SENDER_ENV, "4343");
+        std::env::set_var(crate::tree_stops::TREE_STOP_RECORD_ENV, record.env().1);
         let forwarding = Forwarding::install().expect("install");
-        assert_eq!(TREE_SENDER.load(Ordering::SeqCst), 4343);
+        assert!(recorded(), "install reads the record from the environment");
         drop(forwarding);
-        std::env::remove_var(crate::walk::TREE_SIGNAL_SENDER_ENV);
+        std::env::remove_var(crate::tree_stops::TREE_STOP_RECORD_ENV);
     }
 
     /// A child shell that appends the name of each `SIGINT`, `SIGTERM` and
@@ -1323,27 +1368,41 @@ mod tests {
             "SIGTERM and SIGHUP are passed on; the SIGINT is the group's Ctrl-C"
         );
 
-        // The supervisor's stop: a child standing in for it, named the tree's
-        // sender, signals this launcher.
-        let mut supervisor = std::process::Command::new("sh")
-            .args(["-c", "read go; kill -TERM $PPID"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn the stand-in supervisor");
-        TREE_SENDER.store(supervisor.id() as i32, Ordering::SeqCst);
-        {
-            use std::io::Write as _;
-            let mut stdin = supervisor.stdin.take().expect("its stdin");
-            stdin.write_all(b"go\n").expect("tell it to send");
-        }
-        assert!(supervisor.wait().expect("the supervisor").success());
-        settle();
+        // The supervisor's stop: written down for this launcher, then sent by
+        // a child standing in for the supervisor (the record, not the sender,
+        // tells it).
+        let record = crate::tree_stops::TreeStopRecord::new().expect("record");
+        TREE_STOPS.open(Some(record.env().1)).expect("open the record");
+        let send_from_a_child = |signal: &str| {
+            let mut sender = std::process::Command::new("sh")
+                .args(["-c", &format!("read go; kill -{signal} $PPID")])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn the stand-in supervisor");
+            {
+                use std::io::Write as _;
+                let mut stdin = sender.stdin.take().expect("its stdin");
+                stdin.write_all(b"go\n").expect("tell it to send");
+            }
+            assert!(sender.wait().expect("the sender").success());
+            settle();
+        };
+        // SAFETY: plain syscall.
+        record.note(unsafe { libc::getpid() }, libc::SIGTERM).expect("note");
+        send_from_a_child("TERM");
         assert_eq!(
             recorded(&same),
             vec!["TERM", "HUP"],
             "the supervisor's stop is not passed on a second time"
         );
-        TREE_SENDER.store(0, Ordering::SeqCst);
+        // A stop addressed to the launcher alone, after the tree's.
+        send_from_a_child("TERM");
+        assert_eq!(
+            recorded(&same),
+            vec!["TERM", "HUP", "TERM"],
+            "a stop addressed to the launcher alone is passed on"
+        );
+        TREE_STOPS.close();
 
         forwarding.target(elsewhere.0.id() as libc::pid_t);
         to_self(libc::SIGINT);
@@ -1466,5 +1525,231 @@ mod tests {
             no_child_left(),
             "the watchdog of a command that never ran is reaped"
         );
+    }
+
+    /// The test binary re-run as a stand-in launcher under the real command
+    /// supervisor: the directory its command (the "agent") reports to (see
+    /// `on_macos_a_supervisors_tree_stop_reaches_the_command_once`).
+    #[cfg(target_os = "macos")]
+    const TREE_STOP_ROLE_ENV: &str = "AH_FORWARD_SIGNALS_TEST_TREE_STOP_DIR";
+
+    /// What is stopped (`SIGSTOP`, as job control would) when the recorder
+    /// asks the supervisor to stop its tree.
+    #[cfg(target_os = "macos")]
+    #[derive(Clone, Copy, Debug)]
+    enum Stopped {
+        /// Nothing: the launcher and its command run.
+        Nothing,
+        /// The launcher alone; its command runs.
+        Launcher,
+        /// The launcher and its command.
+        LauncherAndCommand,
+    }
+
+    /// `specs/CLI/server.md` § "Signals and exit status": each stop signal
+    /// reaches the agent exactly once. Under the real command supervisor
+    /// (`crate::command_supervisor::supervise_command`, in a forked,
+    /// single-threaded child of this test, which stands in for the recorder
+    /// and asks for the stop through a real `StopChannel`), a stand-in
+    /// launcher (`run_as_stand_in`, this test binary re-run) waits for a
+    /// command that logs every `SIGTERM` it receives. The supervisor's
+    /// retirement sends `SIGTERM` (then `SIGCONT`) to every member, the
+    /// launcher and the command alike, so the launcher must not pass its
+    /// copy on. Darwin reports a signal's sender only when it is delivered at
+    /// once, so the case that matters — the launcher's `SIGTERM` pending — is
+    /// made deterministic by stopping the launcher (and its command) before
+    /// the request; a stop addressed to the launcher alone, sent after the
+    /// tree's, must still be passed on.
+    ///
+    /// Nothing is mocked: real processes, real signals, the production
+    /// supervisor and forwarding. `sh` and `sleep` stand in for the agent,
+    /// because only the signals it receives matter here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn on_macos_a_supervisors_tree_stop_reaches_the_command_once() {
+        if let Some(dir) = std::env::var_os(TREE_STOP_ROLE_ENV) {
+            // The launcher, under the supervisor (which named its record of
+            // tree-wide stops in AH_TREE_STOP_RECORD): its command logs each
+            // SIGTERM, and
+            // after the first runs on for a while, so a second copy passed
+            // on by the launcher lands while it runs. It spins rather than
+            // sleeps, so it takes each signal at once: a second copy sent
+            // while the first is still pending would merge with it (a
+            // standard signal is pending at most once) and go unseen.
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::write(dir.join("launcher.pid"), std::process::id().to_string());
+            let mut command = std::process::Command::new("sh");
+            command.args([
+                "-c",
+                "d=$1; t=0; i=0; trap 'echo TERM >> \"$d/terms\"; t=1' TERM; \
+                 echo $$ > \"$d/agent.tmp\"; mv \"$d/agent.tmp\" \"$d/agent.pid\"; \
+                 while :; do \
+                 if [ $t = 1 ]; then i=$((i+1)); [ $i -ge 40000 ] && exit 0; fi; done",
+                "sh",
+            ]);
+            command.arg(&dir);
+            let code = run_as_stand_in(&mut command).map_or(70, stand_in_exit_code);
+            std::process::exit(code);
+        }
+
+        // (what is stopped, whether a stop is then addressed to the launcher
+        // alone, rounds). The stop to the launcher alone is sent once the
+        // command has logged the tree's, so the launcher has taken the tree's
+        // by then (two pending copies of a signal merge into one, which would
+        // leave nothing to pass on): the command must log it too.
+        let mut results = Vec::new();
+        for (stopped, to_the_launcher_too, rounds) in [
+            (Stopped::Nothing, false, 10),
+            (Stopped::Nothing, true, 10),
+            (Stopped::Launcher, false, 10),
+            (Stopped::LauncherAndCommand, false, 10),
+        ] {
+            for round in 0..rounds {
+                let terms = tree_stop_round(stopped, to_the_launcher_too);
+                results.push((stopped, to_the_launcher_too, round, terms));
+            }
+        }
+        let wrong: Vec<_> = results
+            .iter()
+            .filter(|(_, too, _, terms)| *terms != 1 + usize::from(*too))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "the stops reached the command other than once each in {} of {} rounds \
+             (what was stopped, a stop to the launcher too, round, SIGTERMs received): \
+             {wrong:?}",
+            wrong.len(),
+            results.len()
+        );
+    }
+
+    /// One round of `on_macos_a_supervisors_tree_stop_reaches_the_command_once`:
+    /// how many `SIGTERM`s the command received. With `to_the_launcher_too`,
+    /// a `SIGTERM` addressed to the launcher alone follows the tree's.
+    #[cfg(target_os = "macos")]
+    fn tree_stop_round(stopped: Stopped, to_the_launcher_too: bool) -> usize {
+        use crate::command_supervisor::{StopChannel, supervise_command};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let channel = StopChannel::new().expect("stop channel");
+        let (key, fifo) = channel.env();
+        let mut launcher =
+            std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        launcher
+            .args([
+                "--exact",
+                "forward_signals::tests::on_macos_a_supervisors_tree_stop_reaches_the_command_once",
+                "--nocapture",
+            ])
+            .env(TREE_STOP_ROLE_ENV, dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // The supervisor must be single-threaded (it blocks its signals in
+        // its one thread): a forked child of this test is. It leads a process
+        // group of its own, so nothing its tree sends its group reaches the
+        // test, and this test is its parent, as the recorder is.
+        // SAFETY: fork(2); the child only sets up and runs the supervisor,
+        // then `_exit`s without returning into the harness.
+        let supervisor = unsafe { libc::fork() };
+        assert_ne!(supervisor, -1, "fork: {}", std::io::Error::last_os_error());
+        if supervisor == 0 {
+            // SAFETY: as above.
+            unsafe {
+                libc::setpgid(0, 0);
+                std::env::set_var(key, fifo);
+                let code = supervise_command(launcher, |_| {}).map_or(71, |exit| exit.code);
+                libc::_exit(code);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid_in = |name: &str| -> libc::pid_t {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(dir.path().join(name))
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                {
+                    return pid;
+                }
+                assert!(Instant::now() < deadline, "{name} never written");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (launcher, command) = (pid_in("launcher.pid"), pid_in("agent.pid"));
+        let stop = |pid: libc::pid_t| {
+            // SAFETY: stops a process of the tree this test started.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            // `SSTOP` (4) in xnu's `bsd/sys/proc.h`, as `PROC_PIDTBSDINFO`
+            // reports a process's state.
+            let is_stopped = || {
+                // SAFETY: plain data, filled by the kernel for our own
+                // user's process.
+                let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+                let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+                let read = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDTBSDINFO,
+                        0,
+                        (&mut info as *mut libc::proc_bsdinfo).cast(),
+                        size,
+                    )
+                };
+                read == size && info.pbi_status == 4
+            };
+            while !is_stopped() {
+                assert!(Instant::now() < deadline, "{pid} did not stop");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        match stopped {
+            Stopped::Nothing => {}
+            Stopped::Launcher => stop(launcher),
+            Stopped::LauncherAndCommand => {
+                stop(launcher);
+                stop(command);
+            }
+        }
+        // The recorder's stop: the request, then the signal.
+        channel.request(libc::SIGTERM).expect("request a stop");
+        // SAFETY: signals the child this test forked.
+        assert_eq!(unsafe { libc::kill(supervisor, libc::SIGTERM) }, 0);
+        let terms = dir.path().join("terms");
+        if to_the_launcher_too {
+            while std::fs::read_to_string(&terms).unwrap_or_default().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the command never logged a SIGTERM"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: signals a process of the tree this test started.
+            assert_eq!(unsafe { libc::kill(launcher, libc::SIGTERM) }, 0);
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: waits for the child this test forked.
+            let reaped = unsafe { libc::waitpid(supervisor, &mut status, libc::WNOHANG) };
+            if reaped == supervisor {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // SAFETY: the tree this test started, and its supervisor.
+                unsafe {
+                    libc::kill(command, libc::SIGKILL);
+                    libc::kill(launcher, libc::SIGKILL);
+                    libc::kill(supervisor, libc::SIGKILL);
+                    libc::waitpid(supervisor, &mut status, 0);
+                }
+                panic!("the supervisor did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the supervisor ended {status:#x} (the command exits 0 after a SIGTERM)"
+        );
+        std::fs::read_to_string(&terms).unwrap_or_default().lines().count()
     }
 }

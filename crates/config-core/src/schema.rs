@@ -37,6 +37,11 @@ pub struct SchemaRoot {
     /// and `specs/Configuration.md` §"Organization, People, and Grants as
     /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
     pub org: Option<ah_config_types::org::OrgConfig>,
+    /// `[capability_policy]` of a workspace or repository file: entries that
+    /// may only make a capability's effect stricter
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ10).
+    #[serde(rename = "capability_policy")]
+    pub capability_policy: Option<ah_config_types::capability_policy::CapabilityPolicyFileConfig>,
 
     /// Hierarchical spend policy (`[spend]`, `[spend.departments.<dept>]`).
     /// See `specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration".
@@ -44,6 +49,13 @@ pub struct SchemaRoot {
     #[serde(default)]
     #[schemars(with = "ah_config_types::spend::SpendPolicyConfig")]
     pub spend: Option<ah_config_types::spend::SpendPolicyConfig>,
+
+    /// `ah cloud`, the Claude Code for web integration (`[cloud]`;
+    /// `specs/3rd-Party-Agents/Claude-Code-Web.md` § Registry). Its own schema,
+    /// as for `sandbox`, so a misspelled key inside it is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::cloud::CloudConfig")]
+    pub cloud: Option<ah_config_types::cloud::CloudConfig>,
 
     /// Research/ask-expert configuration section.
     /// Configures defaults for the `ah agent ask-expert` command.
@@ -128,6 +140,17 @@ pub struct SchemaRoot {
     /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
     pub tui: Option<ah_config_types::ui::TuiSection>,
 
+    /// The tools the session TUI opens in a task's workspace
+    /// (`[workspace-tools]`: `terminal`, `changes`, `editor`, `placement`).
+    /// See `specs/Configuration.md` § `[workspace-tools]` Section; resolved,
+    /// with the `tui-user-shell` alias, by
+    /// `ah_config_types::workspace_tools::WorkspaceToolsKeys::resolve`. The
+    /// schema is the section's own, as for `sandbox`, so a misspelled key
+    /// inside it is reported by name.
+    #[serde(default, rename = "workspace-tools")]
+    #[schemars(with = "ah_config_types::workspace_tools::WorkspaceToolsConfig")]
+    pub workspace_tools: Option<ah_config_types::workspace_tools::WorkspaceToolsConfig>,
+
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
     /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`
@@ -149,6 +172,19 @@ pub struct SchemaRoot {
     /// ignores a repository or workspace layer's section.
     #[serde(default, rename = "captcha-solver")]
     pub captcha_solver: Option<ah_config_types::captcha_solver::CaptchaSolverSection>,
+
+    /// The agent notification channel (`[notifications]`): the `session.slow`
+    /// thresholds and the bounds on the LLM API proxy's re-arm of an ended
+    /// monitor watch (`monitor-rearm-min-interval`, `monitor-rearm-max`). See
+    /// `specs/Configuration.md` § "`[notifications]` Section". The section's
+    /// own object schema (not `anyOf [section, null]`), so a misspelled key
+    /// is reported by name. The same key also carries `ah task
+    /// --notifications <yes|no>`'s scalar toggle, which the schema admits
+    /// ([`ah_config_types::notifications::notifications_key_schema`]); the
+    /// table is read by `NotificationsConfig::from_resolved`.
+    #[serde(default)]
+    #[schemars(schema_with = "ah_config_types::notifications::notifications_key_schema")]
+    pub notifications: Option<serde_json::Value>,
 
     /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
     /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
@@ -249,6 +285,37 @@ pub struct SchemaRoot {
     #[serde(default, rename = "repository-fetcher")]
     #[schemars(with = "ah_config_types::repository_fetcher::RepositoryFetcherConfig")]
     pub repository_fetcher: Option<ah_config_types::repository_fetcher::RepositoryFetcherConfig>,
+
+    /// `[badges]`: the periodic git merge detector of the daemon
+    /// (`specs/Configuration.md` § "`[badges]` Section", badge M6). Both keys
+    /// are security-critical (`TrustedScopesOnly`), and the daemon reads the
+    /// section only from the system, managed and user files; see
+    /// `ah_config_types::badges`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::badges::BadgesConfig")]
+    pub badges: Option<ah_config_types::badges::BadgesConfig>,
+
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer of the
+    /// daemon (`specs/Configuration.md` § "`[vcs-activity-metrics]`
+    /// Section", VAM-M1). Every key is security-critical
+    /// (`TrustedScopesOnly`), and the daemon reads the section only from the
+    /// system, managed and user files; see
+    /// `ah_config_types::vcs_activity_metrics`. The section's own schema (not
+    /// `anyOf [section, null]`), so a misspelled key is reported by name.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    #[schemars(with = "ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
+
+    /// `[intents]`: how `agent-harbor://` intents from links are decided
+    /// (`specs/Intents.md` § Open a session popup). Its one key,
+    /// `intents.from-links.session-popup`, is security-critical on the ladder
+    /// `open` < `ask`; see `ah_config_types::intents`. The section's own
+    /// schema, so a misspelled key is reported by name.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::intents::IntentsConfig")]
+    pub intents: Option<ah_config_types::intents::IntentsConfig>,
 
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.

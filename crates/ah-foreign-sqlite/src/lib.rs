@@ -30,7 +30,11 @@
 //!   (<https://www.sqlite.org/pragma.html#pragma_trusted_schema>): views,
 //!   triggers, generated columns, CHECK constraints and index expressions
 //!   that come from the file may not call functions or virtual tables that are
-//!   not marked innocuous.
+//!   not marked innocuous. An engine before SQLite 3.45 wrongly counts its own
+//!   JSON functions among those, so on such an engine (the SQLCipher 4.5.3
+//!   production links is SQLite 3.39.4) `json_extract` is replaced by an
+//!   innocuous function that forwards to the built-in (`json_compat`): a store
+//!   that indexes it, as ZCode's does, still opens.
 //! - **`PRAGMA cell_size_check = ON`**
 //!   (<https://www.sqlite.org/pragma.html#pragma_cell_size_check>): every
 //!   b-tree page is checked for malformed cells as it is read.
@@ -66,6 +70,7 @@
 //! open, and the library is handed the copy.
 
 pub mod isolation;
+mod json_compat;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
@@ -575,6 +580,11 @@ fn harden(connection: &Connection, path: &Path, access: Access) -> Result<(), Fo
         path: path.to_path_buf(),
         setting,
     };
+
+    // Before anything reads the schema: on an engine whose built-in JSON
+    // functions `trusted_schema = OFF` wrongly refuses, a forwarding
+    // `json_extract` (`json_compat`), so a store that indexes one opens.
+    json_compat::register(connection).map_err(harden_error("json_extract override"))?;
 
     const DEFENSIVE: &str = "SQLITE_DBCONFIG_DEFENSIVE";
     connection

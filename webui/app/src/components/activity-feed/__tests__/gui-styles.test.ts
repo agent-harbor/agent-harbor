@@ -18,6 +18,7 @@ import {
   executiveOf,
   groupKindsOf,
   rowsFor,
+  soleCallOf,
   workKindOf,
 } from '@agent-harbor/webui-shared/lib/activity-feed/gui-styles';
 import { AUTHORS_AND_MODELS } from '../../../stories/fixtures/synthetic/authors-and-models';
@@ -64,6 +65,16 @@ describe('Compact: one collapsed row per run of work (FST-B-39)', () => {
     expect(row!.title).toBe('Read 1 file');
     expect(groupKindsOf(row!)).toEqual(['read']);
     expect(row!.children.map(child => child.id)).toEqual([read.id]);
+  });
+
+  it('opens a group of one straight to its call, a group of N to its rows (FST-B-39a)', () => {
+    const reads = calls('read');
+    const [one] = coalesceCompact([reads[0]!]);
+    expect(soleCallOf(one!)?.id).toBe(reads[0]!.id);
+    const b = reads.find(r => r !== reads[0] && r.author.name === reads[0]!.author.name);
+    const [two] = coalesceCompact([reads[0]!, b!]);
+    expect(soleCallOf(two!)).toBeUndefined();
+    expect(soleCallOf(reads[0]!)).toBeUndefined();
   });
 
   it('draws a run of one kind the same way ("Read 2 files")', () => {

@@ -1,6 +1,6 @@
 # Talker: a speech-to-speech model behind the OpenAI Realtime subset
 
-<!-- cspell:ignore resampler logits minicpm minicpmo vocoder dBFS stepaudio preroll Zofia hift -->
+<!-- cspell:ignore resampler logits minicpm minicpmo vocoder dBFS stepaudio preroll Zofia hift topup cpushares vocodes vocoded prereg -->
 
 The talker of [../conductor-design.md](../conductor-design.md): it hears the
 user's audio, answers small talk at once, says "let me check" for real work,
@@ -73,6 +73,15 @@ Settings (environment; `gpu/deploy.sh` passes each one through when set, and
   `TALKER_TRIM_RMS` (default 100, int16 RMS; 0 disables the trim),
   `TALKER_TRIM_LOOKBACK` (default 0.06 s), `TALKER_TRIM_MAX` (default 2 s),
   also `--trim-rms`, `--trim-lookback`, `--trim-max`.
+- The first delta after the trim ("The first delta after the trim" below),
+  every backend: `TALKER_FIRST_DELTA_MIN` (seconds of audio the first audio
+  delta carries at least, after the trim; default the backend's
+  `first_chunk_secs`, 0.56 s for MiniCPM with the default first chunk of 14
+  tokens, and off for LFM, which names no first chunk; 0 disables it), also
+  `--first-delta-min`. `GET /health` reports the effective value as
+  `settings.first_delta_min_secs` and where it came from as
+  `settings.first_delta_min_source` (`first_chunk_secs`, `option` or `off`),
+  and MiniCPM's smallest top-up chunk as `settings.min_topup_chunk`.
 - `TALKER_NICE` (default -20 in the container), `TALKER_TURN_HINT` (LFM, see
   below; empty disables it), `TALKER_KEEP_WARM` (seconds, LFM, 0 disables
   it), `TALKER_PREFILL` (`incremental` or `commit`: the default of
@@ -139,6 +148,40 @@ for conversation replay.
   the note. In `commit` mode the note comes before the audio item, as
   before.
 
+### Extension: text decoding (`session.x_text_decoding`)
+
+`session.update` takes `"x_text_decoding": "sample"` (default) or
+`"greedy"`, echoed in `session.created/updated`. It is per session: it
+applies to that connection's next reply and to no other connection. Any
+other value is an `error` event, and the update changes nothing (an
+`x_prefill` in the same update is not applied either). `GET /health`
+reports `"text_decoding": {"default": "sample", "supported": [...],
+"sessions": {"sample": N, "greedy": M}}`, the open sessions per value.
+
+- `sample` is the behaviour from before the setting existed: a session that
+  never sets it calls the model with exactly the same arguments
+  (`../latency/tests/test_talker_decoding.py` checks this).
+- `greedy` picks the most likely text token at every step. MiniCPM-o:
+  `streaming_generate(do_sample=False)`. Read in the remote code at the
+  pinned revision (`modeling_minicpmo.py` `MiniCPMO.streaming_generate`,
+  `utils.py`): `do_sample` reaches **only the text LLM**. It goes to
+  `ChunkPrefillChunkGenerate.chunk_generate`, which then takes the
+  highest-scoring token instead of top-k 100 / top-p 0.8 sampling. The forbidden tokens,
+  repetition penalty 1.02, `length_penalty` 1.1 and temperature 0.7 are
+  applied before the choice in both modes; the temperature cannot change
+  which token scores highest. The speech tokens are drawn by
+  `TTSStreamingGenerator.generate_with_buffer`, which never sees
+  `do_sample`. It always draws them at random with
+  `streaming_generate`'s separate `tts_sampling_params` (`TTSSamplingParams`:
+  temperature 0.8, top-p 0.85, top-k 25, repetition penalty 1.05), which the
+  talker does not pass in either mode. So `greedy` means greedy text and
+  unchanged audio decoding. The speech still differs from a sampled reply's,
+  because it is conditioned on different text tokens and their hidden
+  states, and because the text loop no longer draws from the CUDA random
+  generator the TTS draws from.
+- LFM2.5-Audio (MLX) implements `sample` only. `greedy` is an `error` there,
+  as is any value a backend does not list in its `text_decodings`.
+
 ### Extension: `x.talker.timing` events
 
 Durations only (seconds, server clock): the conductor runs on another host.
@@ -195,14 +238,16 @@ know whether it had the talker to itself:
 - `GET /health` on the same port (plain HTTP, answered before any WebSocket
   handshake, so it opens no session and does not touch the model) returns
   `{"status": "ok", "model": "minicpm-o-4.5", "clients": N, "started": …,
-"sources": {…}, "settings": {…}, "gpu_memory": {…}, "conversations": {…}}`:
+"sources": {…}, "settings": {…}, "gpu_memory": {…}, "conversations": {…},
+"text_decoding": {…}}`:
   besides the client count, the deploy (when the server started, the sha256
   of its sources, first 12 digits) and the settings it runs with, so a
   measurement records which deploy it used (the latency bench keeps it with
   every run). `gpu_memory` is the CUDA caching allocator's `allocated`,
   `reserved` and `peak_allocated` bytes (null for a backend without one);
   `conversations` says whether the model holds a conversation's state
-  (`held`) and how many are parked. Reading them does not touch the model.
+  (`held`) and how many are parked. `text_decoding` is described under
+  "Extension: text decoding". Reading them does not touch the model.
 
 The conductor records the most clients it saw (`meta.talker_clients_max` in
 its report), and the latency bench rejects a run that was not alone
@@ -364,6 +409,71 @@ measures fell from a median 0.31 s to 0.15 s over 36 cases (shorter in 35),
 and end of speech → first audible reply from 1.78 to 1.45 s.
 [../latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md](../latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md),
 and ../latency/README.md "Talker reply on m1-mini (VMP-M3)".
+
+## The first delta after the trim (VUC, 2026-11-26)
+
+The trim shortened the first audio delta. MiniCPM's first chunk is 14
+speech tokens, 0.56 s (`first_chunk_secs`), but the trim takes its leading
+0.20–0.25 s, so the first delta carried only 0.32–0.36 s. The second chunk
+then had about 0.34 s to arrive before a player that starts at the first
+delta ran dry. Under CI load it often did not: in the CPU-weight A/B of
+2026-11-26, all 4 of arm B's stalls and 13 of arm A's 15 fell at the first
+or second chunk boundary
+([../latency/results/2026-11-26-gpu2-talker-cpushares-ab.md](../latency/results/2026-11-26-gpu2-talker-cpushares-ab.md)).
+The operator's decision (2026-11-26): keep the zero-stall bar, and make the
+first delta carry at least 0.5 s of sound.
+
+The trimmed silence now counts toward the first chunk, instead of a longer
+first chunk for every reply:
+
+- **The server holds the first delta** until it carries at least
+  `first_delta_min_secs` of audio after the trim (`onset.py`,
+  `FirstDeltaBuffer`, applied in `Talker.generate` after the trimmer). By
+  default that is the backend's own `first_chunk_secs`, so the first delta
+  is as long after the trim as the setting says it is before: 0.56 s,
+  including the 0.06 s kept before the onset. A reply shorter than that is
+  sent whole when it ends. Later chunks are sent as they come. An
+  `x.talker.timing` `first_delta_audio` event gives the first delta's length
+  (`secs`), the minimum (`min_secs`) and how many model chunks it holds
+  (`chunks`).
+- **MiniCPM makes a short top-up chunk** while the server is still holding
+  the first delta (`minicpm.py`, `ChunkSchedule`). The server tells the
+  backend how much audio is missing (`first_delta_missing`). The next
+  token2wav chunk is then ceil(missing × 25) tokens, at least 5 and at most
+  the later chunk's 12, instead of a whole 12-token chunk. 5 is the smallest
+  chunk the model's own duplex streaming code vocodes. After the usual trim
+  the top-up is 6 tokens, so the first delta is 20 tokens less the trim:
+  about 0.59 s. Each chunk's size is fixed when the token2wav loop first asks
+  for it. The loop asks again after the server has consumed the chunk, and a
+  size read afresh then would skip tokens.
+- **The first chunk itself is unchanged** (`TALKER_FIRST_CHUNK`, 14). The
+  trim takes a different amount from each reply, and the amount is known
+  only once the first chunk is vocoded.
+
+**The expected cost** is the top-up: about 6 TTS steps (10.7 ms each at the
+A/B's arm-B median, 16.8 ms in arm A) and one more token2wav call (0.08 s
+for the first chunk in arm B). That puts about 0.15 s (0.10–0.20 s) on the
+first audio, against the 0.21 s of waiting for a whole 12-token second
+chunk. In return the second chunk has about 0.59 s to arrive instead of
+0.34 s. The re-run of the A/B measures both
+(`../latency/talker_first_delta_ab_prereg.json`).
+
+`TALKER_PROFILE`'s "first chunk" split still ends at the first token2wav
+call, so with the top-up it covers only the first of the first delta's two
+chunks.
+
+Tests (`../latency/tests/test_talker_first_delta.py`): through the real
+server, `MiniCpmTalker.generate` and the `chunked_generate` patch, on a fake
+model whose token2wav loop is the remote code's and whose vocoder cuts a
+real MiniCPM reply start into chunks. The trim leaves the 14-token first
+chunk 0.35 s long. The first delta is the 14-token chunk and a 6-token
+top-up, 0.59 s, with every sample from just before the first sound sent
+once, in order. It goes out before the next chunk is made. GET /health
+reports the minimum. Negative controls: with `--first-delta-min 0` the
+first delta is the 0.35 s chunk, and a schedule that re-reads a chunk's size
+after it was yielded loses speech. A backend that cannot size its chunks is
+passed nothing extra. It keeps sending each chunk as it comes, unless
+`--first-delta-min` is set.
 
 ## First audio (VMP-M3, 2026-11-02)
 

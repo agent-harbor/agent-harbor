@@ -306,6 +306,20 @@ impl RestTarget {
         Self::from_client(client)
     }
 
+    /// This machine's daemon, whatever server the flags or the configuration
+    /// name: for a command that answers from this machine before it asks a
+    /// server (`ah session run`, whose local session is in no server's
+    /// catalog). Observer-safe, as the attach's own daemon lookup is: a daemon
+    /// of another version is used, not replaced. The caller decides whether
+    /// asking is allowed at all; a direct `--api-base-url` never reaches here
+    /// (`specs/Remote-Mode.md` §4).
+    pub(crate) async fn this_machines_daemon() -> Result<Self> {
+        let auth = resolve_auth(&RestTargetArgs::default());
+        let base_url =
+            ensure_local_daemon_rest_base_url(&auth, LocalDaemonEnsureMode::Observer).await?;
+        Self::from_base_url(&base_url, auth)
+    }
+
     pub(crate) fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
         let client = RestClient::from_url(base_url, auth)
             .with_context(|| format!("invalid REST base URL: {base_url}"))?;
@@ -809,7 +823,7 @@ async fn ensure_local_daemon_rest_base_url(
     mode: LocalDaemonEnsureMode,
 ) -> Result<String> {
     let opts = local_daemon_ensure_options(mode)?;
-    let stream = ah_server::ensure_daemon_running(opts)
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
         .await
         .context("ensuring local daemon REST endpoint is available")?;
     drop(stream);
@@ -822,7 +836,7 @@ async fn ensure_local_daemon_rest_base_url(
         ah_server::client::daemon_discovery_timeout(),
         || async move {
             let opts = local_daemon_ensure_options(mode)?;
-            let stream = ah_server::ensure_daemon_running(opts)
+            let stream = crate::daemon::launchd_start::ensure_daemon_running(opts)
                 .await
                 .context("ensuring restarted local daemon REST endpoint is available")?;
             drop(stream);
@@ -1455,6 +1469,7 @@ fn local_daemon_ensure_options_with(
         expected_version: Some(payload_version),
         version_match,
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     }
 }
 

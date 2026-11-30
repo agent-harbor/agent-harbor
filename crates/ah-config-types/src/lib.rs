@@ -13,10 +13,13 @@
 pub mod account_limits;
 pub mod account_policy;
 pub mod ask;
+pub mod badges;
 pub mod branch;
 pub mod breakage_reports;
 pub mod bundles;
+pub mod capability_policy;
 pub mod captcha_solver;
+pub mod cloud;
 pub mod command_execution;
 pub mod credential_storage;
 pub mod custom_llm_providers;
@@ -27,9 +30,11 @@ pub mod experimental;
 pub mod extensions;
 pub mod fleetctl;
 pub mod history;
+pub mod host_section;
 pub mod import;
 pub mod inbound_email;
 pub mod inbox;
+pub mod intents;
 pub mod llm_policy;
 pub mod llm_provider;
 pub mod llm_proxy;
@@ -38,6 +43,7 @@ pub mod milestones;
 pub mod monitoring;
 pub mod multiplexer_navigation;
 pub mod network;
+pub mod notifications;
 pub mod org;
 pub mod plugin_host;
 pub mod policy_floor;
@@ -64,6 +70,8 @@ pub mod sudo;
 pub mod telemetry;
 pub mod ui;
 pub mod upgrades;
+pub mod vcs_activity_metrics;
+pub mod workspace_tools;
 
 #[cfg(test)]
 mod manager_config_tests {

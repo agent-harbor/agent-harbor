@@ -53,7 +53,7 @@
  * reached through the timeline's scrub, never replayed in front of the viewer.
  */
 
-import { Present } from '../../lib/Present';
+import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import {
   Show,
   createEffect,
@@ -88,6 +88,7 @@ import {
 } from '@agent-harbor/webui-shared/lib/terminal-local-echo';
 
 import { createCatchUpGate, type CatchUpGate } from '../../lib/terminal-catch-up';
+import { disposeTerminal } from '../../lib/terminal-dispose';
 import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
 import {
   followTerminalTheme,
@@ -496,11 +497,7 @@ function playRecording(
     } catch {
       /* ignore */
     }
-    try {
-      term.dispose();
-    } catch {
-      /* ignore */
-    }
+    disposeTerminal(term);
   };
 }
 
@@ -1243,11 +1240,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         } catch {
           /* ignore */
         }
-        try {
-          term.dispose();
-        } catch {
-          /* ignore */
-        }
+        disposeTerminal(term);
       };
       if (disposed) cleanup();
     })();
@@ -1401,8 +1394,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             role="tooltip"
             data-testid="terminal-link-tooltip"
             class={`
-              pointer-events-none absolute z-20 max-w-[32rem] truncate rounded border border-bdr
-              bg-surface-overlay px-2 py-1 text-xs text-heading shadow-lg
+              popup-surface pointer-events-none absolute z-20 max-w-[32rem] truncate px-2 py-1
+              text-xs text-heading
             `}
             style={{ left: `${tip().x}px`, top: `${tip().y}px` }}
           >

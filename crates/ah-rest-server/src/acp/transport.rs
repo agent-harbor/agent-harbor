@@ -1416,11 +1416,18 @@ async fn create_acp_session(
                 crate::models::creation_priority(app_state.session_store.as_ref(), &request)
                     .await
                     .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+            let origin_front_end = crate::models::creation_origin_front_end(
+                app_state.session_store.as_ref(),
+                &request,
+            )
+            .await
+            .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
             let internal = crate::handlers::tasks::hosted_task_session(
                 &session_id,
                 &request,
                 &agent,
                 priority,
+                &origin_front_end,
             );
             let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
                 .map_err(|err| {
@@ -2896,6 +2903,7 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
         | TaskManagerMessage::DeliverQuestionAnswer(_)
+        | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
         | TaskManagerMessage::BacklogFloor(_)
         | TaskManagerMessage::RegisterPromptSubscriber(_)
         | TaskManagerMessage::SendPromptOperation(_)
@@ -2910,7 +2918,12 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::RunnerReplacing(_)
         | TaskManagerMessage::UpgradePrepared(_)
         | TaskManagerMessage::RunnerReplacingAborted(_)
-        | TaskManagerMessage::PtyExitSignal(_) => false,
+        | TaskManagerMessage::PtyExitSignal(_)
+        | TaskManagerMessage::SessionControlAckRequest(_)
+        | TaskManagerMessage::SessionControlAck(_)
+        | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+        | TaskManagerMessage::NativeWatchVerdict(_)
+        | TaskManagerMessage::NativeFilesChanged(_) => false,
     }
 }
 
@@ -2961,6 +2974,7 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::SessionEventSeq(_)
         | TaskManagerMessage::SendPrompt(_)
         | TaskManagerMessage::DeliverQuestionAnswer(_)
+        | TaskManagerMessage::DeliverManagerQuestionAnswer(_)
         | TaskManagerMessage::BacklogFloor(_)
         | TaskManagerMessage::RegisterPromptSubscriber(_)
         | TaskManagerMessage::SendPromptOperation(_)
@@ -2975,7 +2989,12 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::RunnerReplacing(_)
         | TaskManagerMessage::UpgradePrepared(_)
         | TaskManagerMessage::RunnerReplacingAborted(_)
-        | TaskManagerMessage::PtyExitSignal(_) => json!({}),
+        | TaskManagerMessage::PtyExitSignal(_)
+        | TaskManagerMessage::SessionControlAckRequest(_)
+        | TaskManagerMessage::SessionControlAck(_)
+        | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
+        | TaskManagerMessage::NativeWatchVerdict(_)
+        | TaskManagerMessage::NativeFilesChanged(_) => json!({}),
     }
 }
 
@@ -3262,6 +3281,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     })
 }

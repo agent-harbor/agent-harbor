@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Feed style `feed` (activity-feed-gui.md §3, round 3). Scoped to the feed
- * scroller (`[data-activity-feed]`); tokens only, both themes.
+ * scroller (`[data-activity-feed]`); tokens only, one definition for every theme.
  *
  * Type scale (FST-29): prose 14 / 1.55 at ≤ 31 em (≤ 75 real characters); work-line headers 13 px (verb
  * medium) on 24 px lines; code and output 12.5 px mono / 1.5; metadata
@@ -36,7 +36,7 @@
   --af-d-surface: var(--af-surface);
   --af-d-surface-raised: var(--af-surface-2);
   --af-d-border: var(--af-edge);
-  --af-d-border-strong: var(--af-edge-strong);
+  --af-d-border-strong: var(--border-interactive);
   --af-d-label-fg: var(--text-secondary);
   --af-d-muted-fg: var(--text-secondary);
   --af-d-rule: var(--af-edge);
@@ -61,34 +61,25 @@
   /* Work-line metadata: one right-aligned tabular column. */
   --af-meta: 132px;
 
-  /* Feed's own surfaces: one step above the page, a hairline ≥ 1.4:1. */
-  --af-surface: color-mix(in oklch, var(--text-primary) 3.5%, transparent);
-  --af-surface-2: color-mix(in oklch, var(--text-primary) 6%, transparent);
-  --af-edge: color-mix(in oklch, var(--text-primary) 13%, transparent);
-  --af-edge-strong: color-mix(in oklch, var(--text-primary) 22%, transparent);
-  --af-hover: color-mix(in oklch, var(--text-primary) 3.5%, transparent);
-  --af-guide: color-mix(in oklch, var(--text-secondary) 26%, transparent);
-  --af-output: color-mix(in oklch, var(--text-secondary) 92%, var(--text-primary));
+  /*
+   * Feed's own surfaces, every theme from its text colour: one step above
+   * the page, a hairline >= 1.3:1 on the section. Controls (choices, Stop,
+   * the answer field) take the theme's control edge, --border-interactive.
+   */
+  --af-surface: color-mix(in oklch, var(--text-primary) 3%, transparent);
+  --af-surface-2: color-mix(in oklch, var(--text-primary) 5%, transparent);
+  --af-edge: color-mix(in oklch, var(--text-primary) 14%, transparent);
+  --af-hover: color-mix(in oklch, var(--text-primary) 3%, transparent);
+  --af-guide: color-mix(in oklch, var(--text-secondary) 28%, transparent);
+  --af-output: var(--text-secondary);
   --af-dot-ok: var(--status-success);
   /*
    * FST-B-16: collapsed work rows sit below the prose. On --surface-page
-   * (sRGB contrast, OKLCH mix computed by script): prose 18.6:1, work text
-   * 9.9:1 (53 %), work icons 5.5:1 dark; prose 17.7:1, work text 9.3:1
-   * (52 %), icons 4.5:1 light. Hover, focus and open restore --text-primary.
+   * (sRGB contrast, OKLCH mix computed by script): work text >= 7.6:1 and
+   * work icons >= 4.2:1 in every theme (Neon Cyan 10.1 / 5.2, Figma Clean
+   * 9.1 / 4.5). Hover, focus and open restore --text-primary.
    */
-  --af-work-fg: color-mix(in oklch, var(--text-secondary) 85%, var(--text-primary));
-  --af-work-icon: color-mix(in oklch, var(--text-secondary) 80%, var(--surface-page));
-}
-
-:root.light [data-activity-feed] {
-  --af-surface: color-mix(in oklch, var(--text-primary) 2.5%, transparent);
-  --af-surface-2: color-mix(in oklch, var(--text-primary) 4%, var(--surface-page));
-  --af-edge: color-mix(in oklch, var(--text-primary) 15%, transparent);
-  --af-edge-strong: color-mix(in oklch, var(--text-primary) 26%, transparent);
-  --af-hover: color-mix(in oklch, var(--text-primary) 3%, transparent);
-  --af-guide: color-mix(in oklch, var(--text-secondary) 30%, transparent);
-  --af-output: var(--text-secondary);
-  --af-work-fg: color-mix(in oklch, var(--text-secondary) 80%, var(--text-primary));
+  --af-work-fg: color-mix(in oklch, var(--text-secondary) 82%, var(--text-primary));
   --af-work-icon: color-mix(in oklch, var(--text-secondary) 78%, var(--surface-page));
 }
 
@@ -157,7 +148,7 @@
   margin-inline: -8px;
   padding-inline: 8px;
   border-radius: 8px;
-  transition: background-color var(--af-d-fade) ease-out;
+  transition: background-color var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af:hover:not(:has(.af:hover)) {
@@ -317,11 +308,11 @@
   border-radius: 6px;
   color: var(--af-work-icon);
   opacity: 0;
-  transition: opacity var(--af-d-fade) ease-out;
+  transition: opacity var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-disclosure.af-d-disclosure svg {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-disclosure.af-d-disclosure[aria-expanded='true'] svg {
@@ -354,13 +345,6 @@
 
 .af-disclosure.af-d-disclosure[aria-expanded='true'] {
   color: var(--text-secondary);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-disclosure.af-d-disclosure,
-  .af-disclosure.af-d-disclosure svg {
-    transition: none;
-  }
 }
 
 /*
@@ -511,8 +495,9 @@
 
 /*
  * Avatars (FST-31, R4 iteration 2): 20 px, a tinted fill and a 1.5 px ring
- * in the author colour at full strength (every --author-* is ≥ 4.8:1 on
- * --surface-page in both themes, so the ring is ≥ 3:1); the model tier
+ * in the author colour at full strength (every --author-* is >= 4.6:1 on
+ * the page, section, card and hover surfaces in every theme, so the ring is
+ * >= 3:1); the glyph leans toward --text-primary; the model tier
  * keeps its ring style (double large, solid standard, dashed small).
  */
 .af-mark [data-testid='activity-model-mark'],
@@ -525,7 +510,7 @@
   border-color: var(--af-author, var(--author-agent)) !important;
   background: color-mix(
     in oklch,
-    var(--af-author, var(--author-agent)) 16%,
+    var(--af-author, var(--author-agent)) 18%,
     var(--surface-page)
   ) !important;
 }
@@ -533,7 +518,7 @@
 .af-mark [data-testid='activity-model-mark'] {
   color: color-mix(
     in oklch,
-    var(--af-author, var(--author-agent)) 70%,
+    var(--af-author, var(--author-agent)) 65%,
     var(--text-primary)
   ) !important;
 }
@@ -628,7 +613,7 @@
   margin-right: 8px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--status-success);
+  color: var(--status-success-text);
 }
 
 /* ---- Bubbles (FST-B-1, FST-B-4) ------------------------------------------ */
@@ -687,12 +672,12 @@
 }
 
 .af-question {
-  background: color-mix(in oklch, var(--status-warning) 6%, transparent);
-  border-color: color-mix(in oklch, var(--status-warning) 45%, transparent);
+  background: var(--question-bg);
+  border-color: var(--question-border);
 }
 
 .af-question[data-answered] {
-  border-color: color-mix(in oklch, var(--status-warning) 30%, transparent);
+  border-color: color-mix(in oklch, var(--question-border) 65%, transparent);
 }
 
 .af-question-label {
@@ -715,7 +700,7 @@
   width: 14px;
   height: 14px;
   border-radius: 999px;
-  background: var(--status-warning);
+  background: var(--question-edge);
   color: var(--surface-page);
   font-size: 11px;
   font-weight: 800;
@@ -733,7 +718,7 @@
   min-height: 32px;
   padding: 4px 12px;
   border-radius: 8px;
-  border: 1px solid var(--af-edge-strong);
+  border: 1px solid var(--border-interactive);
   background: var(--af-surface-2);
   font-size: 13px;
   color: var(--text-primary);
@@ -741,7 +726,7 @@
 }
 
 .af-choice[data-recommended] {
-  border-color: color-mix(in oklch, var(--status-warning) 70%, transparent);
+  border-color: var(--question-edge);
 }
 
 .af-choice:not(:disabled):hover {
@@ -771,11 +756,6 @@
 
 .af-strip[data-sub] {
   margin-left: 14px;
-  border-left-color: color-mix(in oklch, var(--author-subagent) 55%, transparent);
-}
-
-.af-strip[data-sub-call] {
-  border-left-color: color-mix(in oklch, var(--author-subagent) 70%, transparent);
 }
 
 /* A line row: a 24 px header, then what it shows. */
@@ -794,7 +774,7 @@
   font-size: 13px;
   color: var(--af-work-fg);
   cursor: pointer;
-  transition: color var(--af-d-fade) ease-out;
+  transition: color var(--af-d-fade) var(--motion-ease-out);
 }
 
 /* The metadata ends at the text edge: the line's 6 px gap is part of the rail gap. */
@@ -875,7 +855,7 @@
 .af-dot[data-state='running'] {
   background: var(--status-active);
   box-shadow: 0 0 0 3px color-mix(in oklch, var(--status-active) 22%, transparent);
-  animation: af-pulse 1.4s ease-in-out infinite;
+  animation: af-pulse calc(var(--motion-duration-cycle) * 1.4) var(--motion-ease-standard) infinite;
 }
 
 .af-dot[data-state='group'] {
@@ -886,12 +866,6 @@
 @keyframes af-pulse {
   50% {
     opacity: 0.45;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-dot[data-state='running'] {
-    animation: none;
   }
 }
 
@@ -956,10 +930,10 @@
 }
 
 .af-add {
-  color: var(--af-diff-add-fg);
+  color: var(--status-success-text);
 }
 .af-del {
-  color: var(--af-diff-del-fg);
+  color: var(--status-error-text);
 }
 .af-fail {
   color: var(--status-error-text);
@@ -1081,8 +1055,8 @@ button.af-divider-label:hover {
   width: 14px;
   height: 14px;
   border-radius: 999px;
-  border: 1.5px solid var(--status-warning);
-  color: var(--status-warning);
+  border: 1.5px solid var(--question-edge);
+  color: var(--question-fg);
   font-size: 11px;
   font-weight: 800;
   line-height: 1;
@@ -1163,7 +1137,7 @@ button.af-divider-label:hover {
 
 /* The overall result leads; a recovered chain's failed stage is a note. */
 .af-warn {
-  color: color-mix(in oklch, var(--status-warning) 72%, var(--text-primary));
+  color: var(--status-warning-text);
   font-weight: 600;
 }
 
@@ -1209,12 +1183,6 @@ button.af-divider-label:hover {
 
 .af-line .af-detail {
   color: inherit;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .af-line {
-    transition: none;
-  }
 }
 
 /* Output under a line (FST-B-24): one code block, its gutter at rest and open. */
@@ -1276,7 +1244,7 @@ button.af-divider-label:hover {
   border: 1px solid var(--af-edge);
   border-radius: 6px;
   overflow: hidden;
-  color: var(--af-diff-ctx-fg);
+  color: var(--text-secondary);
 }
 
 /*
@@ -1430,12 +1398,12 @@ button.af-divider-label:hover {
 
 /* ---- Executive (FST-B-19): the turn summary, then one quiet row ---------- */
 
-/* The summary: its own quiet surface on the agent's rail (FST-B-19). */
+/* The summary: its own quiet surface, framed by the one hairline (FST-B-19;
+   no coloured left rail: Design-System.md, "No left-edge accent bars"). */
 .af-exec-body {
   padding: 10px 14px 10px 12px;
   border: 1px solid var(--af-edge);
-  border-left: 2px solid color-mix(in oklch, var(--author-agent) 75%, transparent);
-  border-radius: 0 8px 8px 0;
+  border-radius: 8px;
 }
 
 /* The avatar on the heading's first line (17 px / 24 px, 10 px in). */
@@ -1558,7 +1526,7 @@ button.af-divider-label:hover {
 }
 
 .af-exec-chevron {
-  transition: transform var(--af-d-fade) ease-out;
+  transition: transform var(--af-d-fade) var(--motion-ease-out);
 }
 
 .af-exec-expand[aria-expanded='true'] .af-exec-chevron {
@@ -1575,47 +1543,12 @@ button.af-divider-label:hover {
   border-left: 2px solid var(--af-guide);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .af-exec-chevron {
-    transition: none;
-  }
-}
-
 /* A plain command (production's CommandLine): one line, an ellipsis at the end. */
 .af-subject.af-shell {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: pre;
-}
-
-/*
- * Model marks, light theme (R4 follow-up): the agent's grey-blue is low in
- * chroma, so its ring and glyph lean toward --text-primary (ring 8.8:1,
- * glyph 10:1 on --surface-page) over a 22 % tint of the author colour.
- */
-:root.light .af-mark [data-testid='activity-model-mark'] {
-  border-color: color-mix(
-    in oklch,
-    var(--af-author, var(--author-agent)) 65%,
-    var(--text-primary)
-  ) !important;
-  color: color-mix(
-    in oklch,
-    var(--af-author, var(--author-agent)) 55%,
-    var(--text-primary)
-  ) !important;
-  background: color-mix(
-    in oklch,
-    var(--af-author, var(--author-agent)) 22%,
-    var(--surface-page)
-  ) !important;
-}
-
-:root.light .af-mark [data-testid='activity-model-mark'][data-tier='large'] {
-  box-shadow:
-    0 0 0 1.5px var(--surface-page),
-    0 0 0 3px color-mix(in oklch, var(--af-author, var(--author-agent)) 65%, var(--text-primary)) !important;
 }
 
 .af-mark [data-testid='activity-model-mark'] svg {
@@ -1663,6 +1596,37 @@ button.af-divider-label:hover {
   opacity: 0.45;
 }
 
+/* The inline fork composer (TDP-AREQ7, FST-B-57): while a fork is pending
+   the page's Instructions Card stands in the feed at the fork point, in
+   `.af-fork-slot`. Sticky on both edges of the feed's scroller: it rides at
+   its place while that is on screen and sticks to the top edge (the point is
+   above) or the bottom edge (the point is below) instead of scrolling away.
+   `.af-fork-point` is the gap before it and the point the page measures
+   (fork-composer.ts; the 8 px is FORK_STICK_INSET_PX). A panel: the feed's
+   surface, the structural hairline, no coloured edge or accent bar
+   (Design-System.md "Borders" rules 4 and 7); stuck, it floats over the
+   rows with the popup shadow. Above the sticky message band (z 6). */
+.af-fork-point,
+.af-fork-gap {
+  height: 8px;
+}
+
+.af-fork-slot {
+  position: sticky;
+  top: 8px;
+  bottom: 8px;
+  z-index: 8;
+  /* No overflow clip: the card's popups (completion, chips) open out of it. */
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  background: var(--surface-section);
+}
+
+.af-fork-slot[data-edge='top'],
+.af-fork-slot[data-edge='bottom'] {
+  box-shadow: var(--shadow-popup);
+}
+
 /* A page card inside the feed (FST-B-54): the card's own look, the feed's column. */
 .af-page-card {
   min-width: 0;
@@ -1685,21 +1649,21 @@ button.af-divider-label:hover {
   height: 6px;
   border-radius: 999px;
   background: var(--status-active);
-  animation: af-pulse 1.6s ease-in-out infinite;
+  animation: af-pulse calc(var(--motion-duration-cycle) * 1.6) var(--motion-ease-standard) infinite;
 }
 
 .af-running-stop {
   height: 24px;
   padding: 0 10px;
   border-radius: 6px;
-  border: 1px solid var(--af-edge-strong);
+  border: 1px solid var(--border-interactive);
   color: var(--text-primary);
   font-size: 12px;
 }
 
 .af-running-stop:hover {
   border-color: var(--status-error);
-  color: var(--status-error);
+  color: var(--status-error-text);
 }
 
 .af-running-stop:focus-visible {
@@ -1713,27 +1677,55 @@ button.af-divider-label:hover {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .af-running-dot {
-    animation: none;
-  }
-}
-
-/* Jump to latest, over the feed's bottom edge while the reader is scrolled up. */
+/* Jump to latest (FEED-51), while the reader is scrolled up: a 32 px round
+   button in the feed's bottom-right corner, clear of the scrollbar (10 px),
+   small so it covers little of the rows (the operator, 2026-11-23). Opaque on
+   the popup surface; the count of events that arrived since is a badge on
+   its corner. */
 .af-jump {
   position: absolute;
-  bottom: 12px;
-  left: 50%;
+  right: 20px;
+  /* Lifted over the fork composer stuck to the bottom edge (FST-B-57). */
+  bottom: calc(12px + var(--af-jump-lift, 0px));
   z-index: 10;
-  transform: translateX(-50%);
-  height: 28px;
-  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--border-popup);
   background: var(--surface-popup);
-  color: var(--text-primary);
-  font-size: 12px;
+  color: var(--brand-primary);
   box-shadow: var(--shadow-popup);
+  cursor: pointer;
+}
+
+.af-jump:hover {
+  border-color: var(--brand-primary);
+}
+
+.af-jump:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+.af-jump-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--brand-primary);
+  color: var(--text-inverse);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 /* The row a seek brought to the top, outlined briefly (TDP-AREQ7). */

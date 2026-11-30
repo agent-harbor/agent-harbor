@@ -59,6 +59,7 @@ import {
   fromExchange,
   groupKindsOf,
   rowsFor,
+  soleCallOf,
   type GuiStyle,
 } from '../../lib/activity-feed/gui-styles.js';
 import { CodeLines, digitsOf } from './CodeLines.js';
@@ -107,6 +108,11 @@ interface Ctx {
   actions: RowActionsApi;
   /** Members of an open cross-type group: one line each until opened (FST-B-18). */
   oneLine?: boolean;
+  /**
+   * FST-B-39a: the one call of an open group of one, drawn as its content
+   * only (no line of its own: the group's line is its line).
+   */
+  headless?: boolean;
   /** FST-B-36/37: the time / avatar treatment (`t1` unless a story picks another). */
   timeVariant: TimeVariant;
   /** A row the page draws as its production card (an open question, a plan…). */
@@ -342,11 +348,42 @@ const REST_LINES = 2;
 
 /** `openable`, plus a one-line group member's hidden output / diff (FST-B-18), or a preview cut at REST_LINES. */
 function canOpen(item: FeedItem, ctx: Ctx): boolean {
+  // FST-B-39a: a group of one opens when its call has something to show.
+  const sole = soleCallOf(item);
+  if (sole) return canOpen(sole, oneLineCtx(ctx));
   if (openable(item)) return true;
   if ((item.kind === 'tool' || item.kind === 'command') && item.allLines.length > REST_LINES) {
     return true;
   }
   return ctx.oneLine === true && (item.allLines.length > 0 || (item.diff?.lines?.length ?? 0) > 0);
+}
+
+/** A group's members: one line each until opened (FST-B-18). */
+const oneLineCtx = (ctx: Ctx): Ctx => Object.create(ctx, { oneLine: { value: true } }) as Ctx;
+
+/**
+ * FST-B-39a: the context a group of one draws its call in — no line of its
+ * own, and the call open exactly while the group is (the group's id stands
+ * for the call's on the expansion ladder, so the call's "less" closes it).
+ */
+function soleCtx(ctx: Ctx, group: FeedItem, call: FeedItem): Ctx {
+  const base = ctx.expansion;
+  const id = (asked: string) => (asked === call.id ? group.id : asked);
+  const expansion: Expansion = {
+    ...base,
+    level: asked => base.level(id(asked)),
+    setLevel: (asked, n) => base.setLevel(id(asked), n),
+    step: asked => base.step(id(asked)),
+    isExpanded: asked => base.isExpanded(id(asked)),
+    toggle: asked => base.toggle(id(asked)),
+    isFull: asked => base.isFull(id(asked)),
+    toggleFull: asked => base.toggleFull(id(asked)),
+  };
+  return Object.create(ctx, {
+    oneLine: { value: true },
+    headless: { value: true },
+    expansion: { value: expansion },
+  }) as Ctx;
 }
 
 /** The feed disclosure (FST-B-11, FST-B-24): rest ⇄ open, the chevron turning in place. */
@@ -511,36 +548,38 @@ function Line(props: {
   fit?: boolean;
 }) {
   return (
-    <div
-      class={`af-line${props.class ? ` ${props.class}` : ''}`}
-      onClick={event => {
-        if ((event.target as HTMLElement).closest('button, a, input')) return;
-        if (window.getSelection()?.toString()) return;
-        const button = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>(
-          '[data-af-disclosure]',
-        );
-        button?.click();
-      }}
-    >
-      {props.lead}
-      <Show
-        when={props.fit}
-        fallback={
-          <>
+    <Show when={!props.ctx.headless}>
+      <div
+        class={`af-line${props.class ? ` ${props.class}` : ''}`}
+        onClick={event => {
+          if ((event.target as HTMLElement).closest('button, a, input')) return;
+          if (window.getSelection()?.toString()) return;
+          const button = (event.currentTarget as HTMLElement).querySelector<HTMLButtonElement>(
+            '[data-af-disclosure]',
+          );
+          button?.click();
+        }}
+      >
+        {props.lead}
+        <Show
+          when={props.fit}
+          fallback={
+            <>
+              {props.children}
+              <Disclosure item={props.item} ctx={props.ctx} />
+              <span class="af-fill" />
+            </>
+          }
+        >
+          <span class="af-fit-wrap">
             {props.children}
             <Disclosure item={props.item} ctx={props.ctx} />
-            <span class="af-fill" />
-          </>
-        }
-      >
-        <span class="af-fit-wrap">
-          {props.children}
-          <Disclosure item={props.item} ctx={props.ctx} />
-        </span>
-      </Show>
-      {props.right}
-      <Rail item={props.item} ctx={props.ctx} />
-    </div>
+          </span>
+        </Show>
+        {props.right}
+        <Rail item={props.item} ctx={props.ctx} />
+      </div>
+    </Show>
   );
 }
 
@@ -1410,10 +1449,14 @@ function FitTitle(props: { candidates: TitleCandidate[] }) {
   );
 }
 
-/** FEED-28 / AFP-AREQ3-4: one line; open, its members behind a hairline guide. */
+/**
+ * FEED-28 / AFP-AREQ3-4: one line; open, its members behind a hairline
+ * guide — or, for a group of one call (FST-B-39a), that call's own content.
+ */
 function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
   const item = () => props.item;
   const open = () => props.ctx.expansion.isExpanded(item().id);
+  const sole = () => soleCallOf(item());
   /** FST-B-48: a Compact run's title ladder (none for production's groups). */
   const ladder = createMemo(() =>
     groupKindsOf(item()) !== undefined ? groupTitleLadder(item().children) : [],
@@ -1452,17 +1495,20 @@ function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
         </Show>
       </Line>
       <Show when={open()}>
-        <div class="af-members">
-          <RowList
-            items={item().children}
-            ctx={
-              groupKindsOf(item())
-                ? (Object.create(props.ctx, { oneLine: { value: true } }) as Ctx)
-                : props.ctx
-            }
-            nested
-          />
-        </div>
+        <Show
+          when={sole()}
+          fallback={
+            <div class="af-members">
+              <RowList
+                items={item().children}
+                ctx={groupKindsOf(item()) ? oneLineCtx(props.ctx) : props.ctx}
+                nested
+              />
+            </div>
+          }
+        >
+          {call => <RowBody item={call()} ctx={soleCtx(props.ctx, item(), call())} />}
+        </Show>
       </Show>
     </div>
   );
@@ -1706,7 +1752,7 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
                     placeholder="Type an answer…"
                     class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
                     style={{
-                      border: '1px solid var(--af-edge-strong)',
+                      border: '1px solid var(--border-interactive)',
                       background: 'var(--surface-input)',
                     }}
                   />
@@ -1882,10 +1928,18 @@ function ExecutiveSummary(props: {
   /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
   const entries = (
     <div class="af-exec-entries" aria-label={`This turn's ${events()}`}>
-      {/* The summary carries the turn's mark; its entries do not repeat it. */}
+      {/* The summary carries the turn's mark; its entries do not repeat it.
+          The entries are inside one conversation event (the turn), so no fork
+          point stands between them (TDP-AREQ7): fork points are only between
+          top-level rows. */}
       <RowList
         items={props.turn.entries}
-        ctx={Object.create(props.ctx, { marked: { value: () => false } }) as Ctx}
+        ctx={
+          Object.create(props.ctx, {
+            marked: { value: () => false },
+            beforeRow: { value: undefined },
+          }) as Ctx
+        }
       />
     </div>
   );
@@ -2128,6 +2182,12 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     list: listRef,
     enabled: virtualized,
     estimate: 48,
+    keep: () => {
+      const id = props.keepRowId;
+      if (id === undefined) return undefined;
+      const index = visibleTop().findIndex(item => item.id === id);
+      return index < 0 ? undefined : index;
+    },
   });
   createEffect(() => {
     const element = props.scroller?.();

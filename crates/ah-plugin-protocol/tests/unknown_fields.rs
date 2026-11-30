@@ -14,8 +14,8 @@ fn test_unknown_protocol_fields_preserved() {
     let msg: Message = serde_json::from_value(raw.clone()).unwrap();
 
     // The golden peer advertises protocol "1.3", which was a newer minor when
-    // it was frozen; this host implements 1.3 now (the `sessions.read` minor),
-    // so it agrees on 1.3.
+    // it was frozen; this host implements 1.4 now (the core providers minor),
+    // so it agrees on the peer's 1.3.
     let hello: HelloParams = msg.params_as().unwrap();
     assert_eq!(hello.protocol, "1.3");
     let negotiated = negotiate(&hello.protocol);
@@ -23,10 +23,10 @@ fn test_unknown_protocol_fields_preserved() {
     assert_eq!(negotiated.as_version_string().as_deref(), Some("1.3"));
 
     // A peer of a newer minor than this host still negotiates DOWN to the
-    // host's minor.
-    let newer = negotiate("1.4");
-    assert_eq!(newer, Negotiation::Agreed { major: 1, minor: 3 });
-    assert_eq!(newer.as_version_string().as_deref(), Some("1.3"));
+    // host's minor (1.6, the core providers).
+    let newer = negotiate("1.7");
+    assert_eq!(newer, Negotiation::Agreed { major: 1, minor: 6 });
+    assert_eq!(newer.as_version_string().as_deref(), Some("1.6"));
 
     // Top-level unknown field survived deserialization into `extra`.
     assert!(

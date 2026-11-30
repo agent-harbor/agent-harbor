@@ -15,8 +15,10 @@ connections swaps their saved model state (KV caches) in and out.
 
 Extensions (see README.md): `session.x_prefill` ("incremental": prefill the
 user's audio in chunks while it arrives, the default; "commit": all of it at
-input_audio_buffer.commit), `x.talker.timing` server events with the
-duration of each prefill/generation stage, and the client count: `x_clients`
+input_audio_buffer.commit), `session.x_text_decoding` ("sample": the
+model's own text sampling, the default; "greedy": the most likely text
+token at every step, for a backend that implements it), `x.talker.timing`
+server events with the duration of each prefill/generation stage, and the client count: `x_clients`
 in the session object, `x.talker.clients` events whenever another client
 connects or leaves, and `GET /health` (plain HTTP on the same port, no
 WebSocket). A latency measurement is only valid while it is the one client,
@@ -24,7 +26,14 @@ because the model serves the connections one job at a time.
 
 Replies start at their first sound: the leading silence the model generates
 is dropped before it is sent (onset.py; `--trim-rms 0` disables it), and an
-`x.talker.timing` `leading_silence_trimmed` event says how much. GET /health
+`x.talker.timing` `leading_silence_trimmed` event says how much. The trim
+shortens the first chunk, so the first audio delta is held until it carries
+at least `first_delta_min_secs` of audio after the trim (onset.py,
+`FirstDeltaBuffer`; by default the backend's own first chunk length,
+`first_chunk_secs`, and off for a backend without one), and a backend that
+can size its next chunk is told how much is missing (minicpm.py,
+`ChunkSchedule`). An `x.talker.timing` `first_delta_audio` event says how
+long the first delta was. GET /health
 also reports the settings the talker runs with and when it started, so a
 measurement can say which deploy it used, and the GPU memory the backend's
 allocator holds (`gpu_memory`).
@@ -45,6 +54,7 @@ import base64
 import concurrent.futures
 import hashlib
 import http
+import inspect
 import json
 import logging
 import os
@@ -61,7 +71,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from onset import LeadingSilenceTrimmer, TrimSettings
+from onset import FirstDeltaBuffer, LeadingSilenceTrimmer, TrimSettings
 
 log = logging.getLogger("talker")
 SAMPLE_RATE = 24000
@@ -80,6 +90,39 @@ def trim_settings(args) -> TrimSettings:
     d = TrimSettings()
     return TrimSettings(rms=getattr(args, "trim_rms", d.rms), lookback=getattr(args, "trim_lookback", d.lookback),
                         max_trim=getattr(args, "trim_max", d.max_trim))
+
+
+def first_delta_min(args, backend_settings: dict) -> tuple[float, str]:
+    """The least audio, in seconds, the first delta of a reply carries after
+    the leading-silence trim, and where the value came from: the command
+    line (`--first-delta-min`, TALKER_FIRST_DELTA_MIN; 0 disables the
+    buffer), else the backend's first chunk length (`first_chunk_secs` in
+    its settings(): the first chunk is then as long after the trim as the
+    backend's setting says it is before), else 0 (a backend that names no
+    first chunk, such as lfm_mlx.py, keeps sending each chunk as it comes).
+    An argparse namespace without the option, as the tests pass, gets the
+    default."""
+    explicit = getattr(args, "first_delta_min", None)
+    if explicit is not None:
+        if explicit < 0:
+            raise ValueError(f"--first-delta-min must be >= 0, not {explicit}")
+        return float(explicit), "option"
+    secs = backend_settings.get("first_chunk_secs")
+    if isinstance(secs, (int, float)) and secs > 0:
+        return float(secs), "first_chunk_secs"
+    return 0.0, "off"
+
+
+def takes_first_delta_missing(backend) -> bool:
+    """Whether the backend's generate() accepts `first_delta_missing` (a
+    callable returning the seconds of audio the first delta still lacks), so
+    that it can size the chunk it makes next. Looked up on the class, as
+    settings() is; a backend without the parameter is never passed it."""
+    fn = getattr(type(backend), "generate", None)
+    try:
+        return fn is not None and "first_delta_missing" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def source_digest() -> dict:
@@ -172,6 +215,19 @@ class Utterance:
 
 
 PREFILL_MODES = ("incremental", "commit")
+# session.x_text_decoding. "sample" is the default and what every backend
+# did before the setting existed; a backend lists the values it implements
+# in its `text_decodings` class attribute (minicpm.py, TEXT_DECODINGS, which
+# also records what greedy changes in the model), and one without it
+# implements "sample" only.
+TEXT_DECODINGS = ("sample", "greedy")
+DEFAULT_TEXT_DECODING = "sample"
+
+
+def backend_text_decodings(backend) -> tuple[str, ...]:
+    """The x_text_decoding values `backend` implements (looked up on the
+    class, as settings() is: a test double may fail on any attribute)."""
+    return tuple(getattr(type(backend), "text_decodings", (DEFAULT_TEXT_DECODING,)))
 
 
 @dataclass
@@ -180,6 +236,7 @@ class Session:
     instructions: str = ""
     voice: str = "default"
     prefill: str = "incremental"
+    text_decoding: str = DEFAULT_TEXT_DECODING  # session.x_text_decoding
     # Items in the order the model saw them; only the model thread changes it.
     items: list[Item] = field(default_factory=list)
     utt: Utterance | None = None  # input_audio_buffer (event loop)
@@ -206,6 +263,7 @@ class Session:
             "turn_detection": None,
             "input_audio_transcription": None,
             "x_prefill": self.prefill,
+            "x_text_decoding": self.text_decoding,
         }
 
 
@@ -236,6 +294,9 @@ class Talker:
         # the class, as a backend without settings() is a plain object.
         settings = getattr(type(self.backend), "settings", None)
         self.backend_settings = settings(self.backend) if settings else {}
+        self.text_decodings = backend_text_decodings(self.backend)
+        self.first_delta_min, self.first_delta_source = first_delta_min(args, self.backend_settings)
+        self.backend_sizes_chunks = takes_first_delta_missing(self.backend)
         self.owner: Session | None = None
         # The model holds conversation state (its own, or what a failed
         # reset or a finished session left in it) until it is released.
@@ -250,13 +311,21 @@ class Talker:
     def health(self) -> dict:
         """What GET /health reports: the backend, how many clients are
         connected, the deploy (start time, sources, settings), the GPU memory
-        its allocator holds, and whether a conversation's state is in the
-        model (or parked)."""
+        its allocator holds, whether a conversation's state is in the model
+        (or parked), and the text decoding: the default, the values the
+        backend implements, and how many open sessions use each."""
+        in_use = {mode: 0 for mode in self.text_decodings}
+        for conn in self.connections:
+            in_use[conn.session.text_decoding] = in_use.get(conn.session.text_decoding, 0) + 1
         return {"status": "ok", "model": self.backend.name, "clients": len(self.connections),
                 "started": self.started, "sources": self.sources,
-                "settings": dict(self.backend_settings, trim=self.trim.as_dict()),
+                "settings": dict(self.backend_settings, trim=self.trim.as_dict(),
+                                 first_delta_min_secs=self.first_delta_min,
+                                 first_delta_min_source=self.first_delta_source),
                 "gpu_memory": self.memory(),
-                "conversations": {"held": self.holding, "parked": len(self.parked)}}
+                "conversations": {"held": self.holding, "parked": len(self.parked)},
+                "text_decoding": {"default": DEFAULT_TEXT_DECODING, "supported": list(self.text_decodings),
+                                  "sessions": in_use}}
 
     def _method(self, name: str):
         """The backend's optional method `name`, bound, or None. Looked up on
@@ -542,12 +611,15 @@ class Talker:
     def generate(self, session: Session, cancel: threading.Event, emit) -> tuple[str, bool]:
         """Run one reply, calling emit(kind, value) per chunk. Audio goes
         through the leading-silence trimmer: a chunk that is still silence is
-        held back (not emitted), and the first chunk with sound is emitted at
-        once, from just before its onset."""
+        held back (not emitted), and the first chunk with sound is kept from
+        just before its onset. Then through the first-delta buffer: the
+        first audio is emitted once it holds `first_delta_min` seconds (or
+        the reply ends), and every later chunk at once."""
         text = ""
         emitted = False
         for attempt in (0, 1):
             trim = LeadingSilenceTrimmer(self.trim, SAMPLE_RATE)  # a retry starts the reply again
+            first = FirstDeltaBuffer(self.first_delta_min, SAMPLE_RATE)
             try:
                 self._sync(session)
                 if session.model_utt is not None:
@@ -558,19 +630,30 @@ class Talker:
                     self._drop_partial(session)
                 self._flush_deferred(session)
                 emit("outbox", None)
-                for kind, value in self.backend.generate(cancel.is_set):
+                # The default passes nothing extra, so a default session calls
+                # every backend exactly as before x_text_decoding existed (and a
+                # backend without it is never asked for anything else: the
+                # session update refuses a value it does not implement).
+                decoding = ({} if session.text_decoding == DEFAULT_TEXT_DECODING
+                            else {"text_decoding": session.text_decoding})
+                # Likewise the first-delta hint: passed only to a backend that
+                # takes it, and only while the buffer is on.
+                if self.backend_sizes_chunks and not first.released:
+                    decoding["first_delta_missing"] = lambda first=first: first.missing_secs
+                for kind, value in self.backend.generate(cancel.is_set, **decoding):
                     if cancel.is_set():
                         break
                     if kind == "text":
                         text += value
                     elif kind == "audio":
-                        value = trim.feed(value)
+                        value = first.feed(trim.feed(value))
                         if not len(value):
-                            continue  # still the reply's leading silence
+                            continue  # still the leading silence, or a first delta that is too short
                     emit(kind, value)
                     emitted = True
                 if not cancel.is_set():
-                    tail = trim.finish()
+                    tail = first.feed(trim.finish())
+                    tail = np.concatenate([tail, first.finish()])
                     if len(tail):
                         emit("audio", tail)
                 break
@@ -583,6 +666,9 @@ class Talker:
             session.outbox.append(timing("leading_silence_trimmed", trim.trimmed_secs,
                                          onset_secs=None if trim.onset_at is None else trim.onset_at / SAMPLE_RATE,
                                          sound=trim.started))
+        if self.first_delta_min > 0 and first.first_delta_samples is not None and not cancelled:
+            session.outbox.append(timing("first_delta_audio", first.first_delta_samples / SAMPLE_RATE,
+                                         min_secs=self.first_delta_min, chunks=first.chunks))
         session.items.append(Item(new_id("item"), "assistant", "text", text=text))
         return text, cancelled
 
@@ -665,11 +751,26 @@ class Connection:
 
     async def on_session_update(self, ev):
         s = ev.get("session", {})
+        # x_text_decoding is checked before anything is applied, so that a
+        # refused update changes nothing (as an invalid x_prefill does).
+        decoding = s.get("x_text_decoding")
+        if "x_text_decoding" in s:
+            if decoding not in TEXT_DECODINGS:
+                await self.error(f"x_text_decoding must be one of {TEXT_DECODINGS}", event_id=ev.get("event_id"))
+                return
+            if decoding not in self.talker.text_decodings:
+                await self.error(f"x_text_decoding {decoding!r} is not implemented by the {self.talker.backend.name} "
+                                 f"backend (it implements {self.talker.text_decodings})", event_id=ev.get("event_id"))
+                return
         if "x_prefill" in s:
             if s["x_prefill"] not in PREFILL_MODES:
                 await self.error(f"x_prefill must be one of {PREFILL_MODES}", event_id=ev.get("event_id"))
                 return
             self.session.prefill = s["x_prefill"]
+        if "x_text_decoding" in s:
+            # Per session: it applies to this connection's next reply (one in
+            # progress keeps the decoding it started with) and to no other.
+            self.session.text_decoding = decoding
         if "instructions" in s and s["instructions"] != self.session.instructions:
             self.session.instructions = s["instructions"] or ""
             self.session.dirty = True
@@ -990,6 +1091,11 @@ def main() -> None:
                     help="seconds kept before the first frame with sound (default %(default)s)")
     ap.add_argument("--trim-max", type=float, default=float(os.environ.get("TALKER_TRIM_MAX", d.max_trim)),
                     help="never trim more than this many seconds (default %(default)s)")
+    fd = os.environ.get("TALKER_FIRST_DELTA_MIN", "")
+    ap.add_argument("--first-delta-min", type=float, default=float(fd) if fd.strip() else None,
+                    help="seconds of audio the first delta of a reply carries at least, after the leading-silence "
+                         "trim (default: the backend's first_chunk_secs, 0.56 for minicpm; off for lfm-mlx; "
+                         "0 disables; onset.py FirstDeltaBuffer)")
     ap.add_argument("--host", default=os.environ.get("TALKER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("TALKER_PORT", "8770")))
     args = ap.parse_args()

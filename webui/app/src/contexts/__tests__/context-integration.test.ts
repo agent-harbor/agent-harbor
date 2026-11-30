@@ -22,7 +22,7 @@ import { LiveStore } from '~/state/live-store';
 import { createTestRuntime } from '~/test/TestRuntime';
 import { Effect } from 'effect';
 import type { Session, DraftTask, SessionEvent, DraftCreate } from '~/lib/api';
-import { resetTestTime, advanceTime } from '~/services/clock';
+import { resetTestTime, advanceTime } from '@agent-harbor/webui-shared/services/clock';
 
 // Mock the SSE manager
 const mockSseCallbacks = new Map<string, (event: SessionEvent) => void>();

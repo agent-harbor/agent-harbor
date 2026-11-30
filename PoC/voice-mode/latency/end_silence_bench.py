@@ -626,8 +626,16 @@ def write_export(export: dict, stem: Path) -> tuple[Path, Path]:
 # the load guard (m1-mini)
 # --------------------------------------------------------------------------
 
-def guard_reasons(snap: dict, first: dict, limits: dict) -> list[str]:
-    """Why the run must pause now (the operator's standing m1-mini rule)."""
+def guard_reasons(snap: dict, first: dict, limits: dict, history: list[dict] | None = None) -> list[str]:
+    """Why the run must pause now (the operator's standing m1-mini rule).
+    Every reason that holds is returned, not only the first.
+
+    The swap condition depends on the rule version (GUARD_RULES): with
+    `swap_window_secs` (since-2026-11-26) swap must not have grown by more
+    than `swap_growth_mb_max` within that window, against the lowest reading
+    in it (`history`: earlier snapshots of this stamp, oldest first); without
+    it (the original rule) swap must not have grown that much since the
+    stamp's first check."""
     out = []
     l1 = (snap.get("loadavg") or [0])[0]
     if l1 > limits["load1_max"]:
@@ -637,33 +645,88 @@ def guard_reasons(snap: dict, first: dict, limits: dict) -> list[str]:
         out.append("memory pressure critical")
     if mp == "warning" and isinstance(free, (int, float)) and free < limits["free_pct_min_when_warning"]:
         out.append(f"memory pressure warning with {free} % free (< {limits['free_pct_min_when_warning']} %)")
-    s0, s1 = first.get("swap_used_mb"), snap.get("swap_used_mb")
-    if isinstance(s0, (int, float)) and isinstance(s1, (int, float)) and s1 - s0 > limits["swap_growth_mb_max"]:
-        out.append(f"swap grew {round(s1 - s0)} MB since the first check (> {limits['swap_growth_mb_max']})")
+    s1 = snap.get("swap_used_mb")
+    if not isinstance(s1, (int, float)):
+        return out
+    window = limits.get("swap_window_secs")
+    if window is None:
+        s0 = first.get("swap_used_mb")
+        if isinstance(s0, (int, float)) and s1 - s0 > limits["swap_growth_mb_max"]:
+            out.append(f"swap grew {round(s1 - s0)} MB since the first check (> {limits['swap_growth_mb_max']})")
+        return out
+    now = snap.get("at") or time.time()
+    inside = [h["swap_used_mb"] for h in (history or []) + [first]
+              if isinstance(h.get("swap_used_mb"), (int, float)) and isinstance(h.get("at"), (int, float))
+              and now - window <= h["at"] <= now]
+    if inside and s1 - min(inside) > limits["swap_growth_mb_max"]:
+        out.append(f"swap grew {round(s1 - min(inside))} MB within the last {window // 60:.0f} minutes "
+                   f"(> {limits['swap_growth_mb_max']})")
     return out
 
 
-GUARD_LIMITS = {"load1_max": 16, "free_pct_min_when_warning": 20, "swap_growth_mb_max": 1024}
+def guard_rules(reasons: list[str]) -> list[str]:
+    """Which rules the reasons name (load, memory, swap), without their changing figures."""
+    return sorted({r.split()[0] if not r.startswith("memory") else "memory" for r in reasons})
+
+
+# The guard's rule versions. A stamp keeps the version it started with (it is
+# written into its guard-first.json; a file without one is the original), so
+# a run resumed after a rule change is judged by the rule it was run under.
+GUARD_RULES = {
+    # The operator's standing rule until 2026-11-26.
+    "since-first-check": {"load1_max": 16, "free_pct_min_when_warning": 20, "swap_growth_mb_max": 1024},
+    # Option (a), decided 2026-11-26 by Zahary Karadjov: swap grown by more
+    # than 1 GB within the last 10 minutes; the other conditions unchanged.
+    "rolling-10-min": {"load1_max": 16, "free_pct_min_when_warning": 20, "swap_growth_mb_max": 1024,
+                       "swap_window_secs": 600},
+}
+ORIGINAL_GUARD_RULE = "since-first-check"
+GUARD_RULE = "rolling-10-min"  # what a new stamp starts with
+GUARD_LIMITS = GUARD_RULES[ORIGINAL_GUARD_RULE]  # the original limits, as R2 and R6 recorded them
+
+
+def stamp_guard_rule(first: dict) -> str:
+    """The rule version a stamp's first check names (none: the original)."""
+    return first.get("guard_rule") or ORIGINAL_GUARD_RULE
 
 
 class LoadGuard:
-    def __init__(self, first_path: Path, recheck_secs: float = 30):
+    """The m1-mini load guard of one stamp: its first check (kept in
+    `first_path`, with the rule version it started under) and every reading
+    since, for the rolling swap window."""
+
+    def __init__(self, first_path: Path, recheck_secs: float = 30, rule: str = GUARD_RULE):
         self.first_path = first_path
         self.recheck_secs = recheck_secs
         if first_path.exists():
             self.first = json.loads(first_path.read_text())
         else:
-            self.first = guard.host_load()
+            if rule not in GUARD_RULES:
+                raise ValueError(f"unknown guard rule {rule!r}")
+            self.first = dict(guard.host_load(), guard_rule=rule)
             first_path.parent.mkdir(parents=True, exist_ok=True)
             first_path.write_text(json.dumps(self.first))
+        self.rule = stamp_guard_rule(self.first)
+        self.limits = GUARD_RULES[self.rule]
+        self.history: list[dict] = []
+
+    def reasons(self, snap: dict) -> list[str]:
+        """Every reason to pause now, by this stamp's rule; the reading joins the history."""
+        out = guard_reasons(snap, self.first, self.limits, self.history)
+        self.history.append(snap)
+        window = self.limits.get("swap_window_secs")
+        if window is not None:
+            cutoff = (snap.get("at") or time.time()) - window
+            self.history = [h for h in self.history if (h.get("at") or 0) >= cutoff]
+        return out
 
     def wait_clear(self, checks: list, pauses: list) -> dict:
         """Check now; while a reason holds, wait and check again. Returns the clearing snapshot."""
         paused_at = None
         while True:
             snap = guard.host_load()
-            reasons = guard_reasons(snap, self.first, GUARD_LIMITS)
-            checks.append({"host": snap, "reasons": reasons})
+            reasons = self.reasons(snap)
+            checks.append({"host": snap, "reasons": reasons, "guard_rule": self.rule})
             if not reasons:
                 if paused_at is not None:
                     pauses.append({"from": paused_at, "to": snap["at"], "reasons": checks[-2]["reasons"]})
@@ -671,12 +734,22 @@ class LoadGuard:
             if paused_at is None:
                 paused_at = snap["at"]
                 print(f"    guard: pausing ({'; '.join(reasons)})", flush=True)
+            elif guard_rules(reasons) != guard_rules(checks[-2]["reasons"]):
+                # A new line whenever the rules holding the pause change (a load
+                # pause that turns into a swap pause must be visible in the log).
+                print(f"    guard: still paused, now ({'; '.join(reasons)})", flush=True)
             time.sleep(self.recheck_secs)
 
 
 # --------------------------------------------------------------------------
 # the bench
 # --------------------------------------------------------------------------
+
+def lg_first(sd: Path) -> dict:
+    """A stamp's first guard check, from its directory ({} when it has none)."""
+    p = Path(sd) / "guard-first.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
 
 def stamp_dir(stamp: str) -> Path:
     return OUT / "runs" / stamp
@@ -794,7 +867,8 @@ def export(args) -> int:
     meta = {"stamp": args.stamp, "host": os.uname().nodename.split(".")[0],
             "generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "versions": versions(),
             "frame_secs": FRAME_SECS, "lead_secs": LEAD_SECS, "tail_margin_secs": TAIL_MARGIN_SECS,
-            "guard_limits": GUARD_LIMITS,
+            "guard_rule": stamp_guard_rule(lg_first(stamp_dir(args.stamp))),
+            "guard_limits": GUARD_RULES[stamp_guard_rule(lg_first(stamp_dir(args.stamp)))],
             "bench_sha256": sorted({r.get("bench_sha256") for r in runs}, key=str)}
     ex = build_export(runs, utts, prereg, prereg_sha256(args.prereg), meta, checks)
     md, js = write_export(ex, Path(args.export))

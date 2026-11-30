@@ -36,9 +36,56 @@ pub const VAULT_PASSPHRASE_FILE_ENV: &str = "AH_VAULT_PASSPHRASE_FILE";
 /// [module documentation](self) for the rules.
 pub fn passphrase_from_environment() -> Option<String> {
     passphrase_from(
-        std::env::var_os(VAULT_PASSPHRASE_ENV),
-        std::env::var_os(VAULT_PASSPHRASE_FILE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_FILE_ENV),
     )
+}
+
+/// Which variable supplied the environment's passphrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentPassphraseSource {
+    /// [`VAULT_PASSPHRASE_ENV`] itself.
+    Variable,
+    /// The file [`VAULT_PASSPHRASE_FILE_ENV`] names.
+    File,
+}
+
+impl EnvironmentPassphraseSource {
+    /// The variable's name.
+    pub fn variable_name(self) -> &'static str {
+        match self {
+            Self::Variable => VAULT_PASSPHRASE_ENV,
+            Self::File => VAULT_PASSPHRASE_FILE_ENV,
+        }
+    }
+}
+
+/// [`passphrase_from_environment`], also saying which variable supplied it
+/// (`ah credentials passphrase change` names the source that still holds the
+/// old passphrase after the change).
+pub fn passphrase_from_environment_with_source() -> Option<(String, EnvironmentPassphraseSource)> {
+    passphrase_and_source_from(
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_FILE_ENV),
+    )
+}
+
+/// [`passphrase_from_environment_with_source`] over given variable values;
+/// the same rules as [`passphrase_or_reason`].
+fn passphrase_and_source_from(
+    passphrase: Option<OsString>,
+    file: Option<OsString>,
+) -> Option<(String, EnvironmentPassphraseSource)> {
+    let from_variable = passphrase
+        .as_ref()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| !value.is_empty());
+    let source = if from_variable {
+        EnvironmentPassphraseSource::Variable
+    } else {
+        EnvironmentPassphraseSource::File
+    };
+    passphrase_or_reason(passphrase, file).ok().map(|pass| (pass, source))
 }
 
 /// The vault passphrase this process's environment supplies, or why it
@@ -51,8 +98,8 @@ pub fn passphrase_from_environment() -> Option<String> {
 /// error reading it met; it never contains anything read from the file.
 pub fn require_passphrase_from_environment() -> Result<String, String> {
     passphrase_or_reason(
-        std::env::var_os(VAULT_PASSPHRASE_ENV),
-        std::env::var_os(VAULT_PASSPHRASE_FILE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_ENV),
+        ah_proc_contain::server_secrets::var_os(VAULT_PASSPHRASE_FILE_ENV),
     )
 }
 
@@ -180,6 +227,35 @@ mod tests {
         assert_eq!(passphrase_from(None, Some(missing)), None);
         assert_eq!(passphrase_from(None, Some("".into())), None);
         assert_eq!(passphrase_from(None, None), None);
+    }
+
+    /// The source is the variable when it supplies the passphrase, the file
+    /// otherwise, and there is none when neither does.
+    #[test]
+    fn the_source_names_the_variable_that_supplied_the_passphrase() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = file_with(&dir, "from-the-file\n");
+        assert_eq!(
+            passphrase_and_source_from(Some("v".into()), Some(file.clone())),
+            Some(("v".to_string(), EnvironmentPassphraseSource::Variable))
+        );
+        assert_eq!(
+            passphrase_and_source_from(Some("".into()), Some(file.clone())),
+            Some((
+                "from-the-file".to_string(),
+                EnvironmentPassphraseSource::File
+            ))
+        );
+        assert_eq!(
+            passphrase_and_source_from(None, Some(file)),
+            Some((
+                "from-the-file".to_string(),
+                EnvironmentPassphraseSource::File
+            ))
+        );
+        let missing = dir.path().join("absent").into_os_string();
+        assert_eq!(passphrase_and_source_from(None, Some(missing)), None);
+        assert_eq!(passphrase_and_source_from(None, None), None);
     }
 
     /// The reason a caller that must report the gap is given names the

@@ -15,7 +15,7 @@
 //! read from stdin (`--key-stdin`) or a file (`--key-file`).
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
 
 use ah_credentials::onboarding::{CollectorProbe, onboard_key_with};
@@ -266,6 +266,17 @@ async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
         Some(&write_policy),
     )
     .await?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the added account
+    // (`specs/Credential-Minting-and-Sync.md` § Deleting an account across
+    // devices, "A locked vault"). An onboarded key is an OpenCode account.
+    if outcome.changed {
+        crate::credentials::vault_bridge::drop_pending_removal(
+            &credentials,
+            &outcome.label,
+            &ah_credentials::AgentSoftware::Opencode,
+        )?;
+    }
     let policy_view = policy.as_ref().map(|(scope, _, restriction)| {
         serde_json::json!({
             "scope": scope,
@@ -356,6 +367,17 @@ async fn add_setup_token(
         }
         None => mint_setup_token(&credentials, &label, replace, args).await?,
     };
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the added account. A minted token's
+    // store (`store_minted_account`) has dropped it already; a pasted one is
+    // stored by `onboard_setup_token`, which knows nothing of the vault.
+    if outcome.changed {
+        crate::credentials::vault_bridge::drop_pending_removal(
+            &credentials,
+            &outcome.label,
+            &ah_credentials::AgentSoftware::Claude,
+        )?;
+    }
     if args.json {
         writeln!(std::io::stdout(), "{}", serde_json::to_value(&outcome)?)?;
     } else if !outcome.changed {
@@ -422,12 +444,19 @@ fn read_secret(args: &AddArgs, label: &str, help_url: Option<&str>) -> Result<St
             .with_context(|| format!("read the key file {}", path.display()))?;
         return Ok(text.trim().to_string());
     }
+    let hint = help_url.map(|url| format!(" (from {url})")).unwrap_or_default();
     if args.key_stdin {
-        let mut text = String::new();
+        if std::io::stdin().is_terminal() {
+            // Typed or pasted on a terminal: the shared secret prompt, without
+            // echo (CRED-AREQ11). A pipe is read to its end, as documented.
+            let key = ah_secret_prompt::prompt_secret(&format!("{label}{hint}, not shown: "))
+                .context("read the key from the terminal")?;
+            return Ok(key.trim().to_string());
+        }
+        let mut text = zeroize::Zeroizing::new(String::new());
         std::io::stdin().read_to_string(&mut text).context("read the key from stdin")?;
         return Ok(text.trim().to_string());
     }
-    let hint = help_url.map(|url| format!(" (from {url})")).unwrap_or_default();
     crate::credentials::amp::read_secret_on_terminal(
         &format!("{label}{hint}, not shown: "),
         "pass the key with --key-stdin or --key-file, or run the command on a terminal to type it",

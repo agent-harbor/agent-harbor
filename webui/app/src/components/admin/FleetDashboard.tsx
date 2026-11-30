@@ -27,7 +27,8 @@ import {
   groupByOs,
   type FleetHost,
   type FleetStatus,
-} from '~/viewmodel/fleet-vm';
+} from '@agent-harbor/webui-shared/viewmodel/fleet-vm';
+import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 // =============================================================================
 // Types
@@ -123,9 +124,9 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
     <button
       onClick={() => props.onClick?.(props.host.id)}
       class={`
-        w-full p-3 rounded-lg border transition-all duration-200
-        bg-surface-card/80 border-bdr
-        hover:bg-surface-hover/80 hover:border-brand-primary/20
+        w-full p-3 rounded-lg border transition-all duration-base
+        ${SESSION_CARD_SURFACE}
+        hover:bg-surface-hover
         text-left cursor-pointer
         focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary
       `}

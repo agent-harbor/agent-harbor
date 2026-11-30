@@ -18,6 +18,8 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_session_watch;
+pub mod cloud_sessions;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -47,7 +49,9 @@ pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
+pub mod extension_owner_grants;
 pub mod fork_sessions;
+pub mod group_commit;
 pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
@@ -107,6 +111,7 @@ pub mod tenant;
 #[path = "../tests/support/test_log.rs"]
 mod test_log;
 pub mod vault_storage;
+pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
@@ -115,14 +120,42 @@ pub mod workspace_catalog;
 pub mod workspace_feed;
 pub mod workspace_references;
 
+/// The log target of the hub's performance lines (`ah_hub_metrics::PERF_TARGET`;
+/// this crate does not depend on that one).
+pub const PERF_TARGET: &str = "ah_hub_perf";
+
+/// Report what an error of `sqlx` says about the hub's health: a pool acquire
+/// timeout (`PoolTimedOut`) is logged at WARN under [`PERF_TARGET`] with
+/// `event = "pool_acquire_timeout"`, which the subscriber's metrics layer
+/// counts as `ah_hub_db_pool_acquire_timeouts_total` (HHP-M1). `sqlx` names
+/// no pool in the error, so the pool is not known here.
+pub fn note_sqlx_error(error: &sqlx::Error) {
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        tracing::warn!(
+            target: PERF_TARGET,
+            event = "pool_acquire_timeout",
+            "timed out waiting for a pooled database connection"
+        );
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        note_sqlx_error(&error);
+        Error::Database(error)
+    }
+}
+
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Error type for database operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Built from a `sqlx::Error` through `From`, which reports a pool
+    /// acquire timeout ([`note_sqlx_error`]).
     #[error("Database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(sqlx::Error),
 
     #[error("Migration error: {message}")]
     Migration { message: String },
@@ -157,18 +190,22 @@ pub enum Error {
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 
     /// SDS3: the SQLite file is not plaintext (it is a SQLCipher file, the
-    /// daemon's encrypted `daemon.sqlite`) and the open carries no key.
-    /// Nothing was opened, created or changed. Only the daemon holds the
-    /// daemon key (decision 3c): a process that meets this reaches the
-    /// database through the daemon, or is handed the key by it.
+    /// daemon's encrypted `daemon.sqlite`) and the open has no key for it: the
+    /// process holds none, and could not load the daemon key
+    /// (`daemon_db_key::key_for_open`): it runs in an agent's sandbox, the
+    /// file is not a daemon database, or the keystore did not give the key.
+    /// Nothing was opened, created or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Who loads the daemon
+    /// key").
     #[error(
-        "{} is encrypted and this process has no key for it; only the Agent Harbor daemon \
-         opens it (reach it through the daemon)",
+        "{} is encrypted and the daemon key could not be loaded: {reason}",
         path.display()
     )]
     EncryptedWithoutKey {
         /// The file the open refused.
         path: std::path::PathBuf,
+        /// Why no key could be loaded. Never contains key material.
+        reason: String,
     },
 
     /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
@@ -193,6 +230,18 @@ pub enum Error {
         /// The live session holding it.
         holder_session_id: String,
     },
+
+    /// CLD-AREQ1: two copies of a cloud session's record hold different
+    /// values of one launch fact. The merge names the session and the field,
+    /// and nothing was written (`cloud_sessions::CloudSessionStore`).
+    #[error("{0}")]
+    CloudSessionConflict(ah_domain_types::cloud_session::MergeConflict),
+
+    /// CLD-AREQ1: a cloud session record that may not be stored (an invalid
+    /// session id, a field that is not one short line, secret-looking text).
+    /// Nothing was written.
+    #[error("{0}")]
+    CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
 }
 
 impl Error {
@@ -274,9 +323,10 @@ pub use account_limits::{
     AccountLimitStore, BatchMembers, CollectorExerciseState, CollectorStateRow,
     DeviceClientBinding, DeviceIngestProgress, DeviceRosterAccount, DeviceStatusRow,
     HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS, HISTORY_HOURLY_RETENTION_MS,
-    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LatestChange, LatestWindowRow,
-    LimitObservationRow, PruneReport, PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES,
-    RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+    HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport, LATEST_BINDING_REASON_MAX_LEN,
+    LatestBindingRow, LatestChange, LatestWindowRow, LimitObservationRow, PruneReport,
+    PulledWindowRow, REFRESHING_RESTATE_MS, REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow,
+    UnsyncedHold, WindowKey,
 };
 /// The hub's copy of each account's standing record
 /// (specs/Account-Onboarding.md § The standing record, MAS-AREQ8).
@@ -286,6 +336,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session watcher's rows, event log and sink checkpoints
+/// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
+pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
+/// The cloud-session registry (Claude-Code-Web.md § Registry, CLD-AREQ1).
+pub use cloud_sessions::{CloudSessionStore, StoredCloudSession};
 pub use credential_pool_claims::{
     CredentialPoolClaimStore, NewPoolClaim, PoolClaim, PoolClaimRelease, PoolClaimState,
     ReserveOutcome,
@@ -297,10 +352,11 @@ pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
-    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+    AbsoluteTopUpFault, BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, BudgetCeilingGap,
+    BudgetRaisedCeiling, BudgetTopUpAmount, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
+    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 /// The recorded state of each workspace's spend circuit breaker, one row per
 /// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
@@ -315,10 +371,10 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
-    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
-    RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK, session_launchers_on,
-    session_launchers_sql,
+    ACCOUNT_LIMITS_READ_SCOPE, ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal,
+    LLM_USAGE_WRITE_SCOPE, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
+    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow, SERVICE_TOKEN_SCOPES, SESSION_LAUNCHERS_CHUNK,
+    session_launchers_on, session_launchers_sql,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -431,6 +487,9 @@ pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,
     ORG_LEVEL_TEAM_KEY, ProfileBinding, PublishedRevision,
 };
+/// Each organization's owner grants record: its approvals of installed
+/// Extensions' capabilities and their install records.
+pub use extension_owner_grants::{ExtensionOwnerGrantsStore, OwnerGrantsRecord};
 /// Persisted per-command consent records for untrusted `[branch]` lifecycle
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
@@ -442,7 +501,7 @@ pub use imported_sessions::{
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
-    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord, RecordingUsageFold,
 };
 pub use repository_fetcher::{
     BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,
@@ -461,7 +520,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
+    SessionCardRow, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin,
+    WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -484,6 +544,10 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+pub use vcs_activity::{
+    VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore, VcsForgeLookup,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
@@ -869,6 +933,7 @@ pub use models::{
     RuntimeStore,
     SessionHandleFilter,
     SessionListFilter,
+    SessionListKey,
     SessionListPage,
     SessionRecord,
     SessionStore,
@@ -957,7 +1022,7 @@ pub use chat_history::{
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
     KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
-    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource, read_master_key_file,
 };
 
 #[cfg(test)]
@@ -1134,6 +1199,7 @@ mod integration_tests {
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
+            origin_front_end: Default::default(),
             governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();

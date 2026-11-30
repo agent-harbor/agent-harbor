@@ -502,7 +502,17 @@ async fn pause_does_not_cancel_inflight_runs() {
         ConcurrencyPolicy::Allow,
     );
     store.create_task(&task).await.unwrap();
-    let in_flight = make_in_flight_run(&task, RunState::Running);
+    // No downstream task: the server's runner tracks every running run whose
+    // downstream task it can name, and a downstream task that does not exist
+    // fails the run (`scheduled_launch::task_outcome`). The fixture's task id
+    // names no task, so a runner pass between this insert and the assertion
+    // would fail the run for a reason that has nothing to do with the pause
+    // (it did whenever the server started quickly enough for the runner's
+    // first pass to come after the insert).
+    let in_flight = ScheduledTaskRun {
+        target_task_id: None,
+        ..make_in_flight_run(&task, RunState::Running)
+    };
     store.create_run(&in_flight).await.unwrap();
 
     let http = reqwest::Client::new();

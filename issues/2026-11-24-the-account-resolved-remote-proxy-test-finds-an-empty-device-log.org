@@ -1,0 +1,42 @@
+#+TITLE: The account-resolved remote proxy test finds the device's agent-harbor.log empty
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-24
+  :observed_in: agent-harbor @ b402967cb2 (branch m12c-account-stories, merged with origin/agents 9f6d5ea360)
+  :host: nixos-ci-bare-002
+  :area: crates/ah-cli/tests/remote_llm_proxy_e2e.rs (e2e_remote_proxy_account_resolved_on_proxy_host), crates/ah-cli/src/test_env.rs (AH_LOG_FILE)
+  :END:
+
+* Observed
+
+  =cargo nextest run -p ah-cli --test remote_llm_proxy_e2e e2e_remote_proxy_account_resolved_on_proxy_host=
+  (through =scripts/run-test-suite.sh=, inside =nix develop=) fails at its device-log check.
+
+  What passes, in the same run: the launch naming a proxy-host-only account
+  succeeds (exit 0, request status 200); the replay provider receives that
+  account's key and not the host default's; the proxy records the capture
+  session under that account; the agent holds only the placeholder.
+
+  What fails: the check that the device's log has one launch line
+  ("the remote LLM proxy bound the launch to an account", written by
+  =log_capture_session_opened= in =crates/ah-cli/src/agent/remote_llm_proxy.rs=).
+  The test reads every file named =agent-harbor*.log= under the device's home.
+  The file exists and is empty: =<run dir>/ah-logs/agent-harbor.log= is 0 bytes,
+  and no file in the run contains the line. The test sets =AH_LOG_FILE= to that
+  path (=crates/ah-cli/src/test_env.rs=) and =RUST_LOG=info= for the launch.
+
+* Expected
+
+  The =ah= process that launches the agent writes its INFO lines, including
+  the account binding, to =AH_LOG_FILE=, and the file holds them when the
+  launch returns. Nothing in =specs/Remote-LLM-Proxy-Account-Selection.md=
+  § Affinity changes this; the operator's log line is specified there.
+
+* Notes
+
+  Not diagnosed. Candidates, unchecked: the file appender's buffer is not
+  flushed before the process exits; the log level or filter is not applied to
+  the launching process; the log path is resolved differently in the launched
+  process than the test expects.

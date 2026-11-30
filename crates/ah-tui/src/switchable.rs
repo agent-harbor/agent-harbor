@@ -38,8 +38,7 @@ use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
-    INBOX_STEPS, LIVE_RECORDER_COMMANDS, LeaderForm, leader_followers_offering,
-    live_status_shortcuts,
+    INBOX_STEPS, LeaderForm, leader_followers_offering, live_status_shortcuts, session_commands,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -59,6 +58,9 @@ use crate::view_model::agent_session_model::{
 use crate::view_model::picker::PickerInput;
 use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
+};
+pub use crate::workspace_tools::{
+    ToolOpening, UnconfiguredWorkspaceTools, WorkspaceTool, WorkspaceToolError, WorkspaceTools,
 };
 use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 
@@ -591,6 +593,11 @@ pub struct SwitchableSession {
     /// The status row widgets Extensions contribute, whose panels open as
     /// status-row popups (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ9).
     status_widgets: crate::status_widgets::StatusWidgetHost,
+    /// The id of the session this viewer shows, which each contributed
+    /// widget's plugin is told with the view (protocol 1.4,
+    /// `specs/Plugin-Framework.md` § Per-viewer slot content); `None` until
+    /// the launcher names it, and then no plugin is told anything.
+    viewed_session: Option<String>,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
     /// What brings an inbox item's own pane to the front before Next
@@ -598,6 +605,13 @@ pub struct SwitchableSession {
     /// Next does to the screen", the 2026-11-19 amendment); `None`: every
     /// step follows here.
     navigator: Option<crate::external_focus::PaneNavigator>,
+    /// The port the workspace tools' commands open the tools through
+    /// (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2):
+    /// leader `t`, `g`, `e` and the palette's "Open another …". It also says
+    /// which tools are configured, for the leader-mode row. Every tool is
+    /// unconfigured until a launcher injects one
+    /// ([`Self::set_workspace_tools`]).
+    workspace_tools: Box<dyn WorkspaceTools>,
 
     // ── The hardware cursor (`specs/ah-agent-record.md` §6.0.6) ──
     /// The cursor the most recent [`Self::render`] decided.
@@ -815,8 +829,10 @@ impl SwitchableSession {
             account_switch_layout: None,
             versions: crate::view_model::version_popup::VersionPopupModel::default(),
             status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
+            viewed_session: None,
             inbox: None,
             navigator: None,
+            workspace_tools: Box::new(UnconfiguredWorkspaceTools),
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
         };
@@ -1041,7 +1057,7 @@ impl SwitchableSession {
     /// the row or the popup must be drawn again (an answer arrived, or the
     /// countdown's minute changed).
     pub fn tick_account(&mut self) -> bool {
-        self.activity.session_usage().tick_account()
+        self.activity.session_usage_mut().tick_account()
     }
 
     /// Close the open status-row popup; the version popup's requests still
@@ -1125,10 +1141,17 @@ impl SwitchableSession {
     /// the session's account, or with the popup closed. Nothing is sent to
     /// the hub until the operator confirms.
     pub fn open_account_switch(&mut self) {
+        self.open_account_switch_to(None);
+    }
+
+    /// The Switch Account confirmation with `to` highlighted (M9e: a viewer
+    /// intent for `agent-harbor://account/switch?to=...`). Opens only as
+    /// [`Self::open_account_switch`] does.
+    pub fn open_account_switch_to(&mut self, to: Option<&str>) {
         if !self.account_popup_open() {
             return;
         }
-        self.account_switch = AccountSwitchFlow::open(self.activity.session_usage());
+        self.account_switch = AccountSwitchFlow::open_to(self.activity.session_usage(), to);
     }
 
     /// A key while the account picker is open: it takes every key
@@ -1231,9 +1254,17 @@ impl SwitchableSession {
         &mut self.status_widgets
     }
 
+    /// Name the session this viewer shows (`None`: none), which each
+    /// contributed widget's plugin is told with the view from the next frame
+    /// on (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets).
+    pub fn set_viewed_session(&mut self, session: Option<String>) {
+        self.viewed_session = session.filter(|s| !s.is_empty());
+    }
+
     /// Apply what the plugin host sent since the last frame and give both
-    /// views the widgets their rows may show. Returns whether anything
-    /// changed.
+    /// views the widgets their rows may show, then tell the host which
+    /// widgets the active view shows, for which session and in which view
+    /// (protocol 1.4). Returns whether anything changed.
     pub fn pump_status_widgets(&mut self) -> bool {
         let open_panel = match self.status_popup.as_ref().map(StatusPopup::kind) {
             Some(StatusPopupKind::Panel {
@@ -1241,11 +1272,55 @@ impl SwitchableSession {
             }) => Some(contribution_id.as_str()),
             _ => None,
         };
-        let changed = self.status_widgets.pump(std::time::Instant::now(), open_panel);
+        let now = std::time::Instant::now();
+        let changed = self.status_widgets.pump(now, open_panel);
         if changed {
             self.sync_status_widgets();
         }
+        // A widget's refused intent is said in the relay notice's place, in
+        // whichever view is shown (INT-AREQ7).
+        for notice in self.status_widgets.take_notices() {
+            self.native.status_template().announce_widget(notice.clone(), now);
+            self.activity.status_template().announce_widget(notice, now);
+        }
+        let (template, view) = self.active_status_template(now);
+        self.status_widgets.sync_viewer(
+            self.viewed_session.as_deref(),
+            view,
+            &template,
+            self.native.terminal_cols,
+        );
         changed
+    }
+
+    /// The template the active view lays its row out from now, and the view.
+    fn active_status_template(
+        &self,
+        now: std::time::Instant,
+    ) -> (
+        crate::view::status_bar::StatusTemplate,
+        crate::view::status_bar::StatusView,
+    ) {
+        match self.active {
+            ActiveUi::Native => {
+                let view = self.native.status_view();
+                let template = self
+                    .native
+                    .status_template()
+                    .resolve(view, self.native.contributed_widgets(), now)
+                    .0;
+                (template, view)
+            }
+            ActiveUi::Activity => {
+                let view = crate::view::status_bar::StatusView::Activity;
+                let template = self
+                    .activity
+                    .status_template()
+                    .resolve(view, self.activity.contributed_widgets(), now)
+                    .0;
+                (template, view)
+            }
+        }
     }
 
     fn sync_status_widgets(&mut self) {
@@ -1258,29 +1333,7 @@ impl SwitchableSession {
     /// view's template (SVSB-AREQ9); a panel opens as the status-row popup
     /// anchored to the widget.
     fn activate_contributed_widget(&mut self, index: usize) {
-        let now = std::time::Instant::now();
-        let template = match self.active {
-            ActiveUi::Native => {
-                self.native
-                    .status_template()
-                    .resolve(
-                        self.native.status_view(),
-                        self.native.contributed_widgets(),
-                        now,
-                    )
-                    .0
-            }
-            ActiveUi::Activity => {
-                self.activity
-                    .status_template()
-                    .resolve(
-                        crate::view::status_bar::StatusView::Activity,
-                        self.activity.contributed_widgets(),
-                        now,
-                    )
-                    .0
-            }
-        };
+        let (template, _) = self.active_status_template(std::time::Instant::now());
         match self.status_widgets.activate(&template, index) {
             crate::status_widgets::WidgetActionOutcome::PanelOpened(contribution_id) => {
                 self.status_popup = Some(crate::status_widgets::StatusWidgetHost::panel_popup(
@@ -1824,6 +1877,14 @@ impl SwitchableSession {
     /// keeps catching up while the native viewer is shown.
     pub fn feed_session_event(&mut self, event: &ah_core::SessionEvent) -> bool {
         let changed = self.activity.handle_session_event(event);
+        // The session host's published prevented-halts count reaches BOTH
+        // views, like the snapshot mode does ([`Self::set_fs_snapshot_mode`]):
+        // the Activity model adopted it above, and the native viewer — which
+        // consumes no session events of its own, only PTY bytes and setters —
+        // is told here. Neither counts anything (PHM-AREQ1).
+        if let ah_core::SessionEvent::PreventedHalts { count, .. } = event {
+            self.native.set_halts_prevented(*count as usize);
+        }
         // Keep the native footer's `N% ctx` in lockstep with the Activity
         // model's.
         self.sync_native_context_percent();
@@ -2793,6 +2854,33 @@ impl SwitchableSession {
         self.inbox = source;
     }
 
+    /// Open the workspace tools through `tools` (TWT-AREQ2): the port the
+    /// followers `t`, `g`, `e` and the palette's "Open another …" call, and
+    /// what the leader-mode row asks which tools are configured.
+    pub fn set_workspace_tools(&mut self, tools: Box<dyn WorkspaceTools>) {
+        self.workspace_tools = tools;
+        self.refresh_live_status();
+    }
+
+    /// Open `tool` as `opening` asks through the workspace tools port. A
+    /// tool with no command configured is not handed to the port: the status
+    /// row says it is not configured and names the key to set (TWT-AREQ2);
+    /// so does a failure the port reports. Both are said in the notice's
+    /// place, in whichever view is shown, for the template notice's time.
+    fn open_workspace_tool(&mut self, tool: WorkspaceTool, opening: ToolOpening) {
+        let result = if self.workspace_tools.is_configured(tool) {
+            self.workspace_tools.open(tool, opening)
+        } else {
+            Err(WorkspaceToolError::NotConfigured(tool))
+        };
+        if let Err(error) = result {
+            let notice = error.to_string();
+            let now = std::time::Instant::now();
+            self.native.status_template().announce_widget(notice.clone(), now);
+            self.activity.status_template().announce_widget(notice, now);
+        }
+    }
+
     /// Push the live status-row additions onto the native view model, which
     /// draws them (`LiveStatusRow`). A no-op outside the live recorder.
     fn refresh_live_status(&mut self) {
@@ -2805,6 +2893,7 @@ impl SwitchableSession {
                 leader_followers_offering(
                     &keymap,
                     self.activity.session_usage().account_popup_offered(),
+                    &self.workspace_tools.configured(),
                 )
             }),
             version_item: self.leader_pending.then(|| self.versions.item_version()),
@@ -2899,8 +2988,9 @@ impl SwitchableSession {
     }
 
     /// The live-recorder command `key` is bound to (a follower of the leader):
-    /// a command of [`LIVE_RECORDER_COMMANDS`] by its own key or its mnemonic
-    /// follower, or an inbox step while an inbox source is attached.
+    /// a command of [`crate::live_keys::LIVE_RECORDER_COMMANDS`] or
+    /// [`crate::live_keys::WORKSPACE_TOOL_COMMANDS`] by its own key or its
+    /// mnemonic follower, or an inbox step while an inbox source is attached.
     fn live_command_for(
         &self,
         keymap: &crate::settings::KeymapConfig,
@@ -2911,8 +3001,7 @@ impl SwitchableSession {
         // without snapshots) does nothing rather than run the next command
         // whose binding it also matches (`Ctrl+Shift+S` would match the
         // search's `Ctrl+S`).
-        LIVE_RECORDER_COMMANDS
-            .iter()
+        session_commands()
             .find(|cmd| {
                 keymap.matches(cmd.operation, key)
                     || cmd.mnemonic.is_some_and(|follower| keymap.matches(follower, key))
@@ -2981,6 +3070,20 @@ impl SwitchableSession {
             }
             KeyboardOperation::InboxNext => self.step_inbox(InboxStep::Next),
             KeyboardOperation::InboxPrev => self.step_inbox(InboxStep::Prev),
+            // The workspace tools (TWT-AREQ2), from either view: the port
+            // opens them beside the session, so the view stays as it is and
+            // nothing reaches the agent.
+            KeyboardOperation::OpenWorkspaceTerminal
+            | KeyboardOperation::OpenWorkspaceChanges
+            | KeyboardOperation::OpenWorkspaceEditor
+            | KeyboardOperation::OpenNewWorkspaceTerminal
+            | KeyboardOperation::OpenNewWorkspaceChanges
+            | KeyboardOperation::OpenNewWorkspaceEditor => {
+                if let Some((tool, opening)) = WorkspaceTool::for_operation(operation) {
+                    self.open_workspace_tool(tool, opening);
+                }
+                LiveKeyOutcome::Consumed
+            }
             // Closing the session and focusing the dashboard act from either
             // view.
             KeyboardOperation::CloseSessionToDashboard | KeyboardOperation::FocusDashboard => {
@@ -3000,7 +3103,7 @@ impl SwitchableSession {
     }
 
     fn open_palette(&mut self) {
-        let entries = crate::live_keys::palette_entries(
+        let entries = crate::live_keys::session_palette_entries(
             &self.settings.keymap(),
             self.live_command_availability(),
             self.leader_form,
@@ -3079,9 +3182,9 @@ impl SwitchableSession {
 
     /// The key after the leader (LRK-AREQ3): the leader again writes one
     /// leader to the agent, `Esc` cancels, `h` (`keys:open-command-palette`)
-    /// or `?` opens the palette, a mnemonic follower (`c`, `$`, `t`) or a
-    /// command's key (one of [`LIVE_RECORDER_COMMANDS`], the one table the
-    /// palette lists too) runs its command, any other key is discarded.
+    /// or `?` opens the palette, a mnemonic follower (`c`, `$`, `Tab`, `t`,
+    /// `g`, `e`) or a command's key (one of [`session_commands`], the tables
+    /// the palette lists too) runs its command, any other key is discarded.
     ///
     /// In the Agent Activity view, where bare keys are already Agent Harbor's,
     /// the leader changes nothing: the follower acts as the bare key does
@@ -3118,8 +3221,7 @@ impl SwitchableSession {
             return Ok(LiveKeyOutcome::Consumed);
         }
         // The mnemonic followers act the same over either view.
-        let mnemonic = LIVE_RECORDER_COMMANDS
-            .iter()
+        let mnemonic = session_commands()
             .find(|cmd| cmd.mnemonic.is_some_and(|follower| keymap.matches(follower, &key)));
         if let Some(cmd) = mnemonic {
             return self.run_live_command(cmd.operation, switch);

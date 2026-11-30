@@ -98,6 +98,9 @@ nix = { workspace = true, features = [
   "fs",
   "ioctl",
   "net",
+  # `unshare` in the session-subset fixtures that
+  # `tests/wa3b_session_subsets_per_provider_e2e.rs` shares.
+  "sched",
   "socket",
   "term",
   "uio",
@@ -452,6 +455,9 @@ ah-bot-manager = { workspace = true }
 # outbox and sender run the client runtime (`breakage_reports_cmd`).
 ah-breakage-report = { workspace = true, features = ["client"] }
 ah-browser-detect = { workspace = true }
+# `ah cloud list|status|log|send`: the cloud-session API client and state
+# mapping (specs/3rd-Party-Agents/Claude-Code-Web.md § Commands).
+ah-claude-cloud = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }
@@ -513,7 +519,10 @@ ah-git-remote-identity = { workspace = true }
 ah-hang-diag = { workspace = true }
 # SDS9: `ah history sync` reports and the Apple Messages store reader.
 ah-history-adapters = { workspace = true }
+# The runtime builder (named threads, bounded blocking pool; HHP-M1).
+ah-hub-metrics = { workspace = true }
 ah-identity-provider = { workspace = true, features = ["spiffe", "vault"] }
+ah-intents = { workspace = true }
 ah-ipc = { workspace = true }
 # SDS21: `ah health` reports the Tier-1 key-custody protection level and the
 # budget it tightens to (`health::key_custody`).
@@ -562,9 +571,13 @@ ah-project-materializer = { workspace = true }
 # Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
 # shared with the REST server (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+# WA3b: `ah agent workspace finish-subset` carries out a session subset's
+# finishing plan inside its branch (`ah_session_subset::finish_subset`).
+ah-session-subset = { workspace = true }
 # Agent Session Supervision §3.3: the daemon reads the `[supervision]` keys
 # and hands them to the runners it starts (`daemon::supervision_settings`).
 ah-session-supervision = { workspace = true }
+ah-unix-image = { workspace = true }
 
 # HTTP client
 ah-proxy-ca-custody = { workspace = true }
@@ -595,6 +608,8 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
+# CRED-AREQ11: every prompt that reads a secret (no echo on a terminal).
+ah-secret-prompt = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
 ah-server = { workspace = true }
 ah-snapshot-service = { workspace = true }
@@ -615,6 +630,9 @@ ah-vault-crypto = { workspace = true }
 # M4 `ah credentials sync` pushes/pulls vault objects through the platform
 # blind relay using the bearer token `ah login` stored.
 ah-vault-sync-client = { workspace = true }
+# VAM-M1: `ah vcs-activity show|status` render the VCS activity metrics
+# consumer's last report, and the daemon applies `[vcs-activity-metrics]`.
+ah-vcs-activity = { workspace = true }
 ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
@@ -794,6 +812,9 @@ ah-account-limits = { workspace = true, features = ["test-support"] }
 # Credential-Automation M17: `credential_enrollment_m17` signs an assertion
 # with the passkey `ah credentials enroll` sealed, for the mock RP to verify.
 ah-authenticator = { workspace = true }
+# WA3b (`tests/finish_subset.rs`): a real cache artifact, produced and
+# exported by the shipped backend, for the finishing helper to import.
+ah-cache-algebra = { workspace = true }
 # `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
 # command-trace shim from the build directory; `testing::require_fresh`
 # refuses a stale one rather than letting the test pass vacuously.

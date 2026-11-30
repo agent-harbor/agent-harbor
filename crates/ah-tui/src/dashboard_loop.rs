@@ -80,6 +80,13 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     if let Some(source) = deps.account_limits.clone() {
         view_model.set_account_limits_source(source);
     }
+    // A.10a: tell the server whether the user is at this terminal, for as
+    // long as the dashboard runs (dropped, and so withdrawn, on exit).
+    let attention = deps
+        .inbox
+        .as_ref()
+        .and_then(|source| source.attention_api())
+        .map(crate::attention::AttentionReporter::spawn);
     if let Some(source) = deps.inbox.clone() {
         view_model.set_inbox_source(source);
     }
@@ -264,6 +271,14 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     Err(_) => break,
                 };
 
+                if let Some(reporter) = &attention {
+                    match &event {
+                        Event::FocusGained => reporter.focus(true),
+                        Event::FocusLost => reporter.focus(false),
+                        Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => reporter.input(),
+                        _ => {}
+                    }
+                }
                 match event {
                     Event::Key(key) => {
                         // Update input state tracking
@@ -835,7 +850,10 @@ fn resolve_rest_context() -> Option<(ah_rest_client::RestClient, String)> {
     }
     let org = std::env::var("AH_PLATFORM_ORG").ok().filter(|s| !s.trim().is_empty())?;
 
-    let auth = match std::env::var("AH_API_KEY").ok().filter(|s| !s.trim().is_empty()) {
+    let auth = match ah_proc_contain::server_secrets::var("AH_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(key) => ah_rest_client::AuthConfig::with_api_key(key),
         None => ah_rest_client::AuthConfig::default(),
     };

@@ -569,6 +569,8 @@ impl PayloadSnapshot {
                 );
             }
         }
+        let mut ui_plugin_intents = std::collections::BTreeMap::new();
+        let mut ui_plugin_ids = std::collections::BTreeMap::<String, String>::new();
         for plugin in &manifest.ui_plugins {
             let (parent, name) = parent_dir(root, &plugin.path, false)?;
             capture.tree(&child_dir(&parent, &name)?, &plugin.path)?;
@@ -589,14 +591,40 @@ impl PayloadSnapshot {
                         plugin.path
                     )
                 })?;
-            ensure!(
-                plugin_manifest
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| !s.is_empty()),
-                "ui_plugin '{}' ah-plugin.json is missing a string 'id'",
-                plugin.path
-            );
+            let plugin_id = plugin_manifest
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ui_plugin '{}' ah-plugin.json is missing a string 'id'",
+                        plugin.path
+                    )
+                })?;
+            // The plugin host runs a plugin under its manifest id, so two UI
+            // plugins of one Extension sharing an id could not both run, and
+            // a grant could not say which one it meant.
+            if let Some((other, _)) = ui_plugin_ids.iter().find(|(_, id)| *id == plugin_id) {
+                bail!(
+                    "ui_plugins '{other}' and '{}' both declare ah-plugin.json id '{plugin_id}'",
+                    plugin.path
+                );
+            }
+            ui_plugin_ids.insert(plugin.path.clone(), plugin_id.to_string());
+            // Its intent-form requests (`specs/Intents.md` § Capabilities):
+            // captured from these bytes, never reopened from disk, and an
+            // unknown form or scope fails the install here.
+            let intents =
+                crate::intent_requests::intent_requests_of_plugin_manifest(&plugin_manifest)
+                    .with_context(|| {
+                        format!(
+                            "ui_plugin '{}' ah-plugin.json has an invalid capabilities.intents",
+                            plugin.path
+                        )
+                    })?;
+            if !intents.is_empty() {
+                ui_plugin_intents.insert(plugin.path.clone(), intents);
+            }
         }
         let mut active_proxy_inspection = Vec::new();
         // Executables the payload must carry with execution intent: Active
@@ -701,7 +729,14 @@ impl PayloadSnapshot {
             capture.executables.clear();
         }
         Ok(Self {
-            extra: Extra::from_captured(manifest, raw, address, active_proxy_inspection),
+            extra: Extra::from_captured(
+                manifest,
+                raw,
+                address,
+                active_proxy_inspection,
+                ui_plugin_intents,
+                ui_plugin_ids,
+            ),
             manifest_filename,
             files: capture.files,
             directories: capture.directories,

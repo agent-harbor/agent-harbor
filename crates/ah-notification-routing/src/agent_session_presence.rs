@@ -49,6 +49,28 @@ use crate::agent_event::EventId;
 use crate::agent_event_queue::{QueueError, forwarded, unexpected_reply};
 use crate::queue_forward::{QueueWrite, QueueWriteForwarder, QueueWriteReply};
 
+/// A read-only pool on the daemon database at `database` for a process that
+/// owns no part of it (the LLM API proxy; RA-M7b): one connection, opened when
+/// a read needs it and closed after 5 s idle, so the process holds no
+/// descriptor on the file between reads. It never creates the file and never
+/// migrates it: a missing database is an error, not an empty one. The process's
+/// connect hook keys the daemon's encrypted file (SDS3), as it does for
+/// `NotificationStore::open_at_url`.
+pub async fn open_read_only_pool(database: &Path) -> Result<SqlitePool, sqlx::Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(database)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(Duration::from_secs(2));
+    let options = crate::store::apply_sqlite_connect_hook(database, options);
+    SqlitePoolOptions::new()
+        .min_connections(0)
+        .max_connections(1)
+        .idle_timeout(Some(Duration::from_secs(5)))
+        .connect_with(options)
+        .await
+}
+
 /// The reader name a session's own `ah agent monitor` records its presence
 /// under in `agent_session_reader_cursors`.
 pub const MONITOR_READER: &str = ah_domain_types::notification_readers::MONITOR_READER;
@@ -109,14 +131,8 @@ impl MonitorPresence {
     /// never migrates it: a missing database is an error the caller reports,
     /// not an empty one that would answer "nothing attached" forever.
     pub async fn open_read_only(database: &Path) -> Result<Self, QueueError> {
-        let options = SqliteConnectOptions::new()
-            .filename(database)
-            .read_only(true)
-            .create_if_missing(false)
-            .busy_timeout(Duration::from_secs(2));
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
         Ok(Self {
-            pool,
+            pool: open_read_only_pool(database).await?,
             forwarder: None,
         })
     }
@@ -354,6 +370,78 @@ impl MonitorPresence {
         .fetch_optional(&self.pool)
         .await?;
         Ok(updated_at.is_some_and(|updated_at| heartbeat_is_fresh(&updated_at, now)))
+    }
+}
+
+/// The state of a session's own-monitor presence record at one moment
+/// ([`MonitorPresence::observe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceRecord {
+    /// No record: no own monitor ever ran, or the last one withdrew when its
+    /// stream ended.
+    Absent,
+    /// A heartbeat younger than [`MONITOR_PRESENCE_TTL`]: a monitor is
+    /// attached.
+    Fresh,
+    /// A record whose last heartbeat (`updated_at`, as stored) is older than
+    /// [`MONITOR_PRESENCE_TTL`], or does not parse: the monitor that wrote it
+    /// died without withdrawing.
+    Stale {
+        /// The record's stored heartbeat stamp. It names the dead monitor's
+        /// last sign of life, so one dead monitor is one stale record.
+        updated_at: String,
+    },
+}
+
+/// What [`MonitorPresence::observe`] reads about a session's own monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorObservation {
+    /// The presence record.
+    pub presence: PresenceRecord,
+    /// The furthest event the session's own monitor has ever written out
+    /// (the [`MONITOR_DELIVERED_READER`] row), [`crate::agent_event::NO_EVENT_SEEN`]
+    /// when it has written none.
+    pub delivered: EventId,
+}
+
+impl MonitorPresence {
+    /// Read the session's own-monitor presence record and how far its
+    /// monitors have delivered (`monitor-delivered`), for the proxy's re-arm
+    /// of an ended watch (`specs/Agent-Notification-Channel.md` § "Keeping the
+    /// monitor armed: proxy re-arm after expiry"): a stale record keys a
+    /// re-arm, and the delivered position is its `--since`.
+    pub async fn observe(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<MonitorObservation, QueueError> {
+        let rows: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT reader, last_id, updated_at FROM agent_session_reader_cursors \
+             WHERE org_id = ? AND session_id = ? AND reader IN (?, ?)",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(MONITOR_READER)
+        .bind(MONITOR_DELIVERED_READER)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut observation = MonitorObservation {
+            presence: PresenceRecord::Absent,
+            delivered: crate::agent_event::NO_EVENT_SEEN,
+        };
+        for (reader, last_id, updated_at) in rows {
+            if reader == MONITOR_READER {
+                observation.presence = if heartbeat_is_fresh(&updated_at, now) {
+                    PresenceRecord::Fresh
+                } else {
+                    PresenceRecord::Stale { updated_at }
+                };
+            } else if let Ok(delivered) = EventId::try_from(last_id) {
+                observation.delivered = delivered;
+            }
+        }
+        Ok(observation)
     }
 }
 

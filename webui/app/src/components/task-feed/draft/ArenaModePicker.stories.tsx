@@ -11,7 +11,10 @@
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { createSignal } from 'solid-js';
 import { StorybookProviders } from '../../../stories/MockProviders';
-import { ArenaModePicker, ArenaModeBadge } from './ArenaModePicker';
+import {
+  ArenaModePicker,
+  ArenaModeBadge,
+} from '@agent-harbor/webui-shared/components/task-feed/draft/ArenaModePicker';
 import type { ArenaMode } from '@agent-harbor/rest-client';
 
 // =============================================================================

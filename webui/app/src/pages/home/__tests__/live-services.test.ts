@@ -21,6 +21,9 @@ vi.mock('../../../lib/api', () => ({
   apiClient: {
     listAgents: () => Promise.resolve([]),
     listSessions: () => Promise.resolve({ items: [] }),
+    // The coding task's launch (POP-29): the repositories and connected servers.
+    listRepositories: () => Promise.resolve({ items: [] }),
+    listFleetServers: () => Promise.resolve({ servers: [] }),
   },
 }));
 vi.mock('@solidjs/router', () => ({

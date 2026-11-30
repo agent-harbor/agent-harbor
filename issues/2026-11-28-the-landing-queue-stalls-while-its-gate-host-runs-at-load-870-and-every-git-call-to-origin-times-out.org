@@ -1,0 +1,31 @@
+#+TITLE: The landing queue stalls while its gate host runs at load 870 and every git call to origin times out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: landing queue on gate host =nixos-ci-bare-004= (pid 1652419, running since 2026-11-27T20:19:56Z)
+  :area: =scripts/land_queue.py=, the gate host
+  :END:
+
+* Observed
+
+  At 2026-11-27T22:47Z =python3 scripts/land_queue.py status= reported the
+  queue =STALE= (heartbeat 146 min old), depth 34 ready candidates, and the
+  last landing at 13:07Z (=vuc-plan-d2@8d1ee6326d93= as =a3e76ee6a60b=). The
+  pushes of =status-bar-m9b= at =48da7e8c03= (21:20Z) and =aca31b2e6e=
+  (22:30Z) were neither landed nor bounced.
+
+  On the gate host, read-only: the unit was =active=; =uptime= showed a load
+  average of 871 / 845 / 790; and the journal repeated, every 30 to 120 s:
+
+  #+begin_example
+  land-queue: hold: cannot list the holds: git ls-remote origin refs/landing/hold/nixos-ci-bare-004/* timed out after 30 s
+  land-queue: lease renewal failed: git ls-remote -- origin refs/landing/agent-harbor/lease timed out after 120 s
+  land-queue: hold: push of 866e89c3...:refs/landing/hold/nixos-ci-bare-004/... failed: ... timed out after 30 seconds
+  #+end_example
+
+  So the queue is alive but cannot renew its lease or hold =agents=, and
+  nothing lands until the host's load falls.
+
+* Nothing was restarted or signalled; the coordinator (ah-status-row) was told.

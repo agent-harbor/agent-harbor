@@ -1,0 +1,179 @@
+{
+ "schema": "voice-poc.latency.talker-cpushares-ab-prereg.v1",
+ "title": "gpu-server-002 talker with the first-delta fix: --cpu-shares 1024 (A) against 8192 (B), re-run with a high-load block",
+ "plan": "the re-run of the CPU-weight A/B (talker_cpushares_ab_prereg.json, commit d3abcc867fa4; results/2026-11-26-gpu2-talker-cpushares-ab.md) against the talker with the first-delta fix (talker/README.md, 'The first delta after the trim'); ~/vuc-work.noindex/brief-chunk.md",
+ "approved": "2026-11-26 by Zahary Karadjov (the stall bar, (a): keep zero stalls and fix the first chunk so that the first delta carries at least 0.5 s of sound, one restart under the gpu2 lock, then re-run the A/B, with a high-load block (load1 >= 48) if possible; vuc-first-wave-answers-2026-11-25-addendum.md, 'The stall bar, and after C9')",
+ "registered": "2026-11-26, committed before any measured reply of talker_cpushares_ab.py --prereg PoC/voice-mode/latency/talker_first_delta_ab_prereg.json",
+ "rerun_of": {
+  "prereg": "PoC/voice-mode/latency/talker_cpushares_ab_prereg.json",
+  "commit": "d3abcc867fa4cf53f1e2f7b43bc53d6457e3d470",
+  "unchanged": "prompts, warm-up, arms, the --cpu-shares change, block order, replies per block, metrics, pass bar, comparison, follow-up D and the validity conditions; added: the talker sources and settings of the fix, the first-delta audio metric (reported, not judged) and the high-load block"
+ },
+ "talker": {
+  "url": "ws://gpu-server-002.home.arpa:8770/v1/realtime",
+  "health": "http://gpu-server-002.home.arpa:8770/health",
+  "host": "gpu-server-002",
+  "container": "voice-talker",
+  "sources": {
+   "server.py": "556a208c9460",
+   "onset.py": "ea0ec5c6e8c1",
+   "minicpm.py": "da129b44f8a7"
+  },
+  "env": "TALKER_PROFILE=1 (the driver's redeploy), TALKER_NICE=-20, TALKER_FIRST_DELTA_MIN unset (the default: the backend's first_chunk_secs, 0.56 s with TALKER_FIRST_CHUNK 14)",
+  "decoding": "the talker's default text decoding (sample), as VMP-M1 measured; the bench never sends x_text_decoding",
+  "sources_commit": "9481b863025 (fix(voice-poc): first talker delta holds first_chunk_secs after trim)",
+  "health_settings": {
+   "first_delta_min_secs": 0.56,
+   "first_delta_min_source": "first_chunk_secs",
+   "first_chunk": 14,
+   "wav_chunk": 12,
+   "min_topup_chunk": 5
+  }
+ },
+ "prompts": {
+  "source": "PoC/voice-mode/latency/first_audio.py PROMPTS and INSTRUCTIONS (the checker reads both from that file and compares)",
+  "count": 10,
+  "warmup": "Hello!",
+  "warmup_note": "each block opens its own connection, sends session.update with first_audio.INSTRUCTIONS and turn_detection null, and asks the warm-up prompt unmeasured, so every block's measured replies follow the same context"
+ },
+ "arms": {
+  "A": {
+   "cpu_shares": 1024,
+   "what": "Docker's default CPU weight (cgroup v2 cpu.weight 100, the same as each CI runner service)"
+  },
+  "B": {
+   "cpu_shares": 8192,
+   "what": "the weight voice-stt and voice-tts run with"
+  }
+ },
+ "change": "between blocks only: ssh gpu-server-002 docker update --cpu-shares <N> voice-talker (no restart); verified by docker inspect HostConfig.CpuShares and the scope's cpu.weight before the block's first reply",
+ "order": {
+  "blocks": [
+   "A",
+   "B",
+   "A",
+   "B",
+   "A",
+   "B",
+   "A",
+   "B"
+  ],
+  "replies_per_block": 5,
+  "prompt_indices": [
+   [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   [
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   [
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   [
+    5,
+    6,
+    7,
+    8,
+    9
+   ],
+   [
+    5,
+    6,
+    7,
+    8,
+    9
+   ]
+  ],
+  "replies_per_arm": 20,
+  "note": "each arm asks every prompt twice; block pair k (blocks 2k-1, 2k) asks the same five prompts in both arms, back to back"
+ },
+ "metrics": {
+  "rtf": "per reply, from the talker's own log line 'response <id> <status>: ... first audio F, done D, audio S': S / (D - F), the speech's seconds per wall second from the first audio to the end of the reply. Primary metric. Undefined (excluded and counted) when D - F <= 0",
+  "rtf_client": "per reply, from the client: audio seconds received / (response.done arrival - first response.audio.delta arrival); reported beside rtf as a cross-check, not judged",
+  "first_audio": "per reply, the talker log's first audio (seconds from response.create's start of generation); also the client's first delta",
+  "stalls": "per reply, the client count of first_audio.py: a player that starts at the first audio delta stalls when a delta arrives more than 0.02 s after everything before it has played",
+  "stage_split": "per reply, the talker log's TALKER_PROFILE lines before its response line: 'profile: llm Xs/n, tts Ys/m, token2wav Zs/k' (whole reply) and 'profile, first chunk: ...' (up to the first token2wav call)",
+  "load1": "per block, gpu-server-002 /proc/loadavg's 1-minute load sampled every 5 s over ssh (read-only) while the block runs; reported as median, p10, p90, min, max",
+  "psi": "per block, the deltas of the talker scope's cpu.pressure 'some' and 'full' total (microseconds) and cpu.stat usage_usec between the block's start and end, read-only; also the ratio some/usage",
+  "statistics": "median, p10 and p90 by linear interpolation between order statistics (numpy's default, Hyndman-Fan type 7)",
+  "first_delta_audio": "per reply, the client's first response.audio.delta length in seconds of audio (24 kHz PCM16 samples / 24000); reported per arm as median, p10, p90, min and max, not judged. The fix makes it at least 0.56 s unless the whole reply is shorter",
+  "first_audio_cost": "reported, not judged: each arm's first audio (talker log) and first delta arrival (client) beside the first A/B's (B 0.52 s and 0.54 s median); the expected cost of the fix is about 0.15 s (0.10-0.20 s) on the first audio"
+ },
+ "pass_bar": {
+  "text": "B has a p10 real-time factor (rtf) of at least 1.0 and zero stalls over its 20 replies, at the load the run records; every one of B's 20 replies completed",
+  "rtf_p10_min": 1.0,
+  "stalls_max": 0,
+  "source": "the plan's Pass line"
+ },
+ "comparison": {
+  "text": "A against B: the difference of the arms' median rtf (B - A) and of their p10 rtf, each with a 95 % percentile bootstrap CI (10000 resamples of each arm's 20 replies, with replacement, independently per arm, Python random.Random(1234)); and the block-pair differences of mean rtf (B - A, 4 pairs)",
+  "resamples": 10000,
+  "seed": 1234
+ },
+ "follow_up_d": {
+  "text": "D (the chunk schedule, proposal 4) is indicated when B's p10 rtf is below 1.2; it is reported, not built",
+  "rtf_p10_below": 1.2
+ },
+ "high_load": {
+  "text": "after block 8, read gpu-server-002's load1 (/proc/loadavg, read-only) every 15 s until it is at least 48 or 1800 s have passed, then run one more block of arm B (--cpu-shares 8192) with all ten prompts in order (0-9), either way, and record whether the load was reached. The bench creates no load. The block is judged separately by the same bar (p10 rtf at least 1.0, zero stalls, all 10 replies completed); the main verdict is B's 20 replies in blocks 1-8",
+  "block": 9,
+  "arm": "B",
+  "prompt_indices": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9
+  ],
+  "load1_min": 48,
+  "poll_s": 15,
+  "wait_max_s": 1800,
+  "note": "the driver holds the gpu2 lock through the wait; the block checks the lock, the health and the sources as every other block"
+ },
+ "validity": [
+  "the driver holds ~/vuc-work.noindex/gpu2-lock (its owner line starts 'voice-campaign' and says 'driver holds'), checked before every block; the bench never takes, writes or releases it",
+  "GET /health reports clients 0 and the registered sources before every block, and the bench's connection sees at most 1 client during it; otherwise the run stops and is reported, not repeated",
+  "the container is the one inspected at the start (same Id, no restart) through the whole run",
+  "the bench leaves --cpu-shares at 8192 when it ends, also on error, and records the final value",
+  "GET /health reports the registered health_settings before every block, the high-load block included",
+  "the high-load block starts at the first load1 sample of at least 48, or after the full 1800 s wait without one"
+ ]
+}

@@ -61,6 +61,7 @@ use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
 pub mod acp_bridge;
+pub mod daemon_account_source;
 pub mod guest;
 mod held_placeholder;
 pub mod usage_feed;
@@ -1769,11 +1770,23 @@ pub async fn prepare_recorded_launch(
 fn hub_usage_feed(
     launch: &RemoteLlmProxyLaunch,
 ) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    // The account popup reads the daemon's relay when it relays this hub
+    // (RA-M3, daemon_account_source.rs); the launch's hub is the one
+    // RemoteProxyClient::for_config resolves.
+    let launch_server = launch
+        .proxy
+        .server
+        .clone()
+        .or_else(|| crate::login::resolve_server(None, &launch.config).ok());
+    let relay_hub = launch_server
+        .as_deref()
+        .and_then(|server| daemon_account_source::relay_hub_for_launch(server, &launch.config));
     match RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config) {
         Ok(client) => Some(ah_tui::live_usage_feed::RemoteUsageFeed(
-            std::sync::Arc::new(usage_feed::HubUsageSource::new(
-                client.server_target().rest_client().clone(),
-            )),
+            std::sync::Arc::new(
+                usage_feed::HubUsageSource::new(client.server_target().rest_client().clone())
+                    .with_daemon_relay(relay_hub),
+            ),
         )),
         Err(error) => {
             tracing::warn!(%error, "no hub usage feed for this launch; usage figures fall back to the transcript");
@@ -2656,7 +2669,9 @@ fn wrap_in_relay(
     // Codex on a held login runs in the session-scoped directory, whose
     // linked `hooks.json` / `config.toml` are new paths to Codex's hook
     // trust: the user's trust is carried there (decision Q101). An ACP
-    // client's arguments are the client's own, never Codex's.
+    // client's arguments are the client's own, never Codex's: its bridged
+    // Codex gets the trust in the bridge's `CODEX_CONFIG` instead (decision
+    // Q127, below).
     // Codex on a held login with its WebSocket transport off: the HTTP-only
     // provider `prepare_launch` bound to the prepared directory's login (none,
     // or the device's own) is bound to the placeholder login instead, which
@@ -2690,6 +2705,10 @@ fn wrap_in_relay(
     if let Some(cwd) = std_prepared.get_current_dir() {
         relay_command.current_dir(cwd);
     }
+    // The relay exports, so it gets the telemetry vendors' credentials an agent
+    // launch withheld from its own environment, and removes them from the agent
+    // it starts (`llm_api_proxy::otel`).
+    relay_command.envs(crate::telemetry::withheld_vendor_credentials());
     for (key, value) in std_prepared.get_envs() {
         match value {
             Some(value) => relay_command.env(key, value),
@@ -2731,6 +2750,18 @@ fn wrap_in_relay(
     }
     for (var, value) in codex_provider_env {
         relay_command.env(var, value);
+    }
+    // An ACP client whose agent is Codex bridged through `codex-acp`
+    // (decision Q96): the bridge takes Codex's configuration from its
+    // `CODEX_CONFIG` object, which it sends with every thread, so the user's
+    // hook trust travels there (decision Q127). The relay starts the client
+    // with this environment, and the client starts the bridge with it.
+    if let Some(home) = placeholder_home.filter(|_| agent == AgentSoftware::Codex && bridged) {
+        if let Some(config) =
+            held_placeholder::codex_acp_config_with_carried_hook_trust(std_prepared, home)
+        {
+            relay_command.env(ah_agents::codex_hook_trust::CODEX_ACP_CONFIG_ENV, config);
+        }
     }
     for (var, value) in agent_env {
         relay_command.env(var, value);

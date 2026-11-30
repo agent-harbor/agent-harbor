@@ -1,0 +1,38 @@
+#+TITLE: The Claude email-login probe test reads the relay record before the relay writes it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-26
+  :observed_in: agent-harbor agents 575e0a2acb merged into branch cld-login (CLD-M1), nixos-ci-bare-001 under load; found while running the ah-cli email-login tests the CLD-M1 re-login reuses
+  :area: crates/ah-cli/tests/claude_email_login_m23.rs (=InboundFixture::relay=, =test_probe_trigger_driver_requests_sign_in_mail=, =test_claude_email_login_never_logs_secrets=)
+  :spec: specs/Email-Login-Link-Forwarding.md § "Claude Email-Login Driver (CM5)", "Testing the driver"
+  :END:
+
+* Observed
+
+  =test_probe_trigger_driver_requests_sign_in_mail= failed in two of three
+  runs on a loaded host with =assertion left == right failed, left: 0,
+  right: 1= at =assert_eq!(relayed.lock().unwrap().len(), 1)=, after
+  =run_positive_probe= had already answered =passed=. In the other run,
+  =test_claude_email_login_never_logs_secrets= failed its precondition
+  ("the secrets under test exist", fewer than 9) and the probe test passed.
+
+  The relay task of =InboundFixture::relay= delivers each mail through the
+  signed inbound message API (=server.deliver=) and only afterwards pushes
+  its =Relayed= record. The driver takes the delivered mail as soon as the
+  server holds it, so the probe (or the login) can finish, and the test
+  read =relayed=, between the delivery and the push.
+
+* Consequence
+
+  Both tests are flaky under load. Neither failure says anything about the
+  driver: the probe passed, and the secrets test never got to compare its
+  outputs. The race is in the fixture alone.
+
+* Expected
+
+  A test reads the relay's record only after the relay has written it:
+  the relay pushes the record before it delivers (it has everything it
+  needs: the mail, the signing, the address), or the tests wait on the
+  record (a =Notify= or a bounded poll) before asserting on it.

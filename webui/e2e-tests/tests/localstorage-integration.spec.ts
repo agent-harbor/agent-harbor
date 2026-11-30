@@ -26,7 +26,7 @@ import { test, expect } from '@playwright/test';
 
 test.describe('Draft Persistence & Preferences', () => {
   test('Draft task card is present and can be edited', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
 
     // Draft card should always be visible per PRD (use data-testid)
@@ -55,7 +55,7 @@ test.describe('Draft Persistence & Preferences', () => {
     page,
     context,
   }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and render
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -83,7 +83,7 @@ test.describe('Draft Persistence & Preferences', () => {
 
     // Create new page to simulate browser restart
     const newPage = await context.newPage();
-    await newPage.goto('/');
+    await newPage.goto('/dashboard');
 
     // Wait for new page to load
     await newPage.waitForLoadState('networkidle');
@@ -97,7 +97,7 @@ test.describe('Draft Persistence & Preferences', () => {
   });
 
   test('Draft editor maintains state during navigation', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and render
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -109,7 +109,7 @@ test.describe('Draft Persistence & Preferences', () => {
     await page.waitForTimeout(800);
 
     // Navigate away and back (same page reload)
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for page to reload
     await page.waitForLoadState('networkidle');
@@ -126,7 +126,7 @@ test.describe('Draft Persistence & Preferences', () => {
   });
 
   test('localStorage does not contain sensitive data (best-effort)', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and render
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -161,7 +161,7 @@ test.describe('Draft Persistence & Preferences', () => {
   });
 
   test('localStorage has reasonable size limits', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and render
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -193,7 +193,7 @@ test.describe('Draft Persistence & Preferences', () => {
   });
 
   test('Form field focus is maintained during interaction', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and render
     await page.waitForFunction(() => !!document.querySelector('header'), { timeout: 20000 });
@@ -217,7 +217,7 @@ test.describe('Draft Persistence & Preferences', () => {
   });
 
   test('New task form can be cancelled and state cleared', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/dashboard');
 
     // Wait for client-side JavaScript to load and render
     await page.waitForSelector('header', { timeout: 10000 });

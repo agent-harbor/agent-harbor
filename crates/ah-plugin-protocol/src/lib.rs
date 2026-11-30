@@ -25,6 +25,7 @@ pub mod compositor;
 pub mod conformance;
 pub mod container;
 pub mod extensions;
+pub mod forge_refs;
 pub mod gate;
 pub mod host_data;
 pub mod inbox;
@@ -66,22 +67,24 @@ pub use inbox::{
     ActionOutcome, HeldItem, InboxActionKind, InboxItemState, InboxModel, ItemSource, Urgency,
 };
 pub use marketplace::{
-    ExtraBundle, HostContract, InstallError, InstallPlan, commit_install, disable, plan_install,
+    HostContract, InstallError, InstallPlan, commit_install, disable, plan_install,
     requested_capabilities,
 };
 pub use messages::{
     ActivityFrame, ActivityItem, ActivityItemParams, BoxSize, ContributionCloseParams,
     ContributionEventParams, ContributionOpenParams, ContributionResizeParams, DataQueryParams,
-    DataSampleParams, DataSamplePoint, DataSubscribeParams, EventPayload, HelloParams, InboxAction,
-    InboxItem, InboxRetractParams, InboxUpsertParams, ItemLink, Message, Negotiation,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PanelContribution, PanelTuiFrameParams, PanelWebFrameParams,
-    PanelsRegisterParams, PluginManifest, PluginOptionsParams, PluginSession,
-    SESSIONS_ERROR_FAILED, SESSIONS_ERROR_INVALID, SESSIONS_ERROR_NOT_GRANTED,
-    SESSIONS_ERROR_SHARED_TIER, SESSIONS_ERROR_UNAVAILABLE, SESSIONS_QUERY_MAX,
-    SESSIONS_QUERY_METHOD, SESSIONS_RESULT_METHOD, SessionsQueryError, SessionsQueryParams,
-    SessionsResultParams, SlotAction, SlotContribution, SlotForm, SlotFrameParams,
-    SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint, TimeseriesQueryParams,
-    is_status_word, negotiate,
+    DataSampleParams, DataSamplePoint, DataSubscribeParams, EventPayload, HelloParams,
+    INTENT_ERROR_INVALID, INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_REFUSED, INTENT_ERROR_UNAVAILABLE,
+    INTENT_RESULT_METHOD, INTENT_RUN_METHOD, INTENT_URL_MAX_BYTES, InboxAction, InboxItem,
+    InboxRetractParams, InboxUpsertParams, IntentResultParams, IntentRunError, IntentRunParams,
+    ItemLink, Message, Negotiation, PROTOCOL_MAJOR, PROTOCOL_MINOR, PanelContribution,
+    PanelTuiFrameParams, PanelWebFrameParams, PanelsRegisterParams, PluginManifest,
+    PluginOptionsParams, PluginSession, SESSIONS_ERROR_FAILED, SESSIONS_ERROR_INVALID,
+    SESSIONS_ERROR_NOT_GRANTED, SESSIONS_ERROR_SHARED_TIER, SESSIONS_ERROR_UNAVAILABLE,
+    SESSIONS_QUERY_MAX, SESSIONS_QUERY_METHOD, SESSIONS_RESULT_METHOD, SLOT_VIEWS,
+    SessionsQueryError, SessionsQueryParams, SessionsResultParams, SlotAction, SlotContribution,
+    SlotForm, SlotFrameParams, SlotUpsertParams, TimeseriesAppendParams, TimeseriesPoint,
+    TimeseriesQueryParams, is_status_word, negotiate,
 };
 pub use plugin_options::{
     OptionDeclError, PLUGIN_OPTION_INVALID, PLUGIN_OPTION_MISSING, PLUGIN_OPTIONS_METHOD,

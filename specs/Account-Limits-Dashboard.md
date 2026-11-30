@@ -347,16 +347,28 @@ check that finds the access restored.
 
 ### AL-AREQ12: What each plan is worth, from the operator's own traffic
 
-(Operator, 2026-11-04.) For every subscription plan among the operator's
-accounts, the dashboard states what a month of the plan is worth in
-API-equivalent dollars, per model class, beside its price: the estimate, its
-basis (`prior`, `blended` or `measured`), its interval and the number of
-window observations behind it
-([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+(Operator, 2026-11-04; scope and surfaces decided by the operator on
+2026-11-23.) For every subscription plan among the operator's accounts, Agent
+Harbor states what a month of the plan is worth in API-equivalent dollars,
+beside its price, with one row per plan, model class and speed mode that has
+window observations or a prior: `opus` and `sonnet` on Claude plans, the fast
+mode where it meters differently from the standard one, and the Codex and
+Gemini plans where priors exist and the account's plan tier maps to them. A
+class or mode with neither is left out. Each row gives the estimate, its basis
+(`prior`, `blended` or `measured`), its interval, the number of window
+observations behind it, whether its plan-tier mapping is assumed, and, on a
+`prior` row whose prior could not be rescaled to the account's cache mix (no
+meter weights recorded for its provider's window under a hypothesis the
+fleet's data support, no cache share on its prior row, or no served request
+of the series), that it is `unrescaled`
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Mix rescale").
 Rationale: with all the operator's usage through Agent Harbor, the proxy
-measures what each plan delivers. Observed: `ah account-limits plan-worth`
-and the WebUI list each plan with its estimate, and the estimate of a plan
-with fresh traffic moves from its prior toward the measurement.
+measures what each plan delivers. Observed: `GET
+/api/v1/account-limits/plan-worth` and `ah account-limits plan-worth` list
+each priced series with its estimate, and the estimate of a series with fresh
+traffic moves from its prior toward the measurement. Plan worth is published
+outside the self-hosted WebUI, which has no plans view.
 
 <a id="al-areq13"></a>
 
@@ -527,7 +539,7 @@ What exists today, verified on `agents` @ `c7326da697`:
     (`DefaultServerDependencies::build` in `dependencies.rs`). AL7 replaced
     it with the registry-backed provider, closing
     `issues/2026-10-21-the-production-credentials-rest-api-serves-an-always-empty-in-memory-provider.org`.
-  - The WebUI Credentials page (`webui/app/src/routes/portal/credentials.tsx`,
+  - The WebUI Credentials page (`webui/app/src/pages/credentials/`,
     `CredentialsManager.tsx`, `webui/shared/src/viewmodel/credentials-vm.ts`)
     shows urgency, expiry and last refresh. Its "reset" is the M11
     _use-a-reset_ action, not a window reset time.
@@ -1359,14 +1371,24 @@ viewer shows.
 **Plan worth (AL-AREQ12)**. Each account carries `plan_price_usd_month`, set
 in its account configuration; when unset it defaults to the price of the matching row of
 `crates/ah-llm-cost/data/plan-capacity-priors.toml`, and an account with neither has no plan cost.
-A plan's worth per month for a model class is its weekly $K$ × 4.35 (or, for a plan with no
-weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
+A plan's worth per month for a model class and mode is its weekly $K$ × 4.35 (or, for a plan
+with no weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
 interval as [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)
-defines. The listing groups accounts by plan and shows, per plan and model class: price, monthly
-worth, worth per dollar, basis, interval and observation count. It is served as `GET
-/api/v1/account-limits/plan-worth`, printed by `ah account-limits plan-worth [--json]` and shown
-in the WebUI dashboard's plans view. Publishing it outside the operator's own Agent Harbor is a
-separate decision.
+defines. The listing has one row per account, model class and speed mode the oracle prices: each
+series with a prior (the plan's rows, the classes and modes `[weights]` derives from them) and
+each series of the account's served traffic with usable window observations, whether or not it has
+a prior. It shows, per row: plan, model class, mode, price, monthly worth, worth per dollar,
+basis, interval, observation count, `assumed_tier` and `unrescaled`. A prior is rescaled to the
+account's cache mix with the window meter's weights per token kind, fitted offline from the fleet's
+Prometheus series under every hypothesis of how the provider meters its accounts, and recorded in the
+priors file, by a reviewed change, only under the hypothesis the evidence supports; a `prior` row
+whose prior is not rescaled is
+`unrescaled`. It is served as `GET
+/api/v1/account-limits/plan-worth` and printed by `ah account-limits plan-worth [--json]`
+([CLI/account-limits.md](CLI/account-limits.md#ah-account-limits-plan-worth)). The server
+computes it from its own store and keeps each organization's listing for five minutes; the session
+viewer and the usage summary price subscription requests with it. Plan worth is published outside
+the self-hosted WebUI; the self-hosted WebUI shows no plans view.
 
 #### Accounts with no 5-hour limit (AL48, operator 2026-11-03)
 
@@ -1705,7 +1727,7 @@ as its weekly share allows. The account-limits dashboard only shows this (AL-ARE
 selection behavior. Two selection paths read the account-wide `rolling_5h` window and should
 treat an absent limit correctly:
 
-- the `ai --ah-lite` free-capacity pick (`ah <agent>`'s `auto` account resolution through the
+- the free-capacity pick of a host-home launch (`ah <agent>`'s `auto` account resolution through the
   Multi-Account Selection Policy);
 - the low-5h and round-robin pick of `ah accounts rotate` (`pick_claude_account`).
 
@@ -3330,7 +3352,7 @@ the device daemon that holds the account. Two of its gates delay it: the
 newest reading must be at least `auto-refresh-after` (15 minutes) old, and
 each path is called again only `auto-refresh-after` after its last attempt.
 Neither surface asks for anything: the WebUI page says it "never POSTs a
-refresh on its own" (`webui/app/src/routes/portal/account-limits.tsx`), and
+refresh on its own" (`webui/app/src/pages/account-limits/account-limits-page-vm.ts`), and
 the TUI's `AccountLimitsApi` has no refresh method
 (`crates/ah-tui/src/account_limits/mod.rs`). So a row can stay "no data yet"
 or stale for up to a quarter of an hour after the operator opens the page.
@@ -4370,8 +4392,19 @@ optionally, the latest binding decision it recorded per account (the reason, and
 ordering decided it), so the hub can show it. The batch grows one more optional member,
 `bindings: [{account_id, reason, reset_ordering_decided, at_ms}]`, omitted when empty, accepted **only**
 from a proxy credential (a batch from a device or any other sender that carries it is refused), with at
-most one element per account; the newest `at_ms` wins. The proxy host sends the records it wrote since the
-hub last acknowledged them. The hub keeps one row per account (the latest only, no history) and holds no
+most one element per account: a batch naming one account twice is malformed and refused whole (`400`),
+storing nothing (`AccountLimitObservationsBatch::repeated_binding_account`). A batch carries at most 500
+bindings (`ACCOUNT_LIMIT_BINDINGS_MAX_BATCH`, as many as credential facts); a larger one is refused `400`
+and stores nothing, so a proxy host with more sends them over several batches. A batch carrying bindings
+from any sender but a proxy service token with `account-limits:write` (a device's named key, a session
+token, an executor) is refused `403` and stores nothing, as a proxy's batch carrying `facts` is. The newest
+`at_ms` wins against the row the hub already holds, so a replayed older record changes nothing, and a
+record whose `at_ms` equals the stored one changes nothing either (the first stored stays, so a resent
+batch never flips the row). `at_ms` is the proxy host's clock and is not corrected by the clock skew. The member is named
+`bindings` in the acknowledgement's `accepted` once stored. The proxy host sends the records it wrote since
+the hub last acknowledged them. It keeps what the hub acknowledged in memory only, so a restarted proxy host
+sends every record of its `account-bindings.json` once more, which the newest-wins rule makes a no-op; a batch
+the hub refuses for good settles the bindings it carried, as it drops the observations. The hub keeps one row per account (the latest only, no history) and holds no
 account name beyond the account id it already holds. An older hub ignores the unknown member; an older
 proxy sends none. Deploy order: hub, then proxy host, then WebUI. The plan is EWS10
 (`milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org`).
@@ -5283,7 +5316,7 @@ reset_ordering_decided, at_ms}`: the latest decision by which a new session was 
 proxy host reported it ([Push](#push-every-collection-point-to-the-hub)). It is omitted by a hub that
 predates it and for an account never bound through a proxy; it follows the same `serde(default,
 skip_serializing_if)` rule as the other optional members, so an older client ignores it. The SSE stream is
-unchanged: the dashboard refetches the snapshot, as it does for pacing. The WebUI shows "ordering decided
+unchanged: the dashboard fetches the snapshot again, as it does for pacing. The WebUI shows "ordering decided
 this binding" and the reason next to the weekly reset and the unspent share, and nothing when the field is
 absent. The contract is `crates/ah-rest-api-contract/src/account_limits.rs`; `public-repo/api/openapi.json`
 is regenerated from it.
@@ -5372,15 +5405,17 @@ members, and its acknowledgement `accepted`. Every addition is optional on the w
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
-**Change detection for SSE.** The proxy writes observations straight into
-the daemon database from its own process (sink (a)), so the daemon cannot
-learn of them from an in-process channel alone. The SSE source therefore
-combines an in-process broadcast (for writes the daemon makes itself) with
-a watcher that, once a second while a subscriber is connected, compares
-SQLite's `PRAGMA data_version` on a connection of its own (it changes when
-another connection commits;
-<https://www.sqlite.org/pragma.html#pragma_data_version>). On Postgres the
-watcher compares a digest of the `xmin` of every row of the windows,
+**Change detection for SSE.** While a daemon runs it is the only writer of
+`daemon.sqlite` (RA-M1b of the single-instance-work plan). The proxy's passive
+recorder posts its observations to the daemon's ingest route, and
+`ah credentials usage refresh` and `verify` send theirs through the daemon, so
+every write of the account limits tables is made by the daemon through a
+notifying store and announced from an in-process broadcast; the SSE source needs
+no watcher on SQLite. Only when no daemon answers does a proxy or a command
+write the file itself (the daemon-down fallback), and nobody serves a stream
+then. On Postgres, where the hub's other processes write the tables, a watcher
+still runs while a subscriber is connected: once a second it compares a digest
+of the `xmin` of every row of the windows,
 facts and collector tables (and, AL39, the hub's device rosters and statuses) (the writing transaction's id: row counts with
 `MAX(updated_at_ms)` would miss an update stamped no later than the
 maximum, because `updated_at_ms` is the writer's clock). One watcher runs per
@@ -5391,6 +5426,35 @@ from what it last sent. It does not read "rows whose `updated_at_ms` is newer th
 last scan": a writer stamps `updated_at_ms` before it commits, so a write
 stamped before one scan and committed after it would never be newer than a
 later scan, and would be missed for good.
+
+**Serving the list from memory (Hub Hot-Path Performance R4).** Every
+foreground wrapper polls `GET /api/v1/account-limits` every 30 s, so the
+reads behind it (the registry, six tables, and each account's 30-minute burn
+samples from the observation history) are kept in memory per organization
+(`ah_rest_server::account_limits::view`), and a read issues no statement:
+it applies only the steps that depend on the clock (the devices' in-flight
+refreshes past `REFRESHING_RESTATE_MS`, the runway's lookback, the later
+evidence, the freshness). `GET /api/v1/account-limits/{account_id}` and the
+account picker read the same view. The change stream above still reads the
+store on each notification.
+
+- A write this process makes announces its organization and account, and
+  the next read waits for one rebuild, so it sees the write. The rebuild
+  re-reads the organization-wide tables, but the history only of the
+  accounts written.
+- A write seen only by the watcher (another process of a Postgres hub; on
+  SQLite there is no watcher) rebuilds the organization in the background, at most once
+  every 10 s (`EXTERNAL_REBUILD_INTERVAL`), which bounds the cost at a known
+  rate whatever the database's write traffic. Such a write shows in the list
+  within those 10 s; on the hub, which writes these tables itself (pushed
+  batches, sync, refreshes), every write announces itself.
+- The registry file is checked with one `stat` per read and read again when
+  it changed (an unreadable registry is still a `503`); the registry
+  accounts' other parts are re-read at least every 30 s.
+- The watcher's fingerprint does not cover the latest bindings (EWS10), and
+  on SQLite it is not specific to these tables
+  (`issues/2026-11-26-the-account-limits-change-fingerprints-miss-the-latest-bindings-and-on-sqlite-move-with-every-commit.org`).
+  The bindings this process writes announce themselves.
 
 `window_updated` carries `{account_id, availability, window, now_ms}` and
 `credentials_updated` `{account_id, signed_in, plan_tier, availability,
@@ -5530,6 +5594,20 @@ So, following
     long as its launch (sink (b) above). A UI credential
     (GUI token or WebUI cookie) is refused on this route: it is a human's
     read credential, not a device's.
+- The history read of one account's window,
+  `GET`/`HEAD /api/v1/account-limits/{account_id}/history`, also accepts a
+  proxy service token with the `account-limits:read` scope (the remote
+  proxy's unspent-limits-loss exporter,
+  [Loss-Metrics.md § Design](Loss-Metrics.md#loss-design), milestone LSM2b).
+  The data-auth layer authenticates the token (an active service token, else
+  `401`), checks the scope (`403` without it) and reads under the token's
+  organization, on a single-user and a multi-tenant server alike. The scope
+  opens no other route: the list, one account, the refresh `POST`s, the
+  credentials tree and the ingest refuse it, and `account-limits:write` does
+  not read. The history rows carry account ids, readings and the reporting
+  devices' ids, never an alias or a secret. A daemon that relays its account
+  limits to a hub (AL40) relays this read too, under its own hub credential,
+  as it relays every other read of the tree.
 
   The server takes `device_id` from the credential, never from the payload.
 
@@ -5908,7 +5986,8 @@ Question 22, decided by the operator on 2026-11-04 as built). Where the text abo
 
 Serves: AL-AREQ1, AL-AREQ2, AL-AREQ4.
 
-The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`,
+The dashboard has its own route, `webui/app/src/routes/portal/account-limits.tsx`
+(the page View and ViewModel in `webui/app/src/pages/account-limits/`),
 with nav label "Account limits". It is not a tab of the Credentials page,
 and it does not reuse `portal/usage.tsx`, which is Agent Harbor's own
 billing usage. Its parts:

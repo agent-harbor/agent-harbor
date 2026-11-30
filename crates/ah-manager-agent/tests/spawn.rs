@@ -16,9 +16,12 @@ use std::path::Path;
 use std::process::Command;
 
 use ah_config_types::manager::ManagerContextConfig;
-use ah_manager_agent::seed::{InvalidJournalWindow, JournalWindow, build_seed, render_uncommitted};
+use ah_lib_loader::AhLib;
+use ah_manager_agent::seed::{
+    FocusedScope, InvalidJournalWindow, JournalWindow, SeedScope, build_seed, render_uncommitted,
+};
 use ah_manager_agent::seed_source::read_seed_source;
-use ah_manager_agent::spawn::{ManagerContextSource, render_event_part};
+use ah_manager_agent::spawn::{JOURNAL_DUTY, ManagerContextSource, render_event_part};
 
 fn git(root: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -130,7 +133,11 @@ fn an_event_that_does_not_start_with_the_role_prompt_is_kept_whole() {
     // looks like it: neither is the assembled prompt's shared prefix.
     for event in [format!("Decide. {ROLE}"), format!("{ROLE} Decide.")] {
         let spawn = source(dir.path(), JournalWindow::default()).spawn(&event).unwrap();
-        assert!(spawn.event_part.ends_with(&event), "{}", spawn.event_part);
+        assert!(
+            spawn.event_part.ends_with(&format!("{event}{JOURNAL_DUTY}")),
+            "{}",
+            spawn.event_part
+        );
     }
 }
 
@@ -191,9 +198,14 @@ fn the_event_part_is_laid_out_in_order() {
             "# Uncommitted Manager context\n\nx\n\n",
             "Decide."
         ),
-        "# Standing state\n\n* state\n\n# Uncommitted Manager context\n\nx\n\nDecide."
+        format!(
+            "# Standing state\n\n* state\n\n# Uncommitted Manager context\n\nx\n\nDecide.{JOURNAL_DUTY}"
+        )
     );
-    assert_eq!(render_event_part(None, "", "Decide."), "Decide.");
+    assert_eq!(
+        render_event_part(None, "", "Decide."),
+        format!("Decide.{JOURNAL_DUTY}")
+    );
 }
 
 #[test]
@@ -233,4 +245,123 @@ fn a_retain_budget_at_or_above_the_window_is_refused() {
             retain_tokens: 199
         })
     );
+}
+
+/// A spawn lists the journal entries it holds, committed and uncommitted,
+/// and [`ManagerContextSource::entries`] reads the same set from the
+/// workspace, so an entry written after the spawn is the one it lacks
+/// (`specs/Manager-Agent.md` § Event forks and their lifetime).
+#[test]
+fn a_spawn_lists_the_entries_it_holds_and_a_later_entry_is_not_among_them() {
+    let dir = workspace();
+    let root = dir.path();
+    let source = source(root, JournalWindow::default());
+    let spawn = source.spawn("Decide.").unwrap();
+    let held = [
+        format!("{J}/2026/11/2026-11-14T08-00-00Z-a.org"),
+        format!("{J}/2026/11/2026-11-14T09-00-00Z-b.org"),
+    ];
+    assert_eq!(
+        spawn.entries.iter().cloned().collect::<Vec<_>>(),
+        held,
+        "the committed entry and the uncommitted one; the standing state is not an entry"
+    );
+    assert_eq!(source.entries().unwrap(), spawn.entries);
+
+    let later = format!("{J}/2026/11/2026-11-14T10-00-00Z-c.org");
+    write(root, &later, "* c\n");
+    let now = source.entries().unwrap();
+    assert_eq!(
+        now.difference(&spawn.entries).cloned().collect::<Vec<_>>(),
+        [later]
+    );
+}
+
+/// A further event for a session that holds the seed is the event's own
+/// prompt, without the role prompt, then the journal duty, as the first
+/// event's part ends (FM-AREQ25: "Every event's prompt, the first and each
+/// later one ...").
+#[test]
+fn a_later_event_carries_the_journal_duty_and_not_the_role_prompt() {
+    let dir = workspace();
+    let source = source(dir.path(), JournalWindow::default());
+    assert_eq!(
+        source.later_event(&format!("{ROLE}\n\nDecide again.")),
+        format!("Decide again.{JOURNAL_DUTY}")
+    );
+    let first = source.spawn(&format!("{ROLE}\n\nDecide.")).unwrap();
+    assert!(
+        first.event_part.ends_with(JOURNAL_DUTY),
+        "{}",
+        first.event_part
+    );
+}
+
+/// A journal entry the shipped schema accepts, with `drawer` as its drawer's
+/// lines before `:REFS:`.
+fn entry_text(name: &str, drawer: &str) -> String {
+    format!(
+        "* {name}\n:PROPERTIES:\n{drawer}\n:REFS: specs/Manager-Agent.md#fm-areq23\n:END:\n\
+         The {name} entry's first line, at agent-harbor@0123456.\n\
+         The {name} entry's second line.\n"
+    )
+}
+
+/// § The seed, "What a focused scope admits" (FM2 Spec Changes record 1,
+/// approved 2026-11-27): "The same filter applies to the uncommitted entries
+/// of part 7". A focused spawn's event part holds its own scope's
+/// uncommitted entries and the uncommitted edits, and not another
+/// campaign's entry; the spawn still lists every entry it read, so
+/// `FM-AREQ25`'s retirement of a fork whose journal moved on is unchanged.
+#[test]
+fn a_scoped_seed_filters_its_uncommitted_entries_too() {
+    let dir = workspace();
+    let root = dir.path();
+    let auth = format!("{J}/2026/11/2026-11-27T10-00-00Z-auth.org");
+    let billing = format!("{J}/2026/11/2026-11-27T10-00-01Z-billing.org");
+    write(
+        root,
+        &auth,
+        &entry_text("auth wip", ":SCOPE: campaign\n:CAMPAIGN: auth"),
+    );
+    write(
+        root,
+        &billing,
+        &entry_text("billing wip", ":SCOPE: campaign\n:CAMPAIGN: billing"),
+    );
+    write(root, "AGENTS.md", "rules\nwip rule\n");
+    let scope = SeedScope::Focused(
+        FocusedScope::new("auth", ["api"], &AhLib::embedded())
+            .expect("the shipped entry schema resolves and compiles"),
+    );
+    let source = source(root, JournalWindow::default());
+
+    let spawn = source.spawn_scoped("Decide.", &scope).unwrap();
+
+    let part = &spawn.event_part;
+    assert!(part.contains("# Uncommitted Manager context\n\n"), "{part}");
+    assert!(
+        part.contains(&format!("## {auth}\n\n* auth wip\n")),
+        "{part}"
+    );
+    assert!(
+        part.contains("The auth wip entry's second line.\n"),
+        "{part}"
+    );
+    assert!(part.contains("+wip rule"), "the uncommitted edit: {part}");
+    // Negative control: another campaign's uncommitted entry is not there.
+    assert!(!part.contains("billing"), "{part}");
+    // `* b` (workspace()) has no drawer, so the schema refuses it, and an
+    // entry the schema refuses is kept in every scope.
+    assert!(part.contains("* b\n"), "{part}");
+    assert!(spawn.entries.contains(&billing) && spawn.entries.contains(&auth));
+
+    // Vacuity guard: the fleet spawn of the same workspace does hold it.
+    let fleet = source.spawn("Decide.").unwrap();
+    assert!(
+        fleet.event_part.contains("* billing wip\n"),
+        "{}",
+        fleet.event_part
+    );
+    assert_eq!(fleet.entries, spawn.entries);
 }

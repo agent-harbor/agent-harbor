@@ -119,7 +119,23 @@ test.describe('control-page input', () => {
       type: 'text',
       text: 'user@example.test',
     });
+    // A typed character names its key; a key carries its modifiers.
+    expect(
+      parseRemoteViewInput('{"type":"text","text":"@","key":"@","code":"KeyL","keyCode":76}'),
+    ).toEqual({ type: 'text', text: '@', key: '@', code: 'KeyL', keyCode: 76 });
+    expect(
+      parseRemoteViewInput('{"type":"key","action":"down","key":"Tab","modifiers":8}'),
+    ).toEqual({
+      type: 'key',
+      action: 'down',
+      key: 'Tab',
+      code: undefined,
+      keyCode: undefined,
+      modifiers: 8,
+    });
     for (const bad of [
+      '{"type":"text","text":"ab","key":"a"}',
+      '{"type":"text","text":"a","key":""}',
       'not json',
       'null',
       '{"type":"eval","code":"1"}',
@@ -181,6 +197,7 @@ test.describe('control-page input', () => {
       JSON,
       Date,
       document: {
+        addEventListener: () => undefined,
         getElementById: element,
         querySelector: (selector: string) =>
           selector === 'meta[name="ah-view-ticket"]' && ticket !== null

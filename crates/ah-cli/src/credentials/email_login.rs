@@ -410,14 +410,21 @@ pub async fn run_login(
     Ok(outcome)
 }
 
-/// `ah credentials email-forwarding login <ACCOUNT>`.
-pub async fn run_login_command(
+/// Sign `account`'s managed profile in to Claude through its email channel:
+/// plan, open the channel, run the window, and on success record the
+/// signed-in origin in the profile and the profile on the account. Returns
+/// the plan with the driver's outcome (a failed sign-in records nothing).
+/// Shared by `email-forwarding login` and the full-login re-login
+/// ([`super::full_login`]).
+pub async fn sign_in_account(
     config: &ConfigResult,
     credentials_config: &CredentialsConfig,
     account: &str,
-    args: ClaudeLoginArgs,
-    json: bool,
-) -> Result<()> {
+    args: &ClaudeLoginArgs,
+) -> Result<(
+    ClaudeLoginPlan,
+    std::result::Result<ClaudeLoginReport, ClaudeLoginError>,
+)> {
     let registry = AccountRegistry::new(credentials_config.clone());
     registry.load().await?;
     let local = registry
@@ -427,7 +434,7 @@ pub async fn run_login_command(
     let has_imap_factor = has_imap_factor(credentials_config, &local.name).await;
     let plan = plan_claude_login(
         &local,
-        &args,
+        args,
         &LoginContext {
             profile: &read_profile,
             has_imap_factor,
@@ -443,6 +450,40 @@ pub async fn run_login_command(
     .await?;
     let operator = TerminalOperator::default();
     let outcome = run_login(&plan, channel.as_ref(), &operator).await?;
+    if outcome.is_err() {
+        return Ok((plan, outcome));
+    }
+    let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&plan.browser_profile))
+        .map_err(|e| anyhow!("resolve the browser profile: {e}"))?;
+    record_signed_in(
+        &profile_dir,
+        plan.site.origin(),
+        &plan.options.account_email,
+    )?;
+    if local.browser_profile.as_deref() != Some(plan.browser_profile.as_str()) {
+        // One key, edited under the registry lock: `local` was read before a
+        // sign-in that can take minutes, and writing that copy back would
+        // undo what changed meanwhile (a held refresh's recorded outcome).
+        ah_credentials::storage::record_browser_profile(
+            credentials_config,
+            &local.name,
+            &local.agent,
+            &plan.browser_profile,
+        )
+        .await?;
+    }
+    Ok((plan, outcome))
+}
+
+/// `ah credentials email-forwarding login <ACCOUNT>`.
+pub async fn run_login_command(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    account: &str,
+    args: ClaudeLoginArgs,
+    json: bool,
+) -> Result<()> {
+    let (plan, outcome) = sign_in_account(config, credentials_config, account, &args).await?;
     let report = match outcome {
         Ok(report) => report,
         Err(error) => {
@@ -451,7 +492,7 @@ pub async fn run_login_command(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "action": "login-failed",
-                        "account": local.name,
+                        "account": plan.options.account,
                         "channel": plan.channel.name(),
                         "error": error.code(),
                         "message": error.to_string(),
@@ -461,20 +502,6 @@ pub async fn run_login_command(
             bail!("{error} ({})", error.code());
         }
     };
-    let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&plan.browser_profile))
-        .map_err(|e| anyhow!("resolve the browser profile: {e}"))?;
-    record_signed_in(
-        &profile_dir,
-        plan.site.origin(),
-        &plan.options.account_email,
-    )?;
-    if local.browser_profile.as_deref() != Some(plan.browser_profile.as_str()) {
-        let mut updated = local.clone();
-        updated.browser_profile = Some(plan.browser_profile.clone());
-        registry.remove_account_by_name_and_agent(&local.name, &local.agent).await?;
-        registry.add_account(updated).await?;
-        registry.save().await?;
-    }
     if json {
         let mut value = serde_json::to_value(&report)?;
         value["action"] = json!("login");
@@ -491,7 +518,7 @@ pub async fn run_login_command(
                 "Signed browser profile '{}' in to Claude for account '{}' through the {} \
                  channel.",
                 plan.browser_profile,
-                local.name,
+                plan.options.account,
                 plan.channel.name()
             ),
         }
@@ -625,7 +652,7 @@ impl crate::login_acquisition::UnattendedEmailLogin for ProfileEmailLogin {
         if non_interactive {
             plan.options.step_up_timeout = None;
         }
-        let passphrase = std::env::var("AH_VAULT_PASSPHRASE").ok();
+        let passphrase = ah_proc_contain::server_secrets::var("AH_VAULT_PASSPHRASE").ok();
         if plan.channel == ChannelChoice::ImapRead && passphrase.is_none() {
             return Ok(EmailLoginAttempt::NotApplicable(
                 "the IMAP read channel needs AH_VAULT_PASSPHRASE for an unattended sign-in"

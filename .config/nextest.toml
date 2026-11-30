@@ -132,7 +132,7 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # WA3 `test_preparation_abort_points_absent_from_release_builds` (and NSP3's
 # `test_new_abort_points_absent_from_release_builds`, the same probe for the
 # named starting-point stages) judges a real
-# release-configuration build of the preparer crate (`ah-session-view`): the
+# release-configuration build of the preparer crate (`ah-session-subset`): the
 # script builds its `abort_points_probe` example in the `release-check`
 # profile (release settings, LTO off; root `Cargo.toml`) and in the dev
 # profile, and exports both paths. A cold release-check build compiles the
@@ -143,7 +143,7 @@ command = ['bash', 'scripts/build-abort-points-probe-for-tests.sh']
 slow-timeout = { period = "300s", terminate-after = 12 }
 
 [[profile.default.scripts]]
-filter = 'package(=ah-session-view) & (binary(=wa3_abort_points_release) | binary(=nsp3_abort_points_release))'
+filter = 'package(=ah-session-subset) & (binary(=wa3_abort_points_release) | binary(=nsp3_abort_points_release))'
 setup = 'build-abort-points-probe'
 
 [[profile.default.scripts]]
@@ -307,6 +307,18 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # capture; without this the launcher would take whatever `llm-api-proxy` the
 # host has installed on `PATH` and the tests would judge its code.
 filter = 'package(=ah-cli) & binary(=live_anti_halting_record)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-cli) & binary(=agy_screen_parity)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
+filter = 'package(=acp-client-runs-scenario) & binary(=screen_parity_matrix)'
+setup = 'build-workspace-bin-ah'
+
+[[profile.default.scripts]]
+filter = 'package(=acp-client-runs-scenario) & binary(=screen_parity_matrix)'
 setup = 'build-workspace-bin-llm-api-proxy'
 
 [[profile.default.scripts]]
@@ -642,6 +654,21 @@ threads-required = "num-test-threads"
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
+# RA-M7a's idle-monitor test holds a monitor idle for 60 s by design (no
+# queue read in that minute), then checks a delivery within 100 ms: it runs
+# about 65 s, past the default 2 × 30 s.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & test(=agent::monitor::tests::a_queued_notification_reaches_an_idle_monitor_without_a_poll)'
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
+
+# RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
+# idle for 5 minutes by design (the plan's verification counts the hub
+# requests over that window), after starting a hub and a workstation daemon:
+# about 6 minutes in all.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=account_limits_daemon_feed)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # ── the shim's fork-exec-window test ─────────────────────────────────────
 # `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
 # program that forks 3600 children under the shim. It tells a hang by no
@@ -729,7 +756,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -1156,6 +1183,18 @@ filter = 'package(=ah-rest-server) & binary(=gw_structured_execution)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Self-Hosted-Fleet M7 and Host-Home HL10: each test drives two or three
+# isolated devices through dozens of real `ah` invocations against a real
+# relay (enroll, approve, push, pull, launches), and the HL10 test also starts
+# a device's own `ah daemon serve` and waits for its background sync pass.
+# About 15-25 s on an idle host; at load ~180 (2026-10-31) the enrollment
+# tests took 50 s and the HL10 test passed the 60 s default wall while making
+# progress. Every wait inside carries its own bounded deadline, so a genuine
+# hang still fails.
+filter = 'package(ah-cli) & binary(fleet_credentials_m7)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the
@@ -1552,6 +1591,19 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Real-terminal screen-parity matrix runs each third-party coding agent twice
+# (direct tmux + ah agent record in tmux) and replays its .ahr in real tmux.
+filter = 'package(acp-client-runs-scenario) & binary(screen_parity_matrix)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Real-terminal agy screen-parity test runs real agy direct + under ah agent record.
+filter = 'package(ah-cli) & binary(agy_screen_parity)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # agentharborfs-core passthrough-FD tests exercise host file descriptor sharing and
 # stat/offset behavior through real filesystem calls. They are fast alone but
 # can block behind the full-suite AgentHarborFS/FUSE burst, so queue them with the
@@ -1676,6 +1728,13 @@ test-group = 'host-interactive-e2e'
 # The recorder relay e2e runs the recorder on a real pseudo-terminal
 # (`native_pty_system`), so it shares the PTY pool.
 filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The drive-join-from-a-link tests (M9c deliverable 4) run the real
+# `ah session join <link>` on a real pseudo-terminal (`native_pty_system`) and
+# answer its prompt there, so they share the PTY pool.
+filter = 'package(ah-cli) & binary(drive_join_from_link)'
 test-group = 'host-interactive-e2e'
 
 # ── Six more pseudo-terminal binaries that landed 2026-11-08..10 ────────────
@@ -2080,7 +2139,7 @@ filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 setup = 'build-workspace-bin-ah'
 
 [[profile.single.scripts]]
-filter = 'package(=ah-session-view) & (binary(=wa3_abort_points_release) | binary(=nsp3_abort_points_release))'
+filter = 'package(=ah-session-subset) & (binary(=wa3_abort_points_release) | binary(=nsp3_abort_points_release))'
 setup = 'build-abort-points-probe'
 
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
@@ -2116,7 +2175,7 @@ filter = '''
   | package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)
   | package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
-  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
+  | package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
@@ -2315,6 +2374,19 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 16, grace-period = "10s" }
 
 [[profile.single.overrides]]
+# Real-terminal screen-parity matrix runs each third-party coding agent twice
+# (direct tmux + ah agent record in tmux) and replays its .ahr in real tmux.
+filter = 'package(acp-client-runs-scenario) & binary(screen_parity_matrix)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Real-terminal agy screen-parity test runs real agy direct + under ah agent record.
+filter = 'package(ah-cli) & binary(agy_screen_parity)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.single.overrides]]
 # Keep the single profile's resource grouping in sync with the default profile
 # even though profile.single already runs with test-threads=1.
 filter = '''
@@ -2328,7 +2400,7 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(m13_service_token_guard)
 | package(ah-recorder) & binary(passthrough_resize_reaches_pty)
 | package(ah-recorder) & test(/^pty::tests::/)
-| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test) | binary(tmux_oracle_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
   binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
@@ -2342,6 +2414,8 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(credentials_secret_prompts)
+  | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
@@ -2363,6 +2437,7 @@ package(ah-mux) & (
   | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
   | binary(dual_ui_fixture_gen)
   | binary(webui_recording)
+  | binary(screen_parity_matrix)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
@@ -2621,6 +2696,15 @@ filter = 'package(=ah-cli) & binary(=session_import_load)'
 threads-required = "num-test-threads"
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
+# Fleet-Session-Archive FSA13: the indexing memory test runs a real `ah server
+# start` and a real `ah session import --upload --all` of a synthetic store
+# (minutes in a debug build) and reads the server's peak resident set. The
+# measurement is the server process's own, so it shares the host; the
+# timeout covers a loaded one.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_index_memory)'
+slow-timeout = { period = "180s", terminate-after = 10, grace-period = "10s" }
+
 # Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
 # hub — one a real `ah server start` process with a daemon-enrolled executor
 # (migrations, enrollment, QUIC lease, a placed session) — so it shares the
@@ -2851,7 +2935,7 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(m13_service_token_guard)
 | package(ah-recorder) & binary(passthrough_resize_reaches_pty)
 | package(ah-recorder) & test(/^pty::tests::/)
-| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test) | binary(tmux_oracle_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
   binary(/^(dashboard_integration_tests|prd_input_tests|pty_input_integration_tests|live_recorder_leader_decoding|scenario_render|snapshot_indicator_integration|task_window_focus_keyboard_tests|e2e_click_to_open|tui_dashboard_pty_plugin_panel|tui_dashboard_pty_plugin_box_size|tui_dashboard_pty_promotion_monitor)$/)
@@ -2865,6 +2949,8 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(credentials_secret_prompts)
+  | binary(credentials_passphrase_change)
   | binary(recorder_initial_input_waits_for_the_prompt)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
@@ -2886,6 +2972,7 @@ package(ah-mux) & (
   | binary(/^(matrix_harness_parity|opencode_native_tui|retry_after_long_wait)$/)
   | binary(dual_ui_fixture_gen)
   | binary(webui_recording)
+  | binary(screen_parity_matrix)
 )
 | package(ide-e2e-harness) & binary(/^(cli_provisioning|page_object_.*|emacs_cold_start_bench|neovim_cold_start_bench|scenarios_)/)
 | package(ide-e2e-emacs) & binary(multiplexer_dispatch)
@@ -3036,3 +3123,13 @@ filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_n
 test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+# ── the remote traffic report's connection reuse (RA-M10) ─────────────────
+# `the_remote_traffic_report_reuses_one_connection` keeps a remote-mode relay's
+# agent idle for 60 s so the relay makes its four 15 s capture-log reads and a
+# final one (milestones/2026-11-25-Single-Instance-Work.milestones.org,
+# RA-M10). The idle window is the property under test, so the default 60 s
+# budget cannot hold it; 120 s leaves room for the launch and the drain.
+[[profile.default.overrides]]
+filter = 'package(=llm-api-proxy) & binary(=relay_traffic_report) & test(=the_remote_traffic_report_reuses_one_connection)'
+slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }

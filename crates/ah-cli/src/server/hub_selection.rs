@@ -19,6 +19,18 @@ pub const RUNTIME_DIR_DEFAULT: &str = "/run/ah-hub";
 /// The mount table the volume check reads (PID 1's, see [`require_mount_point`]).
 pub const MOUNTINFO_DEFAULT: &str = "/proc/1/mountinfo";
 /// The record, relative to the state directory.
+/// The kernel's memory report, read for the PostgreSQL minimum.
+pub const MEMINFO_DEFAULT: &str = "/proc/meminfo";
+
+/// The least `MemTotal` at which a NEW selection accepts PostgreSQL.
+///
+/// The spec recommends the PostgreSQL profile for hosts of at least 8 GiB
+/// (§ Database Profile Selection). Clouds sell "8 GiB" and the kernel reports
+/// 7.4 to 7.9 GiB of it as `MemTotal` (it keeps the rest for itself and the
+/// firmware), so the threshold is 7 GiB: every instance of the 8 GiB class
+/// passes and the 4 GiB class (about 3.8 GiB reported) does not.
+pub const POSTGRES_MIN_MEMORY_MIB_DEFAULT: u64 = 7168;
+
 pub const RECORD_FILE: &str = "config/hub-selection.toml";
 /// The outputs directory, relative to the runtime directory.
 pub const SELECTION_DIR: &str = "selection";
@@ -192,6 +204,11 @@ pub struct SelectOptions {
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub mountinfo: PathBuf,
+    /// The kernel's memory report ([`MEMINFO_DEFAULT`]).
+    pub meminfo: PathBuf,
+    /// The least `MemTotal`, in MiB, at which a new selection accepts
+    /// PostgreSQL; 0 turns the check off ([`POSTGRES_MIN_MEMORY_MIB_DEFAULT`]).
+    pub postgres_min_memory_mib: u64,
     pub owner: Option<(u32, u32)>,
     pub postgres_url: Option<String>,
     pub now: String,
@@ -230,9 +247,9 @@ const KEYS: [&str; 6] = [
 ];
 
 /// The line a refusal of the record gives as its remedy.
-const RECORD_REMEDY: &str = "stop the hub, then remove /var/lib/ah/config/hub-selection.toml \
-     (`ah server hub-select --reset` once it exists) to select again; the database is never \
-     migrated by this path";
+const RECORD_REMEDY: &str = "stop the hub, then run `ah server hub-select --reset` (it removes \
+     /var/lib/ah/config/hub-selection.toml) to select again; the database is never migrated by \
+     this path";
 
 fn io_refusal(key: impl Into<String>, what: &str, error: &std::io::Error) -> Refusal {
     Refusal::new(
@@ -1105,6 +1122,109 @@ pub fn write_record(
     result
 }
 
+// ---------------------------------------------------------------------------
+// (4b) Changing the choice on purpose: `ah server hub-select --reset`
+// ---------------------------------------------------------------------------
+
+/// What [`reset_selection`] needs from outside.
+#[derive(Debug, Clone)]
+pub struct ResetOptions {
+    /// The hub state directory (the data volume); the record is under it.
+    pub state_dir: PathBuf,
+    /// The mount table the volume check reads (as in [`SelectOptions`]).
+    pub mountinfo: PathBuf,
+    /// The hub's PID file (`<state dir>/server.pid` on the appliance), which
+    /// says whether the hub runs.
+    pub pid_file: PathBuf,
+}
+
+/// What [`reset_selection`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetOutcome {
+    /// The record's path.
+    pub path: PathBuf,
+    /// Whether a record existed and was removed (`false`: nothing to do).
+    pub removed: bool,
+    /// The choice that was removed, when the record could still be read; a
+    /// record that is unusable (the reason to reset it) has none.
+    pub previous: Option<Record>,
+}
+
+/// Remove the record so that the next boot (or a restart of the selection
+/// unit) selects again under § 2 of the spec (§ 5, "Changing the choice on
+/// purpose"). The command is for a stopped hub: it refuses when the hub's PID
+/// file names a live process, and when that file cannot be read at all (it
+/// could not be shown that the hub is stopped).
+///
+/// Only the record goes. The launcher file, the data and certificates on the
+/// volume and the tmpfs outputs of this boot are not touched, so a refusal of
+/// the next selection (data of another database, § 2) leaves the volume as it
+/// was and the database is never migrated by this path. A record that cannot
+/// be parsed is removed too: this is the remedy its refusal names. With no
+/// record the call succeeds and changes nothing.
+pub fn reset_selection(options: &ResetOptions) -> Result<ResetOutcome, Refusal> {
+    require_mount_point(&options.state_dir, &options.mountinfo)?;
+    require_hub_stopped(&options.pid_file)?;
+
+    let path = record_path(&options.state_dir);
+    // Best effort: the summary is for the operator's log, the removal does not
+    // depend on the record being readable.
+    let previous = read_record(&options.state_dir).ok().flatten();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ResetOutcome {
+                path,
+                removed: false,
+                previous: None,
+            });
+        }
+        Err(error) => {
+            return Err(Refusal::new(
+                RECORD_FILE,
+                format!("cannot remove {}: {error}", path.display()),
+                "fix the path or its permissions, then run `ah server hub-select --reset` again",
+            ));
+        }
+    }
+    // Make the removal durable: after a crash the old choice must not return.
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir).and_then(|handle| handle.sync_all()).map_err(|error| {
+            Refusal::new(
+                RECORD_FILE,
+                format!("cannot sync {}: {error}", dir.display()),
+                "check the volume, then run `ah server hub-select --reset` again",
+            )
+        })?;
+    }
+    Ok(ResetOutcome {
+        path,
+        removed: true,
+        previous,
+    })
+}
+
+/// Refuse while the process named by `pid_file` is alive, or when the file
+/// exists and cannot be read or parsed. An absent file, or one naming a dead
+/// process (a hub that was killed), means the hub is stopped.
+fn require_hub_stopped(pid_file: &Path) -> Result<(), Refusal> {
+    let key = pid_file.display().to_string();
+    match ah_server::pidfile::read_pid_file_opt(pid_file) {
+        Ok(None) => Ok(()),
+        Ok(Some(contents)) if ah_server::pidfile::is_pid_alive(contents.pid) => Err(Refusal::new(
+            key,
+            format!("the hub is running (PID {})", contents.pid),
+            "stop it first (`systemctl stop ah-fleet-hub`), then run `ah server hub-select --reset` again",
+        )),
+        Ok(Some(_)) => Ok(()),
+        Err(error) => Err(Refusal::new(
+            key,
+            format!("cannot tell whether the hub is running: {error:#}"),
+            "stop the hub and remove this file if it is stale, then run `ah server hub-select --reset` again",
+        )),
+    }
+}
+
 /// The path of the record under `state_dir`, for callers that report it.
 pub fn record_file(state_dir: &Path) -> PathBuf {
     record_path(state_dir)
@@ -1278,6 +1398,53 @@ fn read_tls_env(path: &Path) -> Result<(), Refusal> {
     }
 }
 
+/// The instance's total memory in MiB, from `MemTotal` of a meminfo file.
+fn memory_total_mib(meminfo: &Path) -> Result<u64, String> {
+    let text = std::fs::read_to_string(meminfo)
+        .map_err(|error| format!("cannot read {}: {error}", meminfo.display()))?;
+    text.lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemTotal:")?;
+            let kib: u64 = rest.trim().strip_suffix("kB")?.trim().parse().ok()?;
+            Some(kib / 1024)
+        })
+        .ok_or_else(|| format!("{} has no parsable MemTotal line", meminfo.display()))
+}
+
+fn memory_refusal(have: Result<u64, String>, min_mib: u64) -> Option<String> {
+    match have {
+        Ok(mib) if mib >= min_mib => None,
+        Ok(mib) => Some(format!(
+            "PostgreSQL needs an instance with at least 8 GiB of memory (this selection requires {min_mib} MiB of MemTotal), and this instance has {mib} MiB"
+        )),
+        Err(problem) => Some(format!(
+            "PostgreSQL needs an instance with at least 8 GiB of memory and the instance's MemTotal is unknown ({problem})"
+        )),
+    }
+}
+
+/// Refuse PostgreSQL on an instance below the memory minimum (spec § Runtime
+/// Selection §2 and §6; decision K, approved 2026-11-26 by operator, relayed
+/// by fm-mgr). Only a NEW selection is refused: a recorded choice is
+/// authoritative and a hub that serves owners is not taken down because its
+/// instance was resized (the caller warns instead).
+fn check_memory(database: DatabaseBackend, options: &SelectOptions) -> Result<(), Refusal> {
+    if database != DatabaseBackend::Postgresql || options.postgres_min_memory_mib == 0 {
+        return Ok(());
+    }
+    match memory_refusal(
+        memory_total_mib(&options.meminfo),
+        options.postgres_min_memory_mib,
+    ) {
+        None => Ok(()),
+        Some(problem) => Err(Refusal::new(
+            KEY_DATABASE,
+            problem,
+            "use AH_DATABASE_BACKEND=sqlite, or launch a larger instance (8 GiB or more)",
+        )),
+    }
+}
+
 fn require_postgres_url(
     record_database: DatabaseBackend,
     url: Option<&str>,
@@ -1303,11 +1470,21 @@ fn select_inner(options: &SelectOptions) -> Result<Outcome, Refusal> {
         let drift = detect_drift(&record, &current);
         let mut warnings = Vec::new();
         let in_force = format!(
-            "the recorded choice stays in force ({} and {}); to change it on purpose, stop the hub and remove {} (the database is never migrated, and data of another database refuses the new choice)",
+            "the recorded choice stays in force ({} and {}); to change it on purpose, stop the hub and run `ah server hub-select --reset` (it removes {}; the database is never migrated, and data of another database refuses the new choice)",
             record.tls_mode.as_str(),
             record.database.as_str(),
             record_path(&options.state_dir).display()
         );
+        if record.database == DatabaseBackend::Postgresql && options.postgres_min_memory_mib != 0 {
+            if let Some(problem) = memory_refusal(
+                memory_total_mib(&options.meminfo),
+                options.postgres_min_memory_mib,
+            ) {
+                warnings.push(format!(
+                    "{problem}; the recorded choice stays in force and the hub keeps running"
+                ));
+            }
+        }
         match &drift {
             Drift::None => {}
             Drift::Changed(keys) => warnings.push(format!(
@@ -1350,6 +1527,7 @@ fn select_inner(options: &SelectOptions) -> Result<Outcome, Refusal> {
         check_custom_files(Path::new(cert), Path::new(key))?;
     }
     let adoption = check_volume(&options.state_dir, selection.database)?;
+    check_memory(selection.database, options)?;
     require_postgres_url(selection.database, options.postgres_url.as_deref())?;
     let source = match adoption {
         VolumeAdoption::Fresh => RecordSource::LauncherDocument,

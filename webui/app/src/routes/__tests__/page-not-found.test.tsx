@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The page for an address that names no WebUI page (`specs/WebUI-PRD.md`,
- * "Addresses that name no page"; agent-harbor#664): it leads to the dashboard
- * and, once the server has said which sign-in it offers, to that sign-in.
+ * "Addresses that name no page"; agent-harbor#664): it leads to the home page
+ * (`/`, the new-conversation page), to the dashboard (`/dashboard`) and, once the server has said which sign-in it offers, to that sign-in.
  *
  * The real `PlatformProvider` decides the sign-in from the capabilities the
  * server reports. Mocks, justified: `fetch` answers those two platform reads
@@ -95,30 +95,30 @@ afterEach(() => {
 });
 
 describe('an address that names no page', () => {
-  it('leads to the dashboard and the password form on a single-user daemon or hub', async () => {
+  it('leads home, to the dashboard and to the password form on a single-user daemon or hub', async () => {
     serve({ capabilities: LOCAL })();
     renderPage();
-    await waitFor(() => expect(links()).toEqual(['/', '/auth/password']));
+    await waitFor(() => expect(links()).toEqual(['/', '/dashboard', '/auth/password']));
   });
 
   it('leads to the hosted login where hosted sign-in is on', async () => {
     serve({ capabilities: HOSTED })();
     renderPage();
-    await waitFor(() => expect(links()).toEqual(['/', '/auth/login']));
+    await waitFor(() => expect(links()).toEqual(['/', '/dashboard', '/auth/login']));
   });
 
   it('leads to the hosted login when the capabilities read is refused', async () => {
     serve({ status: 401 })();
     renderPage();
-    await waitFor(() => expect(links()).toEqual(['/', '/auth/login']));
+    await waitFor(() => expect(links()).toEqual(['/', '/dashboard', '/auth/login']));
   });
 
   it('offers no sign-in until the server has said which one applies', async () => {
     const release = serve({ capabilities: HOSTED });
     renderPage();
     // The defaults read as local mode; a link now could be the wrong one.
-    expect(links()).toEqual(['/']);
+    expect(links()).toEqual(['/', '/dashboard']);
     release();
-    await waitFor(() => expect(links()).toEqual(['/', '/auth/login']));
+    await waitFor(() => expect(links()).toEqual(['/', '/dashboard', '/auth/login']));
   });
 });

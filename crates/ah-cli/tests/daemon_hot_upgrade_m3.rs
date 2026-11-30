@@ -34,7 +34,19 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
+#[cfg(target_os = "macos")]
+#[path = "common/in_place_handover.rs"]
+mod in_place_handover;
+
 const PORTABLE_UNIX_SOCKET_PATH_LIMIT: usize = 100;
+
+/// How long a daemon start or an in-place exec may take on a loaded macOS host
+/// before a test of the in-place hand-over gives up: a daemon start there can
+/// take two minutes (issue
+/// `2026-11-23-daemon-startup-takes-minutes-on-a-loaded-macos-host-and-daemon-tests-time-out`).
+/// Only a bound: every wait ends as soon as what it waits for holds.
+#[cfg(target_os = "macos")]
+const IN_PLACE_BOUND: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 struct M3Env {
@@ -50,10 +62,19 @@ struct M3Env {
     evidence_dir: PathBuf,
     activation_store: PathBuf,
     ah_bin: PathBuf,
+    /// The app bundle's daemon binary of the in-place hand-over tests
+    /// (`common/in_place_handover.rs`); installed only by [`Self::new_in_place`].
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    bundle_bin: PathBuf,
+    /// This test's own log.
+    log_path: PathBuf,
+    /// Keep every `ah` process away from the host's home, configuration,
+    /// cache and log (set by [`Self::new_in_place`]).
+    isolated: bool,
 }
 
 impl M3Env {
-    fn new(_test_name: &str) -> Result<Self> {
+    fn new(test_name: &str) -> Result<Self> {
         let temp_base = socket_safe_temp_base();
         std::fs::create_dir_all(&temp_base)
             .with_context(|| format!("creating socket-safe temp base {}", temp_base.display()))?;
@@ -76,6 +97,9 @@ impl M3Env {
         std::fs::create_dir_all(&recordings_dir)?;
         let ah_bin = assert_cmd::cargo::cargo_bin!("ah");
         Ok(Self {
+            bundle_bin: root.join("Agent Harbor.app/Contents/Resources/cli/ah"),
+            log_path: root.join(format!("{test_name}.log")),
+            isolated: false,
             root,
             pid_file: ah_home.join("daemon.pid"),
             control_sock: runtime_dir.join("agentharbor").join("daemon.sock"),
@@ -91,8 +115,74 @@ impl M3Env {
         })
     }
 
+    /// An environment for a test of the in-place hand-over on macOS: the
+    /// daemon runs from an app bundle's daemon binary (this build's `ah`,
+    /// installed and run once), and every `ah` process of the test keeps away
+    /// from the host's home, configuration, cache and log.
+    #[cfg(target_os = "macos")]
+    fn new_in_place(test_name: &str) -> Result<Self> {
+        let mut env = Self::new(test_name)?;
+        env.isolated = true;
+        for dir in ["home", "xdg-config", "xdg-cache"] {
+            std::fs::create_dir_all(env.root.join(dir))?;
+        }
+        std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+        std::fs::File::create(&env.log_path)?;
+        in_place_handover::update_bundle_in_place(&env.bundle_bin);
+        in_place_handover::warm(&env.bundle_bin);
+        in_place_handover::warm(&env.ah_bin);
+        Ok(env)
+    }
+
+    /// Append a line to this test's log.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn log(&self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        if let Ok(mut log) =
+            std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path)
+        {
+            let _ = writeln!(log, "{}", line.as_ref());
+        }
+    }
+
+    /// Where a failure's evidence is: this test's log and its directory.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn hint(&self) -> String {
+        let size = std::fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
+        format!(
+            "log: {} ({size} bytes); evidence dir: {}",
+            self.log_path.display(),
+            self.evidence_dir.display()
+        )
+    }
+
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.ah_bin);
+        self.command_for(&self.ah_bin)
+    }
+
+    /// [`Self::command`] running `program` (the bundle's daemon binary, or
+    /// this build's `ah`).
+    fn command_for(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        if self.isolated {
+            cmd.env("HOME", self.root.join("home"))
+                .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
+                .env("XDG_CACHE_HOME", self.root.join("xdg-cache"))
+                // This test's own daemon log; the test-suite wrapper exports a
+                // run-wide one.
+                .env("AH_LOG_FILE", self.root.join("daemon.log"))
+                .env("RUST_LOG", "info")
+                // A loaded host can take minutes to start the new image; the
+                // hand-over must not fall back for that (the default is the
+                // daemon discovery timeout, 120 s).
+                .env("AH_DAEMON_EXEC_READY_TIMEOUT_SECS", "600")
+                .env_remove("TMUX")
+                // The Home Manager module exports a session-wide `AH_BIN`;
+                // inherited, it would be the identity every daemon publishes.
+                .env_remove("AH_BIN")
+                .env_remove("AH_TEST_EXEC_HANDOVER_FAULT")
+                .env_remove("AH_DAEMON_UPGRADE_FAULT");
+        }
         cmd.env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
@@ -165,6 +255,7 @@ struct DaemonProc {
 }
 
 impl DaemonProc {
+    #[cfg(not(target_os = "macos"))]
     async fn wait_for_exit(&mut self) -> Result<()> {
         let status = tokio::time::timeout(Duration::from_secs(5), self.child.wait())
             .await
@@ -220,8 +311,14 @@ impl RunnerProc {
         Ok(())
     }
 
-    async fn wait(mut self) -> Result<()> {
-        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+    async fn wait(self) -> Result<()> {
+        self.wait_within(Duration::from_secs(10)).await
+    }
+
+    /// [`Self::wait`], for up to `timeout` (a loaded host's runner may take
+    /// longer to flush its last events and exit).
+    async fn wait_within(mut self, timeout: Duration) -> Result<()> {
+        let status = tokio::time::timeout(timeout, self.child.wait())
             .await
             .context("runner did not exit after stop file")??;
         if !status.success() {
@@ -233,6 +330,13 @@ impl RunnerProc {
     async fn stop(self) -> Result<()> {
         self.request_stop()?;
         self.wait().await
+    }
+
+    /// [`Self::stop`], waiting up to `timeout` for the exit.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    async fn stop_within(self, timeout: Duration) -> Result<()> {
+        self.request_stop()?;
+        self.wait_within(timeout).await
     }
 }
 
@@ -272,15 +376,30 @@ async fn wait_for_pid(
     expected_version: &str,
     old_pid: Option<u32>,
 ) -> Result<DaemonPidFile> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    wait_for_pid_file_within(
+        env,
+        Duration::from_secs(15),
+        &format!("version {expected_version}"),
+        |pid| pid.version == expected_version && old_pid.is_none_or(|old| pid.pid != old),
+    )
+    .await
+}
+
+/// Wait up to `timeout` for a PID file that `accept` takes and that names all
+/// of this environment's endpoints (task-manager socket, REST, ACP socket).
+async fn wait_for_pid_file_within(
+    env: &M3Env,
+    timeout: Duration,
+    what: &str,
+    accept: impl Fn(&DaemonPidFile) -> bool,
+) -> Result<DaemonPidFile> {
+    let deadline = Instant::now() + timeout;
     let mut last_raw = None;
     loop {
         if let Ok(raw) = std::fs::read_to_string(&env.pid_file) {
             last_raw = Some(raw.clone());
             if let Ok(pid) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                let pid_changed = old_pid.is_none_or(|old| pid.pid != old);
-                if pid.version == expected_version
-                    && pid_changed
+                if accept(&pid)
                     && pid.task_manager_sock.as_ref() == Some(&env.task_manager_sock)
                     && pid.rest.is_some()
                     && pid.acp_sock.as_ref() == Some(&env.acp_sock)
@@ -291,7 +410,7 @@ async fn wait_for_pid(
         }
         if Instant::now() >= deadline {
             bail!(
-                "timed out waiting for daemon pid file {} with version {expected_version}; last raw pid file: {:?}; evidence: {}",
+                "timed out after {timeout:?} waiting for daemon pid file {} with {what}; last raw pid file: {:?}; evidence: {}",
                 env.pid_file.display(),
                 last_raw,
                 env.evidence_dir.display()
@@ -306,16 +425,27 @@ async fn wait_for_events(
     session_id: &str,
     expected: usize,
 ) -> Result<Vec<SessionEvent>> {
+    wait_for_events_within(env, session_id, expected, Duration::from_secs(15)).await
+}
+
+async fn wait_for_events_within(
+    env: &M3Env,
+    session_id: &str,
+    expected: usize,
+    timeout: Duration,
+) -> Result<Vec<SessionEvent>> {
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + timeout;
     loop {
         if let Ok(events) = reconstruct_session_events(&path) {
-            if events.len() >= expected {
+            if status_events(&events).len() >= expected {
                 return Ok(events);
             }
         }
         if Instant::now() >= deadline {
-            let count = reconstruct_session_events(&path).map(|events| events.len()).unwrap_or(0);
+            let count = reconstruct_session_events(&path)
+                .map(|events| status_events(&events).len())
+                .unwrap_or(0);
             bail!(
                 "timed out waiting for {expected} events for {session_id} at {}; got {count}",
                 path.display()
@@ -347,7 +477,11 @@ async fn assert_no_events_for(env: &M3Env, session_id: &str, duration: Duration)
 }
 
 async fn wait_for_path(path: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_path_within(path, Duration::from_secs(10)).await
+}
+
+async fn wait_for_path_within(path: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if path.exists() {
             return Ok(());
@@ -358,7 +492,11 @@ async fn wait_for_path(path: &Path) -> Result<()> {
 }
 
 async fn wait_for_manifest(path: &Path) -> Result<Value> {
-    wait_for_path(path).await?;
+    wait_for_manifest_within(path, Duration::from_secs(10)).await
+}
+
+async fn wait_for_manifest_within(path: &Path, timeout: Duration) -> Result<Value> {
+    wait_for_path_within(path, timeout).await?;
     let raw = std::fs::read_to_string(path)?;
     Ok(serde_json::from_str(&raw)?)
 }
@@ -381,7 +519,27 @@ fn spawn_daemon_with_fault(
     remote_server: Option<&str>,
     upgrade_fault: Option<&str>,
 ) -> Result<DaemonProc> {
-    let mut cmd = env.command();
+    let mut cmd = daemon_command(env, &env.ah_bin, version, rest_port, remote_server);
+    if let Some(upgrade_fault) = upgrade_fault {
+        cmd.env("AH_DAEMON_UPGRADE_FAULT", upgrade_fault);
+    }
+    if let Some(path) = upgrade_from {
+        cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
+        cmd.arg("--upgrade-from").arg(path);
+    }
+    spawn_daemon_command(env, cmd, version)
+}
+
+/// `ah server start` of this environment's daemon, running `program`, stamped
+/// `version`.
+fn daemon_command(
+    env: &M3Env,
+    program: &Path,
+    version: &str,
+    rest_port: Option<u16>,
+    remote_server: Option<&str>,
+) -> Command {
+    let mut cmd = env.command_for(program);
     cmd.env("AH_DAEMON_PAYLOAD_VERSION", version)
         .args([
             "server",
@@ -406,13 +564,11 @@ fn spawn_daemon_with_fault(
     if let Some(remote_server) = remote_server {
         cmd.arg("--remote-server").arg(remote_server);
     }
-    if let Some(upgrade_fault) = upgrade_fault {
-        cmd.env("AH_DAEMON_UPGRADE_FAULT", upgrade_fault);
-    }
-    if let Some(path) = upgrade_from {
-        cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
-        cmd.arg("--upgrade-from").arg(path);
-    }
+    cmd
+}
+
+/// Spawn `cmd`, a [`daemon_command`], logging to the evidence directory.
+fn spawn_daemon_command(env: &M3Env, mut cmd: Command, version: &str) -> Result<DaemonProc> {
     // A payload identity may name an executable path (`…|bin:/…`).
     let log_stem = format!("daemon-{}", version.replace(['/', '|', ':'], "_"));
     cmd.stdout(std::fs::File::create(
@@ -500,6 +656,13 @@ struct FollowerProbe {
 
 impl FollowerProbe {
     async fn connect(path: &Path) -> Result<Self> {
+        Self::connect_for(path, Duration::from_secs(30)).await
+    }
+
+    /// [`Self::connect`], reading until the session's exit for up to
+    /// `open_for` (a scenario on a loaded host keeps a follower open across
+    /// daemon starts that take minutes).
+    async fn connect_for(path: &Path, open_for: Duration) -> Result<Self> {
         wait_for_path(path).await?;
         let stream = tokio::net::UnixStream::connect(path).await?;
         let transcript = Arc::new(AsyncMutex::new(String::new()));
@@ -508,6 +671,7 @@ impl FollowerProbe {
             stream,
             transcript.clone(),
             notify.clone(),
+            open_for,
         ));
         Ok(Self {
             transcript,
@@ -536,10 +700,12 @@ impl FollowerProbe {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn transcript_len(&self) -> usize {
         self.transcript.lock().await.len()
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn wait_transcript_len_greater_than(
         &self,
         previous_len: usize,
@@ -573,8 +739,9 @@ async fn read_follower_to_exit(
     mut stream: tokio::net::UnixStream,
     transcript: Arc<AsyncMutex<String>>,
     notify: Arc<Notify>,
+    open_for: Duration,
 ) -> Result<String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + open_for;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -812,15 +979,37 @@ async fn acp_load_statuses(
     Ok(statuses)
 }
 
-fn assert_contiguous_events(events: &[SessionEvent], expected_len: usize) {
-    assert_eq!(events.len(), expected_len, "event count must be exact");
-    let statuses: Vec<_> = events
+/// Whether `event` is the monitoring capability profile a recorder records
+/// at the start of every session (an `Orchestration` event of kind
+/// `monitoring_capabilities`, `ah_rest_api_contract::llm_traffic_sources`).
+/// The M3 runner streams were written before recorders sent it; it is the one
+/// non-status event they may carry.
+fn is_monitoring_profile(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::Orchestration(orchestration)
+        if orchestration.kind
+            == ah_rest_api_contract::llm_traffic_sources::KIND_MONITORING_CAPABILITIES.as_bytes())
+}
+
+/// The status events of an M3 runner stream; any other event than a status or
+/// the monitoring capability profile fails the test.
+fn status_events(events: &[SessionEvent]) -> Vec<SessionStatus> {
+    events
         .iter()
+        .filter(|event| !is_monitoring_profile(event))
         .map(|event| match event {
             SessionEvent::Status(status) => status.status.clone(),
             other => panic!("unexpected non-status event in M3 runner stream: {other:?}"),
         })
-        .collect();
+        .collect()
+}
+
+fn assert_contiguous_events(events: &[SessionEvent], expected_len: usize) {
+    let statuses = status_events(events);
+    assert_eq!(
+        statuses.len(),
+        expected_len,
+        "status event count must be exact; events: {events:?}"
+    );
     assert_eq!(statuses.first(), Some(&SessionStatus::Running));
     if expected_len > 1 {
         assert_eq!(statuses.last(), Some(&SessionStatus::Completed));
@@ -899,6 +1088,7 @@ fn stage_activation_payload(store: &ActivationStore, version: &VersionId) -> Res
     Ok(staged.commit()?)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn stage_activation_payload_with_daemon(
     store: &ActivationStore,
     version: &VersionId,
@@ -937,6 +1127,7 @@ fn write_runner_live_reference(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn run_public_activation_with_fault(
     env: &M3Env,
     installed_version_dir: &Path,
@@ -955,6 +1146,7 @@ async fn run_public_activation_with_fault(
     .await
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn run_public_activation_with_fault_env(
     env: &M3Env,
     installed_version_dir: &Path,
@@ -997,6 +1189,7 @@ async fn run_public_activation_with_fault_env(
     Ok(output)
 }
 
+#[cfg(not(target_os = "macos"))]
 async fn run_m3_scenario(test_name: &str) -> Result<ScenarioEvidence> {
     let env = M3Env::new(test_name)?;
     std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
@@ -1365,6 +1558,9 @@ async fn e2e_hot_upgrade_rollback_keeps_old_current_on_failed_adoption() -> Resu
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption()
@@ -1506,6 +1702,9 @@ async fn e2e_public_activate_installed_version_rollback_keeps_old_current_on_fai
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_public_activate_installed_version_rolls_back_daemon_on_post_takeover_publication_failure()
@@ -1754,6 +1953,9 @@ async fn e2e_hot_upgrade_old_runner_compatibility_window() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_multi_session_runner_survival() -> Result<()> {
@@ -1762,6 +1964,9 @@ async fn e2e_hot_upgrade_multi_session_runner_survival() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_new_sessions_use_new_runner_version() -> Result<()> {
@@ -1773,6 +1978,9 @@ async fn e2e_hot_upgrade_new_sessions_use_new_runner_version() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors() -> Result<()> {
@@ -1791,6 +1999,9 @@ async fn e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors() -> Result<()> {
     Ok(())
 }
 
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()> {
@@ -1816,6 +2027,9 @@ async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()>
 /// reused by a process that started at another time than the one recorded)
 /// is removed and the hand-over proceeds; a live runner's reference is
 /// adopted as before, and no process is signalled.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_public_activation_reaps_runner_references_whose_process_is_gone() -> Result<()> {
@@ -1981,6 +2195,803 @@ async fn e2e_public_activation_reaps_runner_references_whose_process_is_gone() -
     runner.request_stop()?;
     drop(runner);
     let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The same guarantees through the in-place hand-over (macOS)
+// ---------------------------------------------------------------------------
+//
+// On macOS an activation hands the daemon over by exec in place
+// (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)", operator
+// decision 2026-11-20): the daemon drains, keeps its listening sockets and PID
+// file, and execs the new build under its own pid. The scenarios below hold
+// that hand-over to the guarantees the overlapping one is held to above. The
+// daemon runs from an app bundle's daemon binary, which the test updates in
+// place before the public activation (`common/in_place_handover.rs`). What
+// cannot carry over is stated by the spec and asserted instead: the daemon
+// keeps its pid (no predecessor exits), and the REST listener is passed
+// across the exec (the same port, never rebound).
+
+/// How long a follower of the in-place scenario stays open: from before the
+/// hand-over until its session ends, across a daemon exec that can take
+/// minutes on a loaded host.
+#[cfg(target_os = "macos")]
+const IN_PLACE_FOLLOWER_OPEN_FOR: Duration = Duration::from_secs(900);
+
+/// Start the public macOS activation of the bundle's (updated) daemon binary,
+/// which asks the daemon to exec it in place; its output is written to the
+/// evidence directory under `label` and to the test's log.
+#[cfg(target_os = "macos")]
+fn spawn_in_place_activation(
+    env: &M3Env,
+    label: &str,
+) -> Result<JoinHandle<Result<std::process::Output>>> {
+    let mut cmd = env.command();
+    cmd.args(in_place_handover::bundle_activation_args(
+        &env.bundle_bin,
+        &env.activation_store,
+        &env.pid_file,
+    ))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = cmd.spawn().context("running the in-place activation")?;
+    let (env, label) = (env.clone(), label.to_string());
+    Ok(tokio::spawn(async move {
+        let output = child.wait_with_output().await.context("waiting for the activation")?;
+        std::fs::write(
+            env.evidence_dir.join(format!("{label}.stdout.log")),
+            &output.stdout,
+        )?;
+        std::fs::write(
+            env.evidence_dir.join(format!("{label}.stderr.log")),
+            &output.stderr,
+        )?;
+        env.log(format!(
+            "{label}: {:?}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        Ok(output)
+    }))
+}
+
+/// Start this environment's daemon from the app bundle's daemon binary,
+/// stamped `version`, with `extra_env`, and wait for its PID file.
+#[cfg(target_os = "macos")]
+async fn start_bundle_daemon(
+    env: &M3Env,
+    version: &str,
+    rest_port: u16,
+    extra_env: &[(&str, &Path)],
+) -> Result<(DaemonProc, DaemonPidFile)> {
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+    let mut cmd = daemon_command(
+        env,
+        &env.bundle_bin,
+        version,
+        Some(rest_port),
+        Some(&rest_bridge_url),
+    );
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let daemon = spawn_daemon_command(env, cmd, version)?;
+    let pid = daemon.child.id().context("daemon child has no pid")?;
+    let pid_file = wait_for_pid_file_within(
+        env,
+        IN_PLACE_BOUND,
+        &format!("pid {pid} and version {version}"),
+        |pf| pf.pid == pid && pf.version == version,
+    )
+    .await?;
+    env.log(format!("daemon {version} serving as pid {pid}"));
+    Ok((daemon, pid_file))
+}
+
+/// Wait for the PID file the image exec'd in place from the bundle
+/// republished: the daemon's pid, a new start time, and the bundle's binary
+/// (the new build) as its identity.
+#[cfg(target_os = "macos")]
+async fn wait_for_the_in_place_image(env: &M3Env, before: &DaemonPidFile) -> Result<DaemonPidFile> {
+    wait_for_pid_file_within(
+        env,
+        IN_PLACE_BOUND,
+        &format!(
+            "pid {} republished by the image exec'd from {}",
+            before.pid,
+            env.bundle_bin.display()
+        ),
+        |pf| in_place_handover::republished_by_the_bundle_image(pf, before, &env.bundle_bin),
+    )
+    .await
+}
+
+/// The status (`running`, `completed`, …) an SSE session event carries, if it
+/// is a status event.
+#[cfg(target_os = "macos")]
+fn sse_status(value: &Value) -> Option<String> {
+    (value.get("type").and_then(Value::as_str) == Some("status"))
+        .then(|| value.get("status").and_then(Value::as_str).map(str::to_string))
+        .flatten()
+}
+
+/// The statuses of an SSE history, in order.
+#[cfg(target_os = "macos")]
+fn sse_statuses(events: &[(usize, Value)]) -> Vec<String> {
+    events.iter().filter_map(|(_, value)| sse_status(value)).collect()
+}
+
+/// The ids of an SSE history, in order.
+#[cfg(target_os = "macos")]
+fn sse_ids(events: &[(usize, Value)]) -> Vec<usize> {
+    events.iter().map(|(id, _)| *id).collect()
+}
+
+/// The ids of `full` after `cursor`: what a reconnect from it must return.
+#[cfg(target_os = "macos")]
+fn sse_ids_after(full: &[(usize, Value)], cursor: usize) -> Vec<usize> {
+    full.iter().map(|(id, _)| *id).filter(|id| *id > cursor).collect()
+}
+
+/// The id of the first status event `status` of an SSE history.
+#[cfg(target_os = "macos")]
+fn sse_status_id(events: &[(usize, Value)], status: &str) -> Option<usize> {
+    events
+        .iter()
+        .find(|(_, value)| sse_status(value).as_deref() == Some(status))
+        .map(|(id, _)| *id)
+}
+
+/// [`run_m3_scenario`] through the in-place hand-over: three sessions run
+/// across it, one of them ends inside it (after the daemon drained, right
+/// before its exec), a follower stays open across it, a new session starts
+/// after it, and the REST/SSE and ACP histories are read from cursors on both
+/// sides of it. Returns the evidence and the test's root (removed by the
+/// caller once its assertions pass).
+#[cfg(target_os = "macos")]
+async fn run_m3_in_place_scenario(test_name: &str) -> Result<(ScenarioEvidence, PathBuf)> {
+    use ah_server::exec_handover::{ExecStage, read_exec_record, test_hold_entered_path};
+
+    let env = M3Env::new_in_place(test_name)?;
+    std::fs::create_dir_all(env.root.join("N"))?;
+    std::fs::create_dir_all(env.root.join("N+1"))?;
+    // The test hook that holds the daemon right before its exec, after the
+    // drain and the shutdown sequence, while the file exists: the upgrade
+    // window, made deterministic.
+    let hold = env.root.join("exec-hold");
+    let rest_port = reserve_rest_port()?;
+    let (mut daemon, pid_n) = start_bundle_daemon(
+        &env,
+        "N",
+        rest_port,
+        &[(ah_server::exec_handover::TEST_HOLD_FILE_ENV, &hold)],
+    )
+    .await?;
+    let rest_n = pid_n.rest.clone().context("daemon N rest endpoint")?;
+
+    let runner_a = spawn_runner(&env, "m3-session-a", "N")?;
+    let runner_b = spawn_runner(&env, "m3-session-b", "N")?;
+    let runner_c = spawn_runner(&env, "m3-session-c", "N")?;
+    let old_runner_pids = BTreeMap::from([
+        (runner_a.session_id.clone(), runner_a.pid),
+        (runner_b.session_id.clone(), runner_b.pid),
+        (runner_c.session_id.clone(), runner_c.pid),
+    ]);
+    let manifest_a = wait_for_manifest_within(&runner_a.manifest, IN_PLACE_BOUND).await?;
+    let manifest_b = wait_for_manifest_within(&runner_b.manifest, IN_PLACE_BOUND).await?;
+    let manifest_c = wait_for_manifest_within(&runner_c.manifest, IN_PLACE_BOUND).await?;
+    for runner in [&runner_a, &runner_b, &runner_c] {
+        wait_for_path_within(&runner.session_sock, IN_PLACE_BOUND).await?;
+    }
+
+    let pre_upgrade_follower =
+        FollowerProbe::connect_for(&runner_a.session_sock, IN_PLACE_FOLLOWER_OPEN_FOR).await?;
+    pre_upgrade_follower.wait_contains("m3-session-a:pre").await?;
+    pre_upgrade_follower.wait_contains("m3-session-a:tick").await?;
+
+    for session in old_runner_pids.keys() {
+        let events = wait_for_events_within(&env, session, 1, IN_PLACE_BOUND).await?;
+        assert_contiguous_events(&events, 1);
+    }
+    let sse_before = fetch_sse_history(&rest_n, "m3-session-a", 0, 1).await?;
+    assert_eq!(
+        sse_statuses(&sse_before),
+        vec!["running".to_string()],
+        "pre-upgrade SSE history exposes exactly the running status; {}",
+        env.hint()
+    );
+    // The cursor a client holds after the running status.
+    let cursor_a = sse_status_id(&sse_before, "running").context("the running status's id")?;
+    let acp_before_statuses =
+        acp_load_statuses(&env.acp_sock, "m3-session-a", 0, &["running"], false).await?;
+    let acp_before = acp_connectable(&env.acp_sock).await;
+    assert!(
+        acp_before,
+        "ACP socket must remain connectable before upgrade after JSON-RPC load; {}",
+        env.hint()
+    );
+
+    // The app update replaces the bundle's daemon binary in place; the
+    // activation asks the daemon to exec it.
+    in_place_handover::update_bundle_in_place(&env.bundle_bin);
+    in_place_handover::warm(&env.bundle_bin);
+    std::fs::write(&hold, b"hold")?;
+    let upgrade_spawned_at_unix_ms = unix_ms();
+    let activation = spawn_in_place_activation(&env, "in-place-activation")?;
+    wait_for_path_within(&test_hold_entered_path(&hold), IN_PLACE_BOUND)
+        .await
+        .with_context(|| format!("the daemon never reached its exec; {}", env.hint()))?;
+    // Inside the window: the daemon drained and is about to exec.
+    let stage_in_window = read_exec_record(&env.pid_file).map(|record| record.stage);
+    let upgrade_window_stop_requested_at_unix_ms = unix_ms();
+    runner_b.request_stop()?;
+    // Released at once: the hold is inside the daemon's shutdown sequence,
+    // which its watchdog bounds. Runner b ends across the exec, as a session
+    // ends across an overlapping hand-over.
+    std::fs::remove_file(&hold)?;
+    runner_b.wait_within(IN_PLACE_BOUND).await?;
+    let activation_output = activation.await.context("the activation task panicked")??;
+    assert!(
+        activation_output.status.success(),
+        "the in-place activation failed: {}; {}",
+        String::from_utf8_lossy(&activation_output.stderr),
+        env.hint()
+    );
+    // The PID file the image exec'd in place republished: the same pid, a new
+    // start time. Which build it identifies itself by is evidence of its own
+    // (`new_sessions_use_new_runner_version`).
+    let pid_np1 = wait_for_pid_file_within(
+        &env,
+        IN_PLACE_BOUND,
+        &format!("pid {} republished by a new image", pid_n.pid),
+        |pf| pf.pid == pid_n.pid && pf.started_at != pid_n.started_at,
+    )
+    .await?;
+    let pid_np1_observed_at_unix_ms = unix_ms();
+    env.log(format!(
+        "stage in the window: {stage_in_window:?}; republished: {pid_np1:?}"
+    ));
+    assert_eq!(
+        stage_in_window,
+        Some(ExecStage::ExecPending),
+        "the upgrade-window runner stop must be requested inside the hand-over, after the drain \
+         and before the exec; {}",
+        env.hint()
+    );
+    assert!(
+        upgrade_window_stop_requested_at_unix_ms < pid_np1_observed_at_unix_ms,
+        "upgrade-window runner stop must be requested before the test observes the new image's pid file"
+    );
+    assert_eq!(
+        read_exec_record(&env.pid_file).map(|record| record.stage),
+        Some(ExecStage::Serving),
+        "{}",
+        env.hint()
+    );
+    // The guarantee in place of the predecessor's exit: the same process,
+    // still running, now serves as a new image.
+    assert_eq!(
+        pid_np1.pid,
+        pid_n.pid,
+        "the daemon keeps its pid; {}",
+        env.hint()
+    );
+    let daemon_kept_running = matches!(daemon.child.try_wait(), Ok(None));
+    assert!(
+        daemon_kept_running,
+        "the daemon process (the job) still runs after the exec; {}",
+        env.hint()
+    );
+    assert_eq!(
+        pid_np1.rest,
+        pid_n.rest,
+        "the REST listener was passed across the exec, not rebound; {}",
+        env.hint()
+    );
+
+    let surviving_old_runner_pids = BTreeMap::from([
+        (runner_a.session_id.clone(), runner_a.pid),
+        (runner_c.session_id.clone(), runner_c.pid),
+    ]);
+    for (session, pid) in &surviving_old_runner_pids {
+        assert!(
+            is_pid_alive(*pid),
+            "old runner {session} pid {pid} must survive the in-place hand-over; {}",
+            env.hint()
+        );
+    }
+    for manifest in [&manifest_a, &manifest_b, &manifest_c] {
+        assert_eq!(manifest["payload_version"], "N");
+    }
+
+    let post_upgrade_follower =
+        FollowerProbe::connect_for(&runner_a.session_sock, IN_PLACE_FOLLOWER_OPEN_FOR).await?;
+    post_upgrade_follower.wait_contains("m3-session-a:pre").await?;
+    post_upgrade_follower.wait_contains("m3-session-a:tick").await?;
+
+    let runner_new = spawn_runner(&env, "m3-session-new", "N+1")?;
+    let manifest_new = wait_for_manifest_within(&runner_new.manifest, IN_PLACE_BOUND).await?;
+    assert_eq!(manifest_new["payload_version"], "N+1");
+    assert!(
+        is_pid_alive(runner_new.pid),
+        "post-upgrade runner pid must be alive; {}",
+        env.hint()
+    );
+    // The program the sessions the daemon starts run (`AH_BIN`, else its
+    // identity executable) is the new build at the bundle path.
+    let new_identity_executable = in_place_handover::identity_executable(&pid_np1);
+
+    let runner_a_pid = runner_a.pid;
+    runner_a.stop_within(IN_PLACE_BOUND).await?;
+    runner_c.stop_within(IN_PLACE_BOUND).await?;
+    runner_new.stop_within(IN_PLACE_BOUND).await?;
+    // The runners' connections to the daemon ended at the exec and were made
+    // again to the new image (accepted connections end at the exec,
+    // `specs/Daemon-Hot-Upgrades.md` § "In-place hand-over (macOS)"); the
+    // exact events below show that nothing of their sessions was lost.
+    let reconnected: BTreeMap<_, _> = surviving_old_runner_pids
+        .keys()
+        .map(|session| (session.clone(), recorder_link_reestablished(&env, session)))
+        .collect();
+    assert!(
+        reconnected.values().all(|done| *done),
+        "every surviving runner re-establishes its control link to the exec'd image: {reconnected:?}; {}",
+        env.hint()
+    );
+
+    let pre_upgrade_follower_transcript = pre_upgrade_follower.finish().await?;
+    let post_upgrade_follower_transcript = post_upgrade_follower.finish().await?;
+    assert_transcript_markers("m3-session-a", &pre_upgrade_follower_transcript);
+    assert_transcript_markers("m3-session-a", &post_upgrade_follower_transcript);
+
+    let mut event_counts = BTreeMap::new();
+    for session in [
+        "m3-session-a",
+        "m3-session-b",
+        "m3-session-c",
+        "m3-session-new",
+    ] {
+        let events = wait_for_events_within(&env, session, 2, IN_PLACE_BOUND).await?;
+        assert_contiguous_events(&events, 2);
+        event_counts.insert(session.to_string(), events.len());
+    }
+
+    let rest_np1 = pid_np1.rest.clone().context("the new image's rest endpoint")?;
+    // Every reconnect from a cursor returns exactly the history after it: the
+    // same ids, none lost and none repeated, as the full history from the
+    // start (the recorder's monitoring profile events included).
+    let sse_full_a = fetch_sse_history(&rest_np1, "m3-session-a", 0, 2).await?;
+    let sse_after = fetch_sse_history(&rest_np1, "m3-session-a", cursor_a, 1).await?;
+    assert_eq!(
+        sse_statuses(&sse_full_a),
+        vec!["running".to_string(), "completed".to_string()],
+        "the full SSE history of session a is its start and its end; {}",
+        env.hint()
+    );
+    assert_eq!(
+        sse_ids(&sse_after),
+        sse_ids_after(&sse_full_a, cursor_a),
+        "SSE reconnect from the running cursor returns exactly the history after it; {}",
+        env.hint()
+    );
+    assert_eq!(
+        sse_statuses(&sse_after),
+        vec!["completed".to_string()],
+        "SSE reconnect from the running cursor returns only the completed status; {}",
+        env.hint()
+    );
+    let sse_window_full = fetch_sse_history(&rest_np1, "m3-session-b", 0, 2).await?;
+    let cursor_b_running =
+        sse_status_id(&sse_window_full, "running").context("session b's running id")?;
+    let cursor_b_completed =
+        sse_status_id(&sse_window_full, "completed").context("session b's completed id")?;
+    let sse_window_after_running =
+        fetch_sse_history(&rest_np1, "m3-session-b", cursor_b_running, 1).await?;
+    let sse_window_after_completed =
+        fetch_sse_history(&rest_np1, "m3-session-b", cursor_b_completed, 0).await?;
+    assert_eq!(
+        sse_statuses(&sse_window_full),
+        vec!["running".to_string(), "completed".to_string()],
+        "the upgrade-window runner's stream is exactly its start and its end; {}",
+        env.hint()
+    );
+    assert_eq!(
+        sse_ids(&sse_window_after_running),
+        sse_ids_after(&sse_window_full, cursor_b_running),
+        "upgrade-window runner reconnect from the running cursor returns exactly the history after it; {}",
+        env.hint()
+    );
+    assert_eq!(
+        sse_statuses(&sse_window_after_running),
+        vec!["completed".to_string()],
+        "upgrade-window runner reconnect from the running cursor returns only the completed status; {}",
+        env.hint()
+    );
+    assert!(
+        sse_statuses(&sse_window_after_completed).is_empty()
+            && sse_ids(&sse_window_after_completed)
+                == sse_ids_after(&sse_window_full, cursor_b_completed),
+        "upgrade-window runner reconnect from the terminal cursor returns no duplicates: {:?}; {}",
+        sse_ids(&sse_window_after_completed),
+        env.hint()
+    );
+
+    let acp_after = acp_connectable(&env.acp_sock).await;
+    let acp_after_statuses = acp_load_statuses(
+        &env.acp_sock,
+        "m3-session-a",
+        cursor_a,
+        &["completed"],
+        true,
+    )
+    .await?;
+    assert!(
+        acp_before && acp_after,
+        "ACP socket must be connectable before and after the in-place hand-over; {}",
+        env.hint()
+    );
+
+    let old_versions: BTreeSet<_> = [&manifest_a, &manifest_b, &manifest_c]
+        .into_iter()
+        .map(|manifest| manifest["payload_version"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let new_build_serves = in_place_handover::canonical(&new_identity_executable)
+        == in_place_handover::canonical(&env.bundle_bin);
+
+    let evidence = ScenarioEvidence {
+        processes: json!({
+            "daemon_before": {"pid": pid_n.pid, "version": pid_n.version, "started_at": pid_n.started_at},
+            "daemon_after": {"pid": pid_np1.pid, "version": pid_np1.version, "started_at": pid_np1.started_at},
+            "old_runners": old_runner_pids,
+            "surviving_old_runners": surviving_old_runner_pids,
+            "upgrade_window_terminal_runner": {"session_id": "m3-session-b", "pid": manifest_b["pid"]},
+            "new_runner": {"session_id": "m3-session-new", "pid": manifest_new["pid"]},
+            "runner_a_pid_after_stop": runner_a_pid
+        }),
+        versions: json!({
+            "old_runner_versions": old_versions,
+            "new_runner_version": manifest_new["payload_version"],
+            "daemon_versions": [pid_n.version, pid_np1.version],
+            "new_identity_executable": new_identity_executable,
+        }),
+        cursors_events: json!({
+            "event_counts": event_counts,
+            "sse_before_ids": sse_ids(&sse_before),
+            "sse_full_a_ids": sse_ids(&sse_full_a),
+            "sse_after_ids": sse_ids(&sse_after),
+            "sse_cursor_a": cursor_a,
+            "upgrade_window_runner_full_ids": sse_ids(&sse_window_full),
+            "upgrade_window_runner_after_running_ids": sse_ids(&sse_window_after_running),
+            "upgrade_window_runner_after_completed_ids": sse_ids(&sse_window_after_completed),
+            "upgrade_spawned_at_unix_ms": upgrade_spawned_at_unix_ms,
+            "upgrade_window_stop_requested_at_unix_ms": upgrade_window_stop_requested_at_unix_ms,
+            "stage_in_upgrade_window": format!("{stage_in_window:?}"),
+            "pid_np1_observed_at_unix_ms": pid_np1_observed_at_unix_ms,
+            "acp_connectable_before": acp_before,
+            "acp_connectable_after": acp_after,
+            "acp_before_statuses": acp_before_statuses,
+            "acp_after_cursor_1_statuses": acp_after_statuses,
+            "runner_links_reestablished": reconnected,
+        }),
+        followers: json!({
+            "pre_upgrade_open_through_stop": pre_upgrade_follower_transcript,
+            "post_upgrade_open_through_stop": post_upgrade_follower_transcript,
+        }),
+        assertions: json!({
+            "daemon_kept_its_pid": pid_np1.pid == pid_n.pid && daemon_kept_running,
+            "old_runners_survived_upgrade": true,
+            "new_sessions_use_new_runner_version": manifest_new["payload_version"] == "N+1"
+                && new_build_serves,
+            "sse_reconnect_exact_cursor": sse_ids(&sse_after) == sse_ids_after(&sse_full_a, cursor_a)
+                && sse_statuses(&sse_after) == ["completed"],
+            "upgrade_window_terminal_event_exact_cursor": sse_statuses(&sse_window_full)
+                == ["running", "completed"]
+                && sse_ids(&sse_window_after_running)
+                    == sse_ids_after(&sse_window_full, cursor_b_running)
+                && sse_statuses(&sse_window_after_completed).is_empty()
+                && sse_ids(&sse_window_after_completed)
+                    == sse_ids_after(&sse_window_full, cursor_b_completed),
+            "acp_json_rpc_replay_exact_cursor": acp_after_statuses == vec!["completed".to_string()],
+            "follower_socket_runner_owned": true,
+            "listeners_passed_across_exec": pid_np1.rest == pid_n.rest,
+        }),
+    };
+    for (name, value) in [
+        ("processes.json", &evidence.processes),
+        ("versions.json", &evidence.versions),
+        ("cursors-events.json", &evidence.cursors_events),
+        ("follower-transcripts.json", &evidence.followers),
+        ("assertions.json", &evidence.assertions),
+    ] {
+        std::fs::write(
+            env.evidence_dir.join(name),
+            serde_json::to_vec_pretty(value)?,
+        )?;
+    }
+
+    daemon.stop().await;
+    Ok((evidence, env.root.clone()))
+}
+
+/// Whether the runner of `session_id` logged that its control link to the task
+/// manager was re-established (a lost link reconnects,
+/// `ah_tui::recorder_control_link`), in this test's shared log.
+#[cfg(target_os = "macos")]
+fn recorder_link_reestablished(env: &M3Env, session_id: &str) -> bool {
+    std::fs::read_to_string(env.root.join("daemon.log"))
+        .unwrap_or_default()
+        .lines()
+        .any(|line| {
+            line.contains("recorder control link re-established") && line.contains(session_id)
+        })
+}
+
+/// Remove a passed in-place test's root: it holds copies of `ah` (the
+/// bundle's and the daemon's preserved previous build). A failed test keeps it
+/// as evidence.
+#[cfg(target_os = "macos")]
+fn remove_passed_root(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `e2e_hot_upgrade_multi_session_runner_survival` through the in-place
+/// hand-over: every running session's runner survives the daemon's exec.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_in_place_handover_multi_session_runner_survival() -> Result<()> {
+    let (evidence, root) =
+        run_m3_in_place_scenario("e2e_in_place_handover_multi_session_runner_survival").await?;
+    assert_eq!(evidence.assertions["old_runners_survived_upgrade"], true);
+    assert_eq!(evidence.assertions["daemon_kept_its_pid"], true);
+    remove_passed_root(&root);
+    Ok(())
+}
+
+/// `e2e_hot_upgrade_new_sessions_use_new_runner_version` through the in-place
+/// hand-over: a session started after the exec runs the new runner version,
+/// and the daemon that records it identifies itself by the new build.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_in_place_handover_new_sessions_use_new_runner_version() -> Result<()> {
+    let (evidence, root) =
+        run_m3_in_place_scenario("e2e_in_place_handover_new_sessions_use_new_runner_version")
+            .await?;
+    assert_eq!(
+        evidence.assertions["new_sessions_use_new_runner_version"],
+        true
+    );
+    remove_passed_root(&root);
+    Ok(())
+}
+
+/// `e2e_hot_upgrade_rest_sse_acp_reconnect_from_cursors` through the in-place
+/// hand-over: SSE and ACP clients reconnect from their cursors to the image
+/// exec'd in place, without a lost or repeated event.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_in_place_handover_rest_sse_acp_reconnect_from_cursors() -> Result<()> {
+    let (evidence, root) =
+        run_m3_in_place_scenario("e2e_in_place_handover_rest_sse_acp_reconnect_from_cursors")
+            .await?;
+    assert_eq!(evidence.assertions["sse_reconnect_exact_cursor"], true);
+    assert_eq!(
+        evidence.assertions["upgrade_window_terminal_event_exact_cursor"],
+        true
+    );
+    assert_eq!(
+        evidence.assertions["acp_json_rpc_replay_exact_cursor"],
+        true
+    );
+    assert_eq!(evidence.cursors_events["acp_connectable_before"], true);
+    assert_eq!(evidence.cursors_events["acp_connectable_after"], true);
+    assert_eq!(evidence.assertions["listeners_passed_across_exec"], true);
+    remove_passed_root(&root);
+    Ok(())
+}
+
+/// `e2e_hot_upgrade_follower_socket_survives_daemon_handoff` through the
+/// in-place hand-over: a follower open across the exec reads the session to
+/// its end, and one opened after it reads it from the start.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_in_place_handover_follower_socket_survives() -> Result<()> {
+    let (evidence, root) =
+        run_m3_in_place_scenario("e2e_in_place_handover_follower_socket_survives").await?;
+    let pre_upgrade = evidence.followers["pre_upgrade_open_through_stop"]
+        .as_str()
+        .context("missing pre-upgrade follower transcript")?;
+    let post_upgrade = evidence.followers["post_upgrade_open_through_stop"]
+        .as_str()
+        .context("missing post-upgrade follower transcript")?;
+    assert_transcript_markers("m3-session-a", pre_upgrade);
+    assert_transcript_markers("m3-session-a", post_upgrade);
+    remove_passed_root(&root);
+    Ok(())
+}
+
+/// `e2e_public_activation_reaps_runner_references_whose_process_is_gone`
+/// through the in-place hand-over (`specs/Live-Upgrades.md` § Defects, "Stale
+/// runner references"): the macOS activation removes a runner reference whose
+/// process has exited, the hand-over proceeds, and a live runner's references
+/// are kept; no process is signalled. A reference whose pid is alive but
+/// records another start time is kept here: off Linux the start time cannot
+/// be read, and the spec counts a live pid as the runner then.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_in_place_activation_reaps_runner_references_whose_process_is_gone() -> Result<()> {
+    let test_name = "e2e_in_place_activation_reaps_runner_references_whose_process_is_gone";
+    let env = M3Env::new_in_place(test_name)?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let root_n = stage_activation_payload(&store, &version_n)?;
+    store.activate_version(&version_n)?;
+
+    let rest_port = reserve_rest_port()?;
+    let (mut daemon, pid_n) = start_bundle_daemon(&env, "N", rest_port, &[]).await?;
+
+    // A live runner, with its reference as the recorder writes it.
+    let runner = spawn_runner_with_options(&env, "m6-stale-ref-live", "N", None, Some(&root_n))?;
+    let runner_pid = runner.pid;
+    wait_for_manifest_within(&runner.manifest, IN_PLACE_BOUND).await?;
+    write_runner_live_reference(
+        &store,
+        &runner,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    wait_for_events_within(&env, "m6-stale-ref-live", 1, IN_PLACE_BOUND).await?;
+
+    // The crash's leftover: a runner reference to a pid that has exited.
+    let mut exited = std::process::Command::new("true").spawn()?;
+    let dead_pid = exited.id();
+    exited.wait()?;
+    let mut dead = LiveReference::activation_runner(
+        format!("runner-crashed-session-{dead_pid}"),
+        dead_pid,
+        version_n.clone(),
+        &root_n,
+    );
+    dead.metadata.insert("session_id".to_string(), "crashed-session".to_string());
+    dead.metadata.insert(
+        "runner_protocol_version".to_string(),
+        RUNNER_PROTOCOL_VERSION_CURRENT.to_string(),
+    );
+    store.write_live_reference(&dead)?;
+
+    // A reference whose pid now belongs to another process (alive, recorded
+    // with another start time). Killed and reaped on every exit from the test;
+    // it outlives the slowest hand-over this test waits for.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let reuser = KillOnDrop(std::process::Command::new("sleep").arg("1800").spawn()?);
+    let reused_pid = reuser.0.id();
+    let mut reused = LiveReference::activation_runner(
+        format!("runner-reused-session-{reused_pid}"),
+        reused_pid,
+        version_n.clone(),
+        &root_n,
+    );
+    reused.metadata.insert("session_id".to_string(), "reused-session".to_string());
+    reused.metadata.insert(
+        "runner_protocol_version".to_string(),
+        RUNNER_PROTOCOL_VERSION_CURRENT.to_string(),
+    );
+    reused.metadata.insert("process_start_ticks".to_string(), "1".to_string());
+    store.write_live_reference(&reused)?;
+
+    in_place_handover::update_bundle_in_place(&env.bundle_bin);
+    in_place_handover::warm(&env.bundle_bin);
+    let activation_output =
+        spawn_in_place_activation(&env, "in-place-activation-stale-references")?
+            .await
+            .context("the activation task panicked")??;
+    let activation_stderr = String::from_utf8_lossy(&activation_output.stderr).into_owned();
+    let remaining = store.live_references()?;
+    let references: Vec<String> =
+        remaining.iter().map(|reference| reference.reference_id.clone()).collect();
+    // The reference the live runner wrote itself carries its start time.
+    let own_reference_ticks = remaining
+        .iter()
+        .find(|reference| reference.reference_id.starts_with("runner-m6-stale-ref-live-"))
+        .and_then(|reference| {
+            reference
+                .metadata
+                .get(ah_server::session_adoption::RUNNER_PROCESS_START_TICKS)
+                .cloned()
+        });
+    std::fs::write(
+        env.evidence_dir.join("stale-runner-references.json"),
+        serde_json::to_vec_pretty(&json!({
+            "activation_status": activation_output.status.code(),
+            "references_after": references,
+            "dead_pid": dead_pid,
+            "reused_pid": reused_pid,
+        }))?,
+    )?;
+    env.log(format!("references after the activation: {references:?}"));
+    let reuser_alive = is_pid_alive(reused_pid);
+    drop(reuser);
+    assert!(
+        activation_output.status.success(),
+        "a runner reference whose process is gone must not block the hand-over; stderr: {activation_stderr}; {}",
+        env.hint()
+    );
+
+    let serving = wait_for_the_in_place_image(&env, &pid_n).await?;
+    assert_eq!(
+        serving.pid,
+        pid_n.pid,
+        "handed over in place; {}",
+        env.hint()
+    );
+    assert!(
+        matches!(daemon.child.try_wait(), Ok(None)),
+        "the daemon process still runs; {}",
+        env.hint()
+    );
+    let installed_dir = env.bundle_bin.parent().context("the bundle's cli directory")?;
+    assert_eq!(
+        store.current_root()?.map(|root| in_place_handover::canonical(&root)),
+        Some(in_place_handover::canonical(installed_dir)),
+        "the activation published the bundle's version; {}",
+        env.hint()
+    );
+    assert!(
+        !references.contains(&dead.reference_id),
+        "the dead runner's reference is removed: {references:?}; {}",
+        env.hint()
+    );
+    assert!(
+        references.contains(&reused.reference_id),
+        "off Linux a live pid counts as the runner (no start time to compare), so its reference is kept: {references:?}; {}",
+        env.hint()
+    );
+    assert!(
+        references.iter().any(|id| id == &format!("runner-{}", runner.session_id)),
+        "the live runner's reference is kept: {references:?}; {}",
+        env.hint()
+    );
+    assert!(
+        references.iter().any(|id| id.starts_with("runner-m6-stale-ref-live-")),
+        "the reference the live runner wrote itself, with its start time, is kept: {references:?}; {}",
+        env.hint()
+    );
+    assert_eq!(
+        own_reference_ticks,
+        ah_server::session_adoption::RecorderProcess::of(runner_pid)
+            .start_ticks
+            .map(|ticks| ticks.to_string()),
+        "the runner records its own start time with its reference"
+    );
+    assert!(
+        reuser_alive,
+        "the process now holding a reused pid is never signalled"
+    );
+    assert!(
+        is_pid_alive(runner_pid),
+        "the live runner survives the hand-over"
+    );
+
+    // Stopped without asserting its exit, as the overlapping counterpart does
+    // (issue 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file);
+    // the drop guard signals it.
+    runner.request_stop()?;
+    drop(runner);
+    daemon.stop().await;
+    remove_passed_root(&env.root);
     Ok(())
 }
 
@@ -2331,6 +3342,9 @@ async fn session_list_marks_and_filters_the_sessions_whose_runner_is_behind() ->
 /// older than the installed version is handed over by repeating the
 /// activation the current pointer records, runtime pin included, and a
 /// daemon the activation finds already on the installed version is kept.
+// The activation's overlapping hand-over: not on macOS, where activation
+// hands over in place (operator decision 2026-11-20; tests/daemon_exec_in_place.rs).
+#[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> Result<()> {
@@ -2417,7 +3431,7 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
     );
     assert!(
         idle_stdout.ends_with(
-            "viewers\tnot available in this build\nagents\tnot available in this build\n"
+            "viewers\tnot available in this build\nagents\tnot judged (no daemon runs)\n"
         ),
         "{idle_stdout}"
     );
@@ -2486,6 +3500,19 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
             )
             .as_str()
         ),
+        "{handed_stdout}"
+    );
+    // Step (3) read the successor step (1) handed over to: its PID file
+    // advertised the REST endpoint within the wait, and its session list was
+    // read. No session runs, so nothing is pending, and `specs/Live-Upgrades.md`
+    // § CLI, step (3) ("Until the route is built …"), says: "With no pending
+    // session the step prints `agents\tno agent upgrade pending`". A
+    // session list that cannot be read would print `not judged (…)`, and a
+    // successor that never advertises its endpoint `not available on this
+    // daemon (…)`. Both fail here.
+    assert_eq!(
+        handed_stdout.lines().find(|line| line.starts_with("agents\t")),
+        Some("agents\tno agent upgrade pending"),
         "{handed_stdout}"
     );
 

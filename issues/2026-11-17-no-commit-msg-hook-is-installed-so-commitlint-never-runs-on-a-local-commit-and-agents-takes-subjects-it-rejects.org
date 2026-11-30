@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved -- commitlint dropped by the operator's decision of 2026-11-24 (see Resolution)
   :recorded: 2026-11-17
   :observed_in: agent-harbor =agents= @ 72886df1aa in =~/ah/vmp-land= on home-pc (Linux; hooks from =scripts/install-git-hooks.sh= behind reprobuild's dispatchers, prek 0.3.11, =repro= 0.2.24); also =~/ah/voice-campaign/agent-harbor= on m4 (macOS), whose hooks were listed read-only
   :area: =.pre-commit-config.yaml= (=default_install_hook_types=, the =commitlint= hook), the =reinstall-pre-commit-hooks= recipe in =Justfile=, =scripts/install-git-hooks.sh=
@@ -84,6 +84,25 @@
     =f8b940017c^= (history above).
   - =git log -1 --format=%B a56862d70f | yarn run -T commitlint= inside the
     dev shell (=direnv exec .=), exit 1; the range run above, exit 1.
+
+* Resolution
+
+  Resolved by removing commitlint, not by installing a =commit-msg= hook.
+  The operator decided on 2026-11-24 ("Let's drop commitlint") after a
+  measurement of what enabling it would refuse. Run with this repository's
+  =.commitlintrc.mjs= over the last 300 commits of =origin/agents=, it failed
+  87 of the 212 non-merge commits (41%): 85 on =header-max-length= (a header
+  over 120 characters), 1 on =type-enum= (=spec=) and 1 on
+  =footer-leading-blank=. Another 116 drew only the =subject-case= warning,
+  and the 88 merge commits are ignored by commitlint. Over platform's
+  =agents= it failed 14 of 277 (5%). Installing the hook would have refused
+  about four in ten commits across the fleet's sessions.
+
+  The =commitlint= hook, =.commitlintrc.mjs=, the =@commitlint= packages, the
+  =commitlint= CI job and =pkgs.commitlint= in the dev shell are gone, and so
+  is platform's hook. The shared guideline's commit-message advice
+  (Conventional Commits, a first line under 72 characters) stays as
+  guidance, unenforced.
 
 * Related
 

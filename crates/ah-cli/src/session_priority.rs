@@ -151,6 +151,14 @@ impl ResolvedPriority {
 /// one hop.
 pub const LAUNCH_SESSION_REGISTERED_ENV: &str = "AH_LAUNCH_SESSION_REGISTERED";
 
+/// The session whose row the recording launcher that re-exec'd this process
+/// registered for it ([`LAUNCH_SESSION_REGISTERED_ENV`]), while this process
+/// still has the variable (it is scrubbed before the agent starts).
+#[must_use]
+pub fn launch_registered_session_id() -> Option<String> {
+    non_empty_env(LAUNCH_SESSION_REGISTERED_ENV)
+}
+
 /// The task-manager socket a recorder exports to the command it records, next
 /// to [`SESSION_ID_ENV`] (`ah_tui::record`, whenever the recorder reports to a
 /// task manager).
@@ -543,7 +551,9 @@ async fn join_recording_daemon() {
     let started = std::time::Instant::now();
     match crate::run_sessions::within_launch_daemon_wait(
         "joining the daemon this launch's recorder reports to",
-        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+        crate::daemon::launchd_start::ensure_daemon_running(
+            ah_tui::record::recording_daemon_ensure_options(),
+        ),
     )
     .await
     {
@@ -728,14 +738,18 @@ async fn daemon_row(sessions: &crate::run_sessions::RunSessions) -> DaemonRow {
 }
 
 /// Whether `socket` is the local daemon's task-manager socket, whose sessions
-/// live in the daemon database this process opens.
+/// live in the daemon database this process opens: either socket of an
+/// `AH_HOME` daemon (`specs/Auto-Daemonization.md` AD-AREQ10).
 fn is_local_daemon_socket(socket: &Path) -> bool {
-    let daemon = ah_core::task_manager_wire::task_manager_socket_path();
-    socket == daemon
-        || matches!(
-            (std::fs::canonicalize(socket), std::fs::canonicalize(&daemon)),
-            (Ok(a), Ok(b)) if a == b
-        )
+    ah_core::task_manager_wire::task_manager_socket_candidates()
+        .iter()
+        .any(|daemon| {
+            socket == daemon
+                || matches!(
+                    (std::fs::canonicalize(socket), std::fs::canonicalize(daemon)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+        })
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -1123,8 +1137,10 @@ mod tests {
             agent: None,
             workers: &[],
             priority: SessionPriority::Low,
+            origin_front_end: ah_domain_types::OriginFrontEnd::Cli,
             description: None,
             name: None,
+            manager: None,
         })
         .await;
         assert_eq!(

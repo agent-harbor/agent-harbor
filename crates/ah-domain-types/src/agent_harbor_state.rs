@@ -10,8 +10,9 @@
 //!
 //! - the daemon database (`daemon.sqlite`) and the CLI state database
 //!   (`state.db`), with their SQLite `-wal`, `-shm` and `-journal` companions;
-//! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
-//!   the step-up factors (`step-up-factors.json`);
+//! - the key files (`chat-history.master.key`, `sandbox-capability.key`, and
+//!   `daemon-db.key`, the Linux key file of the daemon key that encrypts
+//!   `daemon.sqlite`) and the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
 //! - the connector proposal directory and its approver credential (`connector-proposals/`);
 //! - the credential vault (`credentials/vault/`), the credential registry's
@@ -19,12 +20,18 @@
 //!   (`credentials/temp/`);
 //! - the remote-server API keys `ah server add` stores beside the user
 //!   configuration file (`keys/<name>.apikey`, `ah_cli::server_catalog`), in
-//!   every directory a user `config.toml` can live in.
+//!   every directory a user `config.toml` can live in;
+//! - on Linux and macOS, the daemon's own endpoints in each state root
+//!   ([`DAEMON_ENDPOINT_FILE_NAMES`]: `daemon.sock`, `acp.sock`, `server.pid`,
+//!   since 2026-11-25, SDS1's note of that date; the Background Process's
+//!   `ah-background.sock` and `ah-background.lock` since 2026-11-27).
 //!
 //! The set names **entries** inside Agent Harbor's directories rather than the
 //! directories themselves. The directories also hold things a sandboxed session
-//! legitimately uses: the daemon's control socket lives in `$AH_HOME` when that
-//! is set, logs live next to `daemon.sqlite`, and the session's own artifact
+//! legitimately uses: the task-manager socket an `AH_HOME` daemon binds in
+//! `$AH_HOME/run/task-manager/` (`specs/Auto-Daemonization.md` AD-AREQ10),
+//! the agents' managed homes under `$AH_HOME/agents/`, the user `config.toml`,
+//! logs next to `daemon.sqlite`, and the session's own artifact
 //! directory (`recordings/<session>/artifacts`, granted read-write to the
 //! session) lies inside `recordings/`. Each backend keeps such an explicitly
 //! granted path reachable when it hides an ancestor of it (Linux carries the
@@ -45,8 +52,8 @@
 //! the file it names as a user configuration directory; `AH_DAEMON_DB_PATH`,
 //! `AH_CHAT_HISTORY_KEY_FILE` and `AH_RECORDINGS_DIR` add their explicit paths
 //! (for `AH_DAEMON_DB_PATH` also the database's SQLite companions and the
-//! `sandbox-capability.key` and `step-up-factors.json` the daemon keeps beside
-//! it).
+//! `sandbox-capability.key`, `daemon-db.key` and `step-up-factors.json` the
+//! daemon keeps beside it).
 //!
 //! The platform is a value ([`StatePlatform`]) and the environment is a lookup
 //! function, so the macOS and Windows sets are computed and tested on every
@@ -61,9 +68,13 @@ use std::path::{Path, PathBuf};
 /// The directory name Agent Harbor uses under each platform base directory.
 pub const APP_DIR_NAME: &str = "agent-harbor";
 
+/// The daemon database's file name in its directory
+/// (`ah_local_db::Database::default_daemon_path`).
+pub const DAEMON_DATABASE_FILE_NAME: &str = "daemon.sqlite";
+
 /// File names inside a state root that hold keys or database content.
 pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
-    "daemon.sqlite",
+    DAEMON_DATABASE_FILE_NAME,
     "daemon.sqlite-wal",
     "daemon.sqlite-shm",
     "daemon.sqlite-journal",
@@ -73,11 +84,275 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
     "state.db-journal",
     "chat-history.master.key",
     "sandbox-capability.key",
+    // The daemon key's Linux key file (SDS3), beside `daemon.sqlite`: with it a
+    // sandboxed agent could decrypt the daemon database it cannot open.
+    DAEMON_DB_KEY_FILE_NAME,
     // The step-up factors (SDS6): the history passphrase's Argon2id verifier,
     // which a sandboxed agent could brute-force offline, and the step-up
     // passkeys, which it must not be able to replace.
     "step-up-factors.json",
 ];
+
+/// File names inside a state root of the daemon's own endpoints, hidden on
+/// Linux and macOS ([`daemon_endpoints_of_state_root`]): its control socket
+/// (`ah_server::paths::default_control_socket_path`), its ACP socket
+/// (`ah_acp_bridge::default_uds_path`) and its PID file
+/// (`ah_server::paths::default_pid_file_path`), each of which an `AH_HOME`
+/// daemon keeps in `$AH_HOME`.
+///
+/// A sandboxed workload needs none of them. It is handed the task-manager
+/// socket, which an `AH_HOME` daemon binds in its own `run/task-manager/`
+/// leaf (`specs/Auto-Daemonization.md` AD-AREQ10) and the launch carries;
+/// and a workload that could connect to the control socket could ask the
+/// daemon to change what it launches next. The control socket refuses such
+/// requests to a sandboxed peer on its own (`ah_server::rpc::server`'s launch
+/// boundary); hiding the socket is the other half
+/// (`specs/Sensitive-Data-Sources.md` SDS1, note of 2026-11-25).
+///
+/// Beside the PID file, the set also names the Background Process's
+/// (`ah-background`) launcher control socket and instance lock
+/// (`ah_server::paths::background_launcher_socket_path` and
+/// `background_instance_lock_path`, `ah-background.sock` and
+/// `ah-background.lock` beside `server.pid` unless their own overrides move
+/// them): the socket is a control endpoint of an unsandboxed process, and no
+/// workload has a use for either.
+///
+/// The transition path `task-manager.sock` beside them
+/// ([`TASK_MANAGER_TRANSITION_SOCKET_FILE_NAME`]) is not named: older clients
+/// still use it, and it serves the task-manager protocol the carried leaf
+/// serves anyway.
+pub const DAEMON_ENDPOINT_FILE_NAMES: &[&str] = &[
+    "daemon.sock",
+    "acp.sock",
+    "server.pid",
+    "ah-background.sock",
+    "ah-background.lock",
+];
+
+/// The file name of the task-manager socket's transition path directly in
+/// `$AH_HOME` (`ah_core::task_manager_wire::TASK_MANAGER_SOCKET_FILE`), which
+/// an `AH_HOME` too long for its `run/task-manager/` socket path binds
+/// instead (`specs/Auto-Daemonization.md` AD-AREQ10). A launch handed that
+/// socket carries this one file across the hidden root
+/// (`sandbox_core`'s whole-root hiding).
+pub const TASK_MANAGER_TRANSITION_SOCKET_FILE_NAME: &str = "task-manager.sock";
+
+/// The directory name the daemon's control and ACP sockets fall back to on
+/// Linux when `XDG_RUNTIME_DIR` is unset: `agentharbor` (no hyphen) under
+/// `dirs::data_local_dir()` (`$XDG_DATA_HOME`, else `~/.local/share`), with a
+/// development build's worktree suffix below it
+/// (`ah_server::paths::default_control_socket_path`,
+/// `ah_acp_bridge::default_uds_path`). See [`linux_daemon_socket_fallback_dir`].
+pub const DAEMON_SOCKET_FALLBACK_DIR_NAME: &str = "agentharbor";
+
+/// The Linux daemon's socket directory when `XDG_RUNTIME_DIR` is unset
+/// ([`DAEMON_SOCKET_FALLBACK_DIR_NAME`] under `$XDG_DATA_HOME`, else
+/// `$HOME/.local/share`), resolved through `env`, or `None` without an
+/// absolute base. A daemon started where no user session exports
+/// `XDG_RUNTIME_DIR` (a cron job, `su`, a service without a login session)
+/// binds `daemon.sock` and `acp.sock` there, outside the runtime directory a
+/// sandbox hides; it holds nothing a workload uses.
+pub fn linux_daemon_socket_fallback_dir(env: EnvLookup<'_>) -> Option<PathBuf> {
+    absolute_var(env, "XDG_DATA_HOME")
+        .or_else(|| absolute_var(env, "HOME").map(|home| home.join(".local").join("share")))
+        .map(|base| base.join(DAEMON_SOCKET_FALLBACK_DIR_NAME))
+}
+
+/// The directories the Linux sandbox hides whole, resolved through `env`:
+/// every state root ([`agent_harbor_state_roots`]), the daemon's socket
+/// fallback directory ([`linux_daemon_socket_fallback_dir`]) and
+/// `daemon_dir`, the directory of the daemon the launch belongs to (which
+/// the environment may no longer name). Each once, in that order.
+///
+/// `daemon_dir` is included only when it is one of the other directories or
+/// lies inside one (a development build's per-worktree directory under
+/// `$XDG_DATA_HOME/agent-harbor`). `AH_DAEMON_DB_PATH` can put the database in
+/// any directory, `$HOME` included, and a directory that is not Agent
+/// Harbor's own holds the user's other files: hiding it whole would hide
+/// them from the workload, and creating it would write outside Agent
+/// Harbor's directories. Such a directory keeps the entry-by-entry hiding of
+/// its sensitive entries, which covers only what exists when the sandbox
+/// starts.
+///
+/// A mount can only cover a path that exists, so the launcher creates the
+/// missing ones before it forks ([`ensure_state_roots_exist`]): an endpoint a
+/// daemon creates in one later is then covered too.
+pub fn linux_state_roots_to_hide(env: EnvLookup<'_>, daemon_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in agent_harbor_state_roots(StatePlatform::Linux, env).state_roots {
+        push_unique(&mut roots, root);
+    }
+    if let Some(dir) = linux_daemon_socket_fallback_dir(env) {
+        push_unique(&mut roots, dir);
+    }
+    if let Some(dir) = daemon_dir
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| roots.iter().any(|root| dir.starts_with(root)))
+    {
+        push_unique(&mut roots, dir.to_path_buf());
+    }
+    roots
+}
+
+/// A state root [`ensure_state_roots_exist`] did not create, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedStateRoot {
+    /// The root left missing.
+    pub root: PathBuf,
+    /// Why it was not created, for the caller's warning.
+    pub reason: String,
+}
+
+/// Create each of `roots` that does not exist, owner-only (`0700`, and so
+/// every missing ancestor), as [`AgentHarborProtectedConfig::ensure_exist`]
+/// creates the configuration directories. An existing path, a symbolic link
+/// included, is left exactly as it is. Relative paths are skipped.
+///
+/// Two kinds of missing root are skipped rather than created, and returned
+/// so the caller can warn; the sandbox then has no directory to cover, and a
+/// daemon that creates the root during the session is visible in it:
+///
+/// - a root whose nearest existing ancestor belongs to a user other than
+///   `creator_uid` (the launcher's effective UID): under `sudo` with the
+///   user's `HOME`, creating it would leave a root-owned directory in the
+///   user's home that the user's own daemon could not write;
+/// - a root whose creation is refused because the location is not writable
+///   to the caller (`EACCES`, `EROFS`; a `HOME` that does not exist, such as
+///   the Nix build sandbox's `/homeless-shelter`, fails this way). A daemon
+///   running as the same user cannot create the root there either, so no
+///   daemon endpoint can appear in it during the session, and refusing the
+///   launch would protect nothing.
+///
+/// # Errors
+///
+/// Any other failure (a file where a directory should be, an I/O error): the
+/// caller must not start a sandbox then, because a root created during the
+/// session would not be hidden.
+pub fn ensure_state_roots_exist(
+    roots: &[PathBuf],
+    creator_uid: u32,
+) -> std::io::Result<Vec<SkippedStateRoot>> {
+    let mut skipped = Vec::new();
+    for root in roots.iter().filter(|root| root.is_absolute()) {
+        if std::fs::symlink_metadata(root).is_ok() {
+            continue;
+        }
+        if let Some((ancestor, owner)) =
+            nearest_existing_ancestor_owner(root).filter(|(_, owner)| *owner != creator_uid)
+        {
+            skipped.push(SkippedStateRoot {
+                root: root.clone(),
+                reason: format!(
+                    "its nearest existing ancestor {} belongs to UID {owner}, not to the \
+                     launcher's UID {creator_uid}",
+                    ancestor.display()
+                ),
+            });
+            continue;
+        }
+        match create_private_dir_all(root) {
+            Ok(()) => {}
+            Err(e) if is_unwritable_location(&e) => skipped.push(SkippedStateRoot {
+                root: root.clone(),
+                reason: format!("its location is not writable: {e}"),
+            }),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(skipped)
+}
+
+/// The nearest ancestor of `path` that exists (following symbolic links, so
+/// it is the directory a creation would write into) and its owner's UID.
+/// `None` off Unix, where ownership is not checked.
+fn nearest_existing_ancestor_owner(path: &Path) -> Option<(PathBuf, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        path.ancestors().skip(1).find_map(|ancestor| {
+            Some((
+                ancestor.to_path_buf(),
+                std::fs::metadata(ancestor).ok()?.uid(),
+            ))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether `error` says the caller may not write the location at all
+/// (`EACCES`/`EPERM`, `EROFS`), as opposed to a failure the launch must not
+/// run past.
+fn is_unwritable_location(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Whether `dir` holds a daemon's state: its database
+/// ([`DAEMON_DATABASE_FILE_NAME`]) or one of its endpoints
+/// ([`DAEMON_ENDPOINT_FILE_NAMES`]).
+pub fn holds_daemon_state(dir: &Path) -> bool {
+    std::iter::once(DAEMON_DATABASE_FILE_NAME)
+        .chain(DAEMON_ENDPOINT_FILE_NAMES.iter().copied())
+        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+}
+
+/// The first daemon directory ([`holds_daemon_state`]) at `path` or directly
+/// below it, or `None`. The search stops one level down: a daemon directory
+/// is a state root or a per-worktree directory directly in one, and a
+/// carried working directory can be arbitrarily large.
+pub fn daemon_state_dir_at_or_below(path: &Path) -> Option<PathBuf> {
+    if holds_daemon_state(path) {
+        return Some(path.to_path_buf());
+    }
+    std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .find(|dir| holds_daemon_state(dir))
+}
+
+/// The daemon's endpoints in `root` ([`DAEMON_ENDPOINT_FILE_NAMES`]) on
+/// `platform`: on Linux and macOS, the platforms whose control socket can
+/// attest its peer and whose sandboxes the decision of 2026-11-25 covers;
+/// none on Windows.
+pub fn daemon_endpoints_of_state_root(
+    platform: StatePlatform,
+    root: &Path,
+) -> impl Iterator<Item = PathBuf> + '_ {
+    let names: &[&str] = match platform {
+        StatePlatform::Linux | StatePlatform::MacOs => DAEMON_ENDPOINT_FILE_NAMES,
+        StatePlatform::Windows => &[],
+    };
+    names.iter().map(move |name| root.join(name))
+}
+
+/// The file name of the daemon key's Linux key file (SDS3,
+/// `ah_local_db::history::migration::DAEMON_DB_KEY_FILE_NAME`), kept beside
+/// `daemon.sqlite` when the key is not in the Secret Service
+/// (`specs/Encrypted-Chat-History-Database.md` § "Encrypting `daemon.sqlite`
+/// (SDS3)").
+pub const DAEMON_DB_KEY_FILE_NAME: &str = "daemon-db.key";
+
+/// The environment variable every launcher of an agent's sandbox sets in the
+/// sandboxed workload, to `1` ([`AGENT_SANDBOX_ENV_VALUE`]): what a process
+/// reads to know it runs in an agent's sandbox, so that it never tries to
+/// load the daemon key (`specs/Encrypted-Chat-History-Database.md` § "Who
+/// loads the daemon key", `ah_local_db::daemon_db_key`). On Linux the
+/// sandbox's setup helper sets it last, after the caller's environment and
+/// after a cleared environment, so neither the caller nor an inherited value
+/// can drop it (`sandbox_core`). It is a convenience, not the protection: the
+/// sandbox hides the key's storage ([`DAEMON_DB_KEY_FILE_NAME`]).
+pub const AGENT_SANDBOX_ENV: &str = "AH_AGENT_SANDBOX";
+
+/// The value of [`AGENT_SANDBOX_ENV`] in a sandboxed workload.
+pub const AGENT_SANDBOX_ENV_VALUE: &str = "1";
 
 /// The directory, beside the daemon database, holding the approver credential
 /// of the Department SaaS connector proposals
@@ -290,6 +565,12 @@ pub fn agent_harbor_state_roots(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
         );
+        // And the key file of the daemon key (SDS3,
+        // `ah_local_db::history::migration::daemon_database_key_loader`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name(DAEMON_DB_KEY_FILE_NAME),
+        );
         // And its connector proposal directory (`ah_cli::daemon::runtime`).
         push_unique(
             &mut roots.explicit_paths,
@@ -327,7 +608,9 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
     let roots = agent_harbor_state_roots(platform, env);
     let mut out = Vec::new();
     for root in &roots.state_roots {
-        for entry in entries_of_state_root(root) {
+        for entry in
+            entries_of_state_root(root).chain(daemon_endpoints_of_state_root(platform, root))
+        {
             push_unique(&mut out, entry);
         }
     }
@@ -393,7 +676,9 @@ pub fn agent_harbor_sensitive_paths_on_host(
             if SENSITIVE_STATE_DIR_NAMES.iter().any(|name| child == root.join(name)) {
                 continue;
             }
-            for entry in entries_of_state_root(&child) {
+            for entry in entries_of_state_root(&child)
+                .chain(daemon_endpoints_of_state_root(platform, &child))
+            {
                 if std::fs::symlink_metadata(&entry).is_ok() {
                     push_unique(&mut out, entry);
                 }
@@ -741,6 +1026,7 @@ mod tests {
             "/home/u/.local/share/agent-harbor/daemon.sqlite",
             "/home/u/.local/share/agent-harbor/daemon.sqlite-wal",
             "/home/u/.local/share/agent-harbor/sandbox-capability.key",
+            "/home/u/.local/share/agent-harbor/daemon-db.key",
             "/home/u/.local/share/agent-harbor/step-up-factors.json",
             "/home/u/.local/share/agent-harbor/recordings",
             "/home/u/.config/agent-harbor/credentials/vault",
@@ -859,6 +1145,7 @@ mod tests {
             "/db/d.sqlite-wal",
             "/db/d.sqlite-shm",
             "/db/sandbox-capability.key",
+            "/db/daemon-db.key",
             "/db/step-up-factors.json",
             "/keys/h.key",
             "/rec",
@@ -868,8 +1155,9 @@ mod tests {
                 "missing {expected}: {set:?}"
             );
         }
-        // `$AH_HOME` also holds the daemon's control socket, which sandboxed
-        // sessions reach the daemon through: the root itself stays visible.
+        // `$AH_HOME` also holds what sandboxed sessions use (the task-manager
+        // socket's `run/task-manager/` leaf, the agents' managed homes): the
+        // root itself stays visible.
         assert!(!set.contains(&PathBuf::from("/ah")));
         assert!(!set.contains(&PathBuf::from("/home/u/.local/state/agent-harbor")));
     }
@@ -914,6 +1202,301 @@ mod tests {
             ],
         );
         assert!(!set.iter().any(|p| p.starts_with("relative")), "{set:?}");
+    }
+
+    /// SDS1, note of 2026-11-25: the daemon's control socket (`daemon.sock`),
+    /// ACP socket (`acp.sock`) and PID file (`server.pid`) are hidden in every
+    /// state root on Linux and macOS, `$AH_HOME` included, because the
+    /// workload is handed the task-manager socket in its own `run/task-manager/`
+    /// leaf (`specs/Auto-Daemonization.md` AD-AREQ10) and needs nothing else
+    /// of the root. The roots and that leaf stay visible.
+    #[test]
+    fn the_daemon_endpoints_of_every_state_root_are_hidden_on_linux_and_macos() {
+        /// A platform, its environment and the state roots it resolves.
+        type Case<'a> = (StatePlatform, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: [Case<'_>; 2] = [
+            (
+                StatePlatform::Linux,
+                &[("HOME", "/home/u"), ("AH_HOME", "/home/u/.agent-harbor")],
+                &[
+                    "/home/u/.local/state/agent-harbor",
+                    "/home/u/.local/share/agent-harbor",
+                    "/home/u/.agent-harbor",
+                ],
+            ),
+            (
+                StatePlatform::MacOs,
+                &[("HOME", "/Users/u"), ("AH_HOME", "/Users/u/.agent-harbor")],
+                &[
+                    "/Users/u/Library/Application Support/agent-harbor",
+                    "/Users/u/.agent-harbor",
+                ],
+            ),
+        ];
+        for (platform, env, roots) in cases {
+            let set = paths(platform, env);
+            for root in roots.iter().map(PathBuf::from) {
+                for name in [
+                    "daemon.sock",
+                    "acp.sock",
+                    "server.pid",
+                    "ah-background.sock",
+                    "ah-background.lock",
+                ] {
+                    assert!(
+                        set.contains(&root.join(name)),
+                        "{platform:?}: missing {}: {set:?}",
+                        root.join(name).display()
+                    );
+                }
+                let leaf = root.join("run").join("task-manager");
+                for visible in [
+                    root.clone(),
+                    root.join("run"),
+                    leaf.clone(),
+                    leaf.join("task-manager.sock"),
+                ] {
+                    assert!(
+                        !set.iter().any(|hidden| visible.starts_with(hidden)),
+                        "{platform:?}: {} must stay reachable: {set:?}",
+                        visible.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Windows keeps them: the approved scope of 2026-11-25 is Linux and
+    /// macOS, the platforms whose control socket can attest its peer.
+    #[test]
+    fn windows_keeps_the_daemon_endpoints_out_of_the_set() {
+        let set = paths(
+            StatePlatform::Windows,
+            &[
+                ("USERPROFILE", r"C:\Users\u"),
+                ("LOCALAPPDATA", r"C:\Users\u\AppData\Local"),
+                ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+                ("AH_HOME", r"C:\ah"),
+            ],
+        );
+        assert!(
+            !set.iter().any(|path| path.ends_with("daemon.sock")
+                || path.ends_with("acp.sock")
+                || path.ends_with("server.pid")),
+            "{set:?}"
+        );
+    }
+
+    /// A development build's per-worktree state directory holds its own
+    /// daemon's PID file and, under `AH_HOME`, sockets; the host scan hides
+    /// those that exist, as it hides the directory's other entries.
+    #[test]
+    fn host_scan_hides_the_daemon_endpoints_of_worktree_subdirectories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("state").join("agent-harbor");
+        let worktree = root.join("agent-harbor-1a2b3c4d");
+        std::fs::create_dir_all(&worktree).expect("mkdir");
+        std::fs::write(worktree.join("server.pid"), b"{}").expect("seed");
+        let env = env_of(&[(
+            "XDG_STATE_HOME",
+            &dir.path().join("state").to_string_lossy(),
+        )]);
+        let set = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &|key| {
+            env.get(key).cloned()
+        });
+        assert!(set.contains(&worktree.join("server.pid")), "{set:?}");
+        assert!(
+            !set.contains(&worktree.join("daemon.sock")),
+            "absent entries are not added"
+        );
+    }
+
+    /// The Linux sandbox's whole-root set: the state roots, the socket
+    /// fallback directory, then the launch's daemon directory, each once.
+    /// The daemon directory is included only when it is a root or lies
+    /// inside one: one elsewhere (`AH_DAEMON_DB_PATH=$HOME/daemon.sqlite`
+    /// puts it at `$HOME`) is not Agent Harbor's to hide whole or create.
+    #[test]
+    fn the_linux_roots_to_hide_include_the_socket_fallback_and_the_daemon_dir() {
+        let env = env_of(&[("HOME", "/home/u"), ("AH_HOME", "/home/u/.agent-harbor")]);
+        let lookup = |key: &str| env.get(key).cloned();
+        let roots_and = |extra: &[&str]| {
+            [
+                "/home/u/.local/state/agent-harbor",
+                "/home/u/.local/share/agent-harbor",
+                "/home/u/.agent-harbor",
+                "/home/u/.local/share/agentharbor",
+            ]
+            .iter()
+            .chain(extra)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>()
+        };
+        // A per-worktree daemon directory inside a root is added.
+        let worktree = "/home/u/.local/share/agent-harbor/wt-1";
+        assert_eq!(
+            linux_state_roots_to_hide(&lookup, Some(Path::new(worktree))),
+            roots_and(&[worktree])
+        );
+        // A daemon directory that is a root is not repeated.
+        assert_eq!(
+            linux_state_roots_to_hide(&lookup, Some(Path::new("/home/u/.agent-harbor"))),
+            roots_and(&[])
+        );
+        // Outside every root: the user's HOME, an ancestor of a root, any
+        // other directory, and a relative path are all left out.
+        for outside in ["/home/u", "/home", "/", "/srv/daemon", "rel"] {
+            assert_eq!(
+                linux_state_roots_to_hide(&lookup, Some(Path::new(outside))),
+                roots_and(&[]),
+                "{outside}"
+            );
+        }
+        let xdg = env_of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/d")]);
+        assert_eq!(
+            linux_daemon_socket_fallback_dir(&|key| xdg.get(key).cloned()),
+            Some(PathBuf::from("/d/agentharbor"))
+        );
+        assert_eq!(linux_daemon_socket_fallback_dir(&|_| None), None);
+    }
+
+    /// The UID that owns what this process creates.
+    #[cfg(unix)]
+    fn own_uid(dir: &Path) -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        let probe = dir.join(".uid-probe");
+        std::fs::write(&probe, b"").expect("probe");
+        let uid = std::fs::metadata(&probe).expect("stat probe").uid();
+        std::fs::remove_file(&probe).expect("remove probe");
+        uid
+    }
+
+    /// Missing roots are created owner-only, with their missing ancestors;
+    /// an existing one, a symbolic link included, is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_state_roots_exist_creates_only_missing_roots_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uid = own_uid(dir.path());
+        let missing = dir.path().join("a").join("agent-harbor");
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).expect("mkdir");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).expect("symlink");
+        let skipped = ensure_state_roots_exist(
+            &[
+                missing.clone(),
+                existing.clone(),
+                link.clone(),
+                "rel".into(),
+            ],
+            uid,
+        )
+        .expect("ensure");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&missing), 0o700);
+        assert_eq!(mode(&dir.path().join("a")), 0o700);
+        assert_eq!(mode(&existing), 0o755, "an existing root is left as it is");
+        assert!(
+            std::fs::symlink_metadata(&link).expect("link").file_type().is_symlink()
+                && !dir.path().join("nowhere").exists(),
+            "a dangling link is not followed"
+        );
+        assert!(!Path::new("rel").exists());
+    }
+
+    /// A root whose nearest existing ancestor belongs to another UID (`sudo`
+    /// with the user's `HOME`), or whose location is not writable, is
+    /// skipped and reported rather than created or failing the launch; any
+    /// other failure still fails. Positive control: the same layouts with
+    /// the owner's UID and a writable location create the root. The other
+    /// owner is simulated by passing a UID this process does not have, which
+    /// is exactly the comparison the function makes; no file is chowned
+    /// (that needs privileges a test host does not grant).
+    #[cfg(unix)]
+    #[test]
+    fn ensure_state_roots_exist_skips_roots_it_may_not_create() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uid = own_uid(dir.path());
+
+        // Another owner: skipped, nothing created; the owner creates it.
+        let foreign = dir.path().join("home").join(".local").join("state").join("agent-harbor");
+        std::fs::create_dir(dir.path().join("home")).expect("home");
+        let skipped = ensure_state_roots_exist(std::slice::from_ref(&foreign), uid.wrapping_add(1))
+            .expect("another owner is not an error");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].root, foreign);
+        assert!(skipped[0].reason.contains("belongs to UID"), "{skipped:?}");
+        assert!(
+            !dir.path().join("home").join(".local").exists(),
+            "nothing created"
+        );
+        assert!(
+            ensure_state_roots_exist(std::slice::from_ref(&foreign), uid)
+                .expect("owner")
+                .is_empty()
+        );
+        assert!(foreign.is_dir());
+
+        // Not writable: skipped; once writable, created.
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+        let inside = locked.join("agent-harbor");
+        // A run with CAP_DAC_OVERRIDE (as root) writes anyway, and there is
+        // then no unwritable location to test: that part is left out.
+        if std::fs::create_dir(locked.join("probe")).is_err() {
+            let skipped = ensure_state_roots_exist(std::slice::from_ref(&inside), uid)
+                .expect("an unwritable location is not an error");
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(skipped[0].reason.contains("not writable"), "{skipped:?}");
+            assert!(!inside.exists());
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+            assert!(
+                ensure_state_roots_exist(std::slice::from_ref(&inside), uid)
+                    .expect("writable")
+                    .is_empty()
+            );
+            assert!(inside.is_dir());
+        }
+
+        // Any other failure fails closed: a file where a directory must be.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").expect("file");
+        assert!(ensure_state_roots_exist(&[file.join("agent-harbor")], uid).is_err());
+    }
+
+    /// A daemon directory is found at a carried path or directly below it,
+    /// by its database or any endpoint name, and not further down.
+    #[test]
+    fn a_daemon_directory_is_found_at_or_directly_below_a_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path();
+        assert_eq!(daemon_state_dir_at_or_below(base), None);
+        std::fs::create_dir_all(base.join("plain").join("deep").join("wt")).expect("dirs");
+        std::fs::write(
+            base.join("plain").join("deep").join("wt").join("daemon.sqlite"),
+            b"",
+        )
+        .expect("deep db");
+        assert_eq!(
+            daemon_state_dir_at_or_below(base),
+            None,
+            "two levels down is not searched"
+        );
+        std::fs::create_dir(base.join("wt-1")).expect("wt-1");
+        std::fs::write(base.join("wt-1").join("server.pid"), b"").expect("pid");
+        assert_eq!(daemon_state_dir_at_or_below(base), Some(base.join("wt-1")));
+        std::fs::write(base.join(DAEMON_DATABASE_FILE_NAME), b"").expect("db");
+        assert_eq!(daemon_state_dir_at_or_below(base), Some(base.to_path_buf()));
+        assert!(holds_daemon_state(&base.join("wt-1")));
+        assert!(!holds_daemon_state(&base.join("plain")));
+        assert_eq!(daemon_state_dir_at_or_below(&base.join("missing")), None);
     }
 
     #[test]

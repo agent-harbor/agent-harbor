@@ -272,7 +272,7 @@ async fn test_session_supervision_completion_spool_replays_once() {
     std::fs::create_dir_all(&recordings).expect("recordings directory");
     let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
         recordings,
-        Some(db.pool().clone()),
+        Some(Database::clone(&db)),
         Duration::from_millis(10),
         Duration::from_secs(3600),
     );

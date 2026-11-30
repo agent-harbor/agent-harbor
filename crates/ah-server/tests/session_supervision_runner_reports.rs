@@ -202,7 +202,7 @@ async fn test_session_supervision_runner_report_is_stored_from_the_attested_runn
     std::fs::create_dir_all(&recordings).expect("recordings directory");
     let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
         recordings.clone(),
-        Some(db.pool().clone()),
+        Some(Database::clone(&db)),
         Duration::from_millis(10),
         Duration::from_secs(3600),
     );

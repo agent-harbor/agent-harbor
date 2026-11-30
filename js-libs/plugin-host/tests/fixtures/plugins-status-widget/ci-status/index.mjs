@@ -14,6 +14,23 @@
 // - `burst`: six updates in a row, of which the host applies four;
 // - `hide`: the widget hides (it takes no space);
 // - a `resize` of the panel: the panel renders for its new box.
+//
+// Per viewer (protocol 1.4, specs/Plugin-Framework.md § Per-viewer slot
+// content): an `open` of the widget answers that viewer alone with
+// `CI <session> <view>`, naming the session and the view it was told, so a
+// test can see whose content each viewer draws; a `close` forgets the viewer.
+// Two more actions probe the host's guard on addressed content:
+//
+// - `address-stranger`: content addressed to a viewer that never opened the
+//   widget;
+// - `address-everyone-seen`: `CI again <viewer>` to every viewer it was ever
+//   told of, closed ones included.
+//
+// The intents layer (protocol 1.5, specs/Intents.md § A status row widget's
+// `intent` action):
+//
+// - `intent-action`: each open viewer's widget reads `cost <session>` and its
+//   click sends the intent `agent-harbor://session/<session>/popup/cost`.
 
 export async function activate(ctx) {
   let passed = 3;
@@ -50,7 +67,30 @@ export async function activate(ctx) {
   renderWidget();
   renderPanel();
 
+  const viewers = new Map();
+  const everSeen = new Set();
+  const upsertFor = viewer => {
+    const { session, view } = viewers.get(viewer);
+    ctx.upsertSlot('ci', {
+      viewer,
+      visible: true,
+      forms: [{ text: `CI ${session} ${view}`, style: 'success' }, { text: 'CI' }],
+      action: { kind: 'panel', panel: 'ci-detail' },
+    });
+  };
+
   ctx.onEvent(event => {
+    if (event.type === 'open' && event.value) {
+      const { viewer, session, view } = event.value;
+      viewers.set(viewer, { session, view });
+      everSeen.add(viewer);
+      upsertFor(viewer);
+      return;
+    }
+    if (event.type === 'close' && event.value) {
+      viewers.delete(event.value.viewer);
+      return;
+    }
     if (event.type === 'resize' && event.value) {
       box = { w: event.value.w, h: event.value.h };
       renderPanel();
@@ -65,6 +105,25 @@ export async function activate(ctx) {
     } else if (event.name === 'burst') {
       for (let n = 1; n <= 6; n += 1) {
         upsert([{ text: `burst ${n}` }]);
+      }
+    } else if (event.name === 'address-stranger') {
+      ctx.upsertSlot('ci', {
+        viewer: 'v-stranger',
+        visible: true,
+        forms: [{ text: 'CI stranger' }],
+      });
+    } else if (event.name === 'address-everyone-seen') {
+      for (const viewer of everSeen) {
+        ctx.upsertSlot('ci', { viewer, visible: true, forms: [{ text: `CI again ${viewer}` }] });
+      }
+    } else if (event.name === 'intent-action') {
+      for (const [viewer, { session }] of viewers) {
+        ctx.upsertSlot('ci', {
+          viewer,
+          visible: true,
+          forms: [{ text: `cost ${session}` }],
+          action: { kind: 'intent', url: `agent-harbor://session/${session}/popup/cost` },
+        });
       }
     } else if (event.name === 'hide') {
       ctx.upsertSlot('ci', { visible: false, forms: [{ text: 'CI' }] });

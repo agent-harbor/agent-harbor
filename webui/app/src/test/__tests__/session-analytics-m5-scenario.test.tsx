@@ -17,7 +17,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@solidjs/testing-library';
 import { createMemo, createResource, createSignal } from 'solid-js';
 import type { AnalyticsRollup, AnalyticsScopeTier } from '@agent-harbor/rest-client';
-import { buildAnalyticsView } from '../../viewmodel/analytics-view-vm';
+import { buildAnalyticsView } from '@agent-harbor/webui-shared/viewmodel/analytics-view-vm';
 import { AnalyticsScreen } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
 
 afterEach(cleanup);

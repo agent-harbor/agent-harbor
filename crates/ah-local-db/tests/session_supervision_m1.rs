@@ -4155,6 +4155,7 @@ fn legacy_session(id: &str, status: &str) -> SessionRecord {
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
+        origin_front_end: Default::default(),
         governing_data_sources: Vec::new(),
     }
 }

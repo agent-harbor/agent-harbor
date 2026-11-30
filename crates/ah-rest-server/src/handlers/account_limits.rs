@@ -125,8 +125,8 @@ fn now_ms() -> i64 {
 // ---------------------------------------------------------------------------
 
 /// Everything stored about one account, before it is rendered.
-#[derive(Debug, Default)]
-struct AccountRows {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccountRows {
     agent: String,
     name: String,
     /// The provider the registry metadata implies, for an account no window
@@ -172,6 +172,10 @@ struct AccountRows {
         ah_rest_api_contract::AccountLastRefresh,
         Option<ah_rest_api_contract::AccountLastRefresh>,
     )>,
+    /// Milestone EWS10: the account's latest binding decision a remote proxy
+    /// pushed to this hub (`account_limit_latest_bindings`), served as
+    /// `latest_binding`; `None` for an account never bound through a proxy.
+    latest_binding: Option<ah_rest_api_contract::AccountLatestBinding>,
 }
 
 /// `(agent, name)` of an `<agent>:<name>` id with no registry entry.
@@ -183,7 +187,7 @@ fn split_account_id(account_id: &str) -> (String, String) {
 }
 
 /// The registry's accounts as `(account_id, rows)` with nothing stored yet.
-async fn registry_accounts(
+pub(crate) async fn registry_accounts(
     registry: Option<&ah_credentials::CredentialsConfig>,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
     let mut accounts = BTreeMap::new();
@@ -256,8 +260,10 @@ fn vault_credentials_of(
         .collect()
 }
 
-/// Every account of `org_id` (see [`read_accounts_from`]).
-async fn read_accounts(
+/// Every account of `org_id` read from the store, not the view: for the
+/// change stream, which re-reads on each notice, another process's write
+/// among them (its own read rate is its notices', not its readers' polls).
+async fn read_accounts_from_store(
     state: &AppState,
     org_id: &str,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
@@ -268,6 +274,19 @@ async fn read_accounts(
         state.config.account_limits_device_id.as_deref(),
     )
     .await
+}
+
+/// Every account of `org_id` (see [`read_accounts_from`]), from the view
+/// of the account limits, which keeps their stored part in memory (Hub
+/// Hot-Path Performance R4, [`crate::account_limits::view`]): no statement
+/// while nothing was written.
+async fn read_accounts(
+    state: &AppState,
+    org_id: &str,
+) -> ServerResult<BTreeMap<String, AccountRows>> {
+    let view = crate::account_limits::view::AccountLimitsView::of(state);
+    let stored = view.stored(state, org_id).await?;
+    Ok(stored.at(state.config.account_limits_device_id.as_deref(), now_ms()))
 }
 
 /// Every account of `org_id`, with its stored rows, over any pool and
@@ -297,11 +316,97 @@ async fn read_accounts_from(
     org_id: &str,
     own_device_id: Option<&str>,
 ) -> ServerResult<BTreeMap<String, AccountRows>> {
-    let mut accounts = registry_accounts(registry).await?;
-    let store = AccountLimitStore::new(pool);
     let now = now_ms();
+    let registered = registry_accounts(registry).await?;
+    let stored =
+        read_stored_accounts(pool, registered, registry.is_some(), org_id, now, None).await?;
+    Ok(stored.at(own_device_id, now))
+}
+
+/// The stored part of an organization's accounts ([`read_accounts_from`]):
+/// what its rows say, before the steps that depend on the clock
+/// ([`StoredAccounts::at`]). Kept in memory by the view of the accounts
+/// (Hub Hot-Path Performance R4, [`crate::account_limits::view`]), which
+/// serves every read from it without a statement.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoredAccounts {
+    /// The accounts with their rows, without the devices' pushed statuses.
+    accounts: BTreeMap<String, AccountRows>,
+    /// Every device's pushed status (milestone AL39), each with its
+    /// in-flight refreshes however old: [`Self::at`] leaves out those a
+    /// device stopped restating.
+    statuses: Vec<ah_local_db::DeviceStatusRow>,
+    /// The bindings (milestone EWS10) of accounts the rows do not list,
+    /// attached when a device's status lists them.
+    unattached_bindings: Vec<(String, ah_rest_api_contract::AccountLatestBinding)>,
+    /// Whether only listed accounts are served ([`account_entry`]).
+    registry_only: bool,
+}
+
+impl StoredAccounts {
+    /// The accounts as a read at `now_ms` serves them: each device's status
+    /// added (its in-flight refreshes only while it restates them,
+    /// [`ah_local_db::REFRESHING_RESTATE_MS`]), the burn samples of the
+    /// runway's lookback only, this server's device id, and the later
+    /// evidence weighed.
+    pub(crate) fn at(
+        &self,
+        own_device_id: Option<&str>,
+        now_ms: i64,
+    ) -> BTreeMap<String, AccountRows> {
+        let mut accounts = self.accounts.clone();
+        for status in &self.statuses {
+            if now_ms.saturating_sub(status.received_at_ms) > ah_local_db::REFRESHING_RESTATE_MS {
+                let mut status = status.clone();
+                status.refreshing_json = "[]".to_string();
+                add_device_status(&mut accounts, &status, self.registry_only);
+            } else {
+                add_device_status(&mut accounts, status, self.registry_only);
+            }
+        }
+        for (account_id, binding) in &self.unattached_bindings {
+            if let Some(entry) = accounts.get_mut(account_id) {
+                entry.latest_binding = Some(binding.clone());
+            }
+        }
+        let since = now_ms.saturating_sub(ah_account_limits::RUNWAY_LOOKBACK_MS);
+        for rows in accounts.values_mut() {
+            rows.rolling_5h_samples.retain(|sample| sample.at_ms >= since);
+            rows.weekly_samples.retain(|sample| sample.at_ms >= since);
+            rows.own_device_id = own_device_id.map(str::to_string);
+            rows.weigh_later_evidence(now_ms);
+            // After the evidence: a superseded 5-hour reading still showed the
+            // provider accepted the credential.
+            rows.supersede_absent_five_hour();
+        }
+        accounts
+    }
+}
+
+/// [`StoredAccounts`] of `org_id` over `registered` (the registry's
+/// accounts, [`registry_accounts`]; `has_registry` whether there is a
+/// registry), read at `now_ms`.
+///
+/// `reuse` is an earlier reading with the accounts whose rows were written
+/// since (`""` for a write to no one account): every other account's burn
+/// samples, the history pages that make a reading cost the fleet's
+/// observations, are taken from it instead of read again. An account's
+/// observations are written with a change notice naming it, so samples it
+/// has not had a notice for are those of the earlier reading
+/// ([`StoredAccounts::at`] trims them to the lookback).
+pub(crate) async fn read_stored_accounts(
+    pool: &AnyPool,
+    registered: BTreeMap<String, AccountRows>,
+    has_registry: bool,
+    org_id: &str,
+    now_ms: i64,
+    reuse: Option<(&StoredAccounts, &std::collections::HashSet<String>)>,
+) -> ServerResult<StoredAccounts> {
+    let mut accounts = registered;
+    let store = AccountLimitStore::new(pool);
+    let now = now_ms;
     let roster = store.roster_union(org_id).await?;
-    let registry_only = registry.is_some() || roster.is_some();
+    let registry_only = has_registry || roster.is_some();
     for account in roster.unwrap_or_default() {
         let entry = accounts.entry(account.account_id.clone()).or_insert_with(|| AccountRows {
             agent: account.agent.clone(),
@@ -316,7 +421,10 @@ async fn read_accounts_from(
     let windows = store.latest_windows(org_id, None).await?;
     let facts = store.credential_facts(org_id, None).await?;
     let collectors = store.collector_states(org_id).await?;
-    let statuses = store.device_statuses(org_id, now).await?;
+    // Every status with its in-flight refreshes: [`StoredAccounts::at`]
+    // leaves out those of a device that stopped restating them.
+    let statuses = store.device_statuses(org_id, i64::MIN).await?;
+    let bindings = store.latest_bindings(org_id, None).await?;
 
     for row in windows {
         // A `load` report (Q86 of `specs/Vault-Account-Credentials-Operations.md`)
@@ -345,8 +453,22 @@ async fn read_accounts_from(
             entry.collectors.push(row);
         }
     }
-    for status in statuses {
-        add_device_status(&mut accounts, &status, registry_only);
+    // Milestone EWS10: a binding is attached to a listed account only; it
+    // adds no account to the list (the proxy that bound a session reports
+    // the account's windows too).
+    // A binding of an account only a device's status adds waits for it
+    // ([`StoredAccounts::at`]).
+    let mut unattached_bindings = Vec::new();
+    for row in bindings {
+        let binding = ah_rest_api_contract::AccountLatestBinding {
+            reason: row.reason,
+            reset_ordering_decided: row.reset_ordering_decided,
+            at_ms: row.at_ms,
+        };
+        match accounts.get_mut(&row.account_id) {
+            Some(entry) => entry.latest_binding = Some(binding),
+            None => unattached_bindings.push((row.account_id, binding)),
+        }
     }
     // AL-AREQ13: the fleet's recent observations of the two windows the
     // runway reads, read once per account that reports the window.
@@ -358,6 +480,20 @@ async fn read_accounts_from(
         };
         let (reports_5h, reports_week) =
             (reports(WindowKind::Rolling5h), reports(WindowKind::Weekly));
+        let earlier = reuse.and_then(|(earlier, written)| {
+            (!written.contains(account_id))
+                .then(|| earlier.accounts.get(account_id))
+                .flatten()
+        });
+        if let Some(earlier) = earlier {
+            if reports_5h {
+                rows.rolling_5h_samples = earlier.rolling_5h_samples.clone();
+            }
+            if reports_week {
+                rows.weekly_samples = earlier.weekly_samples.clone();
+            }
+            continue;
+        }
         if reports_5h {
             rows.rolling_5h_samples =
                 burn_samples(&store, org_id, account_id, WindowKind::Rolling5h, now).await?;
@@ -367,14 +503,12 @@ async fn read_accounts_from(
                 burn_samples(&store, org_id, account_id, WindowKind::Weekly, now).await?;
         }
     }
-    for rows in accounts.values_mut() {
-        rows.own_device_id = own_device_id.map(str::to_string);
-        rows.weigh_later_evidence(now);
-        // After the evidence: a superseded 5-hour reading still showed the
-        // provider accepted the credential.
-        rows.supersede_absent_five_hour();
-    }
-    Ok(accounts)
+    Ok(StoredAccounts {
+        accounts,
+        statuses,
+        unattached_bindings,
+        registry_only,
+    })
 }
 
 /// The observations of the last [`ah_account_limits::RUNWAY_LOOKBACK_MS`] of
@@ -1005,6 +1139,9 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
             .max_by_key(|fallback| fallback.finished_at_ms)
             .cloned(),
         vault_credentials: rows.vault_credentials.clone(),
+        // Milestone EWS10: the stored row a proxy pushed, left out of the
+        // answer for an account with none.
+        latest_binding: rows.latest_binding.clone(),
         // The routes set the one-account answer's view (milestone AL40).
         view: None,
     }
@@ -1241,6 +1378,9 @@ fn keep_own_device(accounts: &mut BTreeMap<String, AccountRows>, device_id: Opti
         rows.device_collectors.clear();
         rows.device_refreshing.clear();
         rows.device_records.clear();
+        // Milestone EWS10: a binding is a proxy's report, never this
+        // device's observation.
+        rows.latest_binding = None;
     }
 }
 
@@ -1549,7 +1689,7 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
-    let accounts = read_accounts(&state, &org_id).await?;
+    let accounts = read_accounts_from_store(&state, &org_id).await?;
     let now = now_ms();
     let mut list = list_view(&accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
@@ -2243,7 +2383,7 @@ impl Feed {
     /// Re-read the organization's rows and queue an event for each window
     /// and each account's facts that differ from what was last sent.
     async fn refresh(&mut self) {
-        let accounts = match read_accounts(&self.state, &self.org_id).await {
+        let accounts = match read_accounts_from_store(&self.state, &self.org_id).await {
             Ok(accounts) => accounts,
             Err(error) => {
                 // The next notification retries; what was sent stays the
@@ -2737,20 +2877,29 @@ pub(crate) struct IngestTarget {
     members: MemberPolicy,
 }
 
-/// Which optional batch members (`facts`, `roster`, `device_status`;
-/// milestone AL39) a sender may push (`specs/Account-Limits-Dashboard.md`
-/// § "Authorization and scope", "Who may push what").
+/// Which optional batch members (`facts`, `roster`, `device_status`,
+/// milestone AL39; `bindings`, milestone EWS10) a sender may push
+/// (`specs/Account-Limits-Dashboard.md` § "Authorization and scope", "Who may
+/// push what", and § "Push: every collection point to the hub", "Bindings
+/// (EWS10 …)").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MemberPolicy {
     /// A credential bound to a device (a named key with its
-    /// `X-AH-Device-Id`): every member.
+    /// `X-AH-Device-Id`): `facts`, `roster` and `device_status`, never
+    /// `bindings` (a device binds no session through a remote proxy).
     Device,
     /// An enrolled executor's SVID identity: `facts` only. It holds no
     /// registry and shows no dashboard, so a `roster` or `device_status` is
-    /// a malformed report (`bad_request`).
+    /// a malformed report (`bad_request`); `bindings` are a proxy's only
+    /// (`403`).
     Executor,
-    /// A proxy (its service token, or a session's token on the daemon): none.
-    /// It observes windows only, so a batch carrying any member is refused
+    /// A remote proxy's service token with `account-limits:write`: windows
+    /// and `bindings` (milestone EWS10), the only sender that may push
+    /// bindings. It holds no registry, so a batch carrying `facts`, a
+    /// `roster` or a `device_status` is refused `403` and stores nothing.
+    ProxyService,
+    /// A session's token on the daemon (the session's own proxy): windows
+    /// only, so a batch carrying any member, `bindings` included, is refused
     /// `403` and stores nothing.
     WindowsOnly,
 }
@@ -2791,13 +2940,15 @@ impl IngestTarget {
     }
 }
 
-/// Refuse a batch of more than 500 observations or refreshed rows.
+/// Refuse a batch of more than 500 observations, refreshed rows, credential
+/// facts rows or bindings, or a member list longer than its bound.
 fn check_batch_size(
     batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
 ) -> ServerResult<()> {
     use ah_rest_api_contract::{
-        ACCOUNT_LIMIT_FACTS_MAX_BATCH, ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH,
-        ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES, ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS,
+        ACCOUNT_LIMIT_BINDINGS_MAX_BATCH, ACCOUNT_LIMIT_FACTS_MAX_BATCH,
+        ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH, ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES,
+        ACCOUNT_LIMITS_ROSTER_MAX_ACCOUNTS,
     };
     let status = batch.device_status.as_ref();
     for (what, len, max) in [
@@ -2837,6 +2988,12 @@ fn check_batch_size(
             status.map_or(0, |status| status.last_refresh.len()),
             ACCOUNT_LIMITS_DEVICE_STATUS_MAX_ENTRIES,
         ),
+        // Milestone EWS10.
+        (
+            "bindings",
+            batch.bindings.len(),
+            ACCOUNT_LIMIT_BINDINGS_MAX_BATCH,
+        ),
     ] {
         if len > max {
             return Err(ServerError::BadRequest(format!(
@@ -2847,11 +3004,15 @@ fn check_batch_size(
     Ok(())
 }
 
-/// Refuse the batch's optional members (milestone AL39) that `target` may
-/// not push (`specs/Account-Limits-Dashboard.md` § "Authorization and
-/// scope"): a proxy's batch carrying any is `403`, an executor's carrying a
-/// roster or a device status is malformed. Checked before anything is
-/// stored, so a refused batch stores nothing, its windows neither.
+/// Refuse the batch's optional members (milestones AL39 and EWS10) that
+/// `target` may not push (`specs/Account-Limits-Dashboard.md` §
+/// "Authorization and scope" and § "Push: every collection point to the
+/// hub", "Bindings (EWS10 …)"): a proxy's batch carrying facts, a roster or a
+/// device status is `403`; a batch carrying bindings from any sender but a
+/// proxy service token is `403`; an executor's carrying a roster or a device
+/// status is malformed. Checked before anything is stored, so a refused
+/// batch stores nothing, its windows neither. A batch naming one account
+/// twice in its bindings is malformed (`400`) and refused whole.
 fn check_members_allowed(
     target: &IngestTarget,
     batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
@@ -2859,6 +3020,26 @@ fn check_members_allowed(
     let carried = batch.carried_members();
     if carried.is_empty() {
         return Ok(());
+    }
+    // Milestone EWS10: bindings are the mirror image of facts, accepted from
+    // a proxy service token only.
+    if !batch.bindings.is_empty() && target.members != MemberPolicy::ProxyService {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "account_limits_ingest_members_refused",
+            device_id = %target.device_id,
+            members = ?carried,
+            "refused a batch carrying bindings from a sender that is not a proxy service token"
+        );
+        return Err(ServerError::Forbidden(
+            "only a remote proxy's service token pushes bindings".to_string(),
+        ));
+    }
+    if let Some(account_id) = batch.repeated_binding_account() {
+        return Err(ServerError::BadRequest(format!(
+            "bindings: {account_id} appears more than once; a batch carries at most one binding \
+             per account"
+        )));
     }
     match target.members {
         MemberPolicy::Device => Ok(()),
@@ -2872,7 +3053,14 @@ fn check_members_allowed(
             }
             Ok(())
         }
-        MemberPolicy::WindowsOnly => {
+        MemberPolicy::ProxyService
+            if batch.facts.is_empty()
+                && batch.roster.is_none()
+                && batch.device_status.is_none() =>
+        {
+            Ok(())
+        }
+        MemberPolicy::ProxyService | MemberPolicy::WindowsOnly => {
             tracing::warn!(
                 target: "ah_audit",
                 event = "account_limits_ingest_members_refused",
@@ -2882,7 +3070,7 @@ fn check_members_allowed(
             );
             Err(ServerError::Forbidden(
                 "only a device's credential pushes credential facts, a roster or a device status; \
-                 a proxy reports windows only"
+                 a proxy reports windows and its bindings only"
                     .to_string(),
             ))
         }
@@ -3051,6 +3239,37 @@ fn device_status_from_upload(
     })
 }
 
+/// A pushed binding as stored (milestone EWS10): validated and attributed to
+/// the reporting proxy `device_id`. Its `at_ms` is the proxy's clock, as the
+/// spec states it, and is not corrected by the clock skew: the newest-wins
+/// rule compares a proxy's own records.
+fn binding_from_upload(
+    upload: &ah_rest_api_contract::AccountBindingUpload,
+    device_id: &str,
+) -> ServerResult<ah_local_db::LatestBindingRow> {
+    member_account_id("bindings", &upload.account_id)?;
+    if upload.reason.is_empty() || upload.reason.len() > ah_local_db::LATEST_BINDING_REASON_MAX_LEN
+    {
+        return Err(ServerError::BadRequest(format!(
+            "bindings: a reason is 1 to {} bytes",
+            ah_local_db::LATEST_BINDING_REASON_MAX_LEN
+        )));
+    }
+    if upload.at_ms <= 0 {
+        return Err(ServerError::BadRequest(
+            "bindings: at_ms must be a positive Unix millisecond time".to_string(),
+        ));
+    }
+    Ok(ah_local_db::LatestBindingRow {
+        account_id: upload.account_id.clone(),
+        reason: upload.reason.clone(),
+        reset_ordering_decided: upload.reset_ordering_decided,
+        at_ms: upload.at_ms,
+        device_id: device_id.to_string(),
+        received_at_ms: 0,
+    })
+}
+
 /// Validate, correct and store a batch for an admitted `target`, then
 /// acknowledge it (`specs/Account-Limits-Dashboard.md` § Multi-device
 /// synchronization, "Batch payload" and "Clock skew"). The REST route and an
@@ -3075,6 +3294,7 @@ pub(crate) async fn store_ingest_batch(
         batch.facts.clear();
         batch.roster = None;
         batch.device_status = None;
+        batch.bindings.clear();
     }
     check_batch_size(&batch)?;
     check_members_allowed(target, &batch)?;
@@ -3100,6 +3320,16 @@ pub(crate) async fn store_ingest_batch(
         .as_ref()
         .map(|status| device_status_from_upload(status, &target.device_id))
         .transpose()?;
+    // Milestone EWS10: the proxy's bindings, likewise.
+    let bindings = batch
+        .bindings
+        .iter()
+        .map(|upload| {
+            let binding = binding_from_upload(upload, &target.device_id)?;
+            writable(target, &binding.account_id)?;
+            Ok(binding)
+        })
+        .collect::<ServerResult<Vec<_>>>()?;
     let accepted: Vec<String> = batch.carried_members().into_iter().map(str::to_string).collect();
 
     // The device's clock skew: none for this device; otherwise the smoothed
@@ -3192,6 +3422,7 @@ pub(crate) async fn store_ingest_batch(
         facts: &facts,
         roster: roster.as_deref(),
         device_status: device_status.as_ref(),
+        bindings: &bindings,
         device_id: &target.device_id,
     };
     if !observations.is_empty() || !accepted.is_empty() {
@@ -3292,7 +3523,8 @@ async fn ingest_target(
                 device_id: format!("proxy:{}", service.token_id),
                 allowed_accounts: None,
                 own_device: false,
-                members: MemberPolicy::WindowsOnly,
+                // Milestone EWS10: windows and the proxy's bindings.
+                members: MemberPolicy::ProxyService,
             })
         }
         // Milestone AL16 (spec § REST API, "Access control"; § Multi-device
@@ -3604,6 +3836,74 @@ fn observation_from_upload(
 mod ingest_tests {
     use super::*;
 
+    fn target(members: MemberPolicy) -> IngestTarget {
+        IngestTarget {
+            org_id: "org-ews10".to_string(),
+            device_id: "dev-ews10".to_string(),
+            allowed_accounts: None,
+            own_device: false,
+            members,
+        }
+    }
+
+    fn bindings_batch(accounts: &[&str]) -> ah_rest_api_contract::AccountLimitObservationsBatch {
+        ah_rest_api_contract::AccountLimitObservationsBatch {
+            sent_at_ms: 1,
+            observations: Vec::new(),
+            refreshed: Vec::new(),
+            facts: Vec::new(),
+            roster: None,
+            device_status: None,
+            bindings: accounts
+                .iter()
+                .map(|account_id| ah_rest_api_contract::AccountBindingUpload {
+                    account_id: account_id.to_string(),
+                    reason: "policy".to_string(),
+                    reset_ordering_decided: true,
+                    at_ms: 1,
+                })
+                .collect(),
+        }
+    }
+
+    /// Milestone EWS10: only a proxy service token may push bindings; every
+    /// other sender, an enrolled executor included (whose QUIC report the
+    /// REST tests do not reach), is refused `403`. A repeated account is a
+    /// malformed batch (`400`), and the cap is enforced like the facts cap.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_a_proxy_service_token_pushes_bindings() {
+        let one = bindings_batch(&["claude:account-A"]);
+        assert!(check_members_allowed(&target(MemberPolicy::ProxyService), &one).is_ok());
+        for policy in [
+            MemberPolicy::Device,
+            MemberPolicy::Executor,
+            MemberPolicy::WindowsOnly,
+        ] {
+            assert!(
+                matches!(
+                    check_members_allowed(&target(policy), &one),
+                    Err(ServerError::Forbidden(_))
+                ),
+                "{policy:?}"
+            );
+        }
+        let repeated = bindings_batch(&["claude:account-A", "claude:account-A"]);
+        assert!(matches!(
+            check_members_allowed(&target(MemberPolicy::ProxyService), &repeated),
+            Err(ServerError::BadRequest(_))
+        ));
+        let names: Vec<String> = (0..=ah_rest_api_contract::ACCOUNT_LIMIT_BINDINGS_MAX_BATCH)
+            .map(|n| format!("claude:account-{n}"))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(matches!(
+            check_batch_size(&bindings_batch(&names)),
+            Err(ServerError::BadRequest(_))
+        ));
+        assert!(check_batch_size(&bindings_batch(&names[1..])).is_ok());
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn a_bare_ledger_name_matches_only_under_the_observations_agent() {
@@ -3630,26 +3930,95 @@ mod ingest_tests {
     }
 }
 
-/// `GET /api/v1/account-limits/plan-worth` (AL-AREQ12): what each priced Claude
-/// plan of this server's accounts is worth a month in API-equivalent dollars,
-/// with the estimate's basis and interval. Reads this server's own store
-/// (`ReadMode::Local`), so the accounts, the readings and the served usage
-/// come from one place. An account whose tier is unpriced, or that has no
-/// estimate, has no row.
+/// `GET /api/v1/account-limits/plan-worth` (AL-AREQ12): what each priced plan
+/// of this server's accounts is worth a month in API-equivalent dollars, per
+/// model class and speed mode, with the estimate's basis and interval. The
+/// listing computed in the last [`plan_worth::PLAN_WORTH_TTL`] is served as it
+/// is; an older one is computed again first ([`plan_worth_list`]).
 pub async fn get_plan_worth(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<crate::account_limits::plan_worth::PlanWorthList>> {
+    let list = plan_worth_list(&state, &tenant).await?;
+    Ok(Json(list.as_ref().clone()))
+}
+
+/// The organization's plan-worth listing: the kept one when it is fresh,
+/// else computed now and kept ([`compute_plan_worth`]).
+pub(crate) async fn plan_worth_list(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> ServerResult<std::sync::Arc<crate::account_limits::plan_worth::PlanWorthList>> {
+    use crate::account_limits::plan_worth::PLAN_WORTH_TTL;
+    let org_id = tenant.org_id().as_str();
+    if let Some(list) = state.plan_worth.fresh(org_id, PLAN_WORTH_TTL) {
+        return Ok(list);
+    }
+    let list = compute_plan_worth(state, tenant).await?;
+    Ok(state.plan_worth.store(org_id, list))
+}
+
+/// The plan-cost estimates a usage summary prices the organization's
+/// subscription requests with (`specs/Credentials-Management.md` § Plan cost,
+/// `specs/LLM-Request-Capture.md` LRC-AREQ2). It never waits: it takes the
+/// kept listing, however old (none: no estimates, so a subscription request
+/// keeps its `~`), and when that is missing or stale starts one computation
+/// on a task, so a later summary has it.
+pub(crate) fn plan_estimates_now(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> ah_llm_cost::session_cost::PlanEstimates {
+    use crate::account_limits::plan_worth::PLAN_WORTH_TTL;
+    let org_id = tenant.org_id().as_str().to_string();
+    let cache = &state.plan_worth;
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let claim = runtime
+        .filter(|_| cache.fresh(&org_id, PLAN_WORTH_TTL).is_none())
+        .and_then(|runtime| Some((runtime, cache.begin_refresh(&org_id)?)));
+    if let Some((runtime, claim)) = claim {
+        let (state, tenant) = (state.clone(), tenant.clone());
+        runtime.spawn(async move {
+            // Held for the task's life: released however it ends.
+            let _claim = claim;
+            match compute_plan_worth(&state, &tenant).await {
+                Ok(list) => {
+                    state.plan_worth.store(&org_id, list);
+                }
+                Err(error) => tracing::warn!(
+                    org_id = %org_id,
+                    error = %error,
+                    "the plan-worth listing for the usage summary could not be computed"
+                ),
+            }
+        });
+    }
+    cache
+        .latest(tenant.org_id().as_str())
+        .map(|list| ah_llm_usage::plan_estimates(&list))
+        .unwrap_or_default()
+}
+
+/// Compute the plan-worth listing from this server's own store
+/// (`ReadMode::Local`), so the accounts, the readings and the served usage
+/// come from one place: every account with a priced plan tier, each series
+/// the oracle prices (`plan_worth::plan_worth_rows`). An account whose tier
+/// is unpriced has no row.
+pub(crate) async fn compute_plan_worth(
+    state: &AppState,
+    tenant: &TenantContext,
+) -> ServerResult<crate::account_limits::plan_worth::PlanWorthList> {
     use crate::account_limits::plan_worth;
     let org_id = tenant.org_id().as_str();
     let list = read_limits_list(
-        &state,
-        &tenant,
+        state,
+        tenant,
         &AccountLimitsQuery::default(),
         ReadMode::Local,
     )
     .await?;
     let priors = ah_llm_cost::plan_priors::PlanPriors::builtin().map_err(anyhow::Error::from)?;
+    let table = ah_llm_cost::PriceTable::builtin_shared()
+        .ok_or_else(|| anyhow::anyhow!("the built-in price table does not load"))?;
     let served = plan_worth::served_requests(&state.db, org_id).await?;
     let today = chrono::Utc::now().date_naive();
     let mut rows = Vec::new();
@@ -3657,7 +4026,7 @@ pub async fn get_plan_worth(
         let Some(tier) = account.plan_tier.as_deref() else {
             continue;
         };
-        if account.limit_provider != "anthropic" {
+        if ah_llm_cost::plan_priors::plan_for(&account.limit_provider, tier).is_none() {
             continue;
         }
         let readings = plan_worth::window_readings(
@@ -3670,14 +4039,21 @@ pub async fn get_plan_worth(
         )
         .await?;
         let usage = plan_worth::engine_usage(&served, &account.account_id);
-        if let Some(row) =
-            plan_worth::plan_worth_row(&priors, &account.account_id, tier, &usage, &readings, today)
-        {
-            rows.push(row);
-        }
+        rows.extend(plan_worth::plan_worth_rows(
+            &priors,
+            table,
+            &account.account_id,
+            &account.name,
+            &account.limit_provider,
+            tier,
+            &usage,
+            &served,
+            &readings,
+            today,
+        ));
     }
-    Ok(Json(plan_worth::PlanWorthList {
+    Ok(plan_worth::PlanWorthList {
         now_ms: now_ms(),
         rows,
-    }))
+    })
 }

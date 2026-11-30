@@ -615,6 +615,7 @@ impl DiscoverArgs {
             priority: None,
             description: None,
             name: None,
+            manager: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -734,6 +735,9 @@ impl DiscoverArgs {
             topic: self.topic,
             filename_template: self.filename_template,
             attach_bundle: self.attach_bundle,
+            // `ah research` does not take the global `--repo` yet; the bundle
+            // repository is discovered from the working directory.
+            repo: None,
         };
 
         ask_args.run(config).await

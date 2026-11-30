@@ -17,11 +17,15 @@
 //! Reading the workspace runs `git` synchronously; an async caller runs
 //! [`ManagerContextSource::spawn`] on a blocking thread.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use ah_config_types::manager::ManagerContextConfig;
 
-use crate::seed::{JournalWindow, Seed, build_seed, render_uncommitted};
+use crate::seed::{
+    JournalItem, JournalWindow, Seed, SeedScope, SeedSource, build_scoped_seed,
+    render_scoped_uncommitted,
+};
 use crate::seed_source::{SeedSourceError, read_seed_source, read_standing_state};
 
 /// Where a Manager's sessions are seeded from: its workspace root
@@ -46,8 +50,15 @@ pub struct ManagerContextSource {
 pub struct ManagerSpawn {
     /// Parts 2 to 6, with the plan they were rendered by.
     pub seed: Seed,
-    /// Part 7: the standing state, the uncommitted work, then the event.
+    /// Part 7: the standing state, the uncommitted work, then the event and
+    /// the journal duty ([`JOURNAL_DUTY`]).
     pub event_part: String,
+    /// The paths of the journal entries the seed and the event part hold,
+    /// committed or not: what a session made from this spawn knows of the
+    /// journal. An entry outside it was written after the spawn was read
+    /// (`specs/Manager-Agent.md` § Event forks and their lifetime, "A fork
+    /// whose journal has moved on is retired").
+    pub entries: BTreeSet<String>,
 }
 
 impl ManagerSpawn {
@@ -65,10 +76,58 @@ impl ManagerContextSource {
     /// the shared role prompt and a blank line (the assembler's shared
     /// prefix); the seed already holds the role prompt, so that start is
     /// dropped. Any other prompt is kept whole.
+    ///
+    /// The seed is the fleet scope's, holding every entry: what
+    /// [`Self::spawn_scoped`] builds for [`SeedScope::Fleet`].
     pub fn spawn(&self, event: &str) -> Result<ManagerSpawn, SeedSourceError> {
+        self.spawn_scoped(event, &SeedScope::Fleet)
+    }
+
+    /// [`Self::spawn`] for a manager of `scope` (`specs/Manager-Agent.md`
+    /// `FM-AREQ23`; § The seed, "Scoped seeds" and "What a focused scope
+    /// admits"): the seed holds the committed entries `scope` admits, and
+    /// the event part the uncommitted entries it admits, with every edit
+    /// ([`render_scoped_uncommitted`]). [`ManagerSpawn::entries`] still
+    /// lists every entry read, so a fork whose journal moved on, in any
+    /// scope, is retired as `FM-AREQ25` says.
+    pub fn spawn_scoped(
+        &self,
+        event: &str,
+        scope: &SeedScope,
+    ) -> Result<ManagerSpawn, SeedSourceError> {
         let source = read_seed_source(&self.root, &self.context, self.role_prompt.clone())?;
         let standing_state = read_standing_state(&self.root, &self.context)?;
-        let event = match event
+        let event = self.event_prompt(event);
+        Ok(ManagerSpawn {
+            seed: build_scoped_seed(&source, self.window, scope)?,
+            event_part: render_event_part(
+                standing_state.as_deref(),
+                &render_scoped_uncommitted(&source, scope)?,
+                event,
+            ),
+            entries: entry_paths(&source),
+        })
+    }
+
+    /// The paths of the journal entries in the workspace now, committed or
+    /// not, as [`ManagerSpawn::entries`] lists them.
+    pub fn entries(&self) -> Result<BTreeSet<String>, SeedSourceError> {
+        let source = read_seed_source(&self.root, &self.context, self.role_prompt.clone())?;
+        Ok(entry_paths(&source))
+    }
+
+    /// The prompt a session that already holds the seed is given for a
+    /// further event (a live event fork's next turn): the event's own
+    /// prompt, without the role prompt the session already holds, then the
+    /// journal duty.
+    pub fn later_event(&self, event: &str) -> String {
+        format!("{}{JOURNAL_DUTY}", self.event_prompt(event))
+    }
+
+    /// `event` without the shared role prompt it starts with (see
+    /// [`Self::spawn`]).
+    fn event_prompt<'a>(&self, event: &'a str) -> &'a str {
+        match event
             .strip_prefix(self.role_prompt.as_str())
             .and_then(|rest| rest.strip_prefix("\n\n"))
         {
@@ -84,21 +143,36 @@ impl ManagerContextSource {
                 );
                 event
             }
-        };
-        Ok(ManagerSpawn {
-            seed: build_seed(&source, self.window),
-            event_part: render_event_part(
-                standing_state.as_deref(),
-                &render_uncommitted(&source),
-                event,
-            ),
-        })
+        }
     }
 }
 
+/// The journal duty every event's prompt ends with, the first a session is
+/// given and each later one (`specs/Manager-Agent.md` FM-AREQ25, FM-AREQ26):
+/// a session may be ended after any turn, so what it learnt reaches the next
+/// one only through the journal.
+pub const JOURNAL_DUTY: &str = "\n\nBefore you end this turn, record its outcome in the Manager \
+Journal: at most one or a few short entries (2-6 lines each, naming the files, commits, \
+milestones, issues and sessions where the details are). Your session may be ended after any \
+turn, and the next Manager session knows only what the journal holds.\n";
+
+/// The paths of the journal entries `source` holds, committed or not.
+fn entry_paths(source: &SeedSource) -> BTreeSet<String> {
+    source
+        .journal
+        .iter()
+        .chain(&source.uncommitted)
+        .filter_map(|item| match item {
+            JournalItem::Entry(file) => Some(file.path.clone()),
+            JournalItem::Delta(_) => None,
+        })
+        .collect()
+}
+
 /// The event part (part 7): the standing state under its own heading when
-/// there is one, then `uncommitted` (as [`render_uncommitted`] renders it),
-/// then the event's prompt.
+/// there is one, then `uncommitted` (as [`crate::seed::render_uncommitted`]
+/// or [`render_scoped_uncommitted`] renders it),
+/// then the event's prompt, then the journal duty ([`JOURNAL_DUTY`]).
 pub fn render_event_part(standing_state: Option<&str>, uncommitted: &str, event: &str) -> String {
     let mut out = String::new();
     if let Some(state) = standing_state {
@@ -108,5 +182,6 @@ pub fn render_event_part(standing_state: Option<&str>, uncommitted: &str, event:
     }
     out.push_str(uncommitted);
     out.push_str(event);
+    out.push_str(JOURNAL_DUTY);
     out
 }

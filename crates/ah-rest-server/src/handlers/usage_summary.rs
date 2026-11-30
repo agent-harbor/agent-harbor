@@ -45,7 +45,8 @@ use crate::error::{ServerError, ServerResult};
 use crate::handlers::session_llm_traffic::recording_tail;
 use crate::handlers::sessions::{
     LoadedSessionEvents, load_session_events_with_ahr, request_extensions_admit_proxy_usage_only,
-    require_tenant_session, session_launcher_in_org, usage_bound_to_caller, viewer_scope_redacts,
+    require_tenant_session_row, session_launcher_in_org, usage_bound_to_caller,
+    viewer_scope_redacts,
 };
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
@@ -66,6 +67,35 @@ pub(crate) struct UsageAccess {
     /// A remote proxy of the organization bound the session's records to the
     /// pinned user, so a usage source is attached though no record arrived.
     pub(crate) announced: bool,
+}
+
+/// A watch card's access when the roster answers for it (HHP-M6, no read):
+/// the session's row is held in the tenant's scope, and no remote proxy
+/// holds or bound its usage, so [`authorize`]'s launcher pin would serve
+/// the card nothing. `None`: ask [`authorize`]. A card that then needs the
+/// folding stream (`crate::handlers::watch`) asks [`authorize`] for it.
+pub(crate) fn card_access_held(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    query: &HashMap<String, String>,
+    extensions: &axum::http::Extensions,
+) -> Option<UsageAccess> {
+    if !matches!(viewer_scope_redacts(query), RedactionPolicy::None) || query.contains_key("st") {
+        return None;
+    }
+    if request_extensions_admit_proxy_usage_only(extensions)
+        || state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), session_id).is_some()
+    {
+        return None;
+    }
+    crate::handlers::sessions::roster_holds_tenant_row(state, tenant_ctx, session_id).then_some(
+        UsageAccess {
+            has_row: true,
+            pinned: None,
+            announced: false,
+        },
+    )
 }
 
 /// The caller's access to `session_id`'s usage records, or `404`.
@@ -94,7 +124,7 @@ pub(crate) async fn authorize(
             announced: true,
         });
     }
-    match require_tenant_session(state, tenant_ctx, session_id).await {
+    match require_tenant_session_row(state, tenant_ctx, session_id).await {
         Ok(_) => {}
         Err(ServerError::SessionNotFound(missing)) => {
             return if usage_bound_to_caller(state, tenant_ctx, extensions, session_id) {
@@ -113,7 +143,8 @@ pub(crate) async fn authorize(
     // alone, whoever the binding was made for before the row existed. A
     // session the store reports but the database holds no launcher for (a
     // legacy recording) is pinned to its bound owner when that is the caller.
-    let pinned = match session_launcher_in_org(state, org.as_str(), session_id).await? {
+    let launcher = session_launcher_in_org(state, org.as_str(), session_id).await?;
+    let pinned = match launcher {
         Some(launcher) => Some(launcher),
         None => binding
             .as_ref()
@@ -156,6 +187,19 @@ pub(crate) fn start_state(
             summary.fold(&event);
         }
     }
+    // A subscription request's real cost is its account's plan cost
+    // (`specs/Credentials-Management.md` § Plan cost); the listing is the
+    // kept one, so a summary never waits for it. Only a session with a
+    // subscription request asks for it: the first ask computes the listing
+    // on a task that reads every usage record of the organization, and a
+    // session list attaches a summary to every item, so asking for sessions
+    // with nothing to price would start that work on every list and keep
+    // the store busy under the requests that follow.
+    if summary.has_subscription_requests() {
+        summary.set_plan_estimates(crate::handlers::account_limits::plan_estimates_now(
+            state, tenant_ctx,
+        ));
+    }
     summary
 }
 
@@ -169,9 +213,14 @@ pub(crate) fn price_table() -> ServerResult<&'static ah_llm_cost::PriceTable> {
 /// shows no chip for it. Each figure is the usage summary's own
 /// ([`crate::usage_summary::list_cost`]).
 ///
-/// The figure is folded from the session's records for each item of the page;
-/// the per-session ledger the spec describes is not yet in place (see the
-/// M12a report).
+/// On a server that keeps recording summaries, each figure is the session's
+/// usage fold, kept as its recording is written, read for the whole page at
+/// once (HHP-M2 L1, `crate::recording_summaries::list_costs`): no history is
+/// read. A session whose usage fold is not there yet shows no cost until the
+/// background fill makes it. A session a remote proxy holds usage records for
+/// (in memory) is authorized and has them counted into its usage fold.
+/// Elsewhere the figure is folded from the session's records for each item
+/// of the page.
 pub(crate) async fn attach_list_costs(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -182,6 +231,33 @@ pub(crate) async fn attach_list_costs(
         return;
     };
     let no_query = HashMap::new();
+    let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+    if let Some(mut folded) = crate::recording_summaries::list_costs(state, &ids).await {
+        let org = tenant_ctx.org_id();
+        for session in sessions {
+            let id = session.id.clone();
+            if state.proxy_usage.owner_of(org.as_str(), &id).is_none() {
+                session.cost = folded.remove(&id).flatten();
+                continue;
+            }
+            session.cost = None;
+            let Ok(access) = authorize(state, tenant_ctx, &id, &no_query, extensions).await else {
+                continue;
+            };
+            let mut usage = if access.has_row {
+                crate::recording_summaries::usage_fold_of(state, &id).await
+            } else {
+                Default::default()
+            };
+            if let Some(pinned) = &access.pinned {
+                for event in state.proxy_usage.backlog(org.as_str(), &id, pinned.as_deref()) {
+                    usage.count(&event, table);
+                }
+            }
+            session.cost = usage.list_cost(access.pinned.is_some() && access.announced);
+        }
+        return;
+    }
     for session in sessions {
         session.cost = None;
         let id = session.id.clone();

@@ -440,8 +440,9 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
         &["server", "autostart", "disable", "--json"],
         &mut log,
     )?;
-    // The startup service stays registered (product-owner decision of
-    // 2026-11-04); the setting it reads at login is what turned off.
+    // One "Start at startup" toggle (operator, 2026-11-18, superseding the
+    // 2026-11-04 rule that the service stays registered): off removes the
+    // login registration along with the setting.
     assert_eq!(
         disabled["run_at_startup"].as_bool(),
         Some(false),
@@ -454,10 +455,9 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
         "with the setting off the mode is not in effect; {}",
         log.context()
     );
-    assert_eq!(
-        std::fs::read_to_string(&documented).ok().as_deref(),
-        Some(artifact.as_str()),
-        "the startup service at {} stays registered, byte for byte; {}",
+    assert!(
+        !documented.exists(),
+        "turning the toggle off removes the startup service at {}; {}",
         documented.display(),
         log.context()
     );
@@ -773,7 +773,10 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
             .create_first_device("correct-horse-battery-staple", "m4-remote-tasks-host")
             .context("initialize the vault")?;
     }
-    let sync = ah_cli::daemon::vault_sync_startup::start_if_enrolled(&credentials_dir, &proxy.base);
+    let sync = ah_cli::daemon::vault_sync_startup::start_if_enrolled(
+        &credentials_dir,
+        &ah_cli::daemon::vault_sync_startup::SyncTarget::new(proxy.base.clone(), None),
+    );
     assert!(
         sync.is_some(),
         "credential sync must keep running with remote tasks off; {}",
@@ -1483,7 +1486,8 @@ async fn test_daemon_start_heals_a_stale_autostart_registration() -> Result<()> 
                     .map(|entry| entry.path())
                     .filter(|path| {
                         path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-                            name.contains(DAEMON_APP.app_id) || name.contains("agent-harbor")
+                            name.contains(DAEMON_APP.app_id)
+                                || name.contains(DAEMON_APP.systemd_unit_name)
                         })
                     })
                     .collect()

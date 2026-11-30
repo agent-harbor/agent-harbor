@@ -1178,6 +1178,9 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         cache_warmth: None,
         budget: None,
         server: None,
+        request_id: None,
+        manager: None,
+        manager_role: None,
     }
 }
 
@@ -1655,6 +1658,9 @@ async fn wait_row(state: &AppState, id: &str) -> Option<ah_local_db::SessionWait
 struct Views {
     list: (bool, Option<String>),
     detail: (bool, Option<String>),
+    /// What opened the wait (`awaiting_input_source`), as the list shows it;
+    /// the detail's is asserted equal.
+    source: Option<String>,
     /// The inbox item's kind (snake case) and id, if the session is one.
     item: Option<(String, String)>,
 }
@@ -1718,11 +1724,16 @@ async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, View
                 detail.activity.awaiting_input,
                 detail.activity.state.clone(),
             ),
+            source: in_list.activity.awaiting_input_source.clone(),
             item,
         };
         assert_eq!(
             view.list, view.detail,
             "{id}: the list and the detail agree"
+        );
+        assert_eq!(
+            view.source, detail.activity.awaiting_input_source,
+            "{id}: the list and the detail agree on what opened the wait"
         );
         assert_eq!(
             view.item.is_some(),
@@ -1749,11 +1760,12 @@ async fn agreeing_views(state: &AppState, ids: &[&str]) -> (HashMap<String, View
 }
 
 /// M16: the list, the detail and the inbox give the same `awaiting_input`,
-/// `state`, kind and item id on every fixture, because all three copy the
-/// session's persisted row:
+/// `awaiting_input_source`, `state`, kind and item id on every fixture,
+/// because all three copy the session's persisted row:
 ///
 /// * a park and a park released by a resume, both appended by the store
 ///   (mirrored into the recording and folded by the maintainer);
+/// * a login wait, whose source is a request no answer resolves;
 /// * a park recorded by a recording alone (no store row);
 /// * a session whose `sessions.status` (`completed`, written outside the
 ///   store) differs from its recording's newer `running`: the list adopts the
@@ -1806,6 +1818,17 @@ async fn test_list_detail_and_inbox_agree_on_every_wait_fixture() {
     register_session(&state, "agree-unknown", SessionStatus::Running).await;
     store.add_session_event("agree-unknown", parked(1)).await.expect("park");
 
+    // A login names its request, but no answer resolves it, so the row's
+    // `request_id` stays empty: the wait's source is kept apart.
+    register_session(&state, "agree-login", SessionStatus::Running).await;
+    store
+        .add_session_event(
+            "agree-login",
+            SessionEvent::login_required("login-req-1", "anthropic", "cli", at(1)),
+        )
+        .await
+        .expect("login");
+
     register_session(&state, "agree-old-fold", SessionStatus::Running).await;
     store
         .add_session_event("agree-old-fold", question(1, "Ship it?"))
@@ -1843,6 +1866,7 @@ async fn test_list_detail_and_inbox_agree_on_every_wait_fixture() {
         "agree-status-mismatch",
         "agree-unknown",
         "agree-old-fold",
+        "agree-login",
     ];
     let (views, inbox) = agreeing_views(&state, &ids).await;
     let kind = |id: &str| views[id].item.as_ref().map(|(kind, _)| kind.as_str());
@@ -1855,6 +1879,12 @@ async fn test_list_detail_and_inbox_agree_on_every_wait_fixture() {
         (true, waiting_on_operator.clone())
     );
     assert!(!shown("agree-store-release").0, "the resume released it");
+    assert_eq!(kind("agree-login"), Some("login_request"));
+    assert_eq!(views["agree-login"].source.as_deref(), Some("login-req-1"));
+    assert_eq!(
+        views["agree-store-release"].source, None,
+        "no wait, no source"
+    );
     assert_eq!(kind("agree-recording-only"), Some("ended_turn"));
     assert_eq!(
         views["agree-recording-only"].item.as_ref().map(|(_, id)| id.clone()),
@@ -2201,4 +2231,367 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(listed, expected);
+}
+
+// ---------------------------------------------------------------------------
+// What the evaluation scheduler reads (FM25 S2)
+
+/// A local waiting item of session `session`, as the scheduler reads it.
+fn local_item(session: &str, entered: u64) -> WaitingItem {
+    WaitingItem {
+        id: format!("{session}@{}", at(entered)),
+        session_id: session.to_string(),
+        kind: Kind::EndedTurn,
+        entered_at: time(entered),
+        question: None,
+        request_id: None,
+        status: SessionStatus::Running,
+        warmth: None,
+        manager_role: None,
+        server: None,
+        manager: None,
+    }
+}
+
+/// A served item of session `session` on a connected server.
+fn fleet_item(session: &str, entered: u64) -> InboxItem {
+    let mut item = wire(session, SessionPriority::Normal, None, entered);
+    item.id = format!("{session}@{}", at(entered));
+    item.session.status = SessionStatus::Running;
+    item
+}
+
+/// Every item the scheduler reads names its owning server: none for its own
+/// server's, the catalog name for a connected server's. A connected server's
+/// item carries what the scheduler evaluates it with: its kind, question,
+/// request, the session's `manager` block when the server serves it (it may
+/// not: the scheduler then reads it from the server when it evaluates), its
+/// Manager role, and the session's status.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn scheduler_items_carry_their_server() {
+    let mut question = fleet_item("hub-session", 5);
+    question.kind = InboxItemKind::BlockedQuestion;
+    question.question = Some("Which branch?".into());
+    question.request_id = Some("toolu_01".into());
+    question.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        auto_answer_timing: Some(ah_domain_types::AutoAnswerTiming::Earliest),
+        ..Default::default()
+    });
+    question.manager_role = Some("manager".into());
+    question.session.status = SessionStatus::Running;
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![("hub".into(), Ok(served(vec![question.clone()], None)))],
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(read.read_at, time(10));
+    assert!(read.degraded.is_empty());
+    let servers: Vec<_> = read
+        .items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
+        .collect();
+    assert_eq!(servers, [("own", None), ("hub-session", Some("hub"))]);
+    let remote = &read.items[1];
+    assert_eq!(remote.id, question.id);
+    assert_eq!(remote.kind, Kind::BlockedQuestion);
+    assert_eq!(remote.entered_at, time(5));
+    assert_eq!(remote.question.as_deref(), Some("Which branch?"));
+    assert_eq!(remote.request_id.as_deref(), Some("toolu_01"));
+    assert_eq!(remote.manager, question.manager);
+    assert_eq!(remote.manager_role.as_deref(), Some("manager"));
+    assert_eq!(remote.status, SessionStatus::Running);
+}
+
+/// A session this server holds itself is its own item, not the hub's copy:
+/// the hub lists a direct session this server registered under the same item
+/// id, and only the local item is read. Two connected servers listing the
+/// same item give it once, the first by name.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn scheduler_items_leave_out_fleet_items_of_local_sessions() {
+    let local: std::collections::HashSet<String> =
+        ["own".to_string(), "own-not-waiting".to_string()].into_iter().collect();
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![
+            (
+                "hub".into(),
+                Ok(served(
+                    vec![
+                        fleet_item("own", 1),
+                        // Not waiting on this server yet: still its own.
+                        fleet_item("own-not-waiting", 2),
+                        fleet_item("shared", 3),
+                        fleet_item("hub-only", 4),
+                    ],
+                    None,
+                )),
+            ),
+            (
+                "another".into(),
+                Ok(served(vec![fleet_item("shared", 3)], None)),
+            ),
+        ],
+        &local,
+    );
+    let items: Vec<_> = read
+        .items
+        .iter()
+        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("own", None),
+            ("shared", Some("another")),
+            ("hub-only", Some("hub"))
+        ]
+    );
+}
+
+/// The items of a server that could not be read have not left the inbox:
+/// the read names it degraded, and its items keep their claims and
+/// evaluation records. An item that a read server, or this server, no
+/// longer lists has left.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn a_degraded_server_keeps_its_items_claims() {
+    let read = scheduler_inbox(
+        vec![local_item("own", 1)],
+        time(10),
+        vec![
+            (
+                "hub".into(),
+                Err("its inbox did not answer within 5 s".into()),
+            ),
+            (
+                "another".into(),
+                Ok(served(vec![fleet_item("listed", 3)], None)),
+            ),
+        ],
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(read.degraded, ["hub"]);
+    let hub_item = format!("hub-session@{}", at(2));
+    assert!(
+        !read.has_left(&hub_item, Some("hub")),
+        "an item of a degraded server has not left"
+    );
+    assert!(read.has_left(&format!("gone@{}", at(4)), Some("another")));
+    assert!(!read.has_left(&format!("listed@{}", at(3)), Some("another")));
+    assert!(read.has_left(&format!("answered@{}", at(1)), None));
+    assert!(!read.has_left(&format!("own@{}", at(1)), None));
+}
+
+/// M16, third review gap 3: a restart after which statuses were written
+/// into `sessions` outside the store for a tenth of 5k sessions (the
+/// daemon's start-up sweep's `interrupted`, a recorder's `completed`), so
+/// their rows drift. The first inbox read answers in under 100 ms, reading
+/// each drifted row as its catch-up will write it: a question outlives its
+/// interrupted agent, while a completed session's ended turn is no wait,
+/// though its stored row still says it is. The rows are caught up in the
+/// background.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_restart_with_status_drift_answers_in_100ms_for_5k_sessions() {
+    const SESSIONS: usize = 5_000;
+    const EVERY_WAITING: usize = 50;
+    const EVERY_DRIFTED: usize = 10;
+    // Of the waiting sessions, these ended a turn and then completed.
+    const EVERY_COMPLETED: usize = 100;
+    let dir = tempfile::tempdir().expect("temp dir");
+    {
+        let (state, aborts) = wait_state_server(dir.path(), false).await;
+        let pool = state.db.pool();
+        let mut tx = ah_local_db::SessionWaitStateStore::begin_write(pool).await.expect("tx");
+        for index in 0..SESSIONS {
+            let id = format!("restart-{index:05}");
+            let status = if index % EVERY_COMPLETED == 0 {
+                "completed"
+            } else if index % EVERY_DRIFTED == 0 {
+                "interrupted"
+            } else {
+                "running"
+            };
+            sqlx::query(
+                "INSERT INTO sessions (id, org_id, status, started_at) \
+                 VALUES (?, ?, ?, '2026-11-18T00:00:00.000Z')",
+            )
+            .bind(&id)
+            .bind(ah_local_db::DEFAULT_TENANT_ID)
+            .bind(status)
+            .execute(&mut *tx)
+            .await
+            .expect("insert a session");
+            let mut row = crate::wait_state::WaitStateRow::empty(
+                &id,
+                Some(ah_local_db::DEFAULT_TENANT_ID.to_string()),
+                None,
+                Some(SessionStatus::Running),
+                ah_local_db::WaitStateOrigin::Live,
+            );
+            if index % EVERY_WAITING == 0 {
+                let park = if index % EVERY_COMPLETED == 0 {
+                    parked(1)
+                } else {
+                    question(1, "Which branch?")
+                };
+                row = crate::wait_state::advance(
+                    Some(row),
+                    &id,
+                    crate::wait_state::Stream::Store,
+                    1,
+                    &park,
+                    None,
+                )
+                .expect("the park parks");
+            }
+            ah_local_db::SessionWaitStateStore::upsert_in_tx(
+                &mut tx,
+                &row.to_record().expect("record"),
+            )
+            .await
+            .expect("write the row");
+        }
+        tx.commit().await.expect("commit");
+        stop_background(aborts);
+    }
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    let started = std::time::Instant::now();
+    let inbox = inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("the inbox");
+    let first = started.elapsed();
+    let started = std::time::Instant::now();
+    let _ = inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("the inbox");
+    let second = started.elapsed();
+    assert!(
+        first < Duration::from_millis(100),
+        "first read after a drifting restart took {first:?} ({} items; the second took {second:?})",
+        inbox.items.len()
+    );
+    // The interrupted questions are still items; the completed sessions'
+    // ended turns are not, though their stored rows wait.
+    assert_eq!(
+        inbox.items.len(),
+        SESSIONS / EVERY_WAITING - SESSIONS / EVERY_COMPLETED
+    );
+    for item in &inbox.items {
+        assert_eq!(
+            item.session.status,
+            SessionStatus::Interrupted,
+            "{}",
+            item.session.id
+        );
+    }
+    // The idle drifted rows are caught up in the background.
+    let pool = state.db.pool();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let drift = ah_local_db::SessionWaitStateStore::status_drift(pool, None)
+            .await
+            .expect("the drift");
+        if drift.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} rows still drift after the background catch-up",
+            drift.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop_background(aborts);
+}
+
+/// M16, third review gap 1: a login-required wait recorded by the store.
+/// The list and the detail show the same `awaiting_input_source`, the
+/// login's request, though the row's `request_id` (what an answer resolves)
+/// stays empty.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_list_and_detail_agree_on_a_login_waits_source() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), true).await;
+    stop_background(aborts);
+    register_session(&state, "probe-login", SessionStatus::Running).await;
+    state
+        .session_store
+        .add_session_event(
+            "probe-login",
+            SessionEvent::login_required("login-req-1", "anthropic", "cli", at(1)),
+        )
+        .await
+        .expect("login");
+    crate::recording_summaries::catch_up(&state).await.expect("fold");
+    let tenant = ah_local_db::TenantContext::default();
+    let listed = crate::handlers::sessions::list_sessions(
+        axum::Extension(tenant.clone()),
+        axum::Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
+        axum::extract::State(state.clone()),
+        axum::extract::Query(FilterQuery::default()),
+        axum::http::Extensions::new(),
+    )
+    .await
+    .expect("the list")
+    .0;
+    let in_list = listed.items.iter().find(|s| s.id == "probe-login").expect("listed").clone();
+    let detail = crate::handlers::sessions::get_session(
+        axum::Extension(tenant.clone()),
+        axum::extract::State(state.clone()),
+        axum::extract::Path("probe-login".to_string()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("detail"))
+    .0
+    .session;
+    assert_eq!(
+        (
+            in_list.activity.awaiting_input,
+            in_list.activity.awaiting_input_source.clone()
+        ),
+        (
+            detail.activity.awaiting_input,
+            detail.activity.awaiting_input_source.clone()
+        ),
+        "list and detail agree on the wait and its source"
+    );
+    assert_eq!(
+        in_list.activity.awaiting_input_source.as_deref(),
+        Some("login-req-1")
+    );
 }

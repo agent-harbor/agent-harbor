@@ -8,7 +8,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
-import { ModelsDropdown } from './ModelsDropdown';
+import { ModelsDropdown } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
 import { mockAvailableModels } from '../../stories/fixtures/task-details';
 
 export default {
@@ -68,6 +68,12 @@ export const ArenaMode: Story = {
     availableModels: mockAvailableModels,
     selectedModels: [{ model: '⚔ Arena: Balanced', count: 2 }],
     onSelectionChange: models => console.log('Selection:', models),
+  },
+  // Open, so the arena entries of the list show (arena-leaderboard.md).
+  play: async ({ canvasElement }) => {
+    const toggle = await within(canvasElement).findByRole('button', { name: 'Open model list' });
+    await userEvent.click(toggle);
+    await expect(await within(canvasElement).findByRole('listbox')).toBeVisible();
   },
 };
 

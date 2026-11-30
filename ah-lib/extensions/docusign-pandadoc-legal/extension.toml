@@ -75,10 +75,10 @@ department = "legal"
 allowed_egress_hosts = ["api.pandadoc.com", "account.docusign.com"]
 shield_patterns = ["contract_signatory_pii", "crm_contact_pii"]
 read_only_tools = [
-  "pandadoc.documents.list",
-  "pandadoc.documents.details",
-  "docusign.envelopes.list",
-  "legal.clauses.diff",
+  { tool = "pandadoc.documents.list", capability = "contracts.read" },
+  { tool = "pandadoc.documents.details", capability = "contracts.read" },
+  { tool = "docusign.envelopes.list", capability = "contracts.read" },
+  { tool = "legal.clauses.diff", capability = "contracts.diff" },
 ]
 forbidden_tools = ["pandadoc.documents.delete", "docusign.envelopes.delete"]
 

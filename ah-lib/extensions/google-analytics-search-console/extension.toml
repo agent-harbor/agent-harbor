@@ -51,12 +51,12 @@ allowed_egress_hosts = [
 ]
 shield_patterns = ["crm_contact_pii"]
 read_only_tools = [
-  "ga4.reports.run",
-  "ga4.reports.landing_pages",
-  "gsc.sites.list",
-  "gsc.search_analytics.query",
-  "gsc.url_inspection.inspect",
-  "gsc.ctr_anomalies.detect",
+  { tool = "ga4.reports.run", capability = "analytics.read" },
+  { tool = "ga4.reports.landing_pages", capability = "analytics.read" },
+  { tool = "gsc.sites.list", capability = "analytics.read" },
+  { tool = "gsc.search_analytics.query", capability = "analytics.read" },
+  { tool = "gsc.url_inspection.inspect", capability = "analytics.read" },
+  { tool = "gsc.ctr_anomalies.detect", capability = "analytics.read" },
 ]
 forbidden_tools = ["*"]
 

@@ -10,8 +10,8 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { FileDiff } from './FileDiff';
-import type { ModifiedFile } from './file-types';
+import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
+import type { ModifiedFile } from '@agent-harbor/webui-shared/components/task-details/file-types';
 
 export default {
   title: 'Components/TaskDetails/FileDiff',

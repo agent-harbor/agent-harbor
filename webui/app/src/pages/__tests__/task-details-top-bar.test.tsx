@@ -21,6 +21,7 @@ import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { Suspense, createSignal } from 'solid-js';
 import type { SessionEvent } from '@agent-harbor/rest-client';
 import { modelDisplayName } from '@agent-harbor/webui-shared/lib/model-display-name';
+import { API_EQUIVALENT_TOOLTIP } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -28,7 +29,7 @@ import {
   createMockTaskDetailsServices,
   defaultTaskDetailsFixture,
   type TaskDetailsFixture,
-} from '../../stories/pages/task-details-mock-services';
+} from '../../stand-ins/task-details';
 import {
   createTaskDetailsPageVM,
   terminalTranscriptText,
@@ -36,7 +37,7 @@ import {
 } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsServices } from '../task-details/services';
-import { recordedTaskDetailsFixture } from '../../stories/pages/recorded-task-details';
+import { recordedTaskDetailsFixture } from '../../stand-ins/recorded-task-details';
 import { CODEX_ALL_EVENTS } from '../../stories/fixtures/recorded';
 
 beforeEach(() => {
@@ -123,10 +124,17 @@ describe('the task details top bar', () => {
 
     // The pie in front of the task name (no progress bar) opens the milestones and sessions.
     const progress = await within(header).findByTestId('breadcrumb-progress');
-    expect(progress.getAttribute('aria-label')).toMatch(/^2 of 5 milestones/);
+    // The ring counts deliverables (9 of 17 checked), its tooltip and name
+    // give both ratios (the operator, 2026-11-24; TOP-12).
+    expect(progress.getAttribute('aria-label')).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones. Open the milestones and sessions',
+    );
+    expect(progress.getAttribute('title')).toMatch(
+      /^9 of 17 deliverables · 2 of 5 milestones · now M2: Refresh tokens with rotation/,
+    );
     expect(
-      within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction'),
-    ).toBe('0.4');
+      Number(within(progress).getByTestId('breadcrumb-progress-dot').getAttribute('data-fraction')),
+    ).toBeCloseTo(9 / 17);
     expect(progress.textContent).not.toContain('2/5');
     const crumbName = within(header)
       .getByTestId('session-breadcrumbs')
@@ -198,6 +206,11 @@ describe('the task details top bar', () => {
       'feature/oauth2',
     );
     expect(viewer.textContent).not.toContain('Implement OAuth2');
+    // Its overall progress is the ring's, with both ratios.
+    expect(within(viewer).getByTestId('progress-percent').textContent).toBe('53%');
+    expect(within(viewer).getByTestId('progress-ratios').textContent).toBe(
+      '9 of 17 deliverables · 2 of 5 milestones',
+    );
     const copy = within(viewer).getByTestId('task-progress-branch-copy');
     fireEvent.click(copy);
     await waitFor(() => expect(copy.getAttribute('data-state')).toBe('copied'));
@@ -548,6 +561,22 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
       expect.stringContaining('Sonnet 5.5'),
     ]);
     for (const row of rows) expect(row.textContent).toMatch(/\$\d+\.\d{2}$/);
+    // The per-model dollars are API-rate equivalents, labelled so with the cost
+    // popup's wording and tooltip (WUI-AREQ1).
+    const heading = within(within(popup).getByTestId('spend-by-model')).getByRole('heading');
+    expect(heading.textContent).toBe('By model, with the sub-agents (API-equivalent)');
+    expect(heading.getAttribute('title')).toBe(API_EQUIVALENT_TOOLTIP);
+    // The session's cost above it: the subscription-equivalent figure first, the
+    // API-rate equivalent labelled under it, and the savings labelled as savings.
+    expect(within(popup).getByTestId('cost-popup-figure-real').textContent).toMatch(
+      /^Real cost~\$0\.41/,
+    );
+    expect(within(popup).getByTestId('cost-popup-figure-api-equivalent').textContent).toMatch(
+      /^API-equivalent cost\$/,
+    );
+    expect(within(popup).getByTestId('cost-popup-savings').textContent).toBe(
+      'Saved vs API rates~$0.20',
+    );
     // The summary does not split a model's cost between the main session and
     // the sub-agents, so no per-agent parts are made up.
     expect(popup.textContent).not.toContain('↳');
@@ -683,7 +712,7 @@ describe("the instructions card's bottom row (operator, 2026-11-19)", () => {
 });
 
 describe("the task page's feedback requests (operator, 2026-11-19)", () => {
-  it('lists the open requests as rows at the top of the centre; a click opens the form over the feed, an answer removes the row', async () => {
+  it('lists the open requests as rows at the top of the centre; a click grows the row into its form over the feed, an answer removes the row', async () => {
     renderPage();
     const rows = await screen.findByTestId('feedback-requests');
     const center = screen.getByTestId('task-details-activity-panel');
@@ -698,10 +727,16 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     fireEvent.click(question);
     expect(question.getAttribute('aria-expanded')).toBe('true');
     const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
-    // An overlay that drops down from the rows: the feed below does not move.
-    expect(form.className).toContain('absolute');
-    expect(form.className).toContain('top-full');
-    expect(rows.className).toContain('relative');
+    // The row grows in place (FB-26): one element, the row as the header and
+    // the form under it, not a separate panel.
+    const row = screen.getByTestId('feedback-request-row-fb-rotation-window');
+    expect(row.hasAttribute('data-open')).toBe(true);
+    expect(row.contains(question)).toBe(true);
+    expect(row.contains(form)).toBe(true);
+    expect(question.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // The strip grows over the feed: its slot in the column keeps the
+    // collapsed height, so the feed below does not move.
+    expect(screen.getByTestId('feedback-requests-slot').style.height).not.toBe('');
     fireEvent.input(within(form).getByTestId('feedback-response-textarea'), {
       target: { value: 'Ten seconds.' },
     });
@@ -712,7 +747,7 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     expect(screen.getByTestId('feedback-request-fb-token-store')).toBeTruthy();
   });
 
-  it('names each row "Question" ("Notice" for information), who asks and the title, as the opened form does', async () => {
+  it('names each row "Question" ("Notice" for information), who asks and the title; open, the row is the form\'s header', async () => {
     const base = defaultTaskDetailsFixture();
     const notice = {
       ...base.feedback![0]!,
@@ -736,18 +771,15 @@ describe("the task page's feedback requests (operator, 2026-11-19)", () => {
     expect(row.textContent!.indexOf(asker)).toBeLessThan(
       row.textContent!.indexOf('How long may a rotated refresh token'),
     );
+    const title = screen.getByTestId('feedback-request-question-fb-rotation-window');
+    expect(title.className).toContain('truncate');
     fireEvent.click(row);
-    const header = within(
-      screen.getByTestId('feedback-request-form-fb-rotation-window'),
-    ).getByTestId('feedback-response-kind');
-    expect(header.textContent).toBe(`Question · ${asker}`);
-    fireEvent.click(row);
-    fireEvent.click(screen.getByTestId('feedback-request-fb-notice'));
-    expect(
-      within(screen.getByTestId('feedback-request-form-fb-notice')).getByTestId(
-        'feedback-response-kind',
-      ).textContent,
-    ).toBe(`Notice · ${asker}`);
+    // Open, the row stays the header: the question wraps in full there, and
+    // the form under it repeats neither the kind nor the question.
+    expect(title.className).not.toContain('truncate');
+    const form = screen.getByTestId('feedback-request-form-fb-rotation-window');
+    expect(within(form).queryByTestId('feedback-response-kind')).toBeNull();
+    expect(form.textContent).not.toContain('How long may a rotated refresh token');
   });
 
   it('keeps the form open and says why when the answer is not recorded', async () => {

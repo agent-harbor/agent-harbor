@@ -153,9 +153,25 @@ pub fn recognize_safety_prompt_from_bytes(
 /// Choice lists become `single_choice` / `multi_choice` (per the recognized
 /// `multi_select` flag) with one [`SessionAgentQuestionOption`] per recognized
 /// label; free-form and confirmation carry no options.
+///
+/// A tool-approval dialog is a permission gate, and its options carry their
+/// ACP permission kinds as an ACP gate's do, so the inbox lists it as
+/// `permission_gate` and only `permissions` lets the Manager answer it
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+/// A gate the recognizer saw as a bare yes/no confirmation gets the two
+/// options it stands for, `Yes` (allow once) and `No` (reject once).
 pub fn recognized_to_contract(
     recognized: &RecognizedQuestion,
 ) -> (SessionAgentQuestionKind, Vec<SessionAgentQuestionOption>) {
+    let gate = recognized.gate;
+    let option = |label: &str, recommended: Option<bool>| SessionAgentQuestionOption {
+        id: None,
+        label: label.to_string(),
+        description: None,
+        preview: None,
+        recommended,
+        permission: gate.then(|| approval_option_kind(label)).flatten(),
+    };
     match &recognized.kind {
         RecognizedKind::Choice {
             options,
@@ -166,22 +182,52 @@ pub fn recognized_to_contract(
             } else {
                 SessionAgentQuestionKind::SingleChoice
             };
-            let opts = options
-                .iter()
-                .map(|o| SessionAgentQuestionOption {
-                    id: None,
-                    label: o.label.clone(),
-                    description: None,
-                    preview: None,
-                    recommended: Some(o.selected),
-                    permission: None,
-                })
-                .collect();
+            let opts = options.iter().map(|o| option(&o.label, Some(o.selected))).collect();
             (kind, opts)
         }
         RecognizedKind::FreeForm => (SessionAgentQuestionKind::FreeForm, Vec::new()),
+        RecognizedKind::Confirmation if gate => (
+            SessionAgentQuestionKind::Confirmation,
+            vec![option("Yes", None), option("No", None)],
+        ),
         RecognizedKind::Confirmation => (SessionAgentQuestionKind::Confirmation, Vec::new()),
     }
+}
+
+/// The ACP permission kind an approval dialog's option stands for, read from
+/// its label: `Reject` / `Skip` / `No` refuse, `Always` / `All` / "don't ask
+/// again" / an allowlist or auto-run grant allows from now on, and `Allow` /
+/// `Run` / `Yes` allows once. A refusal is read first, so "Reject with feedback" refuses, and
+/// `None` is an option the label does not say, which no answer maps onto as
+/// an approval.
+fn approval_option_kind(label: &str) -> Option<ah_rest_api_contract::PermissionOptionKind> {
+    use ah_rest_api_contract::PermissionOptionKind as Kind;
+    let label = label.to_lowercase();
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |word: &str| words.contains(&word);
+    let always = has("always") || has("all") || has("everything") || has("again");
+    if ["reject", "deny", "skip", "cancel", "no", "never"].iter().any(|word| has(word)) {
+        return Some(if always {
+            Kind::RejectAlways
+        } else {
+            Kind::RejectOnce
+        });
+    }
+    if always || has("allowlist") || has("auto-run") {
+        return Some(Kind::AllowAlways);
+    }
+    if [
+        "allow", "run", "yes", "approve", "accept", "proceed", "once",
+    ]
+    .iter()
+    .any(|word| has(word))
+    {
+        return Some(Kind::AllowOnce);
+    }
+    None
 }
 
 /// Shape a delivered answer into a [`QuestionSpec`] the M1
@@ -297,6 +343,138 @@ mod tests {
         cols: SCREEN_COLS,
         rows: SCREEN_ROWS,
     };
+
+    /// A recognized tool-approval dialog (`gate`) is a permission gate: its options
+    /// carry the permission kinds their labels stand for, and a bare yes/no
+    /// one gets `Yes` and `No` (`specs/Agent-Question-Automation.md`
+    /// § "Answering a permission gate"). A genuine question carries none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn approval_dialogs_are_marked_as_permission_gates() {
+        use ah_rest_api_contract::PermissionOptionKind as Kind;
+        use ah_scenario_format::agent_question::tui::RecognizedOption;
+        let choice = |agent, gate, labels: &[&str]| RecognizedQuestion {
+            agent,
+            gate,
+            review_step: false,
+            prompt: "Run this command?".into(),
+            kind: RecognizedKind::Choice {
+                options: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(row, label)| RecognizedOption {
+                        row,
+                        label: (*label).to_string(),
+                        focused: row == 0,
+                        selected: false,
+                    })
+                    .collect(),
+                multi_select: false,
+            },
+        };
+        let kinds = |recognized: &RecognizedQuestion| {
+            recognized_to_contract(recognized)
+                .1
+                .into_iter()
+                .map(|option| (option.label, option.permission))
+                .collect::<Vec<_>>()
+        };
+
+        let cursor = choice(
+            QuestionAgent::Cursor,
+            true,
+            &[
+                "Run (once) (y)",
+                "Add Shell(ls) to allowlist? (tab)",
+                "Auto-run everything (shift+tab)",
+                "Skip (esc or n)",
+            ],
+        );
+        assert_eq!(
+            kinds(&cursor),
+            [
+                ("Run (once) (y)".to_string(), Some(Kind::AllowOnce)),
+                (
+                    "Add Shell(ls) to allowlist? (tab)".to_string(),
+                    Some(Kind::AllowAlways)
+                ),
+                (
+                    "Auto-run everything (shift+tab)".to_string(),
+                    Some(Kind::AllowAlways)
+                ),
+                ("Skip (esc or n)".to_string(), Some(Kind::RejectOnce)),
+            ]
+        );
+        let amp = choice(
+            QuestionAgent::Amp,
+            true,
+            &[
+                "Allow Once",
+                "Reject with feedback",
+                "Allow All for this session",
+            ],
+        );
+        assert_eq!(
+            kinds(&amp),
+            [
+                ("Allow Once".to_string(), Some(Kind::AllowOnce)),
+                ("Reject with feedback".to_string(), Some(Kind::RejectOnce)),
+                (
+                    "Allow All for this session".to_string(),
+                    Some(Kind::AllowAlways)
+                ),
+            ]
+        );
+
+        let opencode = RecognizedQuestion {
+            agent: QuestionAgent::OpenCode,
+            gate: true,
+            review_step: false,
+            prompt: "Permission required".into(),
+            kind: RecognizedKind::Confirmation,
+        };
+        let (kind, options) = recognized_to_contract(&opencode);
+        assert_eq!(kind, SessionAgentQuestionKind::Confirmation);
+        assert!(SessionAgentQuestionOption::is_permission_gate(&options));
+        assert_eq!(
+            kinds(&opencode),
+            [
+                ("Yes".to_string(), Some(Kind::AllowOnce)),
+                ("No".to_string(), Some(Kind::RejectOnce)),
+            ]
+        );
+
+        // Claude Code's permission dialog is a gate; "don't ask again" grants
+        // from now on.
+        let claude_gate = choice(
+            QuestionAgent::Claude,
+            true,
+            &[
+                "Yes",
+                "Yes, and don't ask again for cat commands in this project",
+                "No, and tell Claude what to do differently (esc)",
+            ],
+        );
+        assert_eq!(
+            kinds(&claude_gate),
+            [
+                ("Yes".to_string(), Some(Kind::AllowOnce)),
+                (
+                    "Yes, and don't ask again for cat commands in this project".to_string(),
+                    Some(Kind::AllowAlways)
+                ),
+                (
+                    "No, and tell Claude what to do differently (esc)".to_string(),
+                    Some(Kind::RejectOnce)
+                ),
+            ]
+        );
+        // Its AskUserQuestion is a question, whatever its labels say.
+        let claude = choice(QuestionAgent::Claude, false, &["Allow", "Reject"]);
+        assert!(!SessionAgentQuestionOption::is_permission_gate(
+            &recognized_to_contract(&claude).1
+        ));
+    }
 
     #[test]
     #[serial_test::parallel(env)]

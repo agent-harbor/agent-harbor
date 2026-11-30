@@ -23,8 +23,10 @@ import { describe, expect, it } from 'vitest';
 
 import allowlist from './page-architecture-allowlist.json';
 import {
+  checkComponentStory,
   checkPageStory,
   checkRoute,
+  checkStoryLayout,
   checkView,
   checkViewModel,
   isPageStory,
@@ -124,6 +126,29 @@ describe('page architecture rules (fixtures)', () => {
     expect(checkPageStory(good)).toEqual([]);
   });
 
+  it('wta_areq6_story_layout_rule_fails_on_a_hand_built_frame_in_any_story', () => {
+    const bad = `
+      import { AppFrame } from '../components/layout/AppFrame';
+      import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+      function TaskPageBar() { return <header><PageTopBar /></header>; }
+      const SettingsLayout = (props: { children: any }) => <div>{props.children}</div>;
+      export default { title: 'Shell/Top bar', component: TaskPageBar, parameters: {} };
+      export const Bar = { render: () => <AppFrame><TaskPageBar /></AppFrame> };`;
+    const found = checkStoryLayout(bad).join('\n');
+    expect(found).toContain('declares layout components: SettingsLayout, TaskPageBar');
+    expect(found).toContain('assembles the app frame or bars itself: AppFrame, PageTopBar');
+  });
+
+  it('wta_areq6_story_layout_rule_passes_a_component_story_and_the_story_frame', () => {
+    const good = `
+      import { AppPageFrame } from '../app-page-frame';
+      import { ChangesSidebar } from './ChangesSidebar';
+      function Frame(props: { width: number; children: any }) { return <div style={{ width: props.width }}>{props.children}</div>; }
+      export default { title: 'Changes/Sidebar', component: ChangesSidebar, parameters: {} };
+      export const Narrow = { render: () => <AppPageFrame><Frame width={320}><ChangesSidebar /></Frame></AppPageFrame> };`;
+    expect(checkStoryLayout(good)).toEqual([]);
+  });
+
   it('wta_areq6_a_component_story_is_not_a_page_story', () => {
     expect(
       isPageStory(`const meta = { title: 'TaskDetails/HeroCard', component: X, parameters: {} };`),
@@ -140,9 +165,8 @@ describe('page architecture (repository scan)', () => {
     .filter(p => !SHELL_ROUTES.has(p));
   const views = files(join(SRC, 'pages'), p => p.endsWith('View.tsx')).map(rel);
   const viewModels = files(join(SRC, 'pages'), p => /-page-vm\.tsx?$/.test(p)).map(rel);
-  const stories = files(SRC, p => p.endsWith('.stories.tsx'))
-    .map(rel)
-    .filter(p => isPageStory(readFileSync(join(SRC, p), 'utf8')));
+  const allStories = files(SRC, p => p.endsWith('.stories.tsx')).map(rel);
+  const stories = allStories.filter(p => isPageStory(readFileSync(join(SRC, p), 'utf8')));
 
   const violators = {
     route: routes.filter(p => checkRoute(readFileSync(join(SRC, p), 'utf8')).length > 0).sort(),
@@ -153,6 +177,13 @@ describe('page architecture (repository scan)', () => {
     story: stories
       .filter(p => checkPageStory(readFileSync(join(SRC, p), 'utf8')).length > 0)
       .sort(),
+    storyLayout: allStories
+      .filter(p => checkStoryLayout(readFileSync(join(SRC, p), 'utf8')).length > 0)
+      .sort(),
+    componentStory: allStories
+      .filter(p => !stories.includes(p))
+      .filter(p => checkComponentStory(readFileSync(join(SRC, p), 'utf8')).length > 0)
+      .sort(),
   };
 
   it('wta_areq6_allowlist_only_shrinks', () => {
@@ -162,13 +193,58 @@ describe('page architecture (repository scan)', () => {
       view: [...allowlist.view].sort(),
       vm: [...allowlist.vm].sort(),
       story: [...allowlist.story].sort(),
+      storyLayout: [...allowlist.storyLayout].sort(),
+      componentStory: [...allowlist.componentStory].sort(),
     });
   });
 
   it('wta_areq6_the_scan_sees_the_pages_it_governs', () => {
     expect(routes).toContain('routes/(app)/tasks/[id].tsx');
-    expect(routes).toContain('routes/(app)/index.tsx');
-    expect(stories).toContain('stories/Pages.stories.tsx');
+    expect(routes).toContain('routes/(app)/dashboard.tsx');
+    expect(stories).toContain('stories/pages/Portal.stories.tsx');
+  });
+});
+
+describe('component story rule (fixtures)', () => {
+  it('wta_areq10_component_story_rule_fails_on_a_view_model_literal', () => {
+    const bad = `
+      import type { FleetPulseVM } from './fleet-pulse-vm';
+      import { stub } from '../../stand-ins/fleet-pulse';
+      import { FleetPulseStrip } from './FleetPulseStrip';
+      const vm: FleetPulseVM = { tiles: () => [] };
+      export default { title: 'Components/FleetPulse', component: FleetPulseStrip };
+      export const A = { args: { vm: { tiles: () => [] } } };
+      export const B = { render: () => <FleetPulseStrip vm={{ tiles: () => [] } as FleetPulseVM} /> };`;
+    expect(checkComponentStory(bad)).toEqual(['hand-writes a ViewModel: FleetPulseVM, vm']);
+  });
+
+  it('wta_areq10_component_story_rule_fails_on_hand_written_props', () => {
+    const bad = `
+      import { SessionCard } from './SessionCard';
+      import { sessions } from '../../stories/fixtures/sessions';
+      export default { title: 'Components/SessionCard', component: SessionCard };
+      export const Running = { args: { session: sessions[0] } };`;
+    expect(checkComponentStory(bad)).toEqual([
+      'renders hand-written props: no stand-in services and no production ViewModel',
+    ]);
+  });
+
+  it('wta_areq10_component_story_rule_passes_a_story_over_stand_ins_and_the_production_view_model', () => {
+    const good = `
+      import { createFleetPulseVM } from './fleet-pulse-vm';
+      import { createStandInFleetPulseServices } from '../../stand-ins/fleet-pulse';
+      import { FleetPulseStrip } from './FleetPulseStrip';
+      export default { title: 'Components/FleetPulse', component: FleetPulseStrip };
+      export const A = { render: () => { const vm = createFleetPulseVM(createStandInFleetPulseServices()); return <FleetPulseStrip vm={vm} />; } };`;
+    expect(checkComponentStory(good)).toEqual([]);
+  });
+
+  it('wta_areq10_a_presentational_component_takes_its_props', () => {
+    const good = `
+      import { Icon } from './Icon';
+      export default { title: 'Components/Icon', component: Icon };
+      export const Small = { args: { name: 'check', size: 12 } };`;
+    expect(checkComponentStory(good)).toEqual([]);
   });
 });
 

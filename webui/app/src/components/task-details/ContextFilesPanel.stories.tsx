@@ -10,8 +10,11 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
-import { ContextFilesPanel } from './ContextFilesPanel';
-import type { ContextFilesGrouped, ContextFileInfo } from '~/viewmodel/context-files-vm';
+import { ContextFilesPanel } from '@agent-harbor/webui-shared/components/task-details/ContextFilesPanel';
+import type {
+  ContextFilesGrouped,
+  ContextFileInfo,
+} from '@agent-harbor/webui-shared/viewmodel/context-files-vm';
 
 function makeFile(path: string, reason: ContextFileInfo['reason']): ContextFileInfo {
   return { path, contentHash: `hash-${path}`, reason };

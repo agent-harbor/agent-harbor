@@ -370,6 +370,7 @@ pub async fn launch(
             gate.admit(ah_local_db::OperationClass::NewWork),
             ah_local_db::AdmissionDecision::Shed
         ) {
+            crate::perf::count_admission_shed("new_work");
             return err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "admission_shed",
@@ -1815,12 +1816,14 @@ async fn record_vm_session_state(
                     description: None,
                     handle: None,
                     withheld: Vec::new(),
+                    manager: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
                         events: format!("/api/v1/sessions/{session_id}/events"),
                         logs: format!("/api/v1/sessions/{session_id}/logs"),
                     },
                     priority: Default::default(),
+                    origin_front_end: Default::default(),
                     allowed_tools: None,
                 },
                 logs: Vec::new(),

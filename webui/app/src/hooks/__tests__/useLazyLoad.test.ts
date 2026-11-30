@@ -18,7 +18,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRoot, createSignal } from 'solid-js';
 
-import { useLazyLoad, useLazyLoadBatch } from '../useLazyLoad';
+import { useLazyLoad, useLazyLoadBatch } from '@agent-harbor/webui-shared/hooks/useLazyLoad';
 
 // =============================================================================
 // Mock Setup

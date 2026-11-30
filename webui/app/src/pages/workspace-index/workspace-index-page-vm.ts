@@ -13,6 +13,11 @@
  */
 
 import { createMemo, createResource, createSignal, type Accessor } from 'solid-js';
+import {
+  createShownSidebars,
+  createSidebarPreference,
+} from '@agent-harbor/webui-shared/lib/sidebar-preference';
+import { sidebarsStartHidden } from '@agent-harbor/webui-shared/lib/shell-layout';
 import type {
   WorkspaceAreq,
   WorkspaceAreqDetail,
@@ -26,7 +31,7 @@ import type { FilterCompletionLanguage } from '@agent-harbor/webui-shared/lib/hi
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
 import { treeSearchCompletions } from '../../components/sidebar/tree-search';
-import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
+import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import {
   DEFAULT_AREQ_FILTER,
   DEFAULT_ISSUE_FILTER,
@@ -84,11 +89,19 @@ export function createWorkspaceIndexPageVM(
 
   // The task page's layout: the left sidebar is its task list, the right one
   // its files column, here the selected item's contents.
-  // A phone starts with both hidden: the cards alone; opening one shows the sidebar.
-  const narrow =
-    typeof window !== 'undefined' && !!window.matchMedia?.('(max-width: 767px)').matches;
-  const [treeVisible, setTreeVisible] = createSignal(opts.sidebars?.left ?? !narrow);
-  const [detailVisible, setDetailVisible] = createSignal(opts.sidebars?.right ?? !narrow);
+  // As the user keeps them on every page (TOP-66, `ui.sidebar.*`). A window
+  // too narrow for both sidebars beside the centre starts with both hidden
+  // (the cards alone), and the width hides them without changing the choice;
+  // widening shows them again (shell-layout.ts, WUI-SH-12).
+  const sidebars = createShownSidebars(
+    createSidebarPreference('left', opts.sidebars?.left),
+    createSidebarPreference('right', opts.sidebars?.right),
+    !opts.sidebars && sidebarsStartHidden(),
+  );
+  const treeVisible = sidebars.left.shown;
+  const setTreeVisible = sidebars.left.set;
+  const detailVisible = sidebars.right.shown;
+  const setDetailVisible = sidebars.right.set;
   const [fullWidth, setFullWidth] = createSignal<'left' | 'right' | null>(null);
   const layout = () =>
     new TaskDetailsLayoutVM({
@@ -252,6 +265,10 @@ export function createWorkspaceIndexPageVM(
     sidebar,
     toggleTree: () => setTreeVisible(v => !v),
     toggleDetail: () => setDetailVisible(v => !v),
+    /** The shell hid a sidebar for the width; the user's choice stays. */
+    hideSidebar: sidebars.onSidebarHide,
+    /** The window is wide enough again: what the width hid shows again. */
+    sidebarsFit: sidebars.onSidebarsFit,
     fullWidth,
     setFullWidth,
 

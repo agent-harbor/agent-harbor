@@ -1,0 +1,56 @@
+#+TITLE: The C9 cascade pre-registration pins the whole call_mode.py, so every call-demo change fails its check
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor =agents= (and =call-demo=), =PoC/voice-mode/brief/tests/test_c9_cascade.py=
+  :area: PoC/voice-mode/brief/preregistration/c9_cascade.json; PoC/voice-mode/brief/check_c9_cascade.py; PoC/voice-mode/conductor/call_mode.py
+  :END:
+
+* Observed
+
+  VUC-C9's cell QC (the cascade talker) pre-registers its bound files by sha256, in
+  =brief/preregistration/c9_cascade.json= (=edbd8c6296=, 2026-11-26). One of them is
+  =conductor/call_mode.py=, as a whole file. It also pins
+  =call_mode.call_talker_instructions('Harbor')= and the note template, by the sha256 of
+  their text.
+
+  =call_mode.py= is the live call demo's module, and it changed after that commit:
+
+  - 2cf93c5cb7 (one voice), 594f839a1b (the opening), a0b827d43d (the inbox call);
+  - 0c8ec5364c (the Bulgarian cascades);
+  - call-demo's later commits.
+
+  On =agents= at c630817662, five tests of =test_c9_cascade.py= fail:
+
+  - =test_the_committed_preregistration_matches_its_files=;
+  - =test_an_honest_export_is_valid_and_passes=;
+  - =test_an_unbacked_fact_is_a_valid_fail=;
+  - =test_an_edited_summary_or_table_is_invalid=;
+  - =test_the_compact_export_is_checked_and_an_unrun_cell_does_not_pass=.
+
+  Each fails with "call_mode: sha256 … is not the pre-registered 2de4c672…". Any change
+  to the call demo, even one far from the talker prompt (a move-on phrase, an item's
+  context), breaks the study's check.
+
+* Expected
+
+  The pre-registration binds what the cell measured, not the live module around it. The
+  C9 nudging study already does this for =talker_prompts.py=: Part B checks against
+  run 3's own commit, through a frozen copy (=test_check_c9_results.py=,
+  =test_cli_exit_codes=). The cell QC should do the same, either way:
+
+  - check =call_mode.py= against the pre-registration's commit, not the working tree;
+  - or bind only the prompt texts it pins (=call_talker_instructions('Harbor')=, the
+    note template), which it already hashes separately.
+
+  The call demo can then change without invalidating the cell.
+
+* Notes
+
+  - **The owner:** the C9 cell QC is the VUC campaign driver's (VUC-C9). call-demo
+    didn't edit the pre-registration: rewriting a pre-registration's hashes would hide
+    the change it exists to catch.
+  - **Found by** call-demo@voice-mgr while running the brief suite for window 4b's
+    fixes, 2026-11-28.

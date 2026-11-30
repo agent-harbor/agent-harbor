@@ -273,6 +273,104 @@ fn ah_managed_state_root_treats_empty_ah_home_as_unset() {
     );
 }
 
+/// The `[telemetry.otel]` table a launcher hands on, as `AH_TELEMETRY_OTEL`,
+/// naming credential variables of its own beside the presets' defaults.
+fn telemetry_table_naming_its_own_credentials() -> String {
+    let table: ah_config_types::telemetry::OtelConfig = serde_json::from_value(serde_json::json!({
+        "enabled": false,
+        "preset": "custom",
+        "endpoint": "http://127.0.0.1:9",
+        "api_key_env": "OUR_TABLE_API_KEY",
+        "headers_env": { "x-our-team": "OUR_TABLE_HEADER" },
+    }))
+    .expect("a [telemetry.otel] table");
+    serde_json::to_string(&table).expect("serialize the table")
+}
+
+/// The telemetry vendors' credentials stop at the processes that export
+/// (OpenTelemetry export M8, specs/OpenTelemetry-Observability-Export.md
+/// § "Exporter Lifecycle"). Two of `ah agent start`'s launch paths, each read
+/// from what the agent really gets:
+///
+/// - every arm but the Linux sandbox's starts the agent with this process's
+///   environment: after the launch's scrub (`scrub_internal_env_vars`) a real
+///   child's `/proc/self/environ` holds none of them, and the exporting
+///   wrapper still gets them (`withheld_vendor_credentials`);
+/// - the Linux sandbox arm builds the agent's environment
+///   (`build_sandbox_process_environment`): none gets in, from the parent or
+///   from a command entry.
+///
+/// The `raw-tls-mitm-launch` child and the recorder's child have their own
+/// tests (`llm-api-proxy`'s `telemetry_credentials_stop_at_the_wrapper`,
+/// `ah-recorder`'s `a_recorded_agent_inherits_no_telemetry_vendor_credential`).
+#[test]
+#[serial_test::serial(env)]
+fn test_an_agent_inherits_no_telemetry_vendor_credential() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let table = telemetry_table_naming_its_own_credentials();
+    let credentials = [
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "DD_API_KEY",
+        "HONEYCOMB_API_KEY",
+        "OUR_TABLE_API_KEY",
+        "OUR_TABLE_HEADER",
+    ];
+    const VALUE: &str = "telemetry-vendor-credential-value";
+
+    // The arms that start the agent with this process's environment.
+    std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, &table);
+    for name in credentials {
+        std::env::set_var(name, VALUE);
+    }
+    std::env::set_var("AH_M8_KEPT_MARKER", "kept-marker");
+    scrub_internal_env_vars();
+    let child = std::process::Command::new("cat")
+        .arg("/proc/self/environ")
+        .reliable_output()
+        .expect("run a child");
+    let seen = String::from_utf8_lossy(&child.stdout).replace('\0', "\n");
+    assert!(
+        seen.contains("AH_M8_KEPT_MARKER=kept-marker"),
+        "vacuity guard: {seen}"
+    );
+    assert!(
+        !seen.contains(VALUE),
+        "the agent inherits a vendor credential:\n{seen}"
+    );
+    let withheld = crate::telemetry::withheld_vendor_credentials();
+    for name in credentials {
+        assert!(
+            withheld.iter().any(|(held, value)| held == name && value == VALUE),
+            "the exporting wrapper would not get {name}: {withheld:?}"
+        );
+    }
+
+    // The Linux sandbox arm.
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            (ah_otel::TELEMETRY_OTEL_ENV.to_string(), table.clone()),
+        ];
+        parent.extend(credentials.iter().map(|name| (name.to_string(), VALUE.to_string())));
+        let command: Vec<(String, Option<String>)> = credentials
+            .iter()
+            .map(|name| (name.to_string(), Some(VALUE.to_string())))
+            .collect();
+        let environment = build_sandbox_process_environment(parent, command);
+        assert!(
+            environment.iter().any(|(key, value)| key == "PATH" && value == "/usr/bin:/bin"),
+            "vacuity guard: {environment:?}"
+        );
+        let leaked: Vec<_> = environment.iter().filter(|(_, value)| value == VALUE).collect();
+        assert!(
+            leaked.is_empty(),
+            "the sandboxed agent would get {leaked:?}"
+        );
+    }
+}
+
 // ==================================================================
 // EG3 — the base egress allowlist always includes the agent's LLM
 // endpoint so a sandboxed agent can reach its model.
@@ -309,6 +407,10 @@ fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
     assert_eq!(
         egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/agy acp --flag")),
         AgentSoftware::AntiGravity
+    );
+    assert_eq!(
+        egress_agent_software(AgentSoftware::Acp, Some("/nix/store/x/bin/mcode acp")),
+        AgentSoftware::MinimaxCode
     );
     // A native launch and an unknown adapter are unchanged.
     assert_eq!(
@@ -1897,6 +1999,16 @@ fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
     assert!(direct_acp_structured_prompt_enabled(false, false));
 }
 
+/// Whether `config`'s system prompt carries the sub-session reporting
+/// fragment. Every launch has a system prompt now (the base prompt,
+/// ANC-AREQ4), so "not a sub-session" is the fragment's absence.
+fn carries_reporting_fragment(config: &AgentLaunchConfig) -> bool {
+    config
+        .system_prompt
+        .as_ref()
+        .is_some_and(|system| system.text.contains("Your final report is your deliverable"))
+}
+
 /// An empty start's role prompt is resolved for its **first follow-up**,
 /// and is stated on that turn only.
 ///
@@ -1949,11 +2061,20 @@ fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
     args.prompt = Some("work".to_string());
     assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
 
-    // And no `--role` resolves to nothing, which keeps every existing
-    // launch unchanged.
+    // And no `--role` resolves to the base prompt alone (ANC-AREQ4), on the
+    // same route.
     args.prompt = None;
     args.role = None;
-    assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+    let base = args
+        .role_preamble_for_first_follow_up()
+        .expect("resolves")
+        .expect("a launch without --role is delivered the base prompt");
+    assert!(
+        base.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && !base.contains("Adversarial Code Reviewer"),
+        "the base prompt and no role prompt: {}",
+        &base[..base.len().min(120)]
+    );
 
     // Once, not on every turn.
     let mut pending = Some("ROLE PROMPT".to_string());
@@ -2836,9 +2957,21 @@ async fn direct_grok_launcher_prepares_no_memory_headless_command() {
     let args: Vec<String> =
         cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
 
+    // Grok has no system-prompt channel Agent Harbor delivers on, so the
+    // base prompt every launch receives (ANC-AREQ4) rides in front of the
+    // task in the headless prompt.
+    let prompt = args
+        .windows(2)
+        .find(|pair| pair[0] == "-p")
+        .map(|pair| pair[1].as_str())
+        .unwrap_or_else(|| {
+            panic!("direct Grok launcher must pass the prompt in headless mode: {args:?}")
+        });
     assert!(
-        args.windows(2).any(|pair| pair == ["-p", "hello"]),
-        "direct Grok launcher must pass the prompt in headless mode: {args:?}"
+        prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+            && prompt.ends_with("\n\nhello"),
+        "direct Grok launcher must pass the base prompt, then the task, in headless mode: \
+         {args:?}"
     );
     assert!(
         args.iter().any(|arg| arg == "--no-memory"),
@@ -2906,7 +3039,24 @@ async fn sub_session_reporting_launch_contract() {
             system.text.matches("Your final report is your deliverable").count(),
             1
         );
-        assert_eq!(config.prompt.as_deref(), Some("do the task"));
+        // Claude Code carries the system text on its own channel; Codex has
+        // none Agent Harbor delivers on, so the base prompt every launch
+        // receives (ANC-AREQ4) rides in front of the task.
+        let prompt = config.prompt.as_deref().expect("the task");
+        match software {
+            AgentSoftware::Claude => assert_eq!(prompt, "do the task"),
+            _ => {
+                assert!(
+                    prompt.starts_with("# Agent Harbor Environment System Instructions (Lite)")
+                        && prompt.ends_with("\n\ndo the task"),
+                    "{software:?}: the base prompt, then the task: {prompt}"
+                );
+                assert_eq!(
+                    prompt.matches("Your final report is your deliverable").count(),
+                    0
+                );
+            }
+        }
         let env: BTreeMap<_, _> = config.env_vars.iter().cloned().collect();
         let artifacts = PathBuf::from(&env["AH_SESSION_ARTIFACTS_DIR"]);
         let report = PathBuf::from(&env["AH_SESSION_REPORT_FILE"]);
@@ -2980,7 +3130,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            fork.system_prompt.is_none(),
+            !carries_reporting_fragment(&fork),
             "fork must inherit its prompt unchanged"
         );
         assert!(crate::sub_session_reporting::artifacts_dir(&fork).is_none());
@@ -3081,7 +3231,7 @@ async fn sub_session_reporting_launch_contract() {
         )
         .await
         .unwrap();
-    assert!(config.system_prompt.is_none());
+    assert!(!carries_reporting_fragment(&config));
     assert!(crate::sub_session_reporting::artifacts_dir(&config).is_none());
     {
         let _context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -3144,7 +3294,7 @@ async fn sub_session_reporting_launch_contract() {
             .await
             .unwrap();
         assert!(
-            config.system_prompt.is_none(),
+            !carries_reporting_fragment(&config),
             "recording a top-level launch cannot make it its own child"
         );
     }
@@ -7494,6 +7644,43 @@ fn preserve_native_session_files_env_suppresses_cleanup_targeting() {
     );
 }
 
+/// MiniMax Code campaign M5: a supervised run's session histories go
+/// together with the SQLite index that lists them; the login, the config
+/// (custom providers) and the MCP list stay.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prunes_minimax_code_sessions_with_their_index_without_removing_auth() {
+    let _log = create_test_log("minimax-code-session-artifact-prune");
+    let home = tempfile::TempDir::new().expect("temp agent home should be created");
+    let kept = [
+        home.path().join(".minimax/auth/prod/global/client/auth.json"),
+        home.path().join(".minimax/config.yaml"),
+        home.path().join(".minimax/mcp.json"),
+    ];
+    let pruned = [
+        home.path()
+            .join(".minimax/v2/sessions/2026/11/24/05-53-53-951-session_bXZz/messages.jsonl"),
+        home.path().join(".minimax/v2/sqlite/session-index.sqlite"),
+    ];
+    for path in kept.iter().chain(&pruned) {
+        tokio::fs::create_dir_all(path.parent().unwrap()).await.expect("parent");
+        tokio::fs::write(path, "{}").await.expect("fixture file");
+    }
+
+    let report =
+        AgentStartArgs::prune_agent_home_session_artifacts(AgentSoftware::MinimaxCode, home.path())
+            .await;
+
+    assert_eq!(report.failed_paths, 0);
+    assert_eq!(report.removed_paths, 2, "v2/sessions/ and v2/sqlite/");
+    for path in &kept {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in &pruned {
+        assert!(!path.exists(), "{} should be pruned", path.display());
+    }
+}
+
 /// Muse campaign M5: a supervised Muse run's session logs go together with
 /// the index that lists them; the credential, settings and installed
 /// plugins stay.
@@ -8060,6 +8247,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
         "AH_CMDTRACE_CONNECT_REDIRECTS",
         "93.184.216.34:443=127.0.0.1:5555",
     );
+    let _hosts = EnvVarGuard::set(
+        "AH_CMDTRACE_CONNECT_REDIRECT_HOSTS",
+        "example.com:443=127.0.0.1:5555",
+    );
     let _skip_count = EnvVarGuard::set(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, "1");
     let _shim = EnvVarGuard::set_path(RAW_CONNECT_REDIRECT_SHIM_ENV, &shim);
     let _preload = EnvVarGuard::remove(native_preload_var());
@@ -8071,6 +8262,10 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
     assert_eq!(
         env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
         Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
+    );
+    assert_eq!(
+        env_map.get("AH_CMDTRACE_CONNECT_REDIRECT_HOSTS"),
+        Some(&"example.com:443=127.0.0.1:5555".to_string())
     );
     // Propagation is never scoped to the immediate child, on any platform:
     // the propagation hooks protect the images that cannot take the shim
@@ -8132,6 +8327,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -8141,6 +8337,7 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8176,6 +8373,8 @@ async fn test_mcp_config_tilde_expansion() {
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8185,6 +8384,7 @@ async fn test_mcp_config_tilde_expansion() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -8208,6 +8408,7 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8285,6 +8486,7 @@ async fn test_mcp_config_absolute_path() {
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -8294,6 +8496,7 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8329,6 +8532,8 @@ async fn test_mcp_config_absolute_path() {
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -8338,6 +8543,7 @@ async fn test_mcp_config_absolute_path() {
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_guest_os: "auto".to_string(),
@@ -8361,6 +8567,7 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -8949,12 +9156,12 @@ async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_i
     );
 }
 
-/// The command supervisor's pid a launch is named on macOS
-/// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`) is read when the launch
-/// installs its stop-signal handling and scrubbed before the agent starts: an
-/// agent, its tools, or an `ah` launch the agent makes that inherited it would
-/// read every `kill(2)` from that pid as a tree-wide stop and swallow it.
-/// Through the production scrub, with the value the supervisor exports.
+/// The record of the command supervisor's tree-wide stops a launch is named
+/// on macOS (`ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV`) is read
+/// when the launch installs its stop-signal handling and scrubbed before the
+/// agent starts: a stop recorded for the launch is not the agent's, and the
+/// agent's own launches run under no such supervisor. Through the production
+/// scrub, with a value the supervisor exports.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -8962,46 +9169,49 @@ async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_i
 #[cfg(unix)]
 #[test]
 #[serial_test::serial(env)]
-fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
+fn test_the_tree_stop_record_is_scrubbed_before_the_agent_starts() {
+    const RECORD: &str = "/tmp/ah-tree-stops-test/stops";
     let _env = crate::test_env::EnvSnapshot::take();
-    let _sender = EnvVarGuard::set(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV, "4242");
+    let _record = EnvVarGuard::set(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, RECORD);
     assert_eq!(
-        ah_proc_contain::walk::tree_signal_sender(),
-        Some(4242),
-        "vacuity: the launch reads the supervisor it runs under"
+        ah_proc_contain::tree_stops::tree_stop_record().as_deref(),
+        Some(std::path::Path::new(RECORD)),
+        "vacuity: the launch reads the record of the supervisor it runs under"
     );
     scrub_internal_env_vars();
     assert_eq!(
-        std::env::var_os(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+        std::env::var_os(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV),
         None,
-        "the supervisor's pid does not reach the agent"
+        "the record's name does not reach the agent"
     );
     assert_eq!(
-        launch_tree_signal_sender(),
-        Some(4242),
+        launch_tree_stop_record(),
+        Some(std::path::Path::new(RECORD)),
         "the launch still knows it after the scrub: its stand-in and its wait read it then"
     );
 }
 
-/// The supervisor a launch runs under is named to the request-capture
-/// wrapper it starts, which forwards stops to the agent and must tell the
-/// supervisor's tree-wide stop apart too; never to the agent itself, whose
-/// own launches run under no such supervisor; and to nothing when the launch
-/// runs under none.
+/// The record of the supervisor a launch runs under is named to the
+/// request-capture wrapper it starts, which forwards stops to the agent and
+/// must tell the supervisor's tree-wide stop apart too; never to the agent
+/// itself, whose own launches run under no such supervisor; and to nothing
+/// when the launch runs under none.
 ///
 /// @tag unit
 /// @spec specs/LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs
 #[cfg(unix)]
 #[test]
-fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
+fn test_the_tree_stop_record_is_named_to_the_capture_wrapper_only() {
+    const RECORD: &str = "/tmp/ah-tree-stops-test/stops";
     let named = |command: &std::process::Command| {
         command
             .get_envs()
             .find(|(key, _)| {
-                *key == std::ffi::OsStr::new(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV)
+                *key == std::ffi::OsStr::new(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV)
             })
             .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
     };
+    let record = Some(std::path::Path::new(RECORD));
     let mut wrapper = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
     wrapper.args([
         "raw-tls-mitm-launch",
@@ -9009,21 +9219,21 @@ fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
         "--",
         "claude",
     ]);
-    name_tree_signal_sender_to_capture_wrapper(&mut wrapper, Some(4242));
+    name_tree_stop_record_to_capture_wrapper(&mut wrapper, record);
     assert_eq!(
         named(&wrapper).as_deref(),
-        Some("4242"),
+        Some(RECORD),
         "the wrapper is named it"
     );
 
     let mut agent = std::process::Command::new("claude");
     agent.args(["--print", "hi"]);
-    name_tree_signal_sender_to_capture_wrapper(&mut agent, Some(4242));
+    name_tree_stop_record_to_capture_wrapper(&mut agent, record);
     assert_eq!(named(&agent), None, "the agent is not");
 
     let mut unsupervised = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
     unsupervised.args(["raw-tls-mitm-launch", "--", "claude"]);
-    name_tree_signal_sender_to_capture_wrapper(&mut unsupervised, None);
+    name_tree_stop_record_to_capture_wrapper(&mut unsupervised, None);
     assert_eq!(
         named(&unsupervised),
         None,
@@ -9290,7 +9500,11 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
             adds_route,
             pid_file.clone(),
             control_sock.clone(),
-            known_socket.then(|| daemon_socket.clone()),
+            &DaemonTaskManagerSockets {
+                candidates: vec![daemon_socket.clone()],
+                own_socket: known_socket.then(|| daemon_socket.clone()),
+                observed: true,
+            },
         )
     };
     let mut lines = Vec::new();
@@ -9322,7 +9536,8 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         assert_eq!(
             route(false, true, known_socket),
             RecordedAcpEventRoute::DirectToDaemon {
-                daemon_pid_file: pid_file.clone()
+                daemon_pid_file: pid_file.clone(),
+                daemon_observed: true,
             },
             "log: {}",
             log.display()
@@ -9333,6 +9548,7 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         RecordedAcpEventRoute::DirectToDaemonSocket {
             daemon_pid_file: pid_file.clone(),
             daemon_socket: daemon_socket.clone(),
+            daemon_observed: true,
         },
         "a recorder socket that is not the daemon's is replaced by the daemon's own; log: {}",
         log.display()
@@ -9347,6 +9563,412 @@ fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
         },
         "with no daemon socket known, the daemon-client route names this launch's daemon; \
          log: {}",
+        log.display()
+    );
+}
+
+/// A recorded ACP launch whose recorder's socket is not the daemon's is
+/// handed the direct route to the daemon's own socket only while a daemon is
+/// running or being started at the launch's PID file; with none — no lock
+/// file beside the PID file, or a stale one — nothing will bind that socket,
+/// and the daemon-client route to the launch's daemon serves it instead. A
+/// recorder handed the cold-start socket keeps the direct route to it
+/// whatever the daemon's state (its own daemon start binds it), naming
+/// whether the launch could see that daemon.
+///
+/// Before this the cold-start socket was offered as the daemon's own whenever
+/// no daemon had published one, so a launch whose recorder reports to no
+/// daemon (`remote_agent_matrix`'s real-agent cells) had its wrapper wait for
+/// a socket nothing binds until the ACP client's watchdog
+/// (the resolved issue `2026-11-24-a-recorded-real-acp-cells-agent-start-waits-on-a-daemon-socket-nothing-serves`);
+/// the first assertion failed on that code.
+///
+/// @tag acp
+/// @tag recorder
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[test]
+#[serial_test::parallel(env)]
+fn recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves_it() {
+    use ah_server::client::DaemonStartState::{Absent, Running, Starting, Unobservable};
+    let log = create_test_log("recorded-acp-daemon-own-socket");
+    let pid_file = PathBuf::from("/run/ah/server.pid");
+    let control_sock = PathBuf::from("/run/ah/control.sock");
+    let cold_start = PathBuf::from("/run/ah/task-manager.sock");
+    let custom = PathBuf::from("/run/ah/custom-daemon.sock");
+    let recorder_own = PathBuf::from("/tmp/ah-m12-tm-qwen-4242.sock");
+    let published = |served: Option<&PathBuf>| {
+        Some(Box::new(ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: control_sock.clone(),
+            task_manager_sock: served.cloned(),
+            ..Default::default()
+        }))
+    };
+    let mut lines = Vec::new();
+    let mut route = |state: ah_server::client::DaemonStartState, recorder_socket: &Path| {
+        let sockets = daemon_task_manager_sockets(&state, vec![cold_start.clone()]);
+        let route = recorded_acp_event_route(
+            false,
+            recorded_acp_requests_direct_route(
+                AgentSoftware::Acp,
+                true,
+                Some(recorder_socket),
+                &sockets.candidates,
+            ),
+            pid_file.clone(),
+            control_sock.clone(),
+            &sockets,
+        );
+        lines.push(format!(
+            "{state:?} recorder={} -> {sockets:?} -> {route:?}",
+            recorder_socket.display()
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        route
+    };
+    let daemon_client = RecordedAcpEventRoute::DaemonClient {
+        daemon: ah_core::task_manager_wire::AcpClientDaemon {
+            pid_file: pid_file.clone(),
+            control_sock: control_sock.clone(),
+        },
+    };
+    let own = |socket: &PathBuf| RecordedAcpEventRoute::DirectToDaemonSocket {
+        daemon_pid_file: pid_file.clone(),
+        daemon_socket: socket.clone(),
+        daemon_observed: true,
+    };
+
+    // No daemon running or being started: no lock file at all (nobody ever
+    // started one there), or lock files nobody holds (a stale PID file).
+    for state in [Unobservable, Absent] {
+        assert_eq!(
+            route(state.clone(), &recorder_own),
+            daemon_client,
+            "{state:?}: nothing will bind the daemon's socket, so the wrapper is not sent to \
+             wait for it; log: {}",
+            log.display()
+        );
+    }
+
+    // A daemon running or being started serves the launch over its own
+    // socket (the regression guard for the route's purpose).
+    for state in [Starting, Running { published: None }] {
+        assert_eq!(
+            route(state.clone(), &recorder_own),
+            own(&cold_start),
+            "{state:?}: the daemon being started binds the cold-start socket; log: {}",
+            log.display()
+        );
+    }
+    assert_eq!(
+        route(
+            Running {
+                published: published(Some(&custom))
+            },
+            &recorder_own
+        ),
+        own(&custom),
+        "a running daemon's published socket; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        route(
+            Running {
+                published: published(None)
+            },
+            &recorder_own
+        ),
+        daemon_client,
+        "a running daemon that serves no task-manager socket; log: {}",
+        log.display()
+    );
+
+    // A recorder handed the daemon's cold-start socket reports over it and
+    // keeps the direct route to it, as on a cold start.
+    for (state, observed) in [(Unobservable, false), (Absent, true), (Starting, true)] {
+        assert_eq!(
+            route(state.clone(), &cold_start),
+            RecordedAcpEventRoute::DirectToDaemon {
+                daemon_pid_file: pid_file.clone(),
+                daemon_observed: observed,
+            },
+            "{state:?}; log: {}",
+            log.display()
+        );
+    }
+}
+
+/// The Linux sandbox carries the directory of the task-manager socket the
+/// agent is handed, not only the recorder's. On the direct route to the
+/// daemon's own socket the Harbor ACP wrapper's `--task-manager-socket` is the
+/// daemon's (in dev mode `<runtime>/ah-dev/<checkout>/task-manager.sock`)
+/// while the recorder's is a local `ah task create`'s, in another directory;
+/// carrying only the recorder's left the wrapper unable to reach the socket
+/// it was handed, and it waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+/// The first assertion failed on that code.
+///
+/// Real directories, no mocks: the helper's only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-Linux.md
+#[test]
+fn the_linux_sandbox_carries_the_directory_of_the_socket_the_agent_is_handed() {
+    let log = create_test_log("sandbox-carries-handed-task-manager-socket-dir");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let recorder_dir = root.path().join("ah-task-create");
+    let daemon_dir = root.path().join("ah-dev").join("checkout");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    std::fs::create_dir_all(&daemon_dir).expect("daemon socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = daemon_dir.join("task-manager.sock");
+    let mut lines = Vec::new();
+    let mut carried = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let dirs = sandbox_task_manager_socket_dirs(recorder, agent);
+        lines.push(format!("recorder={recorder:?} agent={agent:?} -> {dirs:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        dirs
+    };
+
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![recorder_dir.clone(), daemon_dir.clone()],
+        "the direct route to the daemon's own socket: both the recorder's socket directory \
+         (AH_TASK_MANAGER_SOCKET) and the daemon's, which the wrapper connects to; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_dir.clone()],
+        "the agent handed the recorder's own socket: its directory, once; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        carried(None, Some(&daemon_socket)),
+        vec![daemon_dir.clone()],
+        "no recorder socket: the agent's; log: {}",
+        log.display()
+    );
+    let gone = root.path().join("never-created").join("task-manager.sock");
+    assert_eq!(
+        carried(Some(&recorder_socket), Some(&gone)),
+        vec![recorder_dir],
+        "a directory that does not exist is not carried (nothing to bind); log: {}",
+        log.display()
+    );
+    assert!(
+        carried(None, None).is_empty(),
+        "no socket, nothing carried; log: {}",
+        log.display()
+    );
+}
+
+/// AD-AREQ10: on the direct route to an `AH_HOME` daemon's own socket the
+/// wrapper is handed `$AH_HOME/run/task-manager/task-manager.sock`, and the
+/// Linux sandbox carries `$AH_HOME/run/task-manager/`, never `$AH_HOME`
+/// (which holds the agents' writable managed homes, so sandbox-core refuses
+/// to carry it) nor `$AH_HOME/run/` (which holds other runtime state). The daemon's
+/// PID file names both of its sockets; a daemon being started is taken to
+/// bind both. A recorder handed either is reporting over the daemon's own.
+///
+/// Before the move the daemon's only socket was `$AH_HOME/task-manager.sock`,
+/// and the directory requested was `$AH_HOME`, which the sandbox refused, so
+/// the wrapper waited its whole connect budget (issue
+/// `2026-11-24-a-sandboxed-acp-wrapper-cannot-reach-the-daemons-own-socket-it-is-handed`).
+///
+/// Real directories, no mocks: the helpers' only input from the world is
+/// whether each directory exists.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/Auto-Daemonization.md#sockets-and-ports
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+#[test]
+#[serial_test::parallel(env)]
+fn an_ah_home_daemons_direct_route_hands_run_and_the_sandbox_carries_only_run() {
+    use ah_server::client::DaemonStartState::{Running, Starting};
+    let log = create_test_log("ah-home-direct-route-carries-run");
+    let root = tempfile::tempdir().expect("scratch directory");
+    let ah_home = root.path().join("ah-home");
+    let layout = ah_core::task_manager_wire::AhHomeTaskManagerSockets::of(&ah_home);
+    // The socket's own leaf, inside `run/`, which holds other runtime state.
+    let run_dir = ah_home.join("run").join("task-manager");
+    let recorder_dir = root.path().join("ah-task-create");
+    for dir in [&run_dir, &recorder_dir, &ah_home.join("agents").join("own")] {
+        std::fs::create_dir_all(dir).expect("directory");
+    }
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let published = Running {
+        published: Some(Box::new(ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: ah_home.join("daemon.sock"),
+            task_manager_sock: Some(layout.legacy.clone()),
+            task_manager_run_sock: Some(layout.run.clone()),
+            ..Default::default()
+        })),
+    };
+    let mut lines = Vec::new();
+    for state in [published, Starting] {
+        let sockets = daemon_task_manager_sockets(&state, layout.candidates());
+        let carried =
+            sandbox_task_manager_socket_dirs(Some(&recorder_socket), sockets.own_socket.as_deref());
+        lines.push(format!("{state:?} -> {sockets:?} -> carried {carried:?}"));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        assert_eq!(
+            sockets.own_socket.as_deref(),
+            Some(layout.run.as_path()),
+            "the wrapper is handed the run/task-manager/ socket; log: {}",
+            log.display()
+        );
+        assert_eq!(
+            carried,
+            vec![recorder_dir.clone(), run_dir.clone()],
+            "the sandbox carries run/task-manager/, never run/ or AH_HOME; log: {}",
+            log.display()
+        );
+        for handed in [&layout.run, &layout.legacy] {
+            assert!(
+                recorded_acp_requests_direct_route(
+                    AgentSoftware::Acp,
+                    true,
+                    Some(handed),
+                    &sockets.candidates
+                ),
+                "a recorder handed {} reports over the daemon's own socket; log: {}",
+                handed.display(),
+                log.display()
+            );
+        }
+    }
+}
+
+/// The macOS sandbox admits a connect to exactly the task-manager sockets the
+/// workload is handed — the recorder's and, on the direct route to the
+/// daemon's own socket, the daemon's `$AH_HOME/run/task-manager/task-manager.sock` — each as
+/// given and as Seatbelt resolves it (`/private/var/folders/…` for the
+/// temporary directory's `/var/folders/…`), and never a directory, the
+/// daemon's control socket or its ACP socket, even through a symbolic link.
+/// Before, the macOS arm named neither task-manager socket, so the Harbor ACP
+/// wrapper's connect was refused with `EPERM`.
+///
+/// Real directories and socket paths, no mocks: the helper's only input from
+/// the world is how each path resolves.
+///
+/// @tag acp
+/// @tag sandbox
+/// @spec specs/ACP.md#which-daemon-a-recorded-launch-reports-to
+/// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_sandbox_admits_exactly_the_task_manager_sockets_the_workload_is_handed() {
+    let log = create_test_log("macos-sandbox-admits-handed-task-manager-sockets");
+    // Every socket is handed through a symbolic link to its real directory,
+    // as `/var/folders/…` reaches `/private/var/folders/…`, so each has a
+    // resolved form distinct from the path it is handed as, wherever the
+    // temporary directory is.
+    let root = tempfile::tempdir().expect("scratch directory");
+    let real = root.path().join("real");
+    std::fs::create_dir_all(&real).expect("real directory");
+    let linked = root.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).expect("link to the real directory");
+    let ah_home = linked.join("ah-home");
+    let recorder_dir = linked.join("ah-task-create");
+    std::fs::create_dir_all(ah_home.join("run").join("task-manager"))
+        .expect("AH_HOME/run/task-manager");
+    std::fs::create_dir_all(&recorder_dir).expect("recorder socket directory");
+    let recorder_socket = recorder_dir.join("tm-4242-0.sock");
+    let daemon_socket = ah_home.join("run").join("task-manager").join("task-manager.sock");
+    let control_socket = ah_home.join("daemon.sock");
+    let custom_control_socket = ah_home.join("c.sock");
+    let acp_socket = recorder_dir.join("acp.sock");
+    let never_admitted = vec![control_socket.clone(), custom_control_socket.clone()];
+    let resolved = |socket: &Path| {
+        socket
+            .parent()
+            .expect("socket parent")
+            .canonicalize()
+            .expect("canonical socket directory")
+            .join(socket.file_name().expect("socket name"))
+    };
+    assert_ne!(
+        resolved(&daemon_socket),
+        daemon_socket,
+        "precondition: the linked directory resolves elsewhere ({})",
+        linked.display()
+    );
+    let mut lines = Vec::new();
+    let mut admitted = |recorder: Option<&Path>, agent: Option<&Path>| {
+        let forms = macos_sandbox_task_manager_sockets(recorder, agent, &never_admitted);
+        lines.push(format!(
+            "recorder={recorder:?} agent={agent:?} -> {forms:?}"
+        ));
+        std::fs::write(&log, lines.join("\n")).expect("write the test log");
+        forms
+    };
+
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&daemon_socket)),
+        vec![
+            recorder_socket.clone(),
+            resolved(&recorder_socket),
+            daemon_socket.clone(),
+            resolved(&daemon_socket),
+        ],
+        "the direct route to the daemon's own socket: the recorder's socket and the daemon's, \
+         each as handed and resolved, and nothing else; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&recorder_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "the agent handed the recorder's own socket: admitted once; log: {}",
+        log.display()
+    );
+    for private in [&control_socket, &custom_control_socket, &acp_socket] {
+        assert_eq!(
+            admitted(Some(&recorder_socket), Some(private)),
+            vec![recorder_socket.clone(), resolved(&recorder_socket)],
+            "{} is the daemon's control or ACP socket and is never admitted, even when handed \
+             as a task-manager socket; log: {}",
+            private.display(),
+            log.display()
+        );
+    }
+    assert_eq!(
+        admitted(None, Some(&resolved(&control_socket))),
+        Vec::<PathBuf>::new(),
+        "the control socket by its resolved path is refused too; log: {}",
+        log.display()
+    );
+    // A handed socket that is itself a symbolic link to the control socket
+    // resolves to it, and is refused although neither its name nor the path
+    // it is handed as is the control socket's.
+    std::fs::write(&control_socket, b"").expect("stand-in for the control socket");
+    let linked_socket = recorder_dir.join("tm-link.sock");
+    std::os::unix::fs::symlink(&control_socket, &linked_socket)
+        .expect("link to the control socket");
+    assert_eq!(
+        admitted(Some(&recorder_socket), Some(&linked_socket)),
+        vec![recorder_socket.clone(), resolved(&recorder_socket)],
+        "a socket linked to the control socket is never admitted; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        admitted(Some(Path::new("relative/tm.sock")), None),
+        Vec::<PathBuf>::new(),
+        "a relative path names no socket the profile can match; log: {}",
+        log.display()
+    );
+    assert!(
+        admitted(None, None).is_empty(),
+        "no socket, nothing admitted; log: {}",
         log.display()
     );
 }
@@ -9384,29 +10006,29 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         ..Default::default()
     };
     let observe = |label: &str| {
-        let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
+        let sockets = observe_daemon_task_manager_sockets(&pid_file, vec![cold_start.clone()]);
+        let candidates = &sockets.candidates;
         let direct_for_cold_start = recorded_acp_requests_direct_route(
             AgentSoftware::Acp,
             true,
             Some(&cold_start),
-            &candidates,
+            candidates,
         );
-        let direct_for_custom = recorded_acp_requests_direct_route(
-            AgentSoftware::Acp,
-            true,
-            Some(&custom),
-            &candidates,
-        );
+        let direct_for_custom =
+            recorded_acp_requests_direct_route(AgentSoftware::Acp, true, Some(&custom), candidates);
         std::fs::write(
             &log,
             format!(
-                "{}{label}: candidates={candidates:?} direct(cold_start)={direct_for_cold_start} \
+                "{}{label}: sockets={sockets:?} direct(cold_start)={direct_for_cold_start} \
                  direct(custom)={direct_for_custom}\n",
                 std::fs::read_to_string(&log).unwrap_or_default()
             ),
         )
         .expect("write the test log");
-        (direct_for_cold_start, direct_for_custom)
+        (
+            (direct_for_cold_start, direct_for_custom),
+            sockets.own_socket,
+        )
     };
 
     // A running daemon (it holds its instance lock) published a custom socket.
@@ -9421,7 +10043,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         .expect("publish the PID file");
     assert_eq!(
         observe("running daemon on a custom socket"),
-        (false, true),
+        ((false, true), Some(custom.clone())),
         "the running daemon owns only the socket it publishes: a recorder handed the default \
          socket gets no direct route to it; log: {}",
         log.display()
@@ -9432,8 +10054,9 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     drop(daemon);
     assert_eq!(
         observe("stale PID file"),
-        (true, false),
-        "a stale PID file's socket belongs to no daemon; log: {}",
+        ((true, false), None),
+        "a stale PID file's socket belongs to no daemon, and with no daemon running or being \
+         started no socket is the daemon's own to hand a wrapper; log: {}",
         log.display()
     );
 
@@ -9441,7 +10064,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     std::fs::remove_file(&pid_file).expect("remove the PID file");
     assert_eq!(
         observe("cold start"),
-        (true, false),
+        ((true, false), None),
         "log: {}",
         log.display()
     );
@@ -9457,7 +10080,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
     .expect("no other daemon holds it");
     assert_eq!(
         observe("starting daemon"),
-        (true, false),
+        ((true, false), Some(cold_start.clone())),
         "log: {}",
         log.display()
     );
@@ -11652,6 +12275,7 @@ fn vm_orch_test_args(
         session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
+        account_hint: None,
         accounts_strategy: None,
         non_interactive: false,
         branch: None,
@@ -11661,6 +12285,7 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -11696,6 +12321,8 @@ fn vm_orch_test_args(
         gemini_model: None,
         grok_model: None,
         muse_model: None,
+        zcode_model: None,
+        minimax_code_model: None,
         mount_rw: vec![],
         overlay: vec![],
         prompt: Some("test".to_string()),
@@ -11705,6 +12332,7 @@ fn vm_orch_test_args(
         session_id: None,
         task_executor: TaskExecutorEngine::Native,
         auto_answer: None,
+        auto_answer_timing: None,
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: vm_orchestrator.to_string(),
         vm_guest_os: vm_guest_os.to_string(),
@@ -11728,6 +12356,7 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
         remote_llm_proxy: None,
@@ -11980,6 +12609,63 @@ fn direct_remote_preserves_working_copy_isolation() {
             &format!("mode={mode:?} wire={:?}", request.working_copy_mode),
         );
         assert_eq!(request.working_copy_mode.as_deref(), Some(wire_mode));
+    }
+}
+
+/// FM23: `--label k=v` is carried on the task request of a server launch, and
+/// a launch on this machine refuses it instead of dropping it.
+#[test]
+#[serial_test::parallel(env)]
+fn launch_labels_ride_the_direct_remote_request_and_local_launches_refuse_them() {
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.labels = vec![
+        "ah.conversation=conv-9".to_string(),
+        "campaign=fm23".to_string(),
+    ];
+    args.server = Some("http://127.0.0.1:1".to_string());
+    let request = args.build_direct_remote_task_request().unwrap();
+    assert_eq!(
+        request.labels.get("ah.conversation").map(String::as_str),
+        Some("conv-9")
+    );
+    assert_eq!(
+        request.labels.get("campaign").map(String::as_str),
+        Some("fm23")
+    );
+
+    args.labels = vec!["no-equals".to_string()];
+    let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+    assert!(error.contains("k=v"), "{error}");
+    for bad in [
+        "=v",
+        "a b=c",
+        "ah.manager.role=x",
+        "ah.workspace.id=1",
+        "AH.Launch.slot=1",
+        "agentHarbor.budget=1",
+    ] {
+        args.labels = vec![bad.to_string()];
+        let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+        assert!(
+            error.contains(bad.split('=').next().unwrap()) || error.contains("k=v"),
+            "{bad}: {error}"
+        );
+    }
+    args.labels = vec!["a=1".to_string(), "a=2".to_string()];
+    assert!(
+        args.build_direct_remote_task_request().is_err(),
+        "conflicting duplicate"
+    );
+
+    // No server named: nothing could carry the label.
+    args.labels = vec!["a=b".to_string()];
+    args.server = None;
+    if args.direct_remote_base_url().is_none() {
+        let error = args.validate_args().unwrap_err().to_string();
+        assert!(
+            error.contains("--label") && error.contains("server"),
+            "{error}"
+        );
     }
 }
 
@@ -18055,5 +18741,137 @@ fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro
         sandbox_read_only_paths(&data, None, &[]),
         data,
         "no --mount-ro, as before"
+    );
+}
+
+/// `ah agent start` hands the proxy the re-arm bounds the session's
+/// repository configures (`[notifications] monitor-rearm-min-interval` and
+/// `monitor-rearm-max`, `specs/Configuration.md` § "`[notifications]`
+/// Section"), resolved through the real configuration loader from real
+/// files: the defaults when no layer sets them, a repository's values over
+/// the user's, and the defaults when the key holds `ah task`'s scalar toggle
+/// instead of the table (also over a lower layer's table) or the
+/// configuration does not load at all. A malformed value follows the `slow-threshold` rule
+/// (operator ruling 2026-11-29): it is reported against the layer that set
+/// it rather than silently replaced, so the launch is refused with an error
+/// naming the key and that layer, and a typo never restores the default
+/// while the file says otherwise — also when a higher layer overrides it, and
+/// when the value's type is one the schema rejects (which drops the layer).
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
+    use ah_domain_types::monitor_bootstrap::MonitorRearmBounds;
+    let _env = crate::test_env::EnvSnapshot::take();
+    let ah_home = tempfile::TempDir::new().expect("ah home");
+    let repo = tempfile::TempDir::new().expect("repo");
+    std::env::set_var("AH_HOME", ah_home.path());
+    for (key, _) in std::env::vars() {
+        if key.starts_with("AH_NOTIFICATIONS") {
+            std::env::remove_var(key);
+        }
+    }
+    let repo_config = repo.path().join(".agents").join("config.toml");
+    std::fs::create_dir_all(repo_config.parent().expect("parent")).expect("mkdir");
+    let repo_root = repo.path().to_str().expect("utf-8 path");
+    let bounds_for = |user: &str, repository: &str| {
+        std::fs::write(ah_home.path().join("config.toml"), user).expect("user config");
+        std::fs::write(&repo_config, repository).expect("repo config");
+        configured_monitor_rearm_bounds(Some(repo_root))
+    };
+    let refusal_for = |user: &str, repository: &str| match bounds_for(user, repository) {
+        Ok(bounds) => panic!("a malformed value must refuse the launch, got {bounds:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+
+    assert_eq!(
+        bounds_for("", "").expect("no layer sets them"),
+        MonitorRearmBounds::default()
+    );
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 9\nmonitor-rearm-min-interval = \"1h\"\n",
+            "[notifications]\nmonitor-rearm-max = 3\nmonitor-rearm-min-interval = \"90s\"\n",
+        )
+        .expect("valid values"),
+        MonitorRearmBounds {
+            min_interval_secs: 90,
+            max: 3
+        },
+        "the repository's values win over the user's"
+    );
+    assert_eq!(
+        bounds_for(
+            "",
+            "[notifications]\nmonitor-rearm-max = \"0\"\nmonitor-rearm-min-interval = 0\n"
+        )
+        .expect("zero is honoured"),
+        MonitorRearmBounds {
+            min_interval_secs: 0,
+            max: 0
+        },
+        "a maximum of 0 turns re-arm off, and an interval of 0 leaves the other bounds"
+    );
+
+    let interval = refusal_for(
+        "",
+        "[notifications]\nmonitor-rearm-max = 0\nmonitor-rearm-min-interval = \"5 min\"\n",
+    );
+    assert!(
+        interval.contains("[notifications] monitor-rearm-min-interval")
+            && interval.contains("the repo configuration layer")
+            && interval.contains("5 min"),
+        "the refusal names the key, the layer that set it and the value: {interval}"
+    );
+    let max = refusal_for("[notifications]\nmonitor-rearm-max = \"-1\"\n", "");
+    assert!(
+        max.contains("[notifications] monitor-rearm-max")
+            && max.contains("the user configuration layer"),
+        "the refusal names the key and the layer that set it: {max}"
+    );
+    let overridden = refusal_for(
+        "[notifications]\nmonitor-rearm-max = \"many\"\n",
+        "[notifications]\nmonitor-rearm-max = 4\n",
+    );
+    assert!(
+        overridden.contains("the user configuration layer"),
+        "a malformed value is reported even where a higher layer overrides it: {overridden}"
+    );
+    // A value of a type the schema rejects drops its whole layer in
+    // config-core, so it never reaches the provenance; it is still refused.
+    for (repository, key) in [
+        (
+            "[notifications]\nmonitor-rearm-max = -3\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-max = true\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-min-interval = 1.5\n",
+            "[notifications] monitor-rearm-min-interval",
+        ),
+    ] {
+        let refusal = refusal_for("", repository);
+        assert!(
+            refusal.contains(key) && refusal.contains("the repo configuration layer"),
+            "a value the schema rejects is refused naming the key and the layer: {refusal}"
+        );
+    }
+
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 5\n",
+            "notifications = true\n"
+        )
+        .expect("the toggle is not the table"),
+        MonitorRearmBounds::default(),
+        "ah task's scalar toggle, winning over the user's table, is not the [notifications] table"
+    );
+    assert_eq!(
+        bounds_for("", "notifications = \"no\"\n").expect("not a malformed re-arm value"),
+        MonitorRearmBounds::default(),
+        "a configuration that does not load (the string toggle fails ah-cli's typed \
+         configuration) keeps the defaults rather than refusing the launch"
     );
 }

@@ -270,8 +270,11 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 49] = [
+const SERVE_REMOTE_FAMILIES: [&str; 51] = [
     "requests_total",
+    // The cold-cache classifier's class counter (LOSS-AREQ4, LSM8): written
+    // from the first scrape, unlike the three loss families.
+    "cold_cache_classified_turns_total",
     "active_requests",
     "request_duration_seconds",
     "credential_wait_seconds_total",
@@ -292,6 +295,10 @@ const SERVE_REMOTE_FAMILIES: [&str; 49] = [
     // RUM-AREQ3 (EWS12 S2): the list-price dollars and the unpriced exchanges.
     "usage_list_price_cost_usd_total",
     "usage_unpriced_exchanges_total",
+    // M6c: the served requests' tokens per account and kind, which the window
+    // meter's weight fit reads (every configured account's four series from
+    // the first scrape).
+    "account_tokens_total",
     // RUM-AREQ4 (EWS12 S3): the API-key rate-limit headroom.
     "account_ratelimit_limit",
     "account_ratelimit_remaining",
@@ -829,8 +836,15 @@ async fn serve_remote_exports_cold_cache_loss_after_a_turn_and_after_a_restart()
     let ca_pem = setup.ca_pem();
     let before = metrics_of(proxy.addr(), ca_pem.clone()).await;
     log.check(
-        !before.contains("cold_cache"),
-        "no cold-cache series before any turn",
+        COLD_CACHE_FAMILIES.iter().all(|family| !before.contains(family)),
+        "no cold-cache loss series before any turn",
+    );
+    // The class counter (LOSS-AREQ4) is there from the first scrape, at 0.
+    log.check(
+        before
+            .lines()
+            .any(|line| line == "ah_llm_proxy_cold_cache_classified_turns_total{class=\"cold\"} 0"),
+        "the class counter is zero-born",
     );
 
     // Two turns of one conversation: the second extends the first, reads

@@ -5,7 +5,7 @@
 import { createSignal, onMount, onCleanup, For } from 'solid-js';
 import { Effect } from 'effect';
 
-import { getLiveClock } from '~/services/clock';
+import { getLiveClock } from '@agent-harbor/webui-shared/services/clock';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -47,7 +47,7 @@ const ToastItem = (props: ToastItemProps) => {
   });
 
   const getToastStyles = (type: ToastType) => {
-    const baseStyles = 'flex items-center p-4 mb-4 text-sm rounded-lg transition-all duration-300';
+    const baseStyles = 'flex items-center p-4 mb-4 text-sm rounded-lg transition-all duration-slow';
 
     switch (type) {
       case 'success':

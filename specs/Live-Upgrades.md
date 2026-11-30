@@ -125,13 +125,13 @@ _Observed by:_ `ah upgrade <agent>…` (§ CLI) upgrades the sessions of the
 named agents whatever their policy: with `--asap` (the default) at each
 session's next safe checkpoint, with `--now` at once ([OD-13](#od-13-what-upgrade-now-waits-for)).
 
-### LU-AREQ5: `ai --ah-lite` sessions upgrade smoothly
+### LU-AREQ5: Sessions of `ah <agent>` in a tmux pane upgrade smoothly
 
-Sessions launched by `ai --ah-lite <agent>` (`ah <agent>` in a tmux pane)
+Sessions launched as `ah <agent>` in a tmux pane
 upgrade through every layer of the table above. The fleet runs no other
 launch shape, so this is the shape every test in § Tests uses first.
 _Rationale:_ operator direction, 2026-11-03: "architecturally nothing
-prevents `ai --ah-lite` and the `ah <agent>` under it from upgrading
+prevents [the pane's launcher] and the `ah <agent>` under it from upgrading
 smoothly".
 _Observed by:_ the fleet test plan (§ Fleet Test Plan) on a real pin rollout.
 
@@ -373,7 +373,7 @@ Measured with the fleet pin (agent-harbor `7521d7f30`, ah 0.6.16) and the
 isolated `AH_HOME`, and matched against the fleet session
 `ai:ahlite-default@agent-upgrades` on nixos-ci-bare-001 (pid 980269).
 
-### `ah <agent>` in the foreground (what `ai --ah-lite` runs)
+### `ah <agent>` in the foreground (in a tmux pane)
 
 ```text
 tmux pane (pts/A)
@@ -555,7 +555,7 @@ The runner's start, agreed with LU-M3 on 2026-11-04:
    to its agent (`advertise_recorder`).
 5. **The unit is recorded.** The runner's unit name (or, for the fallback,
    its pid and start time) is written into the session's runner manifest, so
-   the daemon, `ah session stop` and `ai-restore-sessions` can find and stop
+   the daemon, `ah session stop` and a session-restoring script can find and stop
    it without walking a pane's process tree.
 
 The bootstrap is the one case the daemon cannot cover: the first `ah` on a
@@ -603,7 +603,7 @@ implemented in LU-M2 (`crates/ah-server/src/daemon_spawn_route.rs`):
 
 Serves: LU-AREQ2, LU-AREQ5.
 
-`ai --ah-lite` and its callers read `ah <agent>`'s exit status, and a
+The launcher that runs `ah <agent>` in a pane, and its callers, read `ah <agent>`'s exit status, and a
 person expects the pane to behave as if the agent ran in it:
 
 - **Exit status.** The viewer of a launch (`--launched`) exits when the
@@ -624,7 +624,7 @@ person expects the pane to behave as if the agent ran in it:
   (`@ah_attach_session=<id>` on tmux, the pane name on zellij,
   [CLI/session.md § PLACEMENT](CLI/session.md#ah-session-attach)) and adds
   `@ah_agent_pid`, so crash respawn (§ Viewer Upgrades) and
-  `ai-restore-sessions`, which today walks `pane_pid`'s process tree to find
+  a session-restoring script, which today walks `pane_pid`'s process tree to find
   the agent, can find the session without the agent being the pane's
   descendant. _Amended in LU-M3:_ `@ah_agent_pid` holds the pid of the
   runner's main process, whose descendant the agent is, not the agent's
@@ -645,7 +645,7 @@ A viewer upgrades when its build is no longer the **current build**, as
 is one, else the build the user's stable launcher resolves (on the fleet,
 `~/.nix-profile/bin/ah`, which `home-switch` moves). The build it `execve`s is
 that same resolution. It also upgrades when the daemon tells it to (`ViewerUpgradeRequested` on its control
-connection, sent by `ah upgrade apply`). It upgrades only
+connection, sent by `ah upgrade apply`; see the LU-M7 amendment below, proposed, which replaces the frame with a request file). It upgrades only
 when it is not in the middle of an interaction of its own (a dialog, a
 selection, a pending chord); otherwise it waits for that to end. It needs no
 agent checkpoint: the runner keeps the agent running throughout.
@@ -673,7 +673,8 @@ _Amended in LU-M4:_
   daemon or a server would have to resolve the route again in the new build,
   and does not upgrade yet.
 - A build whose upgrade failed (§ Failure) is not tried again by that viewer;
-  the next current build is.
+  the next current build is. (A request of `ah upgrade apply` overrides this:
+  LU-M7 amendment below, proposed.)
 - Not yet: `ViewerUpgradeRequested` (viewers have no daemon control
   connection, and its sender is `ah upgrade apply`, LU-M7) and the wait while
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
@@ -686,6 +687,89 @@ _Amended in LU-M4:_
 - `--check-viewer` answers `ready` only for a live session: its screen, or
   the backlog floor that precedes it. A session that answers with its exit
   status has ended, and the check fails.
+- _Amendment (LU-M7, proposed, awaiting approval):_ `ViewerUpgradeRequested`
+  is not a frame. No new message can go to a viewer or a runner while old and
+  new builds mix:
+  - an older viewer that reads a frame whose union selector it does not know
+    fails to decode it and ends its reader, losing its stream
+    (`ServerToFollower::read_from`, the `show_execution` reader loop);
+  - an older runner that reads such a follower frame stops reading that
+    follower, so its keys are lost (`passthrough_recorder`);
+  - an older runner that reads such a control frame drops its control link,
+    reconnects with backoff, and loses the request
+    (`recorder_control_link::read_inbound`).
+
+  The recorder-control opener carries no version to negotiate with. So the
+  request travels outside the session socket, as files in the session's run
+  directory: the directory of the runner's session socket, the one the
+  viewer's restart state names (mode 0700, owned by the user).
+
+  **The request.** `ah upgrade apply` step (2) takes the running sessions
+  from the daemon and the session socket each one's runner registered. It
+  writes `viewer-upgrade-request.json` (`{schema, generation, requested_at}`,
+  mode 0600) into the run directory of each session whose socket is on this
+  host.
+  - A session with no registered socket has no local viewer to ask, and its
+    line says so.
+  - The file is written to a temporary name and renamed into place, under the
+    activation-store lock that issues its generation, taken once per file so
+    that a concurrent activation never waits long for it.
+  - An `apply` that finds a higher generation already on disk leaves the file
+    alone and reports `superseded by a later apply`.
+
+  **The generation** is a counter kept in the activation store and
+  incremented under its lock, so it is monotonic across processes. A host with
+  no activation store has no counter, and step (2) reports
+  `not available (no activation store)`.
+
+  **What a viewer does.** A viewer that follows the session's socket on the
+  same host reads the request in its once-a-second check. It opens it without
+  following links and accepts only a regular file owned by its own uid. It
+  acts on a generation greater than the highest it has seen, which its restart
+  state carries.
+  - A viewer started after the request was written does not act on it: its
+    highest generation starts at the one on disk when it starts. So does a
+    resumed viewer whose restart state has no generation (written by an older
+    build).
+  - Acting lets it retry a build that failed before (the rule above that a
+    failed build is not tried again yields to the request), and starts the
+    usual check and `execve` at once.
+  - It still waits for the user's interaction to end and for a
+    `RunnerReplacing` to clear. Meanwhile it answers `deferred` and keeps the
+    generation pending, even if `apply` removes the request at its deadline.
+    Its final outcome replaces that answer, and a later `apply` removes it with
+    the older generations.
+  - A viewer already upgrading from the pointer carries the generation into
+    its restart state rather than checking twice.
+
+  Each answer is `viewer-upgrade-answer-<pid>.json`
+  (`{generation, outcome, version, reason}`, `outcome` one of `upgraded`,
+  `current`, `failed` or `deferred`), written to a temporary name and renamed
+  into place. The resumed viewer writes `upgraded`. The generation is an
+  optional field of the restart state (`#[serde(default)]`), so
+  `RESTART_STATE_SCHEMA` stays 1 and an older build still reads the file.
+
+  **What `apply` reports.** One deadline for every session: the check budget
+  plus 5 s from the last request written. At the deadline `apply` prints, per
+  session, a `viewers` line with the last answer of each viewer that answered
+  this generation:
+  - `failed` answers make step (2) fail, for the exit status of § CLI;
+  - `deferred` ones are reported as such, not as failures.
+
+  It cannot count viewers that never answer: an older build ignores the
+  request and follows the current pointer, so the line reads
+  `<n> answered; others unknown`. Viewers that reach the session through a
+  daemon, a server, a share or another host follow their own host's pointer and
+  `apply`, and are not asked (`remote, not asked`, when the daemon knows of
+  them).
+
+  **Cleanup.** After it reports, `apply` removes its request and the answers
+  of its generation, unless a later generation has replaced the request.
+  Answers of older generations are removed by any `apply`.
+
+  Old viewers ignore the files, and old runners see nothing. The viewer's side
+  is built by worker session lu-m3 as a follow-up to LU-M4, which built viewer
+  upgrades. The field names are agreed with it before either side lands.
 
 ### Restart in place
 
@@ -738,7 +822,7 @@ _Amended in LU-M4:_ how a crashed viewer is found and reopened.
 
 - Only a viewer that is its pane's own process is reopened in place (on
   tmux, `#{pane_pid}` is the viewer's pid, as for the viewer of an
-  `ah <agent>` started by `ai --ah-lite` or a placement): respawning the
+  `ah <agent>` started by the pane's launcher or by a placement): respawning the
   pane of a viewer started from an interactive shell would end the shell.
   Such a viewer reopens with `ah session attach --running`, as on a backend
   without a respawn.
@@ -1071,6 +1155,28 @@ holds_since }` whenever the blockers of its activity record change (at
 >   replaced by one that publishes none) is not reached either. The runner's
 >   and the daemon's clocks are compared, so a runner on another host whose
 >   clock runs behind shortens the quiet period by the skew.
+>
+>   _Amendment (RA-M1a, agreed with the Single-Instance Work plan's verifier
+>   ah-redundancy-audit on 2026-11-25, under AD-AREQ9 and
+>   [Auto-Daemonization.md § Work that runs once per host](Auto-Daemonization.md#work-that-runs-once-per-host), R1):_
+>   the daemon holding the runner's link records a report only when its
+>   payload changes. It notes each unchanged repetition in memory
+>   (`ah_rest_server::checkpoint_liveness`) and lays that time over the
+>   recording's `checkpoint_reported_at` on its own session list and detail
+>   responses. It records the latest repetition when the recorder disconnects
+>   and when the daemon shuts down, so `holds_since` and a fresh report time
+>   survive a daemon restart. Before, every repetition was an append to the
+>   recording and a durable commit of the daemon's database, one per session
+>   every 15 s on an idle host. **So the report is current only in the daemon
+>   that holds the runner's link.** Everything else that reads the recording
+>   sees `checkpoint_reported_at` move only on a change, at a disconnect and
+>   at a shutdown: a server the session is streamed to (direct upstream reads
+>   the recording) and a later reader of the file. 45 s after the last change,
+>   such a reader finds an idle session's checkpoint not reached. A remote
+>   consumer that needs the checkpoint asks the daemon holding the link. No
+>   production path other than that daemon's reads it today. The repetitions
+>   still go to the AHR uploader, whose sequence numbers must run on.
+>
 > - The runner samples its record once a second, so a blocker that appears and
 >   ends between two samples does not restart the quiet period. A new runner
 >   starts with the turn unobservable and reaches a checkpoint only after its
@@ -1652,7 +1758,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    is a later step, [OD-15](#od-15-whether-a-policy-may-wait-for-watchers-and-background-work) (c)). That is why the capture lists them as "now gone". The agent's exit
    after `RunnerReplacing` is **not** the session's exit: a `--launched`
    viewer reports an exit status only on an exit with no `RunnerReplacing`
-   since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
+   since the last `RunnerReplaced`, so the pane and its launcher stay up.
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
    _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_ no `RunnerReplaced` frame exists (step 6), so the viewer reads
@@ -2587,7 +2693,8 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
 - `apply`: what a host runs after a new pin is installed. It (1) hands the
   per-user daemon over to the installed version with
   `activate-installed-version` when the running daemon is older, (2) asks
-  every viewer to upgrade in place, and (3) applies the agent policy (the
+  every viewer to upgrade in place (every local viewer, through a request
+  file: § Viewer Upgrades, LU-M7 amendment, proposed), and (3) applies the agent policy (the
   configured one, or `--policy` for this run) to every running session. It
   reports one line per session and exits non-zero if any step failed.
   - Step (1) judges the daemon as `ah upgrade status` does (§ Display). A
@@ -2625,6 +2732,57 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
     LU-M4 and LU-M6 land, steps (2) and (3) print
     `viewers\tnot available in this build` and
     `agents\tnot available in this build` and do not fail the command.
+    (Step (3)'s lines are now those of the amendment below.)
+- _Amendment (LU-M7, Approved by the operator (Zahary) on 2026-11-26 ("Approve as written"), via the manager agent-upgrades):_ both forms reach the daemon
+  through `POST /api/v1/upgrades/agents`
+  ([REST-Service/API.md](REST-Service/API.md)).
+  - **Step (3) of `apply`** sends, under the policy in force for each session
+    (`--policy`, else `[upgrades]`), a request for the sessions whose agent
+    upgrade is pending and whose policy is `eager`. A pending session under
+    `new-sessions` is reported as `kept (new-sessions)` and not asked. The step
+    prints one `agents` line per pending session, with the outcome. It fails
+    only on `not_delivered`.
+    - A `404` from a server without the route (a hub, or a daemon that
+      predates it) prints `not available on this daemon` for each session, and
+      is not a failure.
+    - The step reads the sessions from the daemon step (1) left running,
+      through the REST endpoint its PID file advertises. After a hand-over,
+      the successor step (1) waited for may advertise the endpoint a moment
+      after it takes over the PID file, so the step waits for it, for at most
+      10 s. A daemon that advertises none by then prints one line,
+      `agents\tnot available on this daemon (<why>)`, as one without the route
+      does (its sessions cannot be listed, so there is no line per session),
+      and is not a failure.
+      _Amendment (review of lu-m7-step3, 2026-11-26, reported to the operator; not part of the approved text):_ so
+      does a PID file that cannot be read, and a daemon seen running that
+      exits during the wait. With no daemon running the step prints
+      `agents\tnot judged (no daemon runs)`: runners outlive their daemon, so
+      that is not "no session".
+    - A session whose upgrade is already under way prints its state
+      (`waiting for checkpoint`, `upgrading <from>→<to>`, § Display) in place
+      of a plan, whatever the policy, and is not asked again.
+      _Amendment (review of lu-m7-step3, 2026-11-26, reported to the operator; not part of the approved text):_ this
+      needs the daemon to carry the state (LU-M6 item 8); until then the plan
+      is printed.
+    - With `--json`, each session's entry names the policy in force
+      (`policy`; absent when it cannot be read) and where it came from
+      (`policy_source`: `flag` for `--policy`, `config` for `[upgrades]`).
+    - Until the route is built, an `eager` session prints
+      `eager: not asked (not available in this build)`, and a session whose
+      policy cannot be read prints `not asked (policy unreadable: <reason>)`.
+      With no pending session the step prints
+      `agents\tno agent upgrade pending`, and when the daemon's sessions cannot
+      be read, `agents\tnot judged (<why>)`. None of these fails the command.
+      _Amendment (review of lu-m7-step3, 2026-11-26, reported to the operator; not part of the approved text):_ the
+      `<why>` of that line reads
+      `the daemon's sessions could not be read: <reason>`.
+    - `apply`'s exit status speaks only for the steps that ran.
+  - **`ah upgrade <AGENT>…`** sends the named agents (or `--all`, or
+    `--session`) with `mode` `asap` or `now`. It prints one line per session.
+    With `now` it also prints the stop deadline and the outcome deadline
+    (`notify_wait_secs + fallback_wait_secs` plus 30 s, then plus 120 s; 180 s
+    and 300 s by default, § Stop and resume).
+
 - `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the
@@ -2684,7 +2842,8 @@ and a candidate whose server or clients fail it is not cut.
 (the agent-harbor Home Manager module's activation, which the dotfiles must
 use instead of installing the bare package; dotfiles issue
 `2026-11-03-home-switch-never-hands-the-per-user-daemon-over`). A fleet Mac
-is the exception once BPP-M4 and AQ7 land: its pin then arrives as the
+is the exception once BPP-M4 lands (AQ7's code is on `agents`): its pin then
+arrives as the
 signed bundle through the PKG-AREQ8 deploy, and its daemon upgrades in place
 (§ Daemon replacement, "Which binary a supervisor starts on macOS"). The manager then runs, on each
 host:
@@ -2699,6 +2858,28 @@ placeholder for a second in each pane whose viewer was upgraded; agents are
 restarted only at safe checkpoints, under `eager`, and keep their
 conversations.
 
+_Amendment (LU-M7, proposed, awaiting approval):_ OD-8 names `home-switch`,
+through the Home Manager module, and so covers only the hosts whose user
+daemon Home Manager hands over. Some hosts hand it over from a NixOS system
+activation instead: the `system.userActivationScripts` entry of
+`nix/nixos-modules/ah-user-daemon.nix`, which infra's executor hosts import
+from its `agent-harbor-fleet` pin. That script runs only for users whose
+systemd user manager is running (lingering or logged in).
+
+On such a host the activation runs `ah upgrade apply` as each such user
+**after** its `activate-installed-version`, the same way (under
+`systemd-run --user --scope` when the user bus exists, so its children are not
+tied to the activation unit). It is not a replacement:
+`apply`'s step (1) repeats the activation the current pointer records, so
+without the explicit activation the pointer would never move to the new
+package. Each of the two commands takes the Home Manager module's rule: a
+failed step is reported and does not abort the switch.
+
+Under `eager`, step (3) may then restart agents at their checkpoints during a
+system switch, as it does during a `home-switch`. Until this is built, those
+hosts get step (1) only, and the manager runs `apply` there by hand (infra
+`issues/2026-11-24-the-hybrid-executor-hosts-user-daemon-hand-over-never-runs-ah-upgrade-apply.md`).
+
 **Interim (fleet pin 7521d7f30 and anything before LU-M1).** Do not run a new
 build's `ah <agent>` or `ah session attach` on a host whose daemon is older
 than the new build: the strict version check replaces the daemon, and the
@@ -2709,9 +2890,12 @@ upgraded in place at all; they upgrade when they end.
 To move a legacy session to the new build without losing its conversation,
 by hand: when its agent is idle (turn finished, no tool running, no menu
 open), quit the agent from its own prompt (`/exit` in Claude Code), note the
-resume id it prints (`claude --resume <id>`), and in the same pane run
-`ai --ah-lite claude --resume <id>` (or the agent's `resume` from § Per-agent
-declarations). This is the manual form of § Stop and resume, and it starts a
+resume id it prints (`claude --resume <id>`), and in the same pane relaunch
+it the way the pane's launcher started it, with `--resume <id>` as the
+agent's arguments (for a host-home launch, `ah claude --no-sandbox
+--working-copy in-place --fs-snapshots disable --home-isolation host --
+--resume <id>`), or with the agent's `resume` from § Per-agent
+declarations. This is the manual form of § Stop and resume, and it starts a
 new Agent Harbor session id.
 
 ## Canary Rollout
@@ -2958,9 +3142,13 @@ same way) is given `AH_BIN=<its daemon binary>` instead of inheriting the
 coordinator's, and no longer the installed-version directory's name; the
 activation store's version id stays in `AH_RUNTIME_VERSION` and
 `AH_RUNNER_VERSION`, where live references read it. This describes a
-spawned successor; a macOS daemon is not spawned but execs in place, and
-its environment is AQ7's in-place mechanism (§ Daemon replacement, "Which
-binary a supervisor starts on macOS").
+spawned successor; a macOS daemon is not spawned but execs in place
+(§ Daemon replacement, "Which binary a supervisor starts on macOS"). The
+exec'd image keeps the daemon's own environment: `AH_RUNTIME_ROOT` and
+`AH_ACTIVATION_STORE` are replaced with the values the activation publishes,
+the payload stamp is dropped, and `AH_BIN`, when set, names the program
+exec'd. A fallback or restart image keeps the old environment as it was
+([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](Daemon-Hot-Upgrades.md#in-place-hand-over-macos)).
 
 The identity also fingerprints the host tools on `PATH` (QEMU, Docker,
 Podman, SSH, …). A successor started by an activation hook with a different
@@ -2978,12 +3166,13 @@ LU-M2 closes that gap in two ways ([OD-18](#od-18-the-path-part-of-the-daemon-id
   `/opt/homebrew/bin:/opt/homebrew/sbin`, instead of the minimal activation
   `PATH` that every session the successor launches would otherwise inherit.
   The next rule covers the fingerprint difference that may remain. That
-  activation route is superseded on macOS: once AQ7's in-place hand-over
-  lands, the daemon execs the new build in place under launchd, and no
-  activation starts a successor (§ Daemon replacement, "Which binary a
-  supervisor starts on macOS"). The exec'd daemon's environment, `PATH`
-  included, is that mechanism's to specify, and until it does this gap is
-  open again on macOS;
+  activation route is superseded on macOS: with AQ7's in-place hand-over
+  (on `agents` since 2026-11-25), the daemon execs the new build in place
+  under launchd, and no activation starts a successor (§ Daemon replacement,
+  "Which binary a supervisor starts on macOS"). The exec'd image runs with
+  the daemon's own environment, `PATH` included, so the hand-over alone does
+  not change the fingerprint on macOS either
+  ([Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](Daemon-Hot-Upgrades.md#in-place-hand-over-macos));
 - a strict client never replaces a daemon of the current build (§ Daemon
   replacement), whatever its host tools, and logs the difference instead.
 
@@ -3066,7 +3255,7 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   test, an isolated `AH_HOME`) is not governed by it. That is a statement
   about these replacement rules, not about which daemons the upgrade policy
   covers. Isolated daemons are for explicit dev-build tests only, and an
-  operator's session never runs on one: `ai --ah-lite` sessions always use
+  operator's session never runs on one: `ah <agent>` sessions the fleet launches always use
   the user's primary daemon, which rollouts upgrade, and an installed
   (`release`-channel) `ah` ignores a dev shell's worktree suffix. An
   isolated daemon that nonetheless holds live sessions falls under this
@@ -3171,7 +3360,13 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     [Auto-Daemonization.md](Auto-Daemonization.md) § Sockets and ports).
     A successor takes the task-manager socket its predecessor's PID file
     names, so a dev daemon of an older build that holds the per-user socket
-    keeps it across a hot upgrade; only a restart moves it.
+    keeps it across a hot upgrade; only a restart moves it. An `AH_HOME`
+    daemon's socket moved to `$AH_HOME/run/task-manager/` on 2026-11-25
+    (AD-AREQ10): a successor handed the transition path
+    `$AH_HOME/task-manager.sock` serves it and binds the
+    `run/task-manager/` socket too, and keeps the transition path in its
+    PID file's `task_manager_sock`, so a rollback successor of an older
+    build is handed the path it serves.
   - A stale row (a session whose recorder died) keeps its daemon running
     and reported on every rollout. No release build starts that daemon
     again, so an operator stops it.
@@ -3189,8 +3384,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   bundle wins on fleet Macs too", 2026-11-23), and
   [Packaging.md PKG-AREQ8](Packaging.md#pkg-areq8-a-fleet-macs-deploy-installs-the-full-end-user-app-activates-every-part-of-it-and-checks-it-statusapproved)
   of 2026-11-21. The three later decisions are recorded and built by the
-  Agent-Driven Acquisition Gaps milestone AQ7, which is ☐ not yet on
-  `agents`. The decisions are authoritative; this item only states what
+  Agent-Driven Acquisition Gaps milestone AQ7. AQ7's code is on `agents`
+  since 2026-11-25 (merge 143a9c86ff), and its live checks on a Mac are
+  still pending. The decisions are authoritative; this item only states what
   they mean for live upgrades, and marks its own inferences._
   - **launchd starts the daemon, always.** On macOS no `ah` starts the
     daemon as its own child, and no activation starts an overlapping
@@ -3207,11 +3403,15 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     It stays launchd's job with the same identity, and no client is refused
     meanwhile. A new build that cannot become ready is replaced in place by
     the previous one, once (decision of 2026-11-20). The mechanism, including
-    the environment the exec'd daemon runs with, is Daemon-Hot-Upgrades.md
-    § In-place hand-over (macOS), which AQ7 adds. _Inferred here:_ runners
-    are not the daemon's children after their double fork (§ Who starts the
-    runner), so the exec leaves them running; whether their connections to
-    the daemon survive the exec or are made again is that mechanism's.
+    the environment the exec'd daemon runs with, is
+    [Daemon-Hot-Upgrades.md § In-place hand-over (macOS)](Daemon-Hot-Upgrades.md#in-place-hand-over-macos).
+    Runners are not the daemon's children after their double fork
+    (§ Who starts the runner), so the exec leaves them running. Their
+    control links and event uplinks end at the exec and are made again to
+    the new image, from the listen queue: the control link re-registers and
+    resends its output from the offset it announces, and the uplink resumes
+    from the last event the daemon confirmed. REST/SSE and ACP clients
+    reconnect from their cursors.
   - **Where the signed bundle is installed, the bundle is the daemon**
     (decision of 2026-11-21). The daemon that runs is the bundle's daemon
     binary (`<App>.app/Contents/Resources/cli/ah`), not a Nix-store or
@@ -3256,8 +3456,9 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   this daemon's own profile; and the app bundle's own LaunchAgent was the
   product path for users without Nix, outside the fleet's module. The
   decisions above replace that route, and the bundle is now the fleet's
-  path too. Until AQ7 and BPP-M4 land, fleet Macs still run the old route,
-  so the Local Network defect below still applies to them.
+  path too. Until BPP-M4 lands and a pin carrying AQ7 reaches them, fleet
+  Macs still run the old route, so the Local Network defect below still
+  applies to them.
   - **macOS Local Network access.** macOS lets a process reach hosts on
     the local network only with the Local Network permission of the
     process it is charged to (its "responsible" process, inherited from
@@ -3295,8 +3496,8 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
   hand-over successor's inherited `PATH` is cleaned the same way. The spawning process may be a recorder of an old session, or a
   client of an old build that finds no daemon. Under `new-sessions`,
   runners on old builds live for days, and spawning from their own build
-  was the main source of downgrades. Once AQ7 lands, no spawn starts the
-  daemon on macOS. launchd starts it, an upgrade execs in place, and where
+  was the main source of downgrades. In builds with AQ7, no spawn starts
+  the daemon on macOS. launchd starts it, an upgrade execs in place, and where
   the bundle is installed its daemon binary runs (§ "Which binary a
   supervisor starts on macOS", above).
 - **Restarts keep live sessions running.** A daemon starting outside a
@@ -3401,7 +3602,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `removed_recorded_executable_falls_forward`                                                        | a `new-sessions` restart whose recorded executable was deleted moves to the current one and records why (OD-12)                                                                                                                                                                                                                                                                                                                 | LU-M6     |
 | `new_sessions_policy_leaves_running_sessions`                                                      | an install, then a safe checkpoint with the upgrade pending: no restart (agent PID and executable unchanged) and `ah session list` shows `pending agent`                                                                                                                                                                                                                                                                        | LU-M6     |
 | `upgrade_rollback_to_previous_executable`                                                          | a failing new executable leaves the session on the old one, `running`, with its native session files restored (OD-11)                                                                                                                                                                                                                                                                                                           | LU-M6     |
-| `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ai --ah-lite`-shaped session: the pane, `ai` and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                              | LU-M6     |
+| `agent_upgrade_keeps_the_pane_and_exit_status`                                                     | an eager upgrade of an `ah <agent>`-in-a-tmux-pane session: the pane, its launcher and the viewer process survive; a later final exit reports the agent's status                                                                                                                                                                                                                                                                | LU-M6     |
 | `old_runner_events_decode_in_the_successor`                                                        | an event stream recorded from the fleet's previous pin (golden bytes of every `SessionEvent` variant it sends inside `SessionEventSeq`) decodes in the current daemon with nothing dropped (LU-AREQ7)                                                                                                                                                                                                                           | LU-M5     |
 | `events_continue_across_runner_generations`                                                        | sequence numbers continue across a runner replacement with no gap or duplicate (LU-AREQ7)                                                                                                                                                                                                                                                                                                                                       | LU-M6     |
 | `input_before_the_fence_aborts_the_transition`                                                     | a keystroke between the checkpoint and the fence reaches the agent and postpones the upgrade                                                                                                                                                                                                                                                                                                                                    | LU-M6     |
@@ -3417,7 +3618,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `foreground_launch_survives_console_close_windows`                                                 | Windows: closing the console leaves the session running; the launch's viewer exits with the agent's status (with `foreground_launch_exit_status_is_the_agents_windows`)                                                                                                                                                                                                                                                         | LU-W1     |
 | `viewer_upgrade_in_place_windows` / `viewer_upgrade_falls_back_to_previous_build_windows`          | Windows: the viewer host replaces its child behind the placeholder; a broken build leaves the previous viewer                                                                                                                                                                                                                                                                                                                   | LU-W2     |
 | `eager_upgrade_resumes_conversation_<agent>_windows` / `checkpoint_not_blocked_by_watcher_windows` | Windows: the agent upgrade and checkpoint rules hold under a Job object                                                                                                                                                                                                                                                                                                                                                         | LU-W3     |
-| `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ai --ah-lite`-shaped sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                                 | LU-M7     |
+| `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ah <agent>`-in-a-tmux-pane sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                           | LU-M7     |
 
 _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-15, via the manager agent-upgrades):_
 `eager_upgrade_resumes_conversation_claude` is built end to end against the
@@ -3441,7 +3642,7 @@ advanced twice and the profile change in its rollback form.
 Serves: LU-AREQ5, LU-AREQ6.
 
 1. **Canary host, test sessions only.** On one host, in an isolated
-   `AH_HOME` with its own daemon, start three `ai --ah-lite`-shaped sessions
+   `AH_HOME` with its own daemon, start three `ah <agent>`-in-a-tmux-pane sessions
    (claude, codex, opencode) against the scenario mock, on build N. Install
    N+1 the way `home-switch` does (a new store path; the profile link moves),
    together with a newer version of one agent (claude). Run the procedure.
@@ -3550,11 +3751,13 @@ no autostart registration, and the first `ah` runs inside an agent's tree.
 - (a) `home-switch`, through the Home Manager module. _(recommended.)_
 - (b) The manager, after each `home-switch`.
 
-**Decided (2026-11-03):** (a). Once BPP-M4 and AQ7 land, the pin reaches a
+**Decided (2026-11-03):** (a). Once BPP-M4 lands (AQ7's code is on
+`agents`), the pin reaches a
 fleet Mac through the PKG-AREQ8 deploy of the signed bundle, not through
 `home-switch`'s activation of the Nix build, which the decision of
 2026-11-21 refuses while the bundle's daemon runs (§ Daemon replacement, "Which binary a supervisor
-starts on macOS").
+starts on macOS"). Hosts whose user daemon a NixOS system activation hands
+over are covered by the § Fleet Procedure amendment of LU-M7 (proposed).
 
 ### OD-9: Resuming an ended session
 
@@ -3762,10 +3965,14 @@ Those decisions take neither (a) nor (c) and give the substance of (b):
 
 Still to verify on a Mac, not decided here: that macOS charges a
 launchd-started daemon to itself for Local Network (the point D6 leaves
-unverified for the TCC grants as M7), and whether the permission must be
+unverified for the TCC grants as M7; step 5 of AQ7's live check on m3
+observes it, still pending on 2026-11-25:
+[AQ7](../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org)),
+and whether the permission must be
 approved again after an upgrade on a Mac without the bundle (whose daemon's
 identity changes with each build) or after an emergency-lane build. Until
-AQ7 and BPP-M4 land, fleet Macs run the superseded route, and the alert and
+BPP-M4 lands and a pin carrying AQ7 reaches them, fleet Macs run the
+superseded route, and the alert and
 the remedy it names stay as they are.
 
 ## Remote LLM Proxy Upgrades (proposed, awaiting operator approval)

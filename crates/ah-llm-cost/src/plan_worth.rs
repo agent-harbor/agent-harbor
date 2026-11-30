@@ -11,6 +11,7 @@
 //! and the join with the stored window readings is the server's.
 
 use crate::live_usage::UsageRecord;
+use crate::mix_rescale::{RequestMix, request_mix};
 use crate::prices::{PriceTable, PricingModifiers};
 use crate::session_cost::request_cost;
 
@@ -24,12 +25,15 @@ pub const OTHER_CLASS: &str = "other";
 /// belongs to no class the priors describe.
 ///
 /// The mapping is by the family name in the id, as the price table's rows are
-/// named by family: `opus` (Claude Opus), `sol` (GPT-6 Sol), `gemini-pro`
-/// (Gemini Pro), `grok-build` (Grok Build).
+/// named by family: `opus` (Claude Opus), `sonnet` (Claude Sonnet, whose prior
+/// is derived from the Opus row, `crate::plan_priors::prior_series`), `sol`
+/// (GPT-6 Sol), `gemini-pro` (Gemini Pro), `grok-build` (Grok Build).
 pub fn model_class(model: &str) -> Option<&'static str> {
     let model = model.to_ascii_lowercase();
     if model.contains("opus") {
         Some("opus")
+    } else if model.contains("sonnet") {
+        Some("sonnet")
     } else if model.contains("gpt-6-sol") || model.starts_with("sol") {
         Some("sol")
     } else if model.contains("gemini") && model.contains("pro") {
@@ -38,6 +42,16 @@ pub fn model_class(model: &str) -> Option<&'static str> {
         Some("grok-build")
     } else {
         None
+    }
+}
+
+/// The speed mode of a request's usage: `fast` when it reports the fast
+/// speed, else `standard` (`crate::plan_priors::FAST_MODE`, `STANDARD_MODE`).
+pub fn speed_mode(usage: &ah_domain_types::TokenUsage) -> &'static str {
+    if PricingModifiers::from_usage(usage).fast {
+        crate::plan_priors::FAST_MODE
+    } else {
+        crate::plan_priors::STANDARD_MODE
     }
 }
 
@@ -54,6 +68,9 @@ pub struct ServedRequest {
     pub class: &'static str,
     /// `fast` or `standard`.
     pub mode: &'static str,
+    /// Its tokens by kind and their rates, which the prior's mix rescale
+    /// reads (`crate::mix_rescale`); `None` when the table has no rates for it.
+    pub mix: Option<RequestMix>,
 }
 
 /// The served request of one usage record: `None` when the record names no
@@ -65,17 +82,14 @@ pub fn served_request(record: &UsageRecord, table: &PriceTable) -> Option<Served
     let class = model_class(&record.model).unwrap_or(OTHER_CLASS);
     let usage = record.usage.as_ref()?;
     let usd = request_cost(record, table).api_equivalent?;
-    let mode = if PricingModifiers::from_usage(usage).fast {
-        "fast"
-    } else {
-        "standard"
-    };
+    let mode = speed_mode(usage);
     Some(ServedRequest {
         account,
         at_ms: record.completed_at_ms,
         usd,
         class,
         mode,
+        mix: request_mix(record, table),
     })
 }
 
@@ -111,6 +125,7 @@ mod tests {
         assert_eq!(model_class("gpt-6-sol"), Some("sol"));
         assert_eq!(model_class("gemini-3.1-pro-preview"), Some("gemini-pro"));
         assert_eq!(model_class("grok-build-0.1"), Some("grok-build"));
+        assert_eq!(model_class("claude-sonnet-5-5"), Some("sonnet"));
         assert_eq!(model_class("claude-haiku-4-5"), None);
     }
 }

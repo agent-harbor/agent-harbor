@@ -96,6 +96,12 @@ from before the change upgrades in place
 a display can leave out the recommended desktop stack
 (`apt install --no-install-recommends agent-harbor`).
 
+On Debian and Fedora the recommended packages include the distribution's
+Chromium, which `--browser chromium` drives. On Ubuntu they do not: Ubuntu's
+`chromium` package only installs the Chromium snap (and `snapd`), so the
+package leaves it out. Install a Chromium yourself on Ubuntu if you want
+`--browser chromium`; without it the bundled Electron app is the browser.
+
 Native Linux packages use the ordinary package-manager upgrade path, such as
 `apt upgrade`, `dnf upgrade`, `apk upgrade`, or `pacman -Syu`.
 
@@ -129,7 +135,7 @@ a package manager.
 ## Homebrew, macOS, and Windows
 
 The intended model for Homebrew, macOS app or cask installs, and Windows
-NSIS/MSI installs is the same side-by-side/stable launcher behavior:
+MSI installs is the same side-by-side/stable launcher behavior:
 
 - Stage each version into a versioned payload location.
 - Keep stable launchers or service definitions pointing at the current version.

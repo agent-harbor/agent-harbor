@@ -15,7 +15,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, cleanup, fireEvent } from '@solidjs/testing-library';
 
-import { ActivityCard, type ActivityCardTypeLabel } from '../ActivityCard';
+import {
+  ActivityCard,
+  type ActivityCardTypeLabel,
+} from '@agent-harbor/webui-shared/components/task-details/ActivityCard';
 
 describe('M0.6: ActivityCard Component Tests', () => {
   afterEach(() => {

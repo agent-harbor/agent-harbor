@@ -23,6 +23,20 @@ Agent Memory is the persistence layer for experiential knowledge accumulated by 
 - Exposing memory management CLI commands (agents edit files directly).
 - Automatic decay/consolidation algorithms (agents tidy their own memory as part of regular task execution).
 
+## Relationship to the workspace knowledge base
+
+Proposed 2026-11-24. The
+[workspace knowledge base](Fleet-Balance/Operator-Remedies.md#the-workspace-knowledge-base)
+(`.ah/knowledge/`) holds workspace knowledge the operator has confirmed, in
+pages the manager maintains and links from its behavior files. Memory holds
+what agents noted for themselves. A memory note becomes knowledge only when
+an operator interview confirms it; dreaming sessions may read memory as
+evidence.
+
+## Relationship to the Manager Journal
+
+The [Manager Journal](Manager-Agent.md#memory-layers) is the Manager's own near-term memory: it is in every Manager session's seed and the Manager writes it as it works. Agent Memory is not in the seed. Worker sessions and the Manager read it on demand, and the Manager Journal's entries point into it where a note matters to a decision.
+
 ## Memory Directory Structure
 
 ```
@@ -163,7 +177,7 @@ Narrative records of what happened during specific tasks or sessions. Each episo
 
 ### Reading Memory
 
-The Manager Agent loads relevant memory files at session startup. The Semantic Index indexes all `.ah/memory/` files as `doc_type: "memory"`, so agents can also query memory semantically:
+Agents read memory files when a task calls for them: the `judgement` approval policy reads `expertise.md`, and an agent deciding how much to explain reads `preferences.md`. The Semantic Index indexes all `.ah/memory/` files as `doc_type: "memory"`, so agents can also query memory semantically:
 
 ```bash
 ah search --memory "authentication decisions"
@@ -173,7 +187,7 @@ This returns results from memory files only, ranked by semantic relevance. Witho
 
 ### Writing Memory
 
-At the end of each session, the Manager Agent writes relevant observations to the appropriate memory files. This is driven by prompt engineering: the agent's system prompt includes instructions to externalize important knowledge before the session ends.
+At the end of a session, an agent writes relevant observations to the appropriate memory files. This is driven by prompt engineering: the agent's system prompt includes instructions to externalize important knowledge before the session ends. The Manager records what it decided and saw in the Manager Journal and writes durable statements of the operator to the document that owns them ([FM-AREQ28](Manager-Agent.md#fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill)); it writes to memory only a note that fits no such document.
 
 Typical write triggers:
 
@@ -184,7 +198,7 @@ Typical write triggers:
 
 ### Consolidation
 
-Periodically (during regular task execution), the Manager Agent reviews the `episodes/` directory and consolidates old entries into the factual files. This is not a scheduled job; it happens naturally as part of the agent's heartbeat or task work when the episodes directory grows large.
+Periodically (during regular task execution), the agent that finds the `episodes/` directory large reviews it and consolidates old entries into the factual files. This is not a scheduled job; it happens naturally as part of the agent's heartbeat or task work when the episodes directory grows large.
 
 The consolidation process:
 
@@ -201,13 +215,13 @@ Memory files are indexed by the Semantic Index as documents with `doc_type: "mem
 
 - `ah search "auth system decisions"` returns results from both specs AND memory files.
 - `ah search --memory "preferred test framework"` limits search to memory files only.
-- The Manager Agent's context assembly queries memory via the same search infrastructure used for specs and documentation.
+- An agent that needs older notes queries memory via the same search infrastructure used for specs and documentation; [derived recall](Manager-Agent.md#-derived-recall-planned) may serve the Manager the same pointers at spawn.
 
 The Semantic Index watches the `.ah/memory/` directory for changes and re-indexes files automatically. Memory files are chunked and embedded the same way as any other markdown document.
 
 ### Context Assembly
 
-When the Manager Agent assembles context for a new session, it:
+When the system assembles context for a worker session that has no seed of its own, it:
 
 1. Loads `preferences.md` in full (always included).
 2. Queries the Semantic Index with the task prompt, filtered to `doc_type: "memory"`.
@@ -259,7 +273,7 @@ No CLI commands exist for memory management. Memory is managed by agents editing
 
 ## Crate Architecture
 
-Agent Memory has no dedicated crate. Memory files are plain markdown, and agents use standard file operations to read and write them. The Semantic Index (via `ah-doc-index`) indexes memory files alongside specs and documentation. The Manager Agent's prompt engineering (in the TypeScript loop driver) handles when and how to write and read memory.
+Agent Memory has no dedicated crate. Memory files are plain markdown, and agents use standard file operations to read and write them. The Semantic Index (via `ah-doc-index`) indexes memory files alongside specs and documentation. The agents' prompt engineering (in the TypeScript loop driver for the Manager's loop) handles when and how to write and read memory.
 
 The relevant code lives in:
 
@@ -269,6 +283,6 @@ The relevant code lives in:
 ## Cross-References
 
 - [Semantic Index](Semantic-Index.md) — indexes memory files for semantic recall
-- [Manager Agent](Manager-Agent.md) — reads and writes memory each session
+- [Manager Agent → Memory Layers](Manager-Agent.md#memory-layers) — where memory sits among the Manager's layers; the Manager Journal is its near-term memory
 - [Workspaces](Workspaces.md) — memory files live in the workspace's `.ah/memory/`
 - [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) — episodic memories from task execution

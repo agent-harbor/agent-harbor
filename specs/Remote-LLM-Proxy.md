@@ -571,8 +571,8 @@ response time, tokens, credential and rate-limit wait), `backends` (per
 
 Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
 names, window kinds and scopes, request outcomes, health states, switch
-reasons, shim outcomes, pass-on causes, backend names and the closed
-selection, admission and limit-event sets below; no token, token
+reasons, shim outcomes, pass-on causes, backend names, cold-cache causes
+and turn classes, and the closed selection, admission and limit-event sets below; no token, token
 digest, credential, device id or capture session id is exported.
 
 | Metric                                                                                                                                                                                                                                                        | Type           | Served by    |
@@ -591,12 +591,15 @@ digest, credential, device id or capture session id is exported.
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
 | `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
-| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17)                                                                                          | counter        | serve-remote |
+| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause,window}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17; `window`: MAS-AREQ9)                                                              | counter        | serve-remote |
 | `account_max_concurrent_sessions{agent,account}` (OBS-AREQ17)                                                                                                                                                                                                 | gauge          | serve-remote |
 | `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`, `account_limit_events_total{agent,window,cause}` (OBS-AREQ17)                                                                                                               | counter        | serve-remote |
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
 | `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
+| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; absent until the first cold turn)                                      | counter        | serve-remote |
+| `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
+| `account_tokens_total{agent,account,plan,direction}` (M6c; every served account's four series from the first scrape)                                                                                                                                          | counter        | serve-remote |
 | `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
@@ -604,8 +607,38 @@ digest, credential, device id or capture session id is exported.
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
 
 The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
-`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are proposed in
-[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and not exported yet.
+`usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in
+[Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and exported since EWS12
+([Usage metrics](#usage-metrics) below).
+
+`account_tokens_total{agent,account,plan,direction}` (operator decisions of 2026-11-23 and 2026-11-29,
+milestone M6c) counts the tokens of each request the proxy served, once per request, from the
+request's usage record ([LLM-Request-Capture.md § LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)): the
+same figures the plan-cost oracle prices, under the account the record names (the one the request's
+last attempt was sent on). `direction` is the window meter's token kind: `input` (neither read from
+nor written to a cache), `output`, `cache_read`, and `cache_creation` (every cache lifetime
+together). `plan` is the priced plan the account's recorded plan tier maps to, by the mapping the
+plan-worth listing uses ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Claude plan rows ..., and plan tiers mapped by evidence": `claude-pro`, `claude-max`, `claude-ultra`, `chatgpt-plus`, …), or
+`unmapped` for a tier that maps to no priced plan (an API-key account's among them) and for an account
+with no recorded tier; no raw tier string is a label. The proxy reads each account's tier from its
+own registry when it starts and again at every scrape (the registry telemetry's tier, else the one
+the stored credential names), and a request counts under the plan its account had then. An account
+whose credential file cannot be read keeps the plan it had, so a passing read error does not start
+new series; one the proxy has not resolved yet (added to the registry since the last scrape) counts
+as `unmapped`. It is counted where the record is made, not where it is
+posted, so a record the hub is sent again counts once, and a fault the proxy replayed on another
+account adds nothing (the request counts once, under the account that served it); a proxy-made answer
+serves no tokens. Its labels are bounded by the accounts the proxy serves: the plan is a function of
+the account, so each account has four series (exported at 0 from the first scrape for every
+configured account, so `increase()` sees the first request), and four more only for a plan it
+changed to while the proxy ran, which start at 0 while the old plan's keep their last value. No
+model, session or request is a label. Unlike `usage_tokens_total`, which counts every upstream
+exchange by the provider's wire figures, it counts the served requests the session's cost and the
+plan-cost estimate are built from. Its consumer is the fit of the window meter's weight per token
+kind under each hypothesis ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Mix rescale"), which reads it against `account_window_utilization_ratio`: the per-account series
+fit the hypotheses with a scale or weights per account, and `plan` those that share them by plan.
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -641,7 +674,9 @@ ordering by weekly reset changed which account was chosen and `false` otherwise
 name every other family carries; the family adds no other free text. Counters
 start again at zero with a restart. The latest binding of each account is also
 kept in the proxy host's store file `account-bindings.json`, which
-`ah credentials status` reads on that host; it is not a field of any API payload.
+`ah credentials status` reads on that host and from which the host uploads each
+account's latest record to the hub with its limit batches (EWS10,
+`specs/Account-Limits-Dashboard.md` § "Push: every collection point to the hub").
 
 The RLP-AREQ7 series exist only while they say something. `account_health_cause`
 has one sample, `1`, for the cause of an account's current unhealthy mark
@@ -703,7 +738,7 @@ session id, prompt, model or path.
   outside that group is `blocked` only when every one of them was refused. A
   share read from a percentage holds exactly 10% at 90% used (the comparison
   allows for the floating-point rounding of `1 - 0.90`).
-- `admission_decisions_total{agent,decision,cause}` counts one decision per
+- `admission_decisions_total{agent,decision,cause,window}` counts one decision per
   capture-session opening that reaches the admission stage; runtime switches are
   not openings, and named, affinity and associated bindings are bound without
   admission (`MAS-INV5`) and not counted. `deferred` is the
@@ -724,6 +759,16 @@ session id, prompt, model or path.
   `entitlement_unknown` (no entitlement check refuses an account today), and
   `denied` with `max_concurrent` (an opening whose candidates are all at their cap
   is bound as `cap_override` or waits, so the cap never refuses one).
+  `window` (`MAS-AREQ9`'s Observation: admissions and refusals by gating window)
+  is the window that gated the account the decision is about, `five_hour` or
+  `weekly` (`gating_window` of the admission library, `MAS-INV31`): for a
+  binding the admission stage ranked, the bound account's, whatever the
+  decision (`admitted`, `unavailable`, an override, `cap_override` included);
+  for `deferred` with `five_hour` or `weekly`, that cause's window (the gate
+  that refused the account the wait's eta belongs to). A decision about no one
+  account's gate is `none`: `denied`, the `max_concurrent` wait, and a
+  `load_fallback` binding (the stage did not rank it). Every window is exported
+  at `0` with every `decision` and `cause` pair, 90 series per agent.
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
   else the configured `max-concurrent-per-account`, for every account the proxy
@@ -763,8 +808,11 @@ session id, prompt, model or path.
   adds, when an account's account-wide weekly window enters a limit, the number of
   sessions live on the account at that instant. `five_hour_state` (`present`,
   `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
-  snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
-  `five_hour_state="absent"`.
+  snapshot the selection reads. `five_hour_state="absent"` selects the accounts
+  with no 5-hour limit; the weekly gate also decides an `unknown` account that
+  reports no window of 24 hours or less (`MAS-INV31`), which this label does not
+  tell apart from the other `unknown` accounts (per decision, the `window` label
+  of `admission_decisions_total` does).
 
 #### Usage metrics
 
@@ -928,6 +976,7 @@ in the file named.
 | Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q117 | Operator decisions, 2026-11-10: an unanswered introspection keeps a token's last good answer (kept across restarts); only a server answer ends it           | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
 | Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q127 | An ACP client's `codex-acp` (Q96) carries the user's hook trust as Q101 does, in the bridge's `CODEX_CONFIG` object; not the deprecated bridge              | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 
 ## Open Questions
 

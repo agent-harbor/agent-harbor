@@ -862,12 +862,14 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),
                 logs: "logs".into(),
             },
             priority: Default::default(),
+            origin_front_end: Default::default(),
             allowed_tools: None,
         }
     }
@@ -1264,6 +1266,7 @@ async fn ensure_unified_daemon(
         // capped this at 10s and failed to reach a healthy-but-slow daemon under
         // load.
         overall_timeout: ah_server::client::daemon_discovery_timeout(),
+        launchd_registration: None,
     };
 
     if matches!(mode, DaemonizeMode::Never) {
@@ -1276,7 +1279,7 @@ async fn ensure_unified_daemon(
         }
     }
 
-    let stream = ah_server::ensure_daemon_running(opts.clone())
+    let stream = crate::daemon::launchd_start::ensure_daemon_running(opts.clone())
         .await
         .context("ensuring unified daemon is running")?;
     drop(stream);
@@ -1429,6 +1432,7 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     // The same `[history] key-storage` the daemon honours, so this server
     // never migrates a configured Linux key file into the Secret Service.
     config.chat_history_key_storage = crate::chat_history_cmd::configured_history_key_storage();
+    config.history_index_features = crate::chat_history_cmd::configured_history_index_features();
     // And the same data-access policy (SDS6).
     config.data_access_policy = crate::data_access_cmd::configured_data_access_policy();
 
@@ -1449,8 +1453,10 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
 }
 
 pub(crate) fn rest_auth_from_env() -> AuthConfig {
-    let api_key = std::env::var("AH_API_KEY").ok();
-    let bearer = std::env::var("AH_JWT").ok().or_else(|| std::env::var("AH_BEARER").ok());
+    let api_key = ah_proc_contain::server_secrets::var("AH_API_KEY").ok();
+    let bearer = ah_proc_contain::server_secrets::var("AH_JWT")
+        .ok()
+        .or_else(|| ah_proc_contain::server_secrets::var("AH_BEARER").ok());
     if let Some(key) = api_key {
         AuthConfig {
             method: AuthMethod::api_key(key),
@@ -1884,6 +1890,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         origin: None,
         sub_session_launch: None,
         priority: None,
+        origin_front_end: None,
         allowed_tools: None,
     })
 }

@@ -19,8 +19,20 @@ export interface VoiceCaptureChunk {
 
 export interface VoiceCaptureStartOptions {
   chunkDurationMs?: number;
-  onChunk: (chunk: VoiceCaptureChunk) => void;
+  /** Bounded WAV chunks (the REST chunk bridge). Optional when `onSamples` streams instead. */
+  onChunk?: (chunk: VoiceCaptureChunk) => void;
+  /** Every block of raw samples as captured, at `sampleRateHz` (a live call's stream). */
+  onSamples?: (samples: Float32Array, sampleRateHz: number) => void;
   onCaptureState?: (state: 'listening' | 'user-speaking') => void;
+  /**
+   * The audio constraints for `getUserMedia`; `true` (the default) is the
+   * browser's defaults. A call asks for echo cancellation explicitly, since
+   * the talker's voice plays while the microphone is open.
+   * https://developer.mozilla.org/docs/Web/API/MediaTrackConstraints/echoCancellation
+   */
+  audio?: true | MediaTrackConstraints;
+  /** The ScriptProcessor block size: smaller is lower latency (a live call uses 1024). */
+  bufferSize?: 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384;
 }
 
 export interface VoiceCaptureController {
@@ -119,7 +131,7 @@ export async function startBrowserVoiceCapture(
   let stopped = false;
 
   try {
-    stream = await mediaDevices.getUserMedia({ audio: true });
+    stream = await mediaDevices.getUserMedia({ audio: options.audio ?? true });
     audioContext = new audioContextConstructor();
     const sampleRateHz = audioContext.sampleRate;
     const chunker = new PcmChunker(
@@ -127,7 +139,11 @@ export async function startBrowserVoiceCapture(
       options.chunkDurationMs ?? DEFAULT_CHUNK_DURATION_MS,
     );
     source = audioContext.createMediaStreamSource(stream);
-    processor = audioContext.createScriptProcessor(SCRIPT_PROCESSOR_BUFFER_SIZE, 1, 1);
+    processor = audioContext.createScriptProcessor(
+      options.bufferSize ?? SCRIPT_PROCESSOR_BUFFER_SIZE,
+      1,
+      1,
+    );
 
     processor.onaudioprocess = event => {
       if (stopped) {
@@ -135,8 +151,11 @@ export async function startBrowserVoiceCapture(
       }
       const input = event.inputBuffer.getChannelData(0);
       options.onCaptureState?.(hasAudibleSample(input) ? 'user-speaking' : 'listening');
-      for (const samples of chunker.push(input)) {
-        options.onChunk(createVoiceCaptureChunk(samples, sampleRateHz));
+      options.onSamples?.(input, sampleRateHz);
+      if (options.onChunk) {
+        for (const samples of chunker.push(input)) {
+          options.onChunk(createVoiceCaptureChunk(samples, sampleRateHz));
+        }
       }
     };
 

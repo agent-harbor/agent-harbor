@@ -44,9 +44,53 @@ pub struct RemoteSessionEntry {
     /// sessions it does not know yet. Kept when a later change leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// The front-end the session was started from (FES-AREQ10), from the
+    /// feed's frames and the session list alike; `unknown` from a server
+    /// that predates it.
+    #[serde(default)]
+    pub origin_front_end: ah_domain_types::OriginFrontEnd,
+    /// The machine the session runs on (its `workspace.host`), from the
+    /// feed's frames and the session list alike, when its server knows it.
+    /// Kept when a later change leaves it out, like `executor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// What a front-end shows the session as (its server's frames and
+    /// list): the prompt's first line, description, handle and branch, and
+    /// what its machine withholds. Each kept when a later change leaves it
+    /// out (FES-AREQ9: a fleet session is shown as its server shows it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<ah_rest_api_contract::SessionHandleView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<String>,
 }
 
 impl RemoteSessionEntry {
+    /// Keep the display fields `existing` knows and this entry leaves out (a
+    /// frame from an older server, a removal's last state).
+    fn keep_display_fields_of(&mut self, existing: &RemoteSessionEntry) {
+        if self.title.is_none() {
+            self.title = existing.title.clone();
+        }
+        if self.description.is_none() {
+            self.description = existing.description.clone();
+        }
+        if self.handle.is_none() {
+            self.handle = existing.handle.clone();
+        }
+        if self.branch.is_none() {
+            self.branch = existing.branch.clone();
+        }
+        if self.withheld.is_empty() {
+            self.withheld = existing.withheld.clone();
+        }
+    }
+
     /// The entry a lifecycle change on `server` describes.
     pub fn from_event(server: &str, event: &SessionLifecycleEvent) -> Self {
         Self {
@@ -59,6 +103,13 @@ impl RemoteSessionEntry {
             updated_at: event.updated_at,
             ended_at: event.ended_at,
             executor: event.executor.clone(),
+            origin_front_end: event.origin_front_end.clone(),
+            host: event.host.clone(),
+            title: event.title.clone(),
+            description: event.description.clone(),
+            handle: event.handle.clone(),
+            branch: event.branch.clone(),
+            withheld: event.withheld.clone(),
         }
     }
 
@@ -78,6 +129,13 @@ impl RemoteSessionEntry {
             updated_at: Some(session.updated_at),
             ended_at: session.ended_at,
             executor: None,
+            origin_front_end: session.origin_front_end.clone(),
+            host: session.workspace.host.clone(),
+            title: ah_rest_api_contract::session_title(session),
+            description: session.description.clone(),
+            handle: session.handle.clone(),
+            branch: session.vcs.branch.clone(),
+            withheld: session.withheld.clone(),
         }
     }
 }
@@ -87,8 +145,10 @@ impl RemoteSessionEntry {
 pub enum IndexChange {
     /// A session was added or its state changed; `kind` is the lifecycle
     /// change that did it (`None`: a resync listed it).
+    /// The entry is boxed: it carries the session's display fields, so the
+    /// other variants would otherwise each take its size.
     Upserted {
-        entry: RemoteSessionEntry,
+        entry: Box<RemoteSessionEntry>,
         kind: Option<SessionLifecycleKind>,
     },
     /// A session left the index (deleted on its server, or absent from a
@@ -244,10 +304,12 @@ impl RemoteSessionIndex {
                     // A session does not lose its executor because a frame
                     // (a removal's last state, an older server) omits it.
                     entry.executor = entry.executor.or_else(|| existing.executor.clone());
+                    entry.host = entry.host.or_else(|| existing.host.clone());
+                    entry.keep_display_fields_of(existing);
                 }
                 state.entries.insert(key, entry.clone());
                 Some(IndexChange::Upserted {
-                    entry,
+                    entry: Box::new(entry),
                     kind: Some(event.kind),
                 })
             }
@@ -282,12 +344,21 @@ impl RemoteSessionIndex {
                 let key = (server.to_string(), entry.session_id.clone());
                 // The session list does not carry the executor: keep the one
                 // the feed (or an earlier lookup) already named.
+                if entry.host.is_none() {
+                    entry.host = state.entries.get(&key).and_then(|e| e.host.clone());
+                }
+                if let Some(existing) = state.entries.get(&key) {
+                    entry.keep_display_fields_of(existing);
+                }
                 if entry.executor.is_none() {
                     entry.executor = state.entries.get(&key).and_then(|e| e.executor.clone());
                 }
                 if state.entries.get(&key) != Some(&entry) {
                     state.entries.insert(key, entry.clone());
-                    changes.push(IndexChange::Upserted { entry, kind: None });
+                    changes.push(IndexChange::Upserted {
+                        entry: Box::new(entry),
+                        kind: None,
+                    });
                 }
             }
             changes.push(IndexChange::Resynced {
@@ -314,7 +385,10 @@ impl RemoteSessionIndex {
             }
             state.entries.insert(key, entry.clone());
         }
-        let _ = self.inner.changes.send(IndexChange::Upserted { entry, kind: None });
+        let _ = self.inner.changes.send(IndexChange::Upserted {
+            entry: Box::new(entry),
+            kind: None,
+        });
         true
     }
 
@@ -365,6 +439,13 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: None,
+            origin_front_end: Default::default(),
+            host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
             at: Utc::now(),
         }
     }
@@ -380,6 +461,13 @@ mod tests {
             updated_at: None,
             ended_at: None,
             executor: None,
+            origin_front_end: Default::default(),
+            host: None,
+            title: None,
+            description: None,
+            handle: None,
+            branch: None,
+            withheld: Vec::new(),
         }
     }
 
@@ -418,6 +506,100 @@ mod tests {
             index.get("s-1").and_then(|e| e.executor).as_deref(),
             Some("exec-a")
         );
+    }
+
+    /// FES-AREQ9: a fleet session's display fields (title, description,
+    /// branch, withheld) come from its frames and survive a later frame and
+    /// a resync entry that leave them out, as the executor does. Negative
+    /// control: a frame that names a new title replaces the old one.
+    ///
+    /// @tag front-end-surfaces
+    /// @spec specs/Session-Lifecycle.md#every-session-on-the-lifecycle-feed-fes-m0
+    #[test]
+    fn display_fields_survive_changes_and_resyncs_that_omit_them() {
+        let index = RemoteSessionIndex::new();
+        let mut created = event(
+            SessionLifecycleKind::SessionCreated,
+            "s-1",
+            SessionStatus::Running,
+        );
+        created.title = Some("fix the parser".to_string());
+        created.description = Some("parser work".to_string());
+        created.branch = Some("fes/parser".to_string());
+        created.withheld = vec!["workspace".to_string()];
+        index.apply("hub", &created);
+        let mut later = event(
+            SessionLifecycleKind::SessionCompleted,
+            "s-1",
+            SessionStatus::Completed,
+        );
+        index.apply("hub", &later);
+        let entry = index.get("s-1").expect("listed");
+        assert_eq!(entry.title.as_deref(), Some("fix the parser"));
+        assert_eq!(entry.description.as_deref(), Some("parser work"));
+        assert_eq!(entry.branch.as_deref(), Some("fes/parser"));
+        assert_eq!(entry.withheld, vec!["workspace".to_string()]);
+        index.replace_server(
+            "hub",
+            vec![self::entry("hub", "s-1", SessionStatus::Completed)],
+        );
+        assert_eq!(
+            index.get("s-1").and_then(|e| e.title).as_deref(),
+            Some("fix the parser")
+        );
+        later.title = Some("fix the lexer".to_string());
+        index.apply("hub", &later);
+        assert_eq!(
+            index.get("s-1").and_then(|e| e.title).as_deref(),
+            Some("fix the lexer")
+        );
+    }
+
+    /// Hub Hot-Path Performance L9: a session placed after it was created
+    /// is published as `session_status_changed` with its status unchanged
+    /// and the new executor. It is an upsert of the one entry: the status
+    /// does not move, nothing the entry knew is lost, and the executor is
+    /// the new one.
+    #[test]
+    fn an_executor_only_change_upserts_the_entry_without_a_status_change() {
+        let index = RemoteSessionIndex::new();
+        let mut running = event(
+            SessionLifecycleKind::SessionCreated,
+            "s-1",
+            SessionStatus::Running,
+        );
+        running.repo = Some("repo-a".to_string());
+        running.created_at = Some(Utc::now());
+        index.apply("hub", &running);
+        let before = index.get("s-1").expect("listed");
+        let mut changes = index.subscribe();
+
+        let mut placed = running.clone();
+        placed.kind = SessionLifecycleKind::SessionStatusChanged;
+        placed.previous_status = Some(SessionStatus::Running);
+        placed.agent = None;
+        placed.repo = None;
+        placed.created_at = None;
+        placed.executor = Some("exec-a".to_string());
+        index.apply("hub", &placed);
+
+        assert_eq!(index.sessions().len(), 1, "one entry, not a second");
+        let after = index.get("s-1").expect("listed");
+        assert_eq!(after.status, SessionStatus::Running, "no status regression");
+        assert_eq!(after.executor.as_deref(), Some("exec-a"));
+        assert_eq!(
+            (after.agent, after.repo, after.created_at),
+            (before.agent, before.repo, before.created_at),
+            "what the frame omits is kept"
+        );
+        match changes.try_recv().expect("one change") {
+            IndexChange::Upserted { entry, .. } => {
+                assert_eq!(entry.status, SessionStatus::Running);
+                assert_eq!(entry.executor.as_deref(), Some("exec-a"));
+            }
+            other => panic!("an upsert, not {other:?}"),
+        }
+        assert!(changes.try_recv().is_err(), "and only one");
     }
 
     #[test]

@@ -50,15 +50,16 @@ use ah_process_output::ReliableOutput as _;
 use ah_project_materializer::protocol::{PathSelection, Plan, ResolutionSnapshot};
 use ah_project_materializer::snapshots::SnapshotStore;
 use ah_rest_api_contract::{ContractContraction, ContractPathFocus};
-use ah_session_view::focus::{apply_focus, verify_focus};
-use ah_session_view::{
-    ExecutorPlacement, PublishedSessionView, SessionViewError, SessionViewRequest, ViewPathFocus,
+use ah_session_subset::focus::{apply_focus, verify_focus};
+use ah_session_subset::{
+    CacheDelivery, ExecutorPlacement, PublishedSessionSubset, SessionSubsetError,
+    SessionSubsetRequest, ViewPathFocus,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::definition::{FOCUS_ONLY, Selection};
 use crate::prepare::{
-    PlannedSelection, PrepareError, Preparer, Publication, SessionCacheBackends,
+    PlannedSelection, PrepareError, Preparer, Publication, SessionCacheBackends as _,
     ShippedSessionBackends, UpdaterKey, baseline_id, io_error,
 };
 
@@ -109,7 +110,7 @@ pub struct SessionStart<'a> {
 pub struct PreparedSession {
     /// The published view (WA3); its first sandboxed command is started
     /// through it.
-    pub view: PublishedSessionView,
+    pub view: PublishedSessionSubset,
     /// The baseline the view is an instance of.
     pub baseline_id: String,
     /// The session's cache artifact.
@@ -214,6 +215,7 @@ pub fn plan_path_contraction(
         removed_artifacts,
         rebuilt_artifacts,
         reason,
+        removal_reasons: BTreeMap::new(),
         focus,
     })
 }
@@ -285,12 +287,12 @@ fn refuse_enforced_path_focus(
 ) -> Result<(), PrepareError> {
     match &record.focus {
         Some(focus) if placement == ExecutorPlacement::Hosted => Err(PrepareError::Baseline(
-            SessionViewError::EnforcedPathIsolation {
+            SessionSubsetError::EnforcedPathIsolation {
                 repository: focus.repository.clone(),
             },
         )),
         Some(focus) if focus.isolation != FOCUS_ONLY => Err(PrepareError::Baseline(
-            SessionViewError::EnforcedPathIsolation {
+            SessionSubsetError::EnforcedPathIsolation {
                 repository: focus.repository.clone(),
             },
         )),
@@ -417,6 +419,19 @@ fn restricted(
     restricted
 }
 
+/// A publication's closure as its materializer plans it
+/// ([`Preparer::closure_dependencies`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClosurePlan {
+    /// Each closure repository and the closure repositories it depends on
+    /// (sorted).
+    pub dependencies: BTreeMap<String, Vec<String>>,
+    /// The workspace source and every closure repository's remote, as the
+    /// snapshot records them (a single-tenant executor lets the confined
+    /// fetches read the local ones).
+    pub remotes: Vec<String>,
+}
+
 /// The remaining selection's checked plan and the snapshot it was planned
 /// from ([`Preparer::plan_remaining`]).
 struct RemainingPlan {
@@ -507,12 +522,16 @@ impl Preparer {
             repository: focus.repository.clone(),
             prefixes: focus.prefixes.clone(),
         });
-        let expected = plan_path_contraction(
+        let mut expected = plan_path_contraction(
             &publication,
             &record.remaining_repositories,
             focus_request.as_ref(),
             record.reason.as_deref(),
         )?;
+        // Admission's per-repository explanation (NSP5) is not derived from
+        // the publication; sealing checked that it names exactly the removed
+        // repositories.
+        expected.removal_reasons = record.removal_reasons.clone();
         if &expected != record {
             return Err(PrepareError::Contraction(format!(
                 "the contraction record of the admitted contract does not match starting point \
@@ -581,7 +600,14 @@ impl Preparer {
             }
         };
 
-        let view = self.views.prepare(&SessionViewRequest {
+        // The artifact is exported here, on the host, and imported into the
+        // instance's cache store by the finishing helper inside the branch
+        // (WA3b), before the instance is published: under interpose the
+        // branch is visible only to processes bound to it.
+        let staging = tempfile::TempDir::new_in(self.state.root())
+            .map_err(|error| io_error("stage the session's cache bundle", error))?;
+        let delivery = self.export_for_delivery(&artifact, staging.path())?;
+        let view = self.views.prepare(&SessionSubsetRequest {
             session_id: start.session_id.clone(),
             baseline_id: baseline.clone(),
             selection: remaining,
@@ -590,14 +616,10 @@ impl Preparer {
             host_os: start.host_os.clone(),
             fallback: None,
             focus: focus.as_ref().map(PlannedFocus::view),
+            cache: Some(delivery),
         })?;
+        drop(staging);
         let cache_dir = view.session_root().join(SESSION_CACHE_DIR);
-        if let Err(error) = self.deliver(&artifact, &cache_dir) {
-            // The instance never reaches a session: end it so cleanup
-            // removes it with whatever was imported.
-            let _ = self.views.end_session(&view.record().id);
-            return Err(error);
-        }
         Ok(PreparedSession {
             view,
             baseline_id: baseline,
@@ -880,6 +902,89 @@ impl Preparer {
         })
     }
 
+    /// The dependency edges of `publication`'s closure: each closure
+    /// repository and the closure repositories it depends on, planned (not
+    /// materialized) from the publication's recorded resolution snapshot.
+    /// Admission reads them to offer a contraction that keeps the closure
+    /// closed (`specs/Named-Starting-Points.md` § "Eligibility at admission
+    /// (NSP5)"). A publication without a recorded snapshot is refused, as
+    /// [`Self::start_session`] refuses it.
+    pub async fn closure_dependencies(
+        &self,
+        publication: &Publication,
+    ) -> Result<ClosurePlan, PrepareError> {
+        let snapshot = self.publication_snapshot(publication)?;
+        let selection = Selection::Repositories {
+            repositories: publication.closure.clone(),
+        };
+        let planned = self.plan_selection(&selection, &snapshot).await?;
+        let closure: BTreeSet<&String> = publication.closure.iter().collect();
+        let mut dependencies = BTreeMap::new();
+        let mut remotes = vec![snapshot.source.repository.clone()];
+        for repository in &planned.plan.repositories {
+            remotes.push(repository.url.clone());
+            if !closure.contains(&repository.id) {
+                return Err(PrepareError::Contraction(format!(
+                    "the plan of starting point {}'s closure holds {}, which its publication \
+                     does not; prepare it again",
+                    publication.key.starting_point, repository.id
+                )));
+            }
+            let mut depends_on: Vec<String> = repository
+                .depends_on
+                .iter()
+                .filter(|dependency| closure.contains(dependency))
+                .cloned()
+                .collect();
+            depends_on.sort();
+            depends_on.dedup();
+            dependencies.insert(repository.id.clone(), depends_on);
+        }
+        for id in &publication.closure {
+            dependencies.entry(id.clone()).or_default();
+        }
+        Ok(ClosurePlan {
+            dependencies,
+            remotes,
+        })
+    }
+
+    /// End the prepared session of `session_id` that started from `key`
+    /// under `contraction`, when its preparation outlived the
+    /// [`PreparedSession`] handle (an executor that releases the session
+    /// later, by id): its instances are marked ended, then removed with every
+    /// contracted baseline of its remaining selection no other session uses.
+    /// `Ok(false)` when no instance of the session exists.
+    pub fn end_session_of(
+        &self,
+        key: &UpdaterKey,
+        session_id: &str,
+        contraction: &ContractContraction,
+    ) -> Result<bool, PrepareError> {
+        let mut ended = false;
+        for instance in self.views.instances()? {
+            if instance.session_id == session_id {
+                self.views.end_session(&instance.id)?;
+                ended = true;
+            }
+        }
+        if !ended {
+            return Ok(false);
+        }
+        // A contracted baseline exists for a removal or a path focus (NSP6),
+        // as in `start_session`; the full selection has none.
+        if !contraction.removed_repositories.is_empty() || contraction.focus.is_some() {
+            let contracted = self.contracted_key(
+                key,
+                &contraction.remaining_repositories,
+                contraction.focus.as_ref(),
+            )?;
+            self.retire_replaced(&contracted, "")?;
+        }
+        self.views.cleanup(&[])?;
+        Ok(true)
+    }
+
     /// The updater key of `key`'s contracted baselines for `remaining`.
     fn contracted_key(
         &self,
@@ -954,13 +1059,15 @@ impl Preparer {
         Ok((baseline, artifact))
     }
 
-    /// Import `artifact` into the session's own cache store `cache_dir`
-    /// through a bundle the executor's backend exports: the store then holds
-    /// exactly that artifact.
-    fn deliver(&self, artifact: &Artifact, cache_dir: &Path) -> Result<(), PrepareError> {
-        let staging = tempfile::TempDir::new_in(self.state.root())
-            .map_err(|error| io_error("stage the session's cache bundle", error))?;
-        let bundle = staging.path().join("artifact.bundle");
+    /// Export `artifact` into a bundle under `staging` for the finishing
+    /// helper to import into the instance's cache store
+    /// ([`import_session_cache`]).
+    fn export_for_delivery(
+        &self,
+        artifact: &Artifact,
+        staging: &Path,
+    ) -> Result<CacheDelivery, PrepareError> {
+        let bundle = staging.join("artifact.bundle");
         let exported = self.backend.export(ExportParams {
             artifacts: vec![artifact.identity.clone()],
             destination: bundle.to_string_lossy().into_owned(),
@@ -972,27 +1079,45 @@ impl Preparer {
                 artifact.identity, exported.artifacts
             )));
         }
-        std::fs::create_dir_all(cache_dir)
-            .map_err(|error| io_error(format!("create {}", cache_dir.display()), error))?;
-        let session_backend = match &self.session_backends {
-            Some(backends) => backends.open(cache_dir)?,
-            None => ShippedSessionBackends(self.backend.describe()?.mode).open(cache_dir)?,
-        };
-        let imported = session_backend.import(ImportParams {
-            bundle: exported.bundle,
+        Ok(CacheDelivery {
+            dir: SESSION_CACHE_DIR.to_string(),
+            mode: self.backend.describe()?.mode.as_str().to_string(),
+            bundle: PathBuf::from(exported.bundle),
             digest: exported.digest,
-        })?;
-        let identities: BTreeMap<&String, &Artifact> =
-            imported.artifacts.iter().map(|a| (&a.identity, a)).collect();
-        if identities.len() != 1 || !identities.contains_key(&artifact.identity) {
-            return Err(PrepareError::Backend(format!(
-                "the session's cache store imported {:?}, not exactly {}",
-                identities.keys().collect::<Vec<_>>(),
-                artifact.identity
-            )));
-        }
-        Ok(())
+            identity: artifact.identity.clone(),
+        })
     }
+}
+
+/// Import a delivered cache artifact into the session's cache store at
+/// `cache_dir`, opened with the shipped backend of the delivery's mode: what
+/// `ah agent workspace finish-subset` does inside the instance's branch. The
+/// import must yield exactly the delivered artifact.
+pub fn import_session_cache(
+    cache_dir: &Path,
+    delivery: &CacheDelivery,
+) -> Result<(), PrepareError> {
+    let mode: CacheMode = serde_json::from_value(serde_json::Value::String(delivery.mode.clone()))
+        .map_err(|error| {
+            PrepareError::Backend(format!("unknown cache mode {:?}: {error}", delivery.mode))
+        })?;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|error| io_error(format!("create {}", cache_dir.display()), error))?;
+    let session_backend = ShippedSessionBackends(mode).open(cache_dir)?;
+    let imported = session_backend.import(ImportParams {
+        bundle: delivery.bundle.to_string_lossy().into_owned(),
+        digest: delivery.digest.clone(),
+    })?;
+    let identities: BTreeMap<&String, &Artifact> =
+        imported.artifacts.iter().map(|a| (&a.identity, a)).collect();
+    if identities.len() != 1 || !identities.contains_key(&delivery.identity) {
+        return Err(PrepareError::Backend(format!(
+            "the session's cache store imported {:?}, not exactly {}",
+            identities.keys().collect::<Vec<_>>(),
+            delivery.identity
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1000,7 +1125,7 @@ mod tests {
     //! # Mocks
     //!
     //! None. The missing-snapshot refusal test uses the real preparation
-    //! state, the shipped composable backend and a session-view store on a
+    //! state, the shipped composable backend and a session-subset store on a
     //! temporary directory; its materializer client names the test binary
     //! itself as its program, which is never run: the refusal comes before
     //! anything is planned or materialized, and that is what the test shows.
@@ -1013,7 +1138,7 @@ mod tests {
     use ah_project_materializer::{
         PreparerDirs, PreparerOptions, ProjectMaterializerClient, ProjectMaterializerPreparer,
     };
-    use ah_session_view::SessionViewStore;
+    use ah_session_subset::SessionSubsetStore;
 
     /// Poll `future` once: it must be ready (the refusal it is expected to
     /// return comes before its first await point that could suspend).
@@ -1035,7 +1160,7 @@ mod tests {
         let state = PreparationState::open(dir.path().join("state")).expect("state");
         let backend = shipped_backend(&state, CacheMode::Composable).expect("backend");
         let described = ah_cache_algebra::CacheBackend::describe(&backend).expect("describe");
-        let views = SessionViewStore::new(state.views_dir(), None).expect("views");
+        let views = SessionSubsetStore::new(state.subsets_dir(), None).expect("views");
         let program = std::env::current_exe().expect("test binary");
         let client = ProjectMaterializerClient::new(ProjectMaterializerDescriptor {
             id: "unused".to_string(),

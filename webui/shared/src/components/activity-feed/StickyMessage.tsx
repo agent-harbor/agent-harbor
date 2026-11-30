@@ -5,14 +5,15 @@
  * FST-B-30: the human message in effect sticks to the top of the feed
  * feed's scroll area. The latest human row (`[data-row-kind=user]`, self or
  * another operator) whose top has reached the top of the visible feed
- * (within the scroller's `scroll-padding-top`, the 32 px band + 4) is
+ * (within the scroller's `scroll-padding-top`, the 32 px band + its 12 px
+ * opaque mask) is
  * shown collapsed: the bubble's geometry (its left and right edges, the
  * avatar on the right in the avatar column), tint and edge, the name, one
  * ellipsized line, its time; 32 px in all, a soft fade below it. While any
  * part of the message itself is still visible below the band no copy is
  * shown; the next human message reaching the top replaces it (sticky
  * section headers). A click or Enter scrolls to the message (smooth unless
- * reduced motion) and opens it.
+ * motion is off) and opens it.
  *
  * It is an overlay: a zero-height `position: sticky` anchor at the top of
  * the scroller, so nothing reflows. The page's outstanding feedback rows
@@ -26,16 +27,20 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import { PersonMark, authorColor } from './marks.js';
+import { motionDuration, motionEnabled, scrollBehavior } from '../../lib/motion.js';
 import type { FeedItem } from '../../lib/activity-feed/feed-items.js';
 import type { Expansion } from './expansion.js';
 
 /** The bar's band at the top of the scroller, px (≤ 32, FST-B-30). */
 export const STICKY_ZONE = 32;
+/** The opaque strip under the band before its fade, px (sticky-message.css). */
+const MASK_OPAQUE = 12;
 /**
- * The scroller's `scroll-padding-top`: a jump puts a row's top 4 px under
- * the band. A human row whose top is within it counts as at the top.
+ * The scroller's `scroll-padding-top`: a jump puts a row's top just under
+ * the band's opaque mask. A human row whose top is within it counts as at
+ * the top.
  */
-const SCROLL_PAD = STICKY_ZONE + 4;
+const SCROLL_PAD = STICKY_ZONE + MASK_OPAQUE;
 /** The cross-fade (≤ 120 ms, FST-B-30). */
 const FADE_MS = 120;
 
@@ -48,9 +53,6 @@ export interface StickyMessageProps {
   /** Called before the jump (the harness leaves follow mode). */
   onJump?: () => void;
 }
-
-const reducedMotion = () =>
-  typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /** One line of a message: markdown markers and whitespace runs dropped. */
 function oneLine(text: string): string {
@@ -82,10 +84,10 @@ export function StickyMessage(props: StickyMessageProps) {
     const was = current();
     if (id === was) return;
     clearTimeout(leaveTimer);
-    if (was && !reducedMotion()) {
+    if (was && motionEnabled()) {
       // A swap cross-fades: the old copy fades out under the new one.
       setLeaving(was);
-      leaveTimer = setTimeout(() => setLeaving(undefined), FADE_MS);
+      leaveTimer = setTimeout(() => setLeaving(undefined), motionDuration(FADE_MS));
     } else setLeaving(undefined);
     setCurrent(id);
   };
@@ -146,7 +148,7 @@ export function StickyMessage(props: StickyMessageProps) {
     if (item && item.moreLines > 0 && expansion.level(id) === 0) expansion.setLevel(id, 1);
     // After the open has laid out: the row's top under the zone (scroll-padding-top).
     requestAnimationFrame(() => {
-      row.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'instant' : 'smooth' });
+      row.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
       const target =
         row.tabIndex >= 0
           ? row

@@ -504,6 +504,8 @@ fn cmd_create(name: &str, import_from: Option<&str>, json_output: bool) -> Resul
             metadata_path.display()
         )
     })?;
+    // A profile created after a site pack was enabled gets its rules.
+    crate::browser_site_pack::apply_enabled_pack_rules(&profile_dir)?;
 
     if json_output {
         println!(

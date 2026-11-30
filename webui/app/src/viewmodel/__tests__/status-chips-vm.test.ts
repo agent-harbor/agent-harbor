@@ -38,15 +38,18 @@ import {
   replayedSessionSummary,
 } from '@agent-harbor/webui-shared/viewmodel/__fixtures__/usage-summary';
 import {
+  API_EQUIVALENT_TOOLTIP,
+  REAL_COST_TOOLTIP,
   StatusChipsVM,
   contextUsagePopup,
+  withoutByModel,
   costPopup,
   formatMicroUsd,
   formatWindow,
   statusChips,
   type StatusChipsServices,
   type UsageSummaryHandlers,
-} from '../status-chips-vm';
+} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 
 /** The stub services: records every request and exposes the stream's handlers. */
 function stubServices(stored: boolean | undefined = undefined) {
@@ -115,7 +118,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
 
     await vm.setShowRealCost(false);
     // The API-equivalent figure is never approximate.
-    expect(texts(vm)).toEqual(['cost=$0.61', 'rate=$2.49/h', 'context=3% ctx']);
+    expect(texts(vm)).toEqual(['cost=$0.61 API', 'rate=$2.49/h API', 'context=3% ctx']);
   });
 
   it('shows no ~ when realApproximate is false (negative control)', async () => {
@@ -130,7 +133,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
     expect(texts(vm).slice(0, 2)).toEqual(['cost=~$0.41', 'rate=~$1.80/h']);
 
     await vm.setShowRealCost(false);
-    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61', 'rate=$2.49/h']);
+    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61 API', 'rate=$2.49/h API']);
     expect(requests.preferenceWrites).toEqual([false]);
 
     await vm.toggleShowRealCost();
@@ -148,7 +151,7 @@ describe('the chips (WPAR-AREQ1, WPAR-AREQ2)', () => {
     const { vm } = await connected(false, planSessionSummary());
     await settle();
     expect(vm.state.showRealCost).toBe(false);
-    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61', 'rate=$2.49/h']);
+    expect(texts(vm).slice(0, 2)).toEqual(['cost=$0.61 API', 'rate=$2.49/h API']);
   });
 
   it('a click made before the stored choice arrived is not overwritten by it', async () => {
@@ -395,11 +398,17 @@ describe('the cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)', () => {
       ['API-equivalent cost', '$0.61'],
     ]);
     expect(real.figures[0]!.basis).toEqual([
-      'API key: real = API-equivalent (6 requests)',
+      'API key: real = API-equivalent (4 requests)',
       'subscription: no plan cost yet (2 requests)',
+      'subscription: share of the plan price (2 requests)',
       '~: API-equivalent where no real cost is known',
     ]);
     expect(real.figures[1]!.basis).toEqual(['list prices, table 2026-11-10.1']);
+    // WUI-AREQ1: the real figure is the subscription-equivalent one, the other is
+    // labelled as an API-rate equivalent, each name with its tooltip.
+    expect(real.figures.map(f => f.title)).toEqual([REAL_COST_TOOLTIP, API_EQUIVALENT_TOOLTIP]);
+    expect(REAL_COST_TOOLTIP).toMatch(/^Subscription-equivalent: .*share of the plan's price/);
+    expect(API_EQUIVALENT_TOOLTIP).toMatch(/^API-rate equivalent: .*API list prices/);
 
     const api = costPopup(planSessionSummary(), false);
     expect(api.showRealCost).toBe(false);
@@ -413,8 +422,8 @@ describe('the cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)', () => {
     const popup = costPopup(planSessionSummary(), true);
     expect(popup.rate.heading).toBe('Spending rate (last 5 min)');
     expect(popup.rate.rows).toEqual([
-      { label: 'Real cost', value: '~$1.80/h' },
-      { label: 'API-equivalent cost', value: '$2.49/h' },
+      { label: 'Real cost', value: '~$1.80/h', title: REAL_COST_TOOLTIP },
+      { label: 'API-equivalent cost', value: '$2.49/h', title: API_EQUIVALENT_TOOLTIP },
     ]);
     // The history of the real figure is the one the fixture carries for it.
     expect(popup.rate.history).toEqual(planSessionSummary().rate.history.realMicroUsdPerHour);
@@ -442,6 +451,10 @@ describe('the cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)', () => {
       { label: 'Subagents', value: '$0.05' },
     ]);
     expect(byKind!.heading).toBe('By token kind (API-equivalent)');
+    expect(byKind!.title).toBe(API_EQUIVALENT_TOOLTIP);
+    // In the real figure the other sections are unlabelled and carry no API tooltip.
+    expect([byRole!.heading, byAccount!.heading]).toEqual(['By role', 'By account']);
+    expect(byModel!.title).toBeUndefined();
     expect(byKind!.rows).toEqual([
       { label: 'Uncached input', value: '$0.02' },
       { label: 'Cache reads', value: '$0.01' },
@@ -485,6 +498,45 @@ describe('the cost popup (SVSB-AREQ6, SVSB-AREQ10, § Cost popup)', () => {
       'Partial: some requests may be missing',
       'Estimated: a response stream was cut',
     ]);
+  });
+
+  it('labels every breakdown as API-equivalent when that figure is shown (WUI-AREQ1)', () => {
+    const popup = costPopup(planSessionSummary(), false);
+    expect(popup.breakdowns.map(section => [section.heading, section.title])).toEqual([
+      ['By model (API-equivalent)', API_EQUIVALENT_TOOLTIP],
+      ['By role (API-equivalent)', API_EQUIVALENT_TOOLTIP],
+      ['By token kind (API-equivalent)', API_EQUIVALENT_TOOLTIP],
+      ['By account (API-equivalent)', API_EQUIVALENT_TOOLTIP],
+    ]);
+    // The page's own per-model table replaces "By model" in either figure.
+    for (const shown of [true, false]) {
+      const headings = withoutByModel(costPopup(planSessionSummary(), shown)).breakdowns.map(
+        section => section.heading,
+      );
+      expect(headings.some(heading => heading.startsWith('By model'))).toBe(false);
+      expect(headings).toHaveLength(3);
+    }
+  });
+
+  it('shows the savings against API rates, labelled, in either figure (WUI-AREQ1 item 3)', () => {
+    // $0.61 API-equivalent minus ~$0.41 real; the real figure's ~ carries over.
+    const savings = {
+      label: 'Saved vs API rates',
+      value: '~$0.20',
+      title:
+        'The API-equivalent cost minus the real cost: what the subscriptions saved against API rates.',
+    };
+    expect(costPopup(planSessionSummary(), true).savings).toEqual(savings);
+    expect(costPopup(planSessionSummary(), false).savings).toEqual(savings);
+    // A negative result says so in words.
+    const dearer = planSessionSummary();
+    dearer.cost = { ...dearer.cost, realMicroUsd: 700_000, realApproximate: false };
+    expect(costPopup(dearer, true).savings).toMatchObject({
+      label: 'Cost more than API rates',
+      value: '$0.09',
+    });
+    // Every request on an API key: real = API-equivalent, so there is no saving to show.
+    expect(costPopup(replayedSessionSummary(), true).savings).toBeNull();
   });
 
   it('says so in words for an empty breakdown', () => {

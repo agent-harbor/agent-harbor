@@ -21,7 +21,8 @@
 //!    elsewhere;
 //! 3. the **OS keystore** (`os-keychain`), when that method is enrolled on this
 //!    vault and the preferred method is not `password` — no prompt at all;
-//! 4. the interactive passphrase prompt, subject to a [`PromptPolicy`].
+//! 4. the passphrase prompt ([`prompt_passphrase`]: no echo on a terminal,
+//!    CRED-AREQ11), subject to a [`PromptPolicy`].
 //!
 //! A keystore failure in step 3 (entry deleted, access denied, no native store
 //! linked) is not fatal: it is logged and the flow falls through to step 4, and
@@ -33,11 +34,9 @@
 //! call [`resolve_vault_passphrase`] and require the knowledge factor. See the
 //! comments at those call sites.
 
-#![allow(clippy::disallowed_methods)] // The passphrase prompt writes to stderr.
-
 use ah_vault::{UnlockMethod, Vault};
 use anyhow::{Context, Result, anyhow, bail};
-use std::io::{BufRead, IsTerminal as _, Write};
+use std::io::IsTerminal as _;
 
 /// Environment variable that supplies the vault passphrase non-interactively.
 pub use ah_vault::VAULT_PASSPHRASE_ENV;
@@ -142,13 +141,7 @@ pub fn try_unlock_vault(
             return Ok(Some(UnlockedHow::OsKeychain));
         }
     }
-    let mut stdin_prompt = || {
-        prompt_passphrase(
-            "Vault passphrase: ",
-            &mut std::io::stdin().lock(),
-            &mut std::io::stderr(),
-        )
-    };
+    let mut stdin_prompt = prompt_passphrase;
     let prompt: Option<&mut dyn FnMut() -> Result<String>> = match policy {
         PromptPolicy::Always => Some(&mut stdin_prompt),
         PromptPolicy::IfTerminal if std::io::stdin().is_terminal() => Some(&mut stdin_prompt),
@@ -164,11 +157,7 @@ pub fn resolve_vault_passphrase(explicit: Option<String>) -> Result<String> {
     if let Some(pass) = non_empty(explicit).or_else(|| non_empty(env_passphrase())) {
         return Ok(pass);
     }
-    prompt_passphrase(
-        "Vault passphrase: ",
-        &mut std::io::stdin().lock(),
-        &mut std::io::stderr(),
-    )
+    prompt_passphrase()
 }
 
 /// [`resolve_vault_passphrase`] for callers holding an `Option<&str>`.
@@ -176,24 +165,29 @@ pub fn resolve_vault_passphrase_ref(explicit: Option<&str>) -> Result<String> {
     resolve_vault_passphrase(explicit.map(str::to_string))
 }
 
-/// Write `prompt` to `out`, read one line from `input`, and return it without
-/// its line terminator. An empty line (or EOF, e.g. a non-interactive stdin with
+/// The prompt of the VAULT UNLOCK ORDER's last step.
+pub const VAULT_PASSPHRASE_PROMPT: &str = "Vault passphrase: ";
+
+/// Ask for the vault passphrase on stdin through the shared secret prompt
+/// (CRED-AREQ11, [`ah_secret_prompt`]): without echo on a terminal, with the
+/// terminal restored on every exit path; one line from a piped stdin, with
+/// only its line terminator removed. See [`passphrase_answer`] for the empty
+/// answer.
+pub fn prompt_passphrase() -> Result<String> {
+    let answer = ah_secret_prompt::prompt_secret(VAULT_PASSPHRASE_PROMPT)
+        .context("read the vault passphrase")?;
+    passphrase_answer(answer)
+}
+
+/// The answer to the passphrase prompt as the vault passphrase. An empty
+/// answer (an empty line, or end-of-input, e.g. a non-interactive stdin with
 /// nothing piped in) is an error, so a missing passphrase is reported as such
 /// instead of surfacing later as a confusing decryption failure.
-pub fn prompt_passphrase(
-    prompt: &str,
-    input: &mut impl BufRead,
-    out: &mut impl Write,
-) -> Result<String> {
-    write!(out, "{prompt}")?;
-    out.flush()?;
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    let pass = line.trim_end_matches(['\n', '\r']).to_string();
-    if pass.is_empty() {
+pub fn passphrase_answer(answer: ah_secret_prompt::Secret) -> Result<String> {
+    if answer.is_empty() {
         bail!("no vault passphrase provided");
     }
-    Ok(pass)
+    Ok(answer.as_str().to_owned())
 }
 
 /// The passphrase the environment supplies: `AH_VAULT_PASSPHRASE`, else the
@@ -216,6 +210,24 @@ pub(crate) fn unlock_with_systemd_credential(
     vault: &mut Vault,
     credential: Option<ah_proxy_ca_custody::SystemdCredential>,
 ) -> Result<Option<UnlockedHow>> {
+    let Some(passphrase) = systemd_credential_passphrase(credential)? else {
+        return Ok(None);
+    };
+    vault.unlock(&passphrase).with_context(|| {
+        format!("unlock the vault with the systemd credential {VAULT_PASSPHRASE_CREDENTIAL}")
+    })?;
+    Ok(Some(UnlockedHow::SystemdCredential(passphrase.to_string())))
+}
+
+/// The passphrase in the systemd credential [`VAULT_PASSPHRASE_CREDENTIAL`]
+/// of `credential`'s directory (decision Q75), its one trailing line
+/// terminator removed. `Ok(None)` when there is no credentials directory or
+/// it holds no such credential. A credential that is not protected as the
+/// service manager protects one (a symlink, readable by group or others,
+/// another user's), or an empty one, is an error.
+pub(crate) fn systemd_credential_passphrase(
+    credential: Option<ah_proxy_ca_custody::SystemdCredential>,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
     let Some(credential) = credential else {
         return Ok(None);
     };
@@ -240,13 +252,14 @@ pub(crate) fn unlock_with_systemd_credential(
     if passphrase.is_empty() {
         bail!("the systemd credential {VAULT_PASSPHRASE_CREDENTIAL} is empty");
     }
-    vault.unlock(&passphrase).with_context(|| {
-        format!("unlock the vault with the systemd credential {VAULT_PASSPHRASE_CREDENTIAL}")
-    })?;
-    Ok(Some(UnlockedHow::SystemdCredential(passphrase.to_string())))
+    Ok(Some(passphrase))
 }
 
-fn default_passphrase_file() -> Option<String> {
+/// The default passphrase file (`~/.local/share/agent-harbor/vault-passphrase`,
+/// step 3 of the VAULT UNLOCK ORDER), its trailing line terminators removed;
+/// `None` when `AH_HOME` is set (CRED-AREQ13: the file belongs to the store at
+/// the default location), or the file is missing, unreadable or empty.
+pub(crate) fn default_passphrase_file() -> Option<String> {
     if std::env::var_os("AH_HOME").is_some() {
         return None;
     }
@@ -539,13 +552,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = locked_vault(&dir);
 
-        // The production stdin prompt over a non-interactive, empty stdin.
+        // The production prompt's reading of a non-interactive, empty stdin.
         let mut prompt = || {
-            prompt_passphrase(
-                "Vault passphrase: ",
+            passphrase_answer(ah_secret_prompt::read_line_from(
                 &mut std::io::Cursor::new(Vec::new()),
-                &mut Vec::new(),
-            )
+            )?)
         };
         let err = unlock_with_sources(&mut vault, None, None, Some(&mut prompt))
             .expect_err("no passphrase source must fail");
@@ -569,11 +580,9 @@ mod tests {
         ah_vault::unlock::install_mock_keystore();
 
         let mut empty_stdin = || {
-            prompt_passphrase(
-                "Vault passphrase: ",
+            passphrase_answer(ah_secret_prompt::read_line_from(
                 &mut std::io::Cursor::new(Vec::new()),
-                &mut Vec::new(),
-            )
+            )?)
         };
         let err = unlock_with_sources(&mut vault, None, None, Some(&mut empty_stdin))
             .expect_err("no keystore entry and no passphrase");
@@ -594,15 +603,20 @@ mod tests {
     fn prompt_passphrase_strips_the_line_terminator() {
         let log = TestLog::new("vault_unlock_prompt_passphrase_strips_the_line_terminator");
         log.append("start");
-        let mut out = Vec::new();
-        let pass = prompt_passphrase(
-            "Vault passphrase: ",
-            &mut std::io::Cursor::new(b"secret\r\n".to_vec()),
-            &mut out,
-        )
-        .expect("read");
-        assert_eq!(pass, "secret");
-        assert_eq!(out, b"Vault passphrase: ");
+        // A piped answer loses its line terminator and nothing else.
+        let read = |bytes: &[u8]| {
+            passphrase_answer(
+                ah_secret_prompt::read_line_from(&mut std::io::Cursor::new(bytes.to_vec()))
+                    .expect("read"),
+            )
+        };
+        assert_eq!(read(b"secret\r\n").expect("answer"), "secret");
+        assert_eq!(
+            read(b" spaced secret \n").expect("answer"),
+            " spaced secret "
+        );
+        let err = read(b"\n").expect_err("an empty line is no passphrase");
+        assert_eq!(format!("{err:#}"), "no vault passphrase provided");
     }
 }
 

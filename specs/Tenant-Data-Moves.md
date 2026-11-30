@@ -1,10 +1,12 @@
 # Tenant Data Moves: Between OSS Deployments and the Commercial Platform
 
-> **Status:** Draft — awaiting operator approval. Nothing here is
-> implemented. TDM-AREQ1 and TDM-AREQ8 restate the operator's own
-> requirements. Every other requirement is `[status:proposed]` until the
-> operator confirms it. The operator's decisions of 2026-11-17 (below)
-> settle parts of this draft; they do not approve it as a whole.
+> **Status:** Approved by the operator (Zahary Karadjov) on 2026-11-24,
+> relayed by the fleet manager. Nothing here is implemented. TDM-AREQ1 and
+> TDM-AREQ8 restate the operator's own requirements; TDM-AREQ2 to
+> TDM-AREQ7 are approved as drafted. Two questions stay open
+> ([Open Questions](#open-questions)): the approval does not answer them.
+> The source and target rechecks of Protocol step 7 and their part of
+> test 4 are Proposed.
 
 **Milestone:** FSA12 (second deliverable) of
 [2026-10-21-Fleet-Session-Archive](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
@@ -110,7 +112,7 @@ on-premise." _Rationale:_ a user is never locked into one deployment kind.
 _Observed by:_ a round trip OSS → hosted → OSS loses no session, recording
 or conversation (test 1 below).
 
-### TDM-AREQ2: Tenant zero's key never leaves its workstation, and no key travels in the clear `[status:proposed]`
+### TDM-AREQ2: Tenant zero's key never leaves its workstation, and no key travels in the clear `[status:approved]`
 
 A move never carries a history key: the target re-seals what it receives.
 _Rationale:_ tenant zero's key is the daemon's master key. It also roots the
@@ -118,21 +120,21 @@ workstation's `.ahr` archive keys and, under SDS3, its SQLCipher key. A
 commercial tenant's key belongs to that tenant's custody. _Observed by:_ no
 archive holds a history key (test 6).
 
-### TDM-AREQ3: A move is idempotent and resumable `[status:proposed]`
+### TDM-AREQ3: A move is idempotent and resumable `[status:approved]`
 
 Running the same move again, or resuming an interrupted one, never
 duplicates an item and never loses one already written. _Rationale:_
 moves are large (the fleet hub holds tens of GB of recordings) and run over
 networks that fail. _Observed by:_ tests 2 and 3.
 
-### TDM-AREQ4: A move is verified before the source is deleted `[status:proposed]`
+### TDM-AREQ4: A move is verified before the source is deleted `[status:approved]`
 
 The source keeps its data until a verification shows that the target holds
 every moved item intact, and a person confirms the deletion.
 _Rationale:_ a move that loses data silently is worse than no move.
 _Observed by:_ test 4.
 
-### TDM-AREQ5: A move never widens who can read the data `[status:proposed]`
+### TDM-AREQ5: A move never widens who can read the data `[status:approved]`
 
 On the target, each moved item is readable only by the principals that
 could read it on the source, as mapped by the move's identity mapping. A
@@ -158,12 +160,12 @@ databases.
 
 ## Non-goals
 
-- **TDM-AREQ6 `[status:proposed]`:** no continuous synchronization. A move
+- **TDM-AREQ6 `[status:approved]`:** no continuous synchronization. A move
   is a one-way, explicit copy. It can be run again (TDM-AREQ3), and a
   repeat run brings over what changed since. Two deployments that both keep
   writing one tenant's data are not reconciled beyond the per-item rules of
   [Import decisions](#import-decisions).
-- **TDM-AREQ7 `[status:proposed]`:** a live session does not move. Its
+- **TDM-AREQ7 `[status:approved]`:** a live session does not move. Its
   recording moves up to the point it has reached, and a later run brings
   the rest.
 
@@ -455,7 +457,16 @@ The same archive travels by either transport:
 7. **Finish.** The move is closed and its import key is destroyed.
    Deleting the moved items from the source is a separate, explicit act
    (`ah tenant move finish --delete-source`), and only a verified move
-   offers it.
+   offers it. It first verifies the move again, as
+   [Verification](#verification) describes, and deletes nothing unless
+   the target answers and the move is verified at that moment. The source
+   then deletes item by item. In the transaction that
+   deletes an item, it rechecks the item against the manifest: the same
+   recording generation, the same plaintext hash and, for a recording,
+   the exported `acknowledged_seq`. An item that changed since the
+   export is kept and reported, and a repeated move brings it over
+   (TDM-AREQ6). A session marked `live-at-source` is never deleted by
+   the move.
 
 ### Import decisions
 
@@ -590,7 +601,12 @@ exercise the real stores and keys; no store is mocked.
    An interrupted recording resumes at its last frame.
 4. **Verification.** One item corrupted on the target makes `verify` report
    that item and leaves the move unverified. `finish --delete-source` is
-   refused.
+   refused. In a verified move, a recording that gained a frame after the
+   export, a conversation updated after it, and a `live-at-source`
+   session all survive `finish --delete-source`, which reports them. An
+   item removed or corrupted on the target after a successful `verify`,
+   or an unreachable target, makes `finish --delete-source` delete
+   nothing.
 5. **Isolation.** Tenants A and B each have their own database. A move
    into tenant A leaves tenant B unable to see any moved item through any
    route, and leaves another member of A unable to see the moved member's
@@ -605,13 +621,14 @@ exercise the real stores and keys; no store is mocked.
 
 ## Open Questions
 
-> **Decision Needed:** Approve this draft as the design of TDM-AREQ1, and
-> confirm or change TDM-AREQ2 to TDM-AREQ7.
->
 > **Decision Needed:** Is an unmasked, unbudgeted export, gated by step-up
 > or the owner role, acceptable under SDS-AREQ6 and SDS-AREQ12?
 >
 > **Decision Needed:** Does the screen-activity archive move?
+
+Decided on 2026-11-24 by the operator (Zahary Karadjov), relayed by the
+fleet manager: this draft is approved as the design of TDM-AREQ1, and
+TDM-AREQ2 to TDM-AREQ7 are confirmed as drafted.
 
 Decided on 2026-11-17 by the operator (Zahary Karadjov), and applied above:
 
