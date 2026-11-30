@@ -3445,7 +3445,12 @@ envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` o
 (`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
 `note`, and `credential`: which local-owner proof decided, `approver_token`,
 `gui_token` or `webui_session`, absent for a signed-in principal and on
-decisions recorded before it existed), `escalations[]`, and `execution`:
+decisions recorded before it existed), `escalations[]`, ☐ the approved
+`target` (the integration action, or the Extension, and the executor
+credentials the call would use;
+[Department-SaaS-Connectors.md → Approval Proposals](../Department-SaaS-Connectors.md#approval-proposals),
+"The approved target"; not built:
+[record](../../issues/2026-11-30-an-approved-connector-proposal-runs-against-whatever-target-is-configured-at-send-time-not-the-one-its-approver-saw.org)), and `execution`:
 
 | `execution.state` | Meaning                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -3458,6 +3463,13 @@ decisions recorded before it existed), `escalations[]`, and `execution`:
 `GET /api/v1/proposals` lists proposals oldest first, filtered by `?department=`
 and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that is
 not `prop_` and a ULID, `404` for none).
+
+**Who may read.** ☐ Proposed (2026-11-30; not built:
+[record](../../issues/2026-11-30-any-caller-of-the-tenant-reads-every-connector-proposal-and-its-receipt-not-only-the-bound-session-and-its-deciders.org)). A proposal, its receipt included, is readable by the
+session it is bound to (its session capability token, `AhSessionToken`) and by
+the people who may decide it (the category's escalation chain and its grant
+holders, identified as under "Who may decide" below). Any other session's `GET`
+answers `404`, and `list` omits the proposal.
 
 `POST /api/v1/proposals/{id}/approve` and `…/reject` take `{ "note": "…" }`; a
 rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.

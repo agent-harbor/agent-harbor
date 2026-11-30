@@ -2850,6 +2850,17 @@ under the tool's name when there is one, and otherwise the connector's own
 stdio MCP server, started by the server for the call ("The stdio executor"
 below).
 
+**The approved target.** ☐ Proposed (2026-11-30; not built:
+[record](../issues/2026-11-30-an-approved-connector-proposal-runs-against-whatever-target-is-configured-at-send-time-not-the-one-its-approver-saw.org)). A proposal records its **target** when it is held: the
+integration action registered under the tool's name (its name and a digest of
+its URL and headers), or the connector Extension's id and manifest digest, and
+the name and vault version of each executor credential the call would use.
+`ah proposals show` prints the target, and an approval approves that target.
+Before every send the server compares the target with what its store and vault
+hold; a difference refuses the send before anything is claimed (`409`, receipt
+`dispatch_failed`, reason naming what changed), and the proposal can only be
+rejected.
+
 **A registered integration action.** The
 operator registers an integration action under the **tool's name**
 (`[operations.integration-actions."stripe.refunds.create"]`; the action's URL is

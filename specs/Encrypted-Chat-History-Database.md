@@ -3692,9 +3692,12 @@ something this needs, the section says so.
 **Visibility.**
 
 - **A member's chats** are visible to that member only. That covers
-  backfilled chats, `ah ask` consultations, the adapter sources'
-  conversations, and their sync state. Other members of the same
-  organization, its owners included, do not see them.
+  backfilled chats, `ah ask` consultations run outside a recorded session,
+  the adapter sources' conversations, and their sync state. Other members
+  of the same organization, its owners included, do not see them. A
+  consultation run inside a recorded session is part of that session's
+  recording ([§5.2](#52-coupling-with-in_agent_shell---private-and-ahr-recordings))
+  and is visible as the coding session is.
 - **Coding sessions** are the tenant's recorded sessions (the FSA5 session
   index). They are listed to the caller exactly as
   `GET /api/v1/search/sessions` lists them: the caller's tenant, and the
