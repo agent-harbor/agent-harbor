@@ -183,3 +183,7 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-943: a recorder snapshot is optional: a barrier some live thread cannot reach is released and the snapshot recorded as unavailable.
 - 2026-11-30 — Q-948: a departed member's public badge keeps counting their work in the organization they left.
 - 2026-11-30 — Q-945: shared memory with an unrecorded writer is settled by a new MCR spec on shared-memory recording (the rr paper's techniques plus CodeTracer's own, with guidelines for MCR agents), which reconciles MCR-Joint-Replay § 2.3 and XW-3.
+- 2026-11-30 — Q-950: a registered command's SDK token reaches only its own lineage.
+- 2026-11-30 — Q-952: a multi-tenant Manager's long-lived ACP host runs on the tenant's executor with a server relay, built now; never on a multi-tenant server.
+- 2026-11-30 — Q-954: an add-on agent that lost its sequence floor re-establishes it before applying anything.
+- 2026-11-30 — Q-955: a push that relaxes policy is rejected when the gateway cannot refresh its ratchet anchor.
