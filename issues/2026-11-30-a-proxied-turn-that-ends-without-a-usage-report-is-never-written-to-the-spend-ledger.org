@@ -1,0 +1,85 @@
+#+TITLE: A proxied turn that ends without a usage report is never written to the spend ledger
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7b258f0388
+  :area: crates/llm-api-proxy/src/spend_gate.rs, crates/ah-local-db (SpendLedgerStore), specs/Spend-Circuit-Breakers.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (batch d034, finding F23), decided 2026-11-30 (question Q-940)
+  :END:
+
+* Observed
+
+  =settle= in =crates/llm-api-proxy/src/spend_gate.rs= returns without
+  writing anything when the response carries no final usage report:
+
+  #+begin_example
+  172:pub async fn settle(gate: &SpendGate, turn: &WireTurn<'_>, status: u16) -> Vec<SpendSignal> {
+  173:    if status >= 400 {
+  174:        return Vec::new();
+  175:    }
+  176:    let Some(usage) = usage_of_response(turn.dialect, turn.body) else {
+  177:        return Vec::new();
+  178:    };
+  #+end_example
+
+  Nothing is written before the send either. So a stream the agent abandons,
+  a proxy that stops before the last SSE frame, and an upstream that fails
+  after generating all leave no ledger entry and no charge. Repeating such
+  turns passes every cap, which the spec calls hard.
+
+* Expected
+
+  =specs/Spend-Circuit-Breakers.md= § "Boundary 1", item 3, "Attempts with
+  unknown usage", and § "Database Tables" (=usage_state= on
+  =spend_ledger_entries=, "Pending entries"): before forwarding a turn the
+  proxy records a pending entry estimated from the request (its input,
+  counted locally, at the input rate, plus its =max_tokens= at the output
+  rate), and the estimate counts against the caps at once. Settlement with
+  the final usage replaces it. A turn that ends without usage keeps the
+  estimate, marked =usage_unknown=. A proxy that starts settles the pending
+  entries it left as =usage_unknown=.
+
+* Decision
+
+  Operator, 2026-11-30 (question Q-940, option (a)): "Estimate from request".
+  Caps stay hard: no repetition of broken turns can pass them.
+
+  What the fix does:
+
+  1. =ah-local-db=: a migration adds =usage_state TEXT NOT NULL DEFAULT
+     'settled'= (=settled= | =pending= | =usage_unknown=) to
+     =spend_ledger_entries= on SQLite and PostgreSQL. =SpendLedgerStore=
+     gains =record_pending= (insert the estimate and add it to the rollups
+     in one transaction), =settle_pending= (replace a =pending= row's tokens
+     and cost and move the rollups by the difference; a row that is not
+     =pending= is left unchanged) and =mark_usage_unknown=.
+  2. =llm-api-proxy=: the turn gate writes the pending entry after
+     admission and before the upstream send, on every route the gate
+     covers (base URL and MITM, HTTP/1.1, HTTP/2, WebSocket). The estimate's
+     input is counted locally and priced with =PriceTable= at the input
+     rate; its output is the request's =max_tokens= (the model's limit when
+     the request names none) at the output rate.
+  3. =settle= settles the pending entry when usage arrives; every path that
+     ends the turn without usage (stream break, client abandonment, an
+     upstream error after the response began, the byte fuse) marks it
+     =usage_unknown=, and the threshold re-evaluation runs on that cost as
+     it does on a settled one.
+  4. Proxy start: before serving, mark every =pending= entry this proxy
+     instance's sessions left as =usage_unknown=.
+  5. Tests (=crates/llm-api-proxy/tests/=): a turn whose stream breaks
+     before its final usage frame leaves one =usage_unknown= entry with the
+     estimated cost; a later turn of the session is refused once the
+     estimates reach the hard cap; a turn that completes has a =settled=
+     entry whose cost is the real usage and no double count in the rollups
+     (the control); a proxy restarted with a =pending= entry marks it
+     =usage_unknown=.
+
+* Confirmation
+
+  Demonstrated by reading =settle= at =7b258f0388=, quoted above. No test
+  was written here: the pending entry and =usage_state= do not exist, so a
+  test can only be written against the fix's API. Step 5 is its test plan.
