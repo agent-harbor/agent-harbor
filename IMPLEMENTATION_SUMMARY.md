@@ -465,7 +465,10 @@ This implementation provides a complete CLI integration for cloud coding agents 
 
 The implementation is:
 
-- **Production-ready**: Robust error handling, validation, and testing
+- **Not yet verified against the services**: error handling and validation are
+  unit-tested, and the live Jules and Cursor flows are unchecked
+  ([IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) § Manual Testing
+  Checklist)
 - **User-friendly**: Clear commands, beautiful output, comprehensive docs
 - **Extensible**: Easy to add new cloud agents and features
 - **Well-documented**: User guides, quick reference, code comments
