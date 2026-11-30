@@ -938,8 +938,10 @@ a structured interaction flow:
 
 **Feedback Response in Timeline** (after submission):
 
-- Displayed as a UserCard-like entry showing "YOU RESPONDED" title
-- Contains the user's selected choice (if applicable) and/or free-text response
+- Displayed as a UserCard-like entry authored by the person who answered
+  (`respondedBy`): "YOU RESPONDED" for the viewer's own answer, "<name>
+  RESPONDED" for another operator's
+- Contains the selected choice (if applicable) and/or free-text response
 - Timestamp of when the response was submitted
 
 **Blocking Question Activity Card** (in the timeline — the agent is STOPPED):
@@ -960,7 +962,7 @@ activity timeline**:
   (confirmation). Keyed off the proposed `SessionEvent::AgentQuestion` timeline event.
 - The human answers **inline**; on **Submit**, the answer is delivered through
   `Session::deliver` and the agent **unblocks and continues** — the response then renders as the
-  "YOU RESPONDED" entry described above.
+  responded entry described above.
 
 **Inbox-on-stop.** If the session **stops / goes dormant** while a blocking question is
 unanswered, it is routed to the **Input-Required inbox** (see §Header Input Required Indicator /
