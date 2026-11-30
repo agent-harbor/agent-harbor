@@ -258,19 +258,15 @@ that blocks the cutover.
 
 8. **Revoke and verify cleanup.** Revoke the OAuth grant on the
    GitLab side (`https://gitlab.com/-/user_settings/applications` →
-   the AH application → "Revoke"). Manually mark the install as
-   revoked in AH (until M4 ships the auto-revoke listener):
+   the AH application → "Revoke"). Then revoke the install in AH:
 
-   ```sql
-   UPDATE chat_org_installs
-   SET    revoked_at = datetime('now')
-   WHERE  channel_type = 'gitlab'
-     AND  platform_org_id = '<test-group-username>';
+   ```bash
+   curl -X DELETE https://<ah-instance>/api/v1/chat/gitlab/install/<install-id> \
+     -H 'Authorization: Bearer <ah-api-key>'
    ```
 
-   After the update the next inbound webhook for that install
-   returns a 404 (the dispatcher resolves only active installs via
-   `find_by_webhook_secret`). Reverse by setting `revoked_at = NULL`.
+   After the revoke the next inbound webhook for that install
+   returns a 404 (§7).
 
 If all eight steps succeed, the canary is GREEN and the runbook's
 `gitlab_e2e_real_instance_canary` verification is satisfied.
@@ -322,18 +318,18 @@ call through the right base.
 If the canary detects a critical issue post-rollout, mitigate
 immediately by revoking the install at the DB level:
 
-```sql
-UPDATE chat_org_installs
-SET    revoked_at = datetime('now')
-WHERE  channel_type = 'gitlab'
-  AND  platform_org_id = '<test-group-username>'
-  AND  revoked_at IS NULL;
+```bash
+curl -X DELETE https://<ah-instance>/api/v1/chat/gitlab/install/<install-id> \
+  -H 'Authorization: Bearer <ah-api-key>'
 ```
 
-After updating the row, the next inbound webhook for that install
-will return a 404 (the dispatcher resolves only active installs via
-`find_by_webhook_secret`). Reverse the rollback by setting
-`revoked_at = NULL`.
+The install is addressed by its `chat_org_installs` id, and the
+credential must be the owning tenant's, so the revoke reaches exactly
+one install: a group name is not unique across tenants or GitLab
+hosts. After the revoke the next inbound webhook for that install
+returns a 404 (the dispatcher resolves only active installs), and the
+install sends nothing more (`specs/External-Conversation-Routing.md`
+§ Edge cases). Reinstate by installing again (§5).
 
 ## 8. Webhook auto-disable rescue
 
