@@ -192,9 +192,9 @@ may reject it on machines with SIP enabled.
 environment variables are not set, the build script skips profile embedding. This
 allows local development without requiring production profiles.
 
-**Production builds:** The CI workflow decodes profiles from secrets and passes
-their paths to the build script via environment variables. The script then copies
-the profiles into the bundle before code signing.
+**Production builds:** The release job decodes the profiles from secrets and passes
+their absolute paths to the build, which copies them into the bundle before code
+signing. A release build without both profiles fails (Step 6).
 
 ## Step 5 — Configure GitHub Secrets
 
@@ -218,105 +218,29 @@ secrets that the release workflow reads are:
 
 ## Step 6 — GitHub Actions Release Workflow
 
-The release workflow runs on `v*` tag pushes. Below is the macOS signing job.
+The release workflow (`.github/workflows/release.yml`, the `build-macos` job and
+its composite action `.github/actions/macos-signing-credentials`) runs on `v*`
+tag pushes. Read it there; this guide states what it must guarantee, and a
+release is refused unless every point holds:
 
-```yaml
-# .github/workflows/release.yml (macOS job excerpt)
-build-macos:
-  runs-on: macos-latest # Apple Silicon runner
-  steps:
-    - uses: actions/checkout@v4
-
-    - name: Import Code Signing Certificate
-      env:
-        CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
-        CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-        KEYCHAIN_PASSWORD: ${{ github.run_id }}
-      run: |
-        # Decode certificate
-        echo "$CERTIFICATE" | base64 --decode > certificate.p12
-
-        # Create temporary keychain
-        security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-        security default-keychain -s build.keychain
-        security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-
-        # Import certificate
-        security import certificate.p12 \
-            -k build.keychain \
-            -P "$CERTIFICATE_PWD" \
-            -T /usr/bin/codesign
-
-        # Allow codesign to access keychain without prompt
-        security set-key-partition-list \
-            -S apple-tool:,apple:,codesign: \
-            -s -k "$KEYCHAIN_PASSWORD" build.keychain
-
-        # Clean up certificate file
-        rm certificate.p12
-
-    - name: Install Provisioning Profiles
-      env:
-        PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
-        PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
-      run: |
-        mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-        echo "$PROFILE_APP" | base64 --decode \
-            > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
-        echo "$PROFILE_EXT" | base64 --decode \
-            > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
-
-    - name: Prepare Notarization Key
-      env:
-        API_KEY: ${{ secrets.NOTARY_API_KEY }}
-      run: |
-        mkdir -p ~/private_keys
-        echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
-
-    - name: Build AgentHarbor (Release)
-      env:
-        CODESIGN_IDENTITY: 'Developer ID Application: Blocksense Network (22N368X833)'
-      run: just build-agent-harbor-release
-
-    - name: Create DMG
-      run: |
-        APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
-        hdiutil create -volname "AgentHarbor" \
-            -srcfolder "$APP" \
-            -ov -format UDZO \
-            "AgentHarbor.dmg"
-        codesign --sign "Developer ID Application: Blocksense Network (22N368X833)" \
-            --timestamp "AgentHarbor.dmg"
-
-    - name: Notarize
-      run: |
-        xcrun notarytool submit "AgentHarbor.dmg" \
-            --key ~/private_keys/AuthKey.p8 \
-            --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
-            --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
-            --wait
-
-    - name: Staple Notarization Ticket
-      run: xcrun stapler staple "AgentHarbor.dmg"
-
-    - name: Verify
-      run: |
-        xcrun stapler validate "AgentHarbor.dmg"
-        spctl --assess --type open --context context:primary-signature \
-            --verbose "AgentHarbor.dmg"
-
-    - name: Upload Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: AgentHarbor.dmg
-        path: AgentHarbor.dmg
-
-    - name: Clean Up Keychain
-      if: always()
-      run: |
-        security delete-keychain build.keychain || true
-        rm -f ~/private_keys/AuthKey.p8
-```
+1. **Both profiles are embedded.** The job decodes `PROVISION_PROFILE_APP` and
+   `PROVISION_PROFILE_EXTENSION` into files and passes their absolute paths to
+   the bundle build, which copies them to the `embedded.provisionprofile`
+   locations above before signing. A release build with either secret missing
+   fails; it never skips embedding.
+2. **The extension is signed with its production entitlements.** The
+   production entitlements file carries no `temporary-exception` entitlement
+   (see "Entitlements to Review Before Production"); the development file with
+   the read-write exception for `/` is never used for a release.
+3. **The packaged artifact is verified, not just the DMG.** After notarization
+   and stapling, `scripts/verify-macos-signing.sh` mounts the DMG and checks the
+   app and the extension inside it: signatures, hardened runtime, the embedded
+   profiles (present, and their team and app identifiers matching the signed
+   bundles) and the signed entitlements against the production allowlist.
+   Any of these missing or different fails the job.
+4. **It installs and mounts.** Before the release is promoted, the signed DMG
+   is installed on a Mac with SIP enabled and an AgentHarborFS (FSKit) mount is
+   made through the installed extension.
 
 ## Signing Order
 
@@ -378,7 +302,7 @@ regenerated afterward.
 
 ### "No provisioning profile embedded"
 
-If the verification script warns about missing provisioning profiles:
+If the verification script reports missing provisioning profiles:
 
 1. **For development builds:** This is expected. Development builds with Apple
    Development certificates don't require provisioning profiles when SIP is
@@ -455,7 +379,8 @@ The verification script (`scripts/verify-macos-signing.sh`) checks:
 - Correct entitlements for FSKit extension
 - Hardened runtime enabled
 - DMG signature (if applicable)
-- **Embedded provisioning profiles** (warns if missing, doesn't fail)
+- **Embedded provisioning profiles** (a release verification fails if either is
+  missing or does not match the signed bundle; `verify-macos-signing-local` only warns)
 
 ### Manual Verification Commands
 
