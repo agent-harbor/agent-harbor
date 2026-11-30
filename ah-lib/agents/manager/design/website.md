@@ -21,6 +21,7 @@ You are orchestrating a website design process. The developer has requested a we
    - This serves the arbitrary HTML files through the WebUI inside sandboxed iframes, allowing the developer to visually review the actual HTML prototypes and select the winning design.
    - The request itself (its content directory, and any custom form around the concepts) is authored by a sub-agent forked from your session (`ah agent command fork`), not by you: give it the feedback kit's reference (`feedback-kit.md`, `/api/v1/feedback-kit.md`) and templates (`assets/feedback-kit/templates/compare-designs` is the nearest); it renders the request in a headless browser, reviews the screenshots, creates the request and returns its id. The prototypes stay unconstrained; the kit is for the asking page.
 5. **Substrate Migration**: After the developer selects a winning concept via the WebUI, migrate the code into the project's actual implementation substrate (Phase 4).
+   - Migrate only the concept an `answered` response selected. On an expired or withdrawn request, or an answer that selects no concept, ask again or stop. Migrate from that concept's directory as it was previewed, unchanged since the request was created.
    - Deconstruct the monolithic HTML/CSS of the chosen prototype into the target framework's components (e.g., React, SolidJS, Next.js).
    - Hook up dynamic state, routing, and interactivity that was stubbed out in the prototype phase.
    - Verify that the migrated framework version perfectly matches the visual fidelity of the raw HTML/CSS prototype.
