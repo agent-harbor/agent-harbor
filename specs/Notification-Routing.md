@@ -553,15 +553,16 @@ Urgent-call budgets are enforced by the Voice Channel before publication
 
 ### Notification states (parent record)
 
-| State               | Meaning                                                                            |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `pending`           | Created, no delivery yet (transient, microseconds).                                |
-| `routing`           | Router is selecting sinks.                                                         |
-| `delivering`        | At least one Delivery is in flight.                                                |
-| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                 |
-| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded). |
-| `failed`            | All sinks failed and failover exhausted.                                           |
-| `expired`           | `expires_at` reached before a response.                                            |
+| State               | Meaning                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------- |
+| `pending`           | Created, no delivery yet (transient, microseconds).                                     |
+| `routing`           | Router is selecting sinks.                                                              |
+| `delivering`        | At least one Delivery is in flight.                                                     |
+| `awaiting_response` | All Deliveries succeeded; `expect_response=true`; no response yet.                      |
+| `completed`         | A response was recorded (or `expect_response=false` and all Deliveries succeeded).      |
+| `failed`            | All sinks failed and failover exhausted.                                                |
+| `expired`           | `expires_at` reached before a response.                                                 |
+| `retracted`         | The source retracted it: the condition a level-triggered notification mirrored cleared. |
 
 ### Per-Delivery states
 
