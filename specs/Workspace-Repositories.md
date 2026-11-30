@@ -501,10 +501,17 @@ fetch can reach any host (the sandbox has no per-host allowlist); the broker
 serves HTTP(S) credentials only; and the interactive `ah workspace materialize`
 runs fetches unconfined with its user's own rights, which it reports.
 
-A multi-tenant server's workspace feed sweep, which fetches the URLs a
-membership declares, uses no credential at all: it never fetches with the server
-account's own
+A multi-tenant server's repository state fetcher, which fetches the URLs a
+membership declares for the workspace feed, never fetches with the server
+account's own credentials
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)).
+As amended in RSF-M2 (approval pending operator review), it fetches a
+repository whose membership names a credential reference with the secret of
+that reference from the same repository credential store, for that
+organization's remote alone, served by the same broker scoped to the
+repository's URLs
+([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+"Per-tenant credentials"); a repository naming none is fetched anonymously.
 Build hooks require the same explicit authorization as other executable
 workspace assets.
 
