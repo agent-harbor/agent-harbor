@@ -43,8 +43,9 @@ use crate::model::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{ConnectOptions as _, Row, Sqlite, SqlitePool, Transaction};
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -798,6 +799,33 @@ pub struct NotificationStore {
     /// (see [`InboxBackend`]). The agent-notification queue always lives in
     /// `pool`: it is per-machine state.
     inbox: InboxBackend,
+    /// The quiet connection the background polls read through, opened on
+    /// first use (see [`PollPool`]). Shared by clones, so one store's polls
+    /// hold one connection.
+    polls: Arc<OnceLock<PollPool>>,
+}
+
+/// The connection pool of the store's background polls: one connection to
+/// the database holding the inbox tables, with statement logging disabled.
+///
+/// The escalation sweep (`Escalator::spawn`) asks for due escalations
+/// twice a second for the daemon's lifetime. On the store's own pools,
+/// which keep sqlx's default statement logging, every poll was a logged
+/// statement: an idle hub logged several a second at DEBUG, and a test
+/// waiting for a quiet statement log never saw one. The poll's statements
+/// carry no information an operator acts on; what the sweep then does with a
+/// due row runs on the store's pools and is logged as before.
+/// <https://docs.rs/sqlx/0.8/sqlx/trait.ConnectOptions.html#method.disable_statement_logging>
+#[derive(Clone)]
+enum PollPool {
+    Sqlite(SqlitePool),
+    Postgres(sqlx::PgPool),
+}
+
+/// The connect options of `pool` with statement logging disabled: the same
+/// file, key and pragmas, for a connection whose statements are not logged.
+pub(crate) fn quiet_sqlite_options(pool: &SqlitePool) -> SqliteConnectOptions {
+    (*pool.connect_options()).clone().disable_statement_logging()
 }
 
 /// Where a [`NotificationStore`] keeps its routes.
@@ -830,6 +858,7 @@ impl NotificationStore {
             pool,
             routes: RouteBackend::Sqlite,
             inbox: InboxBackend::Sqlite,
+            polls: Arc::new(OnceLock::new()),
         }
     }
 
@@ -848,6 +877,8 @@ impl NotificationStore {
     ) -> Result<Self, StoreError> {
         // Three connections, the bound the hub puts on each of its stores' pools
         // so they together stay inside a server's default `max_connections`.
+        // The background polls add one more, on a pool of their own
+        // ([`PollPool`]), opened when the first poll runs.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(3)
             .acquire_timeout(Duration::from_secs(10))
@@ -856,6 +887,9 @@ impl NotificationStore {
         crate::postgres_routes::migrate(&pool).await?;
         self.routes = RouteBackend::Postgres(pool.clone());
         self.inbox = InboxBackend::Postgres(pool);
+        // The polls follow the inbox; a poll pool made before the move would
+        // read the SQLite tables that are no longer used.
+        self.polls = Arc::new(OnceLock::new());
         Ok(self)
     }
 
@@ -1015,6 +1049,38 @@ impl NotificationStore {
     pub async fn prepare(&self) -> Result<(), StoreError> {
         ensure_wal(&self.pool).await?;
         self.run_migrations().await
+    }
+
+    /// The pool of the background polls ([`PollPool`]), made on first use.
+    /// Lazy: it connects when the first poll runs, so a store that is never
+    /// polled opens nothing more.
+    fn poll_pool(&self) -> &PollPool {
+        self.polls.get_or_init(|| {
+            // One connection: the poll is one indexed range scan, run by one
+            // task. An idle connection is closed after a minute, which a
+            // sweep twice a second never reaches.
+            let idle = Some(Duration::from_secs(60));
+            match &self.inbox {
+                InboxBackend::Sqlite => PollPool::Sqlite(
+                    SqlitePoolOptions::new()
+                        .min_connections(0)
+                        .max_connections(1)
+                        .idle_timeout(idle)
+                        .acquire_timeout(Duration::from_secs(10))
+                        .connect_lazy_with(quiet_sqlite_options(&self.pool)),
+                ),
+                InboxBackend::Postgres(pg) => PollPool::Postgres(
+                    sqlx::postgres::PgPoolOptions::new()
+                        .min_connections(0)
+                        .max_connections(1)
+                        .idle_timeout(idle)
+                        .acquire_timeout(Duration::from_secs(10))
+                        .connect_lazy_with(
+                            (*pg.connect_options()).clone().disable_statement_logging(),
+                        ),
+                ),
+            }
+        })
     }
 
     /// Borrow the underlying pool — useful for tests + the rest-server
@@ -2304,6 +2370,7 @@ pub(crate) fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::ScheduledTaskFailed => "ScheduledTaskFailed",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
         NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
+        NotificationKind::UrgentCall => "UrgentCall",
         NotificationKind::AlertsDigest => "AlertsDigest",
     }
 }
@@ -2338,6 +2405,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "ScheduledTaskFailed" => NotificationKind::ScheduledTaskFailed,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
         "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
+        "UrgentCall" => NotificationKind::UrgentCall,
         "AlertsDigest" => NotificationKind::AlertsDigest,
         _ => return None,
     })

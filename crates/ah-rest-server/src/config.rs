@@ -478,6 +478,73 @@ where
     Ok((serving_url, worker_url, maintenance_url))
 }
 
+/// The call settings of `[voice.call]` the hub applies
+/// (`specs/Voice-Channel.md` § Configuration; the rings: [`crate::voice_rings`]).
+///
+/// Milliseconds in a `u32`, not a `Duration`, for the reason
+/// `ServerConfig::usage_summary_keep_alive_millis` gives: the server
+/// configuration is copied through many frames of a test thread's stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCallServerConfig {
+    /// `ring_timeout_s`: how long a call rings before it ends unanswered.
+    pub ring_timeout_millis: u32,
+    /// `engine_url`: the call engine's WebSocket base, to which
+    /// `/calls/{ringId}` is appended (`crate::voice_engine`); `None`: no
+    /// engine, so calls ring but cannot be taken here.
+    pub engine_url: Option<std::sync::Arc<str>>,
+    /// The bearer token the hub sends on each engine connection, from the
+    /// environment only (`AH_VOICE_ENGINE_TOKEN`, a server secret taken out
+    /// of the environment at start-up; never in a configuration file).
+    pub engine_token: Option<std::sync::Arc<str>>,
+}
+
+impl VoiceCallServerConfig {
+    /// A configuration whose calls ring for `ring_timeout` (at most
+    /// `u32::MAX` milliseconds, about 49 days).
+    pub fn with_ring_timeout(ring_timeout: std::time::Duration) -> Self {
+        Self {
+            ring_timeout_millis: u32::try_from(ring_timeout.as_millis()).unwrap_or(u32::MAX),
+            engine_url: None,
+            engine_token: None,
+        }
+    }
+
+    /// The same configuration with the call engine at `url`.
+    pub fn with_engine_url(mut self, url: impl Into<std::sync::Arc<str>>) -> Self {
+        self.engine_url = Some(url.into());
+        self
+    }
+
+    /// The call engine's settings from the environment, where they are set:
+    /// `AH_VOICE_ENGINE_URL` and the secret `AH_VOICE_ENGINE_TOKEN`
+    /// (read through `ah_proc_contain::server_secrets`, which takes it out of
+    /// the environment so no child inherits it). An empty value is unset.
+    pub fn apply_env_overrides(&mut self) {
+        if let Some(url) =
+            std::env::var("AH_VOICE_ENGINE_URL").ok().filter(|value| !value.is_empty())
+        {
+            self.engine_url = Some(url.into());
+        }
+        if let Some(token) = ah_proc_contain::server_secrets::var_os("AH_VOICE_ENGINE_TOKEN")
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+        {
+            self.engine_token = Some(token.into());
+        }
+    }
+
+    /// `ring_timeout_s` as a `Duration`.
+    pub fn ring_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.ring_timeout_millis))
+    }
+}
+
+impl Default for VoiceCallServerConfig {
+    fn default() -> Self {
+        Self::with_ring_timeout(crate::voice_rings::DEFAULT_RING_TIMEOUT)
+    }
+}
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -1223,23 +1290,17 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
-    /// How often the workspace feed's commit sweep runs
-    /// (`specs/Coordinator-Agent.md` §"What it is fed";
-    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
-    /// tracked branches of every enrolled workspace's repositories and records
-    /// what changed. The first sweep runs when the server starts, so this
-    /// bounds how late a push reaches the workspace log.
-    pub workspace_feed_sweep_interval: std::time::Duration,
-
-    /// The non-global hosts and networks a multi-tenant server's workspace
-    /// feed sweep may fetch from (`[workspace-feed] fetch-allow`,
-    /// `specs/Configuration.md`; `specs/Hosted-Tenant-Isolation.md` § "The
-    /// server's network position"). A multi-tenant sweep resolves every
-    /// tenant repository's host and refuses it when any address is not
-    /// globally routable (loopback, private, link-local and the cloud
-    /// metadata address, unique-local, CGNAT, …) unless it is listed here —
-    /// an operator's own internal forge. Empty by default. A single-tenant
-    /// server does not vet its operator's repositories, so it ignores this.
+    /// The non-global hosts and networks a multi-tenant server's repository
+    /// state fetcher, which the workspace feed consumes, may fetch from
+    /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
+    /// `specs/Hosted-Tenant-Isolation.md` § "The server's network position";
+    /// [`crate::repository_fetcher::server_fetcher_parts`]). A multi-tenant
+    /// fetcher resolves every tenant repository's host and refuses it when
+    /// any address is not globally routable (loopback, private, link-local
+    /// and the cloud metadata address, unique-local, CGNAT, …) unless it is
+    /// listed here — an operator's own internal forge. Empty by default. A
+    /// single-tenant server does not vet its operator's repositories, so it
+    /// ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
     /// `[repository-fetcher]`: the repository state fetcher's settings
@@ -1319,6 +1380,10 @@ pub struct ServerConfig {
     /// frames of a test thread's small stack (servers started from a test
     /// body overflow it with little growth).
     pub usage_summary_keep_alive_millis: u32,
+
+    /// The call settings of `[voice.call]` the hub applies
+    /// (`specs/Voice-Channel.md` § Configuration).
+    pub voice_call: VoiceCallServerConfig,
 
     /// How often a session watch stream (`GET /api/v1/sessions/{id}/watch`)
     /// sends a `: keep-alive` comment while it has nothing else to send
@@ -1417,6 +1482,14 @@ pub struct ServerConfig {
     /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
     /// daemon resolves them from its configuration layers.
     pub inbox: crate::inbox::InboxSettings,
+
+    /// The embedding provider semantic searches rank with
+    /// (`specs/Semantic-Index.md` § Configuration), resolved by the embedding
+    /// daemon from the host's own configuration layers: the daemon serves
+    /// every repository, so no repository's configuration chooses where its
+    /// text is sent (SI-AREQ6). `None` ranks by keywords, and the response
+    /// says so.
+    pub semantic_index_embedding: Option<ah_semantic_index::EmbeddingSettings>,
 
     /// The environment the OpenTelemetry health endpoints read
     /// (`GET /api/v1/telemetry/otel/status`, `POST
@@ -1757,7 +1830,6 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
-            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
@@ -1766,6 +1838,7 @@ impl Default for ServerConfig {
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
+            voice_call: VoiceCallServerConfig::default(),
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
@@ -1781,6 +1854,7 @@ impl Default for ServerConfig {
             #[cfg(feature = "test-support")]
             responsibility_sources: None,
             inbox: crate::inbox::InboxSettings::default(),
+            semantic_index_embedding: None,
             telemetry_environment: None,
         }
     }
@@ -1831,12 +1905,6 @@ impl NamedStartingPointsConfig {
 /// The environment of [`NamedStartingPointsConfig::environment`] when none is
 /// configured: the server's own executor.
 pub const DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT: &str = "local";
-
-/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
-/// reaches the workspace log within a minute, and an idle repository costs
-/// one `git ls-remote` a minute.
-pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::operation_progress_interval`]: a wait's
 /// deadline or timeout fires, and an interrupted run or abandoned dispatch is

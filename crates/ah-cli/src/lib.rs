@@ -1,7 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 use ah_domain_types::ExperimentalFeature;
@@ -81,8 +80,8 @@ pub mod enroll;
 pub mod exec_cmd;
 pub mod execution_profile_cmd;
 pub mod executor;
-pub mod extras;
-pub mod extras_resolve;
+pub mod extensions;
+pub mod extensions_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
 pub mod foreign_helper_cmd;
@@ -142,7 +141,7 @@ pub mod rest_branch_cmd;
 pub mod rest_cli;
 pub mod resume_launch;
 pub mod review;
-pub mod role_extras;
+pub mod role_extensions;
 pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;
@@ -571,14 +570,11 @@ pub enum Commands {
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
     ///
-    /// `5ff13de22` rebranded the subsystem from "extras" to "extensions" —
-    /// the crate, the `[extensions]` config table and the
-    /// `$AH_HOME/extensions/` store all moved — and `specs/CLI/extensions.md`
-    /// documents the commands under the new name. The command keeps `extras`
-    /// as a visible alias so the older spelling, which appears in scripts and
-    /// in the `ah extras add` end-to-end tests, keeps working.
-    #[command(name = "extensions", visible_alias = "extras")]
-    Extras(extras::ExtrasArgs),
+    /// "Extras" is the old name of the subsystem; `specs/CLI/extensions.md`
+    /// documents the commands under this one, and no `extras` alias is kept
+    /// (operator decision, 2026-11-27).
+    #[command(name = "extensions")]
+    Extensions(extensions::ExtensionsArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -1165,7 +1161,7 @@ impl Cli {
             Some(Commands::Accounts(_)) => {}
             Some(Commands::AccountLimits(_)) => {}
             Some(Commands::Policy(_)) => {}
-            Some(Commands::Extras(_)) => {}
+            Some(Commands::Extensions(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}

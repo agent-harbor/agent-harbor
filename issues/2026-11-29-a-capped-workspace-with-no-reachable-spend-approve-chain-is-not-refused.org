@@ -1,0 +1,105 @@
+#+TITLE: A capped workspace with no reachable spend.approve chain is not refused, so its breaker trips and pages nobody
+
+* Issue
+  :PROPERTIES:
+  :status: open (hand-off to the Workspace Templates campaign)
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor spend-otel @ 514e4e0ed0f
+  :area: crates/ah-org-context/src/lib.rs (OrgContext::with_governance_from_config), specs/Workspace-Templates.md
+  :END:
+
+* Observed
+
+  =OrgContext::with_governance_from_config= refuses a configuration whose
+  =spend.approve= escalation chain (else =default=) is empty only when the
+  workspace's autonomy mode is =zero-human=: it computes
+  =escalation_chain(RequestCategory::SpendApprove)= and returns
+  =OrgContextError::Governance { key: "org.escalation.spend.approve", .. }=
+  under =if zero_human && escalation_target_role.is_none()=. A workspace in
+  the =department-owner= mode with a breaker ceiling
+  (=extensions.<template>.options.daily_spend_cap_usd= or
+  =monthly_spend_cap_usd=, or the =[org.spend]= envelope that stands in for
+  the monthly one) resolves without error when:
+
+  - it has no =spend.approve= and no =default= chain; or
+  - its chain's roles are held by nobody in =[org.people]=; or
+  - nobody holding them is bound to an account (=ah-user-ids=).
+
+  When such a workspace's breaker trips, the Spend Circuit-Breakers trip
+  page (=crates/ah-rest-server/src/workspace_breaker_escalation.rs=,
+  =page_recorded_trip=) finds no reachable person
+  (=TripEscalation::first_reachable= is =None=), pages nobody and logs a
+  =warn= line once, at the measurement that recorded the trip. Every
+  dispatch into the workspace is then refused with =429 budget_exhausted=,
+  and no person is told.
+
+  This is the behaviour the specs describe today, not a divergence from
+  them: Spend-Circuit-Breakers.md § "Workspace-Template Circuit Breaker"
+  item 10, "Nobody to page", and Workspace-Templates.md § "How the
+  Zero-Human Keys Are Consumed" ("a =zero-human= workspace with no
+  =spend.approve= (or =default=) escalation chain [is an error]"). The
+  operator's decision below changes the rule.
+
+* Expected
+
+  The operator decided on 2026-11-29 (Spend-Circuit-Breakers question M7-2,
+  answer (a), relayed by fm-mgr; =operator-questions-2026-11-28.md= and
+  =operator-answers-2026-11-29.md= in the workspace root): "(a) refuse any
+  workspace with a breaker ceiling and no reachable chain (Workspace
+  Templates rule)". Recorded in Spend-Circuit-Breakers.md § "Workspace-Template
+  Circuit Breaker", item 10, "Nobody to page", and in the Spend
+  Circuit-Breakers milestone file, M7 Outstanding Tasks.
+
+  So loading is to fail closed, as for the zero-human rule, for any workspace
+  whose =CircuitBreakerPolicy= has a ceiling (=daily_ceiling_usd= or
+  =monthly_ceiling_usd= is =Some=) and whose =spend.approve= (else
+  =default=) chain has no reachable person, whatever its autonomy mode. A
+  breaker that pages no one is easy to miss. Its org-chart then answers
+  =422= and every dispatch into it =500=, as Spend-Circuit-Breakers item 2
+  already does for a configuration that does not resolve.
+
+  Not decided, for the Workspace Templates campaign to specify:
+
+  - Whether "reachable" is the zero-human rule's "a chain exists", or
+    also needs a person who holds a role of the chain, or a person bound to
+    an account (=TripEscalation::first_reachable=, which the trip page
+    uses). Only the last one makes sure the page reaches someone. But
+    =ah-user-ids= bindings may be written after the template is applied,
+    so a workspace could be refused until its people sign in.
+  - How existing capped =department-owner= workspaces that fail the new
+    rule are migrated or told, since they resolve today.
+
+* Evidence
+
+  - Code read at =514e4e0ed0f=: =OrgContext::with_governance_from_config=
+    (=crates/ah-org-context/src/lib.rs=), the =zero_human && escalation_target_role.is_none()=
+    check; =TripEscalation::first_reachable= and =page_recorded_trip=
+    (=crates/ah-rest-server/src/workspace_breaker_escalation.rs=), the
+    "a workspace breaker tripped and nobody is paged" =warn=.
+  - Inferred, not run: no test builds a capped =department-owner=
+    workspace with no chain. The integration test
+    =test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window=
+    (=crates/ah-rest-server/tests/sdk_budget.rs=) covers only the
+    =zero-human= refusal.
+
+* Suggested direction
+
+  Extend the existing fail-closed check in
+  =OrgContext::with_governance_from_config=, after the policy's ceilings
+  are parsed: refuse when either ceiling is =Some= and the chain has no
+  reachable person, with a =Governance= error naming
+  =org.escalation.spend.approve=. Its trade-off is the "reachable" question
+  above. The Spend Circuit-Breakers campaign builds nothing for it: once
+  the rule lands, its "nobody to page" log line becomes unreachable for a
+  capped workspace, and item 10 of its spec is updated to say so.
+
+* Related
+
+  - specs/Workspace-Templates.md § "How the Zero-Human Keys Are Consumed"
+    (the zero-human rule and its fail-closed loading).
+  - specs/Spend-Circuit-Breakers.md § "Workspace-Template Circuit Breaker",
+    items 2 and 10.
+  - milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org, M7 (its
+    Outstanding Tasks entry is blocked on this issue).
+  - milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org,
+    which owns =OrgContext::with_governance_from_config= (M4).

@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Tests for the pure parts of pipeline.py: bundle selection for the next review and the round store.
+Launching, collecting and reviewing run the real fleet tools and are exercised by the campaign itself."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pipeline as p  # noqa: E402
+
+READY = {"a": {"ready": True}, "b": {"ready": True}, "c": {"ready": False}, "d": {"ready": True}}
+
+
+class Select(unittest.TestCase):
+    def test_only_ready_and_changed_bundles_and_a_minimum_unless_idle(self):
+        self.assertEqual(p.select_next(READY, {"a", "b", "c"}, 2, False), ["a", "b"])
+        self.assertEqual(p.select_next(READY, {"a", "c"}, 2, False), [])
+        self.assertEqual(p.select_next(READY, {"a", "c"}, 2, True), ["a"])
+        self.assertEqual(p.select_next(READY, {"c"}, 1, True), [])
+
+
+class Store(unittest.TestCase):
+    def test_rounds_round_trip_and_liveness(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "rounds.json"
+            self.assertEqual(p.load_rounds(f), [])
+            p.save_rounds(f, [{"name": "r1", "root": "x", "stage": "done"}])
+            self.assertEqual(p.load_rounds(f)[0]["stage"], "done")
+        self.assertTrue(p.alive(os.getpid()))
+        self.assertFalse(p.alive(None))
+        self.assertFalse(p.alive(2 ** 22 + 12345))
+
+
+if __name__ == "__main__":
+    unittest.main()

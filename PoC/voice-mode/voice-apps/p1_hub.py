@@ -72,8 +72,8 @@ def wav_bytes(samples: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
-def transcribe(samples: np.ndarray, words: bool = False) -> dict:
-    fields = [("model", MODEL), ("language", "bg"), ("response_format", "verbose_json")]
+def transcribe(samples: np.ndarray, words: bool = False, model: str = MODEL) -> dict:
+    fields = [("model", model), ("language", "bg"), ("response_format", "verbose_json")]
     if words:
         fields.append(("timestamp_granularities[]", "word"))
     bd = uuid.uuid4().hex

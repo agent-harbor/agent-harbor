@@ -1131,6 +1131,17 @@ pub(crate) async fn card_row_of(
     if let Some(known) = context.as_ref().and_then(|context| context.memo::<Row>(&key)) {
         return Some((*known).clone());
     }
+    // HHP-M3: an ended session's card, cached once read (`crate::ended_cards`):
+    // no read, for a later open and for every tick of its stream.
+    let db_scope = database_scope(state);
+    if let Some(card) = crate::ended_cards::lookup(db_scope, org_id, session_id) {
+        let row: Row = Some(card);
+        if let Some(context) = context {
+            context.remember(&key, std::sync::Arc::new(row.clone()));
+        }
+        return Some(row);
+    }
+    let drop_generation = crate::ended_cards::drop_generation(session_id);
     let scope = {
         use std::hash::{Hash as _, Hasher as _};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1162,6 +1173,9 @@ pub(crate) async fn card_row_of(
             })
         })
         .await?;
+    if let Some(found) = &row {
+        crate::ended_cards::fill(db_scope, found, drop_generation);
+    }
     if let Some(context) = context {
         context.remember(&key, std::sync::Arc::new(row.clone()));
     }
@@ -1244,6 +1258,9 @@ static STARTUP_FACTS: std::sync::LazyLock<
 /// written in this process is no longer a startup fact.
 fn wait_row_written(record: &ah_local_db::SessionWaitStateRecord) -> u64 {
     let written = WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // An ended session's cached card is dropped too, unless the write
+    // leaves its wait row as it was (HHP-M3).
+    crate::ended_cards::wait_written(record);
     let tracked = {
         let mut facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for facts in facts.values_mut() {
@@ -1355,6 +1372,9 @@ pub(crate) fn install_writes(written: &[u64]) {
         let Some((record, epoch)) = pending.remove(number) else {
             continue;
         };
+        // A collected write never re-installs an ended card: it only drops
+        // it, when it changed it (HHP-M3).
+        crate::ended_cards::wait_written(&record);
         if external_epoch(&record.session_id) != epoch {
             continue;
         }
@@ -1400,10 +1420,18 @@ pub(crate) async fn take_startup_facts_watched(
     watch: bool,
 ) {
     ah_local_db::SessionWaitStateStore::on_row_written(wait_row_written);
+    let scope = database_scope(state);
+    // Started before the read (once per database: a running watcher takes
+    // this take of the facts on its next tick), so a write by another
+    // process after it is compared too: the watcher compares every fact
+    // once the read is in. Started with no seeded session too: the
+    // ended-card cache needs it (`crate::ended_cards`).
+    if watch {
+        crate::wait_facts_watch::start(state, scope);
+    }
     if session_ids.is_empty() {
         return;
     }
-    let scope = database_scope(state);
     let generation = FACTS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let until = std::time::Instant::now() + window;
     STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(
@@ -1420,11 +1448,6 @@ pub(crate) async fn take_startup_facts_watched(
             installed: Default::default(),
         },
     );
-    // Started before the read, so a write by another process after it is
-    // compared too: the watcher compares every fact once the read is in.
-    if watch {
-        crate::wait_facts_watch::start(state, scope, generation);
-    }
     let pool = state.db.read_pool();
     let waits = match SessionWaitStateStore::get_many(pool, session_ids).await {
         Ok(records) => {
@@ -1513,15 +1536,18 @@ pub(crate) fn facts_watch_failed(scope: usize, generation: u64) {
     }
 }
 
-/// The sessions take `generation` of `scope`'s facts were taken for, and
-/// whether their read finished; `None` when those facts are gone or
-/// replaced (the watcher ends).
-pub(crate) fn facts_watch_ids(scope: usize, generation: u64) -> Option<(Vec<String>, bool)> {
+/// The current take of `scope`'s facts, for its watcher: its generation,
+/// the sessions it was taken for, and whether its read finished; `None`
+/// when there are none, or they ended (their window passed, or a watcher
+/// failure ended them).
+pub(crate) fn facts_watch_current(scope: usize) -> Option<(u64, Vec<String>, bool)> {
     let facts = STARTUP_FACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let facts = facts.get(&scope).filter(|facts| facts.generation == generation)?;
+    let facts = facts
+        .get(&scope)
+        .filter(|facts| facts.waits_trusted(std::time::Instant::now()))?;
     let mut ids = facts.seeded.iter().cloned().collect::<Vec<_>>();
     ids.sort_unstable();
-    Some((ids, facts.filled))
+    Some((facts.generation, ids, facts.filled))
 }
 
 /// Compare take `generation` of `scope`'s wait facts with the rows as
@@ -2018,6 +2044,9 @@ pub struct BackfillPass {
     /// Sessions whose history could not be read now: left for the next idle
     /// period (`skipped`).
     pub unreadable: usize,
+    /// The rests it took ([`crate::background_pace::Pace`]): one after each
+    /// session it read, so the pass is paced like the recordings' backfill.
+    pub rested: usize,
 }
 
 impl BackfillPass {
@@ -2028,20 +2057,44 @@ impl BackfillPass {
 }
 
 /// One pass of the backfill: up to [`BACKFILL_BATCH`] sessions with no row,
-/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`], newest first
-/// (the `sessions` table's, then the recording-only sessions'), each rebuilt
-/// from its history and written over the version it read
-/// ([`rebuild_row`], [`commit_rebuilt`]). Sessions in `skipped` (their history
-/// could not be read in an earlier pass) are passed over, and those this pass
-/// cannot read are added to it.
+/// a `partial` one or one of an older [`WAIT_FOLD_VERSION`]: the active
+/// sessions first (their rows are the ones the inbox and the cards need),
+/// then the rest of the `sessions` table newest first, then the
+/// recording-only sessions. Each is rebuilt from its history and written over
+/// the version it read ([`rebuild_row`], [`commit_rebuilt`]). Sessions in
+/// `skipped` (their history could not be read in an earlier pass) are passed
+/// over, and those this pass cannot read are added to it.
+///
+/// Paced ([`crate::background_pace::Pace`]): one session at a time, with a
+/// rest after each of three times its work (longer while the pool is busy),
+/// so the pass takes about a quarter of a core and of the database. The
+/// first start of a server whose sessions have no rows yet (an upgrade to
+/// the persisted wait state: every session of a hub, ~29.5k on production)
+/// replayed every history back to back, unpaced, and with the recordings'
+/// refolds starved the hub (PIN 25.3, rolled back 2026-11-30).
 pub async fn backfill_pass(
     pool: &sqlx::AnyPool,
     source: &HistorySource,
     skipped: &mut std::collections::HashSet<String>,
 ) -> anyhow::Result<BackfillPass> {
     let limit = i64::try_from(BACKFILL_BATCH + skipped.len()).unwrap_or(i64::MAX);
-    let mut batch = SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+    let active = crate::roster::active_statuses()
+        .map(crate::models::DatabaseSessionStore::session_status_to_string)
+        .collect::<Vec<_>>();
+    let mut batch = SessionWaitStateStore::missing_or_stale_in_statuses(
+        pool,
+        &active,
+        limit,
+        WAIT_FOLD_VERSION,
+    )
+    .await?;
     batch.retain(|session_id| !skipped.contains(session_id));
+    if batch.len() < BACKFILL_BATCH {
+        let mut rest =
+            SessionWaitStateStore::missing_or_stale(pool, limit, WAIT_FOLD_VERSION).await?;
+        rest.retain(|session_id| !skipped.contains(session_id) && !batch.contains(session_id));
+        batch.extend(rest);
+    }
     if batch.len() < BACKFILL_BATCH {
         let mut recorded =
             SessionWaitStateStore::recording_only_missing_or_stale(pool, limit, WAIT_FOLD_VERSION)
@@ -2050,16 +2103,21 @@ pub async fn backfill_pass(
         batch.extend(recorded);
     }
     batch.truncate(BACKFILL_BATCH);
+    let pace = crate::background_pace::Pace::new(Some(pool.clone()));
     let mut pass = BackfillPass::default();
     for session_id in batch {
-        match rebuild_row(pool, source, &session_id).await? {
-            Some(rebuilt) => {
-                if commit_rebuilt(pool, &rebuilt).await? {
-                    pass.built += 1;
-                } else {
-                    pass.overtaken += 1;
-                }
-            }
+        let started = std::time::Instant::now();
+        // The work: the history's replay and the row's write. `None`: the
+        // history could not be read; `Some(written)`.
+        let outcome = match rebuild_row(pool, source, &session_id).await? {
+            Some(rebuilt) => Some(commit_rebuilt(pool, &rebuilt).await?),
+            None => None,
+        };
+        pace.rest_after(started.elapsed()).await;
+        pass.rested += 1;
+        match outcome {
+            Some(true) => pass.built += 1,
+            Some(false) => pass.overtaken += 1,
             None => {
                 pass.unreadable += 1;
                 skipped.insert(session_id);
@@ -2698,7 +2756,10 @@ mod startup_facts_tests {
 
     /// HHP-M6: another process's write (plain SQL, no hook) may be served
     /// stale within the window, and is seen once the window ends, when the
-    /// cards read their rows again.
+    /// cards read their rows again. Without a watcher (as on PostgreSQL):
+    /// with one, the write is seen within one poll instead, which may come
+    /// before this test's first read (HHP-M3,
+    /// `another_connections_write_drops_the_watched_fact_within_one_poll`).
     ///
     /// @tag ah-rest-server
     /// @tag unit
@@ -2709,7 +2770,7 @@ mod startup_facts_tests {
         let state = file_state(tmp.path()).await;
         write_row_elsewhere(&state, "facts-elsewhere", true).await;
         let window = Duration::from_millis(200);
-        take_startup_facts(&state, &["facts-elsewhere".to_string()], window).await;
+        take_startup_facts_watched(&state, &["facts-elsewhere".to_string()], window, false).await;
         write_row_elsewhere(&state, "facts-elsewhere", false).await;
         assert!(
             waits(&state, "facts-elsewhere").await,
@@ -2845,6 +2906,18 @@ mod startup_facts_tests {
 
     use crate::wait_facts_watch::WATCH_INTERVAL;
 
+    /// Wait for the watcher to complete `n` more ticks (at most 30 s, a bound
+    /// only a stuck watcher reaches): "within one poll" is checked as "by the
+    /// second completed tick after the write", whatever the host's load.
+    async fn watcher_ticks(n: u64) {
+        let start = crate::wait_facts_watch::ticks();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while crate::wait_facts_watch::ticks() < start + n {
+            assert!(std::time::Instant::now() < deadline, "the watcher ticks");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Whether `state`'s wait facts are watched: compared once after their
     /// read, with no time bound since.
     fn watched(state: &crate::state::AppState) -> bool {
@@ -2916,15 +2989,13 @@ mod startup_facts_tests {
             "the fact"
         );
         let drops = external_drops();
-        let written = std::time::Instant::now();
         write_row_elsewhere(&state, "watch-external", false).await;
-        until(
-            "the fact is dropped",
-            WATCH_INTERVAL * 2 + Duration::from_millis(200),
-            || fact(&state, "watch-external").is_none(),
-        )
-        .await;
-        assert!(written.elapsed() < WATCH_INTERVAL * 2 + Duration::from_millis(200));
+        // The tick that runs after the write commits sees data_version move.
+        watcher_ticks(2).await;
+        assert!(
+            fact(&state, "watch-external").is_none(),
+            "dropped by the second tick after the write"
+        );
         assert!(external_drops() > drops, "counted");
         assert!(!waits(&state, "watch-external").await, "the row as written");
     }
@@ -2948,7 +3019,7 @@ mod startup_facts_tests {
         committed.expect("committed");
         // Ticks run between the commit and its install: they find this
         // process's own pending write.
-        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        watcher_ticks(3).await;
         install_writes(&written);
         let installed = fact(&state, "watch-own");
         assert!(
@@ -2959,7 +3030,7 @@ mod startup_facts_tests {
             installed.flatten().is_some_and(|row| !row.needs_input),
             "the install is kept: the watcher saw this process's own write"
         );
-        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        watcher_ticks(3).await;
         let _main = hold(state.db.pool()).await;
         let _read = hold(state.db.read_pool()).await;
         assert!(
@@ -3045,25 +3116,16 @@ mod startup_facts_tests {
         )
         .await;
         assert!(fact(&state, "watch-failed").is_some(), "a fact");
-        let generation = STARTUP_FACTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&database_scope(&state))
-            .expect("the facts")
-            .generation;
         let failures =
             ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get();
         let missing = format!(
             "sqlite:{}?mode=ro",
             tmp.path().join("no-such-dir/hub.sqlite").display()
         );
-        crate::wait_facts_watch::run(
-            Arc::downgrade(&state.db),
-            missing,
-            database_scope(&state),
-            generation,
-        )
-        .await;
+        crate::wait_facts_watch::start_at(&state, database_scope(&state), missing)
+            .expect("no watcher runs for this database yet")
+            .await
+            .expect("the watcher's task");
         assert!(fact(&state, "watch-failed").is_none(), "the facts ended");
         assert!(
             ah_hub_metrics::hub().wait_facts_dropped_total.with(&["watcher_failed"]).get()
@@ -3100,7 +3162,7 @@ mod startup_facts_tests {
             collect_writes(write_in_process(&state, "watch-race-ticked", false)).await;
         committed.expect("committed");
         write_kind_elsewhere(&state, "watch-race-ticked", "external").await;
-        tokio::time::sleep(WATCH_INTERVAL * 3).await;
+        watcher_ticks(3).await;
         install_writes(&written);
         assert!(
             fact(&state, "watch-race-ticked").is_none(),
@@ -3113,12 +3175,11 @@ mod startup_facts_tests {
         committed.expect("committed");
         write_kind_elsewhere(&state, "watch-race-unticked", "external").await;
         install_writes(&written);
-        until(
-            "the installed row is dropped",
-            WATCH_INTERVAL * 2 + Duration::from_millis(200),
-            || !stale("watch-race-unticked"),
-        )
-        .await;
+        watcher_ticks(2).await;
+        assert!(
+            !stale("watch-race-unticked"),
+            "the installed row is dropped by the second tick after the install"
+        );
         assert!(
             !waits(&state, "watch-race-unticked").await,
             "the card answers the row as stored"

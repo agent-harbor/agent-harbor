@@ -60,6 +60,7 @@ pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod screen_handlers;
 pub mod session_handoff;
 pub mod session_reader;
 pub mod sink;
@@ -193,11 +194,13 @@ pub use router::{
     await_response_in_store, publish_with, record_level_triggered_response, record_response,
     retract_open_notification, retract_siblings,
 };
+pub use screen_handlers::{ScreenApiState, screen_router};
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::push::{
     PUSH_SINK_ID, PushError, PushMessage, PushProvider, PushSendOutcome, PushSink, WebPushProvider,
     webpush_crypto,
 };
+pub use sinks::screen::{DEFAULT_RING_SECS, Ring, ScreenEvent, ScreenHub, ScreenSink};
 pub use sinks::{
     AGENT_SESSION_SINK_ID, ActiveSession, AgentSessionDispatch, AgentSessionSink, AttachedMonitor,
     CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError, EMAIL_SINK_ID,

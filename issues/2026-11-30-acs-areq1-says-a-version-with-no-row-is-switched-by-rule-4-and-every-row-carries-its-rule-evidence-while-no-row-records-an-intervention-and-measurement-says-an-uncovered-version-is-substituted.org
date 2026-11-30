@@ -1,0 +1,128 @@
+#+TITLE: ACS-AREQ1's Observed paragraph says every row carries its rule's evidence and an uncovered version is switched by rule 4, while no row records an intervention and two sections say an uncovered version is substituted
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/3rd-Party-Agents/Credential-Switching.md § ACS-AREQ1 (Observed), § Decision rules, § Selected strategy, § Milestones (ACS-M4); specs/3rd-Party-Agents/Credential-Switching-Measurement.md § Re-running on a pinned-version change; agent-credential-switching/strategy.toml
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-fault-injection-and-credential-switching cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/3rd-Party-Agents/Credential-Switching.md= § "ACS-AREQ1", the
+  _Observed_ paragraph (how satisfaction is observed): "every row of § Selected
+  strategy names, for each version range, one of the four ways and its
+  evidence: measurement records ... for rule 1, the source study for rule 2,
+  the blessing with its captured requests for rule 3, or rule 4.
+  =just check-agent-credential-switch-coverage= passes, so no pinned version
+  lacks its row. A version with no row is switched by rule 4."
+
+  The same document and its sibling say otherwise:
+
+  - § "Decision rules": "Every substitution the coordinator performs today
+    predates the amendment of 2026-11-03: none has its source study or
+    blessing recorded yet (Q4)."
+  - § "Milestones", ACS-M4 (not done): "Each agent's rows in
+    =agent-credential-switching/strategy.toml= carry their rule and evidence,
+    and =just check-agent-credential-switch-coverage= fails for a version
+    with neither." So the gate the _Observed_ paragraph cites checks
+    measurement coverage and agreement with the decision rules, not the
+    rule-2/3 evidence.
+  - § "Selected strategy": "A Claude Code or grok version outside the
+    measured ranges is substituted and never answered with a =401=".
+  - =Credential-Switching-Measurement.md= § "Re-running on a pinned-version
+    change": "A running agent whose version no row covers is substituted (M6)
+    by the switch coordinator."
+
+  A reader who sees the gate green and sets =substitution = "recorded"=
+  expecting every unblessed version to restart (rule 4) gets substitution for
+  every version outside the measured ranges.
+
+* Expected
+
+  =ACS-AREQ1= rule 4 (approved): "Every other version: stop and resume." and
+  § "Configuration flags (ACS-M2)", =substitution=: with =recorded= "the proxy
+  substitutes only for an agent version whose row ... records an
+  =intervention=", while =unrestricted= is the substitution Q4 keeps until
+  ACS-M3. Proposed: the two design sections say that a version outside every
+  row is switched as =substitution= decides (substitution only under
+  =unrestricted=); the _Observed_ paragraph, which is part of the
+  authoritative requirement, is the operator's to reword (* Decision needed).
+
+* Evidence
+
+  Measured by a search over the documents and the strategy table at
+  agent-harbor =34606cce7= (branch =agents=); both documents are unchanged
+  since the review snapshot =f75b7d7ab6=:
+
+  #+begin_example
+  $ grep -n "so no pinned version lacks its row. A version with no row is switched by\|rule 4.$\|none has its source study or blessing recorded yet\|outside the measured ranges is substituted\|covers is substituted (M6)\|recorded on no row yet\|carry their rule and evidence" specs/3rd-Party-Agents/Credential-Switching.md specs/3rd-Party-Agents/Credential-Switching-Measurement.md
+  specs/3rd-Party-Agents/Credential-Switching-Measurement.md:130:  covers is substituted (M6) by the switch coordinator.
+  specs/3rd-Party-Agents/Credential-Switching.md:124:  so no pinned version lacks its row. A version with no row is switched by
+  specs/3rd-Party-Agents/Credential-Switching.md:125:  rule 4.
+  specs/3rd-Party-Agents/Credential-Switching.md:169:2026-11-03: none has its source study or blessing recorded yet (Q4).
+  specs/3rd-Party-Agents/Credential-Switching.md:209:outside the measured ranges is substituted and never answered with a `401`:
+  specs/3rd-Party-Agents/Credential-Switching.md:287:  `agent-credential-switching/strategy.toml` carry their rule and evidence,
+  specs/3rd-Party-Agents/Credential-Switching.md:304:  blessing, `record`), recorded on no row yet. Tests:
+  specs/3rd-Party-Agents/Credential-Switching.md:540:cold; that is the cost ACS-AREQ1 accepts for rule 4.
+  $ grep -c 'intervention' agent-credential-switching/strategy.toml
+  0
+  #+end_example
+
+  An independent reader (a sub-agent that saw only the claim and its
+  citations) upheld the claim as written, rated =contradiction=, medium.
+
+  Searched =issues/= at =34606cce7= (=grep -il= for =ACS-AREQ1=, =rule 4=,
+  =strategy.toml=) and its history (=git log origin/agents -i -S= over
+  =issues/= for =strategy.toml=, =blessing=, =rule 4=): the only hit is
+  =issues/2026-11-29-recorded-substitution-learns-the-agent-version-and-sends-the-restart-request-only-over-a-shim-that-the-sessions-it-governs-do-not-have.org=,
+  a different defect (how the version is learned).
+
+* Related
+
+  - [[file:../specs/3rd-Party-Agents/Credential-Switching.md][Credential-Switching.md]] § ACS-AREQ1, § Decision rules, § Selected strategy, § Milestones (ACS-M4).
+  - [[file:../specs/3rd-Party-Agents/Credential-Switching-Measurement.md][Credential-Switching-Measurement.md]] § Re-running on a pinned-version change.
+  - =issues/2026-11-29-recorded-substitution-learns-the-agent-version-and-sends-the-restart-request-only-over-a-shim-that-the-sessions-it-governs-do-not-have.org=
+
+* Confirmation
+
+  The contradiction is demonstrated by the search above; no software has to
+  run. A lint that keeps it fixed: once ACS-M4 lands,
+  =just check-agent-credential-switch-coverage= fails for a row of a rule-2
+  or rule-3 strategy (M6 in either column) without an =intervention= whose
+  =record= path exists.
+
+* Decision needed
+
+  How should ACS-AREQ1's _Observed_ paragraph read while no row records an
+  intervention?
+
+  - *Observed states the target and names its check (proposed).* "Every row
+    ... names one of the four ways and its evidence; ACS-M4's gate fails for
+    a row without them, and under =substitution = "recorded"= a version with
+    no row is switched by rule 4." The areq then describes what is observed
+    once ACS-M4 is done, and claims nothing of today's gate.
+  - *Observed describes today.* It says the gate checks measurement coverage
+    and the decision rules only, and that the rule-2/3 evidence is recorded
+    on no row. Accurate now, but the areq then carries a status that changes
+    with ACS-M4.
+
+  The project's order of authority does not settle it: the paragraph is part
+  of an approved authoritative requirement, which only the operator changes
+  (Spec-Driven-Development.md, rule 6).
+
+* Update, 2026-11-30: the two design sections follow the areq
+
+  =6e823509e= rewrites § "Selected strategy" and
+  =Credential-Switching-Measurement.md= § "Re-running on a pinned-version
+  change": a version no row covers is switched as =substitution= decides
+  (substitution under =unrestricted=, stop and resume under =recorded=), and
+  the measurement protocol points to § Selected strategy instead of saying
+  "is substituted (M6)". What remains is the _Observed_ paragraph of
+  ACS-AREQ1 (* Decision needed), and the code gaps already planned as
+  ACS-M3 (stop and resume) and ACS-M4 (each row's rule and evidence, and the
+  gate that checks them).

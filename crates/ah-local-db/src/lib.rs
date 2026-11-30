@@ -662,8 +662,9 @@ pub use org_cell_directory::{
 /// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
 /// constructor.
 pub use shards::{
-    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
-    ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+    BusyBackoff, ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND,
+    SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
+    shard_id_for,
 };
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
@@ -3039,6 +3040,39 @@ mod workspace_breaker_tests {
         assert_eq!(rows.len(), 2, "{backend}: one row per epoch");
         assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
         assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
+
+        // The tripped epochs from a window start on: the December trip, not
+        // November's (tripped too, but before the bound), and no armed or
+        // unlimited epoch. Filtered to this run's workspace, because the
+        // PostgreSQL database may hold other runs' rows.
+        let tripped_since = |bound: i64| {
+            let ws = ws.clone();
+            async move {
+                store
+                    .list_tripped_since(bound)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.reading.workspace_uid == ws)
+                    .map(|row| row.reading.window_start_ms)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(tripped_since(DECEMBER_MS).await, [DECEMBER_MS], "{backend}");
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS, DECEMBER_MS],
+            "{backend}: both epochs are tripped"
+        );
+        assert!(
+            store.record(&reading(&ws, DECEMBER_MS, armed, 20_000_000, 950)).await.unwrap(),
+            "{backend}: a raised ceiling re-arms December"
+        );
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS],
+            "{backend}: an armed epoch is not listed"
+        );
 
         // An unlimited window records no ceiling.
         let other = format!("ws-{backend}-{run}-unlimited");

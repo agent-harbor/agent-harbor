@@ -312,6 +312,7 @@ pub fn event_kind_for(kind: NotificationKind) -> EventKind {
         NotificationKind::ScheduledTaskFailed => "scheduled_task.failed",
         NotificationKind::ResourceCleanupSuggested => "resource.cleanup_suggested",
         NotificationKind::SessionCacheExpiring => "session.cache_expiring",
+        NotificationKind::UrgentCall => "call.urgent",
         // Agent-Notification-Channel.md ANC-AREQ3: the channel's spelling of
         // the routing kind `AlertsDigest`.
         NotificationKind::AlertsDigest => "alerts.digest",
@@ -732,6 +733,7 @@ mod tests {
             NotificationKind::ScheduledTaskFailed,
             NotificationKind::ResourceCleanupSuggested,
             NotificationKind::SessionCacheExpiring,
+            NotificationKind::UrgentCall,
             NotificationKind::AlertsDigest,
         ];
         let mapped: std::collections::BTreeSet<String> =

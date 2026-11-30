@@ -1648,7 +1648,7 @@ pub fn run_workspace_init(
     cwd: &Path,
     config: &ConfigResult,
 ) -> anyhow::Result<()> {
-    let store = crate::extras_resolve::resolution_store(config);
+    let store = crate::extensions_resolve::resolution_store(config);
     let credentials_dir = ah_credentials::CredentialsConfig::from_resolved_config(
         &config.resolved_json,
         &config.provenance,
@@ -1778,7 +1778,7 @@ fn run_org_chart(args: &OrgChartArgs, cwd: &Path, config: &ConfigResult) -> anyh
         .as_ref()
         .and_then(|declaration| declaration.id.as_ref())
         .map(|uid| uid.as_str().to_string());
-    let store = crate::extras_resolve::resolution_store(config);
+    let store = crate::extensions_resolve::resolution_store(config);
     let mut stdout = std::io::stdout().lock();
     org_chart_with(
         args,
@@ -1816,7 +1816,7 @@ pub fn org_chart_with(
 
 /// `ah workspace templates list|show`.
 pub fn run_workspace_templates(args: &TemplatesArgs, config: &ConfigResult) -> anyhow::Result<()> {
-    let store = crate::extras_resolve::resolution_store(config);
+    let store = crate::extensions_resolve::resolution_store(config);
     let mut stdout = std::io::stdout().lock();
     templates_with(&args.command, &store, &mut stdout)
 }

@@ -133,12 +133,13 @@ DESCRIPTION
   Stream inbox changes, one JSON object per line on stdout:
   `item.added`, `item.updated` (its priority, boost, position or draft
   changed) and `item.resolved` (answered, withdrawn, or its session ended).
-  Starts with one `item.added` per current item unless `--since` is given.
-  Exits when the connection ends, with a non-zero status the caller can restart
-  on.
+  Starts with one `item.added` per current item. Exits when the connection
+  ends, with a non-zero status the caller can restart on. The server keeps no
+  history of a reader's inbox ([REST-Service/API.md → The inbox stream](../REST-Service/API.md#the-inbox-stream)),
+  so a restarted watch starts again from the current items: an item that
+  entered and left while no watch ran is not reported.
 
 OPTIONS
-  --since <EVENT_ID>         Resume after an event id; nothing in the gap is lost
   --until-event              Exit after printing the next change (or batch):
                              the blocking-wait form, for a background command
                              whose exit wakes its caller
@@ -151,8 +152,7 @@ OPTIONS
 `--executor`, `--status` and `--launched-by` mean the same here as on `ah session list`
 and `ah agent monitor` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
 operator approval). `--executor` is repeatable and takes globs on names, which extends
-`ah session attach --executor <ID>`, and `--since` here takes an inbox event id, while
-`ah agent monitor --since` also takes a cursor its own lines carry.
+`ah session attach --executor <ID>`.
 
 Event shape (the item object is the same as `ah inbox list --json`):
 
@@ -207,8 +207,9 @@ DESCRIPTION
   when the inbox is empty.
 
 OPTIONS
-  --cursor <NAME>            The cursor to move (default: one per user and
-                             client device). A tool that keeps its own place
+  --cursor <NAME>            The cursor to move (default: the user's `default`
+                             cursor, shared by all of the user's devices and
+                             front-ends). A tool that keeps its own place
                              names its own cursor
   --focus                    Also bring the item's session to the front in the
                              enclosing terminal multiplexer: focus the window or

@@ -95,12 +95,17 @@ pub fn build_inner_router(state: &AppState) -> Option<Router> {
     let attention = ah_notification_routing::attention_router(
         ah_notification_routing::AttentionApiState::new(state.notification_screens.clone()),
     );
+    // A.10d: the live clients' notification streams.
+    let screen = ah_notification_routing::screen_router(
+        ah_notification_routing::ScreenApiState::new(state.notification_screen_hub.clone()),
+    );
     Some(
         routes
             .merge(inbox)
             .merge(push)
             .merge(preferences)
             .merge(attention)
+            .merge(screen)
             .layer(axum::middleware::from_fn(inject_tenant_id)),
     )
 }
