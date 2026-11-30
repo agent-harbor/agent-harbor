@@ -89,8 +89,8 @@ ah ssh user@build-box:2222 --agent-auth --agent codex -- "..."
 Password (read from the environment, never the command line):
 
 ```bash
-AH_REMOTE_PASSWORD='…' ah ssh user@legacy-vm --password \
-        --agent claude -- "..."
+read -rs AH_REMOTE_PASSWORD && export AH_REMOTE_PASSWORD
+ah ssh user@legacy-vm --password --agent claude -- "..."
 ```
 
 AgentHarborFS overlay backend (isolation / snapshots on the remote):
@@ -122,8 +122,9 @@ Auth precedence (highest first):
 3. A key file if one is available (flag or `[remote] key`).
 4. The SSH agent (`SSH_AUTH_SOCK`).
 
-Passwords are always read from `AH_REMOTE_PASSWORD` so they never appear in the
-process argv or shell history.
+Passwords are always read from `AH_REMOTE_PASSWORD`, so they never appear in
+the process argv. Set it with a prompt that does not echo (`read -rs`), as in
+the quick start, so it stays out of your shell history too.
 
 ## Config defaults (non-interactive use)
 
