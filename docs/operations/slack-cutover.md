@@ -52,8 +52,12 @@ component URL.
    and confirms it with a `url_verification` challenge before the
    settings can be saved, before any workspace has installed the app
    (Appendix A).
-4. Review the OAuth scopes against the manifest (16 bot scopes + 3 user
-   scopes for Sign-in-with-Slack).
+4. Review the OAuth scopes against the manifest: 16 bot scopes, plus the 3
+   Sign-in-with-Slack user scopes (`openid`, `email`, `profile`). The app
+   declares both sets, but Slack refuses a flow that requests them together
+   (`invalid_scope`), so they are always requested in separate flows: the
+   install asks for the bot scopes only, and the sign-in of §4 step 4 asks
+   for the three user scopes only.
 5. Click **Create**.
 6. From the **Basic Information** page, copy `client_id`,
    `client_secret`, and `signing_secret`.
@@ -98,7 +102,7 @@ that blocks the cutover.
    did not issue.
 
 2. **Authorize on a test workspace.** Slack redirects to the OAuth
-   consent screen showing the 16 bot scopes + 3 user scopes. Click
+   consent screen showing the 16 bot scopes and no user scopes. Click
    **Allow**. Slack redirects to
    `${AH_PUBLIC_BASE_URL}/api/v1/chat/slack/oauth-callback?code=...&state=...`;
    the AH server exchanges the code for an `xoxb-...` token via
