@@ -1974,29 +1974,11 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
 
 - `manager.auto-answer`: an **array of category strings** controlling which classes of
   interaction Agent Harbor answers automatically (via the Manager) instead of asking a human.
-  Allowed values:
-  - `questions` — synchronous `agentQuestion`s the agent asks (free-form / choice).
-  - `permissions` — tool/approval gates (ACP `request_permission`, policy gates, sudo-style
-    approvals). Answering a gate needs this category; `questions` alone never permits it
-    ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate)).
-  - (`questions` likewise needs its own category: `permissions` alone does not answer a
-    question.)
-  - `feedback` — async feedback requests.
-  - `product-decisions` — the Manager decides an open product question itself.
-  - `safety-prompts` — a third-party agent's **own** confirmation for a destructive command
-    (today Claude Code's critical-path `rm` prompt). Because that prompt exists for commands
-    that can wipe a disk, this category is **not** part of `all`: it must be named explicitly,
-    and acceptance is additionally gated on the session being veto-live and sandboxed — see
-    [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md#auto-accepting-safety-prompts).
-  - `all` — shorthand for every category above **except** `safety-prompts`; `none` — shorthand
-    for the empty set.
-
-  The resolved set is compiled into a `ConsentBoundary` (`questions`/`permissions` →
-  `allow_answer_blocking`; `feedback` → `allow_async_feedback`; `product-decisions` →
-  `allow_product_decision`; `allow_continue` is always `true`) and fed into
-  `DecisionFramework::decide`. `safety-prompts` has no boundary flag — it does not describe one
-  of the Manager's four actions — and is read on its own with
-  `ah_domain_types::safety_prompts_enabled`.
+  The values (`questions`, `permissions`, `feedback`, `product-decisions`, `safety-prompts`,
+  `continue`, and the shorthands `all` and `none`) are defined in
+  [Agent-Question-Automation.md § Category values](Agent-Question-Automation.md#category-values),
+  and how the resolved set compiles into the `ConsentBoundary` in
+  [§ Mapping onto `ConsentBoundary`](Agent-Question-Automation.md#mapping-onto-consentboundary).
 
 Flag / ENV / REST mapping:
 
