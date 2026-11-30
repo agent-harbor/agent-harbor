@@ -1445,3 +1445,27 @@
       description: Negative-side companion to =system_prompt_continuity_hint_renders_when_prior_session_exists=: both no-hint and zero-count assemblies omit the continuity paragraph, and produce a system prompt byte-identical to the baseline (and the same =system_hash=).  Proven by =system_prompt_no_continuity_hint_on_first_session= (unit: =system_prompt::tests=).
       status: passing
       file: crates/ah-delegated-agent-session/src/system_prompt.rs
+
+** F.15: One live session per scope, claimed atomically
+   :PROPERTIES:
+   :status: planned
+   :depends_on: F.14
+   :related_spec: [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md §"Session lock serialization"]]
+   :END:
+
+   Today =SessionManager::get_or_create_session=
+   (=crates/ah-delegated-agent-session/src/manager.rs=) calls
+   =find_active_session_by_scope=, then on a miss checks
+   =session_max_concurrent=, materializes, provisions and inserts, with no lock
+   and no unique constraint (the =delegated_agent_sessions_scope= index is not
+   unique), so two first messages of one scope create two sessions.
+
+*** Deliverables
+    - [ ] A migration adds the unique partial index =delegated_agent_sessions_live_scope= over live rows (=Provisioning=, =Active=, =Awaiting:*=).
+    - [ ] Steps 4-5 of the session lifecycle (lookup, =session_max_concurrent=, =Provisioning= insert) run in one transaction; a request losing the insert appends its inbound to the winner's queue.
+    - [ ] The reaper marks a session =Failed= that stays =Provisioning= past the provisioning timeout and hands its queued inbounds to a fresh session.
+
+*** Verification
+    - test_name: concurrent_first_inbounds_on_one_scope_create_one_session
+      description: Spec verification point 45. Two inbounds on one new scope_key are released together through two SessionManager instances over one database (SQLite file and PostgreSQL); exactly one session row exists and it receives both inbounds in order. Control: two different scope_keys create two sessions.
+      status: pending
