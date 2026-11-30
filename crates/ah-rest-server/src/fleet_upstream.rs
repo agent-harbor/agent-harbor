@@ -144,6 +144,16 @@ pub struct FleetPtyFrame {
     pub data: String,
 }
 
+/// One Server-Sent Event of a fleet session's event stream on its server
+/// (`GET /api/v1/sessions/{id}/events`), as the server sent it: its name,
+/// its id (the session event's sequence number) and its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetEventFrame {
+    pub event: Option<String>,
+    pub id: Option<String>,
+    pub data: String,
+}
+
 /// How the terminal of a fleet session is attached: the options of
 /// `GET /api/v1/sessions/{id}/terminal` the daemon passes on to the server.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -277,6 +287,24 @@ pub trait FleetUpstream: Send + Sync {
         query: Option<&str>,
     ) -> Result<serde_json::Value, FleetUpstreamError> {
         let _ = (session_id, query);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s own event stream of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/events?{query}`, resumed after
+    /// `last_event_id` when given), relayed frame by frame with the server's
+    /// ids: the daemon's `/events` of a fleet session, so a front-end that
+    /// follows it gets its history and live events, and resumes after the
+    /// last id it read, as on the server (the daemon federation issue,
+    /// item 7). The stream ends when the server's does.
+    async fn session_events(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, FleetEventFrame>, FleetUpstreamError> {
+        let _ = (session_id, query, last_event_id);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

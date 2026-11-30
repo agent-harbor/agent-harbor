@@ -208,6 +208,10 @@ auth = { type = "agent" }
 # auth = { type = "password", password = "secret" }
 ```
 
+Prefer `agent` or `key-file`. A `password` written in the configuration file is readable by
+anyone who can read that file; see
+[Existing-VM-Fleet-Setup.md § Security Considerations](../specs/Existing-VM-Fleet-Setup.md#security-considerations).
+
 ### Build Overrides
 
 Override build settings for specific VMs:
@@ -263,8 +267,13 @@ local-path = "."
 sync-mode = "two-way-resolved"
 
 # Additional ignore patterns
-extra-ignores = ["target/", "node_modules/", ".git/"]
+extra-ignores = ["target/", "node_modules/", ".git/", ".env", "fleet.toml"]
 ```
+
+Everything under `local-path` that no ignore pattern excludes is copied to every VM, and
+in the two-way modes a VM's edits are copied back. Keep the fleet configuration, `.env`
+files and any other credential outside the synchronized tree, or list them in
+`extra-ignores`. Use `one-way-replica` when the VMs should not write to your checkout.
 
 ## Orchestration Stages
 

@@ -310,6 +310,17 @@ completed items may continue to stream when the provider protocol permits it.
 Parallel tool calls have independent buffers keyed by provider item ID and
 `call_id`.
 
+Releasing a corrected item commits its correction for the rest of the
+response. The proxy keeps the item's rewrite until the response terminates and
+applies it to every later representation of the item (an output-item or
+response-completed copy). A later copy whose arguments are not the original
+ones the correction was made from, or that the profile cannot parse, is a
+typed protocol violation: the encoder does not pass it through, the configured
+failure policy decides the rest of the stream, and the session's profile is
+demoted to observe-only as for a convergence failure. Silent correction is
+qualified only on a wire profile whose [experiment matrix](#mandatory-experiment-matrix) shows that later
+copies repeat the arguments of the item-done event.
+
 Limits are mandatory:
 
 - maximum logical-item bytes;
@@ -1243,7 +1254,7 @@ warm call carries what a forwarded request would.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
   `ah agent monitor` notification where the baseline runs Claude Code's
-  `Monitor` stream tool (2.1.140–2.1.312), started by the first-response
+  `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
   Either way the turn the agent sends is answered by the rule above; the
@@ -1510,8 +1521,10 @@ normalization), in `llm_api_proxy::prefix_normalization`:
      [Manager Agent → Results (2026-11-15)](Manager-Agent.md#results-2026-11-15-cache-parity-for-claude-code-acp-agy-on-claude-and-agys-in-process-fork-codex-and-opencode-blocked-on-the-hub)).
      Continuing forward never sends it. The stage drops every `user` turn of
      the request's Gemini `contents` whose parts are all text and whose text
-     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`; a turn
-     quoting a notice, a model turn or a turn with a file is kept.
+     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`, which
+     includes a turn that quotes a whole notice in a `<SYSTEM_MESSAGE>` (see
+     Risks); a turn quoting part of a notice, a model turn or a turn with a
+     file is kept.
 
   Both rules are needed for agy's measured parity: without the first a fork
   shares nothing past the start of its system instruction (§ Results

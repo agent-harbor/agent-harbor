@@ -15,7 +15,7 @@
 | Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                                                                                                                                                       |
 | Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                                                                                                                                                    |
 | History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4)                                                                                                                                  |
-| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                             |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints require a data credential ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                                                                                                                                                                                    |
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` store, migration and keyed `daemon.sqlite` open built and tested on Linux (SDS3), not yet wired into the daemon ([Page-level encryption](#-page-level-encryption-of-the-history-database-sds2-sds3)); the lockable key is planned |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                                                                                                                                                             |
 | Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                                                                                                                                                       |
@@ -136,7 +136,10 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   "mirror" at `<state dir>/chat-history.master.key` or
   `$AH_CHAT_HISTORY_KEY_FILE`) is imported into an empty store, read back to
   confirm it was stored, and then deleted. When the store already holds a key
-  the file is deleted (the store's key is authoritative). `key-storage =
+  the store's key is used, and the file is deleted only when it holds that
+  same key. A file that holds a different key is kept and the load warns
+  that two keys exist: the file may be the only key of a restored state
+  directory, so only the operator removes it. `key-storage =
 "file"` is ignored there with a warning.
 - **Linux** uses the `0600` key file only when `key-storage = "file"` is
   configured or when no Secret Service exists (connecting to it fails), and
@@ -147,7 +150,8 @@ Delivered by SDS1. `[history] key-storage` selects `"os-store"` (default) or
   remedy. With the default `"os-store"` a key file left by an earlier version
   is migrated as on macOS and Windows (imported into an empty Secret Service,
   confirmed, deleted). It is still read while the Secret Service fails, and it
-  is deleted the next time the Secret Service confirms it holds the key.
+  is deleted the next time the Secret Service confirms it holds the file's
+  key; a file holding another key is kept, as on macOS and Windows.
 - **Key files are created atomically and owner-only**
   (`crates/ah-local-db/src/secret_file.rs`): created under a temporary name
   with `O_CREAT | O_EXCL` and mode `0600` passed to `open(2)`, the mode set
@@ -1640,10 +1644,15 @@ list`, `search`, `show` and `status` (its record counts, storage totals
     (`transcript_of`), whose partition, participants and own-message authors
     name the label; a merged-away session's conversation and tokens are
     removed, and the winner's conversation re-derived.
-  - **Every write to both files** takes the `daemon.sqlite` write lock first
-    and commits `history.sqlite` first. A crash between the two commits
-    therefore leaves records ahead of the sync state, never a sync row
-    naming a record that is not there. **The open-time repair** restores
+  - **Every write to both files** takes the `daemon.sqlite` write lock first.
+    A write that adds or changes records commits `history.sqlite` first; a
+    write that removes one commits `daemon.sqlite` first: the duplicate
+    merge (§6.3 of `Chat-History-Sync-State.md`) re-points the loser's sync
+    row and records its alias, and only then deletes the loser. A crash
+    between the two commits therefore leaves records ahead of the sync
+    state, or a loser beside its winner that the next open merges again,
+    never a sync row or an alias naming a record that is not there.
+    **The open-time repair** restores
     what such a crash leaves: a keyed session whose account has no row gets
     one with the session's label (as the lost commit would have created
     it); the seeding links a session with no sync row; and the sessions of
@@ -1949,10 +1958,11 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         ranking returns each hit's id, score, tier and phrase flag, read
         from the index. The details (snippet, matched turn and kind,
         metadata) need the entry's payload, so they are read only for the
-        hits shown: `GET /api/v1/search/sessions` ranks four times its
-        limit, drops the hits its caller may not address, and reads the
-        details of the `limit` it returns, decoding those entries on up to
-        8 threads.
+        hits shown: `GET /api/v1/search/sessions` ranks only the sessions
+        its caller may address (the team admission filters the candidates
+        before the ranking, so hits the caller may not see neither take a
+        place nor set `truncated`), and reads the details of the `limit` it
+        returns, decoding those entries on up to 8 threads.
       - **Text classes.** The ranking's tiers become classes of indexed
         text: _created_ (pull-request calls and the linked pull requests),
         _authored_ (the title, the metadata turn, messages, thinking, tool
@@ -2938,8 +2948,8 @@ Constraints this places on SDS3 and later work:
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 
-`session_events`, `task_launch_params` and `channel_messages` hold transcripts,
-prompts and messages in plaintext. `daemon.sqlite` is encrypted the same way
+`daemon.sqlite` holds transcripts, prompts and messages in plaintext (the
+tables are listed in [Known Defects](#known-defects), item 5). It is encrypted the same way
 with a separate **daemon key**. The daemon key is always available to the
 daemon, because the daemon cannot run without its database. It protects against
 file readers, not API callers. API callers are governed by

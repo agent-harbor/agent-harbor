@@ -63,9 +63,12 @@ own.
      (install flow callback).
    - `${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/user-oauth-callback`
      (Sign-in-with-Linear user-binding callback).
-6. **Webhook URL.** Leave blank — the AH install flow registers
-   workspace-specific webhooks automatically via the
-   `webhookCreate` mutation at install time.
+6. **Webhook URL.** Set it to
+   `${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/webhook`, enable webhooks,
+   and select the **Agent session events** and **Inbox notifications**
+   (`AppUserNotification`) categories. Linear creates this webhook in
+   every workspace that authorizes the app and signs its deliveries
+   with the app's signing secret (step 9).
 7. **Scopes.** The following are required, ALL of them MUST be
    selected at registration time:
    - `read` — issue + comment + workspace metadata reads.
@@ -78,32 +81,25 @@ own.
    - `app:mentionable` — Linear's agent-app guard; without this, the
      bot does not appear in the @-mention dropdown.
    - `app:assignable` — required so the bot can be assigned to issues.
-   - **`actor=app`** — Linear's switch that flips the OAuth grant
-     from acting-as-the-installer to acting-as-the-app (Agent
-     Harbor's identity). **This scope CANNOT be added to an existing
-     install** — Linear's API rejects the install if `actor=app` is
-     missing from the initial OAuth scope list.
+
+   These six are the scopes. The install also asks Linear to act as
+   the app: **`actor=app`** is a separate parameter of the authorize
+   request, not a scope ("The actor is not a permission; request
+   permissions using scope", Linear's OAuth documentation). It makes
+   the grant act as Agent Harbor's identity instead of the installer's,
+   and it cannot be added to an existing install.
 8. Click **Save application**.
 9. On the resulting application page, copy:
    - **Client ID** → `linear_oauth_client_id`.
    - **Client secret** → `linear_oauth_client_secret`.
    - **Signing secret** (the per-app HMAC secret Linear uses to sign
-     `AppUserNotification` webhook payloads) → kept for the per-
-     install signing-secret fallback only; per-install secrets are
-     minted by AH on install and persisted to
-     `chat_org_installs.install_metadata.signing_secret`.
+     every delivery of the app's webhook) → `linear_webhook_signing_secret`.
+     It is the only secret AH checks a Linear delivery against.
 
-The `actor=app` scope is the most failure-prone check. Verify the
-install handler's pre-flight by running:
-
-```sh
-curl -s https://<ah-instance>/api/v1/chat/linear/install?tenant_id=test&scope_test=read,write
-# → 400 with body "scope_test: missing required scope actor=app"
-```
-
-(Returning 400 + the documented `actor=app` message is the contract
-the `linear_oauth_install_without_actor_app_rejected` M2 test
-exercises.)
+`actor=app` is the most failure-prone part of the install. The
+authorize URL the install handler redirects to must carry it as its
+own query parameter (`&actor=app`), next to `scope=` with the six
+scopes above.
 
 ## 3. Secret persistence (`infra/` repo)
 
@@ -138,27 +134,26 @@ surfaces a bug that blocks the cutover.
    `https://linear.app/oauth/authorize?...&state=<jti>&actor=app`.
 
 2. **Click "Authorize Agent Harbor".** Approve the requested
-   scopes — verify that the consent screen lists all seven scopes
-   from §2.7 above, including the `actor=app` indicator (Linear's
-   UI displays this as "Sign in as Agent Harbor"). Linear redirects
+   scopes — verify that the consent screen lists the six scopes
+   from §2.7 above and shows that the app, not you, will act
+   (Linear's UI displays this as "Sign in as Agent Harbor"). Linear redirects
    to `${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/oauth-callback?code=<code>&state=<jti>`;
    the AH server exchanges the code at
    `https://api.linear.app/oauth/token`, confirms the returned
-   `scope` list contains `actor=app` (rejects with 400 otherwise),
+   `scope` list contains the six scopes (rejects with 400 otherwise),
    fetches the workspace UUID via the `Viewer { organization { id } }`
-   query, mints per-install webhook + signing secrets, and writes a
-   row in `chat_org_installs`. In the same transaction, the
-   install handler calls Linear's `webhookCreate` mutation to
-   subscribe to the workspace's `AppUserNotification` events at
-   `${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/webhook/${webhook_secret}`.
+   query, and writes a row in `chat_org_installs` whose
+   `platform_org_id` is that workspace UUID. It makes no webhook call:
+   Linear's deliveries for the workspace reach the app-level URL of §2
+   step 6, and AH checks their signature with the app's signing secret
+   and resolves the install from the payload's `organizationId`.
 
 3. **Verify the install row.** Inspect:
 
    ```sql
    SELECT id, channel_type, platform_org_id, platform_base_url,
           tenant_id, installed_at, revoked_at,
-          json_extract(install_metadata, '$.bot_handle')        AS bot_handle,
-          json_extract(install_metadata, '$.linear_webhook_id') AS linear_webhook_id
+          json_extract(install_metadata, '$.bot_handle')        AS bot_handle
    FROM   chat_org_installs
    WHERE  channel_type = 'linear'
    ORDER  BY installed_at DESC
@@ -167,9 +162,8 @@ surfaces a bug that blocks the cutover.
 
    You should see one new row whose `platform_org_id` matches the
    workspace UUID, `platform_base_url IS NULL` (Linear is SaaS-only),
-   `revoked_at IS NULL`, `bot_handle = 'agent-harbor'`, and
-   `linear_webhook_id` is a Linear-issued UUID string (proves the
-   automatic webhook subscription from step 2 succeeded).
+   `revoked_at IS NULL`, and `bot_handle = 'agent-harbor'`. That the
+   workspace's deliveries arrive is checked in §5.
 
 4. **Sign in via OAuth (Sign-in-with-Linear).** POST to
    `https://<ah-instance>/api/v1/chat/start-tokens` with body:
@@ -234,10 +228,10 @@ surfaces a bug that blocks the cutover.
    LIMIT  5;
    ```
 
-   Multiple delivery rows for the inbound `AppUserNotification`
-   events (note the `webhookId` in each row's `delivery_id` column —
-   Linear's idempotency key lives in the envelope body, not in a
-   header), and one active project binding for the test team.
+   One delivery row per inbound `AppUserNotification` event, each
+   with a distinct `delivery_id` (the event's `Linear-Delivery`
+   header, Appendix B), and one active project binding for the test
+   team.
 
 7. **Verify thread fetch context.** The bot's response should
    reflect the cycle + project context. In an issue assigned to a
@@ -265,63 +259,29 @@ surfaces a bug that blocks the cutover.
    ```
 
    After the update the next inbound webhook for that install
-   returns a 404 (the dispatcher resolves only active installs via
-   `find_by_webhook_secret`). Reverse by setting `revoked_at = NULL`.
+   is acknowledged and dropped (the dispatcher resolves only active
+   installs by `organizationId`). Reverse by setting `revoked_at = NULL`.
 
 If all eight steps succeed, the canary is GREEN and the runbook's
 `linear_e2e_real_workspace_canary` verification is satisfied.
 
 ## 5. Webhook subscription verification
 
-The install flow automatically subscribes to `AppUserNotification`
-events via the `webhookCreate` GraphQL mutation:
+The app's webhook is configured once, in the application settings
+(§2 step 6), and Linear creates it in each workspace that authorizes
+the app; AH creates no webhook of its own. (An `actor=app` grant cannot
+also hold the `admin` scope that `webhookCreate` requires.) To verify
+it post-install, open the application's settings in Linear and check
+that the webhook URL is
+`https://<ah-instance>/api/v1/chat/linear/webhook`, that it is enabled
+with the categories of §2 step 6, and that its recent deliveries to the
+test workspace show `200` responses. Then confirm AH received them:
 
-```graphql
-mutation {
-  webhookCreate(
-    input: {
-      url: "https://<ah-instance>/api/v1/chat/linear/webhook/<secret>"
-      resourceTypes: ["AppUserNotification"]
-      teamIds: [] # subscribe at workspace scope
-    }
-  ) {
-    success
-    webhook {
-      id
-    }
-  }
-}
+```sql
+SELECT received_at, event_type FROM chat_webhook_deliveries
+WHERE  channel_type = 'linear' AND install_id = <install_id>
+ORDER  BY received_at DESC LIMIT 5;
 ```
-
-To verify the subscription is healthy post-install, query the
-workspace's webhook list:
-
-```graphql
-query {
-  webhooks {
-    nodes {
-      id
-      url
-      resourceTypes
-      enabled
-    }
-  }
-}
-```
-
-Run this via Linear's GraphiQL console at
-`https://studio.apollographql.com/sandbox/explorer` with the
-workspace's API key. The list should contain exactly one webhook
-whose `url` ends in the install row's `webhook_secret` and whose
-`resourceTypes` contains `"AppUserNotification"`. If the row is
-missing, run:
-
-```sh
-curl -X POST https://<ah-instance>/api/v1/chat/linear/webhook-resubscribe/<install_id>
-```
-
-(The resubscribe endpoint is reserved for a follow-up milestone — for
-M3, manually `webhookCreate` via GraphiQL is the workaround.)
 
 ## 6. Rollback
 
@@ -337,8 +297,8 @@ WHERE  channel_type = 'linear'
 ```
 
 After updating the row, the next inbound webhook for that install
-will return a 404 (the dispatcher resolves only active installs via
-`find_by_webhook_secret`). Reverse the rollback by setting
+is acknowledged and dropped (the dispatcher resolves only active
+installs by `organizationId`). Reverse the rollback by setting
 `revoked_at = NULL`.
 
 ## 7. Complexity-budget monitoring
@@ -393,10 +353,10 @@ To diagnose persistent 80 %+ usage:
 Linear's OAuth access tokens are long-lived (typically multi-week)
 but should be refreshed proactively before any documented expiry.
 The AH server's `refresh_oauth_token_with_persistence` helper (in
-`crates/ah-rest-server/src/linear_inbound.rs`) coalesces concurrent
-refresh attempts via a per-install Mutex (mirrors the GitLab M3
-refresh pattern) so two parallel webhook dispatches don't both
-consume any single-use refresh token. On a 401 from
+`crates/ah-rest-server/src/linear_inbound.rs`) serializes refresh per
+install across every server replica, as `gitlab-cutover.md` §9
+describes, so two parallel dispatches never both spend a refresh
+token. On a 401 from
 `/oauth/token` the helper:
 
 1. Surfaces `LinearError::Api { message: ... }`.
@@ -425,34 +385,33 @@ deliveries are drained on the next sweeper tick.
 
 ## Appendix A: Webhook URL conventions
 
-The webhook URL embeds a per-install secret:
+The app has one webhook URL, configured in its settings and shared by
+every workspace that authorizes it:
 
 ```
-${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/webhook/${WEBHOOK_SECRET}
+${AH_PUBLIC_BASE_URL}/api/v1/chat/linear/webhook
 ```
 
-The `${WEBHOOK_SECRET}` portion is minted on install and persisted in
-`chat_org_installs.install_metadata.webhook_secret`. This is OUR
-routing token — Linear does not validate it. The canonical signature
-gate is the `Linear-Signature` header (HMAC-SHA256 over the raw body
-with the install's `signing_secret`), enforced by the AH server
-BEFORE the dispatcher runs. In addition, AH applies an IP-allowlist
+The canonical signature gate is the `Linear-Signature` header
+(HMAC-SHA256 over the raw body with the app's signing secret), enforced
+by the AH server BEFORE the dispatcher runs; the install is then
+resolved from the payload's `organizationId`. In addition, AH applies an IP-allowlist
 defense-in-depth via `signature::verify_source_ip` (Linear publishes a
 documented CIDR range; the IP check has a test-mode bypass for
 hermetic tests).
 
 ## Appendix B: Idempotency
 
-Linear's `AppUserNotification` envelope carries a top-level
-`webhookId` field — Linear's idempotency key. Unlike GitHub and
-GitLab which publish their idempotency key in an HTTP header, Linear
-puts it in the body. The AH webhook handler reads `webhookId` from
-the parsed envelope and dedups via the standard
+Linear identifies each payload by its `Linear-Delivery` header
+(`specs/External-Conversation-Routing.md`, per-network feature
+matrix). The body's `webhookId` names the webhook subscription and is
+the same for every event it sends, so it is not a delivery key. The
+AH webhook handler reads `Linear-Delivery` and dedups via the standard
 `chat_webhook_deliveries.delivery_id` table. A retry of an
-already-processed `webhookId` 200-acks immediately and does NOT
-re-invoke the dispatcher (this is the contract the M3
-`linear_webhook_retry_idempotent` verification entry covers
-end-to-end).
+already-processed delivery 200-acks immediately and does NOT
+re-invoke the dispatcher; two distinct events from one subscription
+are each dispatched. The `linear_webhook_retry_idempotent`
+verification covers both cases end-to-end.
 
 ## Appendix C: Acceptance criteria summary
 
@@ -461,10 +420,10 @@ when all eight steps succeed against a real test workspace. Re-run
 the canary whenever any of the following change:
 
 - The Linear OAuth application's redirect URIs / scopes (re-register
-  the application from scratch — `actor=app` is the load-bearing
-  scope that CANNOT be added incrementally).
+  the application from scratch — the `actor=app` grant is the
+  load-bearing part that CANNOT be added incrementally).
 - The webhook signature verification logic.
-- The `find_by_webhook_secret` install-resolution chain.
+- The install resolution by `organizationId`.
 - Any DB migration touching `chat_org_installs`,
   `chat_user_bindings`, `chat_project_bindings`, or
   `chat_webhook_deliveries`.

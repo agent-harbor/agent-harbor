@@ -1295,7 +1295,7 @@ and a one-shot launch must end after its answer
 **Which agents.** The capability record
 (`crates/ah-agents/src/notification_capability/capability.rs`,
 `VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
-`Monitor` tool, verified for claude-code 2.1.140 through 2.1.312. Each stdout line
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.332. Each stdout line
 of its command becomes a `<task-notification>` in the conversation while the
 agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
@@ -2249,7 +2249,7 @@ the shipped bundle at the version the dev shell pins:
 
 | Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
 | ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.312) |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.332) |
 | Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
 | Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
 | Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
@@ -2270,8 +2270,12 @@ Deferral only adds a hint when that validation fails. Its two schema variants
 both accept the contract's input: the session-length variant is a strict object
 with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
 object that strips `persistent`. That was observed with the real 2.1.140,
-2.1.200, 2.1.240, 2.1.272, 2.1.300 and 2.1.312 binaries against a fake provider, so the
-proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
+2.1.200, 2.1.240, 2.1.272, 2.1.300, 2.1.312, 2.1.322 and 2.1.332 binaries against a fake provider, so the
+proxy bootstraps an announced deferred `Monitor` too. From 2.1.314 Claude Code
+also knows a host that stops every process left running a few minutes after
+each reply; there the session-length variant no longer outlives the reply. The
+command-line Claude Code that `ah claude` launches is not such a host: in a real
+2.1.322 session the bootstrapped monitor kept running after the reply. None of these agents acts
 on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question
 `[anti_halting.process_timeouts] mode = "auto"` asks.
@@ -3256,7 +3260,7 @@ organization was read from the request instead of the authenticated context.
   either, so its readers keep the database route; the Seatbelt approach (the
   default) and `ah agent start`'s macOS arm host the endpoints
   (§ "Who hosts it").
-- Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
+- Class 1 where there is no trace: GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 

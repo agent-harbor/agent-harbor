@@ -28,7 +28,7 @@ OPTIONS
   --executor <NAME|all>      Target specific executor or all (default: all) — planned
   --include-native <BOOL>    Include external agent-native sessions (default: true) — planned
   --mode <hybrid|keyword|grep>  Search mode (default: hybrid)
-  --limit <N>                Maximum results (default: 10)
+  --limit <N>                Maximum results (default: [semantic-index] max-results, else 10)
   --format <text|table|json> Output format (default: text; for --sessions, text and table print one row per hit)
 ```
 
@@ -89,6 +89,17 @@ ah search --specs --memory "sandbox filesystem isolation"
 ah search --limit 5 --format json "workspace detection"
 ```
 
+Documentation search ranks with the embedding provider of the
+`[semantic-index]` configuration
+([Semantic-Index.md § Embedding Providers](../Semantic-Index.md#embedding-providers)):
+the local model unless configured otherwise, and an endpoint only when a
+trusted scope names it. When it ranks by keywords alone although `hybrid` was
+asked for, it prints `keyword-only: <reason>` on stderr (no provider, the
+provider failed, or no vectors of the model yet), and when only part of the
+index has vectors, how many. A repository value of a trusted-only key is
+reported as a `warning:` line and ignored. Each result is printed as
+`path#anchor` of its section. The JSON output is the results array.
+
 For full details on federated session search across remote servers and enrolled executors, see [Federated Session Search](../Federated-Session-Search.md).
 
 ### ah search reindex
@@ -97,10 +108,14 @@ For full details on federated session search across remote servers and enrolled 
 ah search reindex [OPTIONS]
 
 DESCRIPTION
-  Rebuild the semantic index from scratch.
+  Bring the semantic index up to date: re-index documents whose content or
+  chunking changed, remove documents whose files are gone, and embed every
+  chunk that has no vector of the configured model (all of them after a
+  change of model).
 
 OPTIONS
-  --stats                    Show index statistics after reindex
+  --stats                    Show index statistics after reindex, with vector coverage
+  --rebuild                  Start from an empty index
 ```
 
 ### ah search refs

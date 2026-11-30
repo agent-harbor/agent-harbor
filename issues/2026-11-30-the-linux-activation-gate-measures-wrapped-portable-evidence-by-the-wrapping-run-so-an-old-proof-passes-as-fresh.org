@@ -1,0 +1,74 @@
+#+TITLE: The Linux activation gate measures wrapped portable evidence by the wrapping run, so an old proof passes as fresh
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: tests/package-activation-gate/run-linux-package-activation-gate.sh, tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-3, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =run-portable-linux-evidence-gate.sh= can validate an existing evidence
+  directory (=--portable-tarball-evidence-dir=, the diagnostic mode), applies no
+  age check to it, and writes a summary stamped with its own =run_id=; it
+  records the proof's =source=. =run-linux-package-activation-gate.sh=
+  =freshness()= takes the first parseable =run_id= or =generated_at= of the
+  payloads, so the portable item's age is the wrapping run's, and
+  =check_portable_gate()= checks the schema, the proof name and count and the
+  statuses only, never =source=. A tarball proof a month old, wrapped today,
+  passes the 72-hour release window.
+
+* Expected
+
+  =tests/package-activation-gate/Linux-Package-Activation-Gate-Test-Design.md=
+  § "Modes": "A missing, stale, malformed, unavailable, or failing ... item
+  fails". § "Evidence Contract", portable bullet (commit =944a257cb=, this
+  batch): "Its age is the age of the nested proof the summary records, not of
+  the wrapping run, and release mode refuses a summary that wrapped
+  pre-existing evidence"; =tests/portable-linux-upgrade/Portable-Linux-Evidence-Gate-Test-Design.md=
+  § "Evidence Contract": the summary records "when the nested proof itself ran
+  (taken from its own evidence, never from the gate run)".
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (divergence, medium).
+
+  #+begin_example
+  $ git show 1a3df2db9:tests/package-activation-gate/run-linux-package-activation-gate.sh | sed -n 857,864p
+  def freshness(payloads: list[dict[str, Any]], evidence_path: Path, max_age_hours: float) -> dict[str, Any]:
+      candidates: list[str] = []
+      for payload in payloads:
+          for key in ["run_id", "generated_at"]:
+              value = payload.get(key)
+              if isinstance(value, str) and value:
+                  candidates.append(value)
+      candidates.append(evidence_path.name)
+  $ git show 1a3df2db9:tests/package-activation-gate/run-linux-package-activation-gate.sh | sed -n 985,1003p | grep -c source
+  0
+  #+end_example
+
+  =check_portable_gate= returns =[payload]= (the wrapper summary) as the only
+  payload =freshness()= reads. Reach: neither gate claims full release coverage
+  yet (portable design § "M6 Boundary").
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =portable-linux-evidence-gate=), and a live =grep= of =issues/= for =freshness= with =portable=: no record.
+
+* Related
+
+  - =issues/2026-11-30-the-package-activation-release-gate-accepts-evidence-not-tied-to-the-candidate-or-to-a-producer-run.org=.
+
+* Confirmation
+
+  The code reading above demonstrates it. The test the fix owes is a self-test
+  case of =run-linux-package-activation-gate.sh=: a portable fixture whose
+  nested proof is 100 hours old, wrapped by a summary generated now, fails in
+  release mode as stale; a wrapper whose proof =source= is pre-existing fails
+  in release mode; a fresh nested proof passes (control). Today the first two
+  pass. No expected-failure test was committed: the self-test harness has no
+  expected-failure marker.

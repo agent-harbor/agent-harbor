@@ -54,8 +54,9 @@ use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
-    bind_rest_listener, configured_inbox_settings, configured_manager, handle_acp_connection,
-    load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
+    bind_rest_listener, configured_inbox_settings, configured_manager,
+    configured_semantic_index_embedding, handle_acp_connection, load_daemon_rendezvous_url,
+    resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
@@ -2344,6 +2345,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
+            semantic_index_embedding: configured_semantic_index_embedding(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
             manager_executor: manager.executor,
@@ -2480,6 +2482,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // standalone `ah-rest-server` binary reads, so a host configured once
         // behaves the same under `ah server start`.
         server_config.platform.apply_executor_env_overrides();
+        // The call engine's settings (`[voice.call]`), the same way.
+        server_config.voice_call.apply_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
         // NSP10: the task executor's `cloud-vm-image` route launches through a

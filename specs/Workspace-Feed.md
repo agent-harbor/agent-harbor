@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-11-19
+last_updated: 2026-11-29
 ---
 
 # Workspace Feed
@@ -53,10 +53,12 @@ in each session's event stream (with per-consumer cursors), and the notification
 channel's session kinds. Nothing produces the other classes as events. The feed
 therefore adds one producer and one log:
 
-- **One producer for commits.** The server fetches the branches the workspace
-  declares for each enrolled repository on a periodic sweep, and records each ref
-  update (a branch created, advanced or deleted) and each newly reachable commit
-  exactly once, a merge commit as a merge. The issue, plan and decision classes
+- **One producer for commits.** The workspace-level
+  [repository state fetcher](Repository-State-Fetcher.md) fetches each enrolled
+  repository; the producer compares the branches the workspace declares with
+  what it last recorded, and records each ref update (a branch created,
+  advanced or deleted) and each newly reachable commit exactly once, a merge
+  commit as a merge. The issue, plan and decision classes
   are derived from the paths those commits change — a file added to or deleted
   from `issues/`; a `:status:` or `:executive_summary:` change in
   `milestones/*.org`; an entry added to `specs/Glossary.md`; a file added under
@@ -71,21 +73,25 @@ therefore adds one producer and one log:
 A subscriber is thus a consumer of facts the substrate records — session state
 and commits — which is what keeps the feed from becoming a tax on every other agent.
 
-**☐ Planned (RSF-M2): the fetch half moves to the repository state fetcher.**
-The producer's fetching is generalized into the workspace-level
-[repository state fetcher](Repository-State-Fetcher.md), and the feed becomes
-one of its consumers. The producer then runs no `git fetch` or `git ls-remote`
-of its own: it subscribes to the fetcher's change notifications for the
-remotes of enrolled workspaces, compares the branches the workspace `track`s
-with its own `workspace_feed_refs`, and reads newly reachable commits and the
-paths they change from the fetcher's mirror
+**The fetch half is the repository state fetcher's** (planned for RSF-M2 and
+approved 2026-11-19 by operator, relayed by fm-mgr, this wording 2026-11-24,
+R8; implemented in RSF-M2, the description below amended in RSF-M2, approval
+pending operator review). The producer's fetching was generalized into the
+workspace-level [repository state fetcher](Repository-State-Fetcher.md), and
+the feed is one of its consumers. The producer runs no `git fetch` or
+`git ls-remote` of its own: it records from the fetcher's model when the
+fetcher reports that the remote of a declared repository changed, compares
+the branches the workspace `track`s with its own `workspace_feed_refs`, and
+reads newly reachable commits and the paths they change from the fetcher's
+mirror
 ([Repository-State-Fetcher.md § Workspace feed commit producer](Repository-State-Fetcher.md#workspace-feed-commit-producer)).
-What the feed records, its exactly-once guarantees and baselines do not
-change. The multi-tenant credential and network rules below become the
-fetcher's multi-tenant mode unchanged (`workspace-feed.fetch-allow` keeps its
-name), the sweep interval becomes `repository-fetcher.interval`, and the
-producer's own `workspace-feed/` cache is retired. Until RSF-M2 lands, the text
-below describes the producer as implemented.
+What the feed records, its exactly-once guarantees and baselines did not
+change. The multi-tenant credential and network rules below are the
+fetcher's multi-tenant mode (`workspace-feed.fetch-allow` keeps its name),
+the producer's cadence is `repository-fetcher.interval`, and the producer's
+own `workspace-feed/` cache is retired: the server removes it when it starts
+the producer. A server whose fetcher is off (`repository-fetcher.enabled =
+false`) records no commits, since nothing else fetches.
 
 **Implemented (EP17, 2026-10-14).** The log is `workspace_feed_events`, ordered
 per workspace, with `workspace_feed_checkpoints` holding each subscriber's
@@ -100,11 +106,11 @@ row under forced row-level security, so request traffic appends session events
 in the session organization's signed tenant transaction; a mirror that cannot
 see the session is logged as an error, never skipped silently, and the
 session's own event is still recorded. The commit producer is
-`ah_rest_server::workspace_feed::CommitProducer`. Its first sweep of a repository
-records the branch tips as a baseline and appends nothing. Later sweeps append
+`ah_rest_server::workspace_feed::CommitProducer`. Its first pass over a repository
+records the branch tips as a baseline and appends nothing. Later passes append
 `commit` or `merge` for each newly reachable commit, then the events derived
 from its paths: `issue.opened` and `issue.closed`, `milestone.status` and
-`plan.executive_summary`, `glossary.entry` and `spec.added`. Each sweep ends with
+`plan.executive_summary`, `glossary.entry` and `spec.added`. Each ref update ends with
 `branch.created`, `branch.advanced` or `branch.deleted`. A force-push is a
 `branch.advanced` with `forced` set. Merge commits derive no path events,
 because the commits they bring in are recorded themselves. The producer reads
@@ -131,21 +137,28 @@ each repository of the closure with a non-empty `track` is swept. A workspace
 whose accepted commit nobody resolved yet has nothing to sweep. The server plans
 with its built-in plain Git materializer, as previews do; planning through the
 materializer a workspace names is planned with the Reprobuild adapter
-(Workspace-and-Execution-Profiles WA2b). The sweep starts
-with the server, runs at once and then every `workspace_feed_sweep_interval` (one
-minute by default); a server without a project materializer directory (a
+(Workspace-and-Execution-Profiles WA2b). As amended in RSF-M2 (approval
+pending operator review): the producer starts with the server's repository
+state fetcher, which fetches every repository of each enrolled workspace's
+closure (the same planning, every branch); it records at once, then whenever
+the fetcher reports a change to a declared repository's remote, and again
+every `repository-fetcher.interval` (one minute on a server) and when those
+notifications lagged; a server without a project materializer directory (a
 multi-tenant one that is not configured with one) does not start it. It is
-tenant-global and runs on the background login. A multi-tenant server fetches
-anonymous network URLs only (`https`, `http` and `git`), never a local path or
-`file://`, and runs Git with only those transports allowed.
+tenant-global and runs on the background login, as the fetcher does. A
+multi-tenant server's fetcher fetches anonymous network URLs only (`https`,
+`http` and `git`), never a local path or `file://`, and runs Git with only
+those transports allowed.
 
 A multi-tenant server never fetches a tenant's URL with its own credentials
 (Hosted-Tenant-Isolation, "The server's own credentials"): a tenant naming a
 private repository the server's account can read would otherwise receive its
-history in their log. Every Git process of its sweep starts from an empty
+history in their log. Every Git process of its fetcher, the producer's reads
+of the fetcher's mirrors included (amended in RSF-M2, approval pending
+operator review), starts from an empty
 environment that keeps only `PATH`, the locale, the TLS trust anchors and the
 egress proxy, with `HOME` and `XDG_CONFIG_HOME` in a fresh, empty, private
-directory removed after the sweep, `GIT_CONFIG_NOSYSTEM=1` and
+directory removed after the operation that made it, `GIT_CONFIG_NOSYSTEM=1` and
 `GIT_CONFIG_GLOBAL=/dev/null` (the transport allow-list still applied with
 `-c` and `GIT_ALLOW_PROTOCOL`), `credential.helper` and `http.extraHeader`
 reset, no netrc, no Kerberos ticket cache, no askpass program, no prompt
@@ -153,13 +166,17 @@ reset, no netrc, no Kerberos ticket cache, no askpass program, no prompt
 scp-like form) are refused: SSH always authenticates, so an anonymous SSH
 fetch reaches nothing, and the server has no trusted host key to check a
 tenant's host against; its SSH command is still pinned to offer no identity
-and trust no host key, as a second wall. Such a server therefore sweeps
-public repositories only. A repository that needs a credential fails
-visibly: the sweep logs it and reports it unreachable with Git's reason, and
-records nothing for it. Scoped repository credentials, released for one
-tenant's repository by the admission path planned with
-Workspace-and-Execution-Profiles WA5, will make private repositories,
-SSH ones included, reachable. Nor does a multi-tenant server lend a tenant its
+and trust no host key, as a second wall. Such a server reaches public
+repositories, and, as amended in RSF-M2 (approval pending operator review),
+a tenant's private HTTP(S) repository whose membership names a credential
+reference the tenant's organization keeps in the server's repository
+credential store: the fetcher fetches it with that secret alone, served to
+the round's Git by a broker scoped to the repository's vetted URLs
+([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+"Per-tenant credentials"). A repository that needs a credential it cannot
+be served fails visibly: the producer logs it and reports it unreachable
+with the fetcher's reason (Git's, naming the reference when there is one),
+and records nothing for it. SSH repositories stay unreachable. Nor does a multi-tenant server lend a tenant its
 network position (Hosted-Tenant-Isolation, "The server's network position"):
 it resolves each repository's host once and refuses the repository, reported
 unreachable with the address and its class and logged, when any address is

@@ -189,7 +189,7 @@ impl FetcherService {
         source: Arc<dyn RepositorySetSource>,
         config: FetcherConfig,
     ) -> anyhow::Result<Arc<Self>> {
-        let home = fetcher.base_runner().base_var("HOME").map(std::path::PathBuf::from);
+        let home = fetcher.environment_var("HOME").map(std::path::PathBuf::from);
         let exclusions = Exclusions::new(&config.exclude, home.as_deref())?;
         Ok(Arc::new(Self {
             fetcher,
