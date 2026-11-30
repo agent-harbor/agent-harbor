@@ -995,7 +995,9 @@ Content-Type: application/json
 A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 (`cost_minor` in the configured currency); any other is a failure,
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
-1 MiB, or without both fields, is a failure. The code is
+1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
+integer; a value that is not one counts as no report, so the whole
+reservation stays counted. The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
 `CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
 
