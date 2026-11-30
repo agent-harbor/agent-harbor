@@ -318,6 +318,15 @@ when all of these hold:
   budgets of the scope that enabled it, and when a cap is reached the action
   falls back to `prepare`. Renting executors is the action that has one
   ([Compute-Remedies.md → Rental policy](Compute-Remedies.md#rental-policy)).
+- **Admission reserves.** The server admits a policy action in one
+  transaction per enabling scope that checks the caps and reserves, before
+  anything is provisioned, one unit and the option's highest cost to the end
+  of the month, as dispatch admission reserves spend
+  ([Spend-Circuit-Breakers.md](../Spend-Circuit-Breakers.md)). Concurrent
+  admissions therefore cannot pass the caps together. A failed provisioning
+  releases its reservation; a held unit's reservation is replaced by its
+  metered charges as they are reconciled, and released when it is terminated
+  (☐ Proposed 2026-11-30).
 - No remedy policy makes Agent Harbor buy a subscription or a machine. A
   purchase is paid by Agent Harbor only in a session the operator granted the
   payment capability, within its caps and payees, from a vault payment method
