@@ -155,10 +155,15 @@ that blocks the cutover.
    {
      "tenant_id": "<your-tenant>",
      "platform_base_url": "https://gitlab.com",
+     "group": "<the test group's full path, e.g. acme/platform>",
      "client_id": "<oauth_client_id>",
      "client_secret": "<oauth_client_secret>"
    }
    ```
+
+   `group` names the GitLab group this install serves. The install is
+   for that group and no other: AH never infers the group from the
+   admin's account.
 
    The client secret must remain in the request body; never place it in
    the URL. The AH server redirects to
@@ -168,9 +173,17 @@ that blocks the cutover.
    redirects to
    `${AH_PUBLIC_BASE_URL}/api/v1/chat/gitlab/oauth-callback?code=<code>&state=<jti>`;
    the AH server exchanges the code at `/oauth/token`, fetches the
-   admin's user record via `GET /api/v4/user`, mints per-install
-   webhook + signing secrets, and writes a row in
-   `chat_org_installs`.
+   admin's user record via `GET /api/v4/user`, resolves the requested
+   group via `GET /api/v4/groups/<url-encoded full path>`, and checks
+   that the admin is an Owner of it
+   (`GET /api/v4/groups/{id}/members/all/{user_id}`, `access_level` 50).
+   A group that does not resolve, or an admin below Owner, fails the
+   install and writes nothing. Otherwise it mints per-install webhook +
+   signing secrets and writes a row in `chat_org_installs` whose
+   `platform_org_id` is the group's numeric id (the full path is kept in
+   `install_metadata.group_path`). The GAT of step 3 must belong to the
+   same group, and every later group call (tier check, hook
+   registration, rescue) uses that numeric id.
 
 3. **POST the GAT.** Use the curl from step 7 of section 3 above.
    On gitlab.com Premium+ the response is 200 +
@@ -191,8 +204,8 @@ that blocks the cutover.
    LIMIT  5;
    ```
 
-   You should see one new row whose `platform_org_id` matches the
-   test group's username, `platform_base_url = 'https://gitlab.com'`,
+   You should see one new row whose `platform_org_id` is the test
+   group's numeric id, `platform_base_url = 'https://gitlab.com'`,
    `revoked_at IS NULL`, `webhook_scope = 'group'`, and
    `group_webhook_id` is a positive integer.
 
