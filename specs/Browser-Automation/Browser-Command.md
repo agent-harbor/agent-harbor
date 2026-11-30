@@ -919,7 +919,7 @@ in this order, and the first check that fails sends the page to the person
    outward step taken to act on the site.
 2. **An agent session** (`no_session`). A person's `ah browser` at the
    terminal has no session and so no grant: the person solves it.
-3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+3. **A provider** (`no_provider`, `provider_unavailable`, `provider_suspended`). `[captcha-solver]`
    of the user's or organization's configuration
    ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
    none is configured by default. Its secret is a vault service credential
@@ -940,14 +940,22 @@ in this order, and the first check that fails sends the page to the person
    grant with amount caps does not cover a solve either: a captcha states no
    amount before the provider answers; the provider's monthly cap bounds the
    spend.
-5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
-   month (UTC) plus `max-cost-per-solve-minor` must not pass
-   `monthly-cap-minor`. The check and the reservation of that amount are one
-   step under an exclusive lock on the spend ledger beside the daemon's
-   database (`browser-captcha-spend.json`, owner-only, per provider and
-   currency, per month), so concurrent runs cannot overshoot; a ledger that
-   cannot be read refuses rather than starts empty. A refusal is audited as
-   `captcha_spend_cap_reached`.
+5. **The monthly caps** (`cap_reached`, `cap_unavailable`). An
+   organization and a user each may set a monthly cap
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section)),
+   and a provider has at least one. For each cap set, the provider's spend
+   this calendar month (UTC) under that cap, plus `max-cost-per-solve-minor`,
+   must not pass it. The check and the reservation are one transaction on the
+   captcha ledger on the server that holds the session's grant (per provider,
+   currency and month, for the organization and for each of its users), which
+   every daemon of the organization spends through. A solve is reserved only
+   when it fits both the organization's cap and the requesting user's cap,
+   whichever of them are set, so concurrent runs on any number of machines
+   cannot overshoot either. A daemon that cannot reach the server refuses
+   (`cap_unavailable`) rather than spend unreserved, and a ledger that cannot
+   be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`, naming the cap it would pass. ☐ Planned:
+   [AQ12](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org).
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's
@@ -975,7 +983,11 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. The secret and the solution are never logged; the script
+of spending less. Proposed: a reported cost above `max-cost-per-solve-minor`,
+of a solve or of a failure, is counted as charged, audited as
+`captcha_overcharged`, and suspends the provider for the organization: every
+later captcha of the month goes to the person (`provider_suspended`) until an
+administrator of the organization re-enables it, which is audited too. The secret and the solution are never logged; the script
 receives the solution, nothing else does.
 
 **The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
@@ -997,9 +1009,10 @@ A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
 1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
 integer; a value that is not one counts as no report, so the whole
-reservation stays counted. The code is
+reservation stays counted, and a value above `max-cost-per-solve-minor` is
+an overcharge (above). The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
-`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+`CaptchaSolverProvider`, `HttpCaptchaProvider` and the decision; the ledger is the server's).
 
 ### The real-site suite
 
