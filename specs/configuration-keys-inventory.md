@@ -497,8 +497,9 @@ Configuration keys (re-read on every scheduler tick):
   configuration only
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: events and waiting states (CLD-M4)"
-- `cloud.launch.scratch-repo` (string URL, default none) - The canary's scratch repository; unset
-  fails the preflight's `canary` check closed. User configuration only
+- `cloud.preflight.canary-repository` (string `owner/name`, default none) - The GitHub repository
+  the preflight's canary pushes and deletes `claude/canary-<account>` in; unset or malformed fails
+  the `canary` check closed, naming the key. User configuration only
 - `cloud.launch.preflight-max-age`, `cloud.launch.canary-timeout`, `cloud.launch.min-spacing`,
   `cloud.launch.launch-timeout` (durations, defaults `6h`, `15m`, `20s`, `3m`) - The preflight's
   validity, the canary's bound, the spacing between launches on a host and one run's bound

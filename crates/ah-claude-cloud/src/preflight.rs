@@ -622,9 +622,9 @@ mod tests {
                 .contains("did not delete")
         );
         assert!(
-            evaluate_canary("a", Err("no scratch repository"))
+            evaluate_canary("a", Err("no canary repository is configured"))
                 .unwrap_err()
-                .contains("scratch")
+                .contains("canary repository")
         );
     }
 

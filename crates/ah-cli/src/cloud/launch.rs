@@ -10,7 +10,8 @@
 //! [`ah_claude_cloud::depletion`], [`ah_claude_cloud::launcher`]). This
 //! module joins them to what only the CLI has:
 //!
-//! * the settings of `[cloud.launch]` and `[cloud.accounts.<label>]` (user
+//! * the settings of `[cloud.preflight]`, `[cloud.launch]` and
+//!   `[cloud.accounts.<label>]` (user
 //!   configuration only, like the rest of `[cloud]`);
 //! * the registry: every launch's session record, every preflight result
 //!   and every usage reading go through [`Registry`] (local table first,
@@ -50,7 +51,7 @@ use ah_claude_cloud::usage::{
     calibrate_session_share, newer_reading, reading_from_rate_limit_info, waiting_on_limit,
 };
 use ah_claude_cloud::{CloudClient, CloudError, derive_state};
-use ah_config_types::cloud::{CloudAccountConfig, CloudConfig};
+use ah_config_types::cloud::{CloudAccountConfig, CloudConfig, canary_repository_url};
 use ah_domain_types::cloud_account::{
     CloudAccountRecord, CloudAccountUsageRecord, CloudUsageWindow, is_account_label,
 };
@@ -133,9 +134,12 @@ pub struct LaunchArgs {
 // ---------------------------------------------------------------------------
 // Settings
 
-/// `[cloud.launch]` and `[cloud.accounts]`, resolved.
+/// `[cloud.preflight]`, `[cloud.launch]` and `[cloud.accounts]`, resolved.
 struct Settings {
-    scratch_repo: Option<String>,
+    /// The canary repository's clone URL, or why there is none (the refusal
+    /// naming `cloud.preflight.canary-repository`): the canary and the usage
+    /// probe fail closed on it.
+    canary_repository: Result<String, String>,
     preflight_max_age_ms: i64,
     canary_timeout: Duration,
     limits: HostLimits,
@@ -187,6 +191,9 @@ fn expand_home(path: &str) -> PathBuf {
 
 impl Settings {
     fn from_config(ctx: &Ctx, config: CloudConfig) -> CmdResult<Self> {
+        let canary_repository = canary_repository_url(
+            config.preflight.as_ref().and_then(|p| p.canary_repository.as_deref()),
+        );
         let launch = config.launch.unwrap_or_default();
         let base = ah_domain_types::ah_state_base_dir()
             .ok_or_else(|| usage_error(ctx, "no Agent Harbor state directory; set AH_HOME"))?;
@@ -241,10 +248,7 @@ impl Settings {
             }
         }
         Ok(Self {
-            scratch_repo: launch
-                .scratch_repo
-                .map(|r| r.trim().to_owned())
-                .filter(|r| !r.is_empty()),
+            canary_repository,
             preflight_max_age_ms: i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX),
             canary_timeout: duration_key(
                 ctx,
@@ -833,11 +837,8 @@ impl PreflightEnv for CliPreflightEnv<'_> {
     }
 
     async fn canary(&self, login: &AccountLogin) -> Result<CanaryRun, String> {
-        let scratch = self.s.scratch_repo.clone().ok_or_else(|| {
-            "no scratch repository is configured (cloud.launch.scratch-repo); the canary fails closed"
-                .to_owned()
-        })?;
-        let repos = vec![scratch.clone()];
+        let canary_repository = self.s.canary_repository.clone()?;
+        let repos = vec![canary_repository.clone()];
         let launched = launch_one(
             self.s,
             self.registry,
@@ -874,7 +875,7 @@ impl PreflightEnv for CliPreflightEnv<'_> {
             Some(_) => client.events_since(&launched.session_id, None).await.unwrap_or_default(),
             None => Vec::new(),
         };
-        let listed = branch_listed(&scratch, &branch).await?;
+        let listed = branch_listed(&canary_repository, &branch).await?;
         Ok(CanaryRun {
             session_id: Some(launched.session_id),
             state,
@@ -1037,10 +1038,7 @@ async fn probe(
     login: &AccountLogin,
     poll: Duration,
 ) -> Result<(), String> {
-    let scratch = s.scratch_repo.clone().ok_or_else(|| {
-        "no scratch repository is configured (cloud.launch.scratch-repo)".to_owned()
-    })?;
-    let repos = vec![scratch];
+    let repos = vec![s.canary_repository.clone()?];
     let launched = launch_one(
         s,
         registry,

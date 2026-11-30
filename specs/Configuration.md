@@ -1772,8 +1772,10 @@ tools = ["Bash"]
 commands = ["cargo test", "cargo test *"]
 auto = false
 
+[cloud.preflight]          # `ah cloud preflight` (CLD-M3)
+canary-repository = "example-org/cloud-canary"
+
 [cloud.launch]             # `ah cloud preflight` and `ah cloud launch` (CLD-M3)
-scratch-repo = "https://github.com/example-org/cloud-canary"
 preflight-max-age = "6h"
 canary-timeout = "15m"
 min-spacing = "20s"
@@ -1828,9 +1830,12 @@ repository may be allowed to run.
   `false`: the watcher answers a matching request itself). No rule allows
   nothing; `ah cloud approve --deny` needs none. See
   [Claude-Code-Web.md § Approvals](3rd-Party-Agents/Claude-Code-Web.md#approvals-ah-cloud-approve-cld-areq3-cld-areq11).
-- `cloud.launch.scratch-repo`: a repository URL (default none) in which the
-  preflight's canary session pushes and deletes `claude/canary-<account>`.
-  Unset, the `canary` check fails closed and names the key: the preflight
+- `cloud.preflight.canary-repository`: a GitHub repository as `owner/name`
+  (no default) in which the preflight's canary session pushes and deletes
+  `claude/canary-<account>`, and in which a usage probe runs. The operator
+  designates it: a private repository with the Claude GitHub app installed.
+  Unset, or not exactly `owner/name` (a URL, a third segment or a `.git`
+  suffix), the `canary` check fails closed and names the key: the preflight
   never chooses or creates a repository.
 - `cloud.launch.preflight-max-age`: a duration (default `6h`): how old a
   passing preflight may be for `ah cloud launch`.

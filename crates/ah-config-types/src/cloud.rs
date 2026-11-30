@@ -21,8 +21,10 @@
 //! commands = ["cargo test", "cargo test *"]
 //! auto = false
 //!
+//! [cloud.preflight]       # `ah cloud preflight` (CLD-M3)
+//! canary-repository = "example-org/cloud-canary"
+//!
 //! [cloud.launch]          # `ah cloud preflight` and `ah cloud launch` (CLD-M3)
-//! scratch-repo = "https://github.com/example-org/cloud-canary"
 //! preflight-max-age = "6h"
 //! canary-timeout = "15m"
 //! min-spacing = "20s"
@@ -60,6 +62,9 @@ pub const SECTION: &str = "cloud";
 /// The dotted key of [`CloudConfig::registry_server`].
 pub const REGISTRY_SERVER_KEY: &str = "cloud.registry-server";
 
+/// The dotted key of [`CloudPreflightConfig::canary_repository`].
+pub const CANARY_REPOSITORY_KEY: &str = "cloud.preflight.canary-repository";
+
 /// The `[cloud]` section.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -85,8 +90,14 @@ pub struct CloudConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<CloudApprovalConfig>,
 
-    /// The launcher and the preflight: the scratch repository, the host
-    /// gate's limits and the usage policy's defaults.
+    /// The preflight's own settings: the canary repository.
+    ///
+    /// Key: `cloud.preflight`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<CloudPreflightConfig>,
+
+    /// The launcher and the preflight: the host gate's limits, the
+    /// preflight's validity and the usage policy's defaults.
     ///
     /// Key: `cloud.launch`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,19 +110,57 @@ pub struct CloudConfig {
     pub accounts: Option<BTreeMap<String, CloudAccountConfig>>,
 }
 
+/// `[cloud.preflight]`: `ah cloud preflight`
+/// (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Design: preflight,
+/// launcher and depletion policy (CLD-M3)").
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CloudPreflightConfig {
+    /// The GitHub repository, as `owner/name`, in which the canary session
+    /// pushes and deletes `claude/canary-<account>` (and in which a usage
+    /// probe runs). The operator designates it: a private repository with
+    /// the Claude GitHub app installed. No default: unset, the `canary`
+    /// check fails closed and names this key, since the preflight never
+    /// chooses or creates a repository.
+    ///
+    /// Key: `cloud.preflight.canary-repository`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_repository: Option<String>,
+}
+
+/// The canary repository's clone URL, `https://github.com/<owner>/<name>`,
+/// from the value of [`CANARY_REPOSITORY_KEY`]. `Err` is the refusal, naming
+/// the key: the value is unset or empty, or it is not exactly `owner/name`
+/// (a URL, a host, a third segment or a `.git` suffix is refused rather than
+/// guessed at).
+pub fn canary_repository_url(value: Option<&str>) -> Result<String, String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| {
+        format!(
+            "no canary repository is configured ({CANARY_REPOSITORY_KEY}); the canary fails closed"
+        )
+    })?;
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    match value.split_once('/') {
+        Some((owner, name)) if segment_ok(owner) && segment_ok(name) && !name.ends_with(".git") => {
+            Ok(format!("https://github.com/{owner}/{name}"))
+        }
+        _ => Err(format!(
+            "{CANARY_REPOSITORY_KEY} must be a GitHub repository as owner/name, not {value:?}"
+        )),
+    }
+}
+
 /// `[cloud.launch]`: `ah cloud preflight` and `ah cloud launch`
 /// (`specs/3rd-Party-Agents/Claude-Code-Web.md` § "Design: preflight,
 /// launcher and depletion policy (CLD-M3)").
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct CloudLaunchConfig {
-    /// The repository the preflight's canary pushes and deletes
-    /// `claude/canary-<account>` in. Unset: the canary check fails closed
-    /// (the preflight never chooses or creates a repository).
-    ///
-    /// Key: `cloud.launch.scratch-repo`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scratch_repo: Option<String>,
     /// How old a passing preflight may be for a launch (default `6h`).
     ///
     /// Key: `cloud.launch.preflight-max-age`
@@ -310,8 +359,10 @@ mod tests {
     fn launch_and_accounts_parse_and_refuse_unknown_keys() {
         let config: CloudConfig = toml::from_str(
             r#"
+            [preflight]
+            canary-repository = "o/canary"
+
             [launch]
-            scratch-repo = "https://github.com/o/canary"
             max-in-flight = 2
             max-load = 12.5
             headroom-floor = 0.1
@@ -323,13 +374,50 @@ mod tests {
             "#,
         )
         .unwrap();
+        assert_eq!(
+            config.preflight.unwrap().canary_repository.as_deref(),
+            Some("o/canary")
+        );
         let launch = config.launch.unwrap();
         assert_eq!(launch.max_in_flight, Some(2));
         assert_eq!(launch.max_load, Some(12.5));
         let accounts = config.accounts.unwrap();
         assert_eq!(accounts["zk-example-com"].session_share, Some(0.004));
         assert!(toml::from_str::<CloudConfig>("[launch]\nscratch = \"x\"").is_err());
+        // The canary repository is a preflight key, not a launch key.
+        assert!(toml::from_str::<CloudConfig>("[launch]\nscratch-repo = \"o/r\"").is_err());
+        assert!(toml::from_str::<CloudConfig>("[preflight]\ncanary = \"o/r\"").is_err());
         assert!(toml::from_str::<CloudConfig>("[accounts.a]\nfloor = 1.0").is_err());
+    }
+
+    #[test]
+    fn canary_repository_is_owner_slash_name_and_fails_closed_when_unset() {
+        assert_eq!(
+            canary_repository_url(Some(" metacraft-labs/cloud.canary_1 ")).as_deref(),
+            Ok("https://github.com/metacraft-labs/cloud.canary_1")
+        );
+        for unset in [None, Some(""), Some("   ")] {
+            let refusal = canary_repository_url(unset).unwrap_err();
+            assert!(refusal.contains(CANARY_REPOSITORY_KEY), "{refusal}");
+            assert!(refusal.contains("fails closed"), "{refusal}");
+        }
+        for malformed in [
+            "cloud-canary",
+            "https://github.com/o/r",
+            "github.com/o/r",
+            "o/r/extra",
+            "o/r.git",
+            "/r",
+            "o/",
+            "o/..",
+            "o r/n",
+        ] {
+            let refusal = canary_repository_url(Some(malformed)).unwrap_err();
+            assert!(
+                refusal.contains(CANARY_REPOSITORY_KEY),
+                "{malformed}: {refusal}"
+            );
+        }
     }
 
     #[test]

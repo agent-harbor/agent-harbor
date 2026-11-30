@@ -131,10 +131,10 @@
    Design: Claude-Code-Web.md § "Design: preflight, launcher and depletion policy (CLD-M3)". Executor: =nixos-ci-bare-001:cld-launch@cloud-mgr=, workspace =~/ah/fixes/cld-launch=. CLD-M1 is reached through the trait =ah_claude_cloud::login::AccountLogins= (=ConfigDirLogins= until CLD-M1's vault-backed implementation), so this milestone does not wait for it.
 
 *** Deliverables
-    - [X] =ah cloud preflight= (CLD-AREQ5): the checks =login=, =github=, =repo-access=, =canary=, =headroom= in that order, the first failure named and the rest skipped; the canary push and delete in =cloud.launch.scratch-repo=, failing closed without one; the result recorded in the registry (=preflights= of =/api/v1/cloud-sessions=, table =cloud_account_records=, migration =20261128000100_cloud_launcher=).
+    - [X] =ah cloud preflight= (CLD-AREQ5): the checks =login=, =github=, =repo-access=, =canary=, =headroom= in that order, the first failure named and the rest skipped; the canary push and delete in =cloud.preflight.canary-repository= (=owner/name=), failing closed without one or with a malformed one; the result recorded in the registry (=preflights= of =/api/v1/cloud-sessions=, table =cloud_account_records=, migration =20261128000100_cloud_launcher=).
     - [X] =ah cloud launch= (CLD-AREQ7): the preflight gate, one launcher per host (slot locks), spacing and load limits, one shared clone per repository per host, the trust entry in the account's own =.claude.json=, the pty runner, the registry record per launch (batch, task key, repository, revision, account, host) and the host's launch log (=cloud_launches=).
     - [X] Depletion policy (CLD-AREQ10) as one pure function (=ah_claude_cloud::depletion::choose_account=) with table tests; a stale reading answers =Refresh= and =launch --account auto= probes it; usage readings from the sessions' =rate_limit_event=s (=status=, =watch=, canary, probe) and =ah account-limits=, shared through the registry; the session share calibrated per account from observed deltas.
-    - [ ] Live checks on an operator-cleared account: a real canary push and delete in the scratch repository; a real =claude --cloud= launch from the shared clone on the local branch =ah-cloud/launch=; the two GitHub calls answered live (the shapes are binary-verified only).
+    - [ ] Live checks on an operator-cleared account: a real canary push and delete in the canary repository the operator designates; a real =claude --cloud= launch from the shared clone on the local branch =ah-cloud/launch=; the two GitHub calls answered live (the shapes are binary-verified only).
     - [ ] Wire =AccountLogins= to CLD-M1's vault-held login once it lands.
 
 *** Verification
@@ -151,10 +151,10 @@
       description: a fake =claude= that refuses without a terminal prints the three lines under the launcher's pty; it runs in the clone, as the account's config dir, with the ambient token variables removed; a run without the lines, the trust question and a hang (its process group killed) are refused by name
       status: pending
     - test_name: preflight_then_launch_records_the_session_and_gates_the_next
-      description: the real =ah= binary with a fake =claude= and local "GitHub" repositories: no preflight refuses (exit 12); a preflight passes with its canary in the scratch clone and records itself and the canary's reading; =launch --account auto= drains the preflighted account from the remote's revision and records every launch fact; the spacing, an unchecked repository, an account without a preflight and the load threshold refuse with nothing launched
+      description: the real =ah= binary with a fake =claude= and local "GitHub" repositories: no preflight refuses (exit 12); a preflight passes with its canary in the canary repository's clone and records itself and the canary's reading; =launch --account auto= drains the preflighted account from the remote's revision and records every launch fact; the spacing, an unchecked repository, an account without a preflight and the load threshold refuse with nothing launched
       status: pending
     - test_name: preflight_names_the_failed_check_and_launch_refuses_it
-      description: the binary exits 11 naming =github=, the launch is refused as =preflight_failed=, and without a scratch repository the canary fails closed naming =cloud.launch.scratch-repo=
+      description: the binary exits 11 naming =github=, the launch is refused as =preflight_failed=, and without a canary repository, or with one that is not =owner/name=, the canary fails closed naming =cloud.preflight.canary-repository=
       status: pending
     - test_name: calibration_is_the_median_per_launch_rise_clamped
       description: the session share is the median rise per launch between consecutive readings of one weekly window, clamped, and the configured value with fewer than three samples (crates/ah-claude-cloud/src/usage.rs)

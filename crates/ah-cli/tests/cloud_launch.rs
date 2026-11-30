@@ -54,7 +54,9 @@ use serde_json::{Value, json};
 const ORG: &str = "org-11111111-2222";
 const ACCOUNT: &str = "acct-a";
 const DEMO: &str = "https://github.com/example-org/demo-repo";
-const SCRATCH: &str = "https://github.com/example-org/cloud-canary";
+/// `cloud.preflight.canary-repository`, and the URL the launcher derives from it.
+const CANARY: &str = "example-org/cloud-canary";
+const CANARY_URL: &str = "https://github.com/example-org/cloud-canary";
 
 /// A per-test log, printed (by path) only when the test fails.
 struct TestLog {
@@ -216,16 +218,16 @@ impl Env {
         self.home.path().join("ah")
     }
 
-    /// `[cloud.launch]` with the scratch repository (unless `scratch` is
-    /// false), the spacing and the load threshold, and the two accounts.
-    fn configure(&self, scratch: bool, spacing: &str, max_load: f64) {
-        let scratch = if scratch {
-            format!("scratch-repo = \"{SCRATCH}\"\n")
-        } else {
-            String::new()
+    /// `[cloud.preflight]` with `canary` as the canary repository (none
+    /// when `None`), `[cloud.launch]` with the spacing and the load
+    /// threshold, and the two accounts.
+    fn configure(&self, canary: Option<&str>, spacing: &str, max_load: f64) {
+        let preflight = match canary {
+            Some(canary) => format!("[cloud.preflight]\ncanary-repository = \"{canary}\"\n"),
+            None => String::new(),
         };
         let toml = format!(
-            "[cloud.launch]\n{scratch}canary-timeout = \"20s\"\nlaunch-timeout = \"20s\"\n\
+            "{preflight}[cloud.launch]\ncanary-timeout = \"20s\"\nlaunch-timeout = \"20s\"\n\
              min-spacing = \"{spacing}\"\nmax-load = {max_load:?}\n\
              [cloud.accounts.{ACCOUNT}]\nclaude-config-dir = \"{}\"\n\
              [cloud.accounts.acct-b]\nclaude-config-dir = \"{}\"\n",
@@ -383,7 +385,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
     let env = Env::new();
     // The canary is a launch too, so the next launch waits up to the
     // spacing; the spacing still refuses a second launch right after.
-    env.configure(true, "15s", 100_000.0);
+    env.configure(Some(CANARY), "15s", 100_000.0);
     let server = FixtureServer::start(routes("github_auth_connected.json")).await;
 
     // Without a preflight the launch is refused.
@@ -441,7 +443,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
         names,
         ["login", "github", "repo-access", "canary", "headroom"]
     );
-    // The canary ran in the scratch repository's shared clone, as the account.
+    // The canary ran in the canary repository's shared clone, as the account.
     let calls = env.claude_calls();
     assert_eq!(calls.len(), 1);
     assert!(
@@ -572,7 +574,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
                 "--account",
                 ACCOUNT,
                 "--repo",
-                SCRATCH,
+                CANARY_URL,
                 "--prompt",
                 "x",
                 "--batch",
@@ -606,7 +608,7 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
         .await;
     assert_eq!(none.json()["refusal"], "no_preflight");
     // Above the load threshold the launch is refused before anything runs.
-    env.configure(true, "1s", 0.000_001);
+    env.configure(Some(CANARY), "1s", 0.000_001);
     let loaded = env
         .run(
             &server,
@@ -638,13 +640,13 @@ async fn preflight_then_launch_records_the_session_and_gates_the_next() {
 }
 
 /// An account without the GitHub connection fails `github` (exit 11), and
-/// the launch is refused for it; without a scratch repository the canary
-/// fails closed and names the key.
+/// the launch is refused for it; without a canary repository, or with one
+/// that is not `owner/name`, the canary fails closed and names the key.
 #[tokio::test]
 async fn preflight_names_the_failed_check_and_launch_refuses_it() {
     let mut log = TestLog::new("preflight-failed");
     let env = Env::new();
-    env.configure(true, "20s", 100_000.0);
+    env.configure(Some(CANARY), "20s", 100_000.0);
     let server = FixtureServer::start(routes("github_auth_not_connected.json")).await;
     let run = env
         .run(
@@ -684,21 +686,26 @@ async fn preflight_names_the_failed_check_and_launch_refuses_it() {
     assert_eq!(refused.status, 12);
     assert_eq!(refused.json()["refusal"], "preflight_failed");
 
-    env.configure(false, "20s", 100_000.0);
     let server = FixtureServer::start(routes("github_auth_connected.json")).await;
-    let run = env
-        .run(
-            &server,
-            &["--json", "preflight", "--account", ACCOUNT, "--repos", DEMO],
-            &mut log,
-        )
-        .await;
-    assert_eq!(run.status, 11);
-    let account = &run.json()["accounts"][0];
-    assert_eq!(account["failed_check"], "canary");
-    let detail = account["checks"][3]["detail"].as_str().unwrap();
-    assert!(detail.contains("cloud.launch.scratch-repo"), "{detail}");
-    assert!(env.claude_calls().is_empty());
+    for canary in [None, Some(CANARY_URL)] {
+        env.configure(canary, "20s", 100_000.0);
+        let run = env
+            .run(
+                &server,
+                &["--json", "preflight", "--account", ACCOUNT, "--repos", DEMO],
+                &mut log,
+            )
+            .await;
+        assert_eq!(run.status, 11, "{canary:?}");
+        let account = &run.json()["accounts"][0];
+        assert_eq!(account["failed_check"], "canary", "{canary:?}");
+        let detail = account["checks"][3]["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("cloud.preflight.canary-repository"),
+            "{detail}"
+        );
+        assert!(env.claude_calls().is_empty());
+    }
 
     // A label that is not one is a usage error.
     let bad = env
