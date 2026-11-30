@@ -3067,6 +3067,10 @@ pub struct AppState {
     /// restart there are no present screens until clients re-report.
     pub notification_screens: ah_notification_routing::InMemoryScreens,
 
+    /// Notification-Routing A.10d: per-client notification streams the
+    /// `screen` sink delivers to (`GET /api/v1/notifications/stream`).
+    pub notification_screen_hub: ah_notification_routing::ScreenHub,
+
     /// Notification-Routing A.3: route resolver carrying the in-memory
     /// built-in default routes alongside the persistent store handle.
     /// `Some(_)` exactly when `notification_routes` is `Some(_)`; the

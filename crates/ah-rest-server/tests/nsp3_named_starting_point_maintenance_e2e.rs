@@ -322,7 +322,12 @@ async fn e2e_nsp3_tracked_ref_move_refreshes_without_operator_steps() {
     let mut config = ServerConfig {
         database_path: server_dir.path().join("server.sqlite").display().to_string(),
         bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
-        workspace_feed_sweep_interval: Duration::from_millis(300),
+        repository_fetcher: ah_repository_fetcher::FetcherConfig {
+            interval: Duration::from_millis(300),
+            pass_interval: Duration::from_millis(100),
+            set_refresh: Duration::from_millis(300),
+            ..ah_repository_fetcher::FetcherConfig::server()
+        },
         named_starting_points: Some(Box::new(NamedStartingPointsConfig {
             state_dir: state_dir.clone(),
             environment: ENVIRONMENT.to_string(),
