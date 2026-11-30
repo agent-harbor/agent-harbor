@@ -935,7 +935,7 @@ server writing no file, with these differences and additions:
 > capability, and the Google Docs tools escalate on the folders that
 > contain their target document (§ Capabilities and Grant Bundles for
 > Connector Tool Calls, "Write capabilities" and "Argument-conditioned
-> selection", approved with the package).
+> selection", approval pending).
 > This subsection gives each tool its rule, arguments, request, result and
 > credential under that model. Until its slice is built, each of the other
 > six tools stays as built: in no manifest tier (the gateway refuses it as
@@ -3786,11 +3786,11 @@ write_gated_tools = [
 ```
 
 | Entry                          | Rule                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `read_only_tools` entry        | `{ tool, capability, artifact_dir? }`. `capability` is required and names a family capability of class `read` or `local` (§ Capability sets). A bare string is refused with an error naming the table form. `artifact_dir` is where a held read's proposal goes; absent, `departments/<department>/inbox/<extension name>/reads`.                                                                                       |
 | `write_gated_tools` rule       | `{ tool, capability, amount_field?, artifact_dir, idempotent?, escalate? }`. `capability` replaces `approval_category` and names a top-level capability (§ Capability sets). A rule naming `approval_category` is refused with an error naming the capability to use. A capability of class `read` is a family capability and needs `idempotent = true`, no `amount_field` and no `escalate`. A `local` one is refused. |
 | `amount_field`                 | Unchanged: a restricted field path to a JSON number in USD. It is allowed only on a rule whose capability lists the amount fields, and every rule of such a capability must have one.                                                                                                                                                                                                                                   |
-| `amount`                       | Approved 2026-12-01 by ZK (drop-in package): `{ unit, currency?, currency_field?, minor_exponent? }`, the amount's unit and currency when they are not USD; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies).                                                                                                                                                            |
+| `amount`                       | Approved 2026-12-01 by ZK (drop-in package): `{ unit, currency                                                                                                                                                                                                                                                                                                                                                          | currency_field, minor_exponent? }`(exactly one of`currency`and`currency_field`), the unit and currency of the amount;`amount_field` stays required and names the field; see [Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies). |
 | `escalate`                     | Optional, ordered `{ field, in_option, capability }` (below). Only on a rule whose capability is not of class `read`.                                                                                                                                                                                                                                                                                                   |
 | derived names                  | Refused: a connector with a `[connector_policy]` whose name is not lowercase ASCII letters, digits and `-`; a connector two of whose tools have the same tool segment; and one any of whose derived connector or tool capabilities breaks the registry's naming rule or equals another registered name (§ Capability sets).                                                                                             |
 | `forbidden_tools`              | Unchanged, and takes no capability.                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -4131,7 +4131,8 @@ state its amount in the vendor's form instead:
    organization cap apply to a step only when their currency is the step's.
    A step in another currency is outside them, so that entry or grant does not
    settle it, and it goes to a person. The organization cap's period counter
-   counts each currency apart.
+   counts each currency apart, and a step a person approves is counted in its own
+   currency.
 5. **Routing.** A spend envelope states USD (`MonthlyUsd`), so it never
    covers an amount in another currency. Such a proposal is routed to the
    **last level** of its chain, whose people decide it without an envelope
@@ -4148,8 +4149,11 @@ state its amount in the vendor's form instead:
    rate the source gives for the step's time, rounding **up** so a conversion never
    makes a step look smaller. The rate, its source and its time are recorded on the
    proposal beside the amount, and the organization cap's period counter counts the
-   converted amount in the cap's currency. A rate that is unavailable or older than
-   `max_age_seconds` leaves the step unconverted, and items 4 and 5 apply to it. The
+   converted amount in the cap's currency. The rate is the one in force when the policy evaluates the step, and again at
+   `runs_at` for a windowed write (the later one decides); a rate stamped in the future
+   is unavailable. A converted step is checked against, and debits, the spend envelope
+   at its converted USD amount and is routed as any step. A rate that is unavailable or
+   older than `max_age_seconds` leaves the step unconverted, and items 4 and 5 apply to it. The
    source is the organization's, never an Extension's or the agent's. With the
    setting `off`, which is the default, nothing in this section changes.
 
@@ -5334,8 +5338,7 @@ and it holds no unbounded connection.
 the recorded request once through the executor (below). The request
 fingerprint is the SHA-256 of the method, host, normalized path, sorted query,
 `Content-Type`, the values of the route's `forward_headers`, the header named by its
-`idempotency` member if the agent sent one, and the canonical body. Only a call the server held has one: a read forwarded under `unattended`
-is never replayed. When the same session sends a request with the fingerprint
+`idempotency` member if the agent sent one, and the canonical body. Only a call the server recorded as a proposal has one (a held call, or a write settled by policy): a read forwarded under `unattended` is never replayed. When the same session sends a request with the fingerprint
 of one of its proposals:
 
 | Proposal state                        | Answer                                                                                                                    |
@@ -5825,9 +5828,8 @@ as its claim.
 
 **Approval has two granularities.** Today an `approval` effect means a person decides
 **each call**, and every existing setting keeps that meaning. **Per scope** is a new,
-explicit value (decision DI7, approved by the operator; the owner of [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
-confirms the wording), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`,
-per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The approver of an access request must hold the right to
+explicit value (decision DI7, approved by the operator; text in [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)), whose default for a new setting follows the action's risk tag: per scope for `read` and `write`,
+per call for `money`, `send`, `publish` and `delete` (and, agent-proposed, `admin`). The default of a new setting is the more restrictive of its tag's and its capability class's default (per scope for the classes `read`, `local`, `draft` and `record`; per call for `outward`, `spend` and `binding`). **Per scope is the `approvalScope = "grant"` value of [Approval per scope](#approval-per-scope)**: approving an access request for such a capability issues the session capability grant and, on Path B, the `allow` entries derived from it, with the cancel window of the grant (the capability's by default); a capability set to `"call"` yields `hold` entries. The approver of an access request must hold the right to
 decide every operation the requested scope reaches:
 
 - **per scope**: the operator approves an access request, and the agent then uses the
@@ -5889,7 +5891,8 @@ grants now. A request inside an `allow` entry is settled as
   the call goes to the audit log; nothing waits.
 - **A write keeps its cancel window.** It is recorded as a proposal settled by policy,
   announced, and answered with `428` and `runs_at` (the _scheduled_ row of the table
-  above) for the capability's window (APR-AREQ9: `0` for `read` and `local`, `600`
+  above; the body says the call is scheduled by policy and needs no decision, so an agent
+  does not wait for a person) for the capability's window (APR-AREQ9: `0` for `read` and `local`, `600`
   seconds otherwise); the identical re-send after `runs_at` collects the result. It runs
   with the connector's `[[executor_credentials]]`, never in the session. A window of
   zero runs it at once and the answer is the vendor's response (`proposal_executed`).
@@ -5901,8 +5904,8 @@ grants now. A request inside an `allow` entry is settled as
 
 The tier rule is unchanged. A write never runs in the session: the broker makes the call. A `max_amount` limit is per call;
 a cumulative cap is the capability model's limit. An `allow` write has the same request
-fingerprint as a held one: an identical request of the same session within the dedup
-window (10 minutes by default; agent-proposed) returns the recorded result and does
+fingerprint as a held one: an identical request of the same session while its record is
+kept (as for a held call, 24 hours after it settles) returns the recorded result and does
 not run again, and the vendor's idempotency key is derived from the fingerprint, so an
 SDK retry after a timeout cannot cause a second effect. To repeat a write on purpose
 the agent changes something the vendor treats as a new request.
@@ -5930,11 +5933,11 @@ organization layer (a workspace layer cannot set a value the organization pinned
 `400`). They are agent-proposed within the operator's instruction of 2026-12-01 and
 approved with the package.
 
-| Key                               | Values              | Default | Meaning                                                                                                                                                                                                                                                                                                              |
-| --------------------------------- | ------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connectors.cancel_windows`       | `on`, `off`         | `on`    | `on`: a write the policy settles waits its capability's cancel window and is announced. `off`: every window is treated as zero on the gate and the MCP surface, and a settled write runs at once. The policy check, the limits and the audit are unchanged by it.                                                    |
-| `connectors.currency_conversion`  | `off`, `on`         | `off`   | `off`: no conversion between currencies (APR-AREQ9). `on`: a step in another currency is converted for the comparison with limits, grants, caps and spend envelopes ([Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies)). Requires the rate source below.                   |
-| `connectors.currency_rate_source` | a named rate source | none    | The organization's declared source of exchange rates (a configured provider or a table the administrator maintains), with `max_age_seconds`. It is part of the trust base, so an Extension and an agent cannot name or supply one. An unavailable or stale rate leaves the step unconverted, so it goes to a person. |
+| Key                               | Values              | Default | Meaning                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------- | ------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connectors.cancel_windows`       | `on`, `off`         | `on`    | `on`: a write the policy settles waits its capability's cancel window and is announced. `off`: every window is treated as zero on the gate and the MCP surface, and a settled write runs at once. The policy check, the limits and the audit are unchanged by it, and a minimum cancel window the organization cap states (APR-AREQ9) still applies. It governs every surface (gate, MCP, shims, Path B). |
+| `connectors.currency_conversion`  | `off`, `on`         | `off`   | `off`: no conversion between currencies (APR-AREQ9). `on`: a step in another currency is converted for the comparison with limits, grants, caps and spend envelopes ([Amounts in minor units and other currencies](#amounts-in-minor-units-and-other-currencies)). Requires the rate source below.                                                                                                        |
+| `connectors.currency_rate_source` | a named rate source | none    | The organization's declared source of exchange rates (a configured provider or a table the organization maintains), with `max_age_seconds`; settable only in the organization layer, never by a workspace. It is part of the trust base, so an Extension and an agent cannot name or supply one. An unavailable or stale rate leaves the step unconverted, so it goes to a person.                        |
 
 ### Decisions (drop-in)
 
@@ -5964,8 +5967,7 @@ milestones M9 to M16, are approved as a whole. _Approved 2026-12-01 by ZK (drop-
   for a new setting is per scope for actions tagged `read` and `write`, and per call
   for `money`, `send`, `publish` and `delete`; existing `approval` settings keep their
   per-call meaning. _Approved 2026-12-01 by ZK (DI7)._ The default for `admin` (per
-  call) is agent-proposed within this ruling; the owner of the capability section
-  confirms the wording.
+  call) is agent-proposed within this ruling.
 - **DI8: the action vocabulary of the maps.** A route, command or tool entry names the
   service's own action and carries one required risk tag; there is no shared verb set.
   This is decision NS4 of the standard. _Approved 2026-12-01 by ZK (NS4)._

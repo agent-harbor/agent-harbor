@@ -4615,7 +4615,7 @@
       status: pending, not written yet
     - test_name: test_in_scope_write_settles_as_unattended_with_the_executor_credential
       file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
-      description: An in-scope write is recorded as a proposal settled by policy, runs with the executor credential, waits the capability's cancel window answering 428 with runs_at (a read is forwarded and logged at once), re-checks policy and limits when the window ends and sends a call the policy no longer settles to a person, runs at once when connectors.cancel_windows is off, and never makes a write in the session credential.
+      description: An in-scope write is recorded as a proposal settled by policy, runs with the executor credential, waits the capability's cancel window answering 428 with runs_at (a read is forwarded and logged at once), re-checks policy and limits when the window ends and sends a call the policy no longer settles to a person, runs at once when connectors.cancel_windows is off (except under an organization cap's minimum cancel window, which still applies), and never makes a write in the session credential.
       status: pending, not written yet
     - test_name: test_access_request_identity_and_approval_rules
       file: crates/ah-cli/tests/request_access.rs
@@ -4635,15 +4635,15 @@
       status: pending, not written yet
     - test_name: test_in_scope_write_retry_does_not_run_twice
       file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
-      description: An identical in-scope write repeated within the dedup window returns the recorded result and sends no second request, and the vendor idempotency key is the same; a changed body runs as a new request.
+      description: An identical in-scope write repeated while its record is kept returns the recorded result and sends no second request, and the vendor idempotency key is the same; a changed body runs as a new request.
       status: pending, not written yet
     - test_name: test_access_request_mode_follows_capability_policy
       file: crates/ah-cli/tests/request_access.rs
-      description: Approving a request on a per-call capability yields hold entries; on a per-scope capability, allow; a mixed-tag family is split per action; a request-supplied mode is ignored; the approver can tighten and cannot loosen.
+      description: Approving a request on a per-call capability yields hold entries; on a per-scope capability, allow; an approvalScope of grant yields allow entries from the session grant and call yields hold entries; the default is the more restrictive of the tag's and the class's; a mixed-tag family is split per action; a request-supplied mode is ignored; the approver can tighten and cannot loosen.
       status: pending, not written yet
     - test_name: test_amounts_in_minor_units_and_currency_conversion_setting
       file: crates/ah-rest-server/tests/scoped_credential_settlement.rs
-      description: A minor-unit amount with a currency field is turned into ISO 4217 minor units; a non-USD call is outside USD limits and goes to the last chain level; with currency_conversion on and a fresh rate it converts upward and records the rate, source and time; with a stale or missing rate, or with the setting off, it stays unconverted.
+      description: A minor-unit amount with a currency field is turned into ISO 4217 minor units; a non-USD call is outside USD limits and goes to the last chain level; with currency_conversion on and a fresh rate it converts upward and records the rate, source and time; with a stale or missing rate, or with the setting off, it stays unconverted; a rate source named in a workspace layer is refused; a converted step debits the envelope at its converted amount.
       status: pending, not written yet
     - test_name: test_third_party_session_gets_no_credential_on_either_path
       file: crates/ah-cli/tests/scoped_credential_launch.rs
