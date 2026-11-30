@@ -215,3 +215,23 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's VM.
+
+** WBG-M10: A raw-LLM reference fixture whose Turn tab has content
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A recorded LLM-traffic fixture in the reference set whose exchanges carry a parsed request and an assistant response, so the Turn tab shows the turn's additions and the response as chat blocks ([[file:../specs/Design-System/WebUI/center-views.md][center-views.md]] VIEW-27, the hard gate of its section 9); the =components-llmtraffic-rawllmview--*= and =pages-taskdetails--recorded-*-raw-llm= stories use it.
+
+*** Verification
+    - test_name: the_reference_raw_llm_fixture_has_a_turn_with_content
+      description: Load the reference fixture into the raw-LLM view model; at least one exchange's Turn tab has a parsed request with the turn's added messages and a response with content blocks, not "The request has no parsable body" or "The response has no content blocks". Control: an exchange whose body is not JSON shows the no-parsable-body notice.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/llm-traffic/LlmTrafficView.stories.tsx - the raw-LLM stories and their fixtures.
+
+*** Outstanding Tasks
+    - [ ] Find why the recorded fixtures lack the parsed conversation (the recorder, or the fixture's capture) and fix that rather than hand-editing the fixture.
