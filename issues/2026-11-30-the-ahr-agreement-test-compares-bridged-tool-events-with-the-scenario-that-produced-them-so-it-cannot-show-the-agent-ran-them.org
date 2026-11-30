@@ -1,0 +1,78 @@
+#+TITLE: The AHR agreement test compares bridged tool events with the scenario that produced them, so it cannot show the agent ran them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs, crates/ah-rest-server/src/executor.rs, tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/EVENT-COVERAGE.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-3, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  For gemini, qwen and copilot (no native session file), the mock proxy
+  broadcasts an =ExpectedEventData= per tool call it served, the REST executor
+  (=flush_proxy_tool_events_to_ahr=, enabled by =with_expected_events_bridge=)
+  mirrors each into =events.ahr=, and =session_file_ahr_agreement.rs= Phase 6
+  (=assert_expected_tool_evidence=) compares those AHR tool names with the
+  scenario's expected tool names. Both sides come from the scenario the mock
+  replayed. The test checks no tool result the agent returned and no workspace
+  effect, so it shows the proxy served the calls, not that the agent received,
+  accepted or ran them. The bridge is test-only (off by default), so the harm
+  is overstated coverage.
+
+* Expected
+
+  =tests/e2e-tests/acp-client-runs-scenario/scenarios/session_format/EVENT-COVERAGE.md=
+  § "How the agreement vehicle constrains applicability", item 2 (commit
+  =ad94e5a08=, this batch): "Each such call therefore also needs an observation
+  the mock did not produce: the agent's tool result for that call id in its
+  next request to the proxy, and, for a write, edit or shell step, the effect
+  the scenario declares in the workspace. A served call with no such
+  observation fails the agreement."
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (design, medium).
+
+  #+begin_example
+  $ git grep -n -e 'fn flush_proxy_tool_events_to_ahr' -e 'fn with_expected_events_bridge' 1a3df2db9 -- crates/ah-rest-server/src/executor.rs
+  1a3df2db9:crates/ah-rest-server/src/executor.rs:3485:    pub fn with_expected_events_bridge(mut self, socket_path: Option<PathBuf>) -> Self {
+  1a3df2db9:crates/ah-rest-server/src/executor.rs:10426:    async fn flush_proxy_tool_events_to_ahr(&self, session_id: &str) {
+  $ git show 1a3df2db9:tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs | sed -n 1910,1916p
+  fn assert_expected_tool_evidence(
+      agent_name: &str,
+      scenario_name: &str,
+      evidence_source: &str,
+      expected: &[String],
+      observed: &[String],
+  ) {
+  #+end_example
+
+  =assert_expected_tool_evidence= compares tool-name sequences only. A scripted
+  mock usually serves step k+1 only after the agent's next request, which
+  implies it got past step k; the last served call, or any call followed by a
+  request that carries no result for it, is not shown to have run. The
+  checker noted =crates/ah-rest-server/src/executor.rs= changed between the
+  review commit and =1a3df2db9= (31 lines); the bridge's behaviour cited here
+  is unchanged.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =ExpectedEventData=), and a live =grep= of =issues/= for =tool-event bridge=: no record.
+
+* Related
+
+  - =milestones/Agent-Test-Matrix-Completion.milestones.org= (M4/M5 status log, which counts these agents as covered).
+
+* Confirmation
+
+  The code reading above demonstrates the circular comparison. The test the
+  fix owes, in =session_file_ahr_agreement.rs=: a scenario run where the mock
+  serves a =writeFile= call and the agent is a stub that ignores tool calls
+  (returns no tool result, writes nothing) must fail the agreement for
+  gemini's ScenarioExpectation basis; the same scenario with the real agent
+  that writes the file and returns the result passes (control). Today the stub
+  run passes, because the bridged event alone satisfies the assertion. No expected-failure test was committed: Rust's test harness has no marker that keeps the assertion and reports an unexpected pass, and a =provisional/= branch push runs the whole-workspace pre-push gate.

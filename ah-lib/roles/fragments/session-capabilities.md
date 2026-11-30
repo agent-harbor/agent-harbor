@@ -34,6 +34,9 @@ of kilobytes, so none of these is expensive.
   child's session id. The fork inherits your context, so it already understands
   the problem and needs no briefing — and your own context stays on your own
   task. Then continue.
+  A role that may not change code, such as an auditor, does not fork a fix:
+  the fork would carry the same restriction. It records the defect and
+  announces it as a confirmed issue (below).
 - **Fork before anything risky.** If a change might leave the workspace
   unusable, explore it in a fork rather than in place.
 - **`ah agent command fork` is the in-session spelling, and from an agent's own

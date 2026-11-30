@@ -233,11 +233,11 @@ DESCRIPTION
 
   On Linux, if no usable local display is present, AH first launches a nested
   compositor so the browser can render on a headless host. Unlike
-  `ah desktop login-session`, this command does not manage the provider-specific
-  Electron-vs-real-browser split, does not auto-exit when login is detected,
-  and is not the preferred OAuth-gated acquisition path for the M4 workflow.
-  Use `ah desktop login-session` when you need the managed interactive-login
-  flow that selects the right browser branch and surfacing mode automatically.
+  `ah desktop login-session`, this command raises no login request, does not
+  auto-exit when login is detected, and does not carry the session into the
+  automation profile. Use `ah desktop login-session` for the managed
+  interactive-login flow ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md)):
+  a system Chromium surface for every provider, then the verified carry.
 
 OPTIONS
   --profile <NAME>             Target agent profile (default: "default")

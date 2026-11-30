@@ -62,12 +62,34 @@ pub enum DashboardOp {
     /// open`). The reply is an [`OpenOutcome`]. The daemon validates the
     /// target ([`OpenTarget::validate`]) before it reaches any dashboard.
     Open { target: OpenTarget },
+    /// Register the connecting process as a session viewer that shows
+    /// `session_id` (M9e; `specs/Handling-AH-URL-Scheme.md`, "Intent delivery
+    /// to session viewers"). The reply is a [`Registered`]. The daemon takes
+    /// the pid and uid from the connection, as for a dashboard.
+    ViewerRegister { session_id: String },
+    /// Renew the lease of a viewer this connection registered.
+    ViewerRenew { id: String },
+    /// Record the session a viewer shows now, when it switches session.
+    ViewerShow { id: String, session_id: String },
+    /// Record that a viewer's window has the focus. Focus orders the viewers
+    /// of a session when an intent is delivered to them.
+    ViewerFocus { id: String },
+    /// Deliver a decided intent for `session_id` to its live viewers, the most
+    /// recently focused first, until one takes it. The reply is a
+    /// [`DeliverOutcome`].
+    Deliver {
+        session_id: String,
+        intent: ViewerIntent,
+    },
 }
 
 /// Refused: the target does not validate.
 pub const CODE_BAD_TARGET: &str = "bad-target";
 /// Refused: the primary dashboard has not read the targets already sent to it.
 pub const CODE_BUSY: &str = "busy";
+/// Refused: the intent does not validate (an unknown popup, or an account id
+/// outside its alphabet).
+pub const CODE_BAD_INTENT: &str = "bad-intent";
 
 /// What a dashboard is asked to show (`specs/Handling-AH-URL-Scheme.md`,
 /// "Allow-list per surface", the TUI column). Every field comes from a link,
@@ -123,7 +145,7 @@ const MAX_TOKEN_LEN: usize = 1024;
 /// or digit, at most [`MAX_ID_LEN`] long. Covers task, session and share ids
 /// (uuids, ulids, prefixed ids) and nothing a shell or a tmux target treats
 /// specially.
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_LEN
         && id.as_bytes()[0].is_ascii_alphanumeric()
@@ -228,6 +250,70 @@ pub enum OpenOutcome {
     NoPrimary,
 }
 
+/// A status-row popup a session viewer opens (`specs/Intents.md`, "Open a
+/// session popup"). The four popups of the status row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ViewerPopup {
+    Cost,
+    Context,
+    Account,
+    Version,
+}
+
+/// What a session viewer is asked to show when an intent is delivered to it.
+/// It travels in a `DashboardPush` to the viewer that registered, as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ViewerIntent {
+    /// Open a status-row popup of the session the viewer shows.
+    Popup { popup: ViewerPopup },
+    /// Open Switch Account's confirmation, with `to` preselected when given
+    /// (`specs/Intents.md`, "Switch a session's account").
+    SwitchAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+    },
+}
+
+/// The longest account id an intent may name.
+const MAX_ACCOUNT_ID_LEN: usize = 128;
+
+/// An account id: 1 to 128 ASCII letters, digits and `_ . : @ -`. An
+/// agent-qualified id such as `claude:work` is one.
+fn valid_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ACCOUNT_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'@' | b'-'))
+}
+
+impl ViewerIntent {
+    /// Checks the fields a viewer will show. A popup is one of a closed set
+    /// already; an account id is checked against its alphabet.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            ViewerIntent::Popup { .. } => Ok(()),
+            ViewerIntent::SwitchAccount { to: Some(to) } if !valid_account_id(to) => {
+                Err("the account id is not a valid account id".to_string())
+            }
+            ViewerIntent::SwitchAccount { .. } => Ok(()),
+        }
+    }
+}
+
+/// The reply to [`DashboardOp::Deliver`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum DeliverOutcome {
+    /// A live viewer of the session was sent the intent.
+    Delivered { viewer_id: String },
+    /// No live viewer shows the session: nothing was sent, and the caller
+    /// opens the session's task page instead.
+    NoViewer,
+}
+
 /// How often a dashboard renews its lease, in milliseconds: a third of the
 /// ten-second lease, so two lost renewals do not end it.
 pub const LEASE_RENEW_INTERVAL_MS: u64 = 3_000;
@@ -288,6 +374,54 @@ mod tests {
             DashboardOp::from_json(br#"{"op":"primary"}"#).unwrap(),
             DashboardOp::Primary
         );
+    }
+
+    #[test]
+    fn the_viewer_operations_have_a_stable_json_shape() {
+        let deliver = DashboardOp::Deliver {
+            session_id: "s1".into(),
+            intent: ViewerIntent::Popup {
+                popup: ViewerPopup::Cost,
+            },
+        };
+        assert_eq!(
+            String::from_utf8(deliver.to_json()).unwrap(),
+            r#"{"op":"deliver","session_id":"s1","intent":{"kind":"popup","popup":"cost"}}"#
+        );
+        assert_eq!(
+            String::from_utf8(
+                DashboardOp::Deliver {
+                    session_id: "s1".into(),
+                    intent: ViewerIntent::SwitchAccount { to: None },
+                }
+                .to_json()
+            )
+            .unwrap(),
+            r#"{"op":"deliver","session_id":"s1","intent":{"kind":"switch-account"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&DeliverOutcome::Delivered {
+                viewer_id: "v1".into()
+            })
+            .unwrap(),
+            r#"{"outcome":"delivered","viewer_id":"v1"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&DeliverOutcome::NoViewer).unwrap(),
+            r#"{"outcome":"no-viewer"}"#
+        );
+    }
+
+    #[test]
+    fn an_account_id_is_held_to_its_alphabet() {
+        let switch = |to: &str| ViewerIntent::SwitchAccount {
+            to: Some(to.to_string()),
+        };
+        assert!(switch("claude:work").validate().is_ok());
+        assert!(switch("team.a_b@x-1").validate().is_ok());
+        for bad in ["", "a b", "a;b", "é", "a/b", &"x".repeat(129)] {
+            assert!(switch(bad).validate().is_err(), "{bad:?} was accepted");
+        }
     }
 
     #[test]

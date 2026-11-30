@@ -127,7 +127,9 @@ coverage gate (`run` writes no record; only the matrix does). The probe's own te
   derive from that version's records or whose `retryable_status` is not the
   status that version was faulted with; the remedy is to measure the version
   and extend or add the agent's row. A running agent whose version no row
-  covers is substituted (M6) by the switch coordinator.
+  covers is switched as
+  [Credential-Switching.md § Selected strategy](Credential-Switching.md#selected-strategy)
+  says for such a version.
 - The pull request the `update-agent-versions` workflow opens lists that
   command for each added version in its merge checklist. The workflow's own
   commit skips the prek hook (it cannot run the agents), so the pull request

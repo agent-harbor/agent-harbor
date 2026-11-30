@@ -1,0 +1,183 @@
+#+TITLE: A scheduled task's concurrency admission checks and then inserts, so a trigger racing a fire admits two runs under Forbid and Replace starts the new run while the old one runs
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 79a928ab07
+  :area: specs/Scheduled-Tasks.md, crates/ah-local-db/src/scheduled_tasks.rs, crates/ah-rest-server/src/handlers/scheduled_tasks.rs
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workflow-graphs-and-triggers cluster, batch ah-b4), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Found by reading the spec, and the code the checker read. Nothing was
+  run.
+
+  =specs/Scheduled-Tasks.md= at =79a928ab07= describes admission as a
+  check followed by a separate write. § "Architecture", the Scheduler
+  Runtime box: "a. Apply concurrency_policy against in-flight runs." then
+  "b. Insert scheduled_task_runs row (state = Pending)." § "Scheduler
+  runtime", the published loop:
+
+  #+begin_src rust
+  Forbid => {
+      if has_in_flight_run(&row).await? {
+          record_skip(&row, "ConcurrencyForbid").await?;
+          continue;
+      }
+      spawn_fire(row, /* allow_concurrent */ false).await?;
+  }
+  Replace => {
+      cancel_in_flight_runs(&row).await?;
+      spawn_fire(row, /* allow_concurrent */ false).await?;
+  }
+  #+end_src
+
+  The only arbitration in the database that the spec names is per
+  occurrence. § "Scheduler runtime", "Multi-host coordination": "a row's
+  \"fire ownership\" for a given `fire_at` is claimed by the first host
+  to insert the matching `scheduled_task_runs` row (the
+  `(scheduled_task_id, fire_at)` pair has a unique index on the runs
+  table)." A manual trigger takes a different =fire_at=. § "Lifecycle
+  controls": "`trigger` — fires immediately, regardless of schedule.
+  Subject to the same `concurrency_policy`. ... The handler inserts a
+  `Pending` run with `fire_at = now`".
+
+  A trigger and a scheduled fire, or two Runners on different hosts
+  handling a fire and a wakeup, can each see no in-flight run and each
+  insert a run of its own, because the two runs have different
+  =fire_at= values. =Forbid= then admits two runs at once. This breaks §
+  "Goals": "**Concurrency-safe.** Operators choose `Allow`, `Forbid`, or
+  `Replace` semantics when a previous run is still in flight."
+
+  Under =Replace=, § "Concurrency policy" says only: "A `Replace`
+  cancellation goes through the normal task-cancel endpoint and is
+  recorded." Nothing says whether the new run waits until the old run's
+  task has ended, so the old task can still be running when the new one
+  starts.
+
+  The checker read the code at =79a928ab07= and found the same pattern.
+  =has_in_flight_run= in =crates/ah-local-db/src/scheduled_tasks.rs= runs a
+  =COUNT= in a transaction of its own, separate from =create_run=. The REST
+  trigger handler in =crates/ah-rest-server/src/handlers/scheduled_tasks.rs=
+  calls =has_in_flight_run= or =list_in_flight_run_ids=, then
+  =mark_run_replaced= and a best-effort =try_cancel_workspace_task=, then
+  =create_run=. Nothing serializes these steps, and nothing waits for the
+  old task to end.
+
+* Expected
+
+  § "Goals": =Forbid= and =Replace= hold "when a previous run is still in
+  flight", whoever starts the new run (§ "Lifecycle controls": trigger is
+  "Subject to the same `concurrency_policy`").
+
+  Not specified how. Proposed: § "Scheduler runtime" states that
+  admission is serialized per schedule. The policy check and the insert
+  of the new run happen in one transaction that holds the schedule row
+  (or a reservation the database enforces, such as a partial unique
+  index over a schedule's in-flight runs for =Forbid= and =Replace=). §
+  "Concurrency policy" states whether a =Replace= run starts only after
+  the replaced run's task has ended, or starts at once, and in that case
+  what keeps the two from writing the same resources.
+
+* Evidence
+
+  Inferred from reading =specs/Scheduled-Tasks.md= at agent-harbor
+  =79a928ab07= (branch =agents=). The review snapshot =d99fdcbdc6=
+  (=origin/dev=) has the same passages. The quotes were re-read with:
+
+  #+begin_src sh
+  grep -n -E "Apply concurrency_policy|Insert scheduled_task_runs row|has_in_flight_run\(|cancel_in_flight_runs\(|normal task-cancel endpoint|claimed by the first host|with .fire_at = now." specs/Scheduled-Tasks.md
+  #+end_src
+
+  #+begin_example
+  144:│      a. Apply concurrency_policy against in-flight runs.              │
+  145:│      b. Insert scheduled_task_runs row (state = Pending).             │
+  397:`Replace` cancellation goes through the normal task-cancel endpoint
+  626:  with `fire_at = now`; when `override_prompt` or `labels` is given it
+  925:                    if has_in_flight_run(&row).await? {
+  932:                    cancel_in_flight_runs(&row).await?;
+  962:claimed by the first host to insert the matching `scheduled_task_runs`
+  #+end_example
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld it, kind =gap=, severity =medium=. It removed one
+  part: the reviewer said that under =Replace= "the new task can write to
+  the same workspace". The spec does not establish that the two tasks
+  share a workspace, so the record states only that the runs overlap. The
+  reader read the code named above but not the Runner's own fire path
+  (=crates/ah-scheduled-tasks-runtime/src/runner.rs=), which might
+  serialize within one process. That would not cover a REST trigger or a
+  second host.
+
+  Searched every version of every file that has existed under =issues/= on =agents= (2677 blobs, read with =git cat-file --batch=) and under agent-harbor-pm =issues/= on =latest= (278 blobs) for =has_in_flight_run=, =concurrency_policy=
+  and =PATCH .*scheduled=. No record of this race. The resolved
+  scheduled-task records of 2026-10-11 (the trigger never dispatched,
+  runs leaving in-flight at dispatch) are about other defects. A related flaky test is recorded (see Related). Its
+  symptom (a =Forbid= trigger answered =200= where =409= was expected
+  under load) was attributed to something retiring the seeded run, not to
+  this race.
+
+  2026-11-29, round 2 (batch r2bah-b14): a second deep-think review of the
+  workflow-graphs-and-triggers cluster, at snapshot =f75b7d7ab=, raised the
+  same finding independently (rated high). Its scenario is the one above:
+  an automatic fire and a manual =/trigger= with different =fire_at= both
+  see no in-flight run under =Forbid=, and under =Replace= one host can
+  cancel work the other has just launched. A second independent reader
+  checked it against =specs/Scheduled-Tasks.md= at =1281895a2= and upheld
+  it (gap, medium), with one correction: two hosts are not needed, since a
+  REST trigger and the Runner on one host race the same way. The quotes of
+  § "Scheduler runtime" ("claimed by the first host to insert the matching
+  `scheduled_task_runs` row", and the =has_in_flight_run= /
+  =spawn_fire= sequence) are unchanged at =1281895a2=. Nothing was run.
+
+  2026-11-29, round 3 (batch z4ah11): a third deep-think review of the
+  cluster, at =8b3c12e15= (=agents=), raised it again (rated high), with
+  the remedy of serializing admission per schedule in one transaction
+  (re-read the row, decide overlap, record the run or skip, advance the
+  timer cursor), a caller idempotency key for manual triggers, and, for
+  =Replace=, telling a requested cancellation apart from confirmation that
+  the old run can no longer write. An independent reader upheld this half
+  at =8b3c12e15= (gap, medium). The review's second half, that the
+  § "Scheduler runtime" pseudocode's =Forbid= branch runs =continue= before
+  =store.advance_next_fire=, holds for the text only: the Runner advances
+  the schedule after a =Forbid= skip
+  (=crates/ah-scheduled-tasks-runtime/src/runner.rs= =process_due_row=,
+  =record_fire(&row, fire_at, RunState::Skipped, true)= under the comment
+  "Advance the schedule ... so the row's next_fire_at moves past
+  `fire_at`"). The pseudocode was corrected to match the Runner in the
+  same batch; that is a text correction and not part of this record.
+
+* Related
+
+  - [[file:2026-11-18-the-scheduled-task-forbid-trigger-test-gets-200-instead-of-409-under-a-loaded-full-suite-run.org]] (a =Forbid= trigger admitted under load).
+  - [[file:2026-11-08-a-manager-tool-trigger-under-replace-leaves-the-replaced-runs-task-running.org]] (a third =Replace= path).
+  - [[file:2026-11-29-the-runstate-comments-end-a-scheduled-run-at-dispatch-while-run-history-ends-it-with-its-task.org]] (what "in flight" covers).
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. An integration test
+  beside =crates/ah-rest-server/tests/scheduled_tasks_lifecycle_rest.rs=
+  (or in =crates/ah-scheduled-tasks-runtime/tests/policy_integration.rs=),
+  on the real SQLite store, with the dispatcher stubbed only to record
+  launches. A =Forbid= schedule whose fire is due:
+  - Race 1: release a REST =trigger= and a Runner fire through a barrier
+    placed between the policy check and the insert (a store hook, or many
+    repetitions with no hook). Assertion 1: exactly one of the two is
+    admitted, and the other is =Skipped(ConcurrencyForbid)= or answers
+    =409=. Expected today: two runs admitted, two launches recorded.
+  - Race 2: two Runner instances over one database, one woken by a
+    =trigger= signal, one by the due fire. Same assertion.
+  - Replace: a =Replace= schedule whose in-flight run's task ignores
+    cancellation for one second. Assertion 3: the new run's launch is
+    recorded only after the old task has ended, or the spec's chosen
+    rule holds. Expected today: launched at once.
+  - Control: the same calls issued one after the other admit exactly one
+    run under =Forbid=.
+
+  Counts of runs and launches are compared exactly. Linux is enough. On
+  Postgres (the hosted plane) the same test must run too, if the store
+  is shared.

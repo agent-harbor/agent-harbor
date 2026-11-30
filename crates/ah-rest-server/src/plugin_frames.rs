@@ -1342,12 +1342,14 @@ pub async fn post_plugin_intent(
         "url": request.url,
         "viewer": request.viewer,
     });
-    match crate::plugin_intents::decide(
+    match crate::plugin_intent_grants::decide_with_grants(
+        crate::plugin_tenancy::current_plugin_db(),
         Some("tenant"),
         Some(&tenant),
         &params,
-        &crate::plugin_intents::NoLinks,
-    ) {
+    )
+    .await
+    {
         crate::plugin_intents::IntentLine::Answer { result, .. } => Json(*result).into_response(),
         crate::plugin_intents::IntentLine::Drop => StatusCode::BAD_REQUEST.into_response(),
     }

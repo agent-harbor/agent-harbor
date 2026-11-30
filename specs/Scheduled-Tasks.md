@@ -145,8 +145,9 @@ the operator's primary workspace, with no AMPA adapters involved.
 │      b. Insert scheduled_task_runs row (state = Pending).             │
 │      c. Flip the run row to Running; dispatch the target             │
 │         (POST /api/v1/tasks for a task payload).                      │
-│      d. Write Succeeded + target_task_id / target_session_id,        │
-│         or Failed + error / failure_reason.                           │
+│      d. Record target_task_id / target_session_id, or Failed +       │
+│         error / failure_reason. A task fire's run stays Running       │
+│         until its task ends (see Run history).                        │
 │      e. Recompute next_fire_at; sleep.                                │
 │   - On Runner startup:                                                │
 │      a. Per row, evaluate misfire_policy against missed fires.        │
@@ -695,9 +696,9 @@ string is stored in the `state` column:
 pub enum RunState {
     Pending,        // claimed by the scheduler, not yet dispatched
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
-    Running,        // dispatcher is processing the fire
-    Succeeded,      // the dispatch succeeded (task created / inbound accepted)
-    Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
+    Running,        // dispatched; a `task` fire's run stays here until its task ends
+    Succeeded,      // a `task` fire's task succeeded; a `delegated_agent_inbound` fire's inbound was accepted
+    Failed,         // the dispatch failed, its task failed, crashed or ended with no outcome, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
     Replaced,       // concurrency_policy = Replace superseded this one
@@ -715,7 +716,17 @@ status):
   `ScheduledTaskFailed`.
 - otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
   notification is published.
-- otherwise `Succeeded`.
+- otherwise `Succeeded` if at least one session carries the outcome
+  succeeded ([Terminal Outcome](Glossary.md): `finished` and `reclaimed`
+  carry none and count for nothing here).
+- otherwise `Failed`, with an `error` that says no session carries an
+  outcome: a run is never green because its sessions went quiet. A failed run of a task with `notify_on_failure` publishes
+  `ScheduledTaskFailed`.
+
+A `delegated_agent_inbound` fire's run ends `Succeeded` when the inbound
+is accepted, with the session it reached recorded as `target_session_id`.
+The delegated session's later work is not part of the run, so the
+concurrency policy, `cancel-run` and `timeout_secs` do not govern it.
 
 _Operator decision, 2026-11-13:_ **a crashed scheduled run still
 alerts.** An `interrupted` session is one whose execution was lost and
@@ -923,10 +934,11 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
                 Allow => spawn_fire(row, /* allow_concurrent */ true).await?,
                 Forbid => {
                     if has_in_flight_run(&row).await? {
+                        // A skipped fire still advances next_fire_at below.
                         record_skip(&row, "ConcurrencyForbid").await?;
-                        continue;
+                    } else {
+                        spawn_fire(row, /* allow_concurrent */ false).await?;
                     }
-                    spawn_fire(row, /* allow_concurrent */ false).await?;
                 }
                 Replace => {
                     cancel_in_flight_runs(&row).await?;
@@ -1344,8 +1356,14 @@ same execution editor as webhook, persistent-agent, and conversation bindings.
 workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
 compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
 shared durable operation API, a scheduled run can execute a multi-stage pipeline with
-**arbitrary gates** — including human approval gates (`wait` on a feedback request),
-CI/verification script gates (`script`), and metric/threshold gates.
+**arbitrary gates** — including human approval gates, CI/verification script gates
+(`script`), and metric/threshold gates. A human approval gate is a `wait` on a
+feedback request that presents the proposed action and its digest, followed by a
+condition on the recorded answer: only an `approve` decision, from a person the
+workflow names as an approver, for the digest the request presented, reaches the
+gated write. A `reject`, any other answer, a timeout, a withdrawal, a cancelled
+run or a proposal whose digest has changed since the request takes the
+non-approval branch. Receiving an answer is not approval.
 
 The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Review**
 ([Manager-Agent.md → Executive / CEO Scheduled Trajectory Reviews](Manager-Agent.md#executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind)):

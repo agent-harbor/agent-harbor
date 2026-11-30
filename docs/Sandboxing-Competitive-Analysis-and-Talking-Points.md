@@ -32,7 +32,7 @@ Here is why conventional tools fail modern agentic development:
 ### 2. The Setup Tax & Slow Spin-up vs. Microsecond Instant Snapshots
 
 - **The Generic Sandbox Limitation**: Docker containers and VM-based sandboxes require full container boots and initial setup runs. When an agent pollutes its environment or goes down a hallucinated rabbit hole, reverting requires destroying the container and re-running expensive setup scripts from scratch (5–15 minutes).
-- **Agent Harbor Solution**: Agent Harbor integrates natively with Copy-on-Write (CoW) filesystem snapshot backends (AgentHarborFS, ZFS, Btrfs). Creating a fresh, isolated workspace snapshot takes **less than 10 milliseconds**. If an agent makes a mistake, developers use **Agent Time-Travel** to instantly rewind the filesystem and process tree to the exact state before the command ran, branching off a new attempt in milliseconds.
+- **Agent Harbor Solution**: Agent Harbor integrates natively with Copy-on-Write (CoW) filesystem snapshot backends (AgentHarborFS, ZFS, Btrfs). Creating a fresh, isolated workspace snapshot takes **less than 10 milliseconds**. If an agent makes a mistake, developers use **Agent Time-Travel** to instantly rewind the workspace filesystem to its state before the command ran, branching off a new attempt in milliseconds.
 
 ### 3. Binary Network Isolation vs. Dynamic DNS & Brokered Egress
 

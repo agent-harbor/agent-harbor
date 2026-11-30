@@ -1,0 +1,78 @@
+#+TITLE: AgentHarborFS caches its metadata fd by a second open of the path, so a rename between the opens binds it to another file
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: crates/agentharborfs-core/src/vfs.rs, crates/agentharborfs-core/src/types.rs, docs/milestones-agentharborfs-followups-2026-06-01.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =FsCore::fd_open=, create branch (interpose + HostFs backstore), opens
+  =upper_path= for the fd it ships to the caller, then calls
+  =libc::open(upper_path, O_RDONLY | O_CLOEXEC)= a second time and stores
+  the result as =types::MetadataOnlyFd= on =node.passthrough_fd=. Nothing
+  compares the two fds' =(st_dev, st_ino)=. The cached fd answers the stat
+  fast path (=fstat=) and is changed through =fchmod=
+  (=propagate_mode_to_interpose_disk=) and =futimens=; =ftruncate= and
+  =fchown= are exposed by the type and unused.
+
+  A process in the same sandbox that renames the new file away and puts
+  another at the same path between the two opens leaves the daemon caching
+  the other file. Its =stat= answers, =chmod= and =utimens= then go to that
+  file until close-session evicts the fd. The Milestone 2 tests cover
+  stat-after-write, offset independence and eviction only.
+
+* Expected
+
+  =docs/milestones-agentharborfs-followups-2026-06-01.md= § Milestone 2:
+  the retained =MetadataOnlyFd= is =dup(2)= of the shipped fd, so both name
+  the same inode, and test (d) holds a rename-and-replace race to that.
+
+* Evidence
+
+  Measured by search: the commands below ran on 2026-11-30 against
+  =origin/agents= =3019830c7=. No build and no test ran. An independent
+  reader upheld the finding; its corrections (the mutators actually used
+  are =fchmod= and =futimens=; the race needs a concurrent process in the
+  same sandbox) are applied here. The plan was corrected in the commit
+  that adds this record (branch =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:crates/agentharborfs-core/src/vfs.rs | grep -n "MetadataOnlyFd::from_raw_fd\|node.passthrough_fd = Some(arc)\|let raw = libc::open("
+  10486:                                                let raw = libc::open(
+  10494:                                                        crate::types::MetadataOnlyFd::from_raw_fd(
+  10506:                                            node.passthrough_fd = Some(arc);
+  $ git show origin/agents:crates/agentharborfs-core/src/vfs.rs | sed -n 10481,10489p
+                                          let c_path = std::ffi::CString::new(
+                                              upper_path.as_os_str().as_encoded_bytes(),
+                                          );
+                                          match c_path {
+                                              Ok(c) => {
+                                                  let raw = libc::open(
+                                                      c.as_ptr(),
+                                                      libc::O_RDONLY | libc::O_CLOEXEC,
+                                                  );
+  #+end_example
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix is Milestone 2 test (d), in
+  =crates/agentharborfs-core/src/tests/unix.rs= beside (a)–(c): create a
+  file through =fd_open=, and from a hook between the two opens (or by
+  driving the create through a test seam) rename it away and create a
+  replacement at the same path; assert that the cached fd's
+  =(st_dev, st_ino)= equals the shipped fd's, and that a =chmod= through
+  the daemon changes the shipped file's mode and not the replacement's.
+  Control: the same create with no rename passes (a)–(c). Linux and macOS
+  (HostFs backstore).

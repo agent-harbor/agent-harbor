@@ -1,0 +1,72 @@
+#+TITLE: The replica-aware pool fails over to the primary only when no replica connected at startup, though its configuration promises failover when all replicas fail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: crates/ah-core/src/db/replica_pool.rs, docs/M13-SEC-Security-Review-Report.md
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  ~ReplicaAwarePool::reader()~ returns the primary only when
+  =self.replicas.is_empty()=; otherwise it returns the next replica
+  round-robin, with no health check and no retry. ~failover_to_primary~ is
+  read only in ~ReplicaAwarePool::new()~, to decide whether starting with
+  no connected replica is an error. A replica that fails after startup
+  keeps being selected. Nothing in the repository calls the pool: it is
+  only re-exported from =crates/ah-core/src/db/mod.rs= and =lib.rs=.
+
+* Expected
+
+  The code's own contract, =ReplicaConfig::failover_to_primary=: "Enable
+  automatic failover to primary if all replicas fail (default: true)".
+  Read routing itself is owned by =specs/Durable-Execution-State-and-HA.md=
+  (primary for authorization, membership, lease/operation state and
+  read-after-write; replicas only for stale-tolerant reads), which any
+  caller of the pool must follow.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against =origin/agents= =3019830c7=.
+  Nothing ran. An independent reader upheld the finding and rated it low
+  because the pool has no caller.
+
+  #+begin_example
+  $ git show origin/agents:crates/ah-core/src/db/replica_pool.rs | grep -n "pub fn reader\|self.replicas.is_empty()\|failover_to_primary\|automatic failover" | head -6
+  90:    /// Enable automatic failover to primary if all replicas fail (default: true).
+  91:    pub failover_to_primary: bool,
+  112:            failover_to_primary: true,
+  158:    pub fn with_failover_to_primary(mut self, enabled: bool) -> Self {
+  159:        self.failover_to_primary = enabled;
+  194:    /// and `failover_to_primary` is disabled.
+  $ git grep -n "ReplicaAwarePool" origin/agents -- crates apps adapters ':!crates/ah-core/src/db/replica_pool.rs'
+  origin/agents:crates/ah-core/src/db/mod.rs:33:pub use replica_pool::{PoolStats, ReplicaAwarePool, ReplicaConfig};
+  origin/agents:crates/ah-core/src/lib.rs:136:    PoolStats, ReplicaAwarePool, ReplicaConfig, create_tenant_partition, drop_tenant_partition,
+  #+end_example
+
+* Suggested direction
+
+  Either give the pool runtime eligibility (mark a replica down on a
+  connection error, skip it until a probe succeeds, use the primary when
+  none is eligible), or, since nothing uses it, narrow the field's
+  documentation to startup behaviour or delete the pool. The second is
+  cheaper and loses nothing in use.
+
+* Related
+
+  =issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org=
+  (the other M13 helper).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, in =crates/ah-core/src/db/= (gated on =TEST_DATABASE_URL=):
+  build a pool with one replica pointing at a second database, stop
+  accepting connections on it after construction, and assert that
+  ~reader()~ then yields a pool on which =SELECT 1= succeeds (the
+  primary). Control: with the replica up, reads go to the replica.

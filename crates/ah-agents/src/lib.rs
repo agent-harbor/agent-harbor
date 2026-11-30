@@ -162,10 +162,8 @@ pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
 pub mod extras_fixture;
-pub mod extras_install;
 pub mod extras_translate;
 pub use extras_fixture as extensions_fixture;
-pub use extras_install as extensions_install;
 pub use extras_translate as extensions_translate;
 pub mod fake_agent_cli;
 /// An agent `exec`ed by a launcher re-run inside a branch view dies with the
@@ -334,16 +332,6 @@ pub mod common;
 pub use traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
     SkillConfig,
-};
-
-// Re-export the Plugin-Framework ExtraBundle → agent-skill landing (X7d)
-pub use extras_install::{
-    LandedAgentSkill, install_extra_agent_skills, skill_capable_agents,
-    uninstall_extra_agent_skills,
-};
-pub use extras_install::{
-    install_extra_agent_skills as install_extension_agent_skills,
-    uninstall_extra_agent_skills as uninstall_extension_agent_skills,
 };
 
 // Re-export the Extras per-agent translation layer (EX2)

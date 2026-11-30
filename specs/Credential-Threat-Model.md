@@ -191,3 +191,14 @@ rotating it everywhere.
     too. The residual exposure is the key in the
     agent's environment for the run, as for every released token (T4b-4)
     ([Session-Lifecycle.md](Session-Lifecycle.md) § Resume / Continuation).
+
+15. **No child inherits Agent Harbor's own secrets.** A process that `ah` starts
+    for an agent, a browser, a tool or a plugin inherits no `AH_*` variable
+    whose name holds a secret word (`ah_proc_contain::server_secrets`), and
+    none of the other names that list keeps. This holds for every launch: one
+    a server or daemon makes, and a foreground `ah agent start` or `ah <agent>`
+    run from a shell that exported `AH_VAULT_PASSPHRASE` or
+    `AH_VAULT_PASSPHRASE_FILE` for unattended unlock. `ah` itself still reads
+    them; a launch that needs a value is handed it on a one-shot descriptor
+    ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) § What a server-launched `ah`
+    receives) (T4b-4, T5).

@@ -63,7 +63,7 @@
 
 ** IN0: The operator approves Inference-Node.md and the amendments
    :PROPERTIES:
-   :status: in-progress
+   :status: in_progress
    :depends_on:
    :complexity: small
    :END:
@@ -74,6 +74,12 @@
           and landed on =agents=.
     - [ ] The Packaging.md input handed to BPP; the AgentHarborOS text handed
           to the operator for the platform repository.
+
+*** Verification
+    - The specs and this plan are on =agents= with the approval recorded
+      (=specs/Inference-Node.md= Status line, Voice-Backend-System.md
+      § Self-Hosted Server Backends provenance); the platform text is on
+      platform =agents= (=9f7309f=).
 
 ** IN1: The node runs the LLM, STT, TTS and talker from pinned engines, tested on CPU
    :PROPERTIES:
@@ -86,8 +92,34 @@
     - [ ] =crates/ah-inference-node=: supervisor, =/v1/node=, =/health=,
           =/v1/node/load=, key check, GPU plan (IN-AREQ1, 4, 6, 7, 9).
     - [ ] Model manager and catalog (IN-AREQ2, IN-AREQ3).
-    - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history.
-    - [ ] NixOS module with per-engine CPU weight and nice (IN-AREQ8).
+    - [ ] =services/voice-talker= moved from =PoC/voice-mode/talker= with history,
+          in one commit, in the window VUC names (agreed 2026-11-27, question 4
+          (a)): after =vuc-chunk= and then =vuc-integ= land, and infra#2492 is
+          merged and deployed. (VUC-D3 closed on 2026-11-27 with no integration
+          into =minicpm.py=; its study's results land in =vuc-integ=.) Only the service moves
+          (=server.py=, =minicpm.py=, =onset.py=, =gpu/=, its tests and README);
+          =talker/spike/= and =talker/integ/= stay. =latency/= reaches the
+          talker through one =TALKER_DIR= constant; =brief/= citations follow.
+          The commit's verification runs, each exiting 0:
+          =python3 PoC/voice-mode/talker/spike/check_spike_results.py PoC/voice-mode/talker/spike/results/2026-11-27-tts-decode-spike-rerun.json=,
+          =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-cpushares-ab.json=,
+          =python3 PoC/voice-mode/latency/check_talker_ab_results.py PoC/voice-mode/latency/results/2026-11-26-gpu2-talker-first-delta-ab.json=,
+          =python3 PoC/voice-mode/talker/integ/check_integ_results.py PoC/voice-mode/talker/integ/results/2026-11-27-tts-decode-integ.json=,
+          and =PoC/voice-mode/talker/integ/tests=.
+          Until then the node runs the talker from =PoC/= (the =voice-talker=
+          program), and nothing edits its sources.
+    - [x] NixOS module with per-engine CPU weight and nice (IN-AREQ8):
+          =nix/nixos-modules/ah-inference-node.nix=, verified by
+          =checks.x86_64-linux.ah-inference-node-test= (2026-11-29: both
+          engines' cgroup cpu.weight and nice as configured).
+    - [x] The key on every engine port (IN-AREQ9): llama.cpp (=--api-key-file=)
+          and Speaches (=API_KEY=) check it natively; the talker and
+          Kokoro-FastAPI have no key support, so the node fronts their ports
+          with a key-checking proxy (=src/front.rs=: the engine binds to
+          loopback on its port + 10000, the front checks the first request's
+          bearer key and then copies bytes both ways, WebSocket upgrades
+          included). Found by IN3's smoke run on 2026-11-29: the
+          =cpu= image's port 8080 answered without the key before the fix.
 
 *** Verification
     - Integration tests with tiny models on CPU (a tiny GGUF, whisper-tiny,
@@ -125,12 +157,22 @@
           BPP's =mkServerImage=, from the module's derivations (IN-AREQ10): the
           runtime-only closure test, =maxLayers= 120 with cuBLAS, cuDNN and PyTorch
           in their own layers, variant-suffixed tags, amd64 only for GPU variants.
-    - [ ] The NVIDIA licence check (Attachment A and the cuDNN supplement per file,
-          the stand-alone question, PyTorch's =nvidia-*= wheels, notices and SBOM),
-          approved by the operator; until then GPU variants are built and tested but
-          not pushed publicly.
+    - [X] The NVIDIA licence check for =llm= (Attachment A per file, the stand-alone
+          question, notices and SBOM), approved by the operator on 2026-11-29 (Q18 (a));
+          the closure test is =inference-node-image-llm-closure-check=.
+    - [X] The NVIDIA licence check for =voice= and =all= (the cuDNN supplement per
+          file, PyTorch's =nvidia-*= wheels, notices and SBOM), approved by the
+          operator on 2026-11-29 (Q24 (a)); the closure test is
+          =voice-closure-check=.
     - [ ] A smoke run on gpu-server-002 GPU 1 on spare ports under =gpu2-lock=,
           recording model-load time for IN4's and IN5's windows.
+
+*** Verification
+    - The closure test refuses a build-time reference; the layer test shows
+      cuBLAS, cuDNN and PyTorch in their own layers; each documented one-liner
+      starts the =cpu= variant in CI and =/health= answers 200.
+    - The spare-GPU smoke run records model-load time and =/v1/node= for the
+      =voice= variant, with the live containers' =/health= unchanged.
 
 ** IN4: gpu-server-002's STT and TTS run on the node
    :PROPERTIES:
@@ -147,6 +189,11 @@
           Revert: stop the node's units, =docker start voice-stt voice-tts=,
           revert the PR.
 
+*** Verification
+    - =/health= of the node reports STT and TTS ready with their model
+      digests; one STT and one TTS request with fixture audio match the
+      pre-cut-over answers; the recorded downtime is within IN3's load time.
+
 ** IN5: gpu-server-002's talker runs on the node
    :PROPERTIES:
    :status: planned
@@ -160,6 +207,11 @@
     - [ ] Down: the talker for its load time. Revert: =docker start voice-talker=,
           revert the PR.
 
+*** Verification
+    - The talker's =/health= (=sources=, =settings=) matches the pre-cut-over
+      values; one VUC latency bench run (first audio, stalls) is within its
+      recorded baseline.
+
 ** IN6: gpu-server-002 soaked for 48 hours, old containers retired
    :PROPERTIES:
    :status: planned
@@ -167,12 +219,18 @@
    :complexity: small
    :END:
 
+*** Deliverables
+    - [ ] 48 hours of node service on gpu-server-002 with no regression
+          against the recorded baselines.
+    - [ ] =voice-containers.service= and the hand-made containers removed
+          (infra PR).
+
 *** Verification
     - One VUC latency bench (first audio, stalls) and one STT/TTS check,
       compared with the recorded baselines; then =voice-containers.service=
       and the old containers are removed.
 
-** IN7: gpu-server-001's :8080 runs on the node, unchanged for its users
+** IN7: gpu-server-001's :8080 runs on the node, once its users send the key
    :PROPERTIES:
    :status: planned
    :depends_on: IN6
@@ -181,10 +239,27 @@
    :END:
 
 *** Deliverables
+    The operator chose on 2026-11-30 (Q43, question 17, option (a)): the
+    clients send the key first, then the cut-over, so IN-AREQ9 holds on :8080
+    too.
+    - [ ] The key: one per node (Q34 (a)), agenix on gpu-server-001 and
+          dev-credentials copies on the client hosts.
+    - [ ] A read-only census of :8080's direct callers, from the fleet's
+          configs and =llm-api-proxy='s logs.
+    - [ ] =llm-api-proxy='s backend entry for gpu-server-001 sends the key
+          (an infra change by its owner, proposed by this milestone).
+    - [ ] Each direct caller moves to =llm-api-proxy= or reads the key; the
+          cut-over waits until all of them send it.
     - [ ] Infra PR: the same GGUF (pinned by the sha256 of the file on disk),
           alias =local-default=, 256K x 8, ub/b 512, q8 K/V, layer split 1,1,
           the same llama.cpp build; =mcl.llm-serve= disabled on 001.
     - [ ] Down: =:8080= for about one minute (62 s load). Revert: revert the PR.
+
+*** Verification
+    - =/props= shows the same model path, alias, context and slots as before;
+      the GGUF's sha256 equals the catalog's; =llm-api-proxy= lists the backend
+      healthy; a request without the key gets 401, and every caller in the
+      census gets 200; the recorded downtime is about one minute.
 
 ** IN8: gpu-server-001 soaked for 48 hours, mcl.llm-serve retired on 001
    :PROPERTIES:
@@ -192,6 +267,11 @@
    :depends_on: IN7
    :complexity: small
    :END:
+
+*** Deliverables
+    - [ ] 48 hours of node service on gpu-server-001 with no regression.
+    - [ ] =mcl.llm-serve= disabled on gpu-server-001 (infra PR); the module
+          stays for gpu-server-002's deep-research until its owner moves it.
 
 *** Verification
     - Decode tok/s and R4's bench match their baselines.
@@ -208,6 +288,10 @@
           the hub lists the node's capabilities; clients may resolve the node
           through the hub.
 
+*** Verification
+    - A hub integration test: a node enrolls and its capabilities appear in
+      the hub's device listing (IN-AREQ11's "Observed by").
+
 ** IN10: The node's engines and catalog are the AgentHarborOS inference workload
    :PROPERTIES:
    :status: blocked
@@ -220,3 +304,50 @@
     - [ ] The engines and catalog built from reprobuild recipes, and a ReproOS
           service profile that AgentHarborOS M8 composes. The attested tiers
           are AgentHarborOS M8's, not this plan's.
+
+*** Verification
+    - The node's engines build from reprobuild recipes with the same store
+      paths the image uses; the ReproOS profile boots in the mock tier and
+      serves the =cpu= variant.
+
+** IN11: Prefix caching matches the hosted providers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IN7
+   :complexity: large
+   :requires: gpu-host
+   :END:
+
+*** Deliverables
+    - [ ] vLLM and SGLang packaged with uv2nix as =llm= engines behind the
+          node, with a 4-bit safetensors build of the fleet's Qwen3.6 pinned
+          in the catalog, tensor-parallel on both cards (IN-AREQ12; operator
+          2026-11-29, Q29, text approved in question 14).
+    - [X] The licence check for vLLM's and SGLang's CUDA kernels, brought to
+          the operator as for Q24, before any image with them is pushed
+          publicly: question 15; Q36 (b) approved by Zahary Karadjov,
+          2026-11-29 (the toolchain is fetched on first start).
+    - [ ] The first-start toolchain fetch for public vLLM and SGLang images
+          (Q36 (b)): nvcc, CCCL, Triton's NVIDIA tools and MathDx fetched
+          from PyPI, hash-pinned, only after an explicit licence-acceptance
+          flag, and kept in the volume; a closure test proving the image
+          holds none of them, and a refusal test without the flag.
+    - [ ] The llama.cpp patch series (namespaces, disk tier, cross-slot
+          sharing, hybrid checkpoint sharing) as prepared bundles under
+          =upstream-patches/llama.cpp-*/=, carried in the node's build.
+    - [ ] A measurement window on gpu-server-001 under the gpu1 lock: all
+          three engines against IN-AREQ12's benchmark; each GPU class's
+          default recorded in Inference-Node.md with its numbers.
+    - [ ] Tiered offload (GPU, host RAM, NVMe) within configurable budgets
+          (32 GiB RAM and 200 GiB disk proposed per node).
+    - [ ] Tenant namespaces derived by the node or proxy from the
+          authenticated identity, a private-inference mode with a namespace
+          per request, and explicit cache handles with a TTL.
+    - [ ] Cached-token usage in the OpenAI and Anthropic fields, through
+          =llm-api-proxy=.
+
+*** Verification
+    - IN-AREQ12's benchmark: a fan-out of forks from one prefix, an
+      evict-and-reload cycle through RAM and disk against the recompute
+      baseline, and the isolation test (a second tenant sees zero cached
+      tokens and no time-to-first-token gap).

@@ -280,6 +280,12 @@ fn main() -> Result<()> {
     // variables; `run` uses this parse.
     if ah_cli::preparse_command_line(&arguments) {
         ah_proc_contain::server_secrets::take_at_server_start();
+        // The server's heap bound (`ah_rest_server::allocator`), here because
+        // it bounds only the arenas created after it: set once the runtime's
+        // workers had started, it left each of them the arena it had taken,
+        // and the daemon's peak while indexing was that of no bound (FSA13,
+        // `specs/Fleet-Session-Archive.md` §4 "Memory while indexing").
+        ah_rest_server::allocator::bound_malloc_arenas();
     }
     let result = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-main", || {
         // Named workers (`ah-worker-N`) and blocking threads (`ah-blocking-N`),
@@ -1350,7 +1356,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::search::run(args, &repo_root, &config_result.config).await
+            ah_cli::search::run(args, &repo_root, &config_result).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,

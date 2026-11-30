@@ -89,6 +89,42 @@ ah vcs-activity authors list
 ah vcs-activity authors conflicts
 ```
 
+### Importing authors from GitHub and GitLab
+
+Off by default. With the import on, the daemon asks github.com and
+gitlab.com who the authors it cannot resolve are. It also asks which public
+keys the known accounts sign with:
+
+```toml
+[vcs-activity-metrics]
+enabled = true
+forge-import = true
+# Optional. Without a token the import is unauthenticated: public repositories
+# and public keys only, and your own emails are not read.
+forge-import-github-token-file = "~/.config/agent-harbor/github-import-token"
+# or forge-import-github-token-env = "MY_GITHUB_IMPORT_TOKEN"
+```
+
+- An email no author has gains the GitHub account of a commit that carries
+  it, or the GitLab user whose public email it is. A new author is created
+  under the account's login, unless one of your authors already lists that
+  account in `forge-accounts`.
+- Every known account's public SSH and GPG signing keys are added to its
+  author, so signed commits from other addresses count for the same person.
+- With a token, your own verified emails are added to the author who owns
+  your account. On GitHub that needs the `user:email` scope; on GitLab,
+  `read_user`.
+- The token is a dedicated one that you put in a file or a variable. The
+  daemon never reads the `gh` or `glab` token, and it sends no token for
+  public keys.
+- What the import adds ranks below everything else: it never changes an
+  author you configured or linked with `ah vcs-activity authors`.
+- Each run sends at most `forge-import-max-requests` (100) requests to each
+  forge, and it stops when the forge reports that its rate limit is used up.
+  Your own account and the keys are asked about once a day. A new email is
+  asked about when it first appears, and an email with no account is asked
+  about again after 30 days.
+
 ## The series
 
 | Prometheus name                               | Labels                                            | Value                                                                          |
@@ -106,9 +142,33 @@ ah vcs-activity authors conflicts
 `window` is `7d`, `30d` or `90d`. A rebased, cherry-picked or forked copy of a
 change is counted once, so every change is in exactly one series per window.
 `added + edited` and `removed + edited` are what `git diff --numstat` reports:
-an `edited` line is one replaced in place. Generated, vendored and lock files
-have the file types `generated`, `vendored` and `lockfile`; filter them out
-with `file_type!~"generated|vendored|lockfile"`.
+an `edited` line is one replaced in place.
+
+`file_type` names a language or format by the file's name or extension
+(`rust`, `markdown`, `yaml`, `build`, ..., `other`), except for four classes
+that come first, in this order:
+
+1. `vendored`: a path with a `vendor`, `third_party`, `third-party`,
+   `node_modules` or `.yarn` directory, or marked `linguist-vendored` in
+   `.gitattributes`.
+2. `generated`: a path marked `linguist-generated`, or a file named
+   `*.min.js`, `*.min.css`, `*.pb.go`, `*_pb2.py`, `*.g.dart`, `*.snap` (test
+   snapshots) or `*.designer.cs` (Visual Studio designer code).
+3. `lockfile`: a dependency lock file such as `Cargo.lock`,
+   `package-lock.json` or `go.sum`.
+4. `documentation`: a path marked `linguist-documentation` in
+   `.gitattributes`, for example `docs/** linguist-documentation`. Only the
+   attribute counts; no directory or file name is documentation by itself.
+
+The attributes are read from each commit's own `.gitattributes`, as
+[GitHub Linguist](https://github.com/github-linguist/linguist/blob/main/docs/overrides.md)
+reads them. A path is in the first class it belongs to, so a minified file
+under a documentation directory is `generated`. Filter out what nobody wrote
+by hand with `file_type!~"generated|vendored|lockfile"`; documentation stays
+in, and `file_type!~"generated|vendored|lockfile|documentation"` leaves only
+code and configuration. When the classification rules change, the
+`file_type_map` label of `ah_vcs_activity_info` changes and every commit is
+counted again.
 
 Over OTLP the instruments are named with dots (`ah.vcs.author.commits`);
 a Prometheus that receives OTLP
@@ -194,4 +254,6 @@ What leaves the machine is aggregate counts under the labels above: never a
 commit id, message, path, branch name or signing key. The `author` label is
 an author key you registered, or an email unless you set
 `unresolved-authors = "other"` or `"drop"`. The
-counts are never part of Agent Harbor's public telemetry badges.
+counts are never part of Agent Harbor's public telemetry badges. The forge import sends GitHub or
+GitLab the repository, commit id or email it asks about, and only when you
+turned it on.

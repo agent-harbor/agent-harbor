@@ -1,0 +1,63 @@
+#+TITLE: The Docker lifecycle worker exits 0 when it could not remove its container, so the lease is archived as released
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh (worker, cleanup_container); tests/prepared-guest-leases/with-prepared-guest-lease.sh
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  The worker calls cleanup_container, which records a failed `docker rm` as
+  removed=false or exists_after_cleanup=true in its evidence, and then returns
+  check_status, the status of the guest checks alone. A cleanup failure
+  therefore leaves the worker's exit status 0 when the checks passed, and
+  with-prepared-guest-lease.sh archives the lease as `released`. The leftover
+  container is caught only afterwards, when write_assertions fails the run on
+  "container still exists after cleanup". Reach is low: the leased guest is an
+  immutable image and the container is disposable and uniquely named.
+
+* Expected
+
+  tests/prepared-guest-leases/Prepared-Guest-Lease-Test-Design.md § Release
+  and Quarantine (the wrapped command's exit status is the cleanup contract:
+  it exits non-zero when its workload or its cleanup failed, so a failed
+  cleanup is never archived as `released`) and tests/prepared-docker-
+  guests/Prepared-Docker-Guest-Lifecycle-Test-Design.md § Lifecycle Worker
+  (the worker exits non-zero when the container still exists after step 6).
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader held the finding in part and below the bar for the
+  lease helper (its failed-without-quarantine outcome is defined in code);
+  this worker defect is what remained. The designs were brought to the
+  intended contract in db4ec0da7 (branch campaign/spec-review-d032).
+
+  #+begin_example
+  $ git show 1a3df2db91e3:tests/prepared-docker-guests/run-prepared-docker-guest-lifecycle-test.sh | sed -n 349,352p
+    cleanup_container "$family_dir" "$container_name"
+    trap - EXIT
+    write_worker_summary "$family_dir" "$kind" "$SELECTED_IMAGE_TAG" "$SELECTED_FINGERPRINT" "$container_name" "$container_id" "$check_status"
+    return "$check_status"
+  #+end_example
+
+* Related
+
+  - issues/2026-11-30-the-docker-lifecycle-worker-creates-containers-from-a-
+    tag-and-never-checks-the-prepared-image-id.org (same worker).
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix runs the worker function with `docker` on PATH replaced by a stub whose
+  `rm` fails and whose `inspect` still finds the container, under with-
+  prepared-guest-lease.sh: the worker exits non-zero and the archived lease
+  records release state `failed`. Control: a stub whose `rm` succeeds gives
+  exit 0 and `released`. It belongs beside run-prepared-guest-lease-test.sh,
+  which already drives the helper with fake commands.

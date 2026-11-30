@@ -344,10 +344,10 @@ To use a different profile:
    mkdir -p ~/.local/share/agent-browser-profiles/deepseek
    ```
 
-2. **Update Code** (in `chat-sync.ts`):
+2. **Select it** on each command:
 
-   ```typescript
-   const DEEPSEEK_PROFILE = 'deepseek';
+   ```bash
+   npx ts-node scripts/chat-sync.ts sync deepseek --profile deepseek
    ```
 
 3. **Log In**:

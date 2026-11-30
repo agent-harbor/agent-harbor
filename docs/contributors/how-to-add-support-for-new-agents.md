@@ -205,7 +205,7 @@ This section condenses the concrete integration work based on our Gemini integra
 
 - `credential_paths()` → return plausible locations under `~/[agent-dir]/` that the agent uses (`config.json`, `auth.json`, `credentials.json`, etc.).
 - `get_user_api_key()` → resolve API key in priority order: environment var → file path in env → well-known credential files; return `Ok(None)` when absent.
-- `export_session(home_dir)` / `import_session(archive, home_dir)` → tar.gz round‑trip of the agent’s config dir for portability.
+- `export_session(home_dir)` / `import_session(archive, home_dir)` → tar.gz round‑trip of the agent’s config dir for portability. The archive leaves out every file `credential_paths()` names: an export is shared for debugging and collaboration, and credentials reach a session only through credential copying, never through an imported archive.
 - `parse_output(raw: &[u8])` → normalize agent output into `Vec<AgentEvent>` (Thinking/ToolUse/Output/Error) based on the agent’s stdout conventions.
 - `config_dir(home)` → return `home.join(".[agent-config-dir]")`.
 
@@ -1097,15 +1097,13 @@ Agent Harbor can run third-party agents with a **synthetic HOME directory** inst
 
 ## Why Synthetic HOME?
 
-1. **Security Isolation**: Prevents agents from accessing or modifying sensitive files in the user's actual home directory (SSH keys, browser data, personal documents, etc.).
+1. **Configuration Isolation**: The agent reads and writes its configuration and state under the synthetic HOME, not in the user's actual home directory. This is separation, not confinement: changing `HOME` removes no filesystem permission, and the process can still open the real home (SSH keys, browser data, personal documents) by absolute path. Keeping an agent out of those files is the job of the sandbox ([Sandbox-Profiles.md](../../specs/Sandbox-Profiles.md)), which a launch combines with the synthetic HOME when isolation is required.
 
-2. **Reproducible Sessions**: Each agent invocation gets a clean, controlled environment that can be exported/imported for debugging and collaboration.
+2. **Reproducible Sessions**: Each agent invocation gets a clean, controlled environment whose configuration and session state can be exported/imported for debugging and collaboration. An export never carries credentials (§ 5.2).
 
 3. **Credential Management**: Agent Harbor can precisely control which credentials and configuration files are available to each agent, preventing credential leakage between different tools.
 
-4. **Sandboxing**: Limits the attack surface by containing agent file system access to a controlled directory tree.
-
-5. **Session Portability**: The synthetic HOME can be packaged and transferred between machines, enabling consistent agent behavior across environments.
+4. **Session Portability**: The synthetic HOME can be packaged and transferred between machines, enabling consistent agent behavior across environments.
 
 ## Implementation Requirements
 
@@ -1114,7 +1112,7 @@ When implementing an agent adapter to support synthetic HOME environments, you s
 - **Respect the synthetic HOME**: When `AgentLaunchConfig.home_dir` is provided, ensure all file operations use this directory instead of the real `$HOME`.
 - **Handle credential copying**: Use the credential management APIs to selectively copy required auth files to the synthetic HOME when `copy_credentials` is enabled.
 - **Support config isolation**: Allow the agent to read configuration from the synthetic environment when isolation is requested.
-- **Implement session export/import**: Provide `export_session()` and `import_session()` methods to package the synthetic HOME for portability.
+- **Implement session export/import**: Provide `export_session()` and `import_session()` methods to package the synthetic HOME's configuration and session state for portability, without the files `credential_paths()` names (§ 5.2).
 
 While not all cases require this level of isolation, supporting synthetic HOME environments enables Agent Harbor's advanced security features like workspace sharing and reproducible agent sessions.
 

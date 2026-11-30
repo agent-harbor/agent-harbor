@@ -1,0 +1,80 @@
+#+TITLE: The static-inject trampoline relocator keeps a branch target inside its own patch window, which the body patch overwrites
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db9
+  :area: crates/ah-static-inject/csrc/stackable_linux_bodypatch.c, crates/ah-static-inject/csrc/stackable_linux_bodypatch_aarch64.c, crates/ah-static-inject/csrc/VENDORED.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch d028), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =stackable_linux_relocate_window= (x86-64) rebases each relative branch it
+  copies into the trampoline with =new_disp = old_disp + (orig_addr -
+  tramp_addr)= and checks only that the result fits rel32 or rel8. That keeps
+  the branch's original target. For a target outside the patched window (musl's
+  =call __syscall_ret=) that is right; for a target inside the window, the
+  relocated branch jumps back into bytes the body patch has replaced with the
+  jump to the hook. =stackable_linux_aarch64_relocate_window= does the same for
+  =b=, =bl=, =b.cond=, =cbz=, =cbnz=, =tbz= and =tbnz=. Neither classifies the
+  target against =[orig_addr, orig_addr + window_len)=. An internal rel8 branch
+  is refused only incidentally, because the hook page is usually too far for
+  rel8; rel32 and A64 branches are not.
+
+* Expected
+
+  =crates/ah-static-inject/csrc/VENDORED.md= § "SBI-H4c rel32 relocation"
+  (commit =98699cfdc=, this batch): "A relative branch whose target lies inside
+  the copied window =[orig_addr, orig_addr + window_len)= would jump back into
+  bytes the body patch has overwritten, so the decoder refuses such a window
+  with UNSUPPORTED_INSTRUCTION before any code is written ..."; and the same
+  for the A64 sibling.
+
+* Evidence
+
+  Demonstrated by a search of the code and the specifications at =1a3df2db9= (=agents=); nothing was built or run. The review read the documents at =f75b7d7ab=; the code cited here is unchanged between the two. An independent checker, given only the finding, upheld it (gap, medium).
+
+  #+begin_example
+  $ git show 1a3df2db9:crates/ah-static-inject/csrc/stackable_linux_bodypatch.c | sed -n 439,515p | grep -n -e orig -e delta -e 'nd ' -e return
+  2:                                    uintptr_t orig_addr,
+  9:  const unsigned char *op_src = (const unsigned char *)orig_addr;
+  18:      return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+  49:      int64_t delta = (int64_t)orig_addr - (int64_t)tramp_addr;
+  53:        int64_t nd = (int64_t)old_disp + delta;
+  54:        if (nd < (int64_t)(-2147483647 - 1) || nd > (int64_t)2147483647) {
+  58:          return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+  64:        int64_t nd = (int64_t)old_disp + delta;
+  65:        if (nd < -128 || nd > 127) {
+  69:          return STACKABLE_LINUX_PATCH_UNSUPPORTED_INSTRUCTION;
+  77:  return STACKABLE_LINUX_PATCH_OK;
+  #+end_example
+
+  No comparison of the branch target with the window bounds appears in either
+  relocator. Reach: the documented patch sites (syscall stubs) have only
+  external targets; an internal branch inside a 14- or 16-byte window is
+  unusual, so medium. The A64 file is byte-identical to nim-stackable-hooks
+  (=171980881b=), so the upstream relocator has the same gap; this record covers
+  the in-tree copy.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =relocate_window=), and a live =grep= of =issues/= for =rel32= and =patch window=: no record.
+
+* Related
+
+  - =issues/2026-11-15-vendored-aarch64-raw-syscall-entry-lets-a-clone-vm-child-return-through-the-parents-frame.org=
+    (same vendored code, different defect).
+
+* Confirmation
+
+  The code reading above demonstrates the missing check. The test the fix owes,
+  beside =hybrid_scan_patch.rs::h4c_call_rel32_passthrough_replays_correctly=
+  (x86-64) and in =src/bodypatch_aarch64.rs='s tests (A64, on aarch64
+  hardware): a window holding a forward and a backward relative branch to
+  another instruction of the same window is refused with
+  =UNSUPPORTED_INSTRUCTION= and the original bytes are unchanged; the
+  =call rel32= to an external target (the existing case) still relocates
+  (control). Today the first assertion fails: the window is accepted. No expected-failure test was committed: Rust's test harness has no marker that keeps the assertion and reports an unexpected pass, and a =provisional/= branch push runs the whole-workspace pre-push gate.

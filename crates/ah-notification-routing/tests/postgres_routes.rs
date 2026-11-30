@@ -32,9 +32,10 @@
 //!   missing a column.
 
 use ah_notification_routing::{
-    DeliveryState, FanoutMode, ListNotificationsFilters, ListRoutesFilter, MatchFilter,
-    NewNotification, NewNotificationRoute, NotificationRecipient, NotificationRoutePatch,
-    NotificationState, NotificationStore, OwnerScope, SinkKind, StoreError,
+    DeliveryState, EscalationRow, FanoutMode, ListNotificationsFilters, ListRoutesFilter,
+    MatchFilter, NewNotification, NewNotificationRoute, NewPushSubscription, NotificationRecipient,
+    NotificationRoutePatch, NotificationState, NotificationStore, OwnerScope, PushRegistration,
+    SinkKind, StoreError,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Connection, Row};
@@ -271,7 +272,7 @@ async fn the_routing_schema_migrates_once_and_refuses_drift() {
     let _again = hybrid_store(&dir, &url).await;
     assert_eq!(
         pg_count(&url, "SELECT count(*) FROM notification_routing_migrations").await,
-        2,
+        3,
         "each migration is applied exactly once, however many stores start together"
     );
 
@@ -669,8 +670,8 @@ async fn the_inbox_schema_refuses_drift() {
             "SELECT max(version)::bigint FROM notification_routing_migrations"
         )
         .await,
-        2,
-        "the routing and inbox migrations are both recorded"
+        3,
+        "the routing, inbox and reach-order/push migrations are all recorded"
     );
     let mut connection =
         PgConnectOptions::from_str(&url).expect("url").connect().await.expect("connect");
@@ -735,4 +736,93 @@ async fn the_notifications_table_drift_and_a_newer_schema_are_refused() {
         reopen().await.is_err(),
         "a drifted notifications table must be refused, not used"
     );
+}
+
+/// Notification-Routing A.10: the push subscriptions, escalations and reach
+/// preferences are hub state, so in the single-owner PostgreSQL mode they
+/// live in PostgreSQL and the SQLite file's copies stay empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn reach_order_and_push_tables_round_trip_in_postgres() {
+    let (_db, url) = fresh_database().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, sqlite_path) = hybrid_store(&dir, &url).await;
+
+    let new = NewPushSubscription {
+        user_id: "alice".into(),
+        device_id: "phone".into(),
+        device_label: Some("Phone".into()),
+        platform: "android".into(),
+        provider: "webpush".into(),
+        endpoint: "https://push.example.net/a".into(),
+        p256dh: "key".into(),
+        auth_secret: "auth".into(),
+    };
+    let PushRegistration::Created(sub) =
+        store.register_push_subscription("o1", &new).await.unwrap()
+    else {
+        panic!("first registration creates");
+    };
+    assert!(matches!(
+        store.register_push_subscription("o1", &new).await.unwrap(),
+        PushRegistration::Existing(s) if s.id == sub.id
+    ));
+    let bob = NewPushSubscription {
+        user_id: "bob".into(),
+        ..new.clone()
+    };
+    assert_eq!(
+        store.register_push_subscription("o1", &bob).await.unwrap(),
+        PushRegistration::OwnedByAnotherUser
+    );
+    store.record_push_outcome("o1", sub.id, Ok(())).await.unwrap();
+    let listed = store.list_push_subscriptions("o1", "alice").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].last_success_at.is_some());
+    assert!(
+        store.list_push_subscriptions("o2", "alice").await.unwrap().is_empty(),
+        "org-scoped"
+    );
+
+    let notif = store
+        .create_notification("o1", &new_notification("alice", "FeedbackRequest", "t"))
+        .await
+        .unwrap();
+    let row = EscalationRow {
+        notification_id: notif.id,
+        org_id: "o1".into(),
+        route_id: None,
+        target_index: 2,
+        deadline: chrono::Utc::now() - chrono::Duration::seconds(1),
+        escalations: 0,
+    };
+    store.put_escalation(&row).await.unwrap();
+    let due = store.due_escalations(chrono::Utc::now()).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].target_index, 2);
+    store.delete_escalation("o1", notif.id).await.unwrap();
+    assert!(store.get_escalation("o1", notif.id).await.unwrap().is_none());
+
+    let order = serde_json::json!(["channel:telegram", "push"]);
+    store.set_reach_preference("o1", "alice", &order).await.unwrap();
+    assert_eq!(
+        store.get_reach_preference("o1", "alice").await.unwrap(),
+        Some(order)
+    );
+    assert!(store.delete_push_subscription("o1", Some("alice"), sub.id).await.unwrap());
+
+    // Nothing of it reached the per-host SQLite file.
+    let sqlite = sqlx::SqlitePool::connect(&format!("sqlite:{}", sqlite_path.display()))
+        .await
+        .unwrap();
+    for table in [
+        "push_subscriptions",
+        "notification_escalations",
+        "notification_preferences",
+    ] {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&sqlite)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "{table} stays empty in SQLite");
+    }
 }

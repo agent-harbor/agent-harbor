@@ -1,0 +1,120 @@
+#+TITLE: A routed tool command carrying a shielded value is registered with its placeholder and executed with the real value, so it misses its route
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f3
+  :area: crates/llm-api-proxy/src/mitm.rs (response streaming: allowlist populator before AgentFacingTransform), specs/Active-Proxy.md § Tool execution and command routing, § Transformation ordering with secret shielding, specs/Proxy-Driven-Command-Routing.md § Happens-before handshake
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the llm-request-capture-active-proxy cluster, batch d016), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Active-Proxy.md= § Transformation ordering with secret shielding:
+
+  #+begin_example
+  provider-original shielded bytes
+  → protocol decode
+  → Active Proxy correction on placeholders
+  → corrected allowlist registration
+  → protocol encode
+  → trusted-session rehydration, if permitted
+  → agent
+  #+end_example
+
+  and § Tool execution and command routing: "If the agent executes a
+  different command, the allowlist must not match it and the proxy emits a
+  convergence failure."
+
+  =specs/Proxy-Driven-Command-Routing.md= § Matching algorithm compares "an
+  intercepted exec (=argv= after the shim's real-exec-target
+  normalization)" with the entries; the exec is what the agent runs, which
+  for a trusted session is the rehydrated text. Neither spec says in which
+  representation an entry is held or how a placeholder in an entry
+  compares with the real value in the exec.
+
+  The current proxy, without the Active Proxy, has the same order. In
+  =mitm.rs= the response loop calls =populator.observe_and_insert(&chunk)=
+  on the upstream chunk (which carries placeholders where shielding
+  replaced a secret) and only afterwards =transform.push(&chunk)=, the
+  =AgentFacingTransform= that rehydrates placeholders for the agent. A tool
+  command that carries a shielded argument is therefore registered with
+  the placeholder and executed with the real value: the shim's match
+  misses and the command runs on the launcher's host.
+
+* Expected
+
+  Not specified. Proposed: the matcher compares in the shielded
+  representation, applying the session's placeholder map to the rendered
+  exec before matching, so no plaintext secret is copied into the
+  allowlist, the command-trace service or its logs. The alternative
+  (register the rehydrated command, plaintext held in memory only and never
+  logged) is set out under * Decision needed.
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =0ea27574f3=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ grep -n -E "observe_and_insert|transform.push\(&chunk\)" crates/llm-api-proxy/src/mitm.rs
+  5807:            populator.observe_and_insert(&chunk);
+  5816:        let outbound = transform.push(&chunk).await;
+  5942:            populator.observe_and_insert(&chunk);
+  5951:        let outbound = transform.push(&chunk).await;
+  $ grep -n "AgentFacingTransform::new(note_stage, rehydrator)" crates/llm-api-proxy/src/mitm.rs
+  5793:        AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
+  5908:        AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
+  #+end_example
+
+  The comment at 5784 says "Secret shielding (M2): rehydrate placeholders
+  the provider echoes back". Both streaming paths (5807/5816 and
+  5942/5951) register before rehydrating. An independent reader (a fresh
+  sub-agent given only the claim and the repository) upheld the finding
+  and found this current-proxy instance; the reviewer had named only the
+  Draft Active Proxy design.
+
+  Searched =issues/= (live and history) for =observe_and_insert=,
+  "allowlist" with "shield", "rehydrat" and "placeholder": related, not
+  duplicate, =2026-11-15-the-mitm-judges-an-inference-endpoint-on-the-raw-target-so-a-dot-segment-path-skips-shielding.org=.
+
+* Related
+
+  - [[file:../specs/Active-Proxy.md][Active-Proxy.md]] § Tool execution and command routing; § Transformation ordering with secret shielding.
+  - [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven-Command-Routing.md]] § Matching algorithm; § Happens-before handshake.
+  - [[file:../specs/Outbound-Secret-Shielding.md][Outbound-Secret-Shielding.md]] (the placeholder map and rehydration).
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, in =crates/llm-api-proxy/tests/= beside the command-routing
+  allowlist tests: a trusted session with shielding on, a provider
+  response whose =tool_use= command contains a shielded value, and a shim
+  exec of the rehydrated command. Assert the exec matches its entry (=Route=)
+  and that the allowlist entry, the service's state and the proxy's logs
+  hold no plaintext of the value. Control: the same command without a
+  shielded value routes today.
+
+* Decision needed
+
+  In which representation does command routing compare a tool command
+  that carries a shielded value?
+
+  1. *Shielded (proposed).* Entries keep the placeholder text; the matcher
+     shields the rendered exec with the session's placeholder map before
+     comparing. Keeps Active-Proxy's "Correction rules never need plaintext
+     secrets" and the ordering diagram as written; the matching side needs
+     the session's map (value → placeholder), which the proxy holds.
+  2. *Rehydrated.* The proxy registers the agent-delivered (rehydrated)
+     command; plaintext sits in the in-process allowlist only and is never
+     logged. Simplest code change; the diagram's "corrected allowlist
+     registration" moves after rehydration, and the allowlist becomes a
+     holder of secrets.
+
+  Nothing in the order of authority settles it: both specs are design
+  text, and neither states the representation. Either answer changes
+  =Active-Proxy.md= § Transformation ordering and
+  =Proxy-Driven-Command-Routing.md= § Matching algorithm, and =mitm.rs=.

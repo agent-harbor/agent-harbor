@@ -1,0 +1,132 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Fault Injection, Forking and Agent-Home Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings code that diverges from a third-party-agent spec into line with it; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-11-30
+  :executive_summary: Planned: five gaps between the fault-injection, forking and agent-home specs and the code (AFG-M1 to AFG-M5).
+  :current_milestone: AFG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the code meet what the third-party-agent specs of the fault-injection, credential-switching and session-forking cluster state, where a spec review found the two apart.
+  :related_specs: [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified.
+
+* Milestones
+
+** AFG-M1: Hold limits per transport and a recheck before a held request is replayed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION= rows and =client_hold_limit= are keyed by agent and transport, so a transport without a measured row (Codex's Responses WebSocket) is parked instead of held ([[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]] § Proxy-Auth Path step 3, § F8/F9 findings).
+    - [ ] Before a held request is replayed, the proxy checks (the code was not traced for this check; add it where it is missing) that the agent still waits for it on its connection, that no other attempt of it was answered, and that the account may still serve the session; otherwise it drops the request (§ Proxy-Auth Path step 3).
+
+*** Verification
+    - test_name: a_transport_without_a_calibration_row_is_parked_not_held
+      description: A Codex request over the WebSocket transport that meets a limit resetting within N minutes parks the session; the same request over HTTPS/SSE is held (control).
+      status: pending
+    - test_name: a_held_request_whose_client_disconnected_is_not_replayed
+      description: During a hold the agent disconnects, or the account is disabled; at the reset no request reaches the provider. Control: an undisturbed hold replays once.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/rate_limit_wait.rs - hold calibration and limit.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first. The first fails on today's code, which matches the calibration on the agent alone.
+
+** AFG-M2: Agent-home cleanup keeps every native session a session can still resume
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =prune_agent_home_session_artifacts= (=crates/ah-cli/src/agent/start.rs=) removes the native session files of AH sessions whose status ends their work, one native session at a time, instead of every tree =agent_home_session_artifact_relative_paths= lists for the agent (=.claude/projects=, =.codex/sessions=, the Goose, OpenCode, grok, Gemini CLI and Qwen Code stores) in the shared managed home ([[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]] § Agent HOME Projection).
+    - [ ] A native session held by a runner replacement or rollback, or belonging to a =Dormant= session, is never removed.
+
+*** Verification
+    - test_name: cleanup_after_one_session_keeps_a_dormant_siblings_native_session
+      description: Two Claude Code sessions share the managed home; the first is interrupted (Dormant), the second completes; after the second's supervised exit the first's transcript is still on disk and its resume's first model request carries its history. Control: the completed session's own transcript is removed.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs - =prune_agent_home_session_artifacts=, =agent_home_session_artifact_relative_paths=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which removes the whole tree after any supervised run.
+
+** AFG-M3: Fault-injection runs are contained by a loopback-only network boundary
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =scripts/probe_agent_fault_matrix.py= (=just probe-agent-fault-matrix=) runs every no-cost scenario inside =unshare -rnm= with only loopback and the private mount namespace of the credential-switching probe, with the proxy's outbound set loopback-only ([[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault-Injection-and-Credential-Switching.md]] § Experiment Matrix).
+    - [ ] A run against a real provider needs an explicit flag naming its allowed hosts, account and spending limit.
+
+*** Verification
+    - test_name: a_fault_run_that_passes_f0_cannot_reach_an_unlisted_host
+      description: After F0 passes, the fixture agent opens a connection to a non-loopback address and to a second hostname; both fail inside the boundary and the run reports the attempt. Control: the same connection outside the harness succeeds against a local listener.
+      status: pending
+
+*** Key Source Files
+    - scripts/probe_agent_fault_matrix.py - the fault-matrix runner.
+    - scripts/probe_agent_credential_switch.py - the measurement probe whose boundary it reuses.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's runner, which starts no network namespace.
+
+** AFG-M4: A session writer refuses a fork it cannot reproduce
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Each =AgentSessionWriter= says which parts of its agent's native session the timeline must carry for a resumed fork to see the parent's conversation (instructions, message roles, tool-call ids), and refuses the fork when one is missing ([[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] § Complete Fork Operation, step 4).
+    - [ ] The Codex writer (=crates/ah-agents/src/codex_session/session_writer.rs=) writes =session_meta.instructions= as =None=; find out whether a resumed Codex reads it, and then either carry the parent's instructions in the timeline or refuse the snapshot fork.
+
+*** Verification
+    - test_name: a_snapshot_fork_resumes_with_the_parents_instructions
+      description: A Codex session started with instructions is forked from a snapshot; the resumed fork's first outbound request carries the same instructions as the parent's last request. Control: an in-place native fork of the same session.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/session_forker.rs - =fork_session_with_messages=, =fork_session_metadata=.
+    - crates/ah-agents/src/codex_session/session_writer.rs - the Codex rollout writer.
+
+*** Outstanding Tasks
+    - [ ] Measure first whether a resumed Codex uses =session_meta.instructions=; the deliverables depend on it.
+
+** AFG-M5: Only paired snapshot and conversation boundaries are fork points
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =SessionForker::validate_fork_request= (=crates/ah-core/src/session_forker.rs=) refuses an index that is not a fork point: no snapshot at it, a tool call in the prefix without its result, a tool call of the session running between the event and its snapshot, or the agent's own boundary rule broken ([[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] § Fork points). Today it checks only that a writer exists and the index is in range.
+    - [ ] The timeline views that offer fork moments mark the others unavailable.
+
+*** Verification
+    - test_name: a_fork_between_parallel_tool_writes_is_refused
+      description: Tools X and Y run in parallel and write different files; barriers make Y's write reach disk before X's snapshot while Y's result arrives after it. A fork at X's event is refused. Control: a fork after both results, with a snapshot taken after both writes, resumes with both files and both results.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/session_forker.rs - =validate_fork_request=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which accepts any index in range.

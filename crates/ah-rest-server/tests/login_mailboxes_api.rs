@@ -1361,3 +1361,42 @@ async fn test_login_mailbox_channel_state_and_activation() {
     ))
     .await;
 }
+
+/// specs/State-Persistence.md, "A transaction that will write must write
+/// first": opening a pending login checks the mailbox's state before it
+/// writes, so its transaction takes the SQLite writer first. A concurrent
+/// writer that commits while the open waits delays it instead of failing it
+/// with `503` (a deferred transaction that read first fails at once with
+/// SQLITE_BUSY once that commit lands, which the busy timeout cannot wait
+/// out; observed while the server's start-up tasks were writing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_login_mailbox_open_waits_for_a_concurrent_sqlite_writer() {
+    let mut log = TestLog::new("login-mailbox-open-waits-for-a-concurrent-sqlite-writer");
+    let (_shared, server) = single_user_server(|_| {}).await;
+    let alice = server.api_key(KEY_ALICE);
+    let account = "claude-writer";
+    alice.setup_address(account).await;
+
+    let mut blocker = server.db.pool().acquire().await.expect("acquire writer connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("take the SQLite writer");
+    sqlx::query("CREATE TABLE writer_first_probe (x INTEGER)")
+        .execute(&mut *blocker)
+        .await
+        .expect("stage a concurrent write");
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query("COMMIT")
+            .execute(&mut *blocker)
+            .await
+            .expect("commit the concurrent writer");
+    };
+    let (opened, ()) = tokio::join!(alice.open(account, "claude"), release);
+    log.record(format!(
+        "open while a writer held the lock: {}",
+        opened.status
+    ));
+    opened.expect(StatusCode::CREATED);
+}
