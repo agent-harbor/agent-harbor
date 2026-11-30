@@ -260,7 +260,16 @@ through discovery. A descriptor is registered from exactly three places:
   (System, User, the database layers, or the workspace file at its enrolled
   revision). An entry a repository scope, an unenrolled workspace file, the
   environment, `--config` or a flag declared or changed is refused as a whole and
-  reported with the offending scopes.
+  reported with the offending scopes. Installing an executable is not the same
+  authority as selecting one: on a multi-tenant server the keys that decide what
+  runs and what it may reach (`argv`, `protocol-version`,
+  `required-capabilities`) are honoured only from the deployment's own layers
+  (System, User). The organization, team and workspace database layers and the
+  workspace file may select an installed id and set its `config`, which is data
+  validated against the schema `describe` publishes, never an executable or an
+  argument template; an entry whose executable keys come from them is refused.
+  On a single-user installation the database layers are the operator's own and
+  hold the full entry.
 - **Extension activation:** a `[[project_materializers]]` part (`id`, an
   Extension-relative `executable`, `args`, `protocol_version`,
   `required_capabilities`) of an installed Extension whose enablement
@@ -609,8 +618,9 @@ names its materializer: the enrollment records its `id` (`plain-git`,
 workspace enroll --materializer`), and an enrollment that names none uses the
 built-in plain Git materializer. The id is only a name: the server looks it up in
 its **own** registry (the built-in adapter and the trusted
-`[project-materializers.<id>]` entries of the workspace's database
-configuration), so a workspace never chooses what runs on the server. The sweep plans each
+`[project-materializers.<id>]` entries, whose executable keys on a multi-tenant
+server come only from the deployment's layers, above), so a workspace never
+chooses what runs on the server. The sweep plans each
 workspace from the snapshot _its_ materializer recorded for the accepted commit,
 and execution profile previews plan through the same one
 (`ah_rest_server::workspace_materializers`). A workspace that names a

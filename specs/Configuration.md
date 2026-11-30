@@ -2564,13 +2564,11 @@ config = { membership-path = "workspace/projects.toml" }  # validated against th
 | `required-capabilities` | array       | Capabilities it may need (`network.fetch`, `credentials.repository`, `git.submodules`, `build-hooks`) |
 | `config`                | table       | Sent with every request                                                                               |
 
-Registering a descriptor lets `ah` start a process, so an entry is honoured only
-when **every** key of it comes from a layer of the configured trust tier: System,
-User, the database layers, or the workspace file at its enrolled revision
-([Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence)).
-An entry any other layer declared or changed — repository scopes, an unenrolled
-workspace file, `AH_*` environment variables, `--config`, flags — is not
-registered, and `ah workspace materialize` reports it with the offending scopes.
+Registering a descriptor lets `ah` start a process, so which layers may set an
+entry, and which of its keys, is restricted as
+[Project materializer protocol](Workspace-Repositories.md#project-materializer-protocol)
+("Trusted configuration") states; `ah workspace materialize` reports an entry it
+did not register with the offending scopes.
 `plain-git`, the plain Git adapter `ah` serves itself, is built in; a trusted
 entry with that ID replaces it. Extensions contribute materializers through
 `[[project_materializers]]` parts ([Extensions](Extensions.md)).
