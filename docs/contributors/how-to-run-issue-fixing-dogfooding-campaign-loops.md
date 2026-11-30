@@ -422,7 +422,7 @@ the live SQLite database when doing destructive or exploratory checks.
 At minimum, validate the active task sessions:
 
 ```bash
-DB=<path-to-ah-home>/daemon.sqlite
+DB="$AH_DAEMON_DB_PATH"
 TASK_ID=<task-id>
 
 sqlite3 -header -column "$DB" "
@@ -445,11 +445,11 @@ sqlite3 -header -column "$DB" "
 Also check the AHR files on disk:
 
 ```bash
-find <path-to-ah-home>/recordings -maxdepth 2 -name events.ahr \
+find "$AH_RECORDINGS_DIR" -maxdepth 2 -name events.ahr \
   -printf '%P %s bytes\n' | sort
 
 target/debug/ah session-file inspect-ahr \
-  <path-to-ah-home>/recordings/$SESSION_ID/events.ahr
+  "$AH_RECORDINGS_DIR/$SESSION_ID/events.ahr"
 ```
 
 Expected signals:
@@ -477,7 +477,7 @@ mkdir -p "$AH_ARTIFACTS_DIR/session-roundtrip"
 target/debug/ah session export \
   --format codex \
   --output "$AH_ARTIFACTS_DIR/session-roundtrip/session.codex.jsonl" \
-  <path-to-ah-home>/recordings/$SESSION_ID/events.ahr
+  "$AH_RECORDINGS_DIR/$SESSION_ID/events.ahr"
 
 target/debug/ah session import \
   --agent codex \

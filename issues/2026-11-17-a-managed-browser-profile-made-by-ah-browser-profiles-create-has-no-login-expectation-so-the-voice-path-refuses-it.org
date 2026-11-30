@@ -58,6 +58,15 @@
     =authenticatedOrigins= read, and the refusal.
   - m1-mini =~/.local/state/vmp-m7-o1-probe.sh= and the plan's VMP-M7
     Implementation Details, "Gemini O1: a same-browser sign-in (2026-11-17)".
+  - 2026-11-30, by reading =origin/agents= =617fa42f8=: the expectation the
+    import path writes (=sync_profile_metadata_from_cookies=) has
+    =username: None=, and nothing records the account of a profile's first
+    verified login, which =specs/Agent-Browsers/Agent-Browser-Profiles.md=
+    § Login Acquisition Workflow, "The expected account", requires ("takes
+    the account of its first verified login and records it as that entry's
+    =username="). The fix proposed above should record that =username= too:
+    =docs/contributors/Browser-Profile-Baseline.md= § Adding a new profile
+    confirms a new profile's bound account by reading it there.
 
 * Related
 

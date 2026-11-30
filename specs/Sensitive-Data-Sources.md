@@ -426,8 +426,8 @@ same store.
 ```toml
 [data-sources.llm-chat-history]
 agent-access = "granted"            # never | granted
-allowed-providers = ["anthropic", "custom:home-llm"]
-allowed-accounts = ["claude:personal"]
+allowed-providers = ["anthropic", "google", "custom:home-llm"]
+allowed-accounts = ["claude:personal", "google:corp"]
 human-access = "step-up"            # open | step-up | locked
 masking = true
 read-budget = { sessions-per-hour = 20, bytes-per-hour = "2MiB" }

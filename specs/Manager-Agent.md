@@ -2654,7 +2654,7 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 #### Dual Mechanism: System Prompt Guidance + Post-Message `Fork-to-Distill` (`FM-AREQ28`)
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
-(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both"`,
+(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both" | "off"`,
 default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
@@ -3371,7 +3371,7 @@ signals measured by the server and injected into every spawned Manager decision 
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
    - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
-   - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
+   - **3 or fewer concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
    - **4–19 concurrent sessions**: Balanced delegation — the Manager autonomously
      settles spec-covered questions and routine blockers, escalating genuine product

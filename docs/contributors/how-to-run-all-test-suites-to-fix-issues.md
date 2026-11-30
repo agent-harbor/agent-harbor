@@ -705,6 +705,13 @@ repository's `dev`. Promote the two together:
    the pin checks, push, and open this repository's promotion pull request.
 5. **After both land**, merge `dev` back into `agents` in both repositories.
 
+Between steps 4 and 5 this repository's `dev` still pins the platform commit it
+pinned before, so it keeps working; platform `dev` is the half that waits. If
+this repository's promotion fails there, fix it forward on its
+`agents-to-dev-<date>` branch and land it; do not revert platform `dev`. Until
+it lands, promote nothing else into platform `dev`: its CI would test against
+this repository's `dev`, which lacks the API the landed half uses.
+
 A platform stabilization tip is not the tip of platform `dev`, so `nix flake
 update platform` cannot lock it. Take the values from `nix flake prefetch
 --json github:agent-harbor/platform/<rev>` instead: copy `locked.rev`,
