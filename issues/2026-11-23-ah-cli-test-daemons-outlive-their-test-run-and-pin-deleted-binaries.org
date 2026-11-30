@@ -75,3 +75,23 @@
   Track each auto-started test daemon by its pid file (in the test home) instead of by an
   inherited environment marker, end it when its test or run ends, and add a test that fails
   when a daemon outlives the test that started it.
+
+* Observed again (2026-11-29, the onboarding sign-in test)
+
+  - gpu-server-002, agent-harbor 407f278da2, =just test-rust-package ah-cli -E 'test(=e2e_onboard_sign_in_enrolls_machine)'=:
+    the test passed and the suite's leak check ended the run with exit 1,
+    reporting that one daemon "outlived the tests that started them":
+    =ah --log-file <run>/.tmp<random>/user-ah-home/daemon.log daemon serve --daemon-child --acp-sock <run>/.tmp<random>/acp.sock=,
+    test =ah-cli::onboard_wizard_e2e e2e_onboard_sign_in_enrolls_machine=.
+    The same report followed a passing run of that test on the Agent
+    Session Supervision M4 P3/P3b tree.
+  - In package runs of =ah-cli= on nixos-ci-bare-003 (2026-11-27) and
+    gpu-server-002 (2026-11-29) other daemon-starting tests then failed
+    because a daemon of another test still served the run-wide
+    =AH_SOCKET_DIR= task-manager socket: "pid N is serving the socket
+    <run>/sockets/task-manager.sock: refusing to unlink it and take it over"
+    (=fleet_connect_m4_e2e test_daemon_start_heals_a_stale_autostart_registration=,
+    =fleet_failure_never_fails_command_e2e e2e_enrollment_failure_never_fails_the_user_command=,
+    =sandbox_jobs_rest=, =login_api_key_e2e=). Each passed when rerun on
+    its own. Which test's daemon held the socket was not recorded; the
+    onboarding test's leaked daemon is one candidate.
