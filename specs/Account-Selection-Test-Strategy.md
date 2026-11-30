@@ -3,8 +3,9 @@
 # Account Selection Test Strategy
 
 > **Status:** 🚧 Proposed (test-first design; the decisions `OD-1`..`OD-35` it depends on were decided by the operator on 2026-11-14, and the mechanisms it verifies remain hypotheses; the requirements it derives from, `MAS-AREQ1`..`MAS-AREQ6`, were approved by the operator on
-> 2026-11-14, and `MAS-AREQ7`, added that day, is proposed). Nothing in this document is implemented: it specifies tests, fixtures and
-> thresholds, writes no test code and defines no milestone. Every account, model, number and
+> 2026-11-14, and `MAS-AREQ7`, added that day, is proposed). It specifies tests, fixtures and thresholds; the tests are planned in
+> [Model-Access-And-Reserve-Planning](../milestones/2026-11-15-Model-Access-And-Reserve-Planning.milestones.org),
+> and each test written cites its `SEL-T` id ([§ Implementation](#implementation)). Every account, model, number and
 > trace in it is an invented fixture (`orion-max`, `agy:a1`).
 
 _Serves:_ [MAS-AREQ1..MAS-AREQ5](Credentials-Management.md#mas-areqs), the later
@@ -1882,9 +1883,13 @@ Tests whose subject is the harness or a group of properties, not one requirement
 
 ## Implementation
 
-None yet. This is a test design for the planned crates `ah-capacity-planner` and `selection-sim`
+This is a test design for the planned crates `ah-capacity-planner` and `selection-sim`
 and for the selection code in
 [crates/ah-credentials/src/selection.rs](../crates/ah-credentials/src/selection.rs) and
 [crates/llm-api-proxy/src/remote/selection.rs](../crates/llm-api-proxy/src/remote/selection.rs).
-The existing proxy integration tests stay as they are
+The tests written so far, those of the five-hour and weekly gates, the binding bound and expiry
+weighting, are in [crates/ah-credentials/tests/](../crates/ah-credentials/tests/),
+[crates/llm-api-proxy/tests/](../crates/llm-api-proxy/tests/) (`remote_account_selection_*`) and
+the unit tests of [admission.rs](../crates/ah-credentials/src/admission.rs); `grep -rn 'SEL-T-'
+crates/` lists them by id. The existing proxy integration tests stay as they are
 ([Remote-LLM-Proxy-Account-Selection.md § Key Integration Tests](Remote-LLM-Proxy-Account-Selection.md#key-integration-tests)).
