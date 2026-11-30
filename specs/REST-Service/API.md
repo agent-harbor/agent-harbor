@@ -5266,6 +5266,25 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
 
 <a id="ui-actions-on-session-files"></a>
 
+_Proposed amendment 2026-11-30 (Note 727; gap (b) of a client's
+session-driving gap analysis): the RunningAgent permission route answers the
+gate too._ `POST /api/v1/sessions/{sessionId}/permissions/{reqId}` with
+`{"allow": true | false}` is the answer to a permission gate the session is
+held on. Until now it wrote a log line and answered `accepted: true`, and the
+gate stayed held. From now on:
+
+- It answers the gate exactly as this route answers it with
+  `{"response": {"confirm": <allow>}}`. `{reqId}` is the gate's `request`.
+  `true` chooses the gate's `allow_once` option, or else another option that
+  allows. `false` chooses `reject_once`, or else another option that rejects.
+  An approval never chooses `allow_always` ahead of `allow_once`.
+- The response is `200` with
+  `{"session_id", "req_id", "allow", "accepted", "reason"?, "message"?}`.
+  `accepted`, `reason` and `message` are this route's: `accepted: false` with
+  `question_not_held` or `no_recorder` when nothing took the answer.
+- Manager consent is unchanged: the act is deciding a permission, which
+  needs `permissions`.
+
 ##### UI actions on a session's files
 
 ☐ Specified (2026-11-25), not built. Requirements, routing and the holder's
