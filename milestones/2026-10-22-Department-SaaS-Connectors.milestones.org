@@ -3171,9 +3171,10 @@
     - [x] Package `google-workspace-docs`, `notion-knowledge`, `docusign-pandadoc-legal` and the `legal-suite` preset under `ah-lib/extensions/` (manifest, skill and README each; the preset a manifest and README), as built-in Extensions, without the tools that wait on decision O (next item). `legal-suite` depends on exactly the three connectors; it names no practice, so decision K does not govern it.
     - [ ] (Was blocked on decision O. The capability model, approved 2026-11-28 by operator (relayed by fm-mgr), names each tool's capability. Since 2026-11-27 the tools wait on the approval of their own spec text: § Legal and knowledge connector handlers, "Write tools", agent-proposed, `approval: pending`, Spec Changes below. `gdocs.suggestions.create` also waits on the operator question "What `gdocs.suggestions.create` sends", Outstanding Tasks. The text gives seven tools their rule, arguments, request, result and executor credential, and gives the three connectors an `access_mode` option, default `write-gated`. The build is test-first, Verification below.) Every write tool, each of whose approval category is conditional, two-category or unstated: `gdocs.comments.reply` and `gdocs.suggestions.create` ("`legal.approve` for legal folders"); `pandadoc.documents.create_from_template`, `docusign.envelopes.create_draft`, `pandadoc.documents.send` and `docusign.envelopes.send` (the row's column "`legal.approve` / `publication.approve`" covers the drafts as well as the sends); and `notion.pages.update` and `notion.databases.create_row` (the column offers both categories and the row states none). Until O is decided no manifest tier names them (the gateway refuses them as unclassified), no handler lists them in any mode (the server answers `-32602`) and no function sends one.
     - [x] Implement the Legal & Knowledge MCP connector handlers (`google-workspace`, `notion`, `docusign-pandadoc`): Drive folder listings, Google Docs as Markdown with suggested edits inline and comment threads, Sheets ranges; Notion search, page properties, database rows with an edited-after filter and a one-way Markdown mirror (bidirectional mirroring's write half is decision O, above); the PandaDoc intake queue and document details; the clause diff against `ah-lib/templates/Commercial-Terms-Quote-And-SLA.md` as pure functions (`split_clauses`, `clause_diff`, `line_diff`). The skills direct the agent to file contracts under `departments/legal/msas/` and Notion mirrors under `departments/ops/inbox/notion/`; the server writes no file (as M4 and M5 resolved).
+    - [ ] `notion.databases.query` includes rows edited at the `edited_after` instant (§ Legal and knowledge connector handlers): send Notion's `on_or_after`, not `after`, in `query_database`'s `last_edited_time` filter, and describe the argument as "rows edited at or after this instant", so a mirror resuming from its checkpoint does not skip rows that share it; extend `notion_pages_mirror_to_markdown_and_database_rows_flatten` to assert the filter.
     - [ ] (Blocked on approval of the per-tenant host template, § Manifest Validation Rules.) DocuSign's per-account base URI host as an egress host and an API base the handler can reach; until then `docusign-pandadoc-legal` declares only `account.docusign.com` and the DocuSign tools send nothing. Its listing function is tested in process.
     - [ ] (Unspecified; Outstanding Tasks.) Downloading counterparty PDFs into `departments/legal/msas/`.
-    - [ ] (Waits on the approval of § Legal and knowledge connector handlers, "Write tools", Spec Changes below. M7e is completed.) Write functions for the legal writes and executing an approved one, with each connector's `[[executor_credentials]]`: `google-workspace-write-oauth` (`drive`), `notion-write-token`, `pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth` (`signature`). The DocuSign functions are tested in process only, and an approved DocuSign call sends nothing until the per-tenant host template exists.
+    - [ ] (Waits on the approval of § Legal and knowledge connector handlers, "Write tools", Spec Changes below. M7e is completed. Partly built 2026-11-29, test-first ahead of approval at the coordinating manager's direction: slice S1, Notion. `notion-knowledge` has its `access_mode` option, its two `knowledge.write` rules and `notion-write-token`; the `notion` handler lists `notion.pages.update` and `notion.databases.create_row` in `write-gated` mode only and runs them, through `update_page_properties` and `create_database_row`, only as an approved execution; Verification below. Not built: the Google Workspace slice (`gdocs.comments.reply` and its ancestor walk) and the PandaDoc/DocuSign slice, which extend the same tests.) Write functions for the legal writes and executing an approved one, with each connector's `[[executor_credentials]]`: `google-workspace-write-oauth` (`drive`), `notion-write-token`, `pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth` (`signature`). The DocuSign functions are tested in process only, and an approved DocuSign call sends nothing until the per-tenant host template exists.
     - [ ] (Decisions L and N: GW8 intake with a server-only adapter `credential`, and `source = "polling"` adapters; waits on GW8.) The `X-DocuSign-Signature-1` / PandaDoc webhooks and the Drive and Notion cursor polls.
     - [x] The Department Connector catalog API: `GET /api/v1/extensions?category=saas-connector` and `?category=department-preset` (contract types in `ah-rest-api-contract`, `list_saas_connectors` / `list_department_presets` in `ah-rest-client`, `listSaasConnectors` / `listDepartmentPresets` in the TypeScript client, `public-repo/api/openapi.json` regenerated), the read-only projection of each manifest's department, tool tiers, egress hosts and access mode.
     - [x] The read-only **Department Connectors** tab of the WebUI Marketplace (`webui/app/src/routes/(app)/marketplace.tsx`), grouped by department, and read-only proposal cards over `GET /api/v1/proposals` (arguments, authority badge, session, route levels, decision, receipt).
@@ -3283,15 +3284,21 @@
       commits: b912097a97
       approval: approved 2026-11-29 by operator (relayed by fm-mgr)
 
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Legal and knowledge connector handlers (the section's status; "Modes" now as built for `google-workspace-docs` and `docusign-pandadoc-legal` only; the "Write tools" status note); Extension Manifest Schema ("The executor's write credential", the pending note on the legal credentials); Department Preset Bundles (the `legal-suite` sentence); Implementation; Key Integration Tests
+      summary: Records slice S1 of the write tools (2026-11-29): Notion's write-gated mode, rules and `notion-write-token` are built, test-first and ahead of the approval of their text, at the coordinating manager's direction; the Google Workspace and PandaDoc/DocuSign tools are not. Status and as-built text only, except one consequence of the existing decision-C rule that the text now states: a launch path that cannot broker refuses `legal-suite` from S1 on, because one credentialed write-gated member (Notion) is enough to refuse a stack; the text said it would once all three write tiers were built. Nothing normative in "The write-gated mode" or "Write tools" changed.
+      commits: 8925db0302
+      approval: pending
+
 *** Verification
     - test_name: each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode
       file: crates/ah-mcp-connector/tests/legal_connectors.rs
-      description: The built binary for google-workspace, notion and docusign-pandadoc lists exactly the packaged Extension's read tier in both modes (no manifest has a write tier), never a forbidden tool and with no catch-all; nothing reaches the network
-      status: passing 2026-11-15
+      description: The built binary for google-workspace, notion and docusign-pandadoc lists exactly the packaged Extension's read tier in read-only mode and the read tier then the write tier in write-gated mode, never a forbidden tool and with no catch-all; nothing reaches the network (amended 2026-11-29 with S1: notion's write tier is `notion::WRITE_TOOLS`; the other two have none yet)
+      status: passing 2026-11-15; passing 2026-11-29 as amended (S1)
     - test_name: decision_o_tools_are_in_no_tier_and_never_run
       file: crates/ah-mcp-connector/tests/legal_connectors.rs
-      description: With the credentials present and in both modes, none of the eight decision-O tools is named by a manifest tier or listed, a valid call of each is -32602, and nothing is sent
-      status: passing 2026-11-15
+      description: With the credentials present and in both modes, none of the decision-O tools whose slice is not built (six since S1) is named by a manifest tier or listed, a valid call of each is -32602, and nothing is sent (amended 2026-11-29: the Notion case left with S1)
+      status: passing 2026-11-15; passing 2026-11-29 as amended (S1)
     - test_name: google_docs_come_back_as_markdown_with_suggestions_and_comment_threads
       file: crates/ah-mcp-connector/tests/legal_connectors.rs
       description: Through the binary and a TLS-intercepting proxy replaying hand-authored fixtures from Google's API references, a Drive folder is listed with shared drives and an opaque page token, a document is rendered as Markdown with its suggested deletion and insertion as CriticMarkup and its comment thread (deleted comments dropped), comments page, a Sheets range is read with the range as one encoded segment, a 404 is a tool error, malformed ids, tokens, ranges and keys are -32602 with nothing sent, and each request reached only its own Google host with the bearer token
@@ -3331,12 +3338,12 @@
       status: passing 2026-11-15
     - test_name: test_legal_connector_tiers_and_fixed_read_only_modes
       file: crates/ah-extensions/src/builtin.rs
-      description: Each package's read and forbidden tiers are exactly the M6 lists, every read tool is read-only and every forbidden tool refused by name; none of the three has a write tier, a mode option or a catch-all, and each fixes read-only mode
-      status: passing 2026-11-15
+      description: Each package's read and forbidden tiers are exactly the M6 lists, every read tool is read-only and every forbidden tool refused by name; none of the three has a catch-all; each has a write tier exactly when its slice is built, and one without (Google Workspace and PandaDoc/DocuSign until their slices) has no mode option and fixes read-only mode (amended 2026-11-29 with S1: Notion has its write tier, checked by `legal_connector_tiers_capabilities_and_modes`)
+      status: passing 2026-11-15; passing 2026-11-29 as amended (S1)
     - test_name: test_legal_decision_o_tools_are_unclassified
       file: crates/ah-extensions/src/builtin.rs
-      description: No tier names any of the eight decision-O tools, so the gateway decision for each is Forbidden(Unlisted); legal.clauses.diff is read-only
-      status: passing 2026-11-15
+      description: No tier names any of the decision-O tools whose slice is not built (six since S1: the two Google Docs tools and the four PandaDoc/DocuSign tools), so the gateway decision for each is Forbidden(Unlisted); legal.clauses.diff is read-only (amended 2026-11-29: the Notion writes left the list with S1)
+      status: passing 2026-11-15; passing 2026-11-29 as amended (S1)
     - test_name: test_legal_egress_hosts_are_the_fixed_documented_hosts
       file: crates/ah-extensions/src/builtin.rs
       description: The egress hosts are exactly the fixed hosts of each handler's compile-time bases, and DocuSign declares only account.docusign.com
@@ -3351,8 +3358,8 @@
       status: passing 2026-11-15
     - test_name: test_decision_c_lets_the_read_only_legal_connectors_launch
       file: crates/ah-extensions/src/builtin.rs
-      description: The launch refusal of decision C lets each of the three credentialed legal connectors launch, and the legal-suite stack, since none has a write tier
-      status: passing 2026-11-15
+      description: The launch refusal of decision C, on a path that cannot broker, lets each credentialed legal connector without a write tier launch, and the two together (amended 2026-11-29 with S1: Google Workspace and PandaDoc/DocuSign; Notion and the legal-suite stack are refused there, checked by `legal_connector_tiers_capabilities_and_modes`)
+      status: passing 2026-11-15; passing 2026-11-29 as amended (S1)
     - test_name: test_legal_connectors_ingest_msas_and_gate_docusign_envelopes_on_legal_approve
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies that docusign-pandadoc-legal and google-workspace-docs ingest counterparty MSAs into departments/legal/msas/, generate clause redline diffs against playbook templates, and gate envelope sending on legal.approve (every envelope and document write, drafts included, is blocked on decision O, pending the capability-model proposal; the ingestion and the clause diff are covered by the tests above, and the server files nothing itself)
@@ -3360,15 +3367,18 @@
     - test_name: legal_connector_tiers_capabilities_and_modes
       file: crates/ah-extensions/src/builtin.rs
       description: Each legal manifest's write rules are exactly those of § Legal and knowledge connector handlers, "Write tools": capabilities, `gdocs.comments.reply`'s `escalate` on `$.folder_ids` in `legal_folder_ids`, which is a `json` string-list option with no default, the `artifact_dir`s, and `idempotent` only on `notion.pages.update`. `gdocs.suggestions.create` is in no tier (Unlisted). Each manifest declares `access_mode` (default `write-gated`) with `--mode ${options.access_mode}`, and exactly its executor credentials, services, scopes and variables. The session credentials are unchanged. Decision C refuses each connector and `legal-suite` on a path that cannot broker, and lets a brokered launch through
-      status: pending
+      status: passing 2026-11-29 for the Notion part (S1; ah-extensions focused selection 12/12 with the legal, registry and routing tests); pending for Google Workspace and PandaDoc/DocuSign, whose slices add rows to the test's `WRITE_TIERS` table
+      falsifying_mutation: declaring `idempotent = true` on the `notion.databases.create_row` rule fails it ("the rules, in order"); before the manifest change (the red run) it failed with the old manifest, as did the registry and routing tests
     - test_name: each_legal_tool_is_listed_by_mode_and_runs_only_as_an_approved_execution
       file: crates/ah-mcp-connector/tests/legal_write_functions.rs
       description: Through the built binary, `read-only` lists only the read tier and `write-gated` adds the seven write tools. In `write-gated` mode a session-side call of each is the not-executed tool error and sends nothing. `gdocs.suggestions.create` is `-32602` in both modes
-      status: pending
+      status: passing 2026-11-29 for the Notion part (S1; `legal_write_functions` 3/3, with `a_session_side_notion_write_sends_nothing_with_the_session_credential`); the `gdocs.suggestions.create` and other connectors' cases wait on their slices (the test's `WRITE_CONNECTORS` table)
+      falsifying_mutation: running a write when `approved_execution` is `None` fails it and the session-side test (a write reached Notion); listing the write tools in `read-only` mode too fails it and `each_legal_connector_lists_exactly_its_manifest_tiers_in_each_mode`
     - test_name: legal_write_functions_send_exactly_the_specified_requests
       file: crates/ah-mcp-connector/tests/legal_write_functions.rs
       description: As an approved execution, through the binary and the TLS-intercepting proxy replaying hand-authored fixtures from each provider's reference, each Google, PandaDoc and Notion write sends exactly the specified method, host, path, query, headers and body. That is the Drive ancestor walk (`files.get` of the document, then of each folder of `folder_ids`, then of `root` for a My Drive document, each with `supportsAllDrives=true`) then `replies.create` with `fields`; PandaDoc create from template and send, never `silent`; Notion `PATCH` and `POST` with `Notion-Version: 2022-06-28` and a `database_id` parent. Each returns the specified record with `idempotency.provider_deduplicates` false and sends no idempotency key. Malformed arguments (unknown keys, bad ids, out-of-bound text, a forbidden Notion property type, a recipient without a role) are `-32602` with nothing sent. A provider refusal is a tool error with its status
-      status: pending
+      status: passing 2026-11-29 for the Notion part (S1; `legal_write_functions` 3/3): both requests exact, 34 malformed calls `-32602` with nothing sent, the bounds accepted, two provider refusals; the Google and PandaDoc parts wait on their slices
+      falsifying_mutation: adding `"archived": false` to the `PATCH` body, making `files` writable, and sending a `data_source_id` parent each fail it
       allowed_mocks: The intercepting proxy stands in for the M7c broker and replays the Drive, PandaDoc and Notion APIs; the binary, TLS and certificate checks are real
     - test_name: a_google_docs_reply_outside_its_folder_is_refused_and_writes_nothing
       file: crates/ah-mcp-connector/tests/legal_write_functions.rs
@@ -3383,11 +3393,13 @@
     - test_name: approving_a_held_legal_write_runs_it_once_with_the_executor_credential
       file: crates/ah-cli/tests/connector_builtin_approved_call.rs
       description: Approving a held `gdocs.comments.reply`, `pandadoc.documents.send` and `notion.databases.create_row` from the built-in connectors runs each once through the real executor and the production `ah-mcp-connector`. The loopback mock SaaS receives the write once with that connector's executor credential, and never with the session credential. A DocuSign approval is `execution_failed` with nothing sent
-      status: pending
+      status: passing 2026-11-29 for the Notion part (S1; `connector_builtin_approved_call` 8/8, run in a real sandbox): `notion.databases.create_row` once with `notion-write-token`, the sealed session token in no request; the Google, PandaDoc and DocuSign cases wait on their slices
+      falsifying_mutation: planning the session's `notion-integration-token` in place of `notion-write-token` in `ah_extensions::approved_call` fails it (the write carried `Bearer secret_M6+READ/…`)
     - test_name: the_packaged_legal_policies_hold_writes_by_capability
       file: crates/ah-mcp-connector/tests/legal_gateway_policy.rs
       description: Through the production gateway with the packaged policies, each of the seven write tools is held as a pending proposal on a real server under its rule's capability bundle. Nothing reaches a provider, a deletion is still refused, and `gdocs.suggestions.create` is refused as unclassified with no proposal held
-      status: pending
+      status: passing 2026-11-29 for the Notion part (S1; `legal_gateway_policy` 2/2): both writes held as pending `publication.approve` proposals under `knowledge.write`, artifacts in the rule directories, nothing reaching Notion; the other connectors and `gdocs.suggestions.create` wait on their slices (the test's `HELD_WRITES` table)
+      falsifying_mutation: removing the `notion.databases.create_row` rule from the manifest fails it (no rule for the tool; the gateway would refuse it as unclassified)
       allowed_mocks: The intercepting proxy replays the providers; the REST server is the RestHarness, as in the existing legal gateway test
 
     - test_name: renders department connectors catalog and write-gated proposal approval cards
@@ -3885,21 +3897,79 @@
       test's tuple comparison was rewritten for clippy's `type_complexity`
       (re-run: `connector_catalog` 3/3).
 
+
+    Built (2026-11-29, slice S1 of the write tools: Notion; test-first,
+    ahead of the approval of § Legal and knowledge connector handlers,
+    "Write tools", at the coordinating manager's direction):
+    - `notion-knowledge`: the `access_mode` option (as `stripe-finance`),
+      `args = ["notion", "--mode", "${options.access_mode}"]`, the two
+      `knowledge.write` rules (`notion.pages.update` with `artifact_dir`
+      `departments/ops/outbox/notion-page-updates` and `idempotent = true`;
+      `notion.databases.create_row` with `departments/ops/outbox/notion-rows`),
+      and `[[executor_credentials]]` `notion-write-token` (`bearer_token`,
+      `update_content`, `insert_content`, into `NOTION_ACCESS_TOKEN`). The
+      session credential is unchanged (`read_content`). Header comment,
+      README and skill updated; the skill says how a write is held
+      (`proposal_queued`, the outbox directories, `knowledge.write` under
+      `publication.approve`) and decided (`ah proposals approve|reject`, the
+      WebUI, the receipt).
+    - `connectors/notion.rs`: `WRITE_TOOLS` listed after the read tier in
+      `write-gated` mode only; a call of one runs only with
+      `ToolCall::approved_execution`, else the not-executed tool error, as
+      in `hubspot.rs`. `writable_properties` checks `properties` (1 to 100
+      entries, keys of 1 to 200 characters and not blank, each value an
+      object with exactly one key among `WRITABLE_PROPERTY_TYPES`);
+      `update_page_properties` sends `PATCH /v1/pages/{page_id}` with
+      `{"properties"}` only, `create_database_row` `POST /v1/pages` with the
+      `database_id` parent, both through `JsonApi` with
+      `Notion-Version: 2022-06-28`; the result is the marketing write result
+      with the page record. `UNCLASSIFIED_WRITE_TOOLS` is gone.
+    - Tests made per connector where a shared test said none of the three
+      has a write tier: `legal_connectors.rs` (tiers by mode; the decision-O
+      case of Notion removed), `builtin.rs` (`WRITE_TIERS`, `UNCLASSIFIED`,
+      the fixed-mode and decision-C tests, the registry `SECTION` rows of the
+      Notion writes now in the write tier, and `CATEGORY_SINCE` for the
+      routing test). The new tests are tables over connectors, so the Google
+      Workspace and PandaDoc/DocuSign slices add rows to them.
+    - Spec: status and as-built text only, plus the `legal-suite` sentence
+      of Department Preset Bundles (Spec Changes, the S1 entry).
+    - Verified 2026-11-29 (implementer): red first for
+      ah-extensions (the four manifest-dependent tests failed on the old
+      manifest), then `just test-rust-package-focused` ah-extensions legal,
+      registry and routing selection 12/12; ah-mcp-connector
+      `legal_write_functions`, `legal_connectors`, `legal_gateway_policy`
+      11/11; ah-cli `connector_builtin_approved_call` 8/8 (real sandbox);
+      `just test-rust-package ah-mcp-connector` 101/101 and
+      `just test-rust-package ah-extensions` 325/325; clippy
+      (`-D warnings`) on ah-mcp-connector and ah-extensions (all targets)
+      and the ah-cli test; `cargo fmt` on the three crates. Eight mutations,
+      each caught (Verification).
+    - Reviewed and committed 2026-11-29 (independent reviewer), landing
+      through the queue: three more mutations caught (the write tools listed
+      in read-only mode; `"archived": false` added to the PATCH; the
+      approved-call plan built from the session `credentials` instead of
+      `[[executor_credentials]]`, which sends the session token);
+      clippy (`-D warnings`), `cargo fmt --check` and `prek` clean on the
+      final tree (prettier reflowed the README and skill); `nix build
+      .#default` builds.
 *** Key Source Files
     - ah-lib/extensions/google-workspace-docs/extension.toml - Google Docs/Drive/Sheets connector
     - ah-lib/extensions/notion-knowledge/extension.toml - Notion knowledge & database sync connector
     - ah-lib/extensions/docusign-pandadoc-legal/extension.toml - DocuSign & PandaDoc legal connector
     - ah-lib/extensions/legal-suite/extension.toml - Legal & Knowledge department preset bundle
     - crates/ah-mcp-connector/src/connectors/google_workspace.rs - `google-workspace` handler, `document_markdown`, `comment_threads_markdown`
-    - crates/ah-mcp-connector/src/connectors/notion.rs - `notion` handler, `blocks_markdown`, `property_value`
+    - crates/ah-mcp-connector/src/connectors/notion.rs - `notion` handler, `blocks_markdown`, `property_value`; since S1 `WRITE_TOOLS`, `writable_properties`, `update_page_properties`, `create_database_row`
     - crates/ah-mcp-connector/src/connectors/docusign_pandadoc.rs - `docusign-pandadoc` handler, the DocuSign listing function
     - crates/ah-mcp-connector/src/connectors/contract_clauses.rs - `split_clauses`, `clause_diff`, `line_diff`, the compiled-in playbook
     - crates/ah-mcp-connector/src/connectors/markdown.rs - Shared Markdown rendering
     - crates/ah-mcp-connector/tests/legal_connectors.rs - The three connectors through the binary
     - crates/ah-mcp-connector/tests/legal_docusign_in_process.rs - The DocuSign listing and handler in process
-    - crates/ah-mcp-connector/tests/legal_gateway_policy.rs - The packaged docusign-pandadoc-legal policy through the production gateway
+    - crates/ah-mcp-connector/tests/legal_gateway_policy.rs - The packaged docusign-pandadoc-legal policy through the production gateway; `the_packaged_legal_policies_hold_writes_by_capability` (S1: Notion)
+    - crates/ah-mcp-connector/tests/legal_write_functions.rs - The legal write tools through the binary as approved executions (S1: Notion)
+    - crates/ah-mcp-connector/tests/fixtures/legal/notion-writes.json - Hand-authored Notion write answers (S1)
+    - crates/ah-cli/tests/connector_builtin_approved_call.rs - `approving_a_held_legal_write_runs_it_once_with_the_executor_credential` (S1: Notion)
     - crates/ah-mcp-connector/tests/fixtures/legal/ - Hand-authored provider fixtures
-    - crates/ah-extensions/src/builtin.rs - `legal_connector_tests`
+    - crates/ah-extensions/src/builtin.rs - `legal_connector_tests`, since S1 with `WRITE_TIERS` and `legal_connector_tiers_capabilities_and_modes`
     - crates/ah-rest-api-contract/src/connector_catalog.rs - `ConnectorCatalogResponse` and the untagged `ExtensionCategoryCatalogResponse`
     - crates/ah-rest-server/src/handlers/connector_catalog.rs - The catalog projection and `access_mode`
     - crates/ah-rest-server/src/handlers/workspace_templates.rs - `list_extensions`, dispatching on the category

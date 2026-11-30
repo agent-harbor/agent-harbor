@@ -685,6 +685,16 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     exports only to an endpoint a trusted layer configured (see
     [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
     operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `[semantic-index] embedding-endpoint`, `embedding-api-key-env` and
+    `embedding-api-key-file` — the endpoint receives the repository's document
+    text and the key names which of the user's secrets is sent with it, so they
+    are honoured only from trusted scopes, the rule `breakage-reports.endpoint`
+    follows: a repository's value is ignored and reported. Every other key of
+    the section is an ordinary preference: a repository may choose its model
+    or turn embeddings off, and it reaches only an endpoint a trusted layer
+    configured (see [`[semantic-index]`](#semantic-index-section)). This is
+    SI-AREQ6 of [Semantic-Index.md](Semantic-Index.md), approved by the
+    operator on 2026-11-26.
   - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
     trust level decides who may vouch for executors that receive the user's
     credentials, so only the user and org scopes are read, a lower scope may
@@ -2706,8 +2716,18 @@ mirror-location = "reprobuild-clones"
   on Windows, then `~/.cache/reprobuild/clones`). A multi-tenant server
   refuses to start with `reprobuild-clones`, checked when its TOML file is
   loaded and again at boot.
-- On the server, `interval` replaces the workspace feed's
-  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2).
+- On the server, `interval` replaced the workspace feed's
+  `ServerConfig::workspace_feed_sweep_interval` (RSF-M2; amended in RSF-M2,
+  approval pending operator review): the feed's commit producer, a consumer
+  of the fetcher, records at once, on each change notification of the
+  fetcher and every `interval`. With `enabled = false` it records no commits,
+  since nothing else fetches.
+- On a multi-tenant server (amended in RSF-M2, approval pending operator
+  review) the fetcher runs in its `NetworkOnly` mode with full mirrors
+  whatever `filter` says, and fetches a tenant's private repository only with
+  the credential reference its membership names
+  ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials));
+  `[workspace-feed] fetch-allow` admits its non-global destinations.
 
 ### `[badges]` Section
 
@@ -3824,6 +3844,37 @@ force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
 
+### `[semantic-index]` Section
+
+The Semantic Index and its embedding provider (`SemanticIndexConfig`,
+`crates/ah-config-types/src/semantic_index.rs`; `deny_unknown_fields`). The
+behaviour is
+[Semantic-Index.md § Configuration](Semantic-Index.md#configuration).
+
+| Key                                     | Type    | Purpose                                                                  | Default                 |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------ | ----------------------- |
+| `semantic-index.backend`                | string  | The index backend; only `sqlite` is implemented                          | `sqlite`                |
+| `semantic-index.db-path`                | string  | The index database, relative to the repository root                      | `.ah/semantic-index.db` |
+| `semantic-index.embedding-provider`     | string  | `local`, `openai-compatible` or `none`                                   | `local`                 |
+| `semantic-index.embedding-model`        | string  | The local model, or the model an endpoint is asked for                   | `all-MiniLM-L6-v2`      |
+| `semantic-index.embedding-dim`          | integer | The endpoint model's vector dimension (required with an endpoint)        | the local model's       |
+| `semantic-index.embedding-endpoint`     | string  | OpenAI-compatible API base URL; `https://`, or `http://` to loopback     | none                    |
+| `semantic-index.embedding-api-key-env`  | string  | Environment variable holding the endpoint's bearer token                 | none                    |
+| `semantic-index.embedding-api-key-file` | string  | File holding the endpoint's bearer token (`~` expanded); wins over `env` | none                    |
+| `semantic-index.bm25-weight`            | number  | Weight of keyword ranking in hybrid fusion                               | `0.5`                   |
+| `semantic-index.vector-weight`          | number  | Weight of vector ranking in hybrid fusion                                | `0.5`                   |
+| `semantic-index.max-results`            | integer | Results `ah search` returns without `--limit`                            | `10`                    |
+| `semantic-index.chunk-size`             | integer | Words per chunk                                                          | `512`                   |
+| `semantic-index.chunk-overlap`          | integer | Words repeated between the windows of a long section                     | `64`                    |
+
+`embedding-endpoint` and the two key references are **security-critical**
+`TrustedScopesOnly` keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)).
+`ah search` resolves the section from the layers of its repository, and the
+daemon from the host's own layers. The generic loader does not apply the
+floor; `ah_config_types::semantic_index::resolve_semantic_index` does, and is
+the section's only reader.
+
 ### `[telemetry]` Section
 
 OpenTelemetry export (`[telemetry.otel]`, `OtelConfig`,
@@ -4123,8 +4174,9 @@ that is not allowed or a credential that is not a vault reference is an error
 
 ### `[workspace-feed]` Section (server)
 
-Tunes the REST server's workspace feed commit sweep
-([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)). The
+Tunes the multi-tenant fetching behind the REST server's workspace feed
+([Workspace-Feed.md §"What the feed carries"](Workspace-Feed.md#what-the-feed-carries)),
+which since RSF-M2 is the repository state fetcher's. The
 server reads the section from its own TOML file (`ah-rest-server --config`;
 `TomlWorkspaceFeedConfig`, `crates/ah-rest-server/src/config.rs`,
 `deny_unknown_fields`) and refuses to start when an entry is malformed.
@@ -4147,10 +4199,11 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - An entry widens what tenants' URLs can reach from the server's network: list only
   forges the operator intends every tenant to be able to name.
 - A single-tenant server does not vet its operator's repositories and ignores the key.
-- ☐ Planned (RSF-M2): the key keeps its name and meaning when the sweep's fetching
-  moves to the [repository state fetcher](Repository-State-Fetcher.md): it then
-  governs the fetcher's multi-tenant mode, which every multi-tenant fetch of a
-  tenant repository goes through.
+- The key kept its name and meaning when the sweep's fetching moved to the
+  [repository state fetcher](Repository-State-Fetcher.md) (RSF-M2; amended
+  in RSF-M2, approval pending operator review): it governs the fetcher's
+  multi-tenant mode, which every multi-tenant fetch of a tenant repository
+  goes through, a fetch with a tenant's own credential reference included.
 
 ### `[named-starting-points]` Section (server)
 

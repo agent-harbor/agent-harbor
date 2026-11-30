@@ -2194,9 +2194,13 @@ pub(crate) async fn create_task_from_body(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let mut semantic_results =
-                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
-                    .await;
+            let mut semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path,
+                &request.prompt,
+                5,
+                state.config.semantic_index_embedding.clone(),
+            )
+            .await;
 
             // Step 1b: Merge client-provided context_files with semantic results.
             // Reading the client files is blocking fs I/O; run it on a blocking
@@ -2490,9 +2494,13 @@ pub(crate) async fn create_task_from_body(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let mut semantic_results =
-                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
-                    .await;
+            let mut semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path,
+                &request.prompt,
+                5,
+                state.config.semantic_index_embedding.clone(),
+            )
+            .await;
 
             // Step 1b: Merge client-provided context_files with semantic results.
             // Reading the client files is blocking fs I/O; run it on a blocking

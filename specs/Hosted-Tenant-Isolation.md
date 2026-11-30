@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-29
 ---
 
 # Hosted Tenant Isolation
@@ -1345,28 +1345,41 @@ receive it. The rule is the credential counterpart of
 [the server's own filesystem](#the-servers-own-filesystem): a tenant's
 declaration must not make the server read what only the server may read.
 
-The workspace feed's commit sweep is the one such fetcher today
-([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). On a
-multi-tenant server it fetches the repository URLs tenants' workspace
-memberships declare, and every Git process it runs starts from an empty
-environment: only `PATH`, the locale, the TLS trust anchors and the egress
+The repository state fetcher's multi-tenant mode, which the workspace feed
+consumes, is the one such fetcher today
+([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+[Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
+RSF-M2, approval pending operator review: before RSF-M2 the feed's commit
+sweep fetched for itself, under the same rules). On a multi-tenant server it
+fetches the repository URLs tenants' workspace memberships declare, and every
+Git process it runs, its local reads of its mirrors included, starts from an
+empty environment: only `PATH`, the locale, the TLS trust anchors and the egress
 proxy are kept; `HOME` and `XDG_CONFIG_HOME` are a fresh, empty, private
 directory; no system or global Git configuration is read, so no credential
 helper, `~/.git-credentials`, `~/.netrc` or `http.extraHeader` applies; no
 Kerberos ticket cache, askpass program, prompt or SSH agent is reachable. SSH
-URLs are refused, because an SSH fetch always authenticates. The sweep
-therefore reaches public repositories only, and a private one is reported
+URLs are refused, because an SSH fetch always authenticates. A private
+repository the fetcher cannot be served a credential for is reported
 unreachable with Git's reason, and nothing is recorded for it
-(`ah_rest_server::workspace_feed`, "Whose credentials"; tested by
-`a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
+(`ah_rest_server::workspace_feed`, "Whose credentials, whose network"; tested
+by `a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
 `a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials`).
 
-Private repositories become reachable with scoped repository credentials:
-the credential a tenant's workspace references, released for that
-repository alone by the admission path planned with
-Workspace-and-Execution-Profiles WA5. Until then nothing releases one to the
-sweep. A single-tenant server's repositories are its operator's, and it
-fetches them with the operator's credentials.
+A tenant's private repository is reachable with that tenant's own credential
+(RSF-M2, decision (c) of 2026-11-26 by operator, relayed via
+promotions/main-manager/fm-mgr; amended in RSF-M2, approval pending operator
+review): the credential reference the tenant's workspace membership names
+for the repository, whose secret the operator keeps in the organization's
+own directory of the server's repository credential store
+(`<project-materializer-dir>/credentials/<org-id>/`). The fetcher serves it
+to one round's Git through a broker scoped to that repository's vetted URLs,
+never an argument, the environment, a file or a log, and never for another
+organization's remote ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+"Per-tenant credentials"; tested by
+`a_tenants_private_remote_is_fetched_with_its_own_credential_only`). It is a
+credential the tenant's operator provisioned for that tenant, not the
+server's, so the rule above holds. A single-tenant server's repositories are
+its operator's, and it fetches them with the operator's credentials.
 
 ### The server's network position
 
@@ -1399,9 +1412,12 @@ IPv4 address they embed (IANA's IPv4 and IPv6 special-purpose address
 registries). Any other IPv6 address outside the global unicast space
 `2000::/3`, which IANA has not allocated or has reserved, is refused too.
 
-The workspace feed's commit sweep is the one such fetcher of tenant URLs
-today ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). Before a
-repository's network commands run, the sweep resolves its host once and
+The repository state fetcher's multi-tenant mode, which the workspace feed
+consumes, is the one such fetcher of tenant URLs today
+([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
+RSF-M2, approval pending operator review: the feed's commit sweep, which did
+this before RSF-M2, now runs no fetch of its own). Before a
+repository's network commands run, the fetcher resolves its host once and
 refuses the repository when **any** resolved address is not global and not
 allow-listed: it is reported unreachable with the host, the address and its
 class and the configuration key that would admit it, the refusal is logged,
