@@ -133,6 +133,16 @@ approved 2026-11-28):
   (with seconds), or "opens live" when it could not be made. MiniCPM-o
   always opens live.
 - **The report marks each opening timing** "(prepared)" or "(live)".
+
+**The call engine for the hub** (VCP-1b): `./run.sh serve --engine` also
+serves `/engine/calls/{call_id}` and `/engine/talkers`, the WebSocket the
+product's hub drives a call through (the frames are in
+`conductor/call_server.py`'s module doc). The hub must present the bearer
+token from the dev-credentials set `agent-harbor-voice`, file
+`call-engine-token`; without the file the server refuses `--engine` and names
+the path. The labs page is unchanged, and its endpoints answer on the loopback
+only.
+
 - **Only the call's first opening is made ahead so far.** A reset-arm
   item's opening is still asked for at the switch, since its "so far"
   stitch depends on how the item before it ended.
