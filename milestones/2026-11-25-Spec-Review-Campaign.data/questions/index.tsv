@@ -364,7 +364,7 @@ Q-965	agent-harbor	activity-feed-gui.md FST-B-11/12; center-views.md VIEW-34	Whe
 Q-966	agent-harbor	specs/Design-System/WebUI/right-sidebar.md RSB-16; specs/Task-Details-Review-Sidebar.md RS-AREQ11	When Approve is clicked during an inline edit of an AREQ card, which text is approved?	answered	needs-operator	2026-11-30	2026-11-30
 Q-967	reprobuild-pm	spec/ReproOS-Add-On-Mode.md §5.1, §9.1; issues/2026-11-30-booting-an-older-root-snapshot-rewinds-the-agents-anti-replay-state-with-etc.md	Where do the agent's anti-replay records live, so that booting an older root snapshot cannot rewind them?	answered	needs-operator	2026-11-30	2026-11-30
 Q-968	reprobuild-pm	spec/ReproOS-Add-On-Mode.md §6.5.3, §7.1; issues/2026-11-30-the-anywhere-acknowledgement-pins-the-profile-text-not-the-service-transitions-…	How does the remote Anywhere flow bind the service transitions the apply will make?	answered	needs-operator	2026-11-30	2026-11-30
-Q-969	reprobuild-pm	spec/ReproOS-Agent-Integration-Protocol.md § Capabilities, § Privacy	Is sending source off the device (remote inference) a capability of its own?	open	needs-operator	2026-11-30	
+Q-969	reprobuild-pm	spec/ReproOS-Agent-Integration-Protocol.md § Capabilities, § Privacy	Is sending source off the device (remote inference) a capability of its own?	answered	needs-operator	2026-11-30	2026-12-01
 Q-970	reprobuild-pm	spec/ReproOS-Agent-Integration-Protocol.md § Parties; milestones/ReproOS-Agent-Harbor-Integration M0	Does a user get one ReproOS integration host, or one per desktop session?	answered	needs-operator	2026-11-30	2026-11-30
 Q-971	agent-harbor	specs/Workspaces.md § Where enrollment state lives; issues/2026-11-30-the-cached-db-workspace-layer-is-shared-between-accounts-and-survives-a-403-…	Should a 403 that refuses the caller also withdraw the trust of the enrolled workspace file on this machine?	answered	needs-operator	2026-11-30	2026-11-30
 Q-972	reprobuild-pm	spec/Test-Designs/Shm-Queue-Downstream-Lane.md § Known red	Does the nim-shm-queue downstream lane gate promotion while nim-shm-lease case B is undecided?	answered	needs-operator	2026-11-30	2026-11-30
@@ -383,8 +383,8 @@ Q-984	reprobuild-pm	Research/CRA-Compliance/Quote-And-SLA.md §6; Managed-PSIRT-
 Q-985	reprobuild-pm	spec/Home-Profile-Resource-Lifecycle.md § Resource Addresses, § Lifecycle Decision Algorithm	What does `repro home apply` do when a resource's address changes without `repro home resource move`?	open	needs-operator	2026-11-30	
 Q-986	reprobuild-pm (RunQuota)	spec/RunQuota-Host-Configuration.md § The shared per-user daemon (POSIX)	Should an unprovisioned multi-user POSIX host warn about, or refuse, a second user's per-user RunQuota daemon?	open	needs-operator		
 Q-987	agent-harbor	specs/Browser-Automation/Browser-Command.md § Solving a captcha; specs/Configuration.md § [captcha-solver]	Whose is the captcha solver's monthly cap (daemon, user, organization), and what does an overcharge do?	answered	needs-operator	2026-11-30	2026-11-30
-Q-988	agent-harbor	specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs	Should the relaunch watchdog restart a supervisor that exits cleanly before the campaign is done, and is it on for `ah implement --loop agentic`?	open	needs-operator		
-Q-989	agent-harbor	specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17	When an import partly fails, should a failed child table hold back its parent table's rows?	open	needs-operator		
+Q-988	agent-harbor	specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs	Should the relaunch watchdog restart a supervisor that exits cleanly before the campaign is done, and is it on for `ah implement --loop agentic`?	answered	needs-operator	2026-12-01	2026-12-01
+Q-989	agent-harbor	specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17	When an import partly fails, should a failed child table hold back its parent table's rows?	open	needs-operator	2026-12-01	
 Q-990	codetracer-trace-format-spec + codetracer-pm	Trace-Filters.md §1, §2, §3	Do trace filters protect every channel of a trace, or only variable values?	open	needs-operator		
 Q-991	codetracer-pm	milestones/Value-Origin-Tracking.milestones.org; codetracer-wasm-recorder replay.go (spec §8)	Should WASM boundary replay support a host callback that re-enters the module?	open	needs-operator		
 Q-992	platform	contracts/03-Partner-Agreement.md §5.2, §5.4; contracts/15-Schedule-F-…md §8; specs/Platform-Partner-Program.md goal 3	Is the partner pricing floor absolute, or may a commission-funded promotion take the bundle below it?	answered	needs-operator	2026-11-30	2026-11-30
@@ -575,7 +575,7 @@ Q-1174	reprobuild-pm	inbox d051/Q2	How is a release key retired or replaced?	ope
 Q-1175	reprobuild-pm	inbox d062/Q1	Should graph generation re-run when `PATH` or a shell-expanded variable changes? (finding F00)	open	needs-operator		
 Q-1176	platform	inbox d062/Q2	Should the enforced lock gate refuse a conditional `uses:` constraint it cannot decide? (finding F12)	open	needs-operator		
 Q-1177	reprobuild-pm	inbox d062/Q3	May a plugin solved under one lock file be loaded by a host solved under another? (finding F15)	open	needs-operator		
-Q-1178	platform	inbox d067/followup-1	Already in the tracker (not a new question)	open	needs-operator		
+Q-1178	platform	inbox d067/followup-1	Already in the tracker (not a new question) [duplicate of Q-307]	dropped	needs-operator		
 Q-1179	codetracer-pm	inbox d081/Q1	May `ct-mcr replay-worker`'s internal query protocol be JSON?	open	needs-operator		
 Q-1180	platform	inbox d092/Q1	May a milestone be `passed` while one of its platform legs has never run?	open	needs-operator		
 Q-1181	reprobuild-pm	inbox d093/Q1	How does an apply-time command's cached output learn that the files the command reads changed?	open	needs-operator		
@@ -599,5 +599,5 @@ Q-1198	nim-stackable-hooks	inbox d107/Q1	Where do the Windows IAT helpers belong
 Q-1199	metacraft-dev-guidelines	inbox d108/Q1	Should the landing-queue review notes branch land on `latest`?	open	needs-operator		
 Q-1200	agent-harbor	inbox d108/Q2	May the gate run in a different push from the privileged push to `agents`?	open	needs-operator		
 Q-1201	metacraft-pm	inbox d109/followup-1	Q-d109-2 How should the `.github/copilot-instructions.md` and `.agents/AGENTS.md` instruction files work on Windows?	open	needs-operator		
-Q-1202	reprobuild-pm	inbox d111/followup-1	Q-d111-3 Where does the trust anchor that verifies a workspace's root repository come from?	open	needs-operator		
+Q-1202	reprobuild-pm	inbox d111/followup-1	Q-d111-3 Where does the trust anchor that verifies a workspace's root repository come from? [duplicate of Q-1110]	dropped	needs-operator		
 Q-1203	codetracer	hosted CodeTracer sessions (no spec yet)	What keeps a hosted CodeTracer session alive while its browser tab is open?	answered	needs-operator	2026-11-30	2026-11-30
