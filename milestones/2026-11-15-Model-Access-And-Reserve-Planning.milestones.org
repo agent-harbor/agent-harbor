@@ -417,7 +417,10 @@
       opening gains the optional =model= field (OD-17), sent only to a proxy that
       advertises it; the =entitlement_aware= advertisement, =selection_excluded=,
       =remote_proxy_no_account= and =remote_proxy_entitlement_unsatisfied= (listing
-      only to an =entitlement_aware= device, which offers the choice, OD-25).
+      only to an =entitlement_aware= device, which offers the choice, OD-25; an
+      older device gets the same code without the listing, never
+      =remote_proxy_no_account=, so =unserved-agents = "direct"= cannot launch it
+      directly).
     - [ ] =ah credentials status= and the WebUI list, per account, the entitlement
       state, plan label, age of the reading and exclusion reason; metrics for
       exclusions by reason, =entitlement_lag=, stale and unknown states and plan
@@ -429,7 +432,7 @@
 *** Verification
     - test_name: test_entitlement_site_parity_and_proxy_protocol
       file: crates/llm-api-proxy/tests/remote_entitlement_protocol.rs
-      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields.
+      description: SEL-T-630, SEL-T-631, SEL-T-632: reason kinds and order identical at both sites with the model hint carried; the advertisement and both 409 kinds; a device that does not advertise gets none of the new fields, and with only not_entitled accounts it gets remote_proxy_entitlement_unsatisfied, never remote_proxy_no_account, and a device configured unserved-agents = "direct" fails rather than launching directly.
       status: pending
       allowed_mocks: none (the real proxy selection over a recorded registry)
       falsifying_mutation: MUT-62 (different reason kinds at the sites) and MUT-64 (a bench weight makes a not_entitled account eligible) turn it red.

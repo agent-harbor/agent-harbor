@@ -85,8 +85,8 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
 opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
-only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
-the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+with its listing only to an `entitlement_aware` device; what an older device receives is in
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement). A host that does not advertise the capability does not gate.
 
 ## Which account a session gets
 

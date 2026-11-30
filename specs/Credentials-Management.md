@@ -2609,8 +2609,12 @@ named (step 1, never switched, answered with `selection_warning`). A host that d
 the capability does not gate; `ah credentials status` says "entitlement gating not available on
 this proxy host", and a device that is not `entitlement_aware` is never stranded by an unreadable label: an
 interactive opening with only `unknown` candidates binds the best last-known one with a `selection_warning`, and
-it receives the existing `remote_proxy_no_account` with the
-explanation in its message only when a gating host has nothing but `not_entitled` accounts (`--account` is the way through). Named, affinity and hint
+when a gating host has nothing but `not_entitled` accounts it receives
+`409 remote_proxy_entitlement_unsatisfied` without the listing, with the explanation in its message
+(`--account` is the way through). That code is not `remote_proxy_no_account`, so
+`unserved-agents = "direct"` never turns it into a direct launch on the device's own login, and a
+device that does not know the code fails the launch with it
+([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md), "What never falls back"). Named, affinity and hint
 bindings (steps 1 to 3) are not gated by this stage but are explained as above.
 
 **Review-bench hook**
