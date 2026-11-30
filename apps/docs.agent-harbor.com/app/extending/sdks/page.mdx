@@ -114,8 +114,7 @@ const graph = sdk.pipeline(
     id: `impl-${m.id}`,
     role: 'implementation',
     prompt: `Complete milestone ${m.id}: ${m.title}`,
-    onFailure: 'retry',
-    maxAttempts: 2,
+    onFailure: 'fail', // commits and pushes: never re-run blindly
   }),
   (prev, m) => ({
     id: `review-${m.id}`,

@@ -1167,9 +1167,7 @@ A `TaskGraph` is a set of nodes and their dependencies:
       "prompt": "Complete milestone M2: OAuth2 refresh-token rotation.",
       "dependsOn": [],
       "outputSchema": { "$ref": "#/schemas/ImplReport" },
-      "onFailure": "retry",
-      "maxAttempts": 2,
-      "onExhausted": "fail",
+      "onFailure": "fail", // acts on the world: the Manager decides, never a blind re-run
     },
     {
       "id": "review-correctness",
@@ -1177,7 +1175,9 @@ A `TaskGraph` is a set of nodes and their dependencies:
       "prompt": "Review {{ inputs.impl.summary }} for correctness.",
       "dependsOn": ["impl-M2"],
       "outputSchema": { "$ref": "#/schemas/Findings" },
-      "onFailure": "skip",
+      "onFailure": "retry", // its only output is its result
+      "maxAttempts": 2,
+      "onExhausted": "skip",
     },
     {
       "id": "review-security",
@@ -1571,8 +1571,7 @@ const graph = sdk.pipeline(
     id: `impl-${m.id}`,
     role: 'implementation',
     prompt: `Complete milestone ${m.id}: ${m.title}`,
-    onFailure: 'retry',
-    maxAttempts: 2,
+    onFailure: 'fail', // commits and pushes: never re-run blindly
   }),
   (prev, m) => ({
     id: `review-${m.id}`,
