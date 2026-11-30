@@ -667,7 +667,8 @@ update metadata electron-builder hashed (specs/Packaging.md § "Code Signing").
 ## Step 9 — Local Production Signing (Optional)
 
 To test the production signing pipeline locally (without self-signed certs),
-set these environment variables in `~/.config/agent-harbor-dev/env` or `.env`:
+set these environment variables in the one shell that runs the signing
+command, and close it afterwards:
 
 ```bash
 AZURE_TENANT_ID='<your-tenant-id>'
@@ -683,6 +684,11 @@ Then run:
 ```bash
 just sign-windows-local --msi-only
 ```
+
+The client secret is production signing authority. It never goes into
+`~/.config/agent-harbor-dev/env` or `.env`: the dev shell exports both into
+every process it starts, which includes the agents of an in-place, unsandboxed
+dogfooding campaign. Never set it in a shell that runs an agent.
 
 electron-builder's signing hook calls the signing script for each file, and
 the script detects `AZURE_CODE_SIGNING_ENDPOINT` and uses `signtool.exe` with
