@@ -206,8 +206,11 @@ the `401` the version was measured re-reading its login on; the table refuses
 a credential status on any other row and a `401` as any row's retryable
 status, and the gate fails when the row's credential status is not the one
 the version's `401` records were faulted with. A Claude Code or grok version
-outside the measured ranges is substituted and never answered with a `401`:
-whether it re-reads its login on one is not known until it is measured.
+outside the measured ranges is never answered with a `401`: whether it
+re-reads its login on one is not known until it is measured. Like every
+version no row covers, it is switched as
+[`substitution`](#configuration-flags-acs-m2) decides: by substitution under
+`unrestricted`, by stop and resume (rule 4) under `recorded`.
 
 ## Relation to the existing switching paths
 
