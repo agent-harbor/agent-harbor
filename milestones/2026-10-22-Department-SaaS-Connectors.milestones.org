@@ -4305,3 +4305,219 @@
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
+
+** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7e
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   First because the existing machinery nearly supports it (decision DI3): the unclassified-tool rule, the gateway and the M7e executor already gate a connector's stdio MCP server. Estimate 2.5 to 3.5 engineer-weeks with the schema.
+
+
+*** Deliverables
+    - [ ] The `gate_schema = 1` tables (`[[gate_routes]]`, `[[gate_graphql]]`, `[[gate_batches]]`, `[[gate_clis]]`, `[[gate_commands]]`, `[[gate_mcp_tools]]`), `auth` and `placeholder_shape` on credentials, and their validation rules, in `crates/ah-extensions/src/schema.rs`, with the capability requests the part adapters derive.
+    - [ ] `[[gate_mcp_tools]]`: the gateway maps an upstream tool to an operation, hides and refuses unmapped upstream tools, pins `tools_digest` and reports drift once.
+    - [ ] The wrapped stdio server's `env` for proxy use and a digest-pinned command inside the Extension payload, run by the M7e executor with the executor credential.
+    - [ ] A built-in Extension of one service wrapping that vendor's own MCP server, as the proof.
+
+*** Verification
+    - test_name: test_gate_manifest_validation_refuses_each_rule
+      file: crates/ah-extensions/tests/gate_manifest.rs
+      description: One manifest per validation rule 1 to 7 of the section: each refused with the entry named; a valid manifest of every surface accepted.
+      status: pending, not written yet
+    - test_name: test_wrapped_stdio_mcp_hides_unmapped_tools_and_holds_writes
+      file: crates/ah-cli/tests/gate_wrapped_mcp.rs
+      description: A real vendor-shaped stdio MCP fixture behind the real gateway: unmapped tools absent from tools/list and refused, a write held as a proposal, an approval executing it in the call's sandbox with the executor credential only.
+      status: pending, not written yet
+    - test_name: test_wrapped_stdio_mcp_digest_drift_is_unmapped
+      file: crates/ah-cli/tests/gate_wrapped_mcp.rs
+      description: The fixture adds a tool and changes a schema after install: both are unmapped, the drift is reported once, an Extension update re-pins.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (The manifest; Surface 3); Manifest Validation Rules
+      summary: Adds the `gate_*` manifest tables, the wrapped-upstream-MCP rules and their validation.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
+
+** M10: HTTP Gate for REST APIs in the Egress Broker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M7d
+   :complexity: large
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Largest piece (5 to 7 engineer-weeks). Coordinates with M8, which moves the broker out of the launcher's uid: the gate stage is part of the broker core both share.
+
+
+*** Deliverables
+    - [ ] Agent access to the session's broker (proxy environment and CA variables on a trusted-local session; resolver steering on a restricted Linux session), decision DI2.
+    - [ ] The gate stage after the destination lock: route matching, the fail-closed rules 1 to 5, argument normalization, the decision through `POST /api/v1/proposals`.
+    - [ ] The replayable call in the proposal record, the request fingerprint, `428` pending responses, the bounded `hold_wait_seconds`, replay of the recorded response, and the table of states.
+    - [ ] The `http-replay` executor dispatch with the route's idempotency header, the receipt body limit and the existing outcome table.
+    - [ ] Bearer, named-header and Basic placeholder substitution and `placeholder_shape`.
+    - [ ] The proof: a real vendor SDK call and `curl` against a fixture API, held, approved and collected.
+
+*** Verification
+    - test_name: test_gate_holds_a_write_and_replays_the_approved_response
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: A real client sends a write: `428`, no vendor request; approval runs the recorded request once with the executor credential and the idempotency key; the identical retry gets the recorded response and the vendor sees one request.
+      status: pending, not written yet
+    - test_name: test_gate_fails_closed_on_unmapped_malformed_and_smuggled_requests
+      file: crates/llm-api-proxy/tests/http_gate.rs
+      description: Unmapped route, dot segment, encoded slash, double framing, method override, upgrade, oversize body: each a local refusal with an id and nothing sent upstream.
+      status: pending, not written yet
+    - test_name: test_gate_session_never_holds_a_write_credential
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: In the real sandbox the agent's environment holds placeholders only; a direct call to the fixture carries the placeholder and a write through the gate is held.
+      status: pending, not written yet
+    - test_name: test_gate_resolver_steering_reaches_a_client_that_ignores_the_proxy
+      file: crates/ah-cli/tests/http_gate_launch.rs
+      description: A restricted Linux session: a client with no proxy setting reaches the gated host through the broker and any other host does not resolve.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 1); Delivered by M2 item 2
+      summary: The broker serves the agent's traffic through a gate stage; held writes answer 428 and are collected by retry.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
+
+** M11: GraphQL and Batch Classification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   2 to 3 engineer-weeks, on the HTTP gate's hold and replay.
+
+
+*** Deliverables
+    - [ ] `[[gate_graphql]]`: parsing, operation selection, fragment expansion, root-field classification, persisted queries, refusal of subscriptions and unmapped directives.
+    - [ ] `[[gate_batches]]`: item classification, the strictest tier, one proposal listing the items, the 100-item limit.
+
+*** Verification
+    - test_name: test_gate_graphql_classifies_root_fields_through_aliases_and_fragments
+      file: crates/llm-api-proxy/tests/http_gate_graphql.rs
+      description: A mutation hidden behind an alias and a fragment is held; an unmapped root field, a subscription and an unlisted persisted hash are refused.
+      status: pending, not written yet
+    - test_name: test_gate_batch_takes_the_strictest_tier_of_its_items
+      file: crates/llm-api-proxy/tests/http_gate_graphql.rs
+      description: A batch of three reads and one write is held as one proposal; a batch over the limit is refused; the replay sends the original body.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (GraphQL; Batch endpoints)
+      summary: GraphQL and batch endpoints classify by root field and item, strictest tier wins.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
+
+** M12: CLI Drop-Ins: Proxied Real CLIs and Shims
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :complexity: large
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   Mode P (the real CLI under the HTTP gate) is 1 engineer-week plus 0.5 per CLI; mode S (shim, gate service, runners) is 4 to 5 (decision DI4).
+
+
+*** Deliverables
+    - [ ] Mode P: `[[gate_clis]]` declaration, the placeholder and trust-store variables, and a conformance table of tools (which honour a proxy and a CA bundle).
+    - [ ] Mode S: `ah-gate-shim`, the gate service socket, the command map matching and its fail-closed rules, file copies, the read runner and the `cli-exec` dispatch, and shim installation under `<isolated home>/.ah/gate-bin`.
+
+*** Verification
+    - test_name: test_proxied_real_cli_is_gated_by_the_http_gate
+      file: crates/ah-cli/tests/gate_cli_proxied.rs
+      description: A real CLI of the conformance table runs in the sandbox against the fixture API: a read runs, a write is held, the retry collects the result.
+      status: pending, not written yet
+    - test_name: test_shim_classifies_argv_and_fails_closed
+      file: crates/ah-cli/tests/gate_cli_shim.rs
+      description: Unmapped subcommand, undeclared flag, a forbidden global flag, an alias: exit 77; `--help` answered locally; a held command exits 75 and the identical rerun prints the recorded output.
+      status: pending, not written yet
+    - test_name: test_shim_runs_the_approved_command_with_copied_files_only
+      file: crates/ah-cli/tests/gate_cli_shim.rs
+      description: A file changed after the hold is not what the approval runs; the runner sees the copy and no workspace.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 2)
+      summary: CLI drop-ins in two modes, with the shim, its command map and installation.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
+
+** M13: Remote Upstream MCP Servers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M10
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   2 to 3 engineer-weeks. Lifts the refusal of `http` and `sse` connector servers for a wrapped server that has a tool map.
+
+
+*** Deliverables
+    - [ ] The gateway's streamable-HTTP bridge through the session's broker, with the credential bound by the broker.
+    - [ ] The replay dispatch for a recorded JSON-RPC `tools/call` with the executor credential.
+
+*** Verification
+    - test_name: test_remote_upstream_mcp_holds_writes_and_replays_on_approval
+      file: crates/ah-cli/tests/gate_remote_mcp.rs
+      description: A fixture streamable-HTTP MCP server: reads forwarded, a write held, approval replays it with the executor credential, an unmapped tool is hidden.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Surface 3); The interceptor
+      summary: A wrapped remote upstream server may be declared and is bridged and gated.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
+
+** M14: Distribution of Gated Executors as Extensions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M10
+   :complexity: medium
+   :END:
+
+   Proposed 2026-12-01 from the operator's design directive of 2026-12-01 on drop-in gated executors (relayed by fm-mgr): specs/Department-SaaS-Connectors.md § Drop-In Gated Executors, approval pending. Nothing here starts before that section is approved; decisions DI1 to DI6 there are open.
+   2 to 3 engineer-weeks. Needs the Marketplace's audit view and per-plugin update authorization of Extensions.md.
+
+
+*** Deliverables
+    - [ ] The Marketplace and install views of reads, held writes and forbidden operations, hosts, credentials and `read_via_post` and `exec.binary` marks.
+    - [ ] Widening updates (a new host, a more permissive tier, a new credential scope or binary digest) ask the owner again.
+    - [ ] The family namespace rule (decision DI5).
+    - [ ] A route-only third-party Extension installed, granted, used and updated end to end.
+
+*** Verification
+    - test_name: test_route_only_extension_installs_and_gates_a_new_service
+      file: crates/ah-cli/tests/gate_distribution.rs
+      description: An Extension with only a route map and a fixture host: installed with grants, an unlisted operation refused, a write held; no compiled connector is involved.
+      status: pending, not written yet
+    - test_name: test_widening_update_requires_a_new_grant
+      file: crates/ah-extensions/tests/gate_update_authorization.rs
+      description: A route moved from held to read, and a new host, each require approval; a narrowing update does not.
+      status: pending, not written yet
+    - test_name: test_a_third_party_cannot_register_a_built_in_family
+      file: crates/ah-extensions/tests/gate_namespace.rs
+      description: An Extension declaring a `stripe.*` operation from another publisher is refused at install.
+      status: pending, not written yet
+
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: Drop-In Gated Executors (Distributing; manifest)
+      summary: Third parties ship gated executors through the Marketplace with maps as the audit surface.
+      commits: none yet (proposed 2026-12-01 on branch gated-dropin)
+      approval: pending
