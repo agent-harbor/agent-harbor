@@ -457,11 +457,11 @@ Q-1056	agent-harbor	inbox re048/new:6	A visible expand cue on the ACI-AREQ5 side
 Q-1057	agent-harbor	inbox re048/new:7	How long a typed sudo password may live (d061 #18, d061 Q7)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1058	agent-harbor	inbox re048/new:8	Is DeepReview an offering (d061 #26, d061 Q8)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1059	agent-harbor	inbox re048/new:9	What the TPS plan's overheat flash looks like (d061 #27, d061 Q9)	open	needs-operator		
-Q-1060	agent-harbor	inbox re049/new:1	(d063 F19, usage-limits-and-telemetry, agent-harbor)	open	needs-operator		
+Q-1060	agent-harbor	inbox re049/new:1	(d063 F19, usage-limits-and-telemetry, agent-harbor)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1061	platform	inbox re049/new:2	(d064 F01, cov-platform-misc, platform)	open	needs-operator		
-Q-1062	platform	inbox re049/new:3	(d064 F09, platform-admin-operations, platform)	open	needs-operator		
-Q-1063	platform	inbox re049/new:4	(d064 F14, platform-go-to-market, platform)	open	needs-operator		
-Q-1064	platform	inbox re049/new:5	(d064 F18, platform-identity-access, platform)	open	needs-operator		
+Q-1062	platform	inbox re049/new:3	(d064 F09, platform-admin-operations, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1063	platform	inbox re049/new:4	(d064 F14, platform-go-to-market, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1064	platform	inbox re049/new:5	(d064 F18, platform-identity-access, platform)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1065	platform	inbox re049/new:6	(d064 F19, platform-identity-access, agent-harbor)	open	needs-operator		
 Q-1066	platform	inbox re049/new:7	(d064 F28, platform-partner-program, platform)	open	needs-operator		
 Q-1067	codetracer-pm	inbox re049/new:8	(d065 F19, cov-codetracer-specs-misc-s3, codetracer-pm)	open	needs-operator		
