@@ -54,7 +54,12 @@ Selection is deterministic:
    quarantine record.
 4. Sort by `guest_id`.
 5. Try each matching guest's lock without blocking.
-6. If every matching non-quarantined guest is locked, sleep briefly and retry.
+6. Holding the lock, check the guest again before writing lease metadata: a
+   state-directory quarantine record or an existing active lease file makes the
+   helper release the lock and try the next guest. The filter of step 3 ran
+   before the lock was held, and another worker may have quarantined the guest
+   since.
+7. If every matching non-quarantined guest is locked, sleep briefly and retry.
 
 That retry loop is the blocking wait. Concurrent tests do not share a mutable
 guest; when the pool is saturated they queue until a matching lease is released.
