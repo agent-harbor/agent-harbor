@@ -1356,7 +1356,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::search::run(args, &repo_root, &config_result.config).await
+            ah_cli::search::run(args, &repo_root, &config_result).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,

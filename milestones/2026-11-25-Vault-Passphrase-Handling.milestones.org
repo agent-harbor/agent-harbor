@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :manager: @fleet-proxy
-  :next_steps: VP4 next; the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
-  :last_updated: 2026-11-29
+  :next_steps: Infra PR #2533 is reviewed and merged by a human, deployed, the fleet pin moved to a revision with VP2, and the manager re-wraps the proxy's store (the PR's command); the operator decides the locked-vault rule of issues/2026-11-27-vault-account-credentials-says-a-locked-vault-push-withholds-no-account-entry-but-every-other-spec-and-the-code-withhold-them.org
+  :last_updated: 2026-11-30
   :current_milestone: VP4
   :executive_summary: Passphrase prompts stop echoing; a command changes the vault passphrase; the remote LLM proxy's store gets the passphrase from an infra secret; adding back a removed account seals it like any other.
   :END:
@@ -743,7 +743,7 @@
 
 ** VP4: The proxy's store seals without a prompt (infra)
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: VP2
    :complexity: small
    :END:
@@ -757,25 +757,60 @@
     has one command to run =ah credentials= against that store.
 
 *** Deliverables
-    - [ ] infra: a new agenix secret (next to =ah-llm-proxy/service-token=
+    - [x] infra: a new agenix secret (next to =ah-llm-proxy/service-token=
           and =ah-llm-proxy/hub-api-key=) holding a random passphrase
           generated for this store only, encrypted straight from the
           generator into =agenix= / =age= (never printed, never written in
           clear outside a =mktemp -d= directory removed afterwards),
           decrypted owned by =ah-llm-proxy=, mode 0400.
-    - [ ] infra: a command on macbook-2012's PATH (name it, e.g.
+    - [x] infra: a command on macbook-2012's PATH (name it, e.g.
           =ah-llm-proxy-credentials=) that runs the pinned =ah credentials
           <args>= as =ah-llm-proxy= with =HOME=, =AH_HOME= and
           =AH_VAULT_PASSPHRASE_FILE= set for the proxy's store and a
           =claude= binary on =PATH= (for =mint --provider claude=); the
           macbook-2012 dossier and the proxy docs name it.
-    - [ ] The store is still wrapped under its current passphrase until the
+    - [x] The store is still wrapped under its current passphrase until the
           manager re-wraps it after the deploy (External steps); the PR says
           so, and the wrapper works either way (an unlock failure is the
           ordinary error).
-    - [ ] The pull request to =live=, CI green. The driver does not merge.
+    - [x] The pull request to =live=, CI green. The driver does not merge.
 
 *** Verification
     - =nix build= / the repository's checks of the macbook-2012 system pass.
     - The PR description shows, from the evaluated configuration, the
       secret's owner and mode and the wrapper's environment.
+      Done 2026-11-30 on infra PR #2533
+      (https://github.com/metacraft-labs/infra/pull/2533, branch
+      =vault-pass-proxy-store=, commit 96b7a3aee): the check
+      =checks/macbook-2012-llm-proxy.nix= and the macbook-2012 system build;
+      CI 62 checks passing (one =ci / Final Results= job re-run after its
+      runner failed to resolve releases.nixos.org while installing Nix). The
+      PR description gives the evaluated secret
+      (=/run/agenix/ah-llm-proxy/vault-passphrase=, owner and group
+      =ah-llm-proxy=, mode 0400) and the wrapper's environment (=HOME= the
+      unit's, =AH_HOME=, =AH_VAULT_PASSPHRASE_FILE= the secret's path, the
+      fleet pin's =ah= and =claude= on =PATH=).
+
+*** Implementation Details
+    - infra: =machines/server/macbook-2012/secrets/ah-llm-proxy/vault-passphrase.age=,
+      encrypted from =head -c 32 /dev/urandom | base64 -w0= straight into
+      =age= for the same recipients as =service-token.age= (the host key and
+      the devops key); never printed, nothing decrypted. Declared as
+      =mcl.secrets.services.ah-llm-proxy.secrets.vault-passphrase=.
+    - infra: =ah-llm-proxy-credentials= in =environment.systemPackages=
+      (=machines/server/macbook-2012/llm-proxy.nix=): =sudo -u ah-llm-proxy=
+      (the host's passwordless wheel rule; it keeps the caller's terminal for
+      the prompts and Claude Code's login), then =env -i= with only =TERM= and
+      the declared variables, =umask 0077=, and =ah credentials "$@"=. The
+      proxy unit itself gets no =AH_VAULT_PASSPHRASE_FILE=: =serve-remote=
+      reads no vault passphrase, and Decision 3 covers only =ah credentials=
+      runs against the store.
+    - The re-wrap cannot go through the wrapper (its file holds the new
+      passphrase, which does not yet open the store); llm-proxy.nix § THE
+      STORE'S PASSPHRASE and the PR give the separate =passphrase change=
+      command. It needs an infra fleet pin that carries VP2 (the pin at the
+      time, d46e9656, predates =ah credentials passphrase change=).
+    - Docs: the macbook-2012 dossier and
+      =docs/Agent-Harbor-LLM-Proxy-System-Service.milestones.org= name the
+      command; the latter's older Q75 item ("never agenix") was reconciled
+      with Decision 3.

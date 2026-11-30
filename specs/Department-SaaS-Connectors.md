@@ -291,7 +291,8 @@ knowledge connectors join the list with `google-workspace-write-oauth`
 (`https://www.googleapis.com/auth/drive`), `notion-write-token`,
 `pandadoc-write-oauth` (`read`, `write`) and `docusign-write-oauth`
 (`signature`) once their write tiers are approved; § Legal and knowledge
-connector handlers, "Write tools".)_
+connector handlers, "Write tools". `notion-knowledge` declares
+`notion-write-token` since M6 S1, built ahead of that approval.)_
 
 **QuickBooks gives the session no credential** (operator decision on the M4
 QuickBooks question, option 4, approved 2026-11-21 by operator, relayed by
@@ -790,10 +791,12 @@ and the server writing no file, with these differences and additions:
 > **Status (M6, agent-proposed, pending human approval):** ✓ the read tools
 > of the three legal and knowledge connectors and the clause diff; ✓ the
 > `legal-suite` preset; ☐ DocuSign reached (the per-tenant host template,
-> § Manifest Validation Rules); ☐ the write-gated mode, executor
-> credentials and write functions of seven of the eight write tools that
-> waited on decision O ("Write tools" below: agent-proposed,
-> `approval: pending`, M6 Spec Changes; they follow
+> § Manifest Validation Rules); ✓ Notion's write-gated mode, executor
+> credential and two write functions (M6 S1, built test-first ahead of the
+> approval of their text); ☐ the write-gated mode, executor credentials and
+> write functions of the other five write tools that waited on decision O
+> ("Write tools" below: agent-proposed, `approval: pending`, M6 Spec
+> Changes; they follow
 > [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls),
 > itself pending, and are not built); ☐ `gdocs.suggestions.create`, which
 > has no request to send and stays in no tier until the operator answers
@@ -808,13 +811,15 @@ handler's tools are exactly the tools its manifest's tiers name. They follow
 § Finance connector handlers for modes, arguments, provider errors and the
 server writing no file, with these differences and additions:
 
-- **Modes** _(as built: the manifests below replace this item once the
-  write tools are approved and built)_. None of the three has a write tier
-  yet, so their manifests fix `--mode read-only` and both modes list the
-  same read tools. They do **not** declare `forbidden_tools = ["*"]`: the
-  catch-all would classify the tools that wait on decision O as forbidden
-  rather than leave them unclassified. Having no write tier, none is refused
-  at launch by operator decision C.
+- **Modes** _(as built for `google-workspace-docs` and
+  `docusign-pandadoc-legal`; the next item replaces this one for each as its
+  write tools are built, and `notion-knowledge` follows the next item since
+  M6 S1)_. These two have no write tier yet, so their manifests fix
+  `--mode read-only` and both modes list the same read tools. They do
+  **not** declare `forbidden_tools = ["*"]`: the catch-all would classify
+  the tools that wait on decision O as forbidden rather than leave them
+  unclassified. Having no write tier, neither is refused at launch by
+  operator decision C.
 - **The write-gated mode** _(M6, agent-proposed, `approval: pending`)_.
   Each of the three manifests declares the option `access_mode`
   (`type = "enum"`, `enum = ["read-only", "write-gated"]`,
@@ -916,15 +921,18 @@ server writing no file, with these differences and additions:
 #### Write tools
 
 > **Status (M6, agent-proposed, `approval: pending`, M6 Spec Changes):**
-> ☐ not built. Decision O asked which single approval category each of
+> ✓ the two Notion tools, their rules and `notion-write-token` (M6 S1,
+> built test-first ahead of approval, at the coordinating manager's
+> direction); ☐ the Google Workspace, PandaDoc and DocuSign tools, not
+> built. Decision O asked which single approval category each of
 > these tools routes to. The capability model answers it: each tool names a
 > capability, and the Google Docs tools escalate on the folders that
 > contain their target document (§ Capabilities and Grant Bundles for
 > Connector Tool Calls, "Write capabilities" and "Argument-conditioned
 > selection", approval pending).
 > This subsection gives each tool its rule, arguments, request, result and
-> credential under that model. Until it is approved and built, the eight
-> tools stay as built: in no manifest tier (the gateway refuses them as
+> credential under that model. Until its slice is built, each of the other
+> six tools stays as built: in no manifest tier (the gateway refuses it as
 > unclassified), listed by no handler in any mode (a call is `-32602`) and
 > sent by no function.
 
@@ -4905,10 +4913,11 @@ path that cannot broker (§ The interceptor, "Write-gated connectors with
 credentials are refused where they would be cleartext") still refuses it,
 because each includes a credentialed write-gated connector, and `--without`
 cannot avoid that, since a preset whose member was removed is refused
-(§ `--with` Selection item 3). Once the legal write tiers are built
-(§ Legal and knowledge connector handlers, "The write-gated mode"; M6,
-agent-proposed, pending), the same holds for `legal-suite`, whose three
-connectors then each have a write tier and credentials.
+(§ `--with` Selection item 3). The same holds for `legal-suite` since
+Notion's write tier is built (§ Legal and knowledge connector handlers,
+"The write-gated mode"; M6 S1, agent-proposed, pending): one credentialed
+write-gated member is enough to refuse the stack, and the other two join
+it as their write tiers are built.
 
 ## CLI, REST, and WebUI Surface
 
@@ -5235,7 +5244,7 @@ and M6, and the department presets; the triggers are later):
 - The connector server framework (M4): [`crates/ah-mcp-connector/`](../crates/ah-mcp-connector/) (`server.rs` the stdio MCP server, `handler.rs` the handler trait, `http.rs` the proxy-aware client, `cli.rs` the command line; `test_support.rs`, built only with `test-hooks`, holds the fixture-replay server and the intercepting proxy fixture)
 - The finance connectors (M4): [`crates/ah-mcp-connector/src/connectors/`](../crates/ah-mcp-connector/src/connectors/) (one module per connector; `normalize.rs` the record shapes); the packages: [`ah-lib/extensions/stripe-finance/`](../ah-lib/extensions/stripe-finance/), [`quickbooks-accounting/`](../ah-lib/extensions/quickbooks-accounting/), [`xero-accounting/`](../ah-lib/extensions/xero-accounting/), [`mercury-brex-treasury/`](../ah-lib/extensions/mercury-brex-treasury/)
 - The marketing and CRM connectors (M5): `hubspot.rs`, `salesforce.rs` (bounded SOQL), `google_analytics.rs` (CTR anomaly detection) and `cms_social.rs` (local preview) in the same directory, with the shared JSON client `JsonApi` in `support.rs`; the packages: [`ah-lib/extensions/hubspot-crm/`](../ah-lib/extensions/hubspot-crm/), [`salesforce-crm/`](../ah-lib/extensions/salesforce-crm/), [`google-analytics-search-console/`](../ah-lib/extensions/google-analytics-search-console/), [`cms-social-publisher/`](../ah-lib/extensions/cms-social-publisher/)
-- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the one-way mirror), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/). Not built: the write-gated mode, the executor credentials and the write functions of § Legal and knowledge connector handlers, "Write tools" (M6, agent-proposed, pending), which go in the same modules and manifests
+- The legal and knowledge connectors (M6): `google_workspace.rs` (Docs as Markdown), `notion.rs` (the Markdown mirror, and since M6 S1 the two write functions), `docusign_pandadoc.rs` and `contract_clauses.rs` (the clause diff), with the Markdown rendering in `markdown.rs`; the packages: [`ah-lib/extensions/google-workspace-docs/`](../ah-lib/extensions/google-workspace-docs/), [`notion-knowledge/`](../ah-lib/extensions/notion-knowledge/), [`docusign-pandadoc-legal/`](../ah-lib/extensions/docusign-pandadoc-legal/), and the preset [`legal-suite/`](../ah-lib/extensions/legal-suite/). Built for Notion (M6 S1): its write-gated mode, `notion-write-token` and the write functions `update_page_properties` and `create_database_row` of § Legal and knowledge connector handlers, "Write tools" (agent-proposed, pending). Not built: those of the Google Workspace and PandaDoc/DocuSign tools, which go in the same modules and manifests
 - The finance and marketing presets and their practices (decision K): [`ah-lib/extensions/finance-suite/`](../ah-lib/extensions/finance-suite/), [`marketing-suite/`](../ah-lib/extensions/marketing-suite/), [`accounting-operations/`](../ah-lib/extensions/accounting-operations/) and [`marketing-operations/`](../ah-lib/extensions/marketing-operations/); each practice's skill is a copy of its `ah-lib/skills/` file with the links re-rooted
 - The Department Connector catalog (M6): [`crates/ah-rest-server/src/handlers/connector_catalog.rs`](../crates/ah-rest-server/src/handlers/connector_catalog.rs) (served by `list_extensions` in `workspace_templates.rs`), its wire types in [`crates/ah-rest-api-contract/src/connector_catalog.rs`](../crates/ah-rest-api-contract/src/connector_catalog.rs); the WebUI tab in [`webui/app/src/components/marketplace/DepartmentConnectors.tsx`](../webui/app/src/components/marketplace/DepartmentConnectors.tsx) and `ConnectorProposalCard.tsx`, over the view-models `department-connectors-vm.ts` and `connector-proposal-card-vm.ts` in `webui/app/src/viewmodel/`
 - The credential status (M6, decision R): [`crates/ah-rest-server/src/handlers/connector_credentials.rs`](../crates/ah-rest-server/src/handlers/connector_credentials.rs) (the projection of the session and the executor credentials, each with its `role`, in `credential_status`, and the handler), the secret-free vault read and its cache in [`crates/ah-rest-server/src/service_credential_status.rs`](../crates/ah-rest-server/src/service_credential_status.rs), the release rule it shares with the broker binding in [`crates/ah-domain-types/src/egress_host.rs`](../crates/ah-domain-types/src/egress_host.rs) (`credential_release_hosts`); the badges in `connector-credential-health-vm.ts` and the role spend envelope in `connector-proposal-card-vm.ts` (`spendEnvelope`)
@@ -5286,11 +5295,11 @@ and M6, and the department presets; the triggers are later):
 - [`marketing_write_functions.rs`](../crates/ah-mcp-connector/tests/marketing_write_functions.rs): each write function sends exactly the approved request and returns its idempotency key, refusals send nothing, and the bounded Salesforce reads run in process
 - [`marketing_gateway_policy.rs`](../crates/ah-mcp-connector/tests/marketing_gateway_policy.rs): the production gateway proxy with the packaged `cms-social-publisher` policy in front of the binary passes an X read, refuses a deletion and an unclassified staging draft, and holds a publication and a WordPress.com scheduled-queue read (operator option 2; this clause pending) as `publication.approve` proposals on a real server, with nothing sent to WordPress.com
 - [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `marketing_connector_tests`: the four packages validate, the analytics connector is read-only at the floor, write tools route to `publication.approve`, staging drafts are in no tier, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each, and a launch path that cannot broker refuses each credentialed write-gated one (decision C; M7d brokers the local and REST launches); `test_marketing_operations_practice_wraps_the_skill` and `test_with_marketing_suite_expands_to_the_practice_and_its_connectors`: the same for `Marketing-Operations.md` and `--with marketing-suite` (three connectors and the practice)
-- [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools are listed in no mode and never run; a missing credential sends nothing
+- [`legal_connectors.rs`](../crates/ah-mcp-connector/tests/legal_connectors.rs): each legal and knowledge connector, through the built binary and an intercepting proxy replaying hand-authored fixtures, lists exactly its manifest's tiers in each mode; Google Docs come back as Markdown with suggestions and comment threads, Notion pages as a Markdown mirror, PandaDoc documents as contract records; the clause diff and DocuSign send nothing; the decision-O tools not yet built are listed in no mode and never run; a missing credential sends nothing
 - [`legal_docusign_in_process.rs`](../crates/ah-mcp-connector/tests/legal_docusign_in_process.rs): the DocuSign listing sends exactly the documented request and pages by position, refusals send nothing, and a handler given a DocuSign client lists and runs no write tool
 - [`legal_gateway_policy.rs`](../crates/ah-mcp-connector/tests/legal_gateway_policy.rs): the production gateway proxy with the packaged `docusign-pandadoc-legal` policy in front of the binary passes a read, refuses a deletion, and refuses an unclassified draft and send with no proposal held on a real server
-- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, all three connectors are read-only with a fixed mode and no catch-all, the decision-O tools are unclassified, egress hosts are the fixed hosts, shield patterns resolve, `--with` expands each and the preset, and decision C lets each launch
-- ☐ Planned with the legal write tools (M6, agent-proposed, pending; the names are M6's Verification entries): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
+- [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) `legal_connector_tests`: the three packages and `legal-suite` validate, no connector forbids the catch-all, the two without a write tier are read-only with a fixed mode and decision C lets each launch, the decision-O tools not yet built are unclassified, egress hosts are the fixed hosts, shield patterns resolve, and `--with` expands each and the preset
+- ✓ for Notion (M6 S1), ☐ for the Google Workspace and PandaDoc/DocuSign tools, which extend the same tests (M6, agent-proposed, pending; the names are M6's Verification entries): `legal_connector_tiers_capabilities_and_modes` in [`builtin.rs`](../crates/ah-extensions/src/builtin.rs) (each manifest's rules, capabilities, `escalate`, `artifact_dir`s, `idempotent` flags, `access_mode` option, executor credentials and scopes, `gdocs.suggestions.create` still unclassified, and decision C refusing each connector and `legal-suite` only where nothing brokers); `legal_write_functions.rs` in `crates/ah-mcp-connector/tests/` (through the binary and the intercepting proxy, each write function sends exactly the specified request, a malformed argument and a folder mismatch send no write, and only an approved execution runs one); `legal_docusign_in_process.rs` (the DocuSign write functions' requests, and the production build sending nothing); `connector_builtin_approved_call.rs` (an approved legal write runs once with its executor credential and no session credential); and `legal_gateway_policy.rs` (the packaged policies hold each of the seven writes under its capability, and still refuse `gdocs.suggestions.create` as unclassified)
 - [`connector_catalog.rs`](../crates/ah-rest-server/tests/connector_catalog.rs): over a real server and the real `ah-rest-client`, the connector catalog lists every built-in connector with its manifest's policy, access mode and declared session and executor credentials (each with the `ah credentials add` command the `ah workspace init --with` hint prints; QuickBooks with only its executor sign-in), the preset catalog lists `legal-suite` with its members, the template listing keeps its shape, and an unserved category is `400`
 - [`connector_credentials.rs`](../crates/ah-rest-server/tests/connector_credentials.rs) `test_credential_status_reports_sealed_credentials_without_any_secret`: over a real server and a real vault holding an OAuth bundle and a static key sealed with known secrets, the credential status reports each declared credential as sealed or missing, the OAuth expiry and refresh-token presence, and the hosts both the sealed list and the manifest name, and no sealed secret, token or client secret appears in any response body; `test_credential_status_refusals_and_a_locked_vault`: a vault the daemon cannot unlock leaves every credential unknown, an unknown Extension is `404`, a malformed name `400`, and a server with no device vault `404`; `test_credential_status_reports_executor_credentials_with_their_role` (the operator's ruling of 2026-11-23 on M4's QuickBooks credential-card question): read through `ah-rest-client`, `stripe-finance` with its session key sealed and its write key not sealed lists `stripe-restricted-key` (`session`, `sealed`) and then `stripe-write-key` (`executor`, `missing`), which makes the card _Needs Setup_, and `quickbooks-accounting` lists only `qbo-write-oauth` (`executor`, `missing`), not an empty list; `test_credential_status_reports_a_sealed_executor_credential`: `stripe-write-key` sealed under `stripe` as `ah credentials add` seals it is `sealed`, `executor`, with the hosts the approved-call executor's broker releases it to, and its secret appears in no body; `test_credential_status_locked_vault_leaves_both_roles_unknown`: a vault the daemon cannot unlock leaves the session and the executor credentials `unknown`, each with its role. The contract test `credential_status_wire_shape_round_trips` pins `role` on the wire and reads an entry without it as `session`
 - [`marketplace-connectors.test.tsx`](<../webui/app/src/routes/(app)/__tests__/marketplace-connectors.test.tsx>): the Marketplace route's Department Connectors tab groups the catalog by department with each card's mode, hosts, tiers and vault credential health badge (`Connected`, `Token Expired`, `Needs Setup`, or none with the reason), and renders held proposals read-only (parameters, authority, role spend envelope, route, decision, receipt) with no decision control; each card's Configure Credentials wizard lists the session and the executor-only credentials with their commands and their reported states, copies a command, and re-checks the status, refreshing the badge; a missing executor credential makes the card _Needs Setup_, QuickBooks included, whose only credential is the executor's; with [`connector-credential-health-vm.test.ts`](../webui/app/src/viewmodel/__tests__/connector-credential-health-vm.test.ts) and [`configure-credentials-vm.test.ts`](../webui/app/src/viewmodel/__tests__/configure-credentials-vm.test.ts), which also read an entry without `role` (an older server) as a session credential

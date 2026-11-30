@@ -6,6 +6,8 @@
 // Each test binary compiles this module and uses a subset of it.
 #![allow(dead_code)]
 
+pub mod stub_embeddings;
+
 use std::path::{Path, PathBuf};
 
 /// The repository this crate is in.

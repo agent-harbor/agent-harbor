@@ -2655,7 +2655,10 @@ impl ExtraManifest {
     ///   least one `depends_on` Extension and is exclusive with
     ///   `saas-connector`;
     /// - trigger adapter ids are unique, and each adapter and the policy
-    ///   itself validate ([`ConnectorPolicy`], [`TriggerAdapterSpec`]).
+    ///   itself validate ([`ConnectorPolicy`], [`TriggerAdapterSpec`]);
+    /// - the connector's name and the connector and tool capabilities it
+    ///   derives obey the "derived names" rule
+    ///   ([`crate::capability_set::validate_derived_names`]).
     fn validate_saas_connector(&self) -> Result<(), ExtraError> {
         let connector = self.has_category(SAAS_CONNECTOR_CATEGORY);
         let preset = self.has_category(DEPARTMENT_PRESET_CATEGORY);
@@ -2712,6 +2715,17 @@ impl ExtraManifest {
                     self.name, adapter.id
                 )));
             }
+        }
+        // The names its connector and tool capabilities derive, checked last
+        // because the derivation reads the tools, rules and adapters the
+        // checks above have accepted.
+        if self.connector_policy.is_some() {
+            crate::capability_set::validate_derived_names(self).map_err(|message| {
+                ExtraError::Validation(format!(
+                    "extra '{}': connector_policy: {message}",
+                    self.name
+                ))
+            })?;
         }
         Ok(())
     }
@@ -4469,6 +4483,98 @@ write_gated_tools = [
     fn docs_with(from: &str, to: &str) -> String {
         assert!(DOCS.contains(from), "fixture lost {from:?}");
         DOCS.replacen(from, to, 1)
+    }
+
+    /// The "derived names" rule: a connector's name is lowercase ASCII
+    /// letters, digits and `-`, since its connector segment replaces each `-`
+    /// by `_` and a `_` of its own could make two connectors' segments equal.
+    #[test]
+    fn a_connector_whose_name_is_not_lowercase_letters_digits_and_dashes_is_refused() {
+        for bad in ["docs_escalation", "Docs-escalation"] {
+            let error = rejection(&docs_with(
+                "name = \"docs-escalation\"",
+                &format!("name = \"{bad}\""),
+            ));
+            assert!(
+                error.contains(&format!("extra '{bad}'"))
+                    && error.contains(&format!("connector name '{bad}'"))
+                    && error.contains("lowercase ASCII letters, digits and '-'"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Two tools of one connector, read or write, never share a tool
+    /// segment, so they never share a tool capability.
+    #[test]
+    fn a_connector_two_of_whose_tools_share_a_tool_segment_is_refused() {
+        // Two reads.
+        let error = rejection(&docs_with(
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n",
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n  \
+             { tool = \"gdocs_documents.markdown\", capability = \"docs.read\" },\n",
+        ));
+        assert!(
+            error.contains("extra 'docs-escalation'")
+                && error.contains("'gdocs.documents.markdown'")
+                && error.contains("'gdocs_documents.markdown'")
+                && error.contains("tool segment 'gdocs_documents_markdown'"),
+            "{error}"
+        );
+        // A read and a write, under different capabilities.
+        let error = rejection(&docs_with(
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n",
+            "  { tool = \"gdocs.documents.markdown\", capability = \"docs.read\" },\n  \
+             { tool = \"gdocs.suggestions_create\", capability = \"docs.read\" },\n",
+        ));
+        assert!(
+            error.contains("'gdocs.suggestions_create'")
+                && error.contains("'gdocs.suggestions.create'")
+                && error.contains("tool segment 'gdocs_suggestions_create'"),
+            "{error}"
+        );
+    }
+
+    /// A derived connector or tool capability keeps every part of the
+    /// registry's naming rule but the length: lowercase ASCII letters, digits
+    /// and `_` per segment, and no segment `approve`.
+    #[test]
+    fn a_connector_whose_derived_capability_breaks_the_naming_rule_is_refused() {
+        for (tool, derived) in [
+            (
+                "gdocs.Documents.markdown",
+                "docs.read.docs_escalation.gdocs_Documents_markdown",
+            ),
+            (
+                "gdocs.documents-markdown",
+                "docs.read.docs_escalation.gdocs_documents-markdown",
+            ),
+            ("approve", "docs.read.docs_escalation.approve"),
+        ] {
+            let error = rejection(&docs_with(
+                "tool = \"gdocs.documents.markdown\"",
+                &format!("tool = \"{tool}\""),
+            ));
+            assert!(
+                error.contains("extra 'docs-escalation'")
+                    && error.contains(&format!("derived capability '{derived}'"))
+                    && error.contains("naming rule"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A derived name never equals a registered one: a connector named
+    /// `legal` with a `docs.suggest` rule would derive `docs.suggest.legal`.
+    #[test]
+    fn a_connector_whose_derived_capability_equals_a_registered_name_is_refused() {
+        let error = rejection(&docs_with("name = \"docs-escalation\"", "name = \"legal\""));
+        assert!(
+            error.contains("extra 'legal'")
+                && error.contains("derived capability 'docs.suggest.legal'")
+                && error.contains("equals the registered capability 'docs.suggest.legal'"),
+            "{error}"
+        );
     }
 
     /// `escalate`: a restricted field path, a declared json option whose

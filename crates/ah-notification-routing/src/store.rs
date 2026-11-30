@@ -2208,6 +2208,7 @@ pub(crate) fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::ScheduledTaskFailed => "ScheduledTaskFailed",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
         NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
+        NotificationKind::UrgentCall => "UrgentCall",
     }
 }
 
@@ -2241,6 +2242,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "ScheduledTaskFailed" => NotificationKind::ScheduledTaskFailed,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
         "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
+        "UrgentCall" => NotificationKind::UrgentCall,
         _ => return None,
     })
 }
