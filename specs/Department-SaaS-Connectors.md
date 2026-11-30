@@ -4844,7 +4844,7 @@ operator approved the section once these were folded in:
 > Vendor and tool names in this section (Stripe, `gh`, `curl`, AWS) are
 > examples of the kinds of service and client it covers, not a list of
 > supported products.
-> The plan is milestones M9 to M14 in the
+> The plan is milestones M9 to M15 in the
 > [plan file](../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org).
 
 ### Why: the agent already knows the vendor's surface
@@ -4871,6 +4871,17 @@ desirable when its cost is not too high):
 One Extension may ship several surfaces for the same service. They share the
 operation names and the tiers of its `[connector_policy]`, so a refund is
 held the same way whether the agent used the SDK, the CLI or an MCP tool.
+
+**The centre is dynamic gating.** Every surface exists to do one thing that
+credentials cannot: let a person approve **an individual request on demand**,
+while the agent waits, and then let that exact request through once. To an
+agent it is a refused request that says it is waiting for a person and is
+answered when it is sent again; to the approver it is the one action, with its
+arguments, that they are asked about. Vendors' credentials narrow what an agent
+may touch, and [Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating)
+shows how little of the writes and money movements they can settle in advance;
+dynamic gating is how the rest is decided, and it is the part of this design
+that is new, not a fallback for coarse credentials.
 
 ### What is reused, and what is new
 
@@ -5593,6 +5604,137 @@ signed, versioned and content-addressed, with these additions:
 | The shim made to read a file the agent cannot                | the shim reads it in the agent's own view; the gate service opens no agent-named path          |
 | A gate used from a third-party session                       | no gate listener, no placeholder and no proxy there                                            |
 
+### Credential strategy and dynamic gating
+
+The operator's question (2026-12-01) was what the real problem is: agents need
+credentials with very detailed scopes, and if our software can mint them and place
+them in the workspace, a gate may not be needed. The vendor research
+([Connector Credential Matrix](Connector-Credential-Matrix.md)) answers it, and
+the answer puts **dynamic, on-demand approval of individual requests** at the
+centre of this design, not at its edge.
+
+**What a credential can and cannot say.** A vendor credential limits **what
+kind of thing** an agent may touch: read-only, one repository, one property, one
+site, one file. Almost no vendor lets a credential say **whether this
+particular action may happen now** (this refund, this merge, this envelope sent
+to this recipient), or caps an amount on it. A write scope covers every
+amount. That question belongs to a person deciding while the agent waits, and the
+[hold, approve and resume exchange](#surface-1-the-http-gate) (`428`, the proposal
+id, the identical re-send collecting the result, exactly once) is how it is asked
+of every surface: the HTTP gate, the shims, the wrapped MCP servers, and
+tools that speak the [Gated Actions Protocol](Gated-Actions-Protocol.md). Dynamic
+gating is not a fallback for services whose credentials are too coarse; it is the
+only mechanism that decides single actions, and the credential tiers only
+decide how much of the rest can be settled **statically**, before any request.
+
+**The strategy follows the capability model.** The effect of a capability
+(`unattended`, `approval`, `denied`; [What each effect does](#what-each-effect-does-to-a-connector-call))
+is the administrator's decision, and the vendor's ability to mint a narrow
+credential decides which mechanism carries it:
+
+| Effect of the capability | The vendor can mint a credential limited to the capability's resource and permission | Tier                                                                                                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `unattended`             | yes                                                                                  | **A**: a native, short-lived (A1) or standing (A2) narrow credential is placed in the workspace; the real tool works with no gate.                                  |
+| `approval`               | yes                                                                                  | **B**: an approval mints a narrow credential for exactly the approved action and delivers it to the waiting retry; nothing is in the workspace before the decision. |
+| any                      | no                                                                                   | **C**: the broker holds the credential, and the HTTP gate or the wrapped MCP server forwards a read, holds a write and refuses the forbidden.                       |
+| `denied`                 | any                                                                                  | none: no credential, no route, no tool.                                                                                                                             |
+
+Tier C is what the rest of this section specifies, and it works with every
+vendor. Tiers A and B are optimizations that apply where the vendor can mint, and
+a tier is chosen **per service and per capability**, never per Extension: one
+connector can carry tier A for its reads, tier B for one write and tier C for the
+rest.
+
+**Tier A, the credential in the workspace.** The launch (or the broker, for a
+refresh) mints a credential limited to the capability's permission and resource,
+with the shortest lifetime the vendor allows (at most one hour), and places it in
+the variable the vendor's own tool reads. No placeholder, no gate and no proxy are
+involved, so a real CLI or SDK that cannot be proxied (a request-signing scheme
+such as AWS Signature Version 4, a gRPC client, a certificate-pinning client)
+works. Its price is **exfiltration**: the credential is real, and an agent that is
+prompt-injected can send it anywhere it can reach. The mitigations, all required
+where they exist:
+
+1. **Narrowest scope and resource** the vendor can express, read-only unless the
+   capability's effect is `unattended` for a write (a pre-shared file, a feature
+   branch under a ruleset), never a refresh token.
+2. **Shortest TTL**: the workspace holds only an access credential of at most one
+   hour; the broker holds any refresh credential and re-mints. A standing
+   credential (tier A2: no TTL available) is allowed only for read capabilities and
+   only with the vendor's IP restriction where one exists.
+3. **Egress limits**: in a session whose sandbox restricts the network, the
+   allowlist reaches the vendor's hosts and the LLM endpoint only, so the credential
+   can leave only to the vendor it is valid for. In a trusted-local session with an
+   open network this mitigation is absent, and tier A there is the accepted risk of
+   a local developer, stated to the owner at launch.
+4. **Where the tool can be proxied, tier C is the safer choice for an
+   `unattended` read** (the secret never enters the workspace), so tier A is used
+   where the gate cannot serve, not where it merely could.
+5. **Revocation at session end**: the launch revokes (or lets lapse) what it minted
+   and records it.
+
+**Tier B, approval mints.** On approval the executor mints a credential that can do
+the approved action and little else (AWS: a session policy naming the action and
+the resource; GitHub: an installation token with only the permission and the
+repository; Google: `generateAccessToken` with the file's scope and a lifetime of
+minutes) and gives it to the waiting call: the identical re-send of an HTTP request
+carries it; a tool using the [Gated Actions Protocol](Gated-Actions-Protocol.md#credential-requests-optional)
+receives it from its credential request. Where the vendor offers no single-use
+credential, the credential is **time-bounded**, not single-use, and the spec says so
+to the approver: approving a tier-B call approves what the narrowed credential can do
+within its lifetime, so the minted permission must be exactly the action's. A vendor
+that cannot narrow to the action stays in tier C for that capability.
+
+**Per-service choice.** The matrix gives, for each service and capability class, the
+tiers its credentials support. Counting the capability classes of read, write and
+money-publish-send (a class a service does not have is not counted):
+
+| Population                         | Cells | A1 (short-lived minted) | A2 (standing narrow) | B (approval mints) | C (broker plus gate) |
+| ---------------------------------- | ----- | ----------------------- | -------------------- | ------------------ | -------------------- |
+| The 14 built-in connector services | 40    | 7 (17.5%)               | 4 (10%)              | 0                  | 29 (72.5%)           |
+| Those and GitHub, AWS and GCP      | 49    | 10 (20%)                | 4 (8%)               | 4 (8%)             | 31 (63%)             |
+
+By class, for the 17 services: **reads** are in tier A for 13 of 17 (76%); **writes**
+for 1 of 17 in tier A and 3 of 17 in tier B (24% outside C); **money, publish and
+send** for 1 of 15 outside C. The built-in connector services alone are 10 of 14
+reads in tier A, 1 of 14 writes, and 0 of 12 money, publish and send. Static
+credentials therefore settle roughly the reads and a few writes; **well over half
+of the catalog's capability cells, and almost every write that moves money or
+publishes, are decided only by a person approving the request while it waits.**
+The counts rest on the matrix's verdicts and its "not verified" cells; they move
+as cells are verified, and the first milestone of this part re-derives them.
+
+**The static and the dynamic parts, by service.** Static means a credential or a
+standing policy settles the action before any request; dynamic means the request is
+held until a person approves it. For each service the matrix's last table lists what
+stays dynamic with the best credential the vendor offers: for the finance and bank
+services, every write and every money movement; for the CRM, CMS and signature
+services, every write, every publish and every send; for the developer platforms,
+the merge, the release, the billable resource and the deletion. A service whose
+vendor has its own approval step for an agent's key (a payments vendor's approval
+rules for agent-tagged keys, a bank's approval for a send-money request) can use it
+as a second gate, never instead of ours.
+
+**Declaring it.** A connector or Extension declares its tiers per capability, and the
+administrator's effect picks the tier among those the manifest supports:
+
+```toml
+[[credential_tiers]]
+capability = "repo.read"
+tiers = ["A1", "C"]               # strongest-first; the effect and the minter choose
+minter = "github-app"             # a named minter (built in, or an Extension's, by digest)
+mint = { permissions = { contents = "read" }, resource = "repository", ttl_seconds = 3600 }
+env = { GH_TOKEN = "{credential}" }
+```
+
+A `minter` is a program with a fixed interface (it receives the requested
+permission, resource and lifetime, and returns a credential and its expiry); it is
+code, so a third party's minter is a `process.execute` capability by digest like a
+shim. A manifest that lists tier A or B for a capability whose class is not `read`
+needs the administrator's explicit `standing-write` setting before tier A is used;
+tier B needs none, because a person approves. A `denied` capability is never given a
+credential, whatever the tiers.
+
 ### Decisions (drop-in)
 
 The operator ruled on DI1 to DI5 on 2026-12-01; the section as a whole, and
@@ -5639,8 +5781,9 @@ executor code, and exclude review and landing. They are estimates, not commitmen
 | CLI mode S: shim, gate service, command map, file copies, runners, installation                                                | 4 to 5       | the M7e sandbox and call broker                                      |
 | Remote `http` and `sse` upstream MCP bridge and replay dispatch                                                                | 2 to 3       | the registered-integration-action path                               |
 | Marketplace audit view, update authorization, namespace rule                                                                   | 2 to 3       | the Extensions Marketplace and per-plugin update authorization       |
+| Credential tiers A and B: `[[credential_tiers]]`, the minter interface, minters for GitHub, AWS and Google, session revocation | 4 to 6       | the vendors' own minting APIs and the proposal store                 |
 
-The sum is 21 to 29 engineer-weeks if all of it is built; the first two rows and
+The sum is 25 to 35 engineer-weeks if all of it is built; the first two rows and
 the HTTP gate give the largest part of the benefit for about 8 to 10 (10 to 14
 with steering).
 
@@ -5658,6 +5801,10 @@ file; decision DI3):
 5. **M13: remote upstream MCP.**
 6. **M14: distribution.** The Marketplace audit view, update authorization,
    namespace rule and a third-party route-only Extension installed end to end.
+7. **M15: credential tiers.** `[[credential_tiers]]`, the minter interface and
+   minters for the vendors that can mint (GitHub, AWS and Google first), the
+   per-session mint and revoke, and the re-verification of the matrix's cells
+   that a tier depends on.
 
 ### What this section changes in the rest of this specification
 
@@ -5686,6 +5833,11 @@ agent-proposed, approval pending)_ and takes effect only when this section is ap
   [Network egress](Extensions.md#network-egress-for-third-party-extensions): a
   gated host's name resolves to the netns loopback and the in-netns relay carries
   the connection to the broker (the tier-3 hop of that section, for gated hosts).
+
+- [What each effect does to a connector call](#what-each-effect-does-to-a-connector-call):
+  the effect also selects the credential tier of
+  [Credential strategy and dynamic gating](#credential-strategy-and-dynamic-gating);
+  no effect or limit changes.
 
 It does not change [Capabilities and Grant Bundles](#capabilities-and-grant-bundles-for-connector-tool-calls)
 (operations of a map are registry entries by the existing rules), the proposal
