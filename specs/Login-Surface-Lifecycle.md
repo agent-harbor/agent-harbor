@@ -74,9 +74,18 @@ and the resume-on-refresh gap without tearing the surface down.
     group (`setsid`), so the recorded PID is also its PGID. Reaping sends SIGINT
     to it (triggering its existing Ctrl-C teardown, which removes the registry
     entry and kills its host group), then after a short grace SIGKILLs the group
-    as a backstop; registered host PIDs from the entry are killed too. Liveness
-    is a `kill(pid, 0)` probe of the recorded PID, so a reap works from the
-    sidecar alone, even after a daemon restart.
+    as a backstop; registered host PIDs from the entry are killed too. A
+    recorded PID is not by itself the process: every recorded PID
+    (the login-session's and each registered host PID) is stored with that
+    process's start time and the host's boot id. A PID counts as the
+    surface's, for the liveness probe and for every signal to it or to its
+    group, only while the process running under it has the recorded start
+    time on the same boot. So a reap works from the sidecar alone, even after
+    a daemon restart, and a PID the system has given to another process is
+    treated as a dead surface: its sidecars are removed and nothing is
+    signalled. While the daemon that spawned the login-session runs, it holds
+    a handle that cannot be recycled (a pidfd on Linux) and signals through
+    it.
   - **Windows — Job Object.** The login-session is started suspended inside a
     private, anonymous, kill-on-close Job Object
     (`ah_proc_contain::windows::WindowsCommandJob`) and resumed only once
@@ -93,8 +102,9 @@ and the resume-on-refresh gap without tearing the surface down.
     `issues/2026-10-07-windows-login-surface-reap-has-no-graceful-stop-phase.md`).
 - **Sidecars** (daemon-owned, alongside the surface registry):
   - `login-heartbeat-{id}` — `last_seen` epoch-ms (viewer liveness).
-  - `login-pid-{id}` — the login-session PID (on Unix also its PGID, the reap
-    handle; on Windows diagnostic only — the reap handle is the in-memory Job).
+  - `login-pid-{id}` — the login-session PID with its start time and the boot
+    id (on Unix also its PGID, the reap handle; on Windows diagnostic only — the
+    reap handle is the in-memory Job).
 - **Reaper** mirrors the existing sweeper pattern
   (`spawn_auto_approval_reaper`): a `tokio::interval` task spawned at daemon
   start, with a single-tick `run_login_surface_reap_sweep` seam for tests.
