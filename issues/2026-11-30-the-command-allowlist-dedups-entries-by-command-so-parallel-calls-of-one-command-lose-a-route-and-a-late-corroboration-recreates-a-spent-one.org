@@ -48,8 +48,11 @@
 * Evidence
 
   Demonstrated by a test, =crates/ah-cmdtrace-allowlist/tests/allowlist_entries_are_keyed_by_tool_use_id.rs=,
-  on branch =provisional/allowlist-entries-are-keyed-by-tool-use-id=,
-  commit =90acc3ee24= (one commit on =origin/agents= =0ea27574f3=). It was
+  kept as a patch under * Confirmation (it applies to =origin/agents=
+  =0ea27574f3=). It was written as one commit on a branch
+  =provisional/allowlist-entries-are-keyed-by-tool-use-id=, which was not
+  pushed: an unregistered push of a =.rs= file runs the whole-workspace
+  clippy gate, a heavy build this host's shared build lock was held for. It was
   built with =rustc= 1.95.0 from the Nix store and the gcc 15.2.0 wrapper
   as linker, outside the repository's dev shell (the crate has no
   dependencies; =cargo= was not on the host's =PATH=), on x86_64 Linux,
@@ -97,9 +100,73 @@
   Confirmed by the failing test under * Evidence; the fix makes it pass.
   The fix keys =insert= on =tool_use_id= (making it required, per the
   amended entry model), remembers consumed ids until their entry expires,
-  replaces the two tests that pin the signature key, and brings the
-  branch's commit onto =agents= with the fix; rerun it with
+  replaces the two tests that pin the signature key, and adds this test
+  as =crates/ah-cmdtrace-allowlist/tests/allowlist_entries_are_keyed_by_tool_use_id.rs=
+  with the fix; rerun it with
   =cargo test -p ah-cmdtrace-allowlist= in the dev shell. Not covered: the
   shim's RPC path and the proxy/ACP writers, which call this crate; an
   end-to-end cell with two parallel identical tool calls on an SSH-remote
   session would cover them.
+
+  The test:
+
+  #+begin_src rust
+  // Copyright 2026 Schelling Point Labs Inc
+  // SPDX-License-Identifier: AGPL-3.0-only
+
+  //! An allowlist entry is identified by the tool action it authorizes, not by
+  //! its command signature (specs/Proxy-Driven-Command-Routing.md, "Entry model"
+  //! and "Management"; corner case "Parallel / multiple tool_uses in one
+  //! response").
+  //!
+  //! Two parallel tool calls of the same command are two entries, each consumed
+  //! by one exec; a corroborating insert of a consumed action is refused, so it
+  //! cannot recreate the authorization for an unrelated identical exec.
+  //!
+  //! This test fails on the current crate, whose `insert` dedups by command.
+
+  use ah_cmdtrace_allowlist::{Allowlist, AllowlistEntry};
+
+  fn entry(command: &str, tool_use_id: &str) -> AllowlistEntry {
+      let mut entry = AllowlistEntry::new(command);
+      entry.tool_use_id = Some(tool_use_id.to_string());
+      entry
+  }
+
+  #[test]
+  fn two_parallel_calls_of_one_command_route_two_execs() {
+      let mut list = Allowlist::new();
+      assert!(list.insert(entry("git status", "toolu_a")));
+      assert!(
+          list.insert(entry("git status", "toolu_b")),
+          "a second tool action with the same command must be its own entry"
+      );
+      assert!(list.take_match("git status"), "first exec routes");
+      assert!(list.take_match("git status"), "second exec routes too");
+      assert!(!list.take_match("git status"), "a third exec has no entry");
+  }
+
+  #[test]
+  fn a_late_corroboration_of_a_consumed_action_is_refused() {
+      let mut list = Allowlist::new();
+      assert!(list.insert(entry("rm -rf build", "toolu_a")));
+      assert!(list.take_match("rm -rf build"));
+      assert!(
+          !list.insert(entry("rm -rf build", "toolu_a")),
+          "a corroborating insert of a consumed action must not recreate it"
+      );
+      assert!(
+          !list.take_match("rm -rf build"),
+          "an unrelated identical exec must not find an authorization"
+      );
+  }
+
+  /// Control: a corroborating insert of a pending action adds no second entry.
+  #[test]
+  fn a_corroboration_of_a_pending_action_adds_no_entry() {
+      let mut list = Allowlist::new();
+      assert!(list.insert(entry("npm test", "toolu_a")));
+      assert!(!list.insert(entry("npm test", "toolu_a")));
+      assert_eq!(list.len(), 1);
+  }
+  #+end_src
