@@ -455,8 +455,10 @@ region=cn`, an optional field of the onboarding descriptor). A China key
    than those two is refused before any request.
 3. `provider_env_keys` (`crates/ah-agents/src/opencode.rs`) exports
    `MINIMAX_API_KEY` for all four ids.
-4. `opencode_policy_model_for_provider` pins `minimax/MiniMax-M3`, which all
-   four providers offer.
+4. `opencode_policy_model_for_provider` pins the `minimax` family's default
+   model under the account's own member, `<member>/MiniMax-M3` (a China plan
+   key launches `minimax-cn-coding-plan/MiniMax-M3`), which all four
+   providers offer.
 
 ## Agent Harbor Output Options Mapping
 
