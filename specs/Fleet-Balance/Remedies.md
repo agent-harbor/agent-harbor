@@ -149,7 +149,7 @@ seem to be the limiting factor and the operator is already putting in a lot
 of hours, etc, we can say something reassuring that the fleet is already
 operating near what's practically possible".
 
-A pool is **near the practical limit** when, over the operator's activity
+The fleet is **near the practical limit** when, over the operator's activity
 span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
 7 days by default), all four hold (the fourth _amended 2026-11-25_,
 [FBAL-AREQ16](Fleet-Balance.md#fbal-areq16-throughput-grows-until-the-operator-binds-and-the-reasonable-remedies-are-exhausted)):
@@ -167,11 +167,13 @@ span ([Fleet-Summary.md → The dialog](Fleet-Summary.md#the-dialog), the last
    that is about 37 present hours a week).
 4. **The reasonable remedies are exhausted** (the operator: "we've
    exhausted the resounable remedies to improve things further"):
-   - no remedy of another kind applies to the pool: no `inference.*`,
+   - no remedy of another kind applies to any pool: no `inference.*`,
      `compute.*` or `backlog.*` remedy (but `backlog.unblock`) and no
      `operator.away_work` is open, where a remedy kept from the offers only
      by the workspace's cap ([§ Ranking principles](#ranking-principles))
-     does not count; and
+     does not count. A remediable deficit in one pool (macOS work with no
+     macOS executor) keeps the fleet at `remedies-left` however the operator
+     binds `any` (☐ Proposed 2026-11-30); and
    - no steering-reduction remedy is unaddressed: no `operator.*` remedy
      (but `away_work`) is `proposed`, `offered` or snoozed by a dismissal.
      One that ended `done`, `verified`, `unverified` or under a standing
