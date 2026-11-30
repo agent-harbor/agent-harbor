@@ -159,37 +159,12 @@ pub struct ObservedEvent {
     pub matched_expected_index: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
-pub enum ObservedEventKind {
-    /// Tool execution observed
-    ToolExecution {
-        tool_name: String,
-        args: serde_json::Value,
-        result: ToolResult,
-        /// Duration of execution
-        duration_ms: u64,
-    },
-    /// File modification observed
-    FileModification {
-        path: PathBuf,
-        lines_added: u32,
-        lines_removed: u32,
-        /// Hash of file content after modification
-        content_hash: u64,
-    },
-    /// Terminal command execution
-    TerminalCommand {
-        command: String,
-        exit_code: Option<i32>,
-        stdout_size: u64,
-        stderr_size: u64,
-    },
-    /// Agent message chunk
-    AgentMessage {
-        content: String,
-        is_thinking: bool,
-    },
-}
+/// What was observed. The variants are those of `ObservedEventKind` in
+/// `crates/ah-core/src/observed_events.rs`: tool executions (with their
+/// results), file modifications, terminal commands, agent messages (with
+/// `is_thinking`), user messages, the native session's own metadata,
+/// sub-agent starts and ends, and LLM requests.
+pub enum ObservedEventKind { /* see observed_events.rs */ }
 ```
 
 ### SnapshotEventAssociation
@@ -463,145 +438,26 @@ pub struct SessionFileContent {
 
 ### Claude Code Session Writer
 
-```rust
-impl AgentSessionWriter for ClaudeCodeSessionWriter {
-    fn agent_type(&self) -> AgentType {
-        AgentType::ClaudeCode
-    }
-
-    fn generate_session_file(
-        &self,
-        timeline: &ObservedEventTimeline,
-        up_to_event_index: usize,
-        session_metadata: &SessionMetadata,
-    ) -> Result<SessionFileContent> {
-        let mut lines = Vec::new();
-        let mut parent_uuid: Option<String> = None;
-
-        for (idx, event) in timeline.events.iter().take(up_to_event_index + 1).enumerate() {
-            match &event.kind {
-                ObservedEventKind::AgentMessage { content, is_thinking } => {
-                    let entry = ClaudeSessionEntry {
-                        parent_uuid: parent_uuid.clone(),
-                        is_sidechain: false,
-                        user_type: "external".to_string(),
-                        cwd: session_metadata.cwd.to_string_lossy().to_string(),
-                        session_id: session_metadata.session_id.clone(),
-                        version: session_metadata.agent_version.clone(),
-                        git_branch: session_metadata.git_branch.clone(),
-                        r#type: "assistant".to_string(),
-                        message: ClaudeMessage {
-                            role: "assistant".to_string(),
-                            content: vec![ClaudeContent::Text {
-                                r#type: "text".to_string(),
-                                text: content.clone(),
-                            }],
-                        },
-                        uuid: generate_uuid(),
-                        timestamp: event.started_at.to_rfc3339(),
-                    };
-                    parent_uuid = Some(entry.uuid.clone());
-                    lines.push(serde_json::to_string(&entry)?);
-                }
-                ObservedEventKind::ToolExecution { tool_name, args, result, .. } => {
-                    // Generate tool_use entry
-                    let tool_use_entry = self.create_tool_use_entry(
-                        tool_name, args, &parent_uuid, session_metadata, event
-                    )?;
-                    parent_uuid = Some(tool_use_entry.uuid.clone());
-                    lines.push(serde_json::to_string(&tool_use_entry)?);
-
-                    // Generate tool_result entry
-                    let tool_result_entry = self.create_tool_result_entry(
-                        tool_name, result, &parent_uuid, session_metadata, event
-                    )?;
-                    parent_uuid = Some(tool_result_entry.uuid.clone());
-                    lines.push(serde_json::to_string(&tool_result_entry)?);
-                }
-                // ... other event types
-            }
-        }
-
-        Ok(SessionFileContent {
-            bytes: lines.join("\n").into_bytes(),
-            mime_type: "application/x-jsonlines",
-            checksum: compute_checksum(&lines),
-        })
-    }
-
-    fn storage_pattern(&self, project_path: &Path) -> PathBuf {
-        let encoded_path = project_path
-            .to_string_lossy()
-            .replace('/', "-");
-        PathBuf::from(format!("~/.claude/projects/{}", encoded_path))
-    }
-
-    fn file_extension(&self) -> &'static str {
-        "jsonl"
-    }
-}
-```
+`crates/ah-agents/src/claude_code/session_writer.rs` writes Claude Code's
+JSONL transcript from the timeline: a user entry for each `UserMessage`, a
+thinking block for an `AgentMessage` with `is_thinking`, an assistant text
+entry otherwise, and for each `ToolExecution` a `tool_use` entry followed by
+its `tool_result` entry, chained by `parentUuid`. Every entry carries the
+session id and working directory of the session being written (the fork's,
+[§ Complete Fork Operation](#complete-fork-operation)). The file lives at
+`~/.claude/projects/<encoded working directory>/<session id>.jsonl`.
 
 ### Codex Session Writer
 
-```rust
-impl AgentSessionWriter for CodexSessionWriter {
-    fn agent_type(&self) -> AgentType {
-        AgentType::Codex
-    }
-
-    fn generate_session_file(
-        &self,
-        timeline: &ObservedEventTimeline,
-        up_to_event_index: usize,
-        session_metadata: &SessionMetadata,
-    ) -> Result<SessionFileContent> {
-        let mut lines = Vec::new();
-
-        // Write session_meta as first line
-        let meta = CodexRolloutLine {
-            timestamp: session_metadata.started_at.to_rfc3339(),
-            r#type: "session_meta".to_string(),
-            payload: CodexSessionMeta {
-                meta: CodexMeta {
-                    id: session_metadata.session_id.clone(),
-                    timestamp: session_metadata.started_at.to_rfc3339(),
-                    cwd: session_metadata.cwd.to_string_lossy().to_string(),
-                    originator: "codex-cli".to_string(),
-                    cli_version: session_metadata.agent_version.clone(),
-                    instructions: None,
-                },
-                git: session_metadata.git_info.clone(),
-            },
-        };
-        lines.push(serde_json::to_string(&meta)?);
-
-        // Write events as response items
-        for event in timeline.events.iter().take(up_to_event_index + 1) {
-            let item = self.event_to_rollout_item(event, session_metadata)?;
-            lines.push(serde_json::to_string(&item)?);
-        }
-
-        Ok(SessionFileContent {
-            bytes: lines.join("\n").into_bytes(),
-            mime_type: "application/x-jsonlines",
-            checksum: compute_checksum(&lines),
-        })
-    }
-
-    fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
-        let now = Utc::now();
-        PathBuf::from(format!(
-            "~/.codex/sessions/{}/{:02}/{:02}",
-            now.year(), now.month(), now.day()
-        ))
-    }
-
-    fn file_extension(&self) -> &'static str {
-        "jsonl"
-    }
-}
-```
+A Codex session in its own directory is forked natively
+(`codex exec fork --ephemeral <id>`, or the app-server's `thread/fork`),
+which reproduces its rollout exactly, so an in-place fork reconstructs no
+rollout
+([Persistent-Agents.md § How a fork is made](../Persistent-Agents.md#how-a-fork-is-made);
+`in_place_fork_unsupported_reason` in `crates/ah-core/src/session_forker.rs`).
+A fork from a snapshot writes a rollout
+(`crates/ah-agents/src/codex_session/session_writer.rs`) under a new thread
+id in the branched workspace.
 
 ## Terminal Output Mapping
 
@@ -656,68 +512,27 @@ impl TerminalState {
 
 ### Complete Fork Operation
 
-```rust
-impl SessionForker {
-    /// Fork a session from a specific snapshot
-    pub async fn fork_session(
-        &self,
-        original_session_id: &str,
-        snapshot_id: &SnapshotId,
-        injected_message: &str,
-    ) -> Result<ForkedSession> {
-        // 1. Load original session data
-        let session_data = self.session_store.load(original_session_id)?;
-        let timeline = session_data.observed_timeline;
+The order of preference between a native fork and a reconstruction is
+[Persistent-Agents.md § How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
+A reconstruction (`SessionForker` in `crates/ah-core/src/session_forker.rs`)
+runs in this order:
 
-        // 2. Find the snapshot and its associated event index
-        let snapshot_assoc = session_data.snapshots
-            .iter()
-            .find(|s| &s.snapshot_ref.id == snapshot_id)
-            .ok_or(Error::SnapshotNotFound)?;
-
-        let event_index = snapshot_assoc.observed_event_index;
-
-        // 3. Create a writable workspace from the snapshot
-        let workspace = self.fs_provider.branch_from_snapshot(
-            &snapshot_assoc.snapshot_ref,
-            WorkingCopyMode::CowOverlay,
-        )?;
-
-        // 4. Generate the session file trimmed to the snapshot boundary
-        let writer = self.get_session_writer(session_data.agent_type)?;
-        let mut session_content = writer.generate_session_file(
-            &timeline,
-            event_index,
-            &session_data.metadata,
-        )?;
-
-        // 5. Inject the user's new message
-        writer.inject_message(&mut session_content, injected_message)?;
-
-        // 6. Write the session file to the forked workspace
-        let session_path = self.compute_session_path(&workspace, session_data.agent_type)?;
-        std::fs::write(&session_path, &session_content.bytes)?;
-
-        // 7. Prepare the agent launch configuration
-        let launch_config = AgentLaunchConfig {
-            agent_type: session_data.agent_type,
-            workspace_path: workspace.exec_path.clone(),
-            session_path: Some(session_path),
-            resume_mode: AgentResumeMode::FromSessionFile,
-            // ... other config
-        };
-
-        Ok(ForkedSession {
-            session_id: generate_session_id(),
-            workspace,
-            launch_config,
-            parent_session_id: original_session_id.to_string(),
-            fork_snapshot_id: snapshot_id.clone(),
-            fork_event_index: event_index,
-        })
-    }
-}
-```
+1. Refuse an agent the mechanism does not cover. In place, Codex forks
+   natively, and goose and OpenCode keep every session in one database that
+   the fork would share with the parent.
+2. Validate the fork point against the timeline.
+3. Allocate the fork's identity first: a new session id, and the fork's own
+   working directory (a branch of the snapshot, or the parent's directory
+   for an in-place fork). Everything the writer emits names the fork, never
+   the parent.
+4. Write the native session file up to the fork point with the writer of
+   the agent, and append each injected message as its own user turn. The
+   file is new: its id is fresh, and it is never written over an existing
+   session file, the parent's included. A writer that cannot reproduce from
+   the timeline what the agent needs (its instructions, the message roles,
+   the tool-call ids) refuses the fork rather than writing an
+   approximation.
+5. Return the launch configuration that resumes the agent over that file.
 
 ## Handling Asynchronous Session File Writes
 

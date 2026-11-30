@@ -87,3 +87,25 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's runner, which starts no network namespace.
+
+** AFG-M4: A session writer refuses a fork it cannot reproduce
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Each =AgentSessionWriter= says which parts of its agent's native session the timeline must carry for a resumed fork to see the parent's conversation (instructions, message roles, tool-call ids), and refuses the fork when one is missing ([[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session-Forking-Implementation-Details.md]] § Complete Fork Operation, step 4).
+    - [ ] The Codex writer (=crates/ah-agents/src/codex_session/session_writer.rs=) writes =session_meta.instructions= as =None=; find out whether a resumed Codex reads it, and then either carry the parent's instructions in the timeline or refuse the snapshot fork.
+
+*** Verification
+    - test_name: a_snapshot_fork_resumes_with_the_parents_instructions
+      description: A Codex session started with instructions is forked from a snapshot; the resumed fork's first outbound request carries the same instructions as the parent's last request. Control: an in-place native fork of the same session.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/session_forker.rs - =fork_session_with_messages=, =fork_session_metadata=.
+    - crates/ah-agents/src/codex_session/session_writer.rs - the Codex rollout writer.
+
+*** Outstanding Tasks
+    - [ ] Measure first whether a resumed Codex uses =session_meta.instructions=; the deliverables depend on it.
