@@ -547,8 +547,17 @@
     - [ ] Trace publication to the store FES-M0 chose (RTX D5), before =trace-created= is emitted; the event carries the FES-M6 URL.
     - [ ] A fixture runner extension in the AH test tree: a shell runner over a fixture repository that emits the RTX events, with a fixture recorder that writes a small trace file, for the contract and live tests.
     - [ ] The mock server serves test runs from fleet scenarios.
+    - [ ] Run state per RTX § Backend Contract (Run state) and § Events: per-run event ids, events stored with the run before they are relayed, the platform run states with =lost=, =resume= on every backend, reattach after a server restart, idempotent =cancel=.
 
 *** Verification
+    - test_name: test_test_run_events_resume_after_server_restart
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: A run on an enrolled executor outlives a server restart; a client reconnecting with Last-Event-ID receives every later event once, the run ends with its real outcome, and a run its backend no longer knows ends lost with no rerun.
+      status: pending
+    - test_name: test_cancel_of_an_ended_run_changes_nothing
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: DELETE on a finished run, and a cancel racing the run's own end, leave the outcome the run reported first.
+      status: pending
     - test_name: test_test_run_on_linux_executor_streams_test_run_events
       file: crates/ah-rest-server/tests/test_runs.rs
       description: POST /api/v1/test-runs for two tests on os.linux runs them on an enrolled Linux executor other than the server's host and streams test-started and test-finished for each, with testRunId, platform and backend set.

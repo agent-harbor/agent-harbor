@@ -29,7 +29,7 @@ model and are specified in [`Platform-Analytics.md`](../platform/specs/Platform-
 ## Goals
 
 - Define a precise collection methodology for each metric so values are comparable across
-  sessions, projects, and the whole installation.
+  sessions, projects, and an organization.
 - Reuse existing data sources (recording pipeline, request capture, command tracing, the
   anti-halting resource sampler, FS-snapshot providers) rather than introducing new probes.
 - Specify the three aggregation tiers and the rollup model between them.
@@ -50,12 +50,20 @@ model and are specified in [`Platform-Analytics.md`](../platform/specs/Platform-
 | ----------- | -------------------------------------------- | ------------------------------------ |
 | **Session** | A single agent session                       | Status-bar/Task-Details indicators   |
 | **Project** | All sessions across a project's repositories | Per-project Analytics view, heatmaps |
-| **Global**  | All projects/sessions in the installation    | Installation-wide Analytics view     |
+| **Global**  | All sessions the caller may read             | Organization-wide Analytics view     |
 
 **Rollup model.** Metrics are collected at the session tier and rolled up. Counters
 (prevented halts, tokens, snapshot bytes) sum across the contained sessions. Time series
 (context occupancy, CPU/IO samples, wait time) are stored per session and re-bucketed when
 aggregated to project/global, so a project heatmap is the union of its sessions' series.
+
+**Authorization comes before aggregation.** Every tier selects the sessions the caller may
+read, with the visibility the session listing applies (the caller's organization, narrowed
+to the teams it may see), and only then rolls them up; a total, an empty result and a
+drill-down are computed from that selection alone. A materialized rollup or cache is keyed
+by that authorized scope. Reporting across organizations is not a tier of this view: it
+belongs to the platform operator's own routes
+([`Platform-Analytics.md`](../platform/specs/Platform-Analytics.md)).
 
 The **raw inputs** largely exist: per-exchange token/model data in the AHR `LlmRequest`
 stream ([`AHR-Event-Fusion.md`](AHR-Event-Fusion.md),
@@ -289,7 +297,7 @@ feedback API.
 - **Cadence.** On snapshot create/delete and on demand when an indicator/modal is opened.
 - **Unit.** Count and bytes.
 - **Rollup.** Per session (the displayed indicator); summed to project and global to show
-  storage cost per project and installation-wide.
+  storage cost per project and across the caller's organization.
 
 ## Snapshot Disk Accounting & Reclamation
 
@@ -337,7 +345,8 @@ data_ each tier shows; placement, navigation, and styling are in the PRDs.
   tokens, prevented-halts totals, aggregate snapshot storage, per-process CPU/IO
   distribution, average session non-idle time, average turn time, average idle time, and
   average human response time to feedback requests.
-- **Global view.** Installation-wide rollups of all the above; on the commercial platform,
+- **Global view.** Organization-wide rollups of all the above, over the sessions the caller
+  may read; on the commercial platform,
   this view also hosts the per-user token metric, the per-subscription equivalent API-rate
   cost, the per-user activity breakdowns (including human response time), and average
   concurrent sessions per user from

@@ -797,10 +797,10 @@ grant) to the enforced floor or a refused launch — never to the relaxed repo v
 ### Key scopes: daemon-wide and task-scoped keys
 
 > **Status:** ☐ Planned. Direction approved 2026-11-24 by operator (relayed
-> by fm-mgr); this text: approval pending. Only the statements marked
-> _(direction)_ restate the direction. Everything else in this section is a
-> proposal awaiting review, including the scope names, the layer sets, the
-> reporting format and the migration rule.
+> by fm-mgr); this text, including the scope names, the layer sets, the
+> reporting format and the migration rule: _Approved 2026-12-01 by ZK
+> (per-key configuration scopes)._ The statements marked _(direction)_ restate the
+> direction. The open questions below stay open until answered.
 >
 > **Milestones:** [2026-11-24-Configuration-Key-Scopes](../milestones/2026-11-24-Configuration-Key-Scopes.milestones.org)
 > (CKS-M0 to CKS-M3). Triggering defect:
@@ -2564,13 +2564,11 @@ config = { membership-path = "workspace/projects.toml" }  # validated against th
 | `required-capabilities` | array       | Capabilities it may need (`network.fetch`, `credentials.repository`, `git.submodules`, `build-hooks`) |
 | `config`                | table       | Sent with every request                                                                               |
 
-Registering a descriptor lets `ah` start a process, so an entry is honoured only
-when **every** key of it comes from a layer of the configured trust tier: System,
-User, the database layers, or the workspace file at its enrolled revision
-([Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence)).
-An entry any other layer declared or changed — repository scopes, an unenrolled
-workspace file, `AH_*` environment variables, `--config`, flags — is not
-registered, and `ah workspace materialize` reports it with the offending scopes.
+Registering a descriptor lets `ah` start a process, so which layers may set an
+entry, and which of its keys, is restricted as
+[Project materializer protocol](Workspace-Repositories.md#project-materializer-protocol)
+("Trusted configuration") states; `ah workspace materialize` reports an entry it
+did not register with the offending scopes.
 `plain-git`, the plain Git adapter `ah` serves itself, is built in; a trusted
 entry with that ID replaces it. Extensions contribute materializers through
 `[[project_materializers]]` parts ([Extensions](Extensions.md)).
@@ -2710,12 +2708,11 @@ mirror-location = "reprobuild-clones"
   loaded and again at boot.
 - On the server, `interval` replaced the workspace feed's
   `ServerConfig::workspace_feed_sweep_interval` (RSF-M2; amended in RSF-M2,
-  approval pending operator review): the feed's commit producer, a consumer
+  _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the feed's commit producer, a consumer
   of the fetcher, records at once, on each change notification of the
   fetcher and every `interval`. With `enabled = false` it records no commits,
   since nothing else fetches.
-- On a multi-tenant server (amended in RSF-M2, approval pending operator
-  review) the fetcher runs in its `NetworkOnly` mode with full mirrors
+- On a multi-tenant server (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._) the fetcher runs in its `NetworkOnly` mode with full mirrors
   whatever `filter` says, and fetches a tenant's private repository only with
   the credential reference its membership names
   ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials));
@@ -4193,7 +4190,7 @@ fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
 - A single-tenant server does not vet its operator's repositories and ignores the key.
 - The key kept its name and meaning when the sweep's fetching moved to the
   [repository state fetcher](Repository-State-Fetcher.md) (RSF-M2; amended
-  in RSF-M2, approval pending operator review): it governs the fetcher's
+  in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): it governs the fetcher's
   multi-tenant mode, which every multi-tenant fetch of a tenant repository
   goes through, a fetch with a tenant's own credential reference included.
 

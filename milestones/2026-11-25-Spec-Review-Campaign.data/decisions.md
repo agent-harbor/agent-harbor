@@ -136,3 +136,5 @@ The operator waived the protocol's rule 2 ("Gemini memory off, then the `PR-M-GM
 - 2026-11-30 — Q-712: codetracer-specs `f943fed8` and `09befce6` (CTFS follow reader) stand as written.
 - 2026-11-30 — Q-013: `~/ah/dev` records the default project set (`repro ws enable --default`) so its pushes pass the pre-push gate.
 - 2026-11-30 — Q-014 (D1 settled): the campaign record lands on agent-harbor `agents`; `milestones/*.data` is outside the published `agent-harbor-public` subset.
+- 2026-11-30 — Q-101: schema flattens are allowed only in development; a production database is never flattened and moves only by forward migrations (operator: "Once we reach production, the practice should be outlawed").
+- 2026-11-30 — Q-301, Q-705: a failed billing close holds the organization purge; platform `c9ec5c2` (erasure drives the deletion saga) stands.

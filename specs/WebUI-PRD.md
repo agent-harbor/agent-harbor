@@ -578,6 +578,13 @@ conversations/tasks".
   task's page) and "Conversation started", "Task started" or "Task
   scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
   the server's reason when it failed.
+  A message's destination and options are fixed when it is sent: **Retry**
+  resends the row's own message with the Send to choice, agent, repository,
+  branch, account, server and schedule it was sent with, whatever the dialog
+  holds by then, and under the same `Idempotency-Key` as its first attempt
+  ([REST-Service/API.md](REST-Service/API.md)), so a first attempt that
+  reached the server but whose answer was lost starts nothing twice
+  (☐ Proposed 2026-11-30).
   Each row has a dismiss button; **Clear started** removes the rows of the
   messages that started. The list is a polite live region. It lives as long
   as the page (leaving the page drops it); a failed message is never lost
@@ -938,8 +945,10 @@ a structured interaction flow:
 
 **Feedback Response in Timeline** (after submission):
 
-- Displayed as a UserCard-like entry showing "YOU RESPONDED" title
-- Contains the user's selected choice (if applicable) and/or free-text response
+- Displayed as a UserCard-like entry authored by the person who answered
+  (`respondedBy`): "YOU RESPONDED" for the viewer's own answer, "<name>
+  RESPONDED" for another operator's
+- Contains the selected choice (if applicable) and/or free-text response
 - Timestamp of when the response was submitted
 
 **Blocking Question Activity Card** (in the timeline — the agent is STOPPED):
@@ -960,7 +969,7 @@ activity timeline**:
   (confirmation). Keyed off the proposed `SessionEvent::AgentQuestion` timeline event.
 - The human answers **inline**; on **Submit**, the answer is delivered through
   `Session::deliver` and the agent **unblocks and continues** — the response then renders as the
-  "YOU RESPONDED" entry described above.
+  responded entry described above.
 
 **Inbox-on-stop.** If the session **stops / goes dormant** while a blocking question is
 unanswered, it is routed to the **Input-Required inbox** (see §Header Input Required Indicator /

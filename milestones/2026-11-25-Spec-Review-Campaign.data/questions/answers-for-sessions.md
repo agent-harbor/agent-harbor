@@ -156,3 +156,25 @@ See each Q file for the owner and the evidence.
   and the OpenAPI dump). The broker lands it through the queue as a merge of the campaign branch into
   `origin/agents`, built without touching the manager's checkout, on the registered branch
   `campaign/spec-review-fleet-land`. Later campaign commits land the same way.
+
+### Q-101 — schema flattens are a development-only practice (2026-11-30)
+
+- Decision (the operator's words): "schema flattens are acceptable only during development. Once we reach production,
+  the practice should be outlawed."
+- Applies to: agent-harbor `specs/Database-Promotion-Gates.md` (line 535, the flatten), `specs/Local-State-Recovery.md`
+  (lines 152-160), the DBISO milestones (M8, M10), `ah-migrate`, and the five reports listed in `Q-101.md`.
+- Drafted wording (for the flatten rule in `Database-Promotion-Gates.md`):
+
+  > A flatten is allowed only for a database of a development deployment. A production database is never flattened:
+  > `ah-migrate` refuses it, with no override, and the database moves only by forward migrations.
+
+  The session defines what marks a deployment as production (its environment, not whether it holds rows) and gives
+  DBISO-M10 a PostgreSQL forward-migration path.
+
+### Q-301 and Q-705 — a failed billing close holds the purge (2026-11-30)
+
+- Decision: organization deletion waits at `billing_closed`; `org_deletion.rs` cancels at Stripe through ah-billing;
+  a stuck provider raises an alarm. Platform commit `c9ec5c2` (erasure drives the same saga) stands.
+- Applies to: platform `specs/Platform-Commercial.md` § 6 (line 2899, the sentence allowing the purge is removed),
+  `specs/Operator-Console-PRD.md:615` (Flow L, already changed by `c9ec5c2`), `org_deletion.rs`, and the records in
+  `Q-301.md` and `Q-705.md`. The code is live: the gap record needs a strict expected-failure test.
