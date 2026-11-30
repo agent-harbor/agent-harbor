@@ -247,6 +247,18 @@ LLM API Proxy                Command Trace Shim           Session File Watcher
                     (append-only, no back-patching)
 ```
 
+The buffer pairs a snapshot with the session event that reports its tool's
+result. Per `tool_use_id` it holds at most one `ToolResult` session event and
+one snapshot. A `ToolUse` session event (the call, which the agent writes before
+the tool runs) is written to AHR at once and never buffered, so it cannot take
+the result's slot. After a flush the `tool_use_id` stays known as flushed until
+its timeout ([Timeout Handling](#timeout-handling)): a later snapshot for it,
+such as the follow-up of a `quiescence: "partial"` snapshot
+([Top-Level vs Transitive Executions](#top-level-vs-transitive-executions)), is
+written as a further `RecSnapshot` of that execution rather than buffered as a
+new pending pair, and a repeated `ToolResult` for it is a duplicate and is
+dropped.
+
 #### Inputs
 
 - **Expected events** from LLM proxy: `(event_index, tool_name, tool_use_id)`
