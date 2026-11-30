@@ -216,6 +216,10 @@ room   = min(C, I)          sessions compute and inference could run
 cover  = B / room           ready work against that room (B counts running work too)
 ```
 
+`cover` is defined only while `room` is above 0. A sample with `room` at 0
+counts toward neither plenty nor low: it adds no hours to a period of
+plenty and breaks a low that is being held, and only `room_gone` reads it.
+
 - **Plenty**: `cover` at least `fleet.balance.backlog-low.plenty-cover`
   (default `1.5`) for at least `fleet.balance.backlog-low.plenty-hours`
   (default `24`) hours in all within the last

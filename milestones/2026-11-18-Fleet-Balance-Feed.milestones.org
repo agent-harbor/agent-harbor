@@ -353,6 +353,9 @@
     - test_name: test_away_work_that_fills_the_capacity_keeps_the_condition
       description: A level-triggered binding fills the spare; the condition holds and the campaign keeps running until the operator returns.
       status: pending
+    - test_name: test_samples_with_no_room_count_toward_neither_plenty_nor_low
+      description: A day with every executor offline and ready work queued (=room= 0), then the machines return with =cover= under =low-cover= for =settle=; the condition does not start, because the offline day added no hours of plenty. Control: a day of =cover= 2 followed by the same low period starts it.
+      status: pending
     - test_name: test_hub_restart_resumes_the_away_window
       description: A restart mid-window publishes no second =started=, keeps the window id and the start count, and one morning report follows the operator's return.
       status: pending
