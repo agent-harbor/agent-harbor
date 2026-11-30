@@ -170,7 +170,21 @@ class Pipeline:
             if r[4] == "running" and dd.report_ready(r[2], r[0]):
                 _run(str(HERE / "collect_report.sh"), str(self.root), r[2], r[0])
                 r[4] = "collected"
+        for r in [r for r in state if r[4] == "running" and dd.launch_failed(r[2], r[0])]:
+            _run("fleet-campaign", "close", r[2], f"confirm-{r[0]}@spec-review", "--force")
+            r[4] = "failed"
+            self.release(r)
         dd.write_state(self.jobs_path, state, JOB_COLUMNS)
+
+    def release(self, job: list[str]) -> None:
+        """A job that never ran gives back its work: its questions leave the taken list (reconcile findings are
+        released by the skip rule, which ignores failed jobs), so the next cycle builds the batch again."""
+        decisions = Path(job[3]) / "decisions"
+        taken_p = self.questions / "edit-launches.tsv"
+        if job[1] == "edit" and decisions.is_dir() and taken_p.is_file():
+            ids = {f.stem for f in decisions.glob("Q-*.md")}
+            keep = [ln for ln in taken_p.read_text().splitlines() if ln.split("\t")[0] not in ids]
+            taken_p.write_text("".join(ln + "\n" for ln in keep))
 
     def launch(self, kind: str, batch_dir: Path) -> bool:
         state = self.jobs()
@@ -208,7 +222,7 @@ class Pipeline:
         skip: set[tuple[str, str]] = set()
         for r in self.jobs():
             cf = Path(r[3]) / "candidates.json"
-            if r[1] == "reconcile" and cf.is_file():
+            if r[1] == "reconcile" and r[4] != "failed" and cf.is_file():
                 skip.update((f["cluster"], f["title"]) for f in json.loads(cf.read_text())["file_first"])
         # edit sessions first: an answered question is the operator's time already spent
         applied = {f.stem for f in self.questions.glob("Q-*.md") if "\nApplied: " in f.read_text(encoding="utf-8")}
