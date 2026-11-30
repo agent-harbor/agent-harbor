@@ -43,7 +43,7 @@ APPROVED_MARK = "**The thresholds below were approved"
 LLM_URL = os.environ.get("VA_P2_LLM_URL", "http://gpu-server-001.home.arpa:8080")
 LLM_MODEL = os.environ.get("VA_P2_LLM_MODEL", "local-default")
 TURBO = "deepdml/faster-whisper-large-v3-turbo-ct2"
-TIMEOUT_S = 10
+TIMEOUT_S = {"off": 10, "on": 30}    # p2-preregistration.md § The agent's reasoning (ZK, q10)
 CONDITIONS = ("clean", "snr10", "snr5")
 MAX_ERROR_STREAK = 3
 
@@ -79,15 +79,19 @@ def parse_agent_reply(content: str) -> str:
     return "real" if d.get("verdict") == "real" else "not"
 
 
-def agent_verdict(text: str) -> dict:
-    body = json.dumps({"model": LLM_MODEL, "temperature": 0, "messages": [
+def agent_verdict(text: str, reasoning: str) -> dict:
+    req_body = {"model": LLM_MODEL, "temperature": 0, "messages": [
         {"role": "system", "content": PROMPT},
-        {"role": "user", "content": f"Transcript: {text}\nTime: 18:00\nRoom: office"}]}).encode()
+        {"role": "user", "content": f"Transcript: {text}\nTime: 18:00\nRoom: office"}]}
+    if reasoning == "off":
+        # llama-server passes these to the chat template; Qwen's template then skips its reasoning.
+        req_body["chat_template_kwargs"] = {"enable_thinking": False}
+    body = json.dumps(req_body).encode()
     t0 = time.perf_counter()
     try:
         req = urllib.request.Request(LLM_URL + "/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S[reasoning]) as r:
             d = json.loads(r.read().decode())
         usage = d.get("usage") or {}
         return {"verdict": parse_agent_reply(d["choices"][0]["message"]["content"]),
@@ -99,14 +103,14 @@ def agent_verdict(text: str) -> dict:
                 "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
 
-def verdict(mode: str, text: str) -> dict:
+def verdict(mode: str, text: str, reasoning: str = "off") -> dict:
     if mode in ("rules", "rules-then-agent"):
         v = rules_verdict(text)
         if v is not None:
             return {"verdict": v, "by": "rules"}
         if mode == "rules":
             return {"verdict": "not", "by": "rules"}
-    return {**agent_verdict(text), "by": "agent"}
+    return {**agent_verdict(text, reasoning), "by": "agent"}
 
 
 def transcripts_from_c4(run: dict) -> list[dict]:
@@ -167,7 +171,8 @@ def cmd_verify(a) -> int:
     t = json.loads(a.transcripts.read_text())
     rows, streak = [], 0
     for r in t["rows"]:
-        row = {**r, "source": t["source"], "mode": a.mode, **verdict(a.mode, r["text"])}
+        row = {**r, "source": t["source"], "mode": a.mode,
+               "reasoning": None if a.mode == "rules" else a.reasoning, **verdict(a.mode, r["text"], a.reasoning)}
         # A failed call is a `not` verdict (Voice-Apps.md § The verifier), but a run of them means the
         # model server is down, not that it judged: stop without writing, so no outage is scored.
         streak = streak + 1 if row.get("error") else 0
@@ -176,7 +181,8 @@ def cmd_verify(a) -> int:
                   f"looks down. Nothing was written.")
             return 2
         rows.append(row)
-    out = b.RESULTS / f"va-p2-{time.strftime('%Y-%m-%d')}-{t['source']}-{a.mode}.json"
+    arm = "" if a.mode == "rules" else f"-reasoning-{a.reasoning}"
+    out = b.RESULTS / f"va-p2-{time.strftime('%Y-%m-%d')}-{t['source']}-{a.mode}{arm}.json"
     out.write_text(json.dumps({"schema": "voice-apps.va-p2.verdicts.v1", "p2_commit": a.p2_commit,
                                "llm_url": LLM_URL, "llm_model": LLM_MODEL, "rows": rows},
                               ensure_ascii=False, indent=0))
@@ -198,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--transcripts", type=Path, required=True)
     v.add_argument("--mode", choices=["rules", "agent", "rules-then-agent"], required=True)
     v.add_argument("--p2-commit", required=True)
+    v.add_argument("--reasoning", choices=["off", "on"], default="off")
     a = ap.parse_args(argv)
     return {"transcripts": cmd_transcripts, "turbo": cmd_turbo, "verify": cmd_verify}[a.cmd](a)
 

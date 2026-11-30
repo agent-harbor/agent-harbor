@@ -48,7 +48,7 @@ class AgentReply(unittest.TestCase):
 
 class Scoring(unittest.TestCase):
     def rows(self, p_real: int, iw_real: int) -> list[dict]:
-        base = {"mode": "rules-then-agent", "source": "large-v3", "condition": "clean"}
+        base = {"mode": "rules-then-agent", "source": "large-v3", "condition": "clean", "reasoning": "off"}
         out = [{**base, "set": "P", "verdict": "real" if i < p_real else "not", "by": "rules"} for i in range(40)]
         out += [{**base, "set": "I" if i < 16 else "W", "verdict": "real" if i < iw_real else "not",
                  "by": "agent", "latency_s": 0.5} for i in range(36)]
@@ -63,7 +63,7 @@ class Scoring(unittest.TestCase):
         self.assertFalse(c.verdict(c.score(self.rows(40, 3)))["viable"])
 
     def test_counts(self):
-        cell = c.score(self.rows(38, 1))["rules-then-agent/large-v3/clean"]
+        cell = c.score(self.rows(38, 1))["rules-then-agent/large-v3/clean/off"]
         self.assertEqual((cell["sensitivity_p"]["k"], cell["false_accepts_iw"]["k"], cell["agent_decided"]), (38, 1, 36))
 
 
