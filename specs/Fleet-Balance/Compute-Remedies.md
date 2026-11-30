@@ -59,6 +59,9 @@ The effect is the sessions the freed space admits.
 
 ### 2. Revive
 
+Answers the pool's compute deficit, or its `balance:unknown:<pool>` condition
+when offline executors make the pool `unknown`
+([Balance-Model.md → Binding resource and state](Balance-Model.md#binding-resource-and-state)).
 Lists the executors that served the pool and went offline or `unknown`, with
 when they were last heard and the last key event before silence
 ([Fleet-Observability.md → FOBS-AREQ11](../Fleet-Observability.md#fobs-areq11-executor-health-is-its-real-presence)).

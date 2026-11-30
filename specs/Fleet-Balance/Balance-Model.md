@@ -264,6 +264,12 @@ the same for three or four resources):
 | `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                             |
 | `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown` |
 
+An `unknown` pool has no binding resource and raises no deficit. It is raised
+as a level-triggered condition keyed `balance:unknown:<pool>`, naming the
+executors and accounts that are `unknown` or offline, so that the remedies that
+recover them ([Compute-Remedies.md → Revive](Compute-Remedies.md#2-revive))
+have a condition to answer (☐ Proposed 2026-11-30).
+
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
 finished sessions from flipping the verdict back and forth.

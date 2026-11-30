@@ -48,7 +48,8 @@ Remedy
                 operator.interview
   pool          the capacity pool it serves (Balance-Model.md § Capacity pools)
   condition     correlation id of the deficit, perishable surplus or evidence it answers,
-                e.g. balance:deficit:any:backlog, balance:away-capacity-unused
+                e.g. balance:deficit:any:backlog, balance:unknown:any,
+                balance:away-capacity-unused
   options       1–2 concrete choices, each with:
                   effect_sessions   expected change in the pool's supply (sustainable sessions)
                   time_to_effect    expected delay until the supply changes
