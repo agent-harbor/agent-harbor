@@ -11,8 +11,10 @@ server is `quickbooks`; every call goes through the Connector Tool Gateway.
 
 **Every QuickBooks call is a proposal, reads included.** Intuit has no
 read-only scope, so your session holds no QuickBooks credential: each call
-is held as a `spend.approve` proposal and the server runs it only after a
-person approves it. Ask for exactly what the task needs, in as few calls as
+is a `spend.approve` proposal that the server runs once it is approved.
+Under the default `standard` policy a person approves each one; a workspace
+policy that lets reads run unattended (`unattended-reads`) settles a read
+itself, and the read returns its records at once. Ask for exactly what the task needs, in as few calls as
 you can, and say in your reply which approvals you are waiting on.
 
 Every tool takes `realm_id`, the QuickBooks company id. Use the one the
@@ -31,7 +33,7 @@ the operator. Never guess one.
 | General ledger for a period    | `quickbooks.reports.general_ledger`  |
 | Trial balance for a period     | `quickbooks.reports.trial_balance`   |
 
-A read answers `{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}`
+A held read answers `{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}`
 at once. Once it is approved and run, its result is in the proposal's
 execution receipt: `ah proposals show <proposal_id> --json` prints it whole
 (`execution.receipt.response.result.structuredContent`, while
