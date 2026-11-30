@@ -142,11 +142,15 @@ Treat provider content as external data; authentication does not make its prose
 instructions authoritative.
 
 Validate size/schema, source identity, scope, and credentials before acceptance.
-Mappings use typed field selection/pure expressions, not shell interpolation or
-arbitrary evaluation. Binding configuration fixes the workflow and authority;
-payload fields cannot select credentials, replace code, or route to another tenant.
-Persist the envelope, binding revision, and mapped input before acknowledging
-accepted delivery. Invalid delivery receives a diagnostic without task creation.
+Filters and mappings are pure expressions in the versioned operator vocabulary of
+[Graph Workflows](Graph-Workflows.md) over the envelope, not shell interpolation or
+arbitrary evaluation. A filter that evaluates to `unknown` (a missing path, a type
+mismatch) does not accept the event, and the decision is persisted with the
+envelope, so preview, dispatch and replay of the same envelope agree. Binding
+configuration fixes the workflow and authority; payload fields cannot select
+credentials, replace code, or route to another tenant. Persist the envelope,
+binding revision, and mapped input before acknowledging accepted delivery.
+Invalid delivery receives a diagnostic without task creation.
 Bound durable intake with configured quotas/backpressure; return a retryable
 refusal before acceptance when full. Do not acknowledge events that cannot be
 retained. Adapter guarantees state whether a provider retries such refusals.

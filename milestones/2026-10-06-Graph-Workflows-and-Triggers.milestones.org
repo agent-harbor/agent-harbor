@@ -187,6 +187,7 @@
     - [ ] Define scoped triggers configuration, adapter manifests, event envelopes, mapping, schemas, and credential references.
     - [ ] Implement authenticated webhook intake, polling/internal-feed cursors, per-event launch intents, backlog, concurrency, and retention.
     - [ ] Persist acceptance before acknowledgement; preserve identity across redelivery and ambiguous task creation.
+    - [ ] Evaluate filters and mappings in the Graph Workflows operator vocabulary; a filter that is =unknown= (missing path, type mismatch) does not accept the event, and the decision is persisted with the envelope (spec § "Event envelope and mapping").
 
 *** Verification
     - test_name: e2e_gw_trigger_intake_redelivery_and_authority
