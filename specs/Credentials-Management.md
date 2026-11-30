@@ -3544,13 +3544,13 @@ the pool everything is restored and the floor is 0. The floor needs the plan to 
 reset (an event trigger, [Placement](#mas-placement)): $\text{Arr}$ assumes the fresh window is
 still intact when it arrives, and the post-reset hold is what keeps it so.
 
-_Probability._ Each checkpoint is covered with probability about $q$ on its own. The model is
-cut off if _any_ checkpoint's demand exceeds the hold, so the joint guarantee lies between
-$1 - K(1-q)$ for $K$ checkpoints (union bound, the worst case) and $q$ (the demands at later
-checkpoints contain the earlier ones, so the events are strongly nested and positively
-correlated). The simulation measures the real figure
-([Verification strategy](#mas-verification)), and the claim of `MAS-AREQ1` is made per binding
-checkpoint, which is the one that sets $F$.
+_Probability._ The model is cut off if _any_ checkpoint's demand exceeds the hold, and
+`MAS-AREQ1` asks for no such instant in the whole window with probability $q$. The quantile $Q_q$
+of the floor is therefore taken at the level $q_K = 1 - (1-q)/K$ for the $K$ checkpoints of the
+window, so that by the union bound every checkpoint is covered at once with probability at least
+$q$. The demands at later checkpoints contain the earlier ones, so the events are strongly nested
+and the real joint figure lies near $q_K$; the simulation measures it
+([Verification strategy](#mas-verification)), and the claim of `MAS-AREQ1` is the joint one.
 
 **Where the floor is held.** The floor is a pool-level quantity, placed on accounts by filling in
 order of _latest reset first_ (ties: least-substitutable first, meaning the account whose loss
@@ -3633,22 +3633,23 @@ run's placement (the first run uses $\rho = 1$).
 `agy:a2`, so it is scarce):
 
 - $a_1$: 300 left, resets in 5 days, window 400. $a_2$: 120 left, resets in 2 days, window 400.
+- Level: $q = 0.9$ and $K = 2$ checkpoints, so $q_K = 0.95$ ($z = 1.645$).
 - Estimator: $\hat D(0,2\text{d}) = 126$, $\sigma = \sqrt{0.36/2+0.0625} = 0.49$, so
-  $Q_{0.9} = 126\, e^{1.2816(0.49) - 0.12} \approx 210$; likewise $Q_{0.9}(0,5\text{d}) = 470$
-  and $Q_{0.9}(2\text{d},5\text{d}) \approx 297$.
-- Checkpoints: $s = 2$ d ($a_2$ resets): $\text{Arr} = 0$, so $210$. $s = 5$ d ($a_1$ resets):
-  $\text{Arr} = 400$ (the fresh $a_2$ window), so $470 - 400 = 70$. $F = \max(210, 70) = 210$.
-- Placement, latest reset first: $h_{a_1} = 210$, $h_{a_2} = 0$. Surplus is
-  $(300 + 120) - 210 = 210$: $a_2$ is drawn to 0 by other traffic (its quota is lost at day 2
-  otherwise), and $a_1$ gives up 90.
+  $Q_{0.95} = 126\, e^{1.645(0.49) - 0.12} \approx 251$; likewise $Q_{0.95}(0,5\text{d}) \approx 537$
+  and $Q_{0.95}(2\text{d},5\text{d}) \approx 347$.
+- Checkpoints: $s = 2$ d ($a_2$ resets): $\text{Arr} = 0$, so $251$. $s = 5$ d ($a_1$ resets):
+  $\text{Arr} = 400$ (the fresh $a_2$ window), so $537 - 400 = 137$. $F = \max(251, 137) = 251$.
+- Placement, latest reset first: $h_{a_1} = 251$, $h_{a_2} = 0$. Surplus is
+  $(300 + 120) - 251 = 169$: $a_2$ is drawn to 0 by other traffic (its quota is lost at day 2
+  otherwise), and $a_1$ gives up 49.
 - Without the plan, other traffic can leave both accounts empty on day 1 and `orion-max` is
-  unavailable until day 2. With it, the shortfall probability is about $1 - q = 10\%$, and the
-  held 210 on $a_1$ is not wasted: $a_1$ is not at its checkpoint, so $\rho$ is small and the
+  unavailable until day 2. With it, the probability of a shortfall anywhere in the window is at
+  most $1 - q = 10\%$, and the held 251 on $a_1$ is not wasted: $a_1$ is not at its checkpoint, so $\rho$ is small and the
   unused part stays available.
-- On day 1 the floor is $Q_{0.9}(1\text{d},2\text{d}) = 63\,e^{1.2816(0.65)-0.211} \approx 117$ (the
-  later checkpoint gives $385 - 400 < 0$), and the hold on $a_1$ falls with it. At day 2, $a_2$
+- On day 1 the floor is $Q_{0.95}(1\text{d},2\text{d}) = 63\,e^{1.645(0.65)-0.211} \approx 149$ (the
+  later checkpoint gives $444 - 400 = 44$), and the hold on $a_1$ falls with it. At day 2, $a_2$
   has reset (its next reset is day 9, a 7-day window), so it now resets last; the floor
-  $\max(297,\ 642 - 400) \approx 297$ to $a_1$'s checkpoint is placed on $a_2$ (400 in hand),
+  $\max(347,\ 726 - 400) \approx 347$ to $a_1$'s checkpoint is placed on $a_2$ (400 in hand),
   and $a_1$ is free to be depleted.
 
 <a id="mas-burn"></a>
@@ -3816,19 +3817,19 @@ to the pool accounts of $M$, so discretionary work flows to the model with room.
 term (stage 4 of `MAS-INV1`): it cannot add or remove a candidate.
 
 _Worked example_ (the pool of the [Reserve planning](#mas-reserve) example, $\theta = 0.6$, a
-planned review campaign of 400 `orion-max` requests, $Q_{0.9}(0,2\text{d}) \approx 210$ and
-$Q_{0.9}(0,5\text{d}) \approx 470$, capacity in hand $300 + 120 = 420$, $a_2$ resets at day 2 with
+planned review campaign of 400 `orion-max` requests, $Q_{0.95}(0,2\text{d}) \approx 251$ and
+$Q_{0.95}(0,5\text{d}) \approx 537$ at the two-checkpoint level $q_K = 0.95$, capacity in hand $300 + 120 = 420$, $a_2$ resets at day 2 with
 a fresh window of 400):
 
 - _Campaign on day 1_ (inside $(0, 2\text{d}]$): checkpoint day 2:
-  $0.6\cdot 210 + 400 = 526$, $\text{Arr} = 0$, so 526; checkpoint day 5: $0.6\cdot 470 + 400 - 400 = 282$.
-  $F = 526$ and $\Sigma = 420 - 526 = -106$. The hold is capped at $0.8 \cdot 420 = 336$
+  $0.6\cdot 251 + 400 = 551$, $\text{Arr} = 0$, so 551; checkpoint day 5: $0.6\cdot 537 + 400 - 400 = 322$.
+  $F = 551$ and $\Sigma = 420 - 551 = -131$. The hold is capped at $0.8 \cdot 420 = 336$
   (placed latest-reset first: 300 on $a_1$, 36 on $a_2$), `reserve_infeasible` shows the unfunded
-  $526 - 336 = 190$.
+  $551 - 336 = 215$.
 - _Campaign on day 3_ (inside $(2\text{d}, 5\text{d}]$, after $a_2$'s reset): checkpoint day 2:
-  $0.6\cdot 210 = 126$; checkpoint day 5: $0.6\cdot 470 + 400 - 400 = 282$. $F = 282$ and
-  $\Sigma = 420 - 282 = 138$.
-- _No campaign_: checkpoint day 2: 126; day 5: $282 - 400 < 0$; $F = 126$, $\Sigma = 294$.
+  $0.6\cdot 251 = 151$; checkpoint day 5: $0.6\cdot 537 + 400 - 400 = 322$. $F = 322$ and
+  $\Sigma = 420 - 322 = 98$.
+- _No campaign_: checkpoint day 2: 151; day 5: $322 - 400 < 0$; $F = 151$, $\Sigma = 269$.
 
 <a id="mas-admission"></a>
 
@@ -4659,8 +4660,8 @@ contributes nothing and the current `Auto` decides.
 - **E4 — Pool-level floor placed on the latest-reset account first** ([placement](#mas-reserve)).
   _Serves_ AREQ1, AREQ3. _Hypothesis_: holding the quota forfeited last leaves earlier-resetting
   quota free to deplete, so waste falls without losing reachability. _Validation_: SEL-T-401,
-  SEL-T-409, SEL-T-416, SEL-T-417, X3. _Threshold_: reachability at least $q - 0.02$ per binding
-  checkpoint and waste no worse than the spread alternative by more than 2 points. _Fallback_:
+  SEL-T-409, SEL-T-416, SEL-T-417, X3. _Threshold_: reachability over the whole window (every
+  checkpoint at once) at least $q - 0.02$ and waste no worse than the spread alternative by more than 2 points. _Fallback_:
   spread proportionally to capacity, then a per-account floor.
 - **E5 — Hold change threshold (5%) and holder hysteresis band (1.5 draws)**
   ([release](#mas-reserve), [rules](#mas-integration)). _Serves_ AREQ1, AREQ4. _Hypothesis_: a
