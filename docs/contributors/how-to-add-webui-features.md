@@ -325,11 +325,24 @@ The View component is a thin SolidJS wrapper that:
 // webui/app/src/components/layout/ExecutorSummary.tsx
 
 import { Show, createResource, createMemo } from 'solid-js';
-import { apiClient } from '~/lib/api';
+import { apiClient, type ExecutorSummaryResponse } from '~/lib/api';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
 
+const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = { total: 0, available: 0, byOs: {} };
+
+// A rejected resource rethrows on every read, so the fetcher settles every
+// outcome: a failed request renders the empty summary, never a crash.
+async function fetchExecutorSummary(): Promise<ExecutorSummaryResponse> {
+  try {
+    return await apiClient.getExecutorSummary();
+  } catch (error) {
+    console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
+    return EMPTY_EXECUTOR_SUMMARY;
+  }
+}
+
 export const ExecutorSummary = () => {
-  const [data] = createResource(() => apiClient.getExecutorSummary());
+  const [data] = createResource(fetchExecutorSummary);
 
   const vm = createMemo(() => new ExecutorSummaryVM(data() ?? null));
 
@@ -352,6 +365,12 @@ export const ExecutorSummary = () => {
   );
 };
 ```
+
+A resource whose fetcher can reject must not be read before its `.error` is checked:
+`data() ?? null` and `<Show when={data()}>` throw on a rejected resource
+([Resource-backed stories and Solid's rethrow](how-to-run-all-test-suites-to-fix-issues.md#resource-backed-stories-and-solids-rethrow)).
+Either settle every outcome in the fetcher, as above, or test `data.error` and
+`data.loading` first and render distinct error and loading states.
 
 ### Design system
 
