@@ -4539,7 +4539,10 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
 
   Inserted and updated entries are written through the same upsert as a
   backfill, which re-seals them under this device's history key and
-  re-indexes them. A skipped entry is not written at all: its sealed blobs,
+  re-indexes them. The upsert decides each entry again by the rules above
+  inside its own write transaction, so a session that a backfill or
+  another import changed after the plan is never replaced by an entry the
+  plan judged newer; such an entry is reported with its new decision. A skipped entry is not written at all: its sealed blobs,
   index rows and `last_synced_at` stay as they were, so importing the same
   bundle again leaves the store byte-identical. `--dry-run` reports the
   decisions and writes nothing. A write that fails part-way leaves the
