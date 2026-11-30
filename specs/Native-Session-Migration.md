@@ -618,8 +618,10 @@ held by a running agent. For AntiGravity, that means an `agy` process whose
 arguments name the conversation, or a held `presence/<id>.lock`. If it is, the
 output says the copy is a fork of a live conversation, that history added to
 the source afterwards will not reach the copy, and that the source should be
-stopped before the copy is used for anything but reading. A source agent is
-never stopped automatically.
+stopped before the copy is used for anything but reading. When the copy has
+recurring schedules to re-arm (R7), it also says that they still run under the
+source, so a resume with the re-arm prompt before the source stops runs each of
+them twice. A source agent is never stopped automatically.
 
 ### R7 — Carry live state over, or report what was dropped (T8)
 

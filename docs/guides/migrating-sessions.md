@@ -135,7 +135,8 @@ process holds. If it finds either, it prints a `WARNING` and reports
 does not count.
 
 `ah` never stops the source for you. Stop it before you use the copy for
-anything but reading.
+anything but reading: a live source still runs its recurring schedules, and
+the printed resume command re-arms them in the copy too.
 
 ## Checking that the copy resumes (`--verify`)
 
