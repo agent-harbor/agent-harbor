@@ -1156,3 +1156,20 @@
     - test_name: test_badge_opt_out_between_read_and_store_is_not_served
       description: A materialization is paused after reading the opt-outs; an administrator opts the user's organization out; the materialization resumes, and the response it serves and the stored row exclude that organization's sessions. Control: with no change during the pause, the computed rollup is served and stored.
       status: pending
+
+** M8: Per-organization observations behind each deduplicated ledger row
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M6
+   :END:
+
+   =specs/Public-Telemetry-Badges.md= § 2 "Organization of a row": the ledger keeps one observation per observing organization beside each deduplicated commit and request row, and materialization counts the row under the earliest observation of a feeding organization. Today =badge_attributed_commits= and =badge_attributed_prs= hold one =org_id= per row, which moves only on a later feeding observation (=takeover_predicate= in =crates/ah-local-db/src/telemetry_badges.rs=), and uploaded frames are not replayed, so a row first observed under an organization that then opts out stops counting although another organization observed it.
+
+*** Deliverables
+    - [ ] A per-organization observation relation (row key, =org_id=, first observation time, line counts) written by the ledger's idempotent writes at ingest and at replay, with a migration that seeds it from each existing row's =org_id=.
+    - [ ] Materialization chooses each row's organization, time and counts from the earliest observation of a feeding organization; =takeover_predicate= and =not_feeding_predicate= are retired.
+
+*** Verification
+    - test_name: test_badge_commit_seen_by_two_orgs_survives_one_opt_out
+      description: Uploaded sessions of organizations A then B record the same commit; A opts out with no further session activity; the next materialization counts the commit once, under B, with B's time and counts; A opts back in and it counts under A again. The same with B observed first. Control: a commit only A observed stops counting while A is opted out.
+      status: pending
