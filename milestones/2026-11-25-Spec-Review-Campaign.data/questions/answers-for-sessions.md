@@ -1019,3 +1019,44 @@ proposals show` prints the target, and an approval approves that target.
   - **Gap plan once answered.** An issue in codetracer-trace-format-spec (public, so citing only
     public documents) for the spec and both writers, held in `ledger-waiting.json` while the bound is
     reached.
+
+### Q-965 — every supported agent is captured; no-capture is diagnostics only (2026-11-30)
+
+- Decision: the second-revision option 1. Every supported agent's LLM traffic is captured; a command no capture route
+  wraps is unsupported; `--no-monitoring` (and capture turned off) remain diagnostics modes whose feed shows rows
+  without source facts, as FST-B-12 states. No "Show source event" row-menu item is added.
+- Applies to: agent-harbor `specs/LLM-Traffic-Sources.md:168-190` (remove the stale amp example, see
+  `specs/3rd-Party-Agents/Amp.md:376`; state that a command no capture wraps is unsupported),
+  `specs/Design-System/WebUI/activity-feed-gui.md` FST-B-11/12 (unchanged), `specs/AHR-Event-Fusion.md:1626-1640`
+  and `:1743-1749` (unchanged), inbox d045 Q2.
+- Drafted wording (`LLM-Traffic-Sources.md`, replacing the "a command no capture wraps" case and its amp example):
+
+  > Every supported agent runs with its model traffic captured, through the route its integration names (an
+  > environment proxy, the local TLS endpoint, trust injection or the interpose shim). An agent no route can capture
+  > is not supported. A session runs uncaptured only by choice, in a diagnostics mode: `--no-monitoring`
+  > (`monitoring_disabled`) or capture turned off (`capture_not_requested`); its feed rows carry no source facts
+  > (activity-feed-gui.md FST-B-12).
+
+### Q-987 — captcha caps per organization and per user, on one server ledger (2026-11-30)
+
+- Decision (operator: "I think agent harbor should support both per-org caps and per-user caps"): an organization and a user can each set a monthly cap; both are enforced on the server in
+  one transactional ledger, so a solve is reserved only when it fits both. **The overcharge response is the
+  drafter's proposal** (kept from the recommendation; the operator did not address it): a provider that reports a
+  cost above `max-cost-per-solve-minor` is suspended for the rest of the month.
+- Applies to: agent-harbor `specs/Browser-Automation/Browser-Command.md` § "Solving a captcha" step 5;
+  `specs/Configuration.md` § `[captcha-solver]` (which layers may set which cap); `crates/ah-cli/src/browser_captcha.rs`
+  (`SpendLedger`, today a per-daemon file) and a server endpoint; inbox d057 Q1.
+- Drafted wording (Browser-Command.md, step 5, replacing the ledger sentence):
+
+  > The check and the reservation are one transaction on the captcha ledger on the server (per provider, currency
+  > and month), which every daemon spends through. A solve is reserved only when it fits both the organization's
+  > cap and the requesting user's cap, whichever of them are set; a daemon that cannot reach the server refuses
+  > (`cap_unavailable`) rather than spend unreserved.
+
+  and after "the cost it reports replaces the reservation" (the drafter's proposal):
+
+  > A reported cost above `max-cost-per-solve-minor` is counted as charged, audited as `captcha_overcharged`, and
+  > suspends the provider: every later captcha of the month goes to the person until an administrator re-enables it.
+
+  In `Configuration.md` § `[captcha-solver]`: the organization's layer sets the organization's cap, the user's layer
+  the user's cap; each is checked on its own.

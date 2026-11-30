@@ -92,6 +92,13 @@ def qualify_refs(resolutions: list[dict], slug: str) -> list[dict]:
     return out
 
 
+def should_restart(restarts: int, stopped_for: float, limit: int = 3, wait: float = 600) -> bool:
+    """Relaunch a stopped review driver that left clusters without answers: at most `limit` times, and only after
+    it has been stopped for `wait` seconds (a failure that comes from the service's page, not the bundle, is
+    often gone a few minutes later). The driver skips clusters that already have answers."""
+    return restarts < limit and stopped_for >= wait
+
+
 def select_next(ready: dict[str, dict], changed: set[str], min_clusters: int, idle: bool) -> list[str]:
     """Names of the bundles for the next review: ready and changed. Fewer than `min_clusters` wait,
     unless `idle` (nothing else is in flight, so waiting would stall the loop)."""
@@ -232,7 +239,16 @@ class Pipeline:
                 n = len(list((root / "answers").glob("*.md")))
                 total = len(set((root / "names.txt").read_text().split()))
                 if n < total:
-                    r["note"] = f"review driver stopped with {n} of {total} answers"
+                    stopped_for = time.time() - (root / "driver.log").stat().st_mtime
+                    restarts = int(r.get("restarts") or 0)
+                    if should_restart(restarts, stopped_for) and (root / "run.sh").is_file():
+                        proc = subprocess.Popen(["bash", str(root / "run.sh")],
+                                                stdout=open(root / "driver.log", "a"), stderr=subprocess.STDOUT,
+                                                start_new_session=True)
+                        r.update(review_pid=proc.pid, restarts=restarts + 1)
+                        r["note"] = f"review driver restarted ({restarts + 1} of 3) with {n} of {total} answers"
+                    else:
+                        r["note"] = f"review driver stopped with {n} of {total} answers"
                     continue
                 _run("python3", "-I", str(HERE / "extract_findings.py"), "--root", str(root))
                 _run("python3", "-I", str(HERE / "make_filing_packages.py"), "--root", str(root), "--table",
@@ -240,7 +256,7 @@ class Pipeline:
                 batches = sorted(p for p in (root / "filing").glob("*/batch-*"))
                 (root / "batches.tsv").write_text("".join(f"{p.parent.name.replace('__', '/')}\t{p.name}\n" for p in batches))
                 proc = subprocess.Popen(["python3", str(HERE / "deferred_driver.py"), "--root", str(root),
-                                         "--max-running", str(self.a.confirm_running)],
+                                         "--max-running", str(self.a.confirm_running), "--prefix", f"{r['name']}d"],
                                         stdout=open(root / "driver-confirm.log", "a"), stderr=subprocess.STDOUT,
                                         start_new_session=True)
                 r.update(stage="confirming", confirm_pid=proc.pid, note="")
