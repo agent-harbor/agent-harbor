@@ -169,3 +169,26 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's CSS.
+
+** WBG-M8: An invitation opened under another account says so
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The invite-accept page compares the signed-in account's email with the invitation's and, when they differ, shows both and offers "Sign in as <invited email>", which signs out and returns to the invitation with its token ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-46).
+    - [ ] An acceptance the server refuses because of the account shows the same state instead of a generic error.
+    - [ ] Its story, =pages-auth-inviteaccept--another-account=.
+
+*** Verification
+    - test_name: an_invitation_for_another_email_offers_to_switch_account
+      description: Invitation details for alice@example.com while signed in as bob@example.com; the VM exposes the mismatch with both emails and a switch action whose target keeps the token. Control: signed in as alice@example.com, Accept invitation is the primary action.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/auth/invite-accept-page-vm.ts - =signInHref=, the page's states.
+    - webui/shared/src/components/sign-in/InviteAcceptView.tsx - the card.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's VM, which has no account-mismatch state.
