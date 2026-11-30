@@ -165,8 +165,13 @@ async fn test_grok_login_verification() {
     let adapter = GrokAdapter::new();
     let page = launch_with_profile("grok-main").await?;
 
-    let result = adapter.verify_login(&page).await;
-    // Check for X profile avatar or sign-in links
+    // `grok-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
 }
 ```
 

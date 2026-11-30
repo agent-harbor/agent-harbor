@@ -101,7 +101,8 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
-import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { ConversationFeed } from '../../components/task-details/ConversationFeed';
+import type { ConversationTurnLike } from '../../lib/conversation-events';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { SudoApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard';
 import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
@@ -247,7 +248,10 @@ function TaskDetailsNotFoundState(): JSX.Element {
   );
 }
 
-function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDto }): JSX.Element {
+function ChatConversationHistoryView(props: {
+  detail: ChatHistorySessionDetailDto;
+  turns: readonly ConversationTurnLike[];
+}): JSX.Element {
   const accountBadge = () => props.detail.accountEmail || props.detail.profileName || null;
 
   return (
@@ -306,27 +310,12 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         </div>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto py-2" data-testid="chat-conversation-turns-list">
-        <For each={props.detail.turns}>
-          {(turn, index) => (
-            <ConversationTurnCard
-              index={index()}
-              speaker={turn.role}
-              role={turn.role}
-              mine={turn.role === 'user'}
-              content={turn.content}
-              model={turn.model}
-              timestamp={turn.timestamp}
-              citations={turn.citations}
-            />
-          )}
-        </For>
-        <Show when={props.detail.turns.length === 0}>
-          <div class="py-8 text-center text-xs text-muted">
-            No conversation turns recorded for this session.
-          </div>
-        </Show>
-      </div>
+      {/* The chat's turns drawn by the agent activity feed (activity-feed.md): one renderer. */}
+      <ConversationFeed
+        conversationId={props.detail.id}
+        turns={props.turns}
+        class="min-h-0 flex-1"
+      />
     </div>
   );
 }
@@ -354,6 +343,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     filesListPinned,
     events,
     activeChatSession,
+    activeChatTurns,
     branchOptions,
     forkTitleName,
     capabilities,
@@ -1435,7 +1425,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           center={
             <Show
               when={!activeChatSession()}
-              fallback={<ChatConversationHistoryView detail={activeChatSession()!} />}
+              fallback={
+                <ChatConversationHistoryView
+                  detail={activeChatSession()!}
+                  turns={activeChatTurns()}
+                />
+              }
             >
               <>
                 <Present when={timelineSeek()}>

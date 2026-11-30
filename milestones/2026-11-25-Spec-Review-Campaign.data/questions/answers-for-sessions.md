@@ -1,4 +1,8 @@
-<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint -->
+<!-- cspell:ignore desribed -->
+
+<!-- cspell:words capchas granual -->
+
+<!-- cspell:ignore runquota CTFS dinit ctfs Ungate ungate reactivations gset GDAP ENISA's ENISA enisa EDPB Bitwarden Bitwarden's Zitadel's unreplayable uncacheable snda signups runquota's RQSP replayability rebalances querypressure PARTUUID onprem memwrites liburing Kleppmann empting dpas clawback authorises anonymization agetty infromation cometitive sigaltstack debugserver sigprocmask sigreturn sigsuspend filemap undiscounted BEAMREC JSREC PHPREC PYREC RBREC geid redispatching Permille Recint splitmix -->
 
 # Answers for sessions
 
@@ -975,3 +979,194 @@ proposals show` prints the target, and an approval approves that target.
 - Drafted wording, verbatim from `Q-972.md`:
 
   **Recommendation.** (a). Drafted wording for §"Known red", replacing its last paragraph: "Until case B is decided, the Linux leg treats exactly one failure as known: case B's `medWrite > PerturbLimitPermille` assertion in `nim-shm-lease`'s observation integration gate. The job passes with that failure alone, and it names the case B record in its summary. Any other failure, including case B failing on another assertion, fails the job. The exception ends when that record closes."
+
+### Q-962 — reprobuild knows its own older hook bodies and migrates them itself (2026-11-30)
+
+- Decision (operator: "Well, why doesn't reprobuild itself gain knowledge of its previous versions, so it can safely migrate older hooks?"): reprobuild records the hook bodies (or contract tokens) of its previous builds and, in
+  `ensure`, replaces a managed body it proves older on its own, at shell entry too. A body it cannot prove older
+  (unknown, possibly newer) is still refused. The EVM installer's legacy-set proof moves into reprobuild, and the EVM
+  installer stops passing `--re-anchor`.
+- Applies to: reprobuild-pm `spec/CLI/hooks.md` (`:45` plain `ensure`, `:109` § Re-anchoring Flag, `:510-516` and
+  `:628-633` the motivation, `:538-541` the writer-versus-runner guard, which still applies); codetracer-pm
+  `spec/Testing/EVM-Portable-Standard-Hooks.md` § "Reprobuild v0.2.35 successor: deliberate re-anchoring" (lines
+  185-255: the legacy-set check and the `--re-anchor` call are removed, and the section points to reprobuild's
+  migration); the reprobuild hook installer; inbox d044 Q2.
+- **For the session:** confirm that the set of known older bodies can be derived from reprobuild's own release
+  history (each release's generated bodies and contract tokens), so that the set is produced by the build and not
+  maintained by hand.
+- Drafted wording, `hooks.md` § `ensure` (after the sentence that `ensure` "never replaces a managed body that
+  demands a contract token this build does not generate"):
+
+  > The exception is a body this build knows to be older. Each build carries the set of managed hook bodies, with
+  > their contract tokens, that earlier reprobuild releases generated. A managed body that equals one of them was
+  > written by an older build, so `ensure` replaces it with this build's body and reports `migrated-older-body`. It
+  > does so from any caller, shell entry included. A body in no known set may have been written by a newer build:
+  > it is left byte-for-byte and reported `refused-foreign-contract`, as before. The writer-versus-runner guard
+  > applies to a migration as to any other replacement.
+
+  and § Re-anchoring Flag, replacing "Never passed by any generated or shell-entry caller.":
+
+  > It replaces bodies whose writer this build cannot identify, so it is a deliberate act: never passed by any
+  > generated or shell-entry caller. Bodies of known older builds need no flag; `ensure` migrates them.
+
+### Q-976 — Keyed hash + chain cap (2026-11-30)
+
+- Decision: the live correlation index keeps G6's worst-case insert bound: H1 mixes a random per-member `hash_key` into splitmix64, and an insert that would lengthen a chain past `max_chain` blocks splits that bucket at once, so no insert moves more than `max_chain` blocks (`max_chain` chosen by the benchmark rerun).
+- Applies to: `questions/inbox/d050.md` Q2 (ctfs-keyed-families.md §1 G6, §5.3, §5.8.4). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-976.md`:
+  - **Drafted wording (option 1),** for §5.3's H1 row: "splits one bucket per insert, and an insert
+    that would lengthen a chain past `max_chain` blocks splits that bucket at once; with a
+    per-container hash key, no insert moves more than `max_chain` blocks". For §5.8.0 "The hash":
+    "H1 mixes the member's 64-bit `hash_key`, drawn at random when the member is created, into
+    splitmix64 before taking the bucket." For §5.8.4 Insert, a step 3: "If `b`'s chain would exceed
+    `max_chain` blocks, split `b` before appending." `max_chain` is chosen by the benchmark rerun.
+  - **Gap plan once answered.** An issue in codetracer-trace-format-spec (public, so citing only
+    public documents) for the spec and both writers, held in `ledger-waiting.json` while the bound is
+    reached.
+
+### Q-965 — every supported agent is captured; no-capture is diagnostics only (2026-11-30)
+
+- Decision: the second-revision option 1. Every supported agent's LLM traffic is captured; a command no capture route
+  wraps is unsupported; `--no-monitoring` (and capture turned off) remain diagnostics modes whose feed shows rows
+  without source facts, as FST-B-12 states. No "Show source event" row-menu item is added.
+- Applies to: agent-harbor `specs/LLM-Traffic-Sources.md:168-190` (remove the stale amp example, see
+  `specs/3rd-Party-Agents/Amp.md:376`; state that a command no capture wraps is unsupported),
+  `specs/Design-System/WebUI/activity-feed-gui.md` FST-B-11/12 (unchanged), `specs/AHR-Event-Fusion.md:1626-1640`
+  and `:1743-1749` (unchanged), inbox d045 Q2.
+- Drafted wording (`LLM-Traffic-Sources.md`, replacing the "a command no capture wraps" case and its amp example):
+
+  > Every supported agent runs with its model traffic captured, through the route its integration names (an
+  > environment proxy, the local TLS endpoint, trust injection or the interpose shim). An agent no route can capture
+  > is not supported. A session runs uncaptured only by choice, in a diagnostics mode: `--no-monitoring`
+  > (`monitoring_disabled`) or capture turned off (`capture_not_requested`); its feed rows carry no source facts
+  > (activity-feed-gui.md FST-B-12).
+
+### Q-987 — captcha caps per organization and per user, on one server ledger (2026-11-30)
+
+- Decision (operator: "I think agent harbor should support both per-org caps and per-user caps"): an organization and a user can each set a monthly cap; both are enforced on the server in
+  one transactional ledger, so a solve is reserved only when it fits both. **The overcharge response is the
+  drafter's proposal** (kept from the recommendation; the operator did not address it): a provider that reports a
+  cost above `max-cost-per-solve-minor` is suspended for the rest of the month.
+- Applies to: agent-harbor `specs/Browser-Automation/Browser-Command.md` § "Solving a captcha" step 5;
+  `specs/Configuration.md` § `[captcha-solver]` (which layers may set which cap); `crates/ah-cli/src/browser_captcha.rs`
+  (`SpendLedger`, today a per-daemon file) and a server endpoint; inbox d057 Q1.
+- Drafted wording (Browser-Command.md, step 5, replacing the ledger sentence):
+
+  > The check and the reservation are one transaction on the captcha ledger on the server (per provider, currency
+  > and month), which every daemon spends through. A solve is reserved only when it fits both the organization's
+  > cap and the requesting user's cap, whichever of them are set; a daemon that cannot reach the server refuses
+  > (`cap_unavailable`) rather than spend unreserved.
+
+  and after "the cost it reports replaces the reservation" (the drafter's proposal):
+
+  > A reported cost above `max-cost-per-solve-minor` is counted as charged, audited as `captcha_overcharged`, and
+  > suspends the provider: every later captcha of the month goes to the person until an administrator re-enables it.
+
+  In `Configuration.md` § `[captcha-solver]`: the organization's layer sets the organization's cap, the user's layer
+  the user's cap; each is checked on its own.
+
+- **Widened by the operator, 2026-11-30 (batch 24):** "the caps are not just for capchas. I meant for most kind of
+  caps". Every spend or usage cap Agent Harbor offers (model spend, captcha, compute and so on) can be set per
+  organization and per user, both enforced on the server, so an action must fit both. The captcha wording above is
+  the first instance. The cap specs this applies to (agent-harbor `origin/agents`):
+  - `specs/Spend-Circuit-Breakers.md` (model spend caps and their circuit breakers);
+  - `specs/Browser-Automation/Browser-Command.md` § "Solving a captcha" (the captcha cap above);
+  - `specs/Workspace-Templates.md` (`monthly_spend_cap_usd`, lines 309 and 446);
+  - `specs/Fleet-Balance/Compute-Remedies.md` (`monthly-cap` for compute remedies, lines 88 and 190);
+  - `specs/Cloud-VM-AWS-Account-Contract.md` (`budget.cap`, today per team, line 197);
+  - `specs/Configuration.md` (which configuration layers may set each cap);
+  - `specs/Department-SaaS-Connectors.md` (spend capabilities, line 4753) and `specs/REST-Service/API.md` (sessions
+    paused on a budget cap, line 3144).
+    `specs/Account-Limits-Dashboard.md` shows providers' own usage limits, which Agent Harbor does not set, so it is
+    out of scope. The platform specs were not searched here (the platform checkout was not available to this
+    session); the follow-up session searches them too. Each cap gains an organization value and a user value, with
+    a server-side ledger that reserves against both.
+
+### Q-977 — fine-grained steps are ordinary steps; line or column stepping is a replay policy (2026-11-30)
+
+- Decision (operator: "What is a refinement exactly? I think the recording should have the granual steps. It's a
+  movement policy in the replay engine whether step acts as a step over the line or a step within line."): the
+  recording stores each fine-grained (column-level) stop as an ordinary step; the separate column-refinement kind
+  (`DeltaColumn`, tag 7, "not a logical step") goes. Whether "Next" moves to the next line or to the next stop within
+  the line is a movement policy of the replay engine. `logicalStepCount` and step numbering count every fine-grained
+  step.
+- Applies to: codetracer-trace-format-spec `trace-events.md` § "Encoding Rules" and § "Recorder Integration — Staging
+  Values" (the refinement record), the replay engine's stepping specification (the session locates the section that
+  defines "Next"), the recorders that emit column stops, inbox d052 Q1. A format change: the session also states how
+  traces written with `DeltaColumn` are read.
+- Drafted wording (`trace-events.md` § "Encoding Rules", replacing the column-refinement paragraph):
+
+  > Every recorded stop is a step, whether the recorder stops once per line or at several columns of one line. A
+  > step is written as `AbsoluteStep` or `DeltaStep` by the rule above; there is no separate column record. The
+  > recording does not decide what "Next" means: the replay engine's movement policy chooses whether a step command
+  > moves to the next line or to the next stop within the line.
+
+  and in the replay stepping specification:
+
+  > **Movement policy.** "Next" moves by line (to the first step on a different line, or on a later call of the same
+  > line) or by stop (to the next step), as the user's stepping mode chooses. Step numbers count every step.
+
+### Q-978 — a writer is dead only when its process is gone (2026-11-30)
+
+- Decision (operator: "The reader should not end up concluding that the writer is dead in this situation. This is
+  the bug. We need a smarter protocol for figuring this stuff out."): a reader never declares a writer dead while the
+  writer's process exists. Liveness is decided by process identity (pid plus start time, or an OS process handle:
+  `pidfd` on Linux, a kqueue `EVFILT_PROC` filter on macOS, a process handle on Windows), never by heartbeat age
+  alone; the heartbeat reports only progress. A writer checks its slot before each seal and stops if it was marked
+  dead (self-fence), as a defence. **The protocol details need design by the spec owner**, above all the case the
+  heartbeat covers today: a writer in another pid namespace whose pid the reader cannot judge.
+- Applies to: codetracer-trace-format-spec `ctfs-container.md` § 6 writer liveness, the "Hosted" bullet
+  (lines 1318-1325), `codetracer-trace-format-nim`'s heartbeat thread, inbox d052 Q2.
+- Drafted wording (the "Hosted" bullet, replacing "The writer is dead when ... or when its heartbeat is older than
+  10 seconds ..."):
+
+  > The writer is dead only when its process is gone: a comparable pid and start time no longer name it, or the OS
+  > handle the reader holds on it (a `pidfd`, a kqueue process filter, a process handle) reports its exit. A stale
+  > heartbeat alone never makes a writer dead; it marks the writer as making no progress. A writer whose process the
+  > reader cannot judge (another pid namespace) is not taken over; how such a reader learns of its exit is to be
+  > designed. Before each seal a writer reads its own slot and stops if it has been marked dead.
+
+### Q-1203 — hosted CodeTracer sessions: UI heartbeat plus an idle budget (2026-11-30)
+
+- Decision: an open, visible tab with recent user input keeps a hosted CodeTracer session alive; a hidden or idle tab
+  suspends it after a configurable idle budget, and the session resumes from the tab.
+- Applies to: the hosted CodeTracer session specs (no keep-alive or idle rule exists yet; the session finds the owning
+  spec, likely the CodeTracer cloud or collaboration spec, and writes one), the web UI's heartbeat, and billing.
+- Drafted wording (for the owning spec, a new "Keep-alive" section):
+
+  > A hosted session stays running while one of its tabs is visible and has had user input within the idle budget
+  > (`session.idle-budget`, configurable). The tab sends a heartbeat while it is visible. A session whose tabs are
+  > all hidden or idle for longer than the idle budget is suspended, keeping its state; opening or touching its tab
+  > resumes it.
+
+### Q-969 — ReproOS names harness requirements; Agent Harbor implements them (2026-12-01)
+
+- Decision (operator, verbatim in `Q-969.md`; its last sentence: "Agent harbor is the default agentic harness for
+  all AI features desribed in the ReproOS specs"): ReproOS specs name only the requirements and contracts an agentic
+  harness must meet: what the agent may access, where its model traffic may go, and its sandbox. Agent Harbor is the
+  default harness and meets them through its configurable workspaces, its LLM proxy and its sandbox. ReproOS
+  components do not implement those duties, so ReproOS gets no host-mediated egress. ReproOS may stay open to other
+  harnesses through the same requirements.
+- Applies to: reprobuild-pm `spec/ReproOS-Agent-Integration-Protocol.md` (§ Capabilities, § Privacy, the provider
+  sandbox at lines 96-103 and 159-160, the local-versus-remote indicator at line 798) and the related ReproOS agent
+  specs; the Q-969 record; inbox d046 Q4. The earlier drafted `remix.submit` fix (a plan names the resolved registry
+  origin and account, never an alias) is independent of this and still applies.
+- **Follow-up work:** audit the ReproOS agent-integration specs for responsibilities that duplicate Agent Harbor's
+  (workspace access, model-traffic routing, sandboxing) and rewrite each as a harness requirement that names the
+  contract, with Agent Harbor's mechanism cited as the default implementation.
+- Drafted wording (a new section in `ReproOS-Agent-Integration-Protocol.md`, before § Capabilities):
+
+  > **The agentic harness.** Every AI feature this specification describes runs inside an agentic harness. Agent
+  > Harbor is the default harness. ReproOS states what a harness must guarantee and does not implement it: the agent
+  > reads only the files its workspace grants; its model traffic goes only to services the user's policy names and
+  > passes through a proxy that enforces that policy; and it runs in a sandbox that denies everything the grants do
+  > not name. Agent Harbor meets these through its configurable workspaces, its LLM proxy and its sandbox. Another
+  > harness may be used if it meets the same requirements.
+
+### Q-988 — Any exit while incomplete (2026-12-01)
+
+- Decision: the relaunch watchdog restarts an agentic supervisor after any exit while the campaign is incomplete, a clean exit included, up to the bounded number of relaunches (default 3, a proposal); heartbeat-based stall detection is left to a later decision.
+- Applies to: `questions/inbox/d057.md` Q2 (specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs). The drop's text follows verbatim: options with consequences, recommendation and drafted wording.
+- Drafted wording, verbatim from `Q-988.md`:
+
+  **Drafted wording** (new subsection in `specs/Long-Horizon-Task-Execution.md`, linked from ai-workflow.md): "**Relaunch watchdog.** The process that starts an agentic supervisor watches it. When the supervisor exits, cleanly or not, the watchdog asks the campaign-complete probe; if the campaign is not complete it relaunches the supervisor, which resumes from the durable ledger, up to `max_relaunches` times (default 3; 0 disables). A relaunch is recorded in the ledger with the exit status that caused it."

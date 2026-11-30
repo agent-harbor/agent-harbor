@@ -15,6 +15,7 @@ class Slugs(unittest.TestCase):
     def test_next_number_is_the_largest_used_not_the_row_count(self):
         rows = [["d001", "h", "p", "b", "x"], ["d083", "h", "p", "b", "x"], ["d084b", "h", "p", "b", "x"]]
         self.assertEqual(d.next_number(rows), 84)
+        self.assertEqual(d.next_number([["r15d007", "h", "p", "b", "x"], ["r15d012b", "h", "p", "b", "x"]]), 12)
         self.assertEqual(d.next_number([]), 0)
 
 
