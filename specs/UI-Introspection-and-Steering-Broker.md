@@ -274,14 +274,6 @@ that needs frames consumes them from it, and none opens the camera itself.
 - **No second opener.** A consumer that finds no owner on its device asks
   the user to start one and does not open the camera itself.
 
-> **Pending cross-reference.** [Eye-Tracking.md](Eye-Tracking.md)
-> § Privacy and Consent still keeps the `webcam` source's frames inside the
-> front-end process. The matching change (the `webcam` source reads its
-> frames from this camera owner and never opens the camera itself) is with
-> that spec's owner for agreement (2026-11-30, through voice-mgr). Until it
-> lands, a front-end with a webcam gaze source is the camera owner of its
-> device.
-
 _Approved 2026-11-30 by ZK (notif-routing question 6, revised)._
 
 ## 3. Operations Allowed vs. Disallowed
