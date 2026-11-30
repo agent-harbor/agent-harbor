@@ -141,6 +141,19 @@ fn enablement_file_path() -> Option<PathBuf> {
     std::env::var_os("AH_PLUGIN_HOST_ENABLEMENT_FILE").map(PathBuf::from)
 }
 
+/// The option values the host enablement file holds for `plugin` of
+/// `tenant`: what the supervised host last read (its projection of
+/// `extensions.<plugin>.options`, plus every `plugin/options` sent since),
+/// unresolved; `None` without a configured file, or when the file names no
+/// options for that pair (the plugin then has only its declared defaults).
+/// `repositories.read` checks a plugin's interest against these
+/// (`crate::plugin_repositories`).
+pub fn host_file_options(tenant: &str, plugin: &str) -> Option<Map<String, Value>> {
+    let path = enablement_file_path()?;
+    let _guard = HOST_FILE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    read_host_file(&path).options.get(tenant)?.get(plugin).cloned()
+}
+
 /// Serialize the current registry to the host enablement file (if one is
 /// configured), so the next host (re)spawn discovers the up-to-date enablement.
 ///
@@ -472,6 +485,11 @@ pub async fn reload_plugin_options(
         changes
     })?
     .unwrap_or_default();
+    if !changes.is_empty() {
+        // RSF-M3: a plugin's interests follow its options; release those the
+        // new options no longer name (`crate::plugin_repositories`).
+        tokio::spawn(crate::plugin_repositories::reconcile_plugin_interests());
+    }
     if let Some(sup) = crate::plugin_host_supervisor::current_supervisor() {
         for change in &changes {
             info!(

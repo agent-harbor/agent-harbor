@@ -40,6 +40,10 @@ import type {
   HostToWorker,
   IntentsErrorCode,
   PluginSession,
+  RepositoriesErrorCode,
+  RepositoriesQuery,
+  RepositoryRelationQuery,
+  RepositoryState,
   SessionsErrorCode,
   SessionsQuery,
   WorkerToHost,
@@ -252,6 +256,25 @@ export interface LiveServiceHostOptions {
    */
   sessionsSource?: (request: SessionsRequest) => Promise<SessionsAnswer>;
   /**
+   * Where a granted plugin's `ctx.repositories.query` is answered (protocol
+   * 1.7, `repositories.read`): the live host (`serve.ts`) asks the core over
+   * its `repositories/query` → `repositories/result` round-trip. Called only
+   * after the broker authorized the capability for the worker's tenant; never
+   * for a shared-tier worker. Without it every read is refused as
+   * `unavailable`.
+   */
+  repositoriesSource?: (request: RepositoriesRequest) => Promise<RepositoriesAnswer>;
+  /**
+   * Where a granted plugin's `ctx.repositories.registerInterest` goes
+   * (protocol 1.7): the live host asks the core over its
+   * `repositories/register` → `repositories/register-result` round-trip, and
+   * the core checks the plugin's options and the cap. Never called for a
+   * shared-tier worker. Without it every registration is `unavailable`.
+   */
+  repositoryInterestSource?: (
+    request: RepositoryInterestRequest,
+  ) => Promise<RepositoryInterestAnswer>;
+  /**
    * The providers the core implements (protocol 1.6), listed to consumers that
    * require the interface at minor 1 or later. Default: the recorded
    * `core:github` when the environment selects one (tests), else the core
@@ -321,6 +344,65 @@ export type SessionsAnswer =
   | { ok: true; sessions: PluginSession[] }
   | { ok: false; code: SessionsErrorCode; error: string };
 
+/**
+ * One `repositories.read` request the host forwards to the core (protocol
+ * 1.7): a plugin the broker granted the capability asks about one repository
+ * of the tenant its worker runs for. The host has already checked the grant,
+ * the tier and the request's shape; the core canonicalizes the URL.
+ */
+export interface RepositoriesRequest {
+  pluginId: string;
+  tenant: string;
+  url: string;
+  relations: RepositoryRelationQuery[];
+}
+
+/** The core's answer to a {@link RepositoriesRequest}, or why it refused. */
+export type RepositoriesAnswer =
+  | { ok: true; state: RepositoryState }
+  | { ok: false; code: RepositoriesErrorCode; error: string };
+
+/** One interest registration the host forwards to the core (protocol 1.7). */
+export interface RepositoryInterestRequest {
+  pluginId: string;
+  tenant: string;
+  url: string;
+}
+
+/** The core's answer to a {@link RepositoryInterestRequest}. */
+export type RepositoryInterestAnswer =
+  | { ok: true; canonical: string }
+  | { ok: false; code: RepositoriesErrorCode; error: string };
+
+/** The longest repository URL a plugin may name, in bytes (the protocol's limit). */
+export const REPOSITORY_URL_MAX_BYTES = 2048;
+/** The most relations one query may ask for (the protocol's limit). */
+export const REPOSITORY_RELATIONS_MAX = 64;
+
+/**
+ * The relations of a `ctx.repositories.query`, reduced to their fields, or
+ * `undefined` when one is not a relation (an unknown kind, a revision that is
+ * not a non-empty string) or there are more than
+ * {@link REPOSITORY_RELATIONS_MAX}. The core checks them again.
+ */
+export function relationsOf(value: unknown): RepositoryRelationQuery[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > REPOSITORY_RELATIONS_MAX) return undefined;
+  const out: RepositoryRelationQuery[] = [];
+  const rev = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+  for (const item of value as unknown[]) {
+    const r = (item ?? {}) as Record<string, unknown>;
+    if (r['kind'] === 'ahead-behind' && rev(r['a']) && rev(r['b'])) {
+      out.push({ kind: 'ahead-behind', a: r['a'], b: r['b'] });
+    } else if (r['kind'] === 'contains' && rev(r['tip']) && rev(r['commit'])) {
+      out.push({ kind: 'contains', tip: r['tip'], commit: r['commit'] });
+    } else {
+      return undefined;
+    }
+  }
+  return out;
+}
+
 /** Whether `status` can be a session status word (the core's `is_status_word`). */
 export function isStatusWord(status: string): boolean {
   return /^[a-z0-9_-]{1,32}$/.test(status);
@@ -369,6 +451,12 @@ export class LiveServiceHost {
   private readonly sessionsSource:
     | ((request: SessionsRequest) => Promise<SessionsAnswer>)
     | undefined;
+  private readonly repositoriesSource:
+    | ((request: RepositoriesRequest) => Promise<RepositoriesAnswer>)
+    | undefined;
+  private readonly repositoryInterestSource:
+    | ((request: RepositoryInterestRequest) => Promise<RepositoryInterestAnswer>)
+    | undefined;
   private readonly coreProviders: CoreProviderDecl[];
   private readonly coreServiceSource: CoreServiceSource | undefined;
   private readonly intentsSource: ((request: IntentRequest) => Promise<IntentAnswer>) | undefined;
@@ -408,6 +496,8 @@ export class LiveServiceHost {
     this.onConsumerActivity = opts.onConsumerActivity;
     this.onOptionDiagnostic = opts.onOptionDiagnostic;
     this.sessionsSource = opts.sessionsSource;
+    this.repositoriesSource = opts.repositoriesSource;
+    this.repositoryInterestSource = opts.repositoryInterestSource;
     // A recording the environment selects (tests only) answers `core:github`
     // in-process; otherwise the core providers are the ones the supervisor named.
     const recorded =
@@ -830,6 +920,13 @@ export class LiveServiceHost {
       case 'sessionsQuery':
         void this.answerSessions(rec, m.reqId, m.query);
         break;
+      // --- Protocol 1.7: repositories.read ---
+      case 'repositoriesQuery':
+        void this.answerRepositories(rec, m.reqId, m.url, m.query);
+        break;
+      case 'repositoriesRegister':
+        void this.answerRepositoryInterest(rec, m.reqId, m.url);
+        break;
       // --- Protocol 1.5: the intents layer ---
       case 'intentRun':
         void this.answerIntent(rec, m.reqId, m.url, m.viewer);
@@ -962,6 +1059,120 @@ export class LiveServiceHost {
     }
     if (!answer.ok) return refuse(answer.code, answer.error);
     this.post(rec, { type: 'sessionsResult', reqId, ok: true, sessions: answer.sessions });
+  }
+
+  /**
+   * Answer a worker's `ctx.repositories.query` (protocol 1.7): the broker
+   * authorizes `repositories.read` for the worker's context first (a
+   * shared-tier worker is refused before any grant is read, a plugin without
+   * the declaration is not granted), a URL or relations of the wrong shape are
+   * `invalid`, then the {@link repositoriesSource} is asked for the worker's
+   * own tenant only. Every outcome answers the worker exactly once.
+   */
+  private async answerRepositories(
+    rec: WorkerRec,
+    reqId: string,
+    url: unknown,
+    query: RepositoriesQuery | undefined,
+  ): Promise<void> {
+    const refuse = (code: RepositoriesErrorCode, error: string) =>
+      this.post(rec, { type: 'repositoriesResult', reqId, ok: false, code, error });
+    const auth = this.caps.authorize(rec.ctx, { kind: 'repositories.read' });
+    if (!auth.ok) {
+      return refuse(
+        auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
+        auth.reason === 'not-granted'
+          ? `${auth.detail} (its manifest must declare "capabilities": { "repositories": ["read"] })`
+          : auth.detail,
+      );
+    }
+    const tenant = rec.ctx.tenant;
+    if (tenant === undefined) {
+      // `authorize` already refuses a shared context; kept so the tenant below is typed.
+      return refuse('shared-tier', `shared-tier plugin ${rec.pluginId} has no tenant`);
+    }
+    if (
+      typeof url !== 'string' ||
+      url.length === 0 ||
+      Buffer.byteLength(url, 'utf8') > REPOSITORY_URL_MAX_BYTES
+    ) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} named a repository URL that is not a string of 1 to ${REPOSITORY_URL_MAX_BYTES} bytes`,
+      );
+    }
+    const relations = relationsOf(query?.relations);
+    if (relations === undefined) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} asked for relations that are not at most ${REPOSITORY_RELATIONS_MAX} ahead-behind or contains relations of two revisions`,
+      );
+    }
+    if (!this.repositoriesSource) {
+      return refuse('unavailable', 'this plugin host has no repository state source');
+    }
+    let answer: RepositoriesAnswer;
+    try {
+      answer = await this.repositoriesSource({ pluginId: rec.pluginId, tenant, url, relations });
+    } catch (err) {
+      return refuse('failed', `reading the repository state failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, { type: 'repositoriesResult', reqId, ok: true, state: answer.state });
+  }
+
+  /**
+   * Answer a worker's `ctx.repositories.registerInterest` (protocol 1.7):
+   * the same grant, tier and URL checks as a query, then the
+   * {@link repositoryInterestSource} asks the core, which checks the
+   * plugin's options and the cap. Every outcome answers the worker once.
+   */
+  private async answerRepositoryInterest(
+    rec: WorkerRec,
+    reqId: string,
+    url: unknown,
+  ): Promise<void> {
+    const refuse = (code: RepositoriesErrorCode, error: string) =>
+      this.post(rec, { type: 'repositoriesRegistered', reqId, ok: false, code, error });
+    const auth = this.caps.authorize(rec.ctx, { kind: 'repositories.read' });
+    if (!auth.ok) {
+      return refuse(
+        auth.reason === 'shared-denied-tenant-resource' ? 'shared-tier' : 'not-granted',
+        auth.reason === 'not-granted'
+          ? `${auth.detail} (its manifest must declare "capabilities": { "repositories": ["read"] })`
+          : auth.detail,
+      );
+    }
+    const tenant = rec.ctx.tenant;
+    if (tenant === undefined) {
+      return refuse('shared-tier', `shared-tier plugin ${rec.pluginId} has no tenant`);
+    }
+    if (
+      typeof url !== 'string' ||
+      url.length === 0 ||
+      Buffer.byteLength(url, 'utf8') > REPOSITORY_URL_MAX_BYTES
+    ) {
+      return refuse(
+        'invalid',
+        `plugin ${rec.pluginId} named a repository URL that is not a string of 1 to ${REPOSITORY_URL_MAX_BYTES} bytes`,
+      );
+    }
+    if (!this.repositoryInterestSource) {
+      return refuse('unavailable', 'this plugin host has no repository state source');
+    }
+    let answer: RepositoryInterestAnswer;
+    try {
+      answer = await this.repositoryInterestSource({ pluginId: rec.pluginId, tenant, url });
+    } catch (err) {
+      return refuse('failed', `registering the interest failed: ${String(err)}`);
+    }
+    if (!answer.ok) return refuse(answer.code, answer.error);
+    this.post(rec, {
+      type: 'repositoriesRegistered',
+      reqId,
+      ok: true,
+      canonical: answer.canonical,
+    });
   }
 
   /**
