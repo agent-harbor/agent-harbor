@@ -375,15 +375,17 @@ executive-summary publish` after `ah agent executive-summary check`
 
 ### ☐ Operator message distillation (`Fork-to-Distill`)
 
-- **Where it runs.** Forked from the Manager session immediately after an operator message turn
-  (`FM-AREQ28`), reusing 100% of the Manager's warm prompt cache.
-- **Injected context.** `{{OPERATOR_MESSAGE}}` and `{{RECENT_CONVERSATION_TURNS}}`;
+- **Where it runs.** A Manager session spawned from the journal seed immediately after an
+  operator message turn (`Spawn-to-Distill`, `FM-AREQ28`), reading the seed from the prompt cache.
+- **Injected context.** `{{OPERATOR_MESSAGE}}`, its author `{{MESSAGE_AUTHOR}}` (person, role
+  and the role's grants per governed project) and `{{CONVERSATION_ID}}`, and
+  `{{RECENT_CONVERSATION_TURNS}}`;
   `{{GOVERNED_REPOS}}` and `{{SPEC_ROOT}}`; the workspace Manager behavior paths (`AGENTS.md`,
   `.ah/manager/*.md`, `.ah/autonomy.md`); the current host identifier `{{HOSTNAME}}` and
   `.ah/host-memory/{{HOSTNAME}}.md` path; the distillation governance policy
   (`post-hoc-review` vs. `require-approval`), and, for AREQs, the approval
   policy (`[areq-ledger] approval`), the user's expertise profile
-  (`.ah/memory/expertise.md`) and the org roles, which together decide each
+  (`{{EXPERTISE_PROFILE_PATH}}`, default `.ah/memory/expertise.md`) and the org roles, which together decide each
   card's status, provenance and approver
   ([Manager-Agent.md → FM-AREQ50](Manager-Agent.md#fm-areq50-the-approval-policy-decides-which-areqs-land-approved)).
 - **Desired outcome.** Evaluate whether the operator's message contains durable statements not
@@ -397,8 +399,10 @@ executive-summary publish` after `ah agent executive-summary check`
      the target file, apply the minimal edit (or stage a pending approval card when `approval =
 "require-approval"`), record a short Manager Journal entry citing the file path, and notify the
      Manager session (`ah agent command message` + automatic `ah agent monitor` file delta).
-- **Context sufficiency.** The fork inherits the Manager's full conversation, Workspace Index,
-  and behavior files, and is given the exact paths for all three destinations. ✔
+- **Context sufficiency.** The session is spawned from the journal seed (Workspace Index,
+  behavior files, journal; `FM-AREQ28`), so it holds no conversation of its own: the message,
+  its author and grants, and the conversation id arrive injected, and an invocation missing any
+  of them is not started. It is given the exact paths for all three destinations. ✔
 
 ### ☐ Stale conversation resumption
 

@@ -99,6 +99,8 @@ Check the developer's message against these three destinations **in strict order
 ## Injected Context
 
 - Developer message just received: {{OPERATOR_MESSAGE}}
+- Its author (`<person>/<role>`, the role's grants per governed project) and conversation id: {{MESSAGE_AUTHOR}} / {{CONVERSATION_ID}}
+- Developer expertise profile path: {{EXPERTISE_PROFILE_PATH}}
 - Recent conversation turns: {{RECENT_CONVERSATION_TURNS}}
 - Governed repositories and spec roots: {{GOVERNED_REPOS}} / {{SPEC_ROOT}}
 - Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}
