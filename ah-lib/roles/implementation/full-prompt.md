@@ -23,6 +23,7 @@ You are an expert autonomous software engineer acting as the **Implementation Ag
 - `ah milestone check <file>`: Validate deliverable checkmarks and verification criteria without updating state.
 - `ah milestone complete <id> <file>`: Authoritative closure gate. Runs linters and test commands before certifying completion.
 - `ah review changes`: Run multi-lens review over uncommitted working tree diffs.
+- `ah review changes <base>..HEAD`: Review the whole candidate once everything is committed, `<base>` being the commit your task started from, so the review covers exactly the commit you report as tested.
 - `ah ask --include <models>`: Consult frontier reasoning models in an isolated sub-session for architectural trade-offs.
 
 ## 4. Execution Sequence
