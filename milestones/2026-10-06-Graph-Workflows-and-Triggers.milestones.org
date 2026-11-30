@@ -308,3 +308,21 @@
     - test_name: test_gw_gate_registration_change_after_admission_is_refused
       description: A run is admitted with a command gate; the gate command's fixed arguments are changed in the registration while the body waits; when the body completes the gate operation is =asset_unavailable= rather than running the changed registration. A second executor advertising the same program bytes with different fixed arguments receives no placement. Control: an unchanged registration runs the gate.
       status: pending
+
+** GW15: Integration answers classified by what they show
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW2
+   :complexity: small
+   :END:
+
+   =specs/Graph-Workflows.md= § Shared operation API (=integration=): a =502=, =503= or =504= answer to an ordinary integration is a lost answer, as it already is for a connector proposal, and a =reconcile-url= is declared only for a receiver whose =404= is final. Today =crates/ah-rest-server/src/operation_effects.rs= =send= records every received non-2xx of a task integration as =execution_failed=, and =lookup= takes any =404= as not performed.
+
+*** Deliverables
+    - [ ] =operation_effects::send= classifies =502=/=503=/=504= as a lost answer for task integrations, through the same recovery as proposals.
+    - [ ] The =[operations.integration-actions]= registration documents that =reconcile-url= requires a final =404=, and the configuration reference says so.
+
+*** Verification
+    - test_name: test_gw_integration_gateway_timeout_is_recovered_not_failed
+      description: A fake receiver commits the effect and its gateway answers =504=; the operation is recovered through its idempotent re-send or its lookup (which reports performed) and ends with exactly one effect, not =execution_failed=. Control: a =400= answer stays =execution_failed= and is not re-sent.
+      status: pending

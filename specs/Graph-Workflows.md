@@ -195,14 +195,19 @@ const result = await sdk.waitOperation(operation);
   header carrying the operation's idempotency key, whether the receiver is
   `idempotent`, a `reconcile-url` lookup, timeout and response limit); the
   request supplies only `input`, so a payload cannot choose a target or a
-  credential. Each send is claimed first; a received answer is recorded as an
-  `effect_performed` receipt (non-2xx is `execution_failed`, never retried);
-  a request that never connected is `dispatch_failed`. An effect whose answer
-  was lost — the sender timed out, or stopped holding the claim — is
-  recovered only as the registration declares: re-sent under the same key to
-  an idempotent receiver, or looked up (`200` performed, `404` not performed
-  and sent once more); otherwise the operation is `blocked` with
-  `effect_ambiguous`. `POST /{operationId}/reconcile` (`performed` with a
+  credential. Each send is claimed first; a `2xx` answer is recorded as an
+  `effect_performed` receipt; any other answer is `execution_failed`, never
+  retried, except `502`, `503` and `504`, which are a gateway's or proxy's
+  and do not show whether the receiver acted, so they are a lost answer; a
+  request that never connected is `dispatch_failed`. An effect whose answer
+  was lost — the sender timed out, stopped holding the claim, or got a
+  gateway answer — is recovered only as the registration declares: re-sent
+  under the same key to an idempotent receiver, or looked up through a
+  `reconcile-url` (`200` performed, `404` not performed and sent once more).
+  The registration declares a lookup only for a receiver whose `404` is
+  final: it answers from the store the write commits to, and no write under
+  that key can still commit after it answers. Otherwise the operation is
+  `blocked` with `effect_ambiguous`. `POST /{operationId}/reconcile` (`performed` with a
   validated result, or `notPerformed` to attempt again) resolves it and is
   recorded as a receipt naming the role; `resume` refuses it. Redirects are
   never followed. [status:implemented]
@@ -230,11 +235,8 @@ const result = await sdk.waitOperation(operation);
   `crates/ah-rest-server/src/handlers/proposals.rs`): approving a proposal sends
   its held call (an MCP `tools/call`) with `operation_effects::send` to the
   action registered under the tool's name, with the proposal id as its idempotency
-  key, and recovers a lost answer by exactly the rules above (re-send to an
-  `idempotent` receiver, `reconcile-url` lookup, otherwise ambiguous and never
-  re-sent); for a proposal a `502`, `503` or `504` answer is also treated as a
-  lost answer, because a gateway in front of the connector may have forwarded
-  the call. A proposal is not a task `integration` operation, because a direct
+  key, and classifies answers and recovers a lost one by exactly the rules
+  above. A proposal is not a task `integration` operation, because a direct
   launch has no task; its durable record, and its effect's, is the proposal
   store (`connector_proposals` and the effect log `connector_proposal_effects`,
   [Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)),
