@@ -404,6 +404,14 @@ executive-summary publish` after `ah agent executive-summary check`
   its author and grants, and the conversation id arrive injected, and an invocation missing any
   of them is not started. It is given the exact paths for all three destinations. ✔
 
+### ☐ Conversation summary
+
+- **Injected context.** The conversation's id, title, origin, earlier summary, AREQs and turns,
+  and the id of the last turn the summary covers.
+- **Desired outcome.** A 4–12 line summary (asked, decided, open) of the conversation up to that
+  turn. The server stores it only if the conversation is still settled and its last turn is
+  still that one; otherwise it discards the summary, and the next settling summarizes again.
+
 ### ☐ Stale conversation resumption
 
 - **Where it runs.** When the operator sends a message to a Manager conversation thread that
