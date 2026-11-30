@@ -27,8 +27,9 @@ Goal: validate Playwright-driven automation that navigates `https://chatgpt.com/
   - At the OS level, confirm that either no user-facing Electron windows exist for the automation session or only a minimized/non-visible window exists (platform-specific).
   - Use Electron IPC to assert the internal automation window is alive (e.g., `webContents.isDestroyed() === false`) and has navigated to the expected Codex URL.
 - Visible required:
-  - Under stale/failed login scenarios or simulated UI drift, assert that the automation window is promoted to a visible `BrowserWindow` or attached to a visible `<webview>` in the Electron UI and is enumerated as a top-level window where possible.
-  - After the user completes login and automation resumes, assert the same window continues to be used (no session restart) and can be hidden again via IPC.
+  - Under simulated UI drift, assert that the automation window is promoted to a visible `BrowserWindow` or attached to a visible `<webview>` in the Electron UI and is enumerated as a top-level window where possible.
+  - After automation resumes, assert the same window continues to be used (no session restart) and can be hidden again via IPC.
+  - A login is never shown in the automation window (see Login Expectation Scenarios).
 
 OS helpers (CGWindowListCopyWindowInfo, `wmctrl`, Win32 `EnumWindows`, etc.) should be used when available to corroborate Electron IPC state but skipped when the environment cannot reliably report window state.
 
@@ -43,9 +44,9 @@ OS helpers (CGWindowListCopyWindowInfo, `wmctrl`, Win32 `EnumWindows`, etc.) sho
 Test cases should cover:
 
 - Known good login: `lastValidated` fresh and check passes → keep the automation window hidden.
-- Stale login: `lastValidated` older than `graceSeconds` → perform probe; if probe fails, show the automation window and wait for the user.
+- Stale login: `lastValidated` older than `graceSeconds` → perform probe; if probe fails, raise a login request, keep the automation window hidden and park automation.
 - No expectations configured: run hidden by default; do not block, but allow an override to show the window on demand.
-- Cookie present but selector absent: treat as not logged in (conservative), show the automation window and pause automation.
+- Cookie present but selector absent: treat as not logged in (conservative), raise a login request and park automation.
 
 ### UI Drift and Resilience
 
@@ -79,10 +80,11 @@ Goal: verify Electron automation wiring independent of provider logic.
   - Start `cloud-worker` with a disposable Agent Browser Profile.
   - Assert an Electron automation host process is spawned.
   - Assert via IPC that a hidden Codex window reached `https://chatgpt.com/codex`.
-- Test: "Login promotion and return to hidden"
+- Test: "Stale login raises a login request"
   - Seed the profile with a stale login expectation.
-  - Assert the automation window is shown to the user.
-  - After a test login flow, assert login expectations pass, the same window continues, and it can be hidden again.
+  - Assert a login request is raised, its surface is a system Chromium separate from the automation window, and the automation window stays hidden.
+  - After a test login on that surface, assert the session is carried into the automation profile and verified there for the expected account, and automation resumes in the same window.
+  - With a carry that fails, assert the request stays pending and automation does not resume.
 - Test: "Profile isolation via userData"
   - Run two sessions in parallel with different profiles.
   - Assert cookies/storage from one profile are not visible in the other.

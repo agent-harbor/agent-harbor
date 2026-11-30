@@ -181,6 +181,8 @@ and an implementer question for a question. Its prompt tells the Manager the fol
   context the operator needs, at the depth the operator's memory of the session calls for: a
   session the operator was in recently needs little, one they have not touched for a while needs
   more ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+- **The stakes, as a situation** (operator, 2026-11-30). The context names the personas or
+  software components involved and shows what each option does to them.
 - **The full power of Agent Harbor's feedback collection.** To frame a decision the Manager may
   use related specs, implementation files, screenshots, videos and mockups, and it may build
   interactive material: **HTML pages and rich forms** that the operator answers in place

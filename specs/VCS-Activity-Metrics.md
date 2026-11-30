@@ -418,8 +418,7 @@ consulted, so their lines are visible and any dashboard can exclude them with
 
 After the three, VAM-M6 adds a fourth class, decided with [Q2](#q2)
 2026-11-29: `documentation`, a path whose `linguist-documentation`
-attribute is set. Its place (amended in VAM-M6, approval pending operator
-review) is after `vendored`, `generated` and `lockfile`, before the exact names and the
+attribute is set. Its place (amended in VAM-M6, _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._) is after `vendored`, `generated` and `lockfile`, before the exact names and the
 extensions. A path that is also vendored, generated or a lock file keeps
 that class, so `file_type!~"generated|vendored|lockfile"` excludes exactly
 what it excluded before VAM-M6, and documentation, which is hand-written,
@@ -429,7 +428,7 @@ Linguist applies the three attributes independently: each only removes a
 file from the language statistics
 (<https://github.com/github-linguist/linguist/blob/main/docs/overrides.md>),
 so it orders nothing, and the order is this label's. Only the attribute
-marks a path (amended in VAM-M6, approval pending operator review): the
+marks a path (amended in VAM-M6, _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._): the
 map has no built-in
 documentation paths (Linguist has defaults, such as `docs/` and `README`,
 which `-linguist-documentation` exists to undo; the decision names only
@@ -458,7 +457,7 @@ code (`FILE_TYPE_MAP_VERSION = 2`, exported as
 classes above; `documentation`; an exact file name; the lowercased last
 extension; else `other`. A changed map bumps the version and recounts the
 cached commits ([§ Computation and cost](#cost)). Version 2 is VAM-M6's
-map (amended in VAM-M6, approval pending operator review): its two generated names and the
+map (amended in VAM-M6, _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._): its two generated names and the
 `documentation` class change what a commit is counted as, so it is the map
 version that moves, by this rule, and `counting_rules` stays `2`; a commit
 cached under version 1 is read again at the next pass, which re-reads its

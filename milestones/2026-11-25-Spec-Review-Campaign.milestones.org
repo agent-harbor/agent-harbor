@@ -1,0 +1,414 @@
+# cspell:ignore runquota wslock
+#+TITLE: Spec-Review Campaign Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Wait for the last clustering agent (remaining repos), then M1: merge the cluster proposals into master-table.md, verify every path against ~/m/dev and the agent-harbor submodules, and settle decisions D1-D9 with the operator
+  :last_updated: 2026-11-25
+  :current_milestone: M3
+  :END:
+
+Operator-approved campaign (2026-11-25) that repeatedly sends topic clusters of
+specifications to independent frontier reviewers (ChatGPT Pro and Gemini Deep
+Think through =ah ask --deep-think=) until no critical findings remain, as a
+dogfooding run of the =ah= tooling. It has three products: reviewed
+specifications, a measured answer to how a cluster should be handed to a
+reviewer, and an improved, project-agnostic provisional-issue guide.
+
+The work exceeds one session by a wide margin. **Every result is committed to
+this repository before the session moves on.** A session that restarts reads
+[[file:2026-11-25-Spec-Review-Campaign.data/README.md][the data directory's resume protocol]] first.
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: (1) Reviewed and converged specifications across every workspace spec repository, with findings filed through the provisional-issue process. (2) An experimentally grounded rule for how a spec cluster is delivered to an online reviewer (one packed file, separate attachments, or a zip). (3) =ah bundle=, =ah ask=, =ah spec refine= and the issue-hunting workflow changed to do what the experiment found works, with spec amendments first. (4) A provisional-issue guide in =ah-lib/= improved by this campaign's experience and kept project-agnostic.
+  :related_specs: [[file:../specs/Spec-Writing.md][Spec-Writing]], [[file:../specs/CLI/ai-workflow.md][CLI/ai-workflow]], [[file:../specs/Fleet-Balance/Issue-Hunting-Campaigns.md][Issue-Hunting-Campaigns]], [[file:../ah-lib/guides/Provisional-Issues.md][Provisional-Issues guide]], [[file:../specs/Agentic-Loop-Design-Insights.md][Agentic-Loop-Design-Insights]], [[file:../specs/Milestones-Files.md][Milestones-Files]]
+  :END:
+
+** Objectives
+
+1. **Coverage.** Every workspace spec repository is partitioned into
+   reviewable clusters (about 30K to 150K tokens, one expert persona each) and
+   every file is either in a cluster or listed as deliberately skipped, with a
+   reason.
+2. **Method.** Find out, by experiment, whether a cluster reaches the reviewer
+   better as one packed file, as separate attached files, or as a zip the
+   reviewer unpacks; where each format breaks (attachment count, size, a
+   service that cannot unpack); and where review quality falls off as a cluster
+   grows (the oversized-bundle risk).
+3. **Convergence.** Review each cluster repeatedly, with at least two
+   independent reviewers and an un-primed judge, until the convergence gate of
+   [[file:../specs/Spec-Writing.md][Spec-Writing.md]] holds. "The reviewer went
+   quiet" is not convergence (see the 2026-07 case study).
+4. **Findings.** Every accepted finding is filed as a provisional issue in the
+   =issues/= folder of the repository that owns the spec, with the quotes it
+   rests on, and goes through the checker and confirmer roles. Findings that
+   contradict an authoritative requirement become =requirements.change=
+   questions for the operator, not issues.
+5. **Codify.** The winning delivery format and the loop become the behaviour of
+   =ah bundle=, =ah ask=, =ah spec refine= and the issue-hunting workflow.
+6. **Improve the guide.** The provisional-issue guide and prompts are drafts.
+   The campaign runs them as written, logs each point where they failed, and
+   only after the review waves turns the project-agnostic friction into guide
+   changes (operator, 2026-11-26).
+
+** Non-goals
+
+- Implementing anything a spec defers. Work beyond the governing specs needs a
+  spec change approved by a named human.
+- Reviewing status ledgers and milestone files (decision D2 settles this; the
+  default is to skip them).
+- Fixing the defects the reviews find. They are filed; fix sessions are a
+  separate campaign.
+- Reviewing implementation code. Conformance audits are a different campaign
+  kind.
+
+** Rules of the campaign
+
+- **Dogfood, and fix at the source.** A defect in =ah bundle=, =ah ask=,
+  =ah spec refine=, a workflow prompt or the guide is fixed in agent-harbor, in
+  a worktree, through its own process. It is never worked around in a script
+  that lives only in this campaign. Each one is also a friction-log entry.
+- **Spec before code.** Where a spec governs the change, the amendment comes
+  first or together with the code. Every amendment is reported to the operator
+  with its file, section, new text and reason. An agent does not approve a spec:
+  amendments carry status =Proposed= until a named human approves.
+- **The guide is changed after the waves, not during them (operator, 2026-11-26).**
+  Run the current provisional-issue guide and prompts as written. When one is
+  wrong or silent, do what the task needs, log the point in the friction log with
+  the finding it occurred on, and leave the guide alone until M7.
+- **Only deep-think reviews count (operator, 2026-11-25).** Every online review
+  runs with =ah ask --deep-think= (alias =--pro=: ChatGPT Pro Extended and
+  Gemini Deep Think). Nothing weaker is run, not even as a pilot, a retry, a
+  triage helper or a "quick check": no plain =ah ask=, no =--instant=, and no
+  =--deep-research= (a different feature, not the reasoning level the operator
+  trusts). The submission log records the exact command line and each answer's
+  modality; an answer from any other modality is discarded and re-run. Every
+  brief given to a sub-agent or fleet session repeats this rule. Local-agent
+  reviewers ( =--with-agents= ) are not a substitute for a deep-think reviewer in
+  a convergence claim.
+- **Independence.** At least two distinct reviewers per round for any
+  convergence claim. The triage and judge sessions are never told what share of
+  findings to expect.
+- **Isolation.** Every review runs in a fresh incognito chat. A review that
+  bleeds another cluster's context is rejected and re-run, and logged.
+- **Verify before accepting.** A review answer shorter than 400 characters is
+  not a verdict. An answer that does not contain the mandatory
+  "External dependencies I could not verify" section is incomplete.
+- **Checkpoint after every unit.** Each bundle, each review answer, each round
+  record and each filed issue is committed (path-limited) before the next unit
+  starts. Sub-agents commit incrementally and are never trusted on their own
+  "done".
+- **Process liveness, not file mtimes.** A long review or build is not a stall.
+- **Spend discipline.** The usage limit is shared by every agent on the
+  account; cap fan-out at two sub-agents per brief; record each online
+  submission in the ledger (decision D9).
+- **Privacy.** Cluster files name private specification repositories. Nothing
+  from this directory goes into a public repository or a public document
+  (decision D1).
+- **Provider credentials.** The campaign carries none. Which browser profile is
+  authenticated, and any login that has to be redone, is the operator's.
+  Login steps that need the operator's credentials go through
+  =fleet-campaign ask-creds=.
+- **No attribution trailers** in commits or pull requests; commit messages
+  follow the workspace conventions.
+
+** Executor table
+
+| Role | Host | Runs |
+|------+------+------|
+| Manager (this session) | operator's workstation | planning, ledgers, triage, commits |
+| Browser reviews | any host with authenticated ChatGPT and Gemini profiles (D4); =ah ask= takes very little CPU and memory (operator, 2026-11-26), so spare capacity does not decide the host, profiles and usage limits do | all =ah ask= submissions with =--deep-think=; concurrency per profile is to be measured in M4 |
+| Bundling, config generation, token counting | any host with the checkouts | M2 bundle generation |
+| Tool fixes (agent-harbor) | a Linux host with disk and cores to spare (=fleet-campaign load=; =arch= at the time of writing), one window =fix-<slug>@spec-review= per issue, driven with =fleet-issues= (operator, 2026-11-26: fixes run in parallel and do not block the campaign) | defects found in M2-M4 |
+| Issue filing | the repository that owns the spec, in its own =issues/= folder or its =-pm= repository, whichever that repository uses (operator, 2026-11-26); direct push to the landing branch, through the landing queue where one exists | findings from M8 on, and defects found in tooling |
+
+** Resume files
+
+| File | Purpose |
+|------+---------|
+| [[file:2026-11-25-Spec-Review-Campaign.data/README.md][data/README.md]] | Resume protocol, conventions |
+| [[file:2026-11-25-Spec-Review-Campaign.data/decisions.md][data/decisions.md]] | Settled and open decisions (D1-D9) |
+| [[file:2026-11-25-Spec-Review-Campaign.data/friction-log.md][data/friction-log.md]] | Append-only tooling/guide friction |
+| =data/master-table.md= | The cluster list (M1) |
+| =data/experiment/= | Protocol, raw answers, scoring (M3-M5) |
+| =data/ledgers/= | Per-wave round records (M8+) |
+
+* Milestones
+
+** M0: Campaign records and resume protocol
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] This plan, the resume protocol, the decisions file (D1-D9) and the friction log, committed on =campaign/spec-review-fleet=
+    - [X] Raw cluster proposals from five clustering agents copied into =data/clusters/= (the fifth, for the remaining repos, 35 clusters, is included)
+    - [ ] Decision D1 answered, so the branch may be pushed
+
+*** Verification
+    - test_name: campaign-records-committed
+      description: =git log -- milestones/2026-11-25-Spec-Review-Campaign*= shows the plan and data files committed (f4c838c8eb)
+      status: passing
+
+*** Key Source Files
+    - milestones/2026-11-25-Spec-Review-Campaign.data/README.md - resume protocol
+    - milestones/2026-11-25-Spec-Review-Campaign.data/decisions.md - decisions
+
+** M1: Master cluster table
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+Merge, verify and prioritise. Output is =data/master-table.md= plus
+=data/master-table.json=, the only cluster list later milestones read.
+
+*** Deliverables
+    - [X] Merge the fifth clustering pass (35 clusters in =data/clusters/clusters-remaining.md=: gosti, io-mon, grip-* research, isonim-docs, nim-cli-spec, test-certificates-spec, vivafolio-*, reproos, agent-harbor =docs/= and =ah-lib/= subtrees, CodeTracer product repos) with the four earlier passes, resolving overlaps; settle the =ah-mon= question (D7)
+    - [X] Every cluster path verified to exist in the authoritative checkout at a recorded commit per repo (D3). The codetracer clusters were drawn from the stale =~/metacraft= tree and must be re-checked against =~/m/dev=
+    - [X] Token counts recomputed as bytes/4 over the files that exist (the packer's own tokenizer comes in M2, so these stay estimates)
+    - [X] Each cluster tagged: tier (A pilot, B first wave, C later, S skip), expert persona, primer, seams, baseline (existing past campaign or none), last-review commit if any
+    - [X] Over-limit, under-limit and stale items resolved per D2: split, merge, skip or flag, each with a reason
+    - [X] Clusters grouped into waves by repo group and seam adjacency, so neighbors are reviewed in the same wave
+    - [X] Three pilot clusters chosen across three repos (proposal: =rb-store-and-local-caching=, =runquota-observation-store=, one back-office database cluster from the earlier campaign)
+
+*** Verification
+    - test_name: master-table-covers-all-spec-files
+      description: every spec file of every repo in scope is in exactly one cluster or in the skip list with a reason
+      status: passing
+    - test_name: master-table-paths-resolve
+      description: a script resolves every listed path in the recorded checkout commit and reports zero misses
+      status: passing
+
+*** Outstanding Tasks
+    - [ ] Answer D2, D3, D7 with the operator (open; the table follows the defaults: ledgers skipped, ~/m/dev authoritative, io-mon clustered for ah-mon)
+    - [ ] Decide whether to update the checkouts the table found off mainline or far behind (reprobuild-specs and metacraft-specs sit on feature branches; ~/m/dev/infra is 2810 commits behind) before M2 packs
+    - [ ] Decide what to do with single spec documents over 150K tokens (D2 covers ledgers only): split tool, or record as findings
+
+
+   Result (2026-11-25, commits a5c762106e, cf6d0ff0a8, f27eb59fef): 246 clusters (3 A, 72 B, 145 C, 26 S) over 27.5M estimated tokens, 21.2M of them reviewable; 4255 listed paths resolve; 24 tests pass. Only the back-office pilot has a real past-campaign baseline; the reprobuild and runquota pilots have only the whole-repository bundle.
+
+** M2: Bundles with =ah bundle=
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+Generate =[bundles.*]= configuration from the master table and pack the pilot
+clusters. Defects found in =ah bundle= are fixed in agent-harbor.
+
+*** Deliverables
+    - [X] A generator that turns =master-table.json= into =[bundles.*]= config (primer, include, max-tokens), committed with its test
+    - [X] Pilot bundles produced by =ah bundle= in all three delivery shapes: one packed file, a directory of separate files, a zip (a manifest file at its root listing every file and the cluster's seams)
+    - [ ] Check that =ah bundle= records, per file, the repository and commit it packed from (a finding must name the revision it was made against); if not, fix it
+    - [X] Check that a pattern matching no file is refused, an oversized bundle warns and splits, and that =--list= reports sizes
+    - [X] Defects found fixed in agent-harbor in a worktree, each with a regression test, and logged in the friction log
+    - [X] Replace or retire the rotted =repomix-*= Justfile recipes found in the clustering pass (friction entry 2026-11-25)
+
+*** Verification
+    - test_name: bundle-generator-roundtrip
+      description: generated config for the pilot clusters packs without error and the packed file lists exactly the master-table files
+      status: passing
+    - test_name: bundle-refuses-empty-pattern
+      description: =ah bundle= exits non-zero on a pattern matching no file
+      status: passing
+
+*** Implementation Details
+    - 2026-11-25 probe with the installed =ah 0.6.17-dev=: =ah bundle= works when run from inside the repository (rb-store-and-local-caching packed 251744 bytes, 12 files, about 63K tokens). Two defects found and filed =open=: =issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org= and =issues/2026-11-25-ah-bundle-packs-a-bundle-whose-patterns-match-no-file-and-exits-zero.org=. A third gap (no revision recorded per file) is in the friction log for M6.
+    - Bundles are repository-scoped: patterns are relative to one repository, so a cluster spanning several repositories needs one bundle per repository or a different packer path. The master table keeps files per checkout.
+    - Blocker for the fixes: the dev shell wants about 66 GiB free to build and the host has 61 GiB; the pre-commit disk floor for code commits is 42 GiB. A cold build of the CLI in this worktree would take most of the margin. Needs an operator decision on freeing space.
+    - 2026-11-26 result: the two filed defects are fixed and landed through the landing queue (=a5dac6060c=, =c4392cf410=), independently verified (both failures reproduced before and gone after; 43 of 43 bundle tests; three mutations caught). The generator, the 75 packed first-wave bundles and their inventory are committed. Three nearby gaps (=--attach-bundle= in =ah ask= and =ah research=, the default output directory, undocumented behaviour) went to the fix session as a follow-up job. Not done here, by design: revision recording per file and bundle splitting, which are =ah bundle= changes for M6 (friction log).
+
+** M3: Experiment protocol and harness
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+Decide how to measure before measuring. Written to =data/experiment/protocol.md=
+and reviewed by an independent sub-agent before any submission.
+
+*** Deliverables
+    - [ ] Matrix: formats (packed file, separate attachments, zip) x services (ChatGPT Pro, Gemini Deep Think) x clusters (three pilots) x two repetitions per cell for run-to-run variance
+    - [ ] Size ladder: the same cluster family at about 50K, 150K and 400K tokens in the format that works best, to find where quality falls off
+    - [ ] Every cell runs =--deep-think=; the delivery format is the only variable, and the log of each submission records the exact command and modality
+    - [ ] One fixed, un-primed prompt per cell: the template in =platform/specs/Review-Methodology.md= with the mandatory flag-externals instruction, identical across cells
+    - [ ] Scoring sheet defined up front: distinct valid findings, findings the independent checker upholds, spec sections cited, externals flagged that were in fact supplied (a reviewer that never opened half the files shows up here), unreadable or truncated answers, wall-clock time, retries
+    - [ ] Pre-flight facts to establish first, each one recorded: attachment count and size limits per service; whether each service can unpack a zip; whether =ah ask --attach-file= handles each shape
+    - [ ] Blinding: the judge scores answers without knowing the format
+    - [ ] Submission log format (time, host, profile, command, exit code, answer path), one line per submission
+
+*** Verification
+    - test_name: experiment-protocol-reviewed
+      description: an independent sub-agent's review of the protocol is committed beside it and its findings are resolved
+      status: pending
+
+** M4: Run the experiment
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+Manual =ah ask= submissions with =--incognito= and =--deep-think= (the only modality used, see the rules). One
+submission at a time on the browser host. Each failure of =ah ask= is a defect
+to fix, not a cell to drop.
+
+*** Deliverables
+    - [ ] Pre-flight facts of M3 established
+    - [ ] Every matrix cell run, raw answers saved verbatim under =data/experiment/answers/=
+    - [ ] Every rejected, truncated or context-bled answer kept, with the reason
+    - [ ] The size ladder run
+    - [ ] Tool defects found fixed in agent-harbor and logged (examples to expect: attachment limits, a reply cut off by the timeout, a zip the service refuses, a login that has to be redone)
+    - [ ] Results committed after every cell
+
+*** Verification
+    - test_name: experiment-matrix-complete
+      description: every cell of the matrix has a raw answer or a recorded, explained failure
+      status: pending
+
+** M5: Analysis and decision
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] Scoring by an independent sub-agent that did not see the format labels, then the labels revealed
+    - [ ] =data/experiment/analysis.md=: the winning delivery per service, the failure modes, the size at which quality falls off, with the evidence per claim
+    - [ ] A recommended size cap per delivery shape
+    - [ ] A list of spec amendments this implies, each with file, section, new text and reason (status =Proposed=)
+    - [ ] Operator review of the analysis and the amendment list (D6)
+
+*** Verification
+    - test_name: analysis-claims-have-evidence
+      description: every claim in analysis.md cites a raw answer path or a submission-log line
+      status: pending
+
+** M6: Codify in the tools and specs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+Spec amendments first, then code. Approved amendments only.
+
+*** Deliverables
+    - [ ] Amend =specs/Spec-Writing.md= and =specs/CLI/ai-workflow.md= (bundle delivery shape per service, size caps, reviewer instructions for unpacking, the flag-externals instruction, independence and un-primed-triage rules) and =specs/Configuration.md= (=[bundles.*]= keys), each reported to the operator
+    - [ ] =ah bundle= emits the winning shapes (and a manifest), per service, with size caps enforced
+    - [ ] =ah ask= attaches them correctly, and fails with a clear error where a service cannot take a shape
+    - [ ] =ah spec refine= and =ah-lib/workflows/subagent-spec-refinement.md= use them; the =repomix-*= recipes are retired
+    - [ ] Tests for every changed behaviour, run through the repository's own gate (no =--no-verify=)
+    - [ ] The earlier case study and Insights document updated with what this campaign learned
+
+*** Verification
+    - test_name: refine-uses-winning-delivery
+      description: an =ah spec refine= dry run on a pilot cluster emits the delivery shape the analysis chose
+      status: pending
+
+** M8: Wave 1 (pilot clusters to convergence)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M5
+   :END:
+
+First real convergence loops, using the best delivery known at that point.
+Round records follow the =Spec-Writing.md= ledger format, one ledger per wave
+under =data/ledgers/=.
+
+*** Deliverables
+    - [ ] Per cluster per round: bundle, at least two reviewers (a model pair, plus personas where useful), raw answers, un-primed triage, the primed evaluator's accept/reject/defer on every finding, applied edits or filed provisional issues, checkpoint commit
+    - [ ] Contradictions introduced per round tracked; a round that introduces one is a regression
+    - [ ] A consolidation pass before any convergence claim
+    - [ ] Convergence gate evaluated and recorded for each cluster
+    - [ ] Seam inventory harvested from the "external dependencies I could not verify" sections, and an integration pass over it
+    - [ ] Finding yield and cost per round recorded, so the stopping point is evidence-based
+
+*** Verification
+    - test_name: pilot-ledgers-complete
+      description: each pilot cluster has round records with reviewers, new must-fix count, contradictions and a verdict
+      status: pending
+
+** M9: Waves 2 to N (all remaining clusters, in priority order)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+Waves by repo group, neighbors together. Wave list is fixed by M1 and amended
+in =master-table.md=. Typical waves: agent-harbor platform; agent-harbor
+credentials and sessions; agent-harbor infrastructure and UI; reprobuild;
+runquota and io-mon; codetracer (trace format first); metacraft-specs
+(back-office database as the re-baseline); grip; vivafolio; gosti; blocksense;
+infra; dev-guidelines policies.
+
+*** Deliverables
+    - [ ] One ledger per wave, committed after every round
+    - [ ] Per wave: issues filed in the owning repositories, questions for the operator in a single digest
+    - [ ] After the first two waves, re-read the delivery rules and prompts against what was learned, and loop tool and spec changes back through M6; guide changes wait for M7
+
+*** Verification
+    - test_name: every-cluster-has-verdict
+      description: every non-skipped cluster in master-table.md has a converged verdict, or a recorded reason it did not converge
+      status: pending
+
+** M7: Provisional-issue guide and prompts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
+
+Runs **after the review waves** (operator, 2026-11-26): the guide is improved from
+the experience of running it, not from expectations. Its input is the friction
+log, the findings and issues the waves produced, and what the checkers and
+confirmers could and could not do from the records. Until then the campaign
+follows the current draft guide and prompts unchanged and logs every point where
+they fail; it does not edit them mid-wave, so the friction is honest.
+M7 starts when M8 is done **and** at least the first two M9 waves have
+finished, so the guide rests on more than the three pilot clusters.
+
+*** Deliverables
+    - [ ] Collect the friction from the waves (M8, M9): where =hunt.md=, =check.md=, =confirm.md= and the campaign prompt were ambiguous or wrong, with the finding or issue each one occurred on, and the yield, cost and outcome of each role (finder, checker, confirmer)
+    - [ ] Questions the waves must have answered: how a finding about a specification, rather than code, is confirmed; how duplicates are searched against hundreds of existing records; what a checker can do without running anything; what happens at the =max-unconfirmed= bound; how findings that depend on a decision are recorded
+    - [ ] Guide changes in =ah-lib/guides/Provisional-Issues.md= and =ah-lib/workflows/issue-hunting/=, **project-agnostic**: no repository names, paths or tooling of this workspace; an example is acceptable only if it reads naturally for a project that has none of ours
+    - [ ] Spec amendments to =Issue-Hunting-Campaigns.md= where a bound or role changes (reported)
+    - [ ] A read of the changed guide by a sub-agent told only to act as a user of an unrelated project, listing every sentence it could not apply
+
+*** Verification
+    - test_name: guide-has-no-workspace-specifics
+      description: a grep of the changed guide files for this workspace's repository and host names returns nothing
+      status: pending
+
+** M10: Oversized and ledger documents
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+Only if D2 is answered "build a splitter".
+
+*** Deliverables
+    - [ ] A section-level splitter in =ah bundle= (select by heading, derive an excerpt) with a spec amendment, covering the files the clustering pass flagged (the three codetracer milestone ledgers, the infra production-readiness log, the agent-harbor credentials selection-policy section, large grip and reprobuild logs)
+    - [ ] The affected clusters re-entered in master-table.md
+
+*** Verification
+    - test_name: splitter-keeps-section-text
+      description: a split section is byte-identical to its source section
+      status: pending
+
+** M11: Final report
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9, M7
+   :END:
+
+*** Deliverables
+    - [ ] Report to the operator: coverage, convergence results, issues filed per repo, tool changes landed, spec amendments with their approval state, friction log summary, cost
+    - [ ] New case study under =specs/Agentic-Loop-Case-Studies/= (failures first), folded into =Agentic-Loop-Design-Insights.md=
+    - [ ] Branch landed on =agents= by the repository's process and the worktree removed
+
+*** Verification
+    - test_name: final-report-delivered
+      description: the report file exists, is committed, and every amendment in it names its approver or says "not approved"
+      status: pending
