@@ -456,9 +456,13 @@ session may be present without a usable keyring).
    updates the same store. Chromium's store (version 24) keys a row by `host_key`,
    `top_frame_site_key`, `has_cross_site_ancestor`, `name`, `path`, `source_scheme` and
    `source_port`, and records an unpartitioned cookie (empty `top_frame_site_key`) with
-   `has_cross_site_ancestor = 1`. Agent Harbor writes an unpartitioned cookie with
-   `has_cross_site_ancestor = 1`, replaces every row with the same `(host_key, name, path)`,
-   and creates a new store with Chromium's unique index. Otherwise Electron's next update
+   `has_cross_site_ancestor = 1`. Agent Harbor writes each cookie with the identity its
+   `SessionBundle` carries ([Browser-Session-Migration.md](../Browser-Session-Migration.md)):
+   an unpartitioned cookie with `has_cross_site_ancestor = 1`, replacing every unpartitioned
+   row with the same `(host_key, name, path, source_scheme, source_port)`; a partitioned
+   cookie with its own `top_frame_site_key` and `has_cross_site_ancestor`, replacing only the
+   row with that full key. A write never touches a row of another partition. A new store is
+   created with Chromium's unique index. Otherwise Electron's next update
    of the cookie misses Agent Harbor's row and adds a second one, and the store holds two
    rows for one cookie; in a store with the older unique constraint the update fails
    instead and the renewed cookie is lost. Rows written before this rule (an

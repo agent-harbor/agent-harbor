@@ -45,7 +45,7 @@ This specification defines how Agent Harbor:
 | `SessionBundle` schema, AES-256-GCM sealing, and `DeviceBoundPolicy` (DBSC gate)  | ✓      | [`crates/browser-credentials-migration/src/session.rs`](../crates/browser-credentials-migration/src/session.rs)                                                                                 |
 | Cross-browser SQLite cookie reader/writer (`Chromium`, `Firefox`)                 | ✓      | [`crates/browser-credentials-migration/src/lib.rs`](../crates/browser-credentials-migration/src/lib.rs)                                                                                         |
 | Linux & macOS browser installation and OSCrypt survey (`ah-browser-detect`)       | ✓      | [`crates/ah-browser-detect/src/lib.rs`](../crates/ah-browser-detect/src/lib.rs), [`import.rs`](../crates/ah-cli/src/login_acquisition/import.rs)                                                |
-| Collector A: Playwright `storageState` → `SessionBundle` and target injection     | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); verify-failure discard e2e pending                                                                                      |
+| Collector A: Playwright `storageState` → `SessionBundle` and target injection     | ⚠      | [`session.rs`](../crates/browser-credentials-migration/src/session.rs); verify-failure discard e2e pending                                                                                      |
 | Rich Chromium `Local State` / `Preferences` profile-identity & web-mail discovery | ☐      | Planned (M20): resolve human profile names, emails, and co-located web-mail sessions alongside `Default` / `Profile N` paths                                                                    |
 | Collector B → Vault session pipeline with 1:1 account/profile mapping             | ✓      | M20 / M21: batch decrypt personal profiles into distinct AH accounts + vault-sealed managed-profile session objects (synced by `push`/`pull`) instead of overwriting a single `default` profile |
 
@@ -103,7 +103,7 @@ provider-agnostic, versioned, portable browser-session payload:
 SessionBundle {
   version:       u8,                  // SESSION_BUNDLE_VERSION (1)
   origins:       Vec<String>,         // scheme+host origins scoped into the bundle
-  cookies:       Vec<SessionCookie>,  // cleartext name/value/domain/path/expires/secure/httpOnly/sameSite
+  cookies:       Vec<SessionCookie>,  // cleartext name/value/domain/path/expires/secure/httpOnly/sameSite, plus the identity below
   local_storage: BTreeMap<String, Vec<(String, String)>>,
   indexed_db:    Option<Value>,       // optional Playwright IndexedDB snapshot
   fingerprint:   Fingerprint,         // UA, viewport, timezone, locale, platform
@@ -113,6 +113,14 @@ SessionBundle {
   dropped:       Vec<DroppedItem>,    // explicit audit of any non-portable origin/cookie/store
 }
 ```
+
+A cookie's identity is the one the source store keys it by, and the bundle keeps all of it: besides
+host, name and path, its partition (Chromium's `top_frame_site_key` and `has_cross_site_ancestor`;
+absent for an unpartitioned cookie) and the source scheme and port the store recorded. Writing a
+cookie never widens it: an injector replaces only the row with the cookie's full identity
+([Agent-Browser-Profiles.md § write cookie rows the way Chromium does](Agent-Browsers/Agent-Browser-Profiles.md)),
+and a partitioned cookie the target store cannot represent is recorded in `dropped`, never written
+unpartitioned.
 
 When sealed into the vault, the session travels inside the managed Agent Browser Profile's
 `acct/<account>/browser-profile` object (`ah-browser-profile-session/v1`: the profile metadata plus
