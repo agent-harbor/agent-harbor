@@ -718,7 +718,11 @@ When the starting point mode is `auto`, the system selects the optimal starting 
 using a cost function (see
 [`crates/ah-starting-point/src/auto_select.rs`](../crates/ah-starting-point/src/auto_select.rs)):
 
-1. List all active starting points for the target repository and commit.
+1. List the tenant's active starting points for the target repository and commit whose
+   execution environment and architecture are the session's. Across environments a dirty
+   starting point is not a candidate
+   ([Session-Starting-Points.md](../specs/Session-Starting-Points.md), Cross-Environment
+   Handling). Only these candidates are ranked.
 2. For each candidate, compute a scalar cost:
    ```
    cost = w_time * time_score + w_space * space_score + w_pred * predictability_score
